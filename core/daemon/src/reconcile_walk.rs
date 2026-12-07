@@ -102,6 +102,16 @@ struct LocalEntry {
     modified_at: Option<SystemTime>,
 }
 
+/// What a name of a folder is on each side, as the two listings read
+/// it. An entry here that is not a folder (a link too) is a file.
+#[derive(Debug, Default)]
+struct NameSides {
+    file_here: bool,
+    folder_here: bool,
+    file_there: bool,
+    folder_there: bool,
+}
+
 /// The names that one comparison of a folder did not look at.
 struct OutOfSight<'a> {
     /// Out of sight on this device: an ignore rule, or a disk mounted
@@ -1611,6 +1621,10 @@ impl ReconcileWalker {
                     || volumes.place_in_the_cloud_is_left_out(path))
         };
 
+        // The names of entries here that are neither a file nor a
+        // folder: no comparison, but no folder either.
+        let mut not_a_folder_here: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let in_the_pass = self.pass_in(directory).is_some();
         match fs::read_dir(directory) {
             Ok(entries) => {
@@ -1757,6 +1771,7 @@ impl ReconcileWalker {
                     // sync contract (the executor refuses them too:
                     // hashing a FIFO would block forever).
                     if !metadata.is_file() && !metadata.is_dir() {
+                        not_a_folder_here.insert(name);
                         continue;
                     }
                     pairs.entry(name).or_default().local = Some(LocalEntry {
@@ -1846,6 +1861,29 @@ impl ReconcileWalker {
             }
         }
 
+        // What each name is on each side, read before the steps below
+        // take names out of `pairs`: a question about a file against a
+        // folder is judged on what the listings hold, not on what this
+        // comparison acts on.
+        let mut sides: BTreeMap<String, NameSides> = BTreeMap::new();
+        for (name, pair) in &pairs {
+            let found = sides.entry(as_this_folder_reads(name)).or_default();
+            if let Some(local) = &pair.local {
+                found.file_here |= !local.is_dir;
+                found.folder_here |= local.is_dir;
+            }
+            if let Some(remote) = &pair.remote {
+                found.file_there |= remote.kind == RemoteEntryKind::File;
+                found.folder_there |= remote.kind == RemoteEntryKind::Directory;
+            }
+        }
+        for name in &not_a_folder_here {
+            sides
+                .entry(as_this_folder_reads(name))
+                .or_default()
+                .file_here = true;
+        }
+
         let mut batch: Vec<(PathBuf, PendingIntentKind, SystemTime)> = Vec::new();
         let mut listed: std::collections::BTreeSet<String> = pairs.keys().cloned().collect();
         // The second look at a held folder compares the held names and
@@ -1922,14 +1960,24 @@ impl ReconcileWalker {
             .collect();
         // A question about a file against a folder ends when its name
         // is no longer one: a side is gone, or both sides are of one
-        // kind. Only a name that this comparison saw on both sides
-        // counts: one that it left out (an ignored name, a disk, a name
-        // left out of the cloud listing or of this pass, an alias, a
-        // file set aside) keeps its question.
-        for (id, path) in
-            state_db.open_decisions_in(crate::type_mismatch::DECISION_KIND, directory)?
-        {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        // kind. A question further down ends when the name above it is
+        // not a folder on both sides: nothing under it can be one then.
+        // A name that this comparison left out (an ignored name, a disk,
+        // a name left out of the cloud listing or of this pass, an
+        // alias, a file set aside) keeps its question, and so does a
+        // question asked after the cloud listing was read: the listing
+        // can be older than what the question is about.
+        for (id, path) in state_db.open_decisions_under(
+            crate::type_mismatch::DECISION_KIND,
+            directory,
+            listed_at,
+        )? {
+            let Some(name) = path
+                .strip_prefix(directory)
+                .ok()
+                .and_then(|rest| rest.iter().next())
+                .and_then(|name| name.to_str())
+            else {
                 continue;
             };
             let wanted = as_this_folder_reads(name);
@@ -1945,19 +1993,14 @@ impl ReconcileWalker {
             {
                 continue;
             }
-            let (mut file_here, mut folder_here, mut file_there, mut folder_there) =
-                (false, false, false, false);
-            for (_, pair) in pairs.iter().filter(|(other, _)| is_wanted(other)) {
-                if let Some(local) = &pair.local {
-                    file_here |= !local.is_dir;
-                    folder_here |= local.is_dir;
+            let can_hold = sides.get(&wanted).is_some_and(|found| {
+                if path.parent() == Some(directory) {
+                    found.file_here && found.folder_there || found.folder_here && found.file_there
+                } else {
+                    found.folder_here && found.folder_there
                 }
-                if let Some(remote) = &pair.remote {
-                    file_there |= remote.kind == RemoteEntryKind::File;
-                    folder_there |= remote.kind == RemoteEntryKind::Directory;
-                }
-            }
-            if !(file_here && folder_there || folder_here && file_there) {
+            });
+            if !can_hold && !self.type_mismatches_gone.contains(&id) {
                 self.type_mismatches_gone.push(id);
             }
         }
@@ -5661,20 +5704,7 @@ mod tests {
             ("no folder in the cloud", Some(false), None, false),
             ("on neither side", None, None, false),
         ];
-        let ask = |fixture: &mut Fixture, name: &Path| {
-            fixture
-                .state_db
-                .create_decision(
-                    crate::type_mismatch::DECISION_KIND,
-                    crate::state_db::DecisionScope::Path,
-                    Some(name),
-                    "a file against a folder",
-                    &crate::type_mismatch::options(false, true),
-                    &serde_json::json!({}),
-                    ts(0),
-                )
-                .expect("question")
-        };
+        let ask = |fixture: &mut Fixture, name: &Path| ask_about(fixture, name, before_the_walk());
         for (case, here, there, holds) in cases {
             let mut fixture = Fixture::new();
             let name = fixture.local_root.join("Top");
@@ -5720,6 +5750,137 @@ mod tests {
             Vec::<i64>::new(),
             "a disk"
         );
+    }
+
+    /// A time before the walks of these tests read their listings.
+    fn before_the_walk() -> SystemTime {
+        ts(0) - std::time::Duration::from_secs(60)
+    }
+
+    /// Opens a `type-mismatch` question about `path`, asked at `at`.
+    fn ask_about(fixture: &mut Fixture, path: &Path, at: SystemTime) -> i64 {
+        fixture
+            .state_db
+            .create_decision(
+                crate::type_mismatch::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(path),
+                "a file against a folder",
+                &crate::type_mismatch::options(false, true),
+                &serde_json::json!({}),
+                at,
+            )
+            .expect("question")
+    }
+
+    #[test]
+    fn the_second_look_keeps_a_type_mismatch_question_that_still_holds() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        // A held entry in the root: the cloud renamed `Photos` to
+        // `Pictures`, and this device moved it into `Albums/Pics`.
+        seed_synced(&mut fixture, "Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Photos"), "id-photos", before_the_walk())
+            .expect("folder row");
+        std::fs::create_dir(root.join("Albums")).expect("folder");
+        std::fs::rename(root.join("Photos"), root.join("Albums/Pics")).expect("moved here");
+        // In the same folder, `Top` is a file here and a folder in the
+        // cloud. The second look compares `Pictures` only.
+        std::fs::write(root.join("Top"), b"a file").expect("file");
+        ask_about(&mut fixture, &root.join("Top"), before_the_walk());
+        let mut walker = walk_listing(
+            &mut fixture,
+            vec![
+                remote_entry_with_id("Pictures", RemoteEntryKind::Directory, 0, "id-photos"),
+                remote_entry_with_id("Top", RemoteEntryKind::Directory, 0, "id-top"),
+            ],
+            SyncMode::TwoWay,
+        );
+        assert_eq!(
+            fixture.state_db.name_carries().expect("read").len(),
+            1,
+            "the second look ran"
+        );
+        assert_eq!(walker.take_type_mismatches_gone(), Vec::<i64>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_name_of_a_cloud_folder_keeps_its_type_mismatch_question() {
+        // The executor counts a link as a file above a download, and
+        // asks about it.
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        std::fs::write(root.join("target.txt"), b"t").expect("target");
+        std::os::unix::fs::symlink(root.join("target.txt"), root.join("Top")).expect("link");
+        std::fs::create_dir_all(fixture.cloud_root.join("Top")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("Top/new.txt"), b"n").expect("cloud file");
+        ask_about(&mut fixture, &root.join("Top"), before_the_walk());
+        let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+        assert_eq!(walker.take_type_mismatches_gone(), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn a_type_mismatch_question_newer_than_the_cloud_listing_stays() {
+        // No file here any more, and the cloud folder is there: the
+        // question no longer holds. A question asked after the listing
+        // was read can be about a cloud folder that the listing is too
+        // old to show, so only an older one goes.
+        for (asked, goes) in [
+            (ts(0), false),
+            (ts(0) - std::time::Duration::from_millis(1), true),
+        ] {
+            let mut fixture = Fixture::new();
+            std::fs::create_dir_all(fixture.cloud_root.join("Top")).expect("cloud folder");
+            let name = fixture.local_root.join("Top");
+            let id = ask_about(&mut fixture, &name, asked);
+            let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+            let gone = walker.take_type_mismatches_gone();
+            assert_eq!(gone, if goes { vec![id] } else { vec![] }, "goes: {goes}");
+        }
+    }
+
+    #[test]
+    fn a_type_mismatch_question_goes_when_the_name_above_it_is_not_a_folder_on_both_sides() {
+        // The question is about `A/Top`. Each case says what `A` is
+        // here and in the cloud, and whether the question can hold.
+        let cases: [(&str, Option<bool>, Option<bool>, bool); 4] = [
+            ("on neither side", None, None, false),
+            ("a folder here only", Some(true), None, false),
+            (
+                "a file here, a folder in the cloud",
+                Some(false),
+                Some(true),
+                false,
+            ),
+            ("a folder on both sides", Some(true), Some(true), true),
+        ];
+        for (case, here, there, holds) in cases {
+            let mut fixture = Fixture::new();
+            for (side, kind) in [
+                (fixture.local_root.clone(), here),
+                (fixture.cloud_root.clone(), there),
+            ] {
+                match kind {
+                    Some(true) => std::fs::create_dir_all(side.join("A")).expect("folder"),
+                    Some(false) => std::fs::write(side.join("A"), b"a file").expect("file"),
+                    None => {}
+                }
+            }
+            // Where `A` is a folder on both sides, `A/Top` is a file here
+            // and a folder in the cloud.
+            if holds {
+                std::fs::write(fixture.local_root.join("A/Top"), b"a file").expect("file");
+                std::fs::create_dir_all(fixture.cloud_root.join("A/Top")).expect("cloud folder");
+            }
+            let name = fixture.local_root.join("A/Top");
+            let id = ask_about(&mut fixture, &name, before_the_walk());
+            let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+            let gone = walker.take_type_mismatches_gone();
+            assert_eq!(gone, if holds { vec![] } else { vec![id] }, "{case}");
+        }
     }
 
     #[test]

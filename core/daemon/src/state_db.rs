@@ -3572,30 +3572,29 @@ impl DurableStateDb {
         Ok(changed == 1)
     }
 
-    /// The unresolved decisions of `kind` for a path right in the folder
-    /// `directory`, each with its id.
-    pub fn open_decisions_in(
+    /// The open decisions of `kind` under `directory`, at any depth,
+    /// that were asked before `asked_before`.
+    pub fn open_decisions_under(
         &self,
         kind: &str,
         directory: &Path,
+        asked_before: SystemTime,
     ) -> Result<Vec<(i64, PathBuf)>, StateDbError> {
         let (lower, upper) = rows_under_bounds(directory)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT id, path_text FROM pending_decisions
-             WHERE kind = ?1 AND resolved_at_ms IS NULL
-               AND path_text >= ?2 AND path_text < ?3
+             WHERE applied_at_ms IS NULL AND resolved_at_ms IS NULL AND kind = ?1
+               AND path_text >= ?2 AND path_text < ?3 AND created_at_ms < ?4
              ORDER BY id",
         )?;
-        let rows = statement.query_map(params![kind, lower, upper], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let rows = statement.query_map(
+            params![kind, lower, upper, system_time_to_millis(asked_before)?],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?;
         let mut found = Vec::new();
         for row in rows {
             let (id, text) = row?;
-            let path = path_from_text(text);
-            if path.parent() == Some(directory) {
-                found.push((id, path));
-            }
+            found.push((id, path_from_text(text)));
         }
         Ok(found)
     }
