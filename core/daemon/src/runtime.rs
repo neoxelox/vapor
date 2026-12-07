@@ -24752,6 +24752,7 @@ mod tests {
         (fixture, plans, odd, question)
     }
 
+    #[cfg(unix)]
     fn cloud_only_questions(
         runtime: &DaemonRuntime,
         with_history: bool,
