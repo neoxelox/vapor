@@ -530,9 +530,10 @@ this device to its wait behind an upload (1.9 seconds in three runs),
 and the rest of a 24 MiB upload when the link is free again (5.2 to
 7.5 seconds).
 
-S171 has no samples yet. It waits for 48 MiB of uploads, twice the
-file of `LARGE_UPLOAD`, and for the moves behind them, with three times
-that budget (165 seconds), and notes the time of the wait.
+S171 waits for 48 MiB of uploads, twice the file of `LARGE_UPLOAD`,
+and for the moves behind them, with three times that budget (165
+seconds), and notes the time of the wait. It has one sample: the whole
+scenario took 72 seconds on 2026-12-07, so the wait has room.
 
 A wait that runs out says in its failure that it depends on how fast
 Google Drive answers, and to run the scenario again by itself first

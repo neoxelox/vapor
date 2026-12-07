@@ -618,7 +618,7 @@ impl DurableStateDb {
         &self,
         kind: PendingIntentKind,
     ) -> Result<Vec<PathBuf>, StateDbError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             // The newest rows: the create half of a rename is queued
             // within moments of the deletion that asks.
             "SELECT path_text FROM queue_intents WHERE kind = ? AND state IN (?, ?)

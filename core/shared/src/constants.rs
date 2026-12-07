@@ -1457,10 +1457,10 @@ pub mod engine {
     /// The deletion of a synced file may be half of a rename whose
     /// create is still coming through the debounce. Its first planning
     /// waits this long while changes of its side are not in the queue
-    /// yet, and it is planned again this often while a transfer of the
-    /// same size waits (`RENAME_HALF_WAIT_MAX_SECONDS`). The other
-    /// waits for a move that the feed has not said yet stop after this
-    /// many.
+    /// yet, and it is first planned again after this long while a
+    /// transfer of the same size waits (`RENAME_HALF_WAIT_MAX_SECONDS`).
+    /// The other waits for a move that the feed has not said yet stop
+    /// after this many.
     pub const MOVE_SETTLE_DELAY_SECONDS: u64 = 3;
     pub const MOVE_SETTLE_MAX_DEFERRALS: u32 = 3;
     /// The longest time the deletion of a synced file waits while a
@@ -1471,6 +1471,13 @@ pub mod engine {
     /// started to sync. A deletion with no such transfer waits no
     /// longer than before.
     pub const RENAME_HALF_WAIT_MAX_SECONDS: u64 = 300;
+    /// The longest delay between two plannings of a deletion that waits
+    /// for a transfer of its size. The delay is the age of the wait,
+    /// from `MOVE_SETTLE_DELAY_SECONDS` up to this. Each planning takes
+    /// a lease and a planner place ahead of the uploads of a scan:
+    /// planned each few seconds, a few dozen waiting deletions take
+    /// every place, and the transfers that end their wait never start.
+    pub const RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS: u64 = 30;
     /// The stored reason of a deletion that waits for a transfer of
     /// the same size. The wait has its own end.
     pub const RENAME_HALF_WAIT_REASON: &str =

@@ -9096,6 +9096,95 @@ mod tests {
         );
     }
 
+    #[test]
+    fn deletions_that_wait_for_an_upload_of_their_size_leave_it_a_planner_place() {
+        use crate::clock::Clock as _;
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        std::fs::create_dir_all(&watch_root).expect("create watch root");
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
+        let database_path = temp_dir.path().join("state/vapor.sqlite");
+        let mut state_db = DurableStateDb::open(&database_path).expect("open durable state db");
+        // Synced files that this device removed, with their deletions
+        // in the queue, ahead of the uploads of a scan.
+        let body = b"footage";
+        for index in 0..200 {
+            let old = watch_root.join(format!("old-{index}.mov"));
+            state_db
+                .set_sync_index(
+                    &old,
+                    &vapor_providers::filesystem::hash_hex_of_bytes(body),
+                    body.len() as u64,
+                    None,
+                    None,
+                    "op-mine",
+                    timestamp_ms(0),
+                )
+                .expect("seed index");
+            state_db
+                .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+                .expect("enqueue the deletion");
+        }
+        // A new file of their size that a scan found: each deletion
+        // waits while its upload waits, as it can be the file renamed.
+        let new = watch_root.join("new.mov");
+        std::fs::write(&new, body).expect("the new file");
+        state_db
+            .enqueue_intents_coalesced(
+                &[(new.clone(), PendingIntentKind::Upload, timestamp_ms(0))],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )
+            .expect("enqueue the upload");
+        // The stub has no lane of small transfers, as Google Drive.
+        let clock = Arc::new(crate::clock::ManualClock::new(
+            Instant::now(),
+            timestamp_ms(0),
+        ));
+        let mut runtime = DaemonRuntime::build(
+            test_sync_scope(&watch_root),
+            EventPathFilterOptions::default(),
+            state_db,
+            inert_stub_provider(),
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            false,
+        )
+        .expect("runtime");
+
+        let upload_waits = |runtime: &DaemonRuntime| {
+            runtime
+                .state_db()
+                .list_queue_intents(1_000)
+                .expect("queue")
+                .into_iter()
+                .any(|intent| {
+                    intent.path == new && intent.leased_at.is_none() && intent.tries() == 0
+                })
+        };
+        // Busy ticks at Idle, where the most planner places are.
+        let tick = Duration::from_millis(constants::engine::DEBOUNCE_TICK_MILLIS);
+        while upload_waits(&runtime) {
+            clock.advance(tick);
+            clock.advance_system(tick);
+            assert!(
+                clock.now_system() <= timestamp_ms(60_000),
+                "the upload waited a minute behind the deletions that wait for it"
+            );
+            runtime
+                .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
+                .expect("runtime tick");
+        }
+        let deletions = runtime
+            .state_db()
+            .list_queue_intents(1_000)
+            .expect("queue")
+            .into_iter()
+            .filter(|intent| intent.kind == PendingIntentKind::Delete)
+            .count();
+        assert_eq!(deletions, 200, "no deletion went while the upload waited");
+    }
+
     /// A timing guard-rail (`testing-strategy.md`): a flake here means a
     /// saturated host, not a logic failure, and is triaged as such.
     #[test]

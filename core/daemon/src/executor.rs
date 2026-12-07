@@ -5516,7 +5516,7 @@ fn plan_intent(
                     env.cloud_sizes,
                 )
             {
-                return rename_half_hold();
+                return rename_half_hold(env, intent, now);
             }
             // Two-way deletion guard: "data preservation wins
             // over deletion". A remote deletion only applies when the
@@ -5654,7 +5654,7 @@ fn plan_delete(
             .move_hints
             .upload_of_size_is_queued(state_db, index.size_bytes)
     {
-        return rename_half_hold();
+        return rename_half_hold(env, intent, now);
     }
     // Only a two-way deletion compares the object with its row, or
     // with the record of an upload whose outcome was never recorded: a
@@ -7446,6 +7446,54 @@ fn removal_must_not_go_on(
     }
 }
 
+/// How long the deletion of a synced file has waited for a transfer
+/// of its size, which can be the same file under a new name. The wait
+/// counts from the later of two moments: the deletion was queued, or
+/// this run started to sync.
+fn rename_half_age(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+) -> Duration {
+    now.duration_since(intent.enqueued_at.max(env.syncing_since))
+        .unwrap_or_default()
+}
+
+/// Whether the deletion of a synced file may still wait for a transfer
+/// of its size.
+fn rename_half_can_wait(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+) -> bool {
+    rename_half_age(env, intent, now)
+        < Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS)
+}
+
+/// The wait of a deletion for a transfer of its size. It ends by
+/// itself, so it counts as no try and no wait.
+fn rename_half_hold(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+) -> PlanOutcome {
+    PlanOutcome::Hold {
+        delay: rename_half_delay(rename_half_age(env, intent, now)),
+        reason: constants::engine::RENAME_HALF_WAIT_REASON,
+    }
+}
+
+/// When a deletion that waits for a transfer of its size is planned
+/// again: after as long as it has waited, from the settle window up to
+/// the longest delay, and never after the end of its wait. So it goes
+/// at most the longest delay after the transfer left the queue.
+fn rename_half_delay(age: Duration) -> Duration {
+    let first = Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+    let longest = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS);
+    let end = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS);
+    age.clamp(first, longest).min(end.saturating_sub(age))
+}
+
 /// How long the removal on this device that a cloud deletion asked for
 /// waits before it is looked at again, or `None` when it goes on now.
 /// It waits while the deletion is younger than the quiet, and while
@@ -7455,29 +7503,6 @@ fn removal_must_not_go_on(
 /// the latest of the time of the change, the time this run took it
 /// from the feed, and the time the profile last started to sync. The
 /// time of the change alone can be older than the wait when it arrives.
-/// Whether the deletion of a synced file may still wait for a transfer
-/// of its size, which can be the same file under a new name. The wait
-/// counts from the later of two moments: the deletion was queued, or
-/// this run started to sync.
-fn rename_half_can_wait(
-    env: &ExecutionEnv<'_>,
-    intent: &DurableIntentRecord,
-    now: SystemTime,
-) -> bool {
-    now.duration_since(intent.enqueued_at.max(env.syncing_since))
-        .unwrap_or_default()
-        < Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS)
-}
-
-/// The wait of a deletion for a transfer of its size. It ends by
-/// itself, so it counts as no try and no wait.
-fn rename_half_hold() -> PlanOutcome {
-    PlanOutcome::Hold {
-        delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
-        reason: constants::engine::RENAME_HALF_WAIT_REASON,
-    }
-}
-
 fn cloud_removal_wait(
     env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
@@ -10046,6 +10071,43 @@ mod tests {
 
         // The longest wait is over: the deletion goes.
         assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none());
+        assert!(!fixture.cloud_root.join("old.txt").exists());
+    }
+
+    #[test]
+    fn a_waiting_deletion_is_planned_again_after_as_long_as_it_waited_within_bounds() {
+        let secs = Duration::from_secs;
+        let first = constants::engine::MOVE_SETTLE_DELAY_SECONDS;
+        let longest = constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS;
+        let end = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS;
+        let between = (first + longest) / 2;
+
+        assert_eq!(rename_half_delay(Duration::ZERO), secs(first));
+        assert_eq!(rename_half_delay(secs(between)), secs(between));
+        assert_eq!(rename_half_delay(secs(longest)), secs(longest));
+        assert_eq!(rename_half_delay(secs(end / 2)), secs(longest));
+        // The last delay ends with the wait, not after it.
+        let last = secs(end - longest / 2);
+        assert_eq!(rename_half_delay(last), secs(end) - last);
+    }
+
+    #[test]
+    fn a_deletion_that_waits_its_whole_wait_is_planned_a_few_times_and_goes_at_its_end() {
+        let mut fixture = Fixture::new();
+        let old = deletion_with_an_upload_in_the_queue(&mut fixture, b"SYNCED");
+        let end = timestamp_ms(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000);
+
+        // Each planning takes a lease and a planner place, so a wait of
+        // minutes is planned a dozen times or so, not each settle window.
+        let mut at = timestamp_ms(0);
+        let mut holds = 0;
+        while let Some(waiting) = plan_deletion_at(&mut fixture, &old, at) {
+            holds += 1;
+            assert!(holds <= 16, "the deletion was planned {holds} times");
+            at = waiting.available_at;
+        }
+
+        assert_eq!(at, end, "the deletion goes at the end of its wait");
         assert!(!fixture.cloud_root.join("old.txt").exists());
     }
 

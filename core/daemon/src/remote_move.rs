@@ -717,8 +717,8 @@ fn is_a_file(path: &Path) -> bool {
 /// The folder half of [`holds_what_the_index_describes`], for a caller
 /// that has read `rows`, the first index rows under `rows_at`.
 ///
-/// The first row is looked at before anything else: a folder that is
-/// not the one fails there, with one `stat`.
+/// The first row is looked at before anything else: a folder that does
+/// not hold its file fails there, with one `stat`.
 fn folder_holds_the_rows(
     state_db: &DurableStateDb,
     candidate: &Path,

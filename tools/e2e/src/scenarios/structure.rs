@@ -1196,12 +1196,13 @@ fn files_moved_behind_a_slow_upload_are_moves(ctx: &mut Ctx) -> Result<(), Failu
             home.local.join("archive").join(name),
         )?;
     }
-    std::thread::sleep(Duration::from_secs(20));
-    ensure!(
-        places_are_held(),
-        "a large upload ended before the deletions of the old names could wait longer than \
-         nine seconds, so this run proves nothing. Run the scenario again"
-    );
+    wait::hold_for(
+        Duration::from_secs(20),
+        "every place for an upload is held while the deletions of the old names wait longer \
+         than nine seconds; a large upload that ended makes this run prove nothing, so run the \
+         scenario again",
+        places_are_held,
+    )?;
 
     cli.config_set("resourceLimits", FAST)?;
     for name in &footage {
