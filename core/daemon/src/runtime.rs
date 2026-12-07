@@ -1505,8 +1505,9 @@ impl DaemonRuntime {
                     self.walks_with_holder_pass.insert(folder);
                 }
             }
-            for folder in std::mem::take(&mut report.remote_poll.spellings_left_to_a_walk) {
-                self.spelling_waits.left_to_a_walk(folder, now);
+            for (folder, landed) in std::mem::take(&mut report.remote_poll.spellings_left_to_a_walk)
+            {
+                self.spelling_waits.left_to_a_walk(&folder, landed, now);
             }
             if let Some((folder, holder_pass)) = report.remote_poll.walk_under_way_again.take() {
                 let earlier = self
@@ -1761,15 +1762,17 @@ impl DaemonRuntime {
                                 &[("folders", unreadable.len().to_string())],
                             );
                         }
+                        // A folder that the walk compared ends the waits
+                        // of its entries that it renamed or found with no
+                        // change of spelling.
+                        for verdict in walker.take_spelling_verdicts() {
+                            self.spelling_waits.take(verdict, now);
+                        }
                         // The walk renamed these on this device, for a
                         // name or a place that the cloud changed. The
                         // watcher reports each one as the old path
                         // leaving and the new one coming.
-                        for verdict in walker.take_spelling_verdicts() {
-                            self.spelling_waits.take(verdict, now);
-                        }
                         for (old_path, new_path) in walker.take_renamed() {
-                            self.spelling_waits.renamed(&old_path);
                             self.local_echoes.record_rename(&old_path, &new_path, now);
                             report.moves += 1;
                         }

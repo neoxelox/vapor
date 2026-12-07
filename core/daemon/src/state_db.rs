@@ -6191,11 +6191,12 @@ mod tests {
     }
 
     #[test]
-    fn a_deletion_that_waits_for_the_cloud_a_transfer_of_its_size_or_a_walk_is_not_blocked() {
+    fn a_row_that_waits_for_the_cloud_a_transfer_a_walk_or_new_capitals_is_not_blocked() {
         for reason in [
             constants::engine::CLOUD_REMOVAL_WAIT_REASON,
             constants::engine::RENAME_HALF_WAIT_REASON,
             constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
+            constants::engine::SPELLING_WAIT_REASON,
         ] {
             let temp_dir = TempDir::new().expect("temp dir");
             let mut database =
@@ -6211,8 +6212,9 @@ mod tests {
             assert_eq!(database.blocked_depth().expect("blocked"), 1);
 
             // The next look finds a wait that has its own end: the cloud
-            // still removes, or a transfer of the same size waits. It is
-            // no further try.
+            // still removes, a transfer of the same size or a walk runs,
+            // or the folder waits for the capitals of the cloud. It is no
+            // further try.
             let due = failed_at + 100 * 3_600_000;
             let leased = database
                 .lease_next_ready(timestamp_ms(due))

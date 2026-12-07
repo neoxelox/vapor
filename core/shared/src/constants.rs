@@ -1507,8 +1507,10 @@ pub mod engine {
         "waits for the scan of the folders, which can find this file under a new name";
     /// The stored reason of work under a folder that the cloud gave
     /// other capitals, while the rename of the folder on this device
-    /// waits for other work under it. The hold ends with the rename, or
-    /// with the walk that finds no change of spelling. It counts no try.
+    /// waits for other work under it. The planner holds such work, and
+    /// the upload gate holds work that was planned before. The hold ends
+    /// with the walk that renames the folder or finds no change of
+    /// spelling, or 5 minutes after that walk was due. It counts no try.
     pub const SPELLING_WAIT_REASON: &str =
         "waits for its folder to take the capitals that the cloud gave it";
     /// How many cloud sizes of queued downloads the daemon keeps in

@@ -79,9 +79,10 @@ pub struct RemotePollReport {
     pub walk_under_way_again: Option<(PathBuf, bool)>,
     /// The folders that got other capitals in the cloud and whose rename
     /// on this device this poll left to a walk, by their path on this
-    /// device. The work under each waits from now, and not only from
-    /// the walk that compares it.
-    pub spellings_left_to_a_walk: Vec<PathBuf>,
+    /// device, each with the order ticket of the landing of its page.
+    /// The work under each waits from now, and not only from the walk
+    /// that compares it.
+    pub spellings_left_to_a_walk: Vec<(PathBuf, u64)>,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -871,6 +872,13 @@ impl RemotePoller {
                     std::mem::take(&mut page.changes).into();
                 // Where this page renamed an entry on this device.
                 let mut renamed_to: Vec<PathBuf> = Vec::new();
+                // A page with no ticket of its own takes one now, later
+                // than its landing: fewer listings count as newer than
+                // the page.
+                let landed = match self.page_landed.swap(0, Ordering::SeqCst) {
+                    0 => order_ticket(),
+                    ticket => ticket,
+                };
                 while let Some(change) = changes.pop_front() {
                     let change = &change;
                     if let RemoteChangeKind::Moved { from, entry_kind } = &change.kind {
@@ -903,8 +911,15 @@ impl RemotePoller {
                         // place. A move that is not settled here is
                         // worked as the changes it stands for.
                         let renamed_before = report.renamed_on_device;
-                        let unsettled =
-                            settle_move(state_db, env, change, from, *entry_kind, now, report)?;
+                        let unsettled = settle_move(
+                            state_db,
+                            env,
+                            change,
+                            from,
+                            *entry_kind,
+                            (now, landed),
+                            report,
+                        )?;
                         if report.renamed_on_device > renamed_before {
                             renamed_to.push(change.path.to_local(local_root));
                         }
@@ -1129,13 +1144,6 @@ impl RemotePoller {
                         }
                     }
                 }
-                // A page with no ticket of its own takes one now, later
-                // than its landing: fewer listings count as newer than
-                // the page.
-                let landed = match self.page_landed.swap(0, Ordering::SeqCst) {
-                    0 => order_ticket(),
-                    ticket => ticket,
-                };
                 for (folder, event_time, holder_pass) in folders_to_walk(
                     state_db,
                     env.running_walk,
@@ -1363,7 +1371,7 @@ fn settle_move(
     change: &RemoteChange,
     from: &vapor_providers::RemotePath,
     entry_kind: RemoteEntryKind,
-    now: SystemTime,
+    (now, landed): (SystemTime, u64),
     report: &mut RemotePollReport,
 ) -> Result<Vec<RemoteChange>, StateDbError> {
     let Some(local_root) = env.local_root else {
@@ -1482,7 +1490,9 @@ fn settle_move(
                     &fields,
                 );
                 if only_the_capitals_changed(&from_local, &to_local) {
-                    report.spellings_left_to_a_walk.push(from_local.clone());
+                    report
+                        .spellings_left_to_a_walk
+                        .push((from_local.clone(), landed));
                 }
             } else {
                 logging::info(

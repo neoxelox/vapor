@@ -135,6 +135,8 @@ struct CloudFolder {
     /// The cloud folder holds two names that differ in case only as
     /// one name (`LeftOut::folds_names`).
     left_out_folds_names: bool,
+    /// The order ticket of the moment the listing was asked for.
+    listed: u64,
 }
 
 /// A remote listing that was asked for and is not compared yet: its
@@ -1311,6 +1313,7 @@ impl ReconcileWalker {
             let PendingEnumeration {
                 directory,
                 requested_at,
+                requested_ticket,
                 ..
             } = self
                 .pending_enumerations
@@ -1375,6 +1378,7 @@ impl ReconcileWalker {
                     entries: listing.entries,
                     left_out_folds_names: left_out.folds_names,
                     left_out: left_out.names,
+                    listed: requested_ticket,
                 },
                 requested_at,
                 now,
@@ -1608,6 +1612,7 @@ impl ReconcileWalker {
             entries: remote_entries,
             left_out: left_out_in_the_cloud,
             left_out_folds_names,
+            listed: listing_ticket,
         } = cloud;
         let mut pairs: BTreeMap<String, EntryPair> = BTreeMap::new();
         // Names that an ignore rule kept out of this comparison.
@@ -1968,10 +1973,24 @@ impl ReconcileWalker {
         listed.extend(
             self.settle_spellings(sync_mode, state_db, directory, &mut pairs, &mut batch, now)?,
         );
+        // The holder pass compares one name, and a second look the held
+        // names: the records of the other entries of the folder stay.
+        let compared = match (&held_here, self.pass_in(directory)) {
+            (Some(held), _) => crate::spelling_waits::Compared::Names(
+                held.iter()
+                    .map(|name| crate::name_collision::fold(name))
+                    .collect(),
+            ),
+            (None, Some(folded)) => {
+                crate::spelling_waits::Compared::Names(BTreeSet::from([folded.to_string()]))
+            }
+            (None, None) => crate::spelling_waits::Compared::Every,
+        };
         self.spelling_verdicts
             .push(crate::spelling_waits::SpellingVerdict {
                 directory: directory.to_path_buf(),
-                whole: held_here.is_none(),
+                compared,
+                listed: listing_ticket,
                 waits: std::mem::take(&mut self.spelling_waits_here),
             });
         if held_here.is_none() {
@@ -6009,6 +6028,7 @@ mod tests {
                         entries: Vec::new(),
                         left_out: vec!["docs".to_string()],
                         left_out_folds_names: true,
+                        listed: 0,
                     },
                     ts(0),
                     ts(0),
@@ -6197,6 +6217,44 @@ mod tests {
     }
 
     #[test]
+    fn the_holder_pass_says_that_it_compared_its_one_name_only() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        folder_with_a_cloud_file(&fixture, "Moved");
+        folder_with_a_cloud_file(&fixture, "other");
+        let moved = root.join("Moved");
+        let mut walker = ReconcileWalker::new(&root, &moved, None)
+            .with_volumes(fixture.volumes())
+            .with_holder_pass();
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+
+        // The pass in the folder above compares the folded name of the
+        // folder, and no other entry there; the folder is compared in
+        // whole.
+        let verdicts = walker.take_spelling_verdicts();
+        let compared_in = |directory: &Path| {
+            &verdicts
+                .iter()
+                .find(|verdict| verdict.directory == directory)
+                .expect("a verdict")
+                .compared
+        };
+        assert!(
+            matches!(
+                compared_in(&root),
+                crate::spelling_waits::Compared::Names(names)
+                    if names == &BTreeSet::from(["moved".to_string()])
+            ),
+            "{:?}",
+            compared_in(&root)
+        );
+        assert!(matches!(
+            compared_in(&moved),
+            crate::spelling_waits::Compared::Every
+        ));
+    }
+
+    #[test]
     fn a_spelling_of_both_sides_waits_for_work_that_runs_under_the_spelling_of_the_rows() {
         let mut fixture = Fixture::with_cloud_names(CaseSensitivity::Insensitive);
         if !crate::name_collision::folds_case_at(&fixture.local_root) {
@@ -6269,9 +6327,23 @@ mod tests {
             vec![(local.clone(), PendingIntentKind::ReconcileSubtree)]
         );
 
-        // The upload ended, and the walk that waited is due. The rows
-        // move to the cloud's spelling, and the spelling of this device
-        // goes to the cloud.
+        // The upload ended and wrote its row under the spelling of the
+        // rows, and the walk that waited is due. The rows, that one
+        // too, move to the cloud's spelling, and the spelling of this
+        // device goes to the cloud.
+        std::fs::write(cloud.join("Docs/a.txt"), b"new").expect("the upload landed");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local.join("docs/a.txt"),
+                "hash-new",
+                3,
+                None,
+                Some(ts(0)),
+                "op",
+                ts(0),
+            )
+            .expect("the row of the upload");
         assert!(
             fixture
                 .state_db
@@ -6286,7 +6358,13 @@ mod tests {
         assert_eq!(walk.kind, PendingIntentKind::ReconcileSubtree);
         fixture.run_walk(SyncMode::TwoWay);
         assert!(fixture.state_db.complete_leased(walk.id).expect("complete"));
-        assert!(has_row(&fixture, "Docs/kept.txt") && !has_row(&fixture, "docs/kept.txt"));
+        for name in ["kept.txt", "a.txt"] {
+            assert!(
+                has_row(&fixture, &format!("Docs/{name}"))
+                    && !has_row(&fixture, &format!("docs/{name}")),
+                "{name}"
+            );
+        }
         assert!(
             queued(&fixture).contains(&(local.join("Docs"), PendingIntentKind::Delete)),
             "the spelling of this device goes to the cloud: {:?}",

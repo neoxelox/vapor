@@ -4388,20 +4388,20 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
     // folder at its time: the held work does not make it wait again.
     landed.release();
     tick_with_workers_until(&mut device, &waker, |device| device.has_row("docs/big.bin"));
-    let due_ms = device.now_ms
-        + u64::try_from(waits(&device).expect("the rename waits").as_millis()).expect("ms");
+    let due = device
+        .runtime()
+        .spelling_waits
+        .due_of(&docs)
+        .expect("the rename waits");
     tick_with_workers_until(&mut device, &waker, |device| {
+        // A second wait of the walk would give the record a later time.
+        let now_due = device.runtime().spelling_waits.due_of(&docs);
+        assert!(
+            now_due.is_none() || now_due == Some(due),
+            "the walk waited again"
+        );
         names_in(&device.watch_root) == vec!["Docs"]
     });
-    // The walk takes a few ticks to read its listings from the workers.
-    // A second wait would move the rename by the shortest wait at least.
-    let second_wait_ms =
-        u64::try_from(crate::reconcile_walk::SPELLING_WAIT_SHORTEST.as_millis()).expect("ms");
-    assert!(
-        device.now_ms < due_ms + second_wait_ms,
-        "the rename came at {} ms, the walk was due at {due_ms} ms",
-        device.now_ms
-    );
 
     // The work that waited goes to the folder under its new name. The
     // saved file goes nowhere and never comes down, the removed file
