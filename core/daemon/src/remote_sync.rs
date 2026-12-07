@@ -209,7 +209,8 @@ pub struct RemotePoller {
 /// starts and one when a poll answers again; the polls between are at
 /// debug level. A cloud that cannot be reached now (no route, a rate
 /// limit, a server error) is no warning. A cause that the user must act
-/// on is one, once in a run, also when it comes after the start.
+/// on, a refusal or a proxy that asks for a sign-in, is one, once in a
+/// run, also when it comes after the start.
 #[derive(Debug, Default)]
 struct PollFailures {
     /// When the first poll of the run failed, and how many failed.
@@ -219,14 +220,10 @@ struct PollFailures {
 }
 
 impl PollFailures {
-    /// A poll that failed with `kind` at `at`: the level of its line,
-    /// and how many polls of the run failed.
-    fn failed(&mut self, kind: vapor_shared::ProviderErrorKind, at: Instant) -> (LogLevel, u64) {
-        let for_now = matches!(
-            kind,
-            vapor_shared::ProviderErrorKind::Transient
-                | vapor_shared::ProviderErrorKind::RateLimited { .. }
-        );
+    /// A poll that failed at `at`, `for_now` when its cause passes on
+    /// its own ([`ProviderError::passes`]): the level of its line, and
+    /// how many polls of the run failed.
+    fn failed(&mut self, for_now: bool, at: Instant) -> (LogLevel, u64) {
         let (_, count) = self.run.get_or_insert((at, 0));
         *count += 1;
         let level = if !for_now && !self.warned {
@@ -654,7 +651,7 @@ impl RemotePoller {
             Ok(Err(error)) => {
                 self.last_poll_failed = true;
                 self.end_wait_without_cursor();
-                let (level, count) = self.failures.failed(error.kind, landed);
+                let (level, count) = self.failures.failed(error.passes(), landed);
                 logging::log(
                     level,
                     "Remote changes poll failed; will retry on the next cadence",
@@ -2572,22 +2569,32 @@ mod tests {
 
         // The levels of the lines of a run: one line, and no warning
         // for a cloud that is away.
+        let away_now = ProviderError::transient("Drive API unreachable").passes();
         let mut run = PollFailures::default();
-        let levels: Vec<LogLevel> = (0..60)
-            .map(|_| run.failed(Kind::Transient, started).0)
-            .collect();
+        let levels: Vec<LogLevel> = (0..60).map(|_| run.failed(away_now, started).0).collect();
         assert_eq!(levels[0], LogLevel::Info);
         assert!(levels[1..].iter().all(|level| *level == LogLevel::Debug));
         run.answered(started);
         // A cause to act on is a warning once, also after the start.
+        let slowed = ProviderError::new(Kind::RateLimited { retry_after: None }, "slow down");
+        let refused = ProviderError::new(Kind::Permanent, "Drive denied the operation (403)");
+        assert_eq!(run.failed(slowed.passes(), started), (LogLevel::Info, 1));
         assert_eq!(
-            run.failed(Kind::RateLimited { retry_after: None }, started),
-            (LogLevel::Info, 1)
+            run.failed(refused.passes(), started),
+            (LogLevel::Warning, 2)
         );
-        assert_eq!(run.failed(Kind::Permanent, started), (LogLevel::Warning, 2));
-        assert_eq!(run.failed(Kind::Permanent, started), (LogLevel::Debug, 3));
+        assert_eq!(run.failed(refused.passes(), started), (LogLevel::Debug, 3));
         run.answered(started);
-        assert_eq!(run.failed(Kind::Permanent, started), (LogLevel::Warning, 1));
+        assert_eq!(
+            run.failed(refused.passes(), started),
+            (LogLevel::Warning, 1)
+        );
+        run.answered(started);
+        // So is a cause that stays with a kind that is tried again: a
+        // proxy that asks for a sign-in.
+        let proxy = ProviderError::transient("Drive API unreachable: ProxyUnauthorized").lasting();
+        assert_eq!(run.failed(proxy.passes(), started), (LogLevel::Warning, 1));
+        assert_eq!(run.failed(proxy.passes(), started), (LogLevel::Debug, 2));
 
         // A poll that answers ends the run of the poller.
         let mut report = RemotePollReport::default();
@@ -2596,6 +2603,20 @@ mod tests {
             .unwrap_poll(away(), fixture.clock.now(), &mut report);
         fixture.poll(ts(10));
         assert!(fixture.poller.failures.run.is_none());
+
+        // The poller judges a failure by its cause, not by its kind.
+        fixture
+            .poller
+            .unwrap_poll(away(), fixture.clock.now(), &mut report);
+        assert!(!fixture.poller.failures.warned, "a cloud that is away");
+        let proxy = ProviderError::transient("Drive API unreachable: ProxyUnauthorized").lasting();
+        fixture
+            .poller
+            .unwrap_poll(Ok(Err(proxy)), fixture.clock.now(), &mut report);
+        assert!(
+            fixture.poller.failures.warned,
+            "a proxy that asks for a sign-in"
+        );
     }
 
     #[test]

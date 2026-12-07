@@ -990,3 +990,9 @@ is not counted as open work (`README.md`).
       or to look at the old path before it sends a move. Found by the
       review of the pull request that walks the folder that the cloud
       names, 2026-12-07.
+- [ ] E-158 A cause that stays, and that only the read of the changes
+      meets (the cloud folder answers, the changes call is refused),
+      shows nothing in `vapor status`; the log has one WARNING. The
+      status reason could name it. Found by the work on the pull
+      request that shows a lasting cloud cause as an error,
+      2026-12-07.

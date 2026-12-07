@@ -3828,13 +3828,7 @@ impl DaemonRuntime {
         let outcome = self.note_the_made_cloud_folder(outcome, answer, now);
         self.cloud_root_seen_missing = matches!(outcome, CloudRootOutcome::Missing);
         let was_away = self.cloud_root_away;
-        self.cloud_root_error = match &outcome {
-            CloudRootOutcome::Unreachable(message)
-            | CloudRootOutcome::Away(message)
-            | CloudRootOutcome::StoreUnavailable(message) => Some(message.clone()),
-            _ => None,
-        };
-        self.cloud_root_away = matches!(outcome, CloudRootOutcome::Away(_));
+        self.note_the_probe_of_a_root_not_ready(&outcome);
         self.note_store_answer(&outcome);
         // A probe that read the root got through with the sign-in. The
         // run state is derived again, because a hold of the root that
@@ -4351,7 +4345,10 @@ impl DaemonRuntime {
     /// reason names the cause of the latest check, and the next check
     /// that gets through takes either back. A hold or a sign-in that
     /// the check finds sets its own state.
-    fn note_the_check_of_a_ready_root(&mut self, outcome: &CloudRootOutcome) {
+    ///
+    /// Returns whether this check wrote the WARNING of a lasting cause
+    /// ([`Self::note_the_cloud_cause`]).
+    fn note_the_check_of_a_ready_root(&mut self, outcome: &CloudRootOutcome) -> bool {
         let (failure, away) = match outcome {
             CloudRootOutcome::Away(message)
             | CloudRootOutcome::TryFailed {
@@ -4366,17 +4363,68 @@ impl DaemonRuntime {
             _ => {
                 self.cloud_root_error = None;
                 self.cloud_root_away = false;
-                return;
+                return false;
             }
         };
+        let (changed, warned) = self.note_the_cloud_cause(
+            failure,
+            away,
+            "The cloud folder cannot be checked for a cause that stays; sync goes on",
+        );
+        if changed && self.app.snapshot().run_state != RunState::Paused {
+            self.restore_run_state_after_root_recovery("the cloud answers again");
+        }
+        warned
+    }
+
+    /// Keeps what a probe of a cloud root that is not ready yet said.
+    /// Returns whether it wrote the WARNING of a lasting cause
+    /// ([`Self::note_the_cloud_cause`]).
+    fn note_the_probe_of_a_root_not_ready(&mut self, outcome: &CloudRootOutcome) -> bool {
+        let failure = match outcome {
+            CloudRootOutcome::Unreachable(message)
+            | CloudRootOutcome::Away(message)
+            | CloudRootOutcome::StoreUnavailable(message) => Some(message),
+            _ => None,
+        };
+        self.note_the_cloud_cause(
+            failure,
+            matches!(outcome, CloudRootOutcome::Away(_)),
+            "The cloud folder cannot be checked for a cause that stays; \
+             nothing syncs until it answers",
+        )
+        .1
+    }
+
+    /// Keeps the cause of the latest failed look at the cloud root, and
+    /// whether the cloud is away for now. A lasting cause that the look
+    /// before did not name writes `line` once, at WARNING, so the log
+    /// says what the user must act on; the same cause at the next look
+    /// writes nothing. Returns whether the cause changed, and whether
+    /// the line was written.
+    fn note_the_cloud_cause(
+        &mut self,
+        failure: Option<&String>,
+        away: bool,
+        line: &str,
+    ) -> (bool, bool) {
         if (failure, away) == (self.cloud_root_error.as_ref(), self.cloud_root_away) {
-            return;
+            return (false, false);
+        }
+        let lasting = failure.filter(|_| !away);
+        if let Some(cause) = lasting {
+            logging::warning(
+                line,
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("cloud_root", self.sync_scope.cloud_root.clone()),
+                    ("error", cause.clone()),
+                ],
+            );
         }
         self.cloud_root_away = away;
         self.cloud_root_error = failure.cloned();
-        if self.app.snapshot().run_state != RunState::Paused {
-            self.restore_run_state_after_root_recovery("the cloud answers again");
-        }
+        (true, lasting.is_some())
     }
 
     /// A local root or a root marker that cannot be read.
@@ -11450,6 +11498,58 @@ mod tests {
                 fixture.runtime.app().snapshot().reason
             );
         }
+
+        // The log names a lasting cause of the start once, not at each
+        // probe. Another cause, or the same one after a cloud that was
+        // away, is named again.
+        const REFUSED: &str = "Drive API unreachable: Provided proxy credentials are incorrect";
+        const LOCKED: &str = "the sign-in of profile 'default' cannot be read now";
+        let mut fixture = BidirectionalFixture::new();
+        let mut warned = |outcome: CloudRootOutcome| {
+            fixture.runtime.note_the_probe_of_a_root_not_ready(&outcome)
+        };
+        let refused = || CloudRootOutcome::Unreachable(REFUSED.to_string());
+        assert!(warned(refused()), "the first probe that meets the cause");
+        assert!(!warned(refused()), "the next probe");
+        assert!(!warned(refused()), "and the one after");
+        assert!(!warned(CloudRootOutcome::Away(
+            "Drive API unreachable: Proxy Failed to connect".to_string()
+        )));
+        assert!(warned(refused()), "the cause after a cloud that was away");
+        assert!(warned(CloudRootOutcome::StoreUnavailable(
+            LOCKED.to_string()
+        )));
+        assert!(!warned(CloudRootOutcome::Ready { adopted: None }));
+    }
+
+    /// A ready root whose check meets a lasting cause writes one WARNING
+    /// for that cause: none at the next check with the same cause, one
+    /// for another cause, none for a cloud that is away, and one for a
+    /// cause that comes back after a check that got through.
+    #[test]
+    fn a_lasting_cause_of_a_ready_root_is_one_warning_for_each_cause() {
+        const REFUSED: &str = "Drive API unreachable: Provided proxy credentials are incorrect";
+        const DENIED: &str = "Drive denied the operation (403): insufficientFilePermissions";
+        let mut fixture = BidirectionalFixture::new();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                == RunState::Running)
+        );
+        let mut warned =
+            |outcome: CloudRootOutcome| fixture.runtime.note_the_check_of_a_ready_root(&outcome);
+        let lasting = |cause: &str| CloudRootOutcome::Unreachable(cause.to_string());
+        assert!(warned(lasting(REFUSED)), "the first lasting cause");
+        assert!(
+            !warned(lasting(REFUSED)),
+            "the same cause at the next check"
+        );
+        assert!(warned(lasting(DENIED)), "another lasting cause");
+        assert!(!warned(CloudRootOutcome::Away(
+            "Drive API unreachable: Proxy Failed to connect".to_string()
+        )));
+        assert!(!warned(CloudRootOutcome::Ready { adopted: None }));
+        assert!(warned(lasting(DENIED)), "a cause that comes back");
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
     }
 
     /// After a transfer found the cloud root gone, each try of the
