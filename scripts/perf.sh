@@ -35,6 +35,10 @@
 #                                         and the sign-in of the account from
 #                                         the environment or from .env, and
 #                                         never runs in CI
+#   ./scripts/perf.sh --no-skip           a host that cannot run the soak
+#                                         cell or the latency suite fails
+#                                         the gate (exit 3) in place of a
+#                                         skip; the release gate passes it
 #
 # The budgets and the runs they came from are in
 # tools/soak/src/perf/budgets.json. The fuzz leg of the gate is a job of
@@ -64,6 +68,7 @@ rounds="1"
 only=""
 supervisor=0
 provider="filesystem"
+no_skip=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --budgets) needs_value "$@"; budgets="$2"; shift 2 ;;
@@ -71,6 +76,7 @@ while [[ $# -gt 0 ]]; do
     --only) needs_value "$@"; only="$2"; shift 2 ;;
     --supervisor) supervisor=1; shift ;;
     --provider) needs_value "$@"; provider="$2"; shift 2 ;;
+    --no-skip) no_skip=1; shift ;;
     *) echo "[perf] unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -144,8 +150,14 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
     # driver's exit 3, turned into a clean exit by the wrapper) leaves no
     # report behind; the gate then reports the skip and exits clean, so a
     # platform whose daemon has not shipped yet does not block a release.
+    # With --no-skip the wrapper keeps exit 3, and this script stops.
+    soak_skip=()
+    if [[ "$no_skip" -eq 1 ]]; then
+      soak_skip=(--no-skip)
+    fi
     "$ROOT_DIR/scripts/soak.sh" --duration "$DURATION" --seed "$SEED" --release \
-      --mode two-way --load steady --faults crash --throttle walk
+      --mode two-way --load steady --faults crash --throttle walk \
+      ${soak_skip[@]+"${soak_skip[@]}"}
 
     if [[ ! -f "$report" ]]; then
       echo "[perf] skipped: this host cannot run the soak cell, so there is no report to check"
@@ -230,8 +242,11 @@ fi
 perf_status=0
 "$PERF_BIN" --repo-root "$ROOT_DIR" perf "${perf_args[@]}" || perf_status=$?
 # Exit 3 names a need of the host that the suite cannot do without (no
-# native watcher, no Unix signals): a skip, the way the soak cell skips.
-if [[ "$perf_status" -eq 3 ]]; then
+# native watcher, no Unix signals): a skip, the way the soak cell skips,
+# and with --no-skip a failure.
+if [[ "$perf_status" -eq 3 && "$no_skip" -eq 1 ]]; then
+  echo "[perf] FAIL: this host cannot run the latency suite (reasons above), and --no-skip makes that a failure" >&2
+elif [[ "$perf_status" -eq 3 ]]; then
   echo "[perf] skipped: this host cannot run the latency suite (reasons above)"
   perf_status=0
 fi

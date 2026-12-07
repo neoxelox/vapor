@@ -378,10 +378,10 @@ folder through the provider crate, as the e2e harness does.
   changes. The proxy carries TLS tunnels (`CONNECT`) to the hosts of
   the Google APIs and nothing else, so it sees no request and no
   token. A cut closes every open tunnel and refuses new ones for 60 to
-  300 s, while the other device goes on. The first phase of churn
-  always has a cut. A later phase has one only when the cut before it
-  was judged and the run has room for a whole cut and the ten minutes
-  after it. A daemon that runs through a cut keeps `running`, and its
+  300 s, while the other device goes on. A cut needs room in the run
+  for its longest hold and the ten minutes after it. The first phase
+  of churn with that room has a cut. A later phase has one only when
+  the cut before it was judged. A daemon that runs through a cut keeps `running`, and its
   reason says that the cloud cannot be reached now. A daemon that a
   crash restarts during a cut says `starting`, with that reason, until
   a check of its cloud folder gets through, once a minute. A cloud that
@@ -396,14 +396,16 @@ folder through the provider crate, as the e2e harness does.
   outcome (`unreachable` or the status), and holds no token and no
   URL. For each cut, the driver counts the attempts and the failed
   attempts during the cut and in each of the ten minutes after it
-  (`drive.network_cuts` in the report). A cut with no failed attempt
-  is a `network-cut-unseen` violation: the cut did not reach the
-  daemon, so nothing was measured. In the tenth minute after the
+  (`drive.network_cuts` in the report). A cut with no attempt that
+  got no answer is a `network-cut-unseen` violation: the cut did not
+  reach the daemon, so nothing was measured. A rate limit or a server
+  error is an answer. In the tenth minute after the
   route came back, fewer than 5% of the attempts may fail, or the run
   has a `failed-attempts` violation. `slo.failed_attempts_recovered`
   is true when every judged cut passed, and empty in a run with no
   judged cut. A run that ends less than ten minutes after a cut notes
-  that the cut was not judged.
+  that the cut was not judged. A run with `network-cut` that judged no
+  cut has a `network-cut-unjudged` violation: SLO-4 has no verdict.
 
 The oracle reads the cloud folder after each phase with requests of
 its own, one for each folder, and with none of the rules of the
@@ -512,5 +514,9 @@ the driver checks the needs the cell cannot do without (the daemon's
 native watcher, Unix signals for the crash and freeze faults, a disk
 image for the disk-full fault or a root on one) and exits with code 3 naming each
 unmet one; `./scripts/soak.sh` reports the skip and exits clean, the
-way the e2e harness skips a scenario by name. Exit 1 is a run that
-found something, exit 2 a bad invocation or a provisioning failure.
+way the e2e harness skips a scenario by name. With `--no-skip`, an
+argument of the wrapper alone, the skip is a failure and the wrapper
+exits 3. The release gate passes it to its Google Drive cell and to
+`./scripts/perf.sh`, so a leg that did not run fails the gate. Exit 1
+is a run that found something, exit 2 a bad invocation or a
+provisioning failure.

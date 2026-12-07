@@ -196,6 +196,12 @@ and 7.5 to 9 for `build (macos-latest)`.
   `core/*` is verified on every supported OS.
 - Xcode and Swift: `latest-stable` (macOS job only).
 - Rust: `stable` (every job).
+- Temporary folders: on Windows the Tier 1 step of `test.yml` sets
+  `TEMP` and `TMP` to `RUNNER_TEMP`, on the drive of the workspace. A
+  test that opens a state database in a temporary folder costs 0.25 to
+  0.5 s on the system drive of the runner, against about 0.01 s on
+  Ubuntu, and Tier 1 has a budget of 300 s. The other steps and
+  systems keep the default.
 
 ## Pinned CI action versions
 

@@ -29,8 +29,8 @@ use crate::model::{Expected, Model, SyncMode, Violation, directories_of};
 use crate::proxy::CutProxy;
 use crate::reaper::Reaped;
 use crate::report::{
-    DriveRecord, FaultRecord, NetworkCutRecord, PhaseRecord, PhaseRequests, Report, RunState,
-    SloChecks, Status, StormRecord, StormSummary, unix_now, write_text,
+    Attempts, DriveRecord, FaultRecord, NetworkCutRecord, PhaseRecord, PhaseRequests, Report,
+    RunState, SloChecks, Status, StormRecord, StormSummary, unix_now, write_text,
 };
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
@@ -960,11 +960,16 @@ impl Driver {
             .filter(|cut| cut.record.recovered.is_none())
             .map(|cut| cut.record.phase)
             .collect();
-        for phase in unjudged {
+        for phase in &unjudged {
             self.note(format!(
                 "network-cut: the run ended before minute {RECOVERY_MINUTES} after the cut of \
                  phase {phase}; SLO-4 is not judged for that cut"
             ));
+        }
+        if let Some(violation) =
+            no_cut_judged(self.proxy.is_some(), self.cuts.len(), unjudged.len())
+        {
+            self.violations.push(violation);
         }
         Ok(())
     }
@@ -2325,28 +2330,16 @@ impl Driver {
         Ok(())
     }
 
-    /// Whether this phase cuts the route of the daemon. The first phase
-    /// of churn always does, so that every run has a cut. A later phase
-    /// does at the chance of a phase fault, when the minutes that SLO-4
-    /// gives the last cut have passed and the run has room for a cut
-    /// and those minutes.
     fn cut_fires(&mut self, kind: PhaseKind) -> bool {
-        let Some(last) = self.cuts.last() else {
-            return matches!(
-                kind,
-                PhaseKind::LocalChurn | PhaseKind::CloudChurn | PhaseKind::BothChurn
-            );
-        };
-        let judged = last.record.recovered.is_some();
-        let room = self.cfg.duration.saturating_sub(self.started.elapsed())
-            >= Duration::from_secs(LONGEST_CUT_SECONDS + (RECOVERY_MINUTES + 1) * 60);
-        kind != PhaseKind::Seed && judged && room && self.rng.chance(35)
+        let left = self.cfg.duration.saturating_sub(self.started.elapsed());
+        let last_judged = self.cuts.last().map(|cut| cut.record.recovered.is_some());
+        a_cut_fires(kind, left, last_judged, || self.rng.chance(35))
     }
 
     /// Reads the attempts of the daemon around each cut whose time has
     /// come: those during a cut once it ended, and those of each minute
-    /// after it once the tenth has passed. A cut with no failed attempt
-    /// never reached the daemon, and a tenth minute with 5 % or more
+    /// after it once the tenth has passed. A cut with no attempt that
+    /// got no answer never reached the daemon, and a tenth minute with 5 % or more
     /// failed attempts misses SLO-4. Both are violations.
     fn judge_cuts(&mut self) -> Result<Vec<Violation>, Failure> {
         let log = self.home.daemon_log();
@@ -2359,18 +2352,7 @@ impl Driver {
             if cut.record.during.is_none() {
                 let during = crate::drive::daemon_attempts(&log, &[(cut.began_ms, ended)])?[0];
                 cut.record.during = Some(during);
-                if during.failed == 0 {
-                    violations.push(Violation {
-                        kind: "network-cut-unseen".to_string(),
-                        path: String::new(),
-                        detail: format!(
-                            "the route of the daemon was cut for {:.0}s and its log has no \
-                             failed request in that time ({} attempts): the cut did not reach \
-                             the daemon, or the daemon no longer logs a failed request",
-                            cut.record.seconds, during.attempts
-                        ),
-                    });
-                }
+                violations.extend(cut_unseen(cut.record.seconds, during));
             }
             let minute = 60_000;
             if cut.record.recovered.is_some() || now < ended + RECOVERY_MINUTES * minute {
@@ -2643,6 +2625,60 @@ fn explained_by_a_full_cloud(line: &str, spans: &[(u64, Option<u64>)]) -> bool {
             .any(|(from, to)| *from <= at && to.is_none_or(|to| at <= to))
 }
 
+/// Whether a phase of `kind` cuts the route of the daemon, with `left`
+/// of the run to go. `last_judged` says whether the last cut has its
+/// verdict, and is `None` before the first cut. A cut needs room for
+/// its longest hold and the minutes that SLO-4 gives it. The first
+/// phase of churn with that room cuts, so that a run long enough has a
+/// cut. A later phase cuts at `chance`, once the last cut is judged.
+fn a_cut_fires(
+    kind: PhaseKind,
+    left: Duration,
+    last_judged: Option<bool>,
+    chance: impl FnOnce() -> bool,
+) -> bool {
+    let room = left >= Duration::from_secs(LONGEST_CUT_SECONDS + (RECOVERY_MINUTES + 1) * 60);
+    match last_judged {
+        None => {
+            room && matches!(
+                kind,
+                PhaseKind::LocalChurn | PhaseKind::CloudChurn | PhaseKind::BothChurn
+            )
+        }
+        Some(judged) => kind != PhaseKind::Seed && judged && room && chance(),
+    }
+}
+
+/// A run whose plan cuts the route (`planned`) and that judged none of
+/// its cuts has no verdict for SLO-4. A later cut that the end of the
+/// run left unjudged is only a note: an earlier one gave the verdict.
+fn no_cut_judged(planned: bool, cuts: usize, unjudged: usize) -> Option<Violation> {
+    (planned && cuts == unjudged).then(|| Violation {
+        kind: "network-cut-unjudged".to_string(),
+        path: String::new(),
+        detail: format!(
+            "the plan cuts the route of the daemon, and the run judged no cut ({cuts} cut(s), \
+             none with its {RECOVERY_MINUTES} minutes after it): SLO-4 has no verdict"
+        ),
+    })
+}
+
+/// A cut of `seconds` that the daemon met has an attempt with no answer
+/// in it. A rate limit or a server error is an answer, so a cut that
+/// gave only those never reached the daemon.
+fn cut_unseen(seconds: f64, during: Attempts) -> Option<Violation> {
+    (during.unreachable == 0).then(|| Violation {
+        kind: "network-cut-unseen".to_string(),
+        path: String::new(),
+        detail: format!(
+            "the route of the daemon was cut for {seconds:.0}s and its log has no request \
+             with no answer in that time ({} attempts, {} failed with an answer): the cut did \
+             not reach the daemon, or the daemon no longer logs a failed request",
+            during.attempts, during.failed
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2717,5 +2753,61 @@ mod tests {
             ["a/one.txt", "a/b/c/three.txt", "d/e/five.txt", "g/six.txt"]
         );
         assert_eq!(cloud, ["a/b/two.txt", "d/four.txt", "f.txt"]);
+    }
+
+    #[test]
+    fn a_cut_fires_only_with_room_for_itself_and_its_verdict() {
+        let room = Duration::from_secs(LONGEST_CUT_SECONDS + (RECOVERY_MINUTES + 1) * 60);
+        let short = room - Duration::from_secs(1);
+        let never = || panic!("no chance is drawn");
+        assert!(a_cut_fires(PhaseKind::LocalChurn, room, None, never));
+        assert!(
+            !a_cut_fires(PhaseKind::LocalChurn, short, None, never),
+            "a first cut with no room for its verdict"
+        );
+        assert!(!a_cut_fires(PhaseKind::Seed, room, None, never));
+        assert!(!a_cut_fires(PhaseKind::Quiet, room, None, never));
+        assert!(
+            !a_cut_fires(PhaseKind::BothChurn, room, Some(false), never),
+            "the last cut waits for its verdict"
+        );
+        assert!(!a_cut_fires(PhaseKind::BothChurn, short, Some(true), never));
+        assert!(a_cut_fires(PhaseKind::Conflicts, room, Some(true), || true));
+        assert!(!a_cut_fires(PhaseKind::Conflicts, room, Some(true), || {
+            false
+        }));
+    }
+
+    #[test]
+    fn a_run_that_plans_a_cut_and_judges_none_has_no_verdict() {
+        let violation = no_cut_judged(true, 0, 0).expect("no cut fired");
+        assert_eq!(violation.kind, "network-cut-unjudged");
+        assert!(
+            no_cut_judged(true, 1, 1).is_some(),
+            "the one cut is unjudged"
+        );
+        assert!(
+            no_cut_judged(true, 2, 1).is_none(),
+            "an earlier cut gave the verdict"
+        );
+        assert!(no_cut_judged(false, 0, 0).is_none(), "the plan has no cut");
+    }
+
+    #[test]
+    fn a_cut_that_only_met_answers_did_not_reach_the_daemon() {
+        let answers_only = Attempts {
+            attempts: 12,
+            failed: 4,
+            unreachable: 0,
+        };
+        let violation = cut_unseen(90.0, answers_only).expect("429s are answers");
+        assert_eq!(violation.kind, "network-cut-unseen");
+        let met = Attempts {
+            attempts: 12,
+            failed: 4,
+            unreachable: 1,
+        };
+        assert!(cut_unseen(90.0, met).is_none());
+        assert!(cut_unseen(90.0, Attempts::default()).is_some());
     }
 }

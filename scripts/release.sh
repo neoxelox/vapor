@@ -54,17 +54,18 @@ done
 # Google Drive takes, the throttle inputs on a walk (the throttle-walk
 # fault moves them), seed 7. A violation or a busy account fails it.
 # The network-cut fault judges SLO-4: the rate of failed attempts of
-# the daemon after its route to Google Drive comes back.
+# the daemon after its route to Google Drive comes back. A leg that this
+# host cannot run fails the gate (--no-skip), here and in perf.
 step "soak --provider gdrive (30 minutes)"
 "$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 7 \
-  --mode two-way --load steady --throttle walk \
+  --mode two-way --load steady --throttle walk --no-skip \
   --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut
 
 # What a user waits for with a cloud folder in Google Drive. The figures
 # gate nothing until three rounds have given them budgets; a case that
 # fails fails the gate.
 step "perf --provider gdrive (the Google Drive cases)"
-"$ROOT_DIR/scripts/perf.sh" --provider gdrive
+"$ROOT_DIR/scripts/perf.sh" --provider gdrive --no-skip
 
 step "vm (Tier VM)"
 "$ROOT_DIR/scripts/vm.sh"

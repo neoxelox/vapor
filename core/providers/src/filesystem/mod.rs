@@ -927,7 +927,10 @@ impl FilesystemProvider {
     /// names below that folder.
     fn place_of(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), ProviderError> {
         let cannot = |error: io::Error| {
-            ProviderError::transient(format!("cannot resolve {}: {error}", path.display()))
+            root_failure(
+                &error,
+                format!("cannot resolve {}: {error}", path.display()),
+            )
         };
         let unlinked = without_links(path).map_err(cannot)?;
         let existing = deepest_existing_ancestor(&unlinked);
@@ -2358,14 +2361,26 @@ fn marker_identity(folder: &Path) -> Result<Option<String>, ProviderError> {
         })
 }
 
-/// A failed look at the cloud root. A refused permission stays until
-/// someone changes it; any other failure (a disk that does not answer,
-/// a volume that is away) can end by itself.
+/// A failed look at the cloud root. It is tried again in every case. A
+/// disk or a share that does not answer for now can end by itself; any
+/// other failure (a refused permission, a file where a folder of the
+/// path should be, a volume that is read-only or full) stays until
+/// someone acts on it.
 fn root_failure(error: &io::Error, message: String) -> ProviderError {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        ProviderError::permanent(message)
-    } else {
-        ProviderError::transient(message)
+    let failure = ProviderError::transient(message);
+    match error.kind() {
+        io::ErrorKind::TimedOut
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::ResourceBusy
+        | io::ErrorKind::StaleNetworkFileHandle
+        | io::ErrorKind::NetworkDown
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected => failure,
+        _ => failure.lasting(),
     }
 }
 
@@ -6397,7 +6412,8 @@ mod tests {
     }
 
     /// A cloud root whose permissions refuse this user stays so until
-    /// someone changes them: the look at it fails for good, not for now.
+    /// someone changes them: the look at it is tried again, as before,
+    /// and its cause is a lasting one.
     #[cfg(unix)]
     #[test]
     fn a_cloud_root_that_refuses_this_user_is_a_lasting_failure() {
@@ -6423,11 +6439,41 @@ mod tests {
             return;
         }
         for (call, answer) in [("identity", identity), ("take", taken)] {
+            let error = answer.expect_err(call);
             assert_eq!(
-                answer.expect_err(call).kind,
-                vapor_shared::ProviderErrorKind::Permanent,
+                error.kind,
+                vapor_shared::ProviderErrorKind::Transient,
                 "{call}"
             );
+            assert!(!error.passes(), "{call}: {error:?}");
+        }
+    }
+
+    /// A cloud root whose path goes through a file stays unreachable
+    /// until someone moves the file or sets another path. Each call
+    /// about the root is tried again, and none reads as a cloud that is
+    /// away for now.
+    #[cfg(unix)]
+    #[test]
+    fn a_cloud_root_under_a_file_is_a_lasting_failure() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let base = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+        std::fs::write(base.join("notes.txt"), "a file").expect("file");
+        let root = base.join("notes.txt").join("cloud");
+        let root_text = root.to_string_lossy().into_owned();
+        let provider = provider_at(&base);
+        for (call, answer) in [
+            ("identity", provider.root_identity(&root_text)),
+            ("take", provider.take_cloud_root(&root_text, None)),
+            ("adopt", provider.adopt_root(&root_text, "device-a")),
+        ] {
+            let error = answer.expect_err(call);
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::Transient,
+                "{call}: tried again as before"
+            );
+            assert!(!error.passes(), "{call}: {error:?}");
         }
     }
 

@@ -76,6 +76,27 @@ impl HttpResponse {
 #[derive(Debug)]
 pub struct HttpTransportError {
     pub message: String,
+    /// The request cannot go out until someone acts: a proxy that asks
+    /// for a sign-in, a proxy setting or an address that is not valid,
+    /// a header that cannot be sent. It is tried again all the same.
+    pub lasting: bool,
+}
+
+impl HttpTransportError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            lasting: false,
+        }
+    }
+
+    /// The provider error of a request that did not get through:
+    /// transient, as every transport failure is, and lasting when its
+    /// cause is.
+    pub(crate) fn provider_error(&self, context: &str) -> crate::ProviderError {
+        let error = crate::ProviderError::transient(format!("{context}: {}", self.message));
+        if self.lasting { error.lasting() } else { error }
+    }
 }
 
 pub trait HttpTransport: Send + Sync {
@@ -292,7 +313,7 @@ impl Agents {
                         Err(error) => {
                             logging::warning(
                                 "The proxy setting cannot be used; requests go directly",
-                                &[("proxy", route.shown()), ("error", error.to_string())],
+                                &[("proxy", route.shown()), ("error", in_words(&error))],
                             );
                             None
                         }
@@ -375,19 +396,35 @@ fn trusted_roots() -> rustls::RootCertStore {
     roots
 }
 
-/// A transport failure in words, with no URL: the path and the query
-/// of a request name the files of a user, and the message reaches the
-/// error of an intent and the log.
-fn without_the_url(transport: &ureq::Transport) -> String {
-    let mut message = transport.kind().to_string();
-    if let Some(detail) = transport.message() {
-        message.push_str(": ");
-        message.push_str(detail);
+/// A failure of `ureq` in words: its kind and the error under it. The
+/// message of `ureq` is left out: it can hold the address of the
+/// request or of a redirect, and a header that `ureq` refused, with the
+/// sign-in in it. Each reaches the error of an intent, the log, and the
+/// status of a profile.
+fn in_words(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(status, _) => format!("HTTP status {status}"),
+        ureq::Error::Transport(transport) => {
+            let mut words = transport.kind().to_string();
+            if let Some(source) = std::error::Error::source(transport) {
+                words.push_str(&format!(": {source}"));
+            }
+            words
+        }
     }
-    if let Some(source) = std::error::Error::source(transport) {
-        message.push_str(&format!(": {source}"));
-    }
-    message
+}
+
+/// Whether a request that failed with `kind` stays failed until
+/// someone acts: none of these is a network that comes back.
+fn lasts(kind: ureq::ErrorKind) -> bool {
+    matches!(
+        kind,
+        ureq::ErrorKind::ProxyUnauthorized
+            | ureq::ErrorKind::BadHeader
+            | ureq::ErrorKind::InvalidUrl
+            | ureq::ErrorKind::UnknownScheme
+            | ureq::ErrorKind::InvalidProxyUrl
+    )
 }
 
 /// The host of `url`: what a bypass rule is matched on.
@@ -420,9 +457,10 @@ impl HttpTransport for NativeHttpTransport {
             // ureq returns HTTP >= 400 as Error::Status: surface those
             // as responses, not transport failures.
             Err(ureq::Error::Status(_code, response)) => response,
-            Err(ureq::Error::Transport(transport)) => {
+            Err(error) => {
                 return Err(HttpTransportError {
-                    message: without_the_url(&transport),
+                    message: in_words(&error),
+                    lasting: lasts(error.kind()),
                 });
             }
         };
@@ -448,13 +486,13 @@ impl HttpTransport for NativeHttpTransport {
             .into_reader()
             .take(cap + 1)
             .read_to_end(&mut body)
-            .map_err(|error| HttpTransportError {
-                message: format!("cannot read response body: {error}"),
+            .map_err(|error| {
+                HttpTransportError::new(format!("cannot read response body: {error}"))
             })?;
         if body.len() as u64 > cap {
-            return Err(HttpTransportError {
-                message: format!("response body exceeded the {cap}-byte cap"),
-            });
+            return Err(HttpTransportError::new(format!(
+                "response body exceeded the {cap}-byte cap"
+            )));
         }
         Ok(HttpResponse {
             status,
@@ -545,7 +583,91 @@ mod tests {
             })
             .expect_err("a closed port");
         assert!(!refused.message.is_empty());
+        assert!(
+            !refused.lasting,
+            "a closed port can open: {}",
+            refused.message
+        );
         for part in ["127.0.0.1", "the-file-id", "diary", "drive/v3"] {
+            assert!(
+                !refused.message.contains(part),
+                "{part} in {:?}",
+                refused.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_that_cannot_be_sent_names_no_part_of_its_value() {
+        // A sign-in with a line break at its end: the request fails
+        // before a byte leaves the device, and fails again until the
+        // sign-in is another one.
+        let transport = NativeHttpTransport::with_route(|| None);
+        let refused = transport
+            .execute(HttpRequest {
+                method: "GET",
+                url: "https://127.0.0.1:9/drive/v3/about".to_string(),
+                headers: vec![(
+                    "Authorization".to_string(),
+                    "Bearer ya29.test-token\n".to_string(),
+                )],
+                body: Arc::new(Vec::new()),
+            })
+            .expect_err("a header with a line break");
+        assert!(refused.lasting, "{}", refused.message);
+        // Tried again as every transport failure is, and lasting.
+        let failure = refused.provider_error("Drive API unreachable");
+        assert_eq!(failure.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert!(!failure.passes());
+        for part in ["ya29", "test-token", "Bearer", "Authorization"] {
+            assert!(
+                !refused.message.contains(part),
+                "{part} in {:?}",
+                refused.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_redirect_that_cannot_be_followed_names_no_part_of_its_address() {
+        use std::io::{BufRead, BufReader, Write};
+        // A server of this device sends the request on to an address
+        // that cannot be read, as a portal of a network can.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("request");
+            let mut reader = BufReader::new(stream.try_clone().expect("stream"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).expect("line") > 2 {
+                line.clear();
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\n\
+                      Location: http://[upload-host/the-file-id?upload_id=the-session\r\n\
+                      Content-Length: 0\r\n\r\n",
+                )
+                .expect("answer");
+        });
+        let transport = NativeHttpTransport::with_route(|| None);
+        let refused = transport
+            .execute(HttpRequest {
+                method: "GET",
+                url: format!("http://{address}/drive/v3/files/the-file-id"),
+                headers: Vec::new(),
+                body: Arc::new(Vec::new()),
+            })
+            .expect_err("a redirect that cannot be read");
+        server.join().expect("server");
+        assert!(refused.lasting, "{}", refused.message);
+        for part in [
+            "upload-host",
+            "the-file-id",
+            "upload_id",
+            "the-session",
+            "127.0.0.1",
+        ] {
             assert!(
                 !refused.message.contains(part),
                 "{part} in {:?}",
@@ -725,10 +847,10 @@ mod scripted {
                 .pop_front()
             {
                 Some(Ok(response)) => Ok(response),
-                Some(Err(message)) => Err(HttpTransportError { message }),
-                None => Err(HttpTransportError {
-                    message: "scripted transport ran out of responses".to_string(),
-                }),
+                Some(Err(message)) => Err(HttpTransportError::new(message)),
+                None => Err(HttpTransportError::new(
+                    "scripted transport ran out of responses",
+                )),
             }
         }
     }

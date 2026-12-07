@@ -284,6 +284,9 @@ tests is the tree that merges, and the tag step checks it.
      each direction. Their figures gate nothing yet, and a case that
      fails fails the gate
      (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
+     The gate runs both Drive legs with `--no-skip`: a host that cannot
+     run the soak cell or the latency cases fails the gate, where a run
+     by hand reports a skip.
      The last leg is Tier VM (`./scripts/vm.sh`): it builds the
      installer and tests it in a macOS virtual machine. It needs Tart
      and the guest image on the maintainer's Mac

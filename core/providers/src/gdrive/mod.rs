@@ -5757,7 +5757,7 @@ fn execute_authed_with(
         }
         let response = result.map_err(|error| {
             tokens.requests.record(kind, RequestAnswer::Failed);
-            ProviderError::transient(format!("Drive API unreachable: {}", error.message))
+            error.provider_error("Drive API unreachable")
         })?;
         tokens.requests.record(kind, request_answer(&response));
         if response.status == 401 && attempt == 0 {

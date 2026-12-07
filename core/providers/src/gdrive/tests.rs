@@ -5607,6 +5607,7 @@ fn a_failed_attempt_is_one_that_drive_did_not_answer() {
     let denied = br#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#;
     let unreachable = Err(HttpTransportError {
         message: "Network Error: connection refused".to_string(),
+        lasting: false,
     });
 
     assert_eq!(failed_attempt(&unreachable).as_deref(), Some("unreachable"));

@@ -254,9 +254,7 @@ fn token_request(
             )],
             body: form.into_bytes().into(),
         })
-        .map_err(|error| {
-            ProviderError::transient(format!("token endpoint unreachable: {}", error.message))
-        })?;
+        .map_err(|error| error.provider_error("token endpoint unreachable"))?;
 
     let parsed: TokenEndpointResponse = serde_json::from_slice(&response.body).map_err(|_| {
         ProviderError::transient(format!(
