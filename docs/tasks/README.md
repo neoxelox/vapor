@@ -99,11 +99,8 @@ decides the order; this is the order by what a user loses.
   (2026-11-29): `core.md` E-75 (on Linux the look for a disk still
   walks the folder, for a btrfs subvolume), C6-15 (the mounts of a
   Windows host).
-- Left by the profile change with no restart (2026-11-29): `core.md`
-  P-23 (`vapor trash` does not cover the trash of a cloud folder on a
-  disk).
-- Left by the review of that pull request (2026-11-29): `core.md`
-  C6-14 (`vapor run` on Windows).
+- Left by the review of the profile change with no restart
+  (2026-11-29): `core.md` C6-14 (`vapor run` on Windows).
 - Left by the review of the oldest days of the trash that give room
   to a download (2026-12-06): `core.md` E-146 (the trash folder of a
   volume has no scope for each install).

@@ -72,7 +72,10 @@ decision waits; the sign-in notice has a Sign In button.
       `vapor trash list --json` / `restore --json` / `empty --yes
       --json`, with the reason and the original path per row and a
       Restore action; the `trash` settings (`enabled`,
-      `retentionDays`, `useSystem`) in Settings.
+      `retentionDays`, `useSystem`) in Settings. Each row also has its
+      place (`location`: `device`, or `cloud` for the trash of a cloud
+      folder on a disk), and `empty` takes `--location`, so the pane
+      asks once for each place.
 - [ ] M3-11 Root state: a profile held on a missing or replaced sync
       root (`run.reason` naming the decision) shows as its own state
       with the decision's options, not as a generic error.

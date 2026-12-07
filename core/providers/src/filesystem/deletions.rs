@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,7 @@ impl FilesystemProvider {
                 .held_identity
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .found
                 .clone(),
             path: path.as_str().to_string(),
             place: None,
@@ -226,6 +227,7 @@ impl FilesystemProvider {
                 .held_identity
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .found
                 .clone(),
             folder: folder.as_str().to_string(),
             name: named.id.clone(),
@@ -288,11 +290,17 @@ impl FilesystemProvider {
     /// keeps them until it ends: the file can be a version that goes
     /// back.
     pub(super) fn trash_days_in_use(&self, root: &Path) -> BTreeSet<String> {
+        days_of(root, &self.trash_places_in_use(root))
+    }
+
+    /// The files in the trash of the cloud folder `root` whose
+    /// comparison did not end.
+    pub(super) fn trash_places_in_use(&self, root: &Path) -> BTreeSet<PathBuf> {
         let checks = deletion_checks::lock(&self.deletions);
         checks
             .records()
             .filter(|record| self.is_of_the_root(record, root))
-            .filter_map(|record| trash_day_of(root, record))
+            .filter_map(|record| place_of(root, record))
             .collect()
     }
 
@@ -314,6 +322,7 @@ impl FilesystemProvider {
             .held_identity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .found
             .clone();
         is_of_the_root(record, root, held.as_deref())
     }
@@ -502,20 +511,20 @@ fn lost_end_error(root: &Path, path: &str, error: &io::Error) -> ProviderError {
     }
 }
 
-/// [`FilesystemProvider::trash_days_in_use`] for the records that the
-/// engine stored for a profile with no runtime. No provider holds the
-/// root, so `identity` is the one in the root marker of `root` now. A
-/// record of another provider is none of these.
-pub(super) fn trash_days_in_use_of_records(
+/// [`FilesystemProvider::trash_places_in_use`] for the records that
+/// the engine stored for a profile with no runtime. No provider holds
+/// the root, so `identity` is the one in the root marker of `root` now.
+/// A record of another provider is none of these.
+pub(super) fn trash_places_in_use_of_records(
     root: &Path,
     identity: Option<&str>,
     records: &[String],
-) -> BTreeSet<String> {
+) -> BTreeSet<PathBuf> {
     records
         .iter()
         .filter_map(|text| serde_json::from_str::<DiskDeletion>(text).ok())
         .filter(|record| is_of_the_root(record, root, identity))
-        .filter_map(|record| trash_day_of(root, &record))
+        .filter_map(|record| place_of(root, &record))
         .collect()
 }
 
@@ -528,25 +537,29 @@ fn is_of_the_root(record: &DiskDeletion, root: &Path, identity: Option<&str>) ->
     recorded == root.to_string_lossy() || root_id.is_some_and(|root_id| identity == Some(root_id))
 }
 
-/// The day folder of the trash of the cloud folder `root` that holds
-/// the object of `record`, when the record has its place.
-fn trash_day_of(root: &Path, record: &DiskDeletion) -> Option<String> {
-    let place = root.join(record.place()?);
-    match place
-        .strip_prefix(cloud_trash_root(root))
-        .ok()?
-        .components()
-        .next()?
-    {
-        Component::Normal(day) => Some(day.to_string_lossy().into_owned()),
-        _ => None,
-    }
+/// Where the file of `record` is in the cloud folder `root`, when the
+/// record has its place.
+fn place_of(root: &Path, record: &DiskDeletion) -> Option<PathBuf> {
+    Some(root.join(record.place()?))
+}
+
+/// The day folders of the trash of the cloud folder `root` that hold
+/// one of `places`.
+pub(super) fn days_of(root: &Path, places: &BTreeSet<PathBuf>) -> BTreeSet<String> {
+    let trash = cloud_trash_root(root);
+    places
+        .iter()
+        .filter_map(
+            |place| match place.strip_prefix(&trash).ok()?.components().next()? {
+                Component::Normal(day) => Some(day.to_string_lossy().into_owned()),
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::{FollowUpChange, Provider};
 

@@ -425,15 +425,22 @@ The same settings cover a cloud folder that is a folder on a disk (the
 to `.vapor/cloud-trash/<day>/<its path>` inside the cloud folder, where
 `<day>` is the UTC day of the deletion (`2026-11-29`). A file whose
 place under the day is taken (the same file, deleted two times in one
-day) keeps its path under a folder of its own in that day, named `~`
-and a number. Vapor never syncs that folder, and removes a day that is
+day) keeps its path under a folder of its own in that day, named
+`~<number>-<number>`. So does a file whose path starts with a name of
+that form. Vapor never syncs that folder, and removes a day that is
 older than `retentionDays`, also for a profile that is paused or
-disabled. An upload that finds that disk full takes the oldest days of
+disabled. A day that holds a disk mounted in it stays, and nothing on
+that disk is listed or removed. An upload that finds that disk full takes the oldest days of
 this trash first, only as many as make it fit, and the timeline says
-so. To get a file back, move it out of the trash into the
-cloud folder: it syncs as a new file. With `enabled: false` a deletion
-there is for good. Google Drive has its own trash and keeps a deleted
-file there.
+so. `vapor trash list` shows its files next to the ones of this
+device, each with its place (`--location cloud` shows these alone).
+`vapor trash restore <id>` puts a file back at its path in the cloud
+folder, or next to it when that path is taken, and it syncs as a new
+file. `vapor trash empty` asks once for this device and once for each
+cloud folder. With `enabled: false` a deletion there is for good. For
+a Google Drive profile, `vapor trash` covers the trash of this device
+only: what Vapor removes in Google Drive is in the trash of Google
+Drive, which Vapor never lists or empties.
 
 ### `userActivity`
 

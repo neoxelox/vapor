@@ -26,6 +26,9 @@ tempfile = { workspace = true }
 # provider with no network. A dev-dependency turns the feature on for
 # test builds only.
 vapor-providers = { path = "../providers", features = ["scripted-transport"] }
+# A hook between two entries of a copy on a volume, so a test here
+# changes the destination while a copy runs.
+vapor-platform = { path = "../platform", features = ["copy-hook"] }
 
 # Windows has no system `sqlite3.lib` to link against (macOS and Linux ship
 # one), so on Windows build SQLite from source via rusqlite's `bundled`

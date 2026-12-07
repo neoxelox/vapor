@@ -75,7 +75,8 @@ impl NameRule {
         }
     }
 
-    fn same(self, a: &Path, b: &Path) -> bool {
+    /// Whether `a` and `b` are spellings of one path.
+    pub fn same(self, a: &Path, b: &Path) -> bool {
         self.starts_with(a, b) && self.starts_with(b, a)
     }
 }

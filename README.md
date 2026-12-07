@@ -51,7 +51,7 @@ Available now:
 - 🛡 **Keep-both conflicts.** When two devices edit the same file, every version is kept and you pick the one to keep.
 - ❓ **Decisions.** When Vapor is not sure, it holds only those files and asks you a plain question.
 - 🔌 **Unplug-safe.** An unplugged drive, a swapped sync folder, or a disk mounted inside it never turns into deletions.
-- 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from, and a cloud folder on a disk keeps what a deletion removes there too.
+- 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from. A cloud folder on a disk keeps what a deletion removes there too, and `vapor trash` restores from both.
 - ✂️ **Move detection.** A file or a whole folder that you rename or move syncs as a move, never as a new upload.
 - 🔤 **Case-safe names.** Two files that differ only in capitals never overwrite each other.
 - 🔂 **Loop prevention.** Vapor's own writes never bounce back as new changes.
@@ -122,9 +122,9 @@ In flight and coming next:
 | `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
 | `vapor decisions show <id>` | `--profile <id>`, `--json` | Shows one question with its options and evidence. |
 | `vapor decisions resolve <id>` | `--choose <option>`, `--profile <id>`, `--json` | Answers a question. For a conflict, the option is the file name of the version to keep. |
-| `vapor trash list` | `--json` | Lists what Vapor removed from this device, newest first. |
-| `vapor trash restore <id>` | `--profile <id>`, `--json` | Puts an item back where it was. |
-| `vapor trash empty` | `--profile <id>`, `--yes`, `--json` | Deletes everything in the trash, for good. Asks first on a terminal; `--yes` skips the question. |
+| `vapor trash list` | `--location <device\|cloud>`, `--json` | Lists what Vapor removed, newest first: on this device, and in each cloud folder on a disk. |
+| `vapor trash restore <id>` | `--profile <id>`, `--location <device\|cloud>`, `--json` | Puts an item back where it was, or next to it when that path is taken. |
+| `vapor trash empty` | `--profile <id>`, `--location <device\|cloud>`, `--yes`, `--json` | Deletes everything in the trash, for good. Asks first on a terminal, once for each place; `--yes` skips the questions. |
 | `vapor config get <key>` | | Prints a setting, or its default when unset. |
 | `vapor config set <key> <value>` | | Changes one setting and says when it takes effect. |
 | `vapor auth login` | `--profile <id>`, `--browser`, `--token -` | Signs a profile in to its cloud. `--token -` reads a token from stdin; a token is never taken as an argument. |

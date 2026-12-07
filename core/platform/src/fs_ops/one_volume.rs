@@ -108,6 +108,8 @@ fn copy_entry(
     destination: &Path,
     shown: &Path,
 ) -> io::Result<()> {
+    #[cfg(feature = "copy-hook")]
+    super::copy_hook::run(destination);
     let found = stat_at(folder, name)?;
     if found.st_dev != device {
         return Err(on_another_volume(shown));
@@ -118,7 +120,9 @@ fn copy_entry(
             if device_of(&inner)? != device {
                 return Err(on_another_volume(shown));
             }
-            std::fs::create_dir_all(destination)?;
+            // Not `create_dir_all`: a folder of the destination that
+            // went away stops the copy, and is never made again.
+            std::fs::create_dir(destination)?;
             for child in names_in(&inner)? {
                 let child_name = OsStr::from_bytes(child.to_bytes());
                 copy_entry(

@@ -97,9 +97,13 @@ where
         .open(&lock_path)
         .map_err(E::from)?;
     // Blocking exclusive advisory lock (flock on Unix, LockFileEx on
-    // Windows). Released when `lock_file` drops at the end of this fn.
+    // Windows).
     lock_file.lock().map_err(E::from)?;
-    body()
+    let result = body();
+    // A child that this process starts holds a copy of the open file
+    // until its exec, so only an explicit unlock frees the lock at once.
+    let _ = lock_file.unlock();
+    result
 }
 
 /// Reads the text of `vapor.json`. Every reader goes through here. An

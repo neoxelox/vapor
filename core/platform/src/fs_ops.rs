@@ -716,8 +716,57 @@ fn remove_on_volume_impl(path: &Path, volume: &VolumeId) -> io::Result<()> {
 /// its content, its mode, its modification time, and on macOS its
 /// extended attributes. A link and a special file carry no content and
 /// are passed over. A walk of the tree: run it on a worker.
+///
+/// Each folder of the copy is made new, in a folder that is there: a
+/// copy never merges into a folder that is there, and a folder of the
+/// destination that goes away while the copy runs stops it with an
+/// error. The copy never makes such a folder again, so it never ends
+/// with a part of `source` at `destination`.
 pub fn copy_on_volume(source: &Path, destination: &Path, volume: &VolumeId) -> io::Result<()> {
     copy_on_volume_impl(source, destination, volume)
+}
+
+/// A hook that runs before the copy of each entry on this thread, with
+/// the path that the entry is copied to: a test changes the destination
+/// between two entries of a copy.
+#[cfg(feature = "copy-hook")]
+pub mod copy_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` before each entry that a copy on this thread makes,
+    /// until the guard drops.
+    #[must_use]
+    pub fn set(hook: impl FnMut(&Path) + 'static) -> Guard {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard
+    }
+
+    /// Removes the hook when it drops.
+    pub struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    /// A copy that the hook itself starts runs with no hook.
+    pub(super) fn run(destination: &Path) {
+        HOOK.with(|slot| {
+            if let Ok(mut hook) = slot.try_borrow_mut()
+                && let Some(hook) = hook.as_mut()
+            {
+                hook(destination);
+            }
+        });
+    }
 }
 
 #[cfg(unix)]
@@ -731,9 +780,13 @@ fn copy_on_volume_impl(source: &Path, destination: &Path, volume: &VolumeId) -> 
 #[cfg(windows)]
 fn copy_on_volume_impl(source: &Path, destination: &Path, volume: &VolumeId) -> io::Result<()> {
     fn copy_by_path(source: &Path, destination: &Path) -> io::Result<()> {
+        #[cfg(feature = "copy-hook")]
+        copy_hook::run(destination);
         let metadata = std::fs::symlink_metadata(source)?;
         if metadata.is_dir() {
-            std::fs::create_dir_all(destination)?;
+            // Not `create_dir_all`: a folder of the destination that
+            // went away stops the copy, and is never made again.
+            std::fs::create_dir(destination)?;
             for entry in std::fs::read_dir(source)? {
                 let entry = entry?;
                 copy_by_path(&entry.path(), &destination.join(entry.file_name()))?;
@@ -878,6 +931,23 @@ mod by_path {
     }
 }
 
+/// Whether `error`, from the lock of a file, says that the volume of the
+/// file takes no lock: a volume with no support for locks, or a network
+/// volume whose lock manager does not answer (`ENOLCK` on Unix).
+pub fn takes_no_lock(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported || has_no_lock_manager(error)
+}
+
+#[cfg(unix)]
+fn has_no_lock_manager(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ENOLCK)
+}
+
+#[cfg(not(unix))]
+fn has_no_lock_manager(_: &io::Error) -> bool {
+    false
+}
+
 /// The volume `path` lives on, as an identity two paths can be compared
 /// by: the device number on Unix, the drive or share prefix on Windows.
 /// A path that does not exist yet is judged by its nearest existing
@@ -1002,6 +1072,22 @@ fn volume_of_existing(path: &Path) -> io::Result<VolumeId> {
 #[cfg(test)]
 mod volume_tests {
     use super::*;
+
+    #[test]
+    fn a_lock_that_the_volume_cannot_take_is_told_from_a_lock_that_fails() {
+        assert!(takes_no_lock(&io::Error::from(io::ErrorKind::Unsupported)));
+        #[cfg(unix)]
+        assert!(takes_no_lock(&io::Error::from_raw_os_error(libc::ENOLCK)));
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::NotFound,
+        ] {
+            assert!(!takes_no_lock(&io::Error::from(kind)), "{kind:?}");
+        }
+        #[cfg(unix)]
+        assert!(!takes_no_lock(&io::Error::from_raw_os_error(libc::EMFILE)));
+    }
 
     #[test]
     fn a_path_and_its_parent_share_a_volume_and_a_missing_child_follows_its_parent() {
@@ -1159,6 +1245,32 @@ mod volume_tests {
             .expect_err("another volume");
         assert!(is_on_another_volume(&error), "{error}");
         assert!(!temp.path().join("refused").exists(), "nothing is copied");
+    }
+
+    /// A restore stages its copy in a folder that the reap of stale
+    /// staging folders can move away for a moment. The copy then stops,
+    /// and never goes on in a folder that it made again.
+    #[test]
+    fn a_copy_on_a_volume_makes_no_folder_on_the_way_and_merges_into_none() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("folders");
+        std::fs::write(tree.join("sub/file.txt"), b"file").expect("file");
+        let volume = volume_of(&tree).expect("tree");
+
+        let error = copy_on_volume(&tree, &temp.path().join("gone/copy"), &volume)
+            .expect_err("the folder of the destination is not there");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert!(!temp.path().join("gone").exists(), "nothing is made");
+
+        let there = temp.path().join("there");
+        std::fs::create_dir(&there).expect("there");
+        let error = copy_on_volume(&tree, &there, &volume).expect_err("a folder that is there");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(
+            std::fs::read_dir(&there).expect("there").next().is_none(),
+            "nothing is merged"
+        );
     }
 
     #[cfg(target_os = "macos")]

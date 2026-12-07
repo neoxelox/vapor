@@ -325,6 +325,32 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 - A `Call` that names a method the daemon does not know is answered
   with the `MethodNotFound` error and the name.
 
+### Trash of a cloud folder
+
+- `CloudTrash` acts on the trash of the cloud folder of the disk
+  profile that the call names: `{"method": {"CloudTrash": {"action":
+  "restore", "id": "2026-12-06/docs/a.txt"}}, "profile": "work"}`, or
+  `{"action": "empty"}`. The provider of that profile does it under
+  the lock of its trash, so no deletion of the daemon runs between the
+  move of a file and the note of its place.
+- The answer is `{schemaVersion, held, restoredTo, removed, error}`.
+  `held: false` says that no runtime of the profile runs or still
+  ends, and the daemon did nothing: the caller reads the records that
+  the profile stored after this answer, and acts only on the files
+  that it listed before the call. A runtime that ends during the
+  action stops it, and the answer is `held: true` with an `error`
+  that says how many files went and to try again. While a runtime of the profile still
+  ends, the answer is `held: true` with an `error` that says to try
+  again in a moment. A connection that the daemon ends before it
+  answers is no answer: the caller fails and says to try again.
+  `restoredTo` is the path of a restored file in the
+  cloud folder, `removed` the count of an empty, and `error` why the
+  request failed, empty when it did not.
+- The method came inside version 5. An older daemon answers it with
+  `MethodNotFound`, and `vapor trash` then says to restart the daemon.
+  The CLI waits up to `CLOUD_TRASH_CALL_TIMEOUT_SECONDS` (600) for the
+  answer: an empty of a large trash on a slow disk takes a while.
+
 ### Timeline
 
 - `Timeline` returns the bounded activity buffer: `entries` of

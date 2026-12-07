@@ -29,7 +29,8 @@ use crate::state_db::StateDbError;
 
 #[derive(Debug)]
 pub enum BootstrapError {
-    /// Another daemon already serves this `vapor_dir`.
+    /// Another daemon already serves this `vapor_dir`, or a `vapor`
+    /// command holds its lock for a moment.
     AlreadyRunning(SingletonLockError),
     Lock(SingletonLockError),
     StateDb(StateDbError),
@@ -39,9 +40,10 @@ pub enum BootstrapError {
 impl Display for BootstrapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AlreadyRunning(error) => {
-                write!(f, "daemon already running: {error}")
-            }
+            Self::AlreadyRunning(error) => write!(
+                f,
+                "a daemon is already running, or a vapor command holds its lock for a moment: {error}"
+            ),
             Self::Lock(error) => write!(f, "failed to acquire daemon lock: {error}"),
             Self::StateDb(error) => write!(f, "failed to open durable state DB: {error}"),
             Self::Runtime(error) => write!(f, "daemon runtime error: {error:?}"),
@@ -287,6 +289,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
         runtime.timeline(),
     ));
     runtime.attach_status_publisher(ipc_service.clone());
+    runtime.attach_profile_providers(ipc_service.providers());
     let ipc_handle = match ipc_server::spawn(ipc_service as Arc<dyn Service>) {
         Ok(handle) => Some(handle),
         Err(error) => {

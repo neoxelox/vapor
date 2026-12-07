@@ -115,6 +115,9 @@ struct ProfileSlot {
     /// The retry of the suspension is due, and waits for
     /// [`Self::workers_end`].
     waits_for_its_workers: bool,
+    /// The runtime holds the provider of the profile. A placeholder
+    /// holds one that refuses every call.
+    holds_provider: bool,
 }
 
 /// The looks at the cloud folder of a profile that is held for the
@@ -239,6 +242,9 @@ pub struct MultiProfileRuntime {
     tick_waker: Arc<TickWaker>,
     external_control: Option<Arc<RuntimeControl>>,
     status_publisher: Option<Arc<dyn StatusPublisher>>,
+    /// Where the IPC service finds the provider of a profile for a
+    /// request on the trash of its cloud folder.
+    profile_providers: Option<Arc<crate::ipc_service::ProfileProviders>>,
     timeline: Arc<crate::timeline::TimelineBuffer>,
     clock: SharedClock,
     tick_interval: Duration,
@@ -544,7 +550,7 @@ impl MultiProfileRuntime {
         let local_roots = local_roots_of(&profiles);
         let profile_ids = profile_ids_of(&profiles);
         composer.device_room.know_profiles(profile_ids.clone());
-        let cloud_folders = cloud_folders_on_a_disk(&profiles);
+        let cloud_folders = crate::profiles::cloud_folders_on_a_disk(&profiles);
         for profile in profiles.into_iter().filter(|profile| profile.enabled) {
             profile_order.push(profile.id.clone());
             slots.push(compose_slot(&mut composer, profile, now));
@@ -562,6 +568,7 @@ impl MultiProfileRuntime {
             tick_waker,
             external_control: None,
             status_publisher: None,
+            profile_providers: None,
             timeline,
             clock,
             tick_interval: Duration::from_millis(constants::engine::DEBOUNCE_TICK_MILLIS),
@@ -1025,7 +1032,7 @@ impl MultiProfileRuntime {
         self.composer
             .device_room
             .know_profiles(self.profile_ids.clone());
-        self.cloud_folders = cloud_folders_on_a_disk(&set.profiles);
+        self.cloud_folders = crate::profiles::cloud_folders_on_a_disk(&set.profiles);
         let wanted: Vec<ResolvedProfile> = set
             .profiles
             .into_iter()
@@ -1735,6 +1742,39 @@ impl MultiProfileRuntime {
         self.status_publisher = Some(publisher);
     }
 
+    pub fn attach_profile_providers(
+        &mut self,
+        providers: Arc<crate::ipc_service::ProfileProviders>,
+    ) {
+        self.profile_providers = Some(providers);
+        self.share_profile_providers();
+    }
+
+    /// Shares the provider of each slot that holds one, and the profiles
+    /// whose runtime still ends. A slot that was composed again holds
+    /// another provider, and the old one leaves.
+    fn share_profile_providers(&self) {
+        let Some(shared) = self.profile_providers.as_ref() else {
+            return;
+        };
+        shared.share(
+            self.slots
+                .iter()
+                .filter(|slot| slot.holds_provider)
+                .map(|slot| {
+                    (
+                        slot.profile.id.as_str(),
+                        slot.runtime.app().provider_handle(),
+                    )
+                }),
+            self.retiring
+                .iter()
+                .filter(|(_, handle)| !handle.is_finished())
+                .map(|(profile, _)| profile.id.clone())
+                .collect(),
+        );
+    }
+
     pub fn profile_count(&self) -> usize {
         self.slots.len()
     }
@@ -1872,6 +1912,9 @@ impl MultiProfileRuntime {
         // A profile composed since the last tick is judged before it
         // ticks, from the folders that its last run recorded.
         self.hold_profiles_whose_cloud_roots_hold_each_other(now);
+        // A runtime composed since the last tick is shared before its
+        // first deletion, and one that ends stays named until it ended.
+        self.share_profile_providers();
 
         let mut report = MultiTickReport::default();
         let now_inst = self.clock.now();
@@ -1972,6 +2015,7 @@ impl MultiProfileRuntime {
         }
         self.compose_again_where_the_local_path_leads_elsewhere(now);
         self.hold_profiles_whose_cloud_roots_hold_each_other(now);
+        self.share_profile_providers();
 
         let now_inst = self.clock.now();
         // Publish a fresh status snapshot only when something observable
@@ -2633,19 +2677,6 @@ fn profile_ids_of(profiles: &[ResolvedProfile]) -> Vec<String> {
     profiles.iter().map(|profile| profile.id.clone()).collect()
 }
 
-/// The id and the cloud folder of each profile of `profiles` whose
-/// cloud folder is on a disk.
-fn cloud_folders_on_a_disk(profiles: &[ResolvedProfile]) -> Vec<(String, PathBuf)> {
-    profiles
-        .iter()
-        .filter(|profile| {
-            profile.provider_kind == constants::provider::FILESYSTEM
-                && !profile.scope.cloud_root.is_empty()
-        })
-        .map(|profile| (profile.id.clone(), PathBuf::from(&profile.scope.cloud_root)))
-        .collect()
-}
-
 /// Purges the trash of each cloud folder of `profiles`, each with the
 /// path of the state database of its profile, as the runtime of a disk
 /// profile does: only in the cloud root that the profile adopted, and
@@ -2661,24 +2692,14 @@ fn purge_cloud_trashes(
 ) -> usize {
     profiles
         .iter()
-        .filter(|(_, database)| database.is_file())
         .filter_map(|(cloud_folder, database)| {
-            let db = DurableStateDb::open(database).ok()?;
-            let identity =
-                crate::root_identity::recorded_identity(&db, crate::root_identity::RootSide::Cloud)
-                    .ok()??;
-            let records: Vec<String> = db
-                .states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)
-                .ok()?
-                .into_iter()
-                .map(|entry| entry.value)
-                .collect();
+            let stored = crate::root_identity::stored_cloud_root(database)?;
             Some(vapor_providers::filesystem::purge_trash_of_stored(
                 cloud_folder,
-                &identity,
+                &stored.identity,
                 retention,
                 now,
-                &records,
+                &stored.follow_ups,
             ))
         })
         .sum()
@@ -2980,6 +3001,7 @@ fn compose_slot(
         neighbour_hold: None,
         workers_end: None,
         waits_for_its_workers: false,
+        holds_provider: true,
     }
 }
 
@@ -3033,6 +3055,7 @@ fn suspended_placeholder(
         neighbour_hold: None,
         workers_end: None,
         waits_for_its_workers: false,
+        holds_provider: false,
     }
 }
 
@@ -3212,6 +3235,7 @@ fn missing_root_placeholder(
         neighbour_hold: None,
         workers_end: None,
         waits_for_its_workers: false,
+        holds_provider: false,
     }
 }
 
@@ -3638,6 +3662,58 @@ mod tests {
             }
         }
         assert!(temp.path().join("cloud/after.txt").exists());
+    }
+
+    #[test]
+    fn a_profile_shares_its_provider_only_while_its_runtime_holds_one() {
+        use crate::ipc_service::ProfileHold;
+        let (temp, clock, mut multi, local_root) = parked_profile();
+        let providers = Arc::new(crate::ipc_service::ProfileProviders::default());
+        multi.attach_profile_providers(providers.clone());
+        assert!(
+            matches!(providers.of("default"), ProfileHold::None),
+            "a parked profile holds a provider that refuses every call"
+        );
+
+        std::fs::rename(temp.path().join("parked"), &local_root).expect("plug in");
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(16));
+            clock.advance_system(Duration::from_secs(16));
+            multi.tick_all(clock.now_system());
+        }
+        assert_eq!(multi.failed_profile_count(), 0);
+        let ProfileHold::Provider(shared) = providers.of("default") else {
+            panic!("the provider of the profile that runs");
+        };
+        let held = multi
+            .runtime_for("default")
+            .expect("runtime")
+            .app()
+            .provider_handle();
+        assert!(Arc::ptr_eq(&shared, &held));
+
+        // A runtime of the profile still ends beside the one that runs:
+        // its deletions can still move a file into the trash, under the
+        // lock of its own provider.
+        let ending = multi.slots[0].profile.clone();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        multi.retiring.push((ending, handle));
+        multi.tick_all(clock.now_system());
+        assert!(matches!(providers.of("default"), ProfileHold::Ending));
+
+        drop(release);
+        while !multi
+            .retiring
+            .iter()
+            .all(|(_, handle)| handle.is_finished())
+        {
+            std::thread::yield_now();
+        }
+        multi.tick_all(clock.now_system());
+        assert!(matches!(providers.of("default"), ProfileHold::Provider(_)));
     }
 
     #[test]

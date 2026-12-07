@@ -39,6 +39,24 @@ pub struct ResolvedProfile {
     pub invalid: Option<String>,
 }
 
+/// The id and the cloud folder of each profile of `profiles` whose
+/// cloud folder is on a disk.
+pub fn cloud_folders_on_a_disk(profiles: &[ResolvedProfile]) -> Vec<(String, std::path::PathBuf)> {
+    profiles
+        .iter()
+        .filter(|profile| {
+            profile.provider_kind == vapor_shared::constants::provider::FILESYSTEM
+                && !profile.scope.cloud_root.is_empty()
+        })
+        .map(|profile| {
+            (
+                profile.id.clone(),
+                std::path::PathBuf::from(&profile.scope.cloud_root),
+            )
+        })
+        .collect()
+}
+
 /// The profiles a configuration gives, and what stops it from giving
 /// the ones it means to.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

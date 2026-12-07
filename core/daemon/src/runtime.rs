@@ -1268,6 +1268,11 @@ pub struct DaemonRuntime {
     last_cloud_trash_purge_inst: Option<Instant>,
     /// The trash purge in flight, if any.
     trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
+    /// Staging folders that a walk found stale (a restore from a trash
+    /// on another volume that stopped part way), and their removal in
+    /// flight: the removal of a folder walks it, so it runs on a worker.
+    stale_temp_folders: Vec<PathBuf>,
+    stale_temp_reap: Option<crate::provider_jobs::ProviderCall<()>>,
     last_conflict_sync_inst: Option<Instant>,
     /// Bumped whenever this runtime opens or closes a decision, so the
     /// status publisher knows the open count moved without querying it
@@ -1572,6 +1577,7 @@ impl DaemonRuntime {
         self.reload_path_filter_if_requested(now)?;
         self.sweep_stale_leases_if_due(now)?;
         self.purge_trash_if_due(now);
+        self.reap_stale_temp_folders(now);
         self.retry_cloud_root_if_needed(now)?;
         self.clear_cloud_full_if_over(now)?;
         self.look_at_device_room(now)?;
@@ -1842,6 +1848,8 @@ impl DaemonRuntime {
                         let mismatches = walker.take_type_mismatches();
                         let mismatches_gone = walker.take_type_mismatches_gone();
                         let unsyncable = walker.take_unsyncable_names();
+                        self.stale_temp_folders
+                            .extend(walker.take_stale_temp_folders());
                         let whole_scope = walker.is_whole_scope();
                         let collisions = walker.take_name_collisions();
                         // A folder that was not read was not compared:
@@ -2540,6 +2548,32 @@ impl DaemonRuntime {
         ));
     }
 
+    /// Removes the staging folders that the walk found stale, on a
+    /// worker, one batch at a time.
+    fn reap_stale_temp_folders(&mut self, now: SystemTime) {
+        if self
+            .stale_temp_reap
+            .as_mut()
+            .is_some_and(|call| call.take().is_none())
+        {
+            return;
+        }
+        self.stale_temp_reap = None;
+        if self.stale_temp_folders.is_empty() {
+            return;
+        }
+        let folders = std::mem::take(&mut self.stale_temp_folders);
+        self.stale_temp_reap = Some(crate::provider_jobs::ProviderCall::start(
+            &self.provider_call_mode,
+            "temp-reap",
+            move || {
+                for folder in folders {
+                    vapor_providers::filesystem::remove_stale_temp_folder(&folder, now);
+                }
+            },
+        ));
+    }
+
     /// Periodic in-run recovery of leases that exceeded the lease
     /// timeout (an orphaned execution). Startup recovery handles dead
     /// processes; this sweep handles a lease lost *within* a live run.
@@ -3122,6 +3156,8 @@ impl DaemonRuntime {
             last_trash_purge_inst: None,
             last_cloud_trash_purge_inst: None,
             trash_purge: None,
+            stale_temp_folders: Vec::new(),
+            stale_temp_reap: None,
             last_conflict_sync_inst: None,
             decision_changes: 0,
             decision_retries: std::collections::HashMap::new(),
@@ -25067,7 +25103,7 @@ mod tests {
             let entry = std::fs::read_dir(&hook_root)
                 .expect("the trash")
                 .flatten()
-                .next()
+                .find(|entry| entry.path().is_dir())
                 .expect("an entry");
             seen.mount(
                 vapor_shared::paths::canonicalize(&entry.path().join("parent"))
@@ -25173,7 +25209,7 @@ mod tests {
             let entry = std::fs::read_dir(&hook_root)
                 .expect("the trash")
                 .flatten()
-                .next()
+                .find(|entry| entry.path().is_dir())
                 .expect("an entry");
             seen.mount(
                 vapor_shared::paths::canonicalize(&entry.path().join("parent"))
@@ -26222,6 +26258,39 @@ mod tests {
         assert_eq!(
             entries[0].message,
             "The trash of the cloud folder gave its oldest day (29.3 KiB) to make room for an upload"
+        );
+    }
+
+    #[test]
+    fn a_stale_staging_folder_that_the_walk_found_goes_on_a_worker() {
+        let mut fixture = BidirectionalFixture::new();
+        // Two days after the stale folder was last written.
+        fixture.now_ms = 2 * 24 * 60 * 60 * 1_000;
+        let prefix = constants::provider::TEMP_FILE_PREFIX;
+        let stale = fixture.watch_root.join(format!("{prefix}restore-1"));
+        std::fs::create_dir_all(stale.join("inner")).expect("stale folder");
+        std::fs::write(stale.join("inner/part.txt"), b"part").expect("part");
+        crate::test_files::set_modified(&stale, timestamp_ms(0)).expect("two days old");
+        // A restore that runs now stages in a folder written just now.
+        let young = fixture.watch_root.join(format!("{prefix}restore-2"));
+        std::fs::create_dir_all(&young).expect("young folder");
+        std::fs::write(young.join("part.txt"), b"part").expect("part");
+
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_reconcile();
+        fixture.converge(20);
+        // The removal starts at the tick after the walk.
+        fixture.tick(1_000);
+
+        assert!(!stale.exists(), "the stale staging folder is removed");
+        assert!(young.join("part.txt").exists(), "a young one stays");
+        assert!(
+            !fixture
+                .cloud_root
+                .join(format!("{prefix}restore-2"))
+                .exists(),
+            "a staging folder never syncs"
         );
     }
 

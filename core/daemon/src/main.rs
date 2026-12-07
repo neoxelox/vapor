@@ -37,7 +37,7 @@ fn main() {
         Ok(()) => {}
         Err(error @ BootstrapError::AlreadyRunning(_)) => {
             logging::error(
-                "Refusing to start: another daemon already serves this vapor directory",
+                "Refusing to start: a daemon already serves this vapor directory, or a vapor command holds it for a moment",
                 &[("error", error.to_string())],
             );
             eprintln!("vapord: {error}");

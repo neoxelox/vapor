@@ -446,7 +446,7 @@ impl LocalTrash {
         let (id, entry_dir, destination, _filling) =
             self.new_entry(path, recorded, metadata.is_dir(), size_bytes, reason, now)?;
         self.run_before_move();
-        let renamed = still_the_root().and_then(|()| self.rename_into_entry(path, &destination));
+        let renamed = still_the_root().and_then(|()| self.rename(path, &destination));
         let moved = match renamed {
             Ok(()) => {
                 match self.look_after_the_move(path, &volume, folder.as_deref(), &destination) {
@@ -471,7 +471,7 @@ impl LocalTrash {
             Err(MoveError::NothingMoved(error)) => {
                 // The item is whole at its path: the entry describes
                 // nothing.
-                let _ = fs_ops::remove_on_one_volume(&entry_dir);
+                let _ = remove_entry_dir(&entry_dir);
                 Err(error)
             }
             Err(MoveError::CopiedNotRemoved(error)) => {
@@ -532,7 +532,7 @@ impl LocalTrash {
                 )
             });
         if let Err(error) = written {
-            let _ = fs_ops::remove_on_one_volume(&entry_dir);
+            let _ = remove_entry_dir(&entry_dir);
             return Err(error);
         }
         let destination = payload_path(&entry_dir, &file_name);
@@ -552,7 +552,7 @@ impl LocalTrash {
             fs::rename(&landed, &destination)
                 .map(|()| id)
                 .inspect_err(|_| {
-                    let _ = fs_ops::remove_on_one_volume(&entry_dir);
+                    let _ = remove_entry_dir(&entry_dir);
                 })
         });
         match taken {
@@ -731,7 +731,10 @@ impl LocalTrash {
         folder: Option<&Path>,
         root_is_there: &dyn Fn() -> bool,
     ) -> Result<(), MoveError> {
-        copy_then_remove(path, destination, volume, || {
+        // The item gets its name in the entry only when it is whole, so
+        // a restore never copies a part of it, also with no hold.
+        let filling = filling_path(destination);
+        copy_then_remove(path, &filling, volume, || {
             // The copy took time, and the removal goes by path: in
             // another root it would take another item.
             if !root_is_there() {
@@ -740,13 +743,17 @@ impl LocalTrash {
             // A disk mounted in the folder while it was copied: the
             // copy did not read it, and the removal would stop at it.
             // The copy goes, and the folder stays whole.
-            folder
-                .is_some_and(|folder| self.holds_a_disk_now(folder))
-                .then(|| fs_ops::on_another_volume(path))
+            if folder.is_some_and(|folder| self.holds_a_disk_now(folder)) {
+                return Some(fs_ops::on_another_volume(path));
+            }
+            fs_ops::atomic_noclobber_rename(&filling, destination).err()
         })
     }
 
-    fn rename_into_entry(&self, path: &Path, destination: &Path) -> io::Result<()> {
+    /// A rename that never replaces: a name that is taken fails with
+    /// [`io::ErrorKind::AlreadyExists`], also when another writer took
+    /// it a moment before.
+    fn rename(&self, path: &Path, destination: &Path) -> io::Result<()> {
         #[cfg(test)]
         if self.rename_crosses_devices {
             return Err(io::Error::new(
@@ -754,7 +761,7 @@ impl LocalTrash {
                 "the trash is on another volume",
             ));
         }
-        fs::rename(path, destination)
+        fs_ops::atomic_noclobber_rename(path, destination)
     }
 
     /// Makes the directory of a new entry in `location` and returns its
@@ -781,7 +788,12 @@ impl LocalTrash {
                 self.sequence.fetch_add(1, Ordering::Relaxed) % 10_000
             );
             let entry_dir = location.join(&id);
-            let filling = Filling::of(&entry_dir);
+            // Held before the folder exists, so no other process acts
+            // on an entry that this discard fills.
+            let Some(hold) = Hold::new_entry(&entry_dir)? else {
+                continue;
+            };
+            let filling = Filling::of(&entry_dir).holding(hold);
             match fs::create_dir(&entry_dir) {
                 Ok(()) => {
                     vapor_shared::runtime_paths::ensure_private_directory(&entry_dir)?;
@@ -795,13 +807,14 @@ impl LocalTrash {
 
     /// Every entry in every location, newest first. An entry directory
     /// without a readable `meta.json`, or without its payload, is not
-    /// listed.
+    /// listed, and neither is a folder that a removal claimed.
     pub fn list(&self) -> Vec<TrashEntry> {
         let mut found: Vec<TrashEntry> = self
             .locations()
             .iter()
             .filter_map(|location| fs::read_dir(location).ok())
             .flat_map(|entries| entries.flatten().collect::<Vec<_>>())
+            .filter(|entry| is_an_entry_id(&entry.file_name()))
             .filter_map(|entry| self.read_entry(&entry.path()))
             .collect();
         found.sort_by(|a, b| {
@@ -819,16 +832,17 @@ impl LocalTrash {
 
     /// The directory holding entry `id`, in whichever location has it.
     fn entry_dir(&self, id: &str) -> Option<PathBuf> {
-        if id.is_empty() || id.contains(std::path::MAIN_SEPARATOR) || id.contains('/') {
+        if !is_an_entry_id(std::ffi::OsStr::new(id)) {
             return None;
         }
         self.locations()
             .into_iter()
             .map(|location| location.join(id))
             .find(|entry_dir| {
-                entry_dir
-                    .join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)
-                    .is_file()
+                is_a_folder(entry_dir)
+                    && entry_dir
+                        .join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)
+                        .is_file()
             })
     }
 
@@ -838,14 +852,26 @@ impl LocalTrash {
 
     /// Puts an entry back at its original path, or next to it under
     /// `<stem>~restored-<id><ext>` when that path is taken. Returns
-    /// where it landed.
+    /// where it landed. Nothing is replaced: an item that takes the
+    /// path at the same moment stays, and the entry goes next to it.
+    /// An entry that another restore, an empty, a purge, or a take for
+    /// room holds, in this process or another, fails with
+    /// [`io::ErrorKind::ResourceBusy`] and stays as it is.
     pub fn restore(&self, id: &str) -> io::Result<PathBuf> {
-        let entry_dir = self.entry_dir(id).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("no trash entry {id}"))
-        })?;
-        let entry = self.read_entry(&entry_dir).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("no trash entry {id}"))
-        })?;
+        let no_entry = || io::Error::new(io::ErrorKind::NotFound, format!("no trash entry {id}"));
+        let entry_dir = self.entry_dir(id).ok_or_else(no_entry)?;
+        let _hold = Hold::take(&entry_dir)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => no_entry(),
+                _ => error,
+            })?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("trash entry {id} is in use; try again in a moment"),
+                )
+            })?;
+        let entry = self.read_entry(&entry_dir).ok_or_else(no_entry)?;
         let payload = payload_path(&entry_dir, &entry.file_name);
         if fs::symlink_metadata(&payload).is_err() {
             return Err(io::Error::new(
@@ -853,21 +879,19 @@ impl LocalTrash {
                 format!("trash entry {id} has no payload"),
             ));
         }
-        let mut target = entry.original_path.clone();
-        if fs::symlink_metadata(&target).is_ok() {
-            target = restored_beside(&entry.original_path, &entry.id);
-        }
-        self.make_the_folder_of(&target)?;
-        match fs::rename(&payload, &target) {
-            Ok(()) => {}
+        let original = entry.original_path.clone();
+        let beside = restored_beside(&original, &entry.id);
+        self.make_the_folder_of(&original)?;
+        self.run_before_move();
+        let names = [original.as_path(), beside.as_path()];
+        let target = match to_a_free_name(&payload, names, |from, to| self.rename(from, to)) {
+            Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                let volume = fs_ops::volume_of(&payload)?;
-                copy_then_remove(&payload, &target, &volume, || None)
-                    .map_err(MoveError::into_error)?;
+                copy_back(&payload, names, &entry.id)?
             }
             Err(error) => return Err(error),
-        }
-        let _ = fs_ops::remove_on_one_volume(&entry_dir);
+        };
+        let _ = remove_entry_dir(&entry_dir);
         Ok(target)
     }
 
@@ -891,17 +915,36 @@ impl LocalTrash {
         }
     }
 
-    /// Removes every entry. Returns how many were removed.
+    /// Removes every entry, and what a removal that stopped part way
+    /// left an hour ago or more. Returns how many entries were removed.
     pub fn empty(&self) -> usize {
-        self.list()
+        let removed = self
+            .list()
             .iter()
             .filter(|entry| self.remove_entry(&entry.id))
-            .count()
+            .count();
+        let now = SystemTime::now();
+        for location in self.locations() {
+            for claimed in fs::read_dir(&location).into_iter().flatten().flatten() {
+                let claimed = claimed.path();
+                if let Some((entry_dir, claimed_at)) = claim_of(&claimed) {
+                    remove_a_stopped_claim(&claimed, &entry_dir, claimed_at, now);
+                }
+            }
+        }
+        removed
     }
 
+    /// Removes the entry `id`, unless another restore, empty, purge, or
+    /// take for room holds it.
     fn remove_entry(&self, id: &str) -> bool {
-        self.entry_dir(id)
-            .is_some_and(|entry_dir| remove_entry_dir(&entry_dir).is_ok())
+        let Some(entry_dir) = self.entry_dir(id) else {
+            return false;
+        };
+        let Ok(Some(_hold)) = Hold::take(&entry_dir) else {
+            return false;
+        };
+        remove_entry_dir(&entry_dir).is_ok()
     }
 }
 
@@ -1107,15 +1150,19 @@ pub fn days_that_give(days: &[TrashDay], need: u64) -> Option<&[TrashDay]> {
 }
 
 /// Removes every entry of `days`. Returns how many of the days gave an
-/// entry, and the bytes of the entries that went. An entry whose item
-/// left after the walk (a restore took it) counts the size of its
-/// folder, not the size of the item.
+/// entry, and the bytes of the entries that went. An entry that a
+/// restore holds stays. An entry whose item left after the walk (a
+/// restore took it) counts the size of its folder, not the size of the
+/// item.
 pub fn remove_days(days: &[TrashDay]) -> (usize, u64) {
     days.iter().fold((0, 0), |(gave, bytes), day| {
         let removed = day
             .entries
             .iter()
             .filter_map(|entry_dir| {
+                let Ok(Some(_hold)) = Hold::take(entry_dir) else {
+                    return None;
+                };
                 let bytes = match read_entry(entry_dir) {
                     Some(entry) if has_payload(entry_dir, &entry) => entry.size_bytes,
                     _ => tree_size(entry_dir),
@@ -1130,9 +1177,32 @@ pub fn remove_days(days: &[TrashDay]) -> (usize, u64) {
     })
 }
 
+/// The metadata of the entry at `entry_dir`. A link at the place of an
+/// entry is no entry, and a metadata file whose item name is not one
+/// name (a path, `..`) names no item: both read as an entry with no
+/// metadata, so nothing out of the trash is moved or removed for them.
 fn read_entry(entry_dir: &Path) -> Option<TrashEntry> {
+    if !is_a_folder(entry_dir) {
+        return None;
+    }
     let meta = fs::read(entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)).ok()?;
-    serde_json::from_slice(&meta).ok()
+    serde_json::from_slice::<TrashEntry>(&meta)
+        .ok()
+        .filter(|entry| is_one_name(&entry.file_name))
+}
+
+/// Whether `path` is a folder, and not a link to one.
+fn is_a_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Whether `name` is one name in a folder, and no path.
+fn is_one_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(part)), None) if part == std::ffi::OsStr::new(name)
+    )
 }
 
 fn has_payload(entry_dir: &Path, entry: &TrashEntry) -> bool {
@@ -1161,14 +1231,6 @@ enum MoveError {
     CopiedNotRemoved(io::Error),
 }
 
-impl MoveError {
-    fn into_error(self) -> io::Error {
-        match self {
-            Self::NothingMoved(error) | Self::CopiedNotRemoved(error) => error,
-        }
-    }
-}
-
 /// Moves `path` to `destination` on another volume: a copy, then the
 /// removal of the original. Both take only what is on `volume`, the
 /// volume of `path` as it was looked at. A copy that fails leaves the
@@ -1186,6 +1248,85 @@ fn copy_then_remove(
         return Err(MoveError::NothingMoved(reason));
     }
     fs_ops::remove_on_volume(path, volume).map_err(MoveError::CopiedNotRemoved)
+}
+
+/// Copies the item `payload` of the entry `id` from a trash on another
+/// volume back to the first of `names` that is free, and returns where
+/// it landed. The caller removes the entry after. The copy goes to a
+/// name next to `names` that sync passes over, and takes a name only
+/// when it is whole and the name is still free. A removal claims its
+/// entry before it removes anything in it, so an item that left the
+/// entry during the copy fails the restore. An item that is still there
+/// is placed as the entry holds it, also when a removal with no hold
+/// took a part of it and gave the entry its name back. A copy that
+/// fails part way leaves nothing in the folder, and an item that took a
+/// name in the meantime stays as it is. Each restore stages under a
+/// name of its own: with no lock, two restores of one entry can copy at
+/// the same time.
+fn copy_back(payload: &Path, names: [&Path; 2], id: &str) -> io::Result<PathBuf> {
+    let volume = fs_ops::volume_of(payload)?;
+    let node = || {
+        fs::symlink_metadata(payload)
+            .ok()
+            .map(|metadata| fs_ops::node_of_metadata(&metadata))
+    };
+    let before = node();
+    let staging = staging_path(names[0], id);
+    let landed = fs_ops::copy_on_volume(payload, &staging, &volume).and_then(|()| {
+        if before.is_none() || node() != before {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("trash entry {id} was removed while it was copied back"),
+            ));
+        }
+        to_a_free_name(&staging, names, fs_ops::atomic_noclobber_rename)
+    });
+    if landed.is_err() {
+        let _ = remove_staging(&staging);
+    }
+    landed
+}
+
+/// Moves `from` to the first of `names` that is free with `rename`, a
+/// rename that never replaces, and returns the name it took.
+fn to_a_free_name(
+    from: &Path,
+    names: [&Path; 2],
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    match rename(from, names[0]) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            rename(from, names[1]).map(|()| names[1].to_path_buf())
+        }
+        moved => moved.map(|()| names[0].to_path_buf()),
+    }
+}
+
+/// A name next to `path` for the staging copy of a restore of the entry
+/// `id`, which no other restore uses. A name that a restore which
+/// stopped part way left is passed over; the reconcile walk removes
+/// that folder once it is stale.
+fn staging_path(path: &Path, id: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let staging = path.with_file_name(format!(
+            "{}restore-{id}-{}-{}",
+            constants::provider::TEMP_FILE_PREFIX,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if fs::symlink_metadata(&staging).is_err() {
+            return staging;
+        }
+    }
+}
+
+/// Removes the staging copy of a restore, if one is there.
+fn remove_staging(staging: &Path) -> io::Result<()> {
+    match fs_ops::remove_on_one_volume(staging) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Whether a folder under `folder`, at any depth, is on another device
@@ -1224,10 +1365,11 @@ fn holds_another_device(folder: &Path) -> bool {
 /// Removes what has expired in one trash location. An entry expires by
 /// the time in its `meta.json`. A directory with no readable metadata
 /// expires by its own modification time, so it does not stay for ever.
-/// An entry that never got its payload goes after a short wait. Only a
-/// folder with the name of an entry is one: a folder with another name
-/// (one of a disk mounted at the location, or one that someone put
-/// there) stays.
+/// An entry that never got its payload goes after a short wait, and so
+/// does what a removal that stopped part way left
+/// ([`remove_a_stopped_claim`]). Only a folder with the name of an
+/// entry is one: a folder with another name (one of a disk mounted at
+/// the location, or one that someone put there) stays.
 fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usize {
     let Ok(entries) = fs::read_dir(location) else {
         return 0;
@@ -1236,6 +1378,22 @@ fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usiz
     let without_payload = Duration::from_secs(constants::trash::ENTRY_WITHOUT_PAYLOAD_SECONDS);
     let mut purged = 0;
     for entry_dir in entries.flatten().map(|entry| entry.path()) {
+        let old = || {
+            fs::symlink_metadata(&entry_dir)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| age(modified) > without_payload)
+        };
+        if let Some(of) = entry_of_lock_file(&entry_dir) {
+            // Left by a process that stopped right after its entry went.
+            if old() {
+                let _ = Hold::take(&of);
+            }
+            continue;
+        }
+        if let Some((of, claimed_at)) = claim_of(&entry_dir) {
+            remove_a_stopped_claim(&entry_dir, &of, claimed_at, now);
+            continue;
+        }
         // With `retentionDays` at 0, an entry that a discard fills is
         // past the retention at once.
         if !entry_dir.file_name().is_some_and(is_an_entry_id) || is_filling(&entry_dir) {
@@ -1254,7 +1412,13 @@ fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usiz
                 .modified()
                 .is_ok_and(|modified| age(modified) > retention),
         };
-        if expired && remove_entry_dir(&entry_dir).is_ok() {
+        if !expired {
+            continue;
+        }
+        let Ok(Some(_hold)) = Hold::take(&entry_dir) else {
+            continue;
+        };
+        if remove_entry_dir(&entry_dir).is_ok() {
             purged += 1;
         }
     }
@@ -1273,14 +1437,20 @@ static FILLING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
 /// The mark of an entry that a discard fills, from before its folder
 /// exists until the discard returns. A take for room and a purge pass
 /// such an entry over.
-struct Filling(PathBuf);
+struct Filling(PathBuf, Option<Hold>);
 
 impl Filling {
     fn of(entry_dir: &Path) -> Self {
         *filling_entries()
             .entry(entry_dir.to_path_buf())
             .or_default() += 1;
-        Self(entry_dir.to_path_buf())
+        Self(entry_dir.to_path_buf(), None)
+    }
+
+    /// The mark with the hold of the entry, which ends with it.
+    fn holding(mut self, hold: Hold) -> Self {
+        self.1 = Some(hold);
+        self
     }
 }
 
@@ -1304,6 +1474,202 @@ fn filling_entries() -> std::sync::MutexGuard<'static, std::collections::BTreeMa
 
 fn is_filling(entry_dir: &Path) -> bool {
     filling_entries().contains_key(entry_dir)
+}
+
+/// The hold of one entry of the trash: an OS lock on `<id>.lock`, next
+/// to the entry folder. A discard holds the entry while it fills it,
+/// and a restore, an empty, a purge, and a take for room each hold it
+/// while they act on it, so at most one of them acts on an entry at a
+/// time, in this process or in another. A removal holds it until its
+/// walk ends, also when the walk stops and gives the entry its name
+/// back. The OS frees the lock of a process that ends, so a stop leaves
+/// no hold behind. The lock file goes with its entry. On a volume that
+/// takes no file lock, and for an entry with no
+/// lock file on a full volume, the action goes on with no hold. Then
+/// the claim of a removal ([`remove_entry_dir`]) and an item that a
+/// discard names only when it is whole keep the actions apart.
+struct Hold {
+    entry_dir: PathBuf,
+    lock: Option<fs::File>,
+}
+
+impl Hold {
+    /// Holds the entry at `entry_dir`. `Ok(None)` when another holds
+    /// it, and `NotFound` when it is gone.
+    fn take(entry_dir: &Path) -> io::Result<Option<Self>> {
+        let Some(hold) = Self::lock(entry_dir, false)? else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(entry_dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error),
+            _ => Ok(Some(hold)),
+        }
+    }
+
+    /// Holds the entry that a discard makes at `entry_dir`, before its
+    /// folder exists. `Ok(None)` when another holds that id. A volume
+    /// too full for the lock file fails the discard: it has no room for
+    /// the metadata either, and the item stays at its path.
+    fn new_entry(entry_dir: &Path) -> io::Result<Option<Self>> {
+        Self::lock(entry_dir, true)
+    }
+
+    /// A volume that takes no lock gives a hold with no lock, and so
+    /// does a full volume that cannot make the lock file of an entry
+    /// that is there: the take of room must free that volume. Any other
+    /// failure to open or lock the lock file (no permission, too many
+    /// open files) is an error, and nothing acts on the entry.
+    fn lock(entry_dir: &Path, new: bool) -> io::Result<Option<Self>> {
+        let path = lock_path(entry_dir);
+        let no_hold = |why: &str, error: &io::Error| -> io::Result<Option<Self>> {
+            crate::logging::debug(
+                "Acting on a trash entry with no lock",
+                &[
+                    ("trash_entry", entry_dir.display().to_string()),
+                    ("why", why.to_string()),
+                    ("error", error.to_string()),
+                ],
+            );
+            Ok(Some(Self {
+                entry_dir: entry_dir.to_path_buf(),
+                lock: None,
+            }))
+        };
+        let cannot_lock = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot lock the trash entry {}: {error}",
+                    entry_dir.display()
+                ),
+            )
+        };
+        let file = match open_lock_file(&path) {
+            Ok(file) => file,
+            Err(error)
+                if !new
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    ) =>
+            {
+                return no_hold("its volume has no room for the lock file", &error);
+            }
+            Err(error) if fs_ops::takes_no_lock(&error) => {
+                return no_hold("its volume takes no lock", &error);
+            }
+            Err(error) => return Err(cannot_lock(error)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                entry_dir: entry_dir.to_path_buf(),
+                lock: Some(file),
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) if fs_ops::takes_no_lock(&error) => {
+                no_hold("its volume takes no lock", &error)
+            }
+            Err(fs::TryLockError::Error(error)) => Err(cannot_lock(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The kind of error that the open of a lock file gives in a test.
+    static LOCK_FILE_OPEN_FAILS: std::cell::Cell<Option<io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Opens the lock file at `path`, and makes it when it is missing.
+fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(test)]
+    if let Some(kind) = LOCK_FILE_OPEN_FAILS.with(std::cell::Cell::get) {
+        return Err(io::Error::from(kind));
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+impl Drop for Hold {
+    /// Removes the lock file once the entry is gone, also with no lock,
+    /// then lets go of the lock. Ids are never used again, so a lock file
+    /// that another process opened just before guards no entry. What a
+    /// stopped removal left needs no lock file: its age and one rename
+    /// decide which walk takes it ([`remove_a_stopped_claim`]).
+    fn drop(&mut self) {
+        let gone = matches!(
+            fs::symlink_metadata(&self.entry_dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
+        if gone {
+            let _ = fs::remove_file(lock_path(&self.entry_dir));
+        }
+        // A child that this process starts holds a copy of the open file
+        // until its exec, so only an explicit unlock frees the lock at once.
+        if let Some(file) = &self.lock {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// `<id>.lock`, next to the entry folder `<id>`.
+fn lock_path(entry_dir: &Path) -> PathBuf {
+    let mut name = entry_dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    entry_dir.with_file_name(name)
+}
+
+/// The entry folder of the lock file `path`, when `path` is one.
+fn entry_of_lock_file(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".lock")?;
+    is_an_entry_id(std::ffi::OsStr::new(stem)).then(|| path.with_file_name(stem))
+}
+
+/// The name that a removal gives the entry folder `entry_dir` when it
+/// claims it at `at`: `<id>.removing-<ms>`, next to the entry. The name
+/// carries the time of the claim, so a claim is new from the rename on,
+/// whatever times the volume keeps.
+fn claim_path(entry_dir: &Path, at: SystemTime) -> PathBuf {
+    let ms = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut name = entry_dir.file_name().unwrap_or_default().to_os_string();
+    name.push(format!("{CLAIM_SUFFIX}{ms}"));
+    entry_dir.with_file_name(name)
+}
+
+/// The entry folder that the claimed folder `path` was, and the time of
+/// the claim, when `path` is one.
+fn claim_of(path: &Path) -> Option<(PathBuf, SystemTime)> {
+    let (stem, ms) = path.file_name()?.to_str()?.split_once(CLAIM_SUFFIX)?;
+    if ms.is_empty() || !ms.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let at = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms.parse().ok()?))?;
+    is_an_entry_id(std::ffi::OsStr::new(stem)).then(|| (path.with_file_name(stem), at))
+}
+
+const CLAIM_SUFFIX: &str = ".removing-";
+
+/// Where a discard copies an item into the entry whose item goes to
+/// `payload`, before the item gets its name: a name in the entry that
+/// is neither the item's nor the metadata's.
+fn filling_path(payload: &Path) -> PathBuf {
+    let item = payload
+        .file_name()
+        .map(|name| vapor_shared::paths::fold_name(&name.to_string_lossy()));
+    let meta = constants::runtime::TRASH_ENTRY_META_FILE_NAME;
+    let name = [format!("{meta}~filling"), format!("{meta}~filling-2")]
+        .into_iter()
+        .find(|name| Some(vapor_shared::paths::fold_name(name)) != item)
+        .unwrap_or_default();
+    payload.with_file_name(name)
 }
 
 /// Whether `name` is the name that [`LocalTrash::new_entry_dir`] gives
@@ -1337,29 +1703,165 @@ fn restored_beside(original: &Path, id: &str) -> PathBuf {
     original.with_file_name(format!("{stem}~restored-{id}{extension}"))
 }
 
-/// Removes one entry of the trash. The item goes first and the
-/// metadata last: an item that holds a disk (one that was mounted in a
-/// folder as the folder moved, and could not go back) stays with its
-/// metadata, listed and restorable, and nothing of the disk is
-/// removed.
+/// Removes one entry of the trash, for a caller that holds it. The
+/// removal first claims the entry ([`claim`]), and only then is
+/// anything in it removed. A restore that took the item out before the
+/// claim is past it, and a restore after the claim finds no entry, so
+/// the removal never reaches an item that a restore put back. A claim
+/// that fails leaves the entry as it is; `NotFound` says that a restore
+/// or another removal took the entry first.
 fn remove_entry_dir(entry_dir: &Path) -> io::Result<()> {
-    if let Some(entry) = read_entry(entry_dir) {
-        let payload = payload_path(entry_dir, &entry.file_name);
+    let claimed = claim(entry_dir, entry_dir)?;
+    remove_claimed(&claimed, entry_dir)
+}
+
+/// Claims the entry `entry_dir` for one walk: one rename of `from`, the
+/// entry folder or a claim of it that a removal left, to a claim made
+/// now. Only the walk that made a claim walks it. A rename that fails
+/// leaves `from` as it is.
+fn claim(from: &Path, entry_dir: &Path) -> io::Result<PathBuf> {
+    let claimed = claim_path(entry_dir, SystemTime::now());
+    if let Err(error) = rename_to_a_claim(from, &claimed) {
+        if error.kind() != io::ErrorKind::NotFound {
+            crate::logging::warning(
+                "Kept an entry of the trash that cannot be claimed for its removal; it is tried again later",
+                &[
+                    ("trash_entry", entry_dir.display().to_string()),
+                    ("error", error.to_string()),
+                ],
+            );
+        }
+        return Err(error);
+    }
+    #[cfg(test)]
+    AFTER_A_CLAIM.with(|hook| {
+        if let Some(hook) = hook
+            .try_borrow_mut()
+            .ok()
+            .as_deref_mut()
+            .and_then(Option::as_mut)
+        {
+            hook(entry_dir);
+        }
+    });
+    Ok(claimed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The kind of error that the rename of a claim gives in a test.
+    static CLAIM_FAILS: std::cell::Cell<Option<io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn rename_to_a_claim(from: &Path, claimed: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = CLAIM_FAILS.with(std::cell::Cell::get) {
+        return Err(io::Error::from(kind));
+    }
+    fs_ops::atomic_noclobber_rename(from, claimed)
+}
+
+/// Removes the entry folder `claimed`, which a removal claimed from
+/// `entry_dir`. The item goes first and the metadata last: an item that
+/// holds a disk (one that was mounted in a folder as the folder moved,
+/// and could not go back), or that cannot be removed whole, stays, and
+/// the entry gets its name back, listed and restorable. Nothing of the
+/// disk is removed.
+fn remove_claimed(claimed: &Path, entry_dir: &Path) -> io::Result<()> {
+    if let Some(entry) = read_entry(claimed) {
+        let payload = payload_path(claimed, &entry.file_name);
         match fs_ops::remove_on_one_volume(&payload) {
-            // The warning came when the item moved; a purge runs each
-            // half hour and says it again only to a debug log.
-            Err(error) if fs_ops::is_on_another_volume(&error) => {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                // A purge runs each half hour, so it says this only to a
+                // debug log. For an item that holds a disk, the warning
+                // came when the item moved.
+                let kept = if fs_ops::is_on_another_volume(&error) {
+                    "Kept an item in the trash that holds a disk mounted inside it; nothing of the disk is removed"
+                } else {
+                    "Kept an item in the trash that could not be removed whole; a later removal tries again"
+                };
                 crate::logging::debug(
-                    "Kept an item in the trash that holds a disk mounted inside it; nothing of the disk is removed",
+                    kept,
                     &[("trash_entry", entry.id), ("error", error.to_string())],
                 );
+                let _ = fs_ops::atomic_noclobber_rename(claimed, entry_dir);
                 return Err(error);
             }
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
     }
-    fs_ops::remove_on_one_volume(entry_dir)
+    fs_ops::remove_on_one_volume(claimed)
+}
+
+/// Removes the folder `claimed` that a removal of the entry
+/// `entry_dir` claimed at `claimed_at` and left when it stopped part
+/// way. It goes only once the claim is older than
+/// `ENTRY_WITHOUT_PAYLOAD_SECONDS` at `now`, and while no removal holds
+/// the entry: a walk that still runs is younger, or holds the entry.
+/// The walk then claims the folder again with one rename, and walks
+/// only its own claim: another cleaner finds that claim new, and its
+/// rename of the old one fails, so one walk at a time runs in the
+/// folder. The hold stays until the walk ends. A claim left for later
+/// gets one INFO line with its entry and its age.
+fn remove_a_stopped_claim(
+    claimed: &Path,
+    entry_dir: &Path,
+    claimed_at: SystemTime,
+    now: SystemTime,
+) {
+    let wait = Duration::from_secs(constants::trash::ENTRY_WITHOUT_PAYLOAD_SECONDS);
+    let age = now.duration_since(claimed_at).unwrap_or_default();
+    let left = |why: String| {
+        crate::logging::info(
+            "Left a claimed trash entry for a later removal",
+            &[
+                (
+                    "trash_entry",
+                    entry_dir
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ("claim_age_seconds", age.as_secs().to_string()),
+                ("why", why),
+            ],
+        );
+    };
+    if age <= wait {
+        left(format!(
+            "its removal can still run until the claim is {} seconds old",
+            wait.as_secs()
+        ));
+        return;
+    }
+    let hold = match Hold::lock(entry_dir, false) {
+        Ok(Some(hold)) => hold,
+        Ok(None) => {
+            left("a removal holds the entry".to_string());
+            return;
+        }
+        Err(error) => {
+            left(error.to_string());
+            return;
+        }
+    };
+    if let Ok(taken) = claim(claimed, entry_dir) {
+        let _ = remove_claimed(&taken, entry_dir);
+    }
+    drop(hold);
+}
+
+#[cfg(test)]
+type ClaimHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in a test between the claim of an entry and its removal,
+    /// with the path that the entry had.
+    static AFTER_A_CLAIM: std::cell::RefCell<Option<ClaimHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// How the look after the move of an item ended.
@@ -1554,6 +2056,1025 @@ mod tests {
         let listed = trash.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].original_path, had);
+    }
+
+    /// A restore from a trash on another volume copies the item back.
+    /// A copy that stops part way leaves nothing in the sync root, and
+    /// the entry stays whole for the next try.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_across_volumes_that_stops_part_way_leaves_nothing_in_the_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        fs::write(folder.join("a.txt"), b"a").expect("a");
+        fs::write(folder.join("inner/b.txt"), b"b").expect("b");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        trash.rename_crosses_devices = true;
+        let entry_dir = trash.entry_dir(&id).expect("the entry");
+        let unreadable = payload_path(&entry_dir, "docs").join("inner/b.txt");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("lock");
+        if fs::read(&unreadable).is_ok() {
+            // A user that reads every file (root) cannot stop the copy.
+            return;
+        }
+
+        let stopped = trash.restore(&id).expect_err("the copy stops");
+        assert_eq!(stopped.kind(), io::ErrorKind::PermissionDenied, "{stopped}");
+        let in_root: Vec<_> = fs::read_dir(&root)
+            .expect("root")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(in_root.is_empty(), "left in the root: {in_root:?}");
+        assert_eq!(trash.list().len(), 1);
+
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).expect("unlock");
+        assert_eq!(trash.restore(&id).expect("restore"), folder);
+        assert_eq!(fs::read(folder.join("inner/b.txt")).expect("b"), b"b");
+        let in_root: Vec<_> = fs::read_dir(&root)
+            .expect("root")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(in_root, vec![std::ffi::OsString::from("docs")]);
+        assert!(trash.list().is_empty());
+    }
+
+    /// A lock file that cannot be opened is an error, not a volume that
+    /// takes no lock: a discard, a restore, and an empty leave the item
+    /// and the entry as they are. A folder at the name of the lock file
+    /// cannot be opened to write.
+    #[test]
+    fn an_entry_whose_lock_cannot_be_taken_stays() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let file = root.join("a.txt");
+        fs::write(&file, b"a").expect("file");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        fs::create_dir_all(trash.root().join("100000-0000.lock")).expect("no lock");
+
+        let error = trash
+            .discard(&file, "cloud-delete", at(100), &|| true)
+            .expect_err("no lock for the new entry");
+        assert!(error.to_string().contains("cannot lock"), "{error}");
+        assert!(file.is_file());
+
+        let Disposition::Managed(id) = trash
+            .discard(&file, "cloud-delete", at(200), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        let lock = lock_path(&trash.entry_dir(&id).expect("the entry"));
+        fs::remove_file(&lock).expect("the lock file");
+        fs::create_dir(&lock).expect("a folder in the way");
+
+        let error = trash.restore(&id).expect_err("no lock");
+        assert!(error.to_string().contains("cannot lock"), "{error}");
+        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.list().len(), 1);
+        assert!(!file.exists(), "the item came back with no lock");
+    }
+
+    /// A full volume cannot make the lock file of an entry that has
+    /// none. No other party holds such an entry, and the take of room
+    /// must free that volume, so the entry goes with no hold. Any other
+    /// failure to make the lock file keeps the entry.
+    #[test]
+    fn an_entry_with_no_lock_file_goes_on_a_full_volume() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let discard = |name: &str, when: SystemTime| {
+            fs::write(root.join(name), name).expect("file");
+            match trash
+                .discard(&root.join(name), "cloud-delete", when, &|| true)
+                .expect("discard")
+            {
+                Disposition::Managed(id) => id,
+                other => panic!("managed trash expected, got {other:?}"),
+            }
+        };
+        let early = discard("early.txt", at(100));
+        let late = discard("late.txt", at(100 + 2 * 24 * 3_600));
+        for id in [&early, &late] {
+            let lock = lock_path(&trash.entry_dir(id).expect("the entry"));
+            fs::remove_file(lock).expect("no lock file");
+        }
+        let open_fails = |kind| LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(kind));
+        let volume = fs_ops::volume_of(trash.root()).expect("volume");
+        let days = || days_in(&[trash.root().to_path_buf()], &volume, at(100));
+
+        open_fails(Some(io::ErrorKind::PermissionDenied));
+        assert_eq!(remove_days(&days()[..1]), (0, 0));
+        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.list().len(), 2);
+
+        open_fails(Some(io::ErrorKind::StorageFull));
+        assert_eq!(remove_days(&days()[..1]).0, 1);
+        assert_eq!(
+            trash
+                .list()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![late]
+        );
+        assert_eq!(trash.empty(), 1);
+        open_fails(None);
+        assert!(names_in(trash.root()).is_empty());
+    }
+
+    /// Sets the hook that runs between the claim of an entry and its
+    /// removal, and takes it away when the guard drops.
+    fn after_a_claim(hook: impl FnMut(&Path) + 'static) -> impl Drop {
+        struct Taken;
+        impl Drop for Taken {
+            fn drop(&mut self) {
+                AFTER_A_CLAIM.with(|hook| hook.borrow_mut().take());
+            }
+        }
+        AFTER_A_CLAIM.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Taken
+    }
+
+    /// With no hold at all, a removal claims its entry with one rename
+    /// before it removes anything in it. A restore after the claim finds
+    /// no entry, and the sync root stays as it is. A restore before the
+    /// claim took the item out: the removal takes only what is left, and
+    /// a file saved in the restored folder stays.
+    #[test]
+    fn a_removal_claims_its_entry_before_it_removes_anything() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let trash = std::rc::Rc::new(managed(&temp).with_sync_root(Some(root.clone())));
+        let discard = |name: &str| {
+            let folder = root.join(name);
+            fs::create_dir_all(folder.join("inner")).expect("folder");
+            fs::write(folder.join("inner/a.txt"), b"a").expect("a");
+            match trash
+                .discard(&folder, "cloud-delete", at(100), &|| true)
+                .expect("discard")
+            {
+                Disposition::Managed(id) => id,
+                other => panic!("managed trash expected, got {other:?}"),
+            }
+        };
+        let first = discard("first");
+        let second = discard("second");
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(Some(io::ErrorKind::Unsupported)));
+
+        // The claim first: the restore that comes after it fails.
+        let restored = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let hook = after_a_claim({
+            let (trash, first, restored) = (trash.clone(), first.clone(), restored.clone());
+            move |_| {
+                restored
+                    .borrow_mut()
+                    .get_or_insert_with(|| trash.restore(&first));
+            }
+        });
+        assert!(trash.remove_entry(&first));
+        drop(hook);
+        let refused = restored
+            .take()
+            .expect("the restore ran")
+            .expect_err("claimed");
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{refused}");
+        assert!(
+            !root.join("first").exists(),
+            "a restore put back an item that a removal claimed"
+        );
+
+        // The restore first: its item is back before the claim of its
+        // own removal of the entry, and a removal then finds no entry.
+        let emptied = std::rc::Rc::new(std::cell::Cell::new(None));
+        let hook = after_a_claim({
+            let (trash, emptied, saved) =
+                (trash.clone(), emptied.clone(), root.join("second/new.txt"));
+            move |_| {
+                if emptied.get().is_none() {
+                    fs::write(&saved, b"new").expect("a file saved in the restored folder");
+                    emptied.set(Some(trash.empty()));
+                }
+            }
+        });
+        assert_eq!(
+            trash.restore(&second).expect("restore"),
+            root.join("second")
+        );
+        drop(hook);
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
+        assert_eq!(emptied.get(), Some(0));
+        assert_eq!(fs::read(root.join("second/inner/a.txt")).expect("a"), b"a");
+        assert_eq!(fs::read(root.join("second/new.txt")).expect("new"), b"new");
+        assert!(trash.list().is_empty());
+        // The lock files go with their entries, also with no hold.
+        assert!(names_in(trash.root()).is_empty());
+    }
+
+    /// A restore that copies an item from another volume checks after
+    /// the copy that the item is still in its entry. A removal with no
+    /// hold that claimed the entry during the copy, and removed a part
+    /// of the item, fails the restore: nothing is at the place of the
+    /// item. Windows refuses to rename a folder while a handle under it
+    /// is open, and the copy holds the folder of the item open, so there
+    /// a removal cannot claim the entry during the copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_by_copy_fails_when_a_removal_claimed_its_entry_during_the_copy() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        fs::write(folder.join("a.txt"), b"a").expect("a");
+        fs::write(folder.join("inner/b.txt"), b"b").expect("b");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        trash.rename_crosses_devices = true;
+        let _hook = {
+            let (root, id, entry_dir) = (
+                root.clone(),
+                id.clone(),
+                trash.entry_dir(&id).expect("the entry"),
+            );
+            fs_ops::copy_hook::set(move |destination| {
+                if staging_holding(destination, &root, &id, "a.txt").is_some() {
+                    let claimed = claim_path(&entry_dir, SystemTime::now());
+                    fs::rename(&entry_dir, &claimed).expect("the claim of a removal");
+                    let _ = fs::remove_file(claimed.join("docs/inner/b.txt"));
+                }
+            })
+        };
+
+        let error = trash.restore(&id).expect_err("claimed during the copy");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert!(!folder.exists(), "a part of the item is at its place");
+        assert!(stagings(&root, &id).is_empty());
+    }
+
+    /// A discard that copies an item into the trash names it in its
+    /// entry only when the copy is whole. A restore with no hold during
+    /// the copy finds no item, and the item comes back whole after.
+    #[test]
+    fn a_restore_with_no_hold_finds_no_item_while_a_discard_copies_it() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        fs::write(folder.join("a.txt"), b"a").expect("a");
+        fs::write(folder.join("inner/b.txt"), b"b").expect("b");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        let other = managed(&temp).with_sync_root(Some(root.clone()));
+        let location = trash.root().to_path_buf();
+        let restored = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let _hook = {
+            let restored = restored.clone();
+            fs_ops::copy_hook::set(move |destination| {
+                if destination.ends_with("a.txt") && restored.borrow().is_none() {
+                    let id = names_in(&location)
+                        .into_iter()
+                        .find(|name| is_an_entry_id(std::ffi::OsStr::new(name)))
+                        .expect("the entry that the discard fills");
+                    *restored.borrow_mut() = Some(other.restore(&id));
+                }
+            })
+        };
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(Some(io::ErrorKind::Unsupported)));
+
+        let discarded = trash.discard(&folder, "cloud-delete", at(100), &|| true);
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
+
+        let Disposition::Managed(id) = discarded.expect("discard") else {
+            panic!("managed trash expected");
+        };
+        let refused = restored
+            .take()
+            .expect("the restore ran")
+            .expect_err("no item yet");
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{refused}");
+        assert!(!folder.exists());
+        trash.rename_crosses_devices = false;
+        assert_eq!(trash.restore(&id).expect("restore"), folder);
+        assert_eq!(fs::read(folder.join("a.txt")).expect("a"), b"a");
+        assert_eq!(fs::read(folder.join("inner/b.txt")).expect("b"), b"b");
+    }
+
+    /// A removal whose claim fails for another cause than a missing
+    /// entry leaves the entry whole and listed, and the next removal
+    /// takes it.
+    #[test]
+    fn an_entry_whose_claim_fails_stays_for_the_next_removal() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let file = root.join("a.txt");
+        fs::write(&file, b"a").expect("file");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&file, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        let entry_dir = trash.entry_dir(&id).expect("the entry");
+        CLAIM_FAILS.with(|fails| fails.set(Some(io::ErrorKind::PermissionDenied)));
+
+        let error = remove_entry_dir(&entry_dir).expect_err("the claim fails");
+        assert_eq!(trash.empty(), 0);
+        CLAIM_FAILS.with(|fails| fails.set(None));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(trash.list().len(), 1);
+        assert_eq!(fs::read(entry_dir.join("a.txt")).expect("the item"), b"a");
+        assert_eq!(trash.empty(), 1);
+        assert!(names_in(trash.root()).is_empty());
+    }
+
+    /// What a removal that stopped part way left is listed by nothing.
+    /// The purge and an empty take it once its claim is an hour old,
+    /// with a lock or with none, and leave it while another holds the
+    /// entry.
+    #[test]
+    fn what_a_stopped_removal_left_goes_with_the_purge_and_with_an_empty() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3_600);
+        let claimed = |name: &str, at: SystemTime| {
+            let file = root.join(name);
+            fs::write(&file, name).expect("file");
+            let Disposition::Managed(id) = trash
+                .discard(&file, "cloud-delete", SystemTime::now(), &|| true)
+                .expect("discard")
+            else {
+                panic!("managed trash expected");
+            };
+            let entry_dir = trash.entry_dir(&id).expect("the entry");
+            let claimed = claim_path(&entry_dir, at);
+            fs::rename(&entry_dir, &claimed).expect("a claim");
+            (entry_dir, claimed)
+        };
+
+        let (_, new) = claimed("new.txt", SystemTime::now());
+        assert!(trash.list().is_empty());
+        trash.purge_expired(SystemTime::now());
+        assert_eq!(trash.empty(), 0);
+        assert!(new.exists(), "a claim that can still run went");
+        trash.purge_expired(SystemTime::now() + Duration::from_secs(2 * 3_600));
+        assert!(!new.exists());
+        let (_, old) = claimed("old.txt", two_hours_ago);
+        assert_eq!(trash.empty(), 0);
+        assert!(!old.exists());
+
+        let (entry_dir, held) = claimed("held.txt", two_hours_ago);
+        let hold = Hold::lock(&entry_dir, false).expect("lock").expect("free");
+        trash.purge_expired(SystemTime::now());
+        assert_eq!(trash.empty(), 0);
+        assert!(held.exists(), "a claim whose entry is held went");
+        drop(hold);
+        assert_eq!(trash.empty(), 0);
+        assert!(!held.exists());
+
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(Some(io::ErrorKind::Unsupported)));
+        let (_, unlocked) = claimed("unlocked.txt", two_hours_ago);
+        assert_eq!(trash.empty(), 0);
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
+        assert!(!unlocked.exists());
+        assert!(names_in(trash.root()).is_empty());
+    }
+
+    /// The lock of an entry, as a removal meets it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Lock {
+        Taken,
+        /// The volume takes no lock.
+        None,
+        /// The volume is full and the entry has no lock file: the
+        /// removal goes with no lock, and a cleaner that comes once it
+        /// freed room makes the lock file and takes the lock.
+        Full,
+    }
+
+    /// A removal holds its entry until its walk ends, and the name of its
+    /// claim carries the time of the claim. An empty or a purge that
+    /// runs during the walk leaves the claimed folder to it, with a lock,
+    /// with none, and with a lock that only the cleaner gets.
+    #[test]
+    fn a_claim_that_a_removal_walks_is_left_to_it() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let trash = std::rc::Rc::new(managed(&temp).with_sync_root(Some(root.clone())));
+        let lock = std::rc::Rc::new(std::cell::Cell::new(Lock::Taken));
+        let walked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _hook = after_a_claim({
+            let (trash, lock, walked) = (trash.clone(), lock.clone(), walked.clone());
+            move |_| {
+                if lock.get() == Lock::Taken {
+                    // The hold, not the age, keeps a cleaner out.
+                    trash.purge_expired(SystemTime::now() + Duration::from_secs(2 * 3_600));
+                }
+                LOCK_FILE_OPEN_FAILS.with(|fails| {
+                    if lock.get() == Lock::Full {
+                        fails.set(None);
+                    }
+                });
+                trash.purge_expired(SystemTime::now());
+                assert_eq!(trash.empty(), 0);
+                let claimed = names_in(trash.root())
+                    .into_iter()
+                    .find(|name| name.contains(CLAIM_SUFFIX))
+                    .expect("the claim");
+                assert!(
+                    trash.root().join(claimed).join("docs/inner/a.txt").exists(),
+                    "a cleaner walked a claim that a removal walks"
+                );
+                walked.borrow_mut().push(lock.get());
+            }
+        });
+
+        for case in [Lock::Taken, Lock::None, Lock::Full] {
+            let folder = root.join("docs");
+            fs::create_dir_all(folder.join("inner")).expect("folder");
+            fs::write(folder.join("inner/a.txt"), b"a").expect("a");
+            let Disposition::Managed(id) = trash
+                .discard(&folder, "cloud-delete", at(100), &|| true)
+                .expect("discard")
+            else {
+                panic!("managed trash expected");
+            };
+            lock.set(case);
+            let fails = match case {
+                Lock::Taken => None,
+                Lock::None => Some(io::ErrorKind::Unsupported),
+                Lock::Full => {
+                    let entry_dir = trash.entry_dir(&id).expect("the entry");
+                    fs::remove_file(lock_path(&entry_dir)).expect("no lock file");
+                    Some(io::ErrorKind::StorageFull)
+                }
+            };
+            LOCK_FILE_OPEN_FAILS.with(|open| open.set(fails));
+            assert!(trash.remove_entry(&id));
+            LOCK_FILE_OPEN_FAILS.with(|open| open.set(None));
+            assert!(names_in(trash.root()).is_empty());
+        }
+        assert_eq!(*walked.borrow(), [Lock::Taken, Lock::None, Lock::Full]);
+    }
+
+    /// Two cleaners that find one old claim, with no lock: the first
+    /// claims it again with one rename and walks only its own claim. The
+    /// second finds that claim new and the old one gone, and walks
+    /// nothing. A second cleaner that read the old name before the
+    /// rename fails to rename it, and walks nothing either.
+    #[test]
+    fn two_cleaners_never_walk_one_claim() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        fs::write(folder.join("inner/a.txt"), b"a").expect("a");
+        let trash = std::rc::Rc::new(managed(&temp).with_sync_root(Some(root.clone())));
+        let Disposition::Managed(id) = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        let entry_dir = trash.entry_dir(&id).expect("the entry");
+        let stopped_at = SystemTime::now() - Duration::from_secs(2 * 3_600);
+        let stopped = claim_path(&entry_dir, stopped_at);
+        fs::rename(&entry_dir, &stopped).expect("a claim that stopped");
+        let second = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _hook = after_a_claim({
+            let (trash, second, stopped) = (trash.clone(), second.clone(), stopped.clone());
+            move |entry_dir| {
+                remove_a_stopped_claim(&stopped, entry_dir, stopped_at, SystemTime::now());
+                assert_eq!(trash.empty(), 0);
+                trash.purge_expired(SystemTime::now());
+                let claimed = names_in(trash.root())
+                    .into_iter()
+                    .find(|name| name.contains(CLAIM_SUFFIX))
+                    .expect("the claim");
+                assert_ne!(trash.root().join(&claimed), stopped);
+                assert!(
+                    trash.root().join(claimed).join("docs/inner/a.txt").exists(),
+                    "a second cleaner walked the claim"
+                );
+                second.set(true);
+            }
+        });
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(Some(io::ErrorKind::Unsupported)));
+
+        trash.purge_expired(SystemTime::now());
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
+
+        assert!(second.get());
+        assert!(names_in(trash.root()).is_empty());
+    }
+
+    /// A link at the place of an entry is no entry: it is not listed,
+    /// a restore finds nothing, and an empty and the purge never reach
+    /// what it points at.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_trash_reaches_nothing_out_of_it() {
+        let temp = TempDir::new().expect("temp");
+        let trash = managed(&temp);
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("elsewhere");
+        fs::write(elsewhere.join("victim.txt"), b"keep").expect("victim");
+        let meta = TrashEntry {
+            id: "100-0000".to_string(),
+            profile_id: "default".to_string(),
+            original_path: temp.path().join("restored.txt"),
+            file_name: "victim.txt".to_string(),
+            kind: "file".to_string(),
+            reason: "cloud-delete".to_string(),
+            discarded_at_ms: 100_000,
+            size_bytes: 4,
+        };
+        fs::write(
+            elsewhere.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
+            serde_json::to_vec(&meta).expect("meta"),
+        )
+        .expect("write meta");
+        fs::create_dir_all(trash.root()).expect("location");
+        std::os::unix::fs::symlink(&elsewhere, trash.root().join("100-0000")).expect("a link");
+
+        assert!(trash.list().is_empty());
+        let error = trash.restore("100-0000").expect_err("no entry");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert_eq!(trash.empty(), 0);
+        trash.purge_expired(SystemTime::now() + Duration::from_secs(30 * 24 * 3_600));
+        assert_eq!(
+            fs::read(elsewhere.join("victim.txt")).expect("victim"),
+            b"keep"
+        );
+        assert!(!temp.path().join("restored.txt").exists());
+    }
+
+    /// A metadata file whose item name is a path names no item. The
+    /// entry is not listed and cannot be restored, and the purge removes
+    /// the entry folder and never the path that the name points at.
+    #[test]
+    fn an_item_name_that_is_a_path_reaches_nothing_out_of_its_entry() {
+        let temp = TempDir::new().expect("temp");
+        let trash = managed(&temp);
+        let outside = temp.path().join("outside.txt");
+        fs::write(&outside, b"keep").expect("outside");
+        let names = [
+            "../../../outside.txt".to_string(),
+            outside.to_string_lossy().into_owned(),
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let id = format!("100-000{index}");
+            let entry_dir = trash.root().join(&id);
+            fs::create_dir_all(&entry_dir).expect("entry");
+            let meta = TrashEntry {
+                id: id.clone(),
+                profile_id: "default".to_string(),
+                original_path: temp.path().join("restored.txt"),
+                file_name: name.clone(),
+                kind: "file".to_string(),
+                reason: "cloud-delete".to_string(),
+                discarded_at_ms: 100_000,
+                size_bytes: 4,
+            };
+            fs::write(
+                entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
+                serde_json::to_vec(&meta).expect("meta"),
+            )
+            .expect("write meta");
+            let error = trash.restore(&id).expect_err("no item");
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        }
+        assert!(trash.list().is_empty());
+
+        let past_the_retention = SystemTime::now() + Duration::from_secs(2 * 3_600);
+        assert_eq!(trash.purge_expired(past_the_retention), 2);
+        assert_eq!(fs::read(&outside).expect("outside stays"), b"keep");
+        assert!(!temp.path().join("restored.txt").exists());
+        assert!(names_in(trash.root()).is_empty());
+    }
+
+    /// The reap of stale staging folders moves a staging folder aside
+    /// for a moment, also one that a restore copies into. The copy then
+    /// stops: the restore fails, the item stays whole in the trash, and
+    /// nothing is at its place.
+    #[test]
+    fn a_restore_whose_staging_folder_goes_away_during_the_copy_keeps_its_item() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        fs::write(folder.join("a.txt"), b"a").expect("a");
+        fs::write(folder.join("inner/b.txt"), b"b").expect("b");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        trash.rename_crosses_devices = true;
+        let _hook = {
+            let (root, id, aside) = (root.clone(), id.clone(), root.join("aside"));
+            fs_ops::copy_hook::set(move |destination| {
+                if let Some(staging) = staging_holding(destination, &root, &id, "inner") {
+                    fs::rename(&staging, &aside).expect("the staging folder moves aside");
+                }
+            })
+        };
+
+        let stopped = trash.restore(&id).expect_err("the copy stops");
+        assert_eq!(stopped.kind(), io::ErrorKind::NotFound, "{stopped}");
+        assert!(!folder.exists(), "nothing is at the place of the item");
+        assert!(
+            stagings(&root, &id).is_empty(),
+            "the staging folder is not made again"
+        );
+        assert_eq!(trash.list().len(), 1);
+        let payload = payload_path(&trash.entry_dir(&id).expect("the entry"), "docs");
+        assert_eq!(fs::read(payload.join("a.txt")).expect("a"), b"a");
+        assert_eq!(fs::read(payload.join("inner/b.txt")).expect("b"), b"b");
+    }
+
+    /// The names in a trash folder: the entry folders and their lock
+    /// files.
+    fn names_in(location: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(location)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The staging folders of the restores of the entry `id` in `root`.
+    fn stagings(root: &Path, id: &str) -> Vec<PathBuf> {
+        let prefix = format!("{}restore-{id}-", constants::provider::TEMP_FILE_PREFIX);
+        names_in(root)
+            .into_iter()
+            .filter(|name| name.starts_with(&prefix))
+            .map(|name| root.join(name))
+            .collect()
+    }
+
+    /// The staging folder in `root` of a restore of the entry `id`,
+    /// when `destination` is its entry `name`.
+    fn staging_holding(destination: &Path, root: &Path, id: &str, name: &str) -> Option<PathBuf> {
+        let staging = destination.parent()?;
+        let prefix = format!("{}restore-{id}-", constants::provider::TEMP_FILE_PREFIX);
+        (destination.file_name()? == name
+            && staging.parent()? == root
+            && staging.file_name()?.to_str()?.starts_with(&prefix))
+        .then(|| staging.to_path_buf())
+    }
+
+    /// Two restores of one entry, as from the daemon and from
+    /// `vapor trash restore`: the second one finds the entry held while
+    /// the first one copies it, fails, and changes nothing. The first
+    /// one ends whole.
+    #[test]
+    fn a_second_restore_of_a_held_entry_fails_and_changes_nothing() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        fs::write(folder.join("a.txt"), b"a").expect("a");
+        fs::write(folder.join("inner/b.txt"), b"b").expect("b");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        trash.rename_crosses_devices = true;
+        let mut other = managed(&temp).with_sync_root(Some(root.clone()));
+        other.rename_crosses_devices = true;
+        let payload = payload_path(&trash.entry_dir(&id).expect("the entry"), "docs");
+        let second = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let _hook = {
+            let (root, id, payload, second) =
+                (root.clone(), id.clone(), payload.clone(), second.clone());
+            fs_ops::copy_hook::set(move |destination| {
+                if let Some(staging) = staging_holding(destination, &root, &id, "inner") {
+                    let refused = other.restore(&id).map_err(|error| error.kind());
+                    let whole = staging.is_dir()
+                        && fs::read(payload.join("a.txt")).is_ok_and(|a| a == b"a")
+                        && fs::read(payload.join("inner/b.txt")).is_ok_and(|b| b == b"b");
+                    *second.borrow_mut() = Some((refused, whole));
+                }
+            })
+        };
+
+        assert_eq!(trash.restore(&id).expect("the first restore"), folder);
+        assert_eq!(
+            *second.borrow(),
+            Some((Err(io::ErrorKind::ResourceBusy), true)),
+            "the second restore is refused, and the staging folder and the item stay"
+        );
+        assert_eq!(fs::read(folder.join("a.txt")).expect("a"), b"a");
+        assert_eq!(fs::read(folder.join("inner/b.txt")).expect("b"), b"b");
+        assert!(trash.list().is_empty());
+        assert!(names_in(trash.root()).is_empty(), "no lock file stays");
+    }
+
+    /// Two restores by copy of one entry with no lock, the second during
+    /// the copy of the first, each stage under a name of their own. The
+    /// removal of the entry after the second restore fails, so the first
+    /// copy goes on: both copies land whole, one at the place of the item
+    /// and one next to it, and the entry goes with the first restore.
+    #[test]
+    fn two_restores_by_copy_of_one_entry_with_no_lock_both_land_whole() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        fs::write(folder.join("a.txt"), b"a").expect("a");
+        fs::write(folder.join("inner/b.txt"), b"b").expect("b");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        trash.rename_crosses_devices = true;
+        let mut other = managed(&temp).with_sync_root(Some(root.clone()));
+        other.rename_crosses_devices = true;
+        let second = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let _hook = {
+            let (root, id, second) = (root.clone(), id.clone(), second.clone());
+            fs_ops::copy_hook::set(move |destination| {
+                if staging_holding(destination, &root, &id, "inner").is_some() {
+                    CLAIM_FAILS.with(|fails| fails.set(Some(io::ErrorKind::PermissionDenied)));
+                    *second.borrow_mut() = Some(other.restore(&id).map_err(|error| error.kind()));
+                    CLAIM_FAILS.with(|fails| fails.set(None));
+                }
+            })
+        };
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(Some(io::ErrorKind::Unsupported)));
+
+        let first = trash.restore(&id);
+        LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
+
+        assert_eq!(*second.borrow(), Some(Ok(folder.clone())));
+        let beside = restored_beside(&folder, &id);
+        assert_eq!(first.expect("the first restore"), beside);
+        for copy in [&folder, &beside] {
+            assert_eq!(fs::read(copy.join("a.txt")).expect("a"), b"a");
+            assert_eq!(fs::read(copy.join("inner/b.txt")).expect("b"), b"b");
+        }
+        assert!(trash.list().is_empty());
+        assert!(names_in(trash.root()).is_empty());
+        assert!(stagings(&root, &id).is_empty());
+    }
+
+    /// A cleaner whose walk cannot remove the item gives the entry its
+    /// name back: it is listed and can be restored whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleaner_whose_walk_fails_gives_the_entry_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("locked")).expect("folder");
+        fs::write(folder.join("locked/a.txt"), b"a").expect("a");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        let entry_dir = trash.entry_dir(&id).expect("the entry");
+        let locked = payload_path(&entry_dir, "docs").join("locked");
+        // Nothing can be removed from `locked`, so the walk stops.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).expect("lock");
+        if fs::write(locked.join("probe"), b"").is_ok() {
+            // Running as a user that permissions do not stop.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+            return;
+        }
+        let stopped = claim_path(
+            &entry_dir,
+            SystemTime::now() - Duration::from_secs(2 * 3_600),
+        );
+        fs::rename(&entry_dir, &stopped).expect("a claim that stopped");
+
+        trash.purge_expired(SystemTime::now());
+        let listed = trash.list();
+        let held = |entry: &Path| entry.join("docs/locked");
+        for kept in [held(&entry_dir), held(&stopped)] {
+            if kept.exists() {
+                fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).expect("unlock");
+            }
+        }
+        assert_eq!(listed.len(), 1, "the entry got its name back");
+        assert_eq!(listed[0].id, id);
+        assert!(!stopped.exists());
+        assert_eq!(trash.restore(&id).expect("restore"), folder);
+        assert_eq!(fs::read(folder.join("locked/a.txt")).expect("a"), b"a");
+    }
+
+    /// An entry that another process holds (a restore that copies it) is
+    /// passed over by an empty, a purge, and a take for room, and a
+    /// restore of it fails. Once the hold ends, each acts on it.
+    #[test]
+    fn an_empty_a_purge_and_a_take_pass_over_an_entry_that_another_process_holds() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let discard = |name: &str| {
+            fs::write(root.join(name), name.as_bytes()).expect("seed");
+            match trash
+                .discard(&root.join(name), "cloud-delete", at(100), &|| true)
+                .expect("discard")
+            {
+                Disposition::Managed(id) => id,
+                other => panic!("managed trash expected, got {other:?}"),
+            }
+        };
+        let held = discard("held.txt");
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(trash.root().join(format!("{held}.lock")))
+            .expect("the lock file of the entry");
+        lock.try_lock().expect("the other process holds the entry");
+        let later = at(100 + 7 * 24 * 3_600);
+        let volume = fs_ops::volume_of(trash.root()).expect("volume");
+
+        assert_eq!(
+            trash.restore(&held).expect_err("held").kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.purge_expired(later), 0);
+        assert_eq!(
+            remove_days(&days_in(&[trash.root().to_path_buf()], &volume, later)),
+            (0, 0)
+        );
+        assert_eq!(trash.list().len(), 1, "the held entry stays");
+
+        lock.unlock().expect("the other process lets go");
+        drop(lock);
+        assert_eq!(trash.empty(), 1);
+        assert!(names_in(trash.root()).is_empty(), "no lock file stays");
+    }
+
+    /// A child that the daemon starts holds a copy of each open file
+    /// until its exec. A hold that ends while such a copy is open
+    /// leaves its entry free all the same.
+    #[test]
+    fn a_hold_that_ends_frees_its_entry_while_a_copy_of_its_lock_file_is_open() {
+        let temp = TempDir::new().expect("temp");
+        let entry_dir = temp.path().join("100000-0000");
+        fs::create_dir(&entry_dir).expect("entry");
+        let hold = Hold::take(&entry_dir).expect("lock").expect("free");
+        let copy = hold
+            .lock
+            .as_ref()
+            .expect("this volume takes a lock")
+            .try_clone()
+            .expect("a copy of the open lock file");
+
+        drop(hold);
+
+        assert!(
+            Hold::take(&entry_dir).expect("lock").is_some(),
+            "the entry is free while the copy is open"
+        );
+        drop(copy);
+    }
+
+    /// Each entry has one lock file next to it, which goes with the
+    /// entry. A lock file that a stopped process left with no entry goes
+    /// with the purge once it is old. An entry from before the lock
+    /// files gets one from its first holder.
+    #[test]
+    fn a_lock_file_lives_as_long_as_its_entry() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let discard = |name: &str| {
+            fs::write(root.join(name), name.as_bytes()).expect("seed");
+            match trash
+                .discard(&root.join(name), "cloud-delete", at(100), &|| true)
+                .expect("discard")
+            {
+                Disposition::Managed(id) => id,
+                other => panic!("managed trash expected, got {other:?}"),
+            }
+        };
+        let (first, second) = (discard("first.txt"), discard("second.txt"));
+        let mut expected = vec![
+            first.clone(),
+            format!("{first}.lock"),
+            second.clone(),
+            format!("{second}.lock"),
+        ];
+        expected.sort();
+        assert_eq!(names_in(trash.root()), expected);
+
+        trash.restore(&first).expect("restore");
+        assert_eq!(
+            names_in(trash.root()),
+            vec![second.clone(), format!("{second}.lock")]
+        );
+
+        fs::remove_file(trash.root().join(format!("{second}.lock"))).expect("an older entry");
+        assert_eq!(trash.empty(), 1);
+        assert!(names_in(trash.root()).is_empty());
+
+        let left = trash.root().join("100000-0042.lock");
+        fs::write(&left, b"").expect("left by a stop");
+        fs::File::options()
+            .write(true)
+            .open(&left)
+            .and_then(|file| file.set_modified(at(100)))
+            .expect("time");
+        let wait = constants::trash::ENTRY_WITHOUT_PAYLOAD_SECONDS;
+        trash.purge_expired(at(100 + wait - 1));
+        assert!(left.exists(), "a young one can be a discard that starts");
+        trash.purge_expired(at(100 + wait + 1));
+        assert!(!left.exists(), "an old one goes");
+    }
+
+    /// An item that takes the path of an entry at the moment of its
+    /// restore stays as it is: the entry goes next to it, on one volume
+    /// and from another one.
+    #[test]
+    fn a_restore_never_replaces_an_item_that_takes_its_path_at_that_moment() {
+        for crosses_devices in [false, true] {
+            let temp = TempDir::new().expect("temp");
+            let root = temp.path().join("root");
+            fs::create_dir_all(&root).expect("root");
+            let file = root.join("notes.txt");
+            let folder = root.join("album");
+            fs::write(&file, b"old").expect("seed");
+            fs::create_dir_all(folder.join("inner")).expect("seed");
+            fs::write(folder.join("inner/photo.jpg"), b"old").expect("seed");
+            let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+            let discard = |path: &Path| match trash
+                .discard(path, "cloud-delete", at(100), &|| true)
+                .expect("discard")
+            {
+                Disposition::Managed(id) => id,
+                other => panic!("managed trash expected, got {other:?}"),
+            };
+            let (file_id, folder_id) = (discard(&file), discard(&folder));
+            trash.rename_crosses_devices = crosses_devices;
+
+            let taken = file.clone();
+            trash.before_move = Some(Arc::new(move || {
+                fs::write(&taken, b"new").expect("a download takes the path");
+            }));
+            let landed = trash.restore(&file_id).expect("restore");
+            assert_eq!(landed, restored_beside(&file, &file_id));
+            assert_eq!(fs::read(&file).expect("kept"), b"new");
+            assert_eq!(fs::read(&landed).expect("restored"), b"old");
+
+            let taken = folder.clone();
+            trash.before_move = Some(Arc::new(move || {
+                fs::create_dir(&taken).expect("an empty folder takes the path");
+            }));
+            let landed = trash.restore(&folder_id).expect("restore");
+            assert_eq!(landed, restored_beside(&folder, &folder_id));
+            assert!(fs::read_dir(&folder).expect("kept").next().is_none());
+            assert_eq!(
+                fs::read(landed.join("inner/photo.jpg")).expect("restored"),
+                b"old"
+            );
+            assert!(
+                trash.list().is_empty(),
+                "crosses devices: {crosses_devices}"
+            );
+        }
     }
 
     /// A link at a folder of the root (one that the user made, or one
@@ -1915,6 +3436,7 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .flatten()
+                .filter(|entry| is_an_entry_id(&entry.file_name()))
                 .map(|entry| is_filling(&entry.path()))
                 .collect();
             seen.lock().expect("not poisoned").extend(entries);
@@ -2004,7 +3526,12 @@ mod tests {
         assert_eq!(purge(), 1, "only what is past the retention goes");
         let left = |profile: &str| {
             fs::read_dir(trash_root.join(profile))
-                .map(|entries| entries.count())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| is_an_entry_id(&entry.file_name()))
+                        .count()
+                })
                 .unwrap_or(0)
         };
         assert_eq!(left("removed"), 1, "the recent entry stays");
@@ -2435,7 +3962,7 @@ mod tests {
         let entry = fs::read_dir(trash.root())
             .expect("the trash")
             .flatten()
-            .next()
+            .find(|entry| is_an_entry_id(&entry.file_name()))
             .expect("an entry");
         vapor_shared::paths::canonicalize(&entry.path().join("folder")).expect("landed")
     }
