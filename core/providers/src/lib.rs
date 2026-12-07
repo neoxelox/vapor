@@ -383,6 +383,14 @@ pub struct TransferOutcome {
     /// The id of the remote object that the transfer wrote or read
     /// ([`RemoteEntry::id`]). `None` on a backend without ids.
     pub remote_id: Option<String>,
+    /// The folders above the object that the transfer used, from the
+    /// top down, each with its id: the ones that it found or made on its
+    /// way, and the folder that holds the object comes last. The root
+    /// is never one of them. A walk that starts below the root, at a
+    /// folder that a request confirmed a moment ago, names that folder
+    /// and no folder above it: a folder that is not named can still be
+    /// there. Empty on a backend without ids.
+    pub folder_ids: Vec<(RemotePath, String)>,
 }
 
 /// A chunked upload or download in flight. Sessions hold whatever
@@ -1339,6 +1347,7 @@ impl TransferSession for NoopTransferSession {
             content_hash: filesystem::hash_hex_of_bytes(b""),
             remote_modified_at: None,
             remote_id: None,
+            folder_ids: Vec::new(),
         }))
     }
 

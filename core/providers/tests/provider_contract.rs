@@ -1113,6 +1113,18 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
             downloaded.remote_id, written.remote_id,
             "{name}: a download names the object it read by the id of its upload"
         );
+        // A transfer names the folder that holds its object by the id
+        // that the listing gives the folder.
+        let folder = listed_id(&entries, "ids")
+            .map(|id| (path("ids"), id))
+            .into_iter()
+            .collect::<Vec<_>>();
+        for (what, transfer) in [("upload", &written), ("download", &downloaded)] {
+            assert_eq!(
+                transfer.folder_ids, folder,
+                "{name}: the folders of the {what}"
+            );
+        }
 
         // An overwrite writes the same object: its id stays.
         let overwritten = upload(
@@ -1454,6 +1466,7 @@ impl Provider for MockObjectStoreProvider {
                 content_hash: hash,
                 remote_modified_at: None,
                 remote_id: None,
+                folder_ids: Vec::new(),
             }),
         }))
     }
@@ -1478,6 +1491,7 @@ impl Provider for MockObjectStoreProvider {
                 content_hash: hash_hex_of_bytes(&content),
                 remote_modified_at: None,
                 remote_id: None,
+                folder_ids: Vec::new(),
             }),
         }))
     }
@@ -1648,6 +1662,20 @@ impl IdStore {
         }
         Ok(())
     }
+
+    /// The folders above `path`, from the top down, with their ids.
+    fn folder_ids_above(&self, path: &RemotePath) -> Vec<(RemotePath, String)> {
+        let mut folders = Vec::new();
+        let mut parent = path.parent();
+        while let Some(folder) = parent.filter(|folder| !folder.is_root()) {
+            if let Some(object) = self.objects.get(folder.as_str()) {
+                folders.push((folder.clone(), object.id.clone()));
+            }
+            parent = folder.parent();
+        }
+        folders.reverse();
+        folders
+    }
 }
 
 impl MockIdStoreProvider {
@@ -1751,6 +1779,7 @@ impl Provider for MockIdStoreProvider {
                 content_hash: hash_hex_of_bytes(&file.content),
                 remote_modified_at: Some(file.modified_at),
                 remote_id: Some(id.to_string()),
+                folder_ids: store.folder_ids_above(&request.remote_path),
             }),
         }))
     }
@@ -1858,6 +1887,7 @@ impl IdUploadSession {
             content_hash: hash_hex_of_bytes(&content),
             remote_modified_at: Some(modified_at),
             remote_id: Some(id.clone()),
+            folder_ids: store.folder_ids_above(path),
         };
         store.objects.insert(
             path.as_str().to_string(),

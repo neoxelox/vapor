@@ -125,6 +125,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: the version that a save replaced in the same moment is now also kept when Vapor stopped before it recorded the save and another device or program wrote the file again before the next start. The copy of such a version now moves like other transfers, within the bandwidth limit, and waits while sync is paused.
 - A file that another device changed in the moment this device deleted it no longer stays in the trash of the cloud when the connection drops or Vapor stops in that moment: the next check puts it back, as a copy next to the name when a newer file has it. A stop of Vapor now waits up to 4 seconds for such deletions.
 - A folder that the cloud removed no longer stays on this device, empty, when a download into it was cut by a crash or still ran at that moment.
+- Google Drive: a folder that gets another name in the cloud is one rename on this device also when it came to this device after the last full scan, sent from it or brought to it. A folder synced before this version waits for the next full scan. A rename made on this device no longer moves another object that took the old name in the cloud.
 
 ### Docs
 

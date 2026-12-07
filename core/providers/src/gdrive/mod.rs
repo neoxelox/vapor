@@ -153,6 +153,10 @@ struct Found {
     joining: Vec<String>,
     /// Where the walk found no live entry, when it found none.
     missing: Option<Missing>,
+    /// The folders above `file` that the lookup resolved, from the top
+    /// down, each with its id. A folder read in a folder that joins is
+    /// not one of them: it is not where its path says.
+    folders: Vec<(String, String)>,
 }
 
 /// The name of a path that a walk found no live entry for.
@@ -1242,6 +1246,7 @@ impl TransferSession for RevisionCopySession {
                             .unwrap_or_default(),
                         remote_modified_at: None,
                         remote_id: None,
+                        folder_ids: Vec::new(),
                     };
                     self.give_back(Vec::new(), false);
                     Ok(TransferStep::Completed(outcome))
@@ -3347,29 +3352,34 @@ impl GoogleDriveProvider {
         Ok(the_one_the_name_stands_for(list.files, name))
     }
 
-    /// Whether a cache-hit file still names `path`: identical leaf name and
-    /// parent folder. An external rename or move leaves the cached id
-    /// valid but pointing at a different name/parent, so a stale hit would
-    /// otherwise upload local edits onto the wrong file (or one moved
-    /// outside the sync root) and never recreate the original.
-    fn cached_hit_still_matches(
+    /// The id of the folder that holds a cache-hit file at `path`, when
+    /// the file still names `path`: identical leaf name and parent
+    /// folder. `None` when it does not. An external rename or move
+    /// leaves the cached id valid but pointing at a different
+    /// name/parent, so a stale hit would otherwise upload local edits
+    /// onto the wrong file (or one moved outside the sync root) and
+    /// never recreate the original.
+    fn folder_of_a_cached_hit(
         &self,
         path: &RemotePath,
         file: &GdFile,
         root_id: &str,
-    ) -> Result<bool, ProviderError> {
+    ) -> Result<Option<String>, ProviderError> {
         let leaf = path.as_str().rsplit('/').next().unwrap_or("");
         if file.name != leaf {
-            return Ok(false);
+            return Ok(None);
         }
         let expected_parent = match path.parent() {
             Some(parent) if !parent.is_root() => match self.resolve_folder_id(&parent)? {
                 Some(parent_id) => parent_id,
-                None => return Ok(false),
+                None => return Ok(None),
             },
             _ => root_id.to_string(),
         };
-        Ok(file.parents.iter().any(|parent| parent == &expected_parent))
+        Ok(file
+            .parents
+            .contains(&expected_parent)
+            .then_some(expected_parent))
     }
 
     /// Whether a look that found `file` away from `path`, where the
@@ -3593,6 +3603,7 @@ impl GoogleDriveProvider {
                 joined: false,
                 joining: Vec::new(),
                 missing: None,
+                folders: Vec::new(),
             });
         }
         let cached_id = self
@@ -3605,30 +3616,39 @@ impl GoogleDriveProvider {
         if let Some(id) = cached_id {
             let url = format!("{API_BASE}/files/{id}?fields={FILE_FIELDS}");
             match self.api_json::<GdFile>("GET", url, None) {
-                Ok(file)
-                    if !file.trashed && self.cached_hit_still_matches(path, &file, &root_id)? =>
-                {
-                    return Ok(Found {
-                        file: Some(file),
-                        joined: false,
-                        joining: Vec::new(),
-                        missing: None,
-                    });
+                Ok(file) if !file.trashed => {
+                    if let Some(holder) = self.folder_of_a_cached_hit(path, &file, &root_id)? {
+                        let folders = path
+                            .parent()
+                            .filter(|parent| !parent.is_root())
+                            .map(|parent| (parent.as_str().to_string(), holder))
+                            .into_iter()
+                            .collect();
+                        return Ok(Found {
+                            file: Some(file),
+                            joined: false,
+                            joining: Vec::new(),
+                            missing: None,
+                            folders,
+                        });
+                    }
+                    // Renamed or moved away, itself or with a folder
+                    // above it: the path is no longer the object's, and
+                    // the walk looks for it again. The object keeps its
+                    // old place until an entry in the feed, which can
+                    // come after this look, moves it or ends it. Under a
+                    // folder whose path another object holds now, no
+                    // entry moves or ends a place, so the look forgets
+                    // it.
+                    if self.keeps_its_place(path, &file) {
+                        self.unbind_path(path.as_str());
+                    } else {
+                        self.evict_path(path.as_str());
+                    }
                 }
                 // Trashed or 404: the cached mapping is stale. Evict and
                 // fall through to the fresh segment walk so we never
                 // write into (or read) whatever file the id now names.
-                Ok(file) if file.trashed => self.evict_path(path.as_str()),
-                // Renamed or moved away, itself or with a folder above
-                // it: the path is no longer the object's, and the walk
-                // looks for it again. The object keeps its old place
-                // until an entry in the feed, which can come after this
-                // look, moves it or ends it. Under a folder whose path
-                // another object holds now, no entry moves or ends a
-                // place, so the look forgets it.
-                Ok(file) if self.keeps_its_place(path, &file) => {
-                    self.unbind_path(path.as_str());
-                }
                 Ok(_) => self.evict_path(path.as_str()),
                 Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
                     self.evict_path(path.as_str());
@@ -3642,6 +3662,7 @@ impl GoogleDriveProvider {
         let mut joining = Vec::new();
         let mut joined = false;
         let mut walked = String::new();
+        let mut folders = Vec::new();
         let segments: Vec<&str> = path.as_str().split('/').collect();
         for (index, segment) in segments.iter().enumerate() {
             if !walked.is_empty() {
@@ -3670,6 +3691,7 @@ impl GoogleDriveProvider {
                         folder_id: parent_id,
                         at: index,
                     }),
+                    folders: Vec::new(),
                 });
             };
             // What a read finds in a folder that joins is not where its
@@ -3684,7 +3706,11 @@ impl GoogleDriveProvider {
                     joined,
                     joining,
                     missing: None,
+                    folders,
                 });
+            }
+            if !joined {
+                folders.push((walked.clone(), file.id.clone()));
             }
             parent_id = file.id;
         }
@@ -3693,22 +3719,35 @@ impl GoogleDriveProvider {
             joined,
             joining: Vec::new(),
             missing: None,
+            folders: Vec::new(),
         })
     }
 
     /// Resolves the parent folder id for `path`, creating intermediate
     /// folders as needed (uploads into fresh directories).
     fn ensure_parent_id(&self, path: &RemotePath) -> Result<String, ProviderError> {
+        Ok(self.ensure_parent_folders(path)?.0)
+    }
+
+    /// [`Self::ensure_parent_id`], with the folders that it resolved,
+    /// from the top down, each with its id: every folder on the way
+    /// after a walk, and only the parent when an upload resolved it a
+    /// moment ago.
+    fn ensure_parent_folders(
+        &self,
+        path: &RemotePath,
+    ) -> Result<(String, Vec<(String, String)>), ProviderError> {
         let root_id = self.require_root_id()?;
         let Some(parent) = path.parent() else {
-            return Ok(root_id);
+            return Ok((root_id, Vec::new()));
         };
         if parent.is_root() {
-            return Ok(root_id);
+            return Ok((root_id, Vec::new()));
         }
+        let only_the_parent = |id: String| (id.clone(), vec![(parent.as_str().to_string(), id)]);
         // The common case: another upload into this folder a moment ago.
         if let Some(id) = self.folder_id_confirmed_within(parent.as_str(), FOLDER_WRITE_TRUST) {
-            return Ok(id);
+            return Ok(only_the_parent(id));
         }
         // One walk at a time: the second one finds what the first made.
         let _creating = self
@@ -3716,10 +3755,11 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(id) = self.folder_id_confirmed_within(parent.as_str(), FOLDER_WRITE_TRUST) {
-            return Ok(id);
+            return Ok(only_the_parent(id));
         }
         let mut parent_id = root_id;
         let mut walked = String::new();
+        let mut folders = Vec::new();
         for segment in parent.as_str().split('/') {
             if !walked.is_empty() {
                 walked.push('/');
@@ -3727,6 +3767,7 @@ impl GoogleDriveProvider {
             walked.push_str(segment);
             if let Some(id) = self.folder_id_confirmed_within(&walked, FOLDER_WRITE_TRUST) {
                 parent_id = id;
+                folders.push((walked.clone(), parent_id.clone()));
                 continue;
             }
             parent_id = match self.find_child(&parent_id, segment)? {
@@ -3735,8 +3776,9 @@ impl GoogleDriveProvider {
             };
             self.cache_mapping(&walked, &parent_id);
             self.trust_folder(&walked);
+            folders.push((walked.clone(), parent_id.clone()));
         }
-        Ok(parent_id)
+        Ok((parent_id, folders))
     }
 
     /// Makes a folder on the way to a path that this device writes
@@ -4567,7 +4609,11 @@ impl Provider for GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .note_upload(&request.op_id);
         self.no_merge_is_under_way_at(request.remote_path.as_str())?;
-        let existing = self.resolve_to_write(&request.remote_path)?;
+        let found = self.look_up(&request.remote_path, false)?;
+        if found.joined {
+            return Err(twins::a_write_waits_for_the_merge());
+        }
+        let (existing, mut folders) = (found.file, found.folders);
         // The object can be one that this provider made a moment ago,
         // whose name is not checked yet: the name is settled first,
         // and the upload writes over the object that it stands for.
@@ -4612,14 +4658,18 @@ impl Provider for GoogleDriveProvider {
         // The folder and the name of a file that this upload makes.
         let new_in = match &existing {
             Some(_) => None,
-            None => Some((
-                self.ensure_parent_id(&request.remote_path)?,
-                request
-                    .remote_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string(),
-            )),
+            None => {
+                let (parent_id, on_the_way) = self.ensure_parent_folders(&request.remote_path)?;
+                folders = on_the_way;
+                Some((
+                    parent_id,
+                    request
+                        .remote_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string(),
+                ))
+            }
         };
         let metadata = match &new_in {
             // Updating content keeps identity; only appProperties move.
@@ -4664,6 +4714,7 @@ impl Provider for GoogleDriveProvider {
             new_in,
             made: None,
             name_to_check,
+            folder_ids: folder_paths(folders),
             _open: open,
             overwritten,
             file_id: existing.map(|file| file.id),
@@ -4697,7 +4748,8 @@ impl Provider for GoogleDriveProvider {
         &self,
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
-        let file = self.resolve(&request.remote_path)?.ok_or_else(|| {
+        let found = self.look_up(&request.remote_path, false)?;
+        let file = found.file.ok_or_else(|| {
             ProviderError::not_found(format!(
                 "remote file {} does not exist",
                 request.remote_path
@@ -4720,6 +4772,7 @@ impl Provider for GoogleDriveProvider {
             provider: self.handle(),
             expected_md5: file.md5_checksum.clone().filter(|md5| !md5.is_empty()),
             file_id: file.id,
+            folder_ids: folder_paths(found.folders),
             remote_modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
             destination: Some(destination),
             destination_path: request.destination,
@@ -5585,6 +5638,9 @@ enum UploadState {
 struct GdriveUploadSession {
     state: UploadState,
     tokens: Arc<TokenManager>,
+    /// The folders that the upload found or made on its way
+    /// ([`TransferOutcome::folder_ids`]).
+    folder_ids: Vec<(RemotePath, String)>,
     /// `Some` when updating an existing file.
     file_id: Option<String>,
     metadata: serde_json::Value,
@@ -6191,6 +6247,7 @@ impl GdriveUploadSession {
             remote_modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
             content_hash,
             remote_id,
+            folder_ids: self.folder_ids.clone(),
         })
     }
 
@@ -6445,6 +6502,7 @@ impl TransferSession for GdriveUploadSession {
                                 .as_deref()
                                 .and_then(parse_rfc3339_millis),
                             remote_id,
+                            folder_ids: self.folder_ids.clone(),
                         }))
                     }
                     _ => {
@@ -6506,6 +6564,9 @@ impl Drop for GdriveUploadSession {
 struct GdriveDownloadSession {
     provider: ProviderHandle,
     file_id: String,
+    /// The folders that the lookup of the file resolved
+    /// ([`TransferOutcome::folder_ids`]).
+    folder_ids: Vec<(RemotePath, String)>,
     /// Drive's checksum of the file when the download began. The
     /// download reads the file in ranges, and nothing pins a range to a
     /// revision: a file that is replaced while it comes down gives the
@@ -6619,8 +6680,18 @@ impl GdriveDownloadSession {
             content_hash,
             remote_modified_at: self.remote_modified_at,
             remote_id: Some(self.file_id.clone()).filter(|id| !id.is_empty()),
+            folder_ids: self.folder_ids.clone(),
         }))
     }
+}
+
+/// The folders that a lookup or a walk resolved, as paths under the
+/// root.
+fn folder_paths(folders: Vec<(String, String)>) -> Vec<(RemotePath, String)> {
+    folders
+        .into_iter()
+        .filter_map(|(path, id)| Some((RemotePath::new(path).ok()?, id)))
+        .collect()
 }
 
 /// The path components of the configured Drive root.

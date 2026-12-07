@@ -2736,6 +2736,7 @@ impl FilesystemUploadSession {
             content_hash: sent,
             remote_modified_at: current_size_mtime(&self.target).map(|(_, mtime)| mtime),
             remote_id: None,
+            folder_ids: Vec::new(),
         })
     }
 
@@ -3214,6 +3215,7 @@ impl FilesystemDownloadSession {
             content_hash: hex_encode(&std::mem::take(&mut self.hasher).finalize()),
             remote_modified_at: self.began_with.modified,
             remote_id: None,
+            folder_ids: Vec::new(),
         }))
     }
 }

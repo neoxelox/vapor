@@ -88,6 +88,16 @@ it never reads one.
   entry by its id, so ids on some entries only would pair some renames
   and not others. The contract suite checks it.
 - There is no capability flag: an entry with an id is the signal.
+- The outcome of a transfer also names the folders above the object
+  that the transfer used, from the top down, each with its id
+  (`TransferOutcome::folder_ids`): the folders that it found or made
+  on its way, and the folder that holds the object last. The root is
+  never one of them. A walk that starts below the root, at a folder
+  that a request confirmed a moment ago, names the folders from that
+  one down: a folder that is not named can still be there. The engine
+  records the id of a folder that the index knows nothing of yet, so
+  a folder that a transfer made or brought pairs at its first rename
+  in the cloud. The contract suite checks the list.
 - A backend without ids (`filesystem`) reports none. A folder that is
   renamed in such a cloud is one folder that is gone and one that is
   new, and the device works file by file, unless the feed can tell

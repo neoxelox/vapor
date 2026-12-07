@@ -311,6 +311,22 @@ impl ProbeResult {
     }
 }
 
+/// What the sync index holds for the cloud object that a move takes.
+/// The cloud can have put another object at the old path since the
+/// index saw it, and a move of that one would carry the name of this
+/// device to an object that it never synced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MoveSource {
+    /// The id of the object.
+    Id(String),
+    /// A folder whose id the index does not hold: each first file under
+    /// it that has an id, at its cloud path. Never empty.
+    Files(Vec<(RemotePath, String)>),
+    /// No id. Only an object that has no id moves: on a backend with
+    /// ids, nothing could be compared.
+    NoId,
+}
+
 pub(crate) enum ProviderJobKind {
     Probe(ProbeRequest),
     RemoteDelete {
@@ -330,6 +346,9 @@ pub(crate) enum ProviderJobKind {
         /// that "no such object" from a root that was swapped or
         /// unmounted is not taken for the word of the adopted one.
         cloud_root_if_missing: Option<String>,
+        /// What the index holds for the object at `from`. The worker
+        /// compares the object with it first.
+        source: MoveSource,
     },
     /// `begin_upload` + step loop.
     Upload(UploadRequest),
@@ -904,8 +923,10 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             to,
             op_id,
             cloud_root_if_missing,
+            source,
         } => match (
-            context.provider.move_object(&from, &to, &op_id),
+            source_is_at(context.provider.as_ref(), &from, &source)
+                .and_then(|()| context.provider.move_object(&from, &to, &op_id)),
             cloud_root_if_missing,
         ) {
             (Err(error), Some(cloud_root))
@@ -1059,6 +1080,40 @@ fn with_displaced_hash(
             }
         }
         (outcome, _) => outcome,
+    }
+}
+
+/// Whether the object at `from` is the one that the index holds, as a
+/// refusal for a move when it is not. An object that is not there
+/// passes: the move says so itself. The look and the move are two
+/// requests, so the cloud can change the object between them.
+fn source_is_at(
+    provider: &dyn Provider,
+    from: &RemotePath,
+    source: &MoveSource,
+) -> Result<(), ProviderError> {
+    let Some(found) = provider.stat(from)? else {
+        return Ok(());
+    };
+    let refused = |why: &str| Err(ProviderError::precondition_failed(why.to_string()));
+    match source {
+        MoveSource::Id(id) if found.id.as_deref() == Some(id.as_str()) => Ok(()),
+        MoveSource::Id(_) => {
+            refused("the cloud object at the old path is another one than the index holds")
+        }
+        MoveSource::NoId if found.id.is_none() => Ok(()),
+        MoveSource::NoId => refused("the index holds no id to compare the cloud object with"),
+        MoveSource::Files(files) => {
+            for (path, id) in files {
+                let file = provider.stat(path)?;
+                if file.and_then(|file| file.id).as_deref() != Some(id.as_str()) {
+                    return refused(
+                        "the cloud folder at the old path does not hold the files that the index holds",
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1720,6 +1775,7 @@ mod tests {
             content_hash: "the payload".to_string(),
             remote_modified_at: None,
             remote_id: None,
+            folder_ids: Vec::new(),
         };
         let check = crate::local_hash::DisplacedFileCheck {
             local_path: local,
@@ -2047,6 +2103,7 @@ mod tests {
                     content_hash: String::new(),
                     remote_modified_at: None,
                     remote_id: None,
+                    folder_ids: Vec::new(),
                 }));
             }
             self.moved += max_bytes;
