@@ -1262,10 +1262,13 @@ impl Provider for FilesystemProvider {
                 )));
             }
             Err(error) => {
-                return Err(ProviderError::transient(format!(
-                    "cannot read filesystem cloud root {}: {error}",
-                    expanded.display()
-                )));
+                return Err(root_failure(
+                    &error,
+                    format!(
+                        "cannot read filesystem cloud root {}: {error}",
+                        expanded.display()
+                    ),
+                ));
             }
         };
         // The identity of the folder that is held, read in that folder:
@@ -1399,10 +1402,13 @@ impl Provider for FilesystemProvider {
                 )));
             }
             Err(error) => {
-                return Err(ProviderError::transient(format!(
-                    "cannot stat filesystem cloud root {}: {error}",
-                    expanded.display()
-                )));
+                return Err(root_failure(
+                    &error,
+                    format!(
+                        "cannot stat filesystem cloud root {}: {error}",
+                        expanded.display()
+                    ),
+                ));
             }
         }
         marker_identity(&expanded)
@@ -1417,10 +1423,13 @@ impl Provider for FilesystemProvider {
         crate::root_marker::adopt(&expanded, device_id, SystemTime::now())
             .map(|marker| Some(marker.root_id))
             .map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot write the root marker in {}: {error}",
-                    expanded.display()
-                ))
+                root_failure(
+                    &error,
+                    format!(
+                        "cannot write the root marker in {}: {error}",
+                        expanded.display()
+                    ),
+                )
             })
     }
 
@@ -2339,11 +2348,25 @@ fn marker_identity(folder: &Path) -> Result<Option<String>, ProviderError> {
     crate::root_marker::read_marker(folder)
         .map(|marker| marker.map(|marker| marker.root_id))
         .map_err(|error| {
-            ProviderError::transient(format!(
-                "cannot read the root marker in {}: {error}",
-                folder.display()
-            ))
+            root_failure(
+                &error,
+                format!(
+                    "cannot read the root marker in {}: {error}",
+                    folder.display()
+                ),
+            )
         })
+}
+
+/// A failed look at the cloud root. A refused permission stays until
+/// someone changes it; any other failure (a disk that does not answer,
+/// a volume that is away) can end by itself.
+fn root_failure(error: &io::Error, message: String) -> ProviderError {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        ProviderError::permanent(message)
+    } else {
+        ProviderError::transient(message)
+    }
 }
 
 /// `path` with each link on the way replaced by what it leads to, also
@@ -6371,6 +6394,41 @@ mod tests {
             ),
             "the watch on the spelling before saw nothing after it"
         );
+    }
+
+    /// A cloud root whose permissions refuse this user stays so until
+    /// someone changes them: the look at it fails for good, not for now.
+    #[cfg(unix)]
+    #[test]
+    fn a_cloud_root_that_refuses_this_user_is_a_lasting_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(dir.path())
+            .expect("canonical")
+            .join("cloud");
+        std::fs::create_dir_all(&root).expect("root");
+        let root_text = root.to_string_lossy().into_owned();
+        let provider = provider_at(&root);
+        provider.adopt_root(&root_text, "device-a").expect("adopt");
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000))
+            .expect("lock the root");
+        let refused = std::fs::read_dir(&root).is_err();
+        let identity = provider.root_identity(&root_text);
+        let taken = provider.take_cloud_root(&root_text, None);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock the root");
+        if !refused {
+            // Permissions do not stop this user.
+            return;
+        }
+        for (call, answer) in [("identity", identity), ("take", taken)] {
+            assert_eq!(
+                answer.expect_err(call).kind,
+                vapor_shared::ProviderErrorKind::Permanent,
+                "{call}"
+            );
+        }
     }
 
     #[cfg(unix)]

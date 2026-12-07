@@ -25,6 +25,7 @@ use vapor_e2e::wait;
 use vapor_shared::constants;
 
 use crate::Failure;
+use crate::drive::DriveCloud;
 use crate::health::{ProcessUsage, process_usage};
 use crate::reaper::Reaped;
 use crate::rng::Rng;
@@ -169,6 +170,18 @@ pub struct Bench {
     throttle: ThrottleScript,
     daemon: Option<Reaped>,
     pub host: HostControls,
+    /// The cloud root in the Google Drive test account, when the bench
+    /// has one, and the store of the sandbox that holds the sign-in.
+    pub drive: Option<DriveCloud>,
+    secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
+}
+
+/// Where the cloud root of a bench is in the Google Drive test account.
+#[derive(Clone, Debug)]
+pub struct DrivePlace {
+    pub repo_root: PathBuf,
+    /// What the name of the run folder starts with.
+    pub prefix: String,
 }
 
 impl Bench {
@@ -183,7 +196,19 @@ impl Bench {
         label: &str,
         log_dir: &Path,
     ) -> Result<Self, Failure> {
-        Self::create_in(paths, round_root, label, log_dir, false)
+        Self::create_in(paths, round_root, label, log_dir, false, None)
+    }
+
+    /// A sandbox whose cloud root is a new folder of the Google Drive
+    /// test account, signed in through the store of the sandbox.
+    pub fn create_on_drive(
+        paths: &RunPaths,
+        round_root: &Path,
+        label: &str,
+        log_dir: &Path,
+        place: &DrivePlace,
+    ) -> Result<Self, Failure> {
+        Self::create_in(paths, round_root, label, log_dir, false, Some(place))
     }
 
     /// A sandbox whose processes keep the user's home directory, where
@@ -195,7 +220,7 @@ impl Bench {
         label: &str,
         log_dir: &Path,
     ) -> Result<Self, Failure> {
-        Self::create_in(paths, round_root, label, log_dir, true)
+        Self::create_in(paths, round_root, label, log_dir, true, None)
     }
 
     fn create_in(
@@ -204,6 +229,7 @@ impl Bench {
         label: &str,
         log_dir: &Path,
         keep_user_home: bool,
+        drive_place: Option<&DrivePlace>,
     ) -> Result<Self, Failure> {
         let root = round_root.join(label);
         let sandbox = Sandbox::create(&root)?;
@@ -213,13 +239,30 @@ impl Bench {
             sandbox
         };
         let mut home = sandbox.home("primary")?;
-        // The cases sync a folder on a disk and need no secret. The
-        // daemon gets a store that holds none, and so reaches no
-        // keychain and no secret program of the person.
-        home.extra_env.insert(
-            constants::env::VAPOR_SECRETS_COMMAND.to_string(),
-            vapor_e2e::secret_agent::NO_STORE.to_string(),
-        );
+        // A folder on a disk needs no secret: the daemon gets a store
+        // that holds none. A folder in Google Drive gets a store in the
+        // memory of this process, for the sign-in of the test account.
+        // Neither reaches a keychain or a secret program of the person.
+        let (drive, secrets) = match drive_place {
+            Some(place) => {
+                let run_id = vapor_e2e::runner::new_run_id("perf");
+                let drive = DriveCloud::start(&place.repo_root, &root, &run_id, &place.prefix)?;
+                let secrets = vapor_e2e::secret_agent::SandboxSecrets::start()?;
+                home.extra_env.insert(
+                    constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+                    secrets.command()?,
+                );
+                home.cloud = PathBuf::from(&drive.cloud_root);
+                (Some(drive), Some(secrets))
+            }
+            None => {
+                home.extra_env.insert(
+                    constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+                    vapor_e2e::secret_agent::NO_STORE.to_string(),
+                );
+                (None, None)
+            }
+        };
         let throttle = ThrottleScript::new(&root.join("throttle-inputs.json"));
         throttle.set(Station::Idle)?;
         home.extra_env.insert(
@@ -231,8 +274,16 @@ impl Bench {
             "info".to_string(),
         );
         let cli = Cli::new(&paths.cli_bin, &home);
+        if drive.is_some() {
+            cli.config_set(constants::config::KEY_PROVIDER, constants::provider::GDRIVE)?;
+        }
         cli.config_set("localRoot", &home.local.to_string_lossy())?;
         cli.config_set("cloudRoot", &home.cloud.to_string_lossy())?;
+        if let (Some(drive), Some(secrets)) = (&drive, &secrets) {
+            let document = drive.sign_in_document()?;
+            drive.watch_sign_in(&document)?;
+            crate::driver::sign_in(&cli, &home, secrets, &document)?;
+        }
         Ok(Self {
             paths: paths.clone(),
             label: label.to_string(),
@@ -245,7 +296,41 @@ impl Bench {
             throttle,
             daemon: None,
             host: HostControls::default(),
+            drive,
+            secrets,
         })
+    }
+
+    /// Ends the folder in Google Drive of a bench that has one: it goes
+    /// to the trash, or stays for a person to look at with `keep`. Then
+    /// fails when a secret of the run is in a file of the sandbox or in
+    /// a kept daemon log; such a file is removed.
+    pub fn end_drive(&mut self, keep: bool) -> Result<(), Failure> {
+        let Some(drive) = &self.drive else {
+            return Ok(());
+        };
+        // The daemon refreshed its access token on its own; the search
+        // looks for the one that its store holds now too.
+        if let Some(document) = self
+            .secrets
+            .as_ref()
+            .and_then(|store| store.the_one_value())
+        {
+            drive.watch_sign_in(&document)?;
+        }
+        let ended = drive.finish(keep);
+        let leaks = drive.leaks(&[&self.root, &self.log_dir]);
+        for leak in &leaks {
+            let _ = fs::remove_file(&leak.path);
+        }
+        if let Some(leak) = leaks.first() {
+            return Err(Failure::new(format!(
+                "{} file(s) held a secret of the run and were removed; the first held {}",
+                leaks.len(),
+                leak.what
+            )));
+        }
+        ended
     }
 
     /// Another sandbox next to this one, for a sample that needs a

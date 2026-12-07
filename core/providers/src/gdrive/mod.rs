@@ -43,7 +43,7 @@ use md5::{Digest as Md5Digest, Md5};
 use serde::{Deserialize, Serialize};
 use vapor_platform::SecretStore;
 
-use crate::http::{HttpRequest, HttpResponse, HttpTransport};
+use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 use crate::requests::{RequestAnswer, RequestCount, RequestCounter, RequestKind};
 use crate::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash,
@@ -5730,7 +5730,7 @@ fn execute_authed_with(
     loop {
         let token = tokens.access_token()?;
         logging::debug(
-            "Sending a request to Google Drive",
+            REQUEST_LOG_LINE,
             &[
                 ("method", method.to_string()),
                 ("endpoint", endpoint_for_log(&url)),
@@ -5739,18 +5739,26 @@ fn execute_authed_with(
         let mut all_headers = headers.clone();
         all_headers.push(("Authorization".to_string(), format!("Bearer {token}")));
         let kind = request_kind(method, &url);
-        let response = tokens
-            .transport
-            .execute(HttpRequest {
-                method,
-                url: url.clone(),
-                headers: all_headers,
-                body: body.clone(),
-            })
-            .map_err(|error| {
-                tokens.requests.record(kind, RequestAnswer::Failed);
-                ProviderError::transient(format!("Drive API unreachable: {}", error.message))
-            })?;
+        let result = tokens.transport.execute(HttpRequest {
+            method,
+            url: url.clone(),
+            headers: all_headers,
+            body: body.clone(),
+        });
+        if let Some(outcome) = failed_attempt(&result) {
+            logging::debug(
+                FAILED_REQUEST_LOG_LINE,
+                &[
+                    ("method", method.to_string()),
+                    ("endpoint", endpoint_for_log(&url)),
+                    ("outcome", outcome),
+                ],
+            );
+        }
+        let response = result.map_err(|error| {
+            tokens.requests.record(kind, RequestAnswer::Failed);
+            ProviderError::transient(format!("Drive API unreachable: {}", error.message))
+        })?;
         tokens.requests.record(kind, request_answer(&response));
         if response.status == 401 && attempt == 0 {
             attempt += 1;
@@ -5797,6 +5805,33 @@ fn request_answer(response: &HttpResponse) -> RequestAnswer {
         vapor_shared::ProviderErrorKind::RateLimited { .. } => RequestAnswer::RateLimited,
         _ => RequestAnswer::Failed,
     }
+}
+
+/// The DEBUG line of each request to Drive. The soak counts these lines
+/// to measure the requests of the daemon, so the text is a contract.
+pub const REQUEST_LOG_LINE: &str = "Sending a request to Google Drive";
+
+/// The DEBUG line of each attempt that failed. The soak measures the rate
+/// of failed attempts after a network outage from these lines.
+pub const FAILED_REQUEST_LOG_LINE: &str = "A request to Google Drive failed";
+
+/// The outcome of a failed attempt for the log (`unreachable`, or the
+/// status of the answer), or `None` when Drive answered. A failed
+/// attempt never reached Drive, met a rate limit, or met a server
+/// error; a refusal that is an answer (a missing file, a changed
+/// precondition) is no failed attempt.
+fn failed_attempt(result: &Result<HttpResponse, HttpTransportError>) -> Option<String> {
+    let response = match result {
+        Err(_) => return Some("unreachable".to_string()),
+        Ok(response) if response.status < 400 => return None,
+        Ok(response) => response,
+    };
+    matches!(
+        classify_api_failure(response).kind,
+        vapor_shared::ProviderErrorKind::Transient
+            | vapor_shared::ProviderErrorKind::RateLimited { .. }
+    )
+    .then(|| response.status.to_string())
 }
 
 /// The endpoint of a Drive request for the log: the path of the URL,

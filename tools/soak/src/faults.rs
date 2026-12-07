@@ -26,6 +26,9 @@ pub enum FaultKind {
     ConfigReload,
     /// Fill the cloud root's volume, keep it full for a while, free it.
     DiskFull,
+    /// Cut the route between the daemon and Google Drive for 60 to
+    /// 300 s, then give it back.
+    NetworkCut,
 }
 
 impl FaultKind {
@@ -40,6 +43,7 @@ impl FaultKind {
             FaultKind::ThrottleWalk => "throttle-walk",
             FaultKind::ConfigReload => "config-reload",
             FaultKind::DiskFull => "disk-full",
+            FaultKind::NetworkCut => "network-cut",
         }
     }
 
@@ -53,6 +57,7 @@ impl FaultKind {
         FaultKind::ThrottleWalk,
         FaultKind::ConfigReload,
         FaultKind::DiskFull,
+        FaultKind::NetworkCut,
     ];
 
     /// Faults injected between operations (the rest run per phase).
@@ -65,6 +70,18 @@ impl FaultKind {
                 | FaultKind::PauseResume
                 | FaultKind::ConfigReload
         )
+    }
+}
+
+/// Why a fault does not run when the cloud folder is on a disk, when it
+/// does not.
+pub fn refused_on_disk(kind: FaultKind) -> Option<&'static str> {
+    match kind {
+        FaultKind::NetworkCut => Some(
+            "network-cut cuts the route of the daemon to Google Drive, and a cloud folder on a \
+             disk has no route",
+        ),
+        _ => None,
     }
 }
 

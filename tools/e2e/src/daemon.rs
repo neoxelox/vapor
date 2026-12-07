@@ -39,6 +39,20 @@ impl Daemon {
         home: &Home,
         output_dir: &Path,
     ) -> Result<Self, Failure> {
+        Self::spawn_with_env(kind, cli_bin, vapord_bin, home, output_dir, &[])
+    }
+
+    /// [`Daemon::spawn`] with variables for the daemon process alone,
+    /// after those of the home: `Some` sets one, `None` removes it. The
+    /// commands of the home do not get them.
+    pub fn spawn_with_env(
+        kind: DaemonKind,
+        cli_bin: &Path,
+        vapord_bin: &Path,
+        home: &Home,
+        output_dir: &Path,
+        daemon_env: &[(String, Option<String>)],
+    ) -> Result<Self, Failure> {
         let output_path = output_dir.join(format!("{}-daemon.out", home.label));
         let stdout = File::options()
             .create(true)
@@ -54,6 +68,12 @@ impl Daemon {
             DaemonKind::Vapord => Command::new(vapord_bin),
         };
         home.apply_env(&mut command);
+        for (name, value) in daemon_env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))

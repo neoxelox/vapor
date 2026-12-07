@@ -177,6 +177,15 @@ enum Cmd {
         /// else before anything is built.
         #[arg(long)]
         supervisor: bool,
+        /// Where the cloud folder is. `gdrive` runs the one-change cases
+        /// with the cloud folder in the dedicated test account, and no
+        /// other group; `./scripts/perf.sh` gives the run its sign-in.
+        #[arg(long, value_enum, default_value_t = ProviderArg::Filesystem)]
+        provider: ProviderArg,
+        /// What the name of the run folder in the test account starts
+        /// with (`--provider gdrive`).
+        #[arg(long, default_value = vapor_soak::drive::DEFAULT_PREFIX)]
+        drive_prefix: String,
     },
     /// Print the budgets of a class of host as a Markdown table, or
     /// the classes the budgets file holds.
@@ -254,30 +263,47 @@ fn refuse_on_drive(
                 .to_string(),
         );
     }
-    if all_faults {
-        for kind in FaultKind::ALL {
-            if let Some(reason) = refused_fault(*kind) {
-                println!(
-                    "[soak] all faults on Google Drive leave out {}: {reason}",
-                    kind.label()
-                );
-            }
-        }
-        faults.kinds.retain(|kind| refused_fault(*kind).is_none());
-    }
-    for kind in &faults.kinds {
-        if let Some(reason) = refused_fault(*kind) {
-            reasons.push(format!(
-                "fault {} is refused on Google Drive: {reason}",
-                kind.label()
-            ));
-        }
-    }
+    reasons.extend(refuse_faults(
+        faults,
+        all_faults,
+        "Google Drive",
+        refused_fault,
+    ));
     if reasons.is_empty() {
         Ok(())
     } else {
         Err(reasons)
     }
+}
+
+/// Leaves out of `all` the faults that the cloud side refuses, and says
+/// which. Returns the reason of each refused fault that the command
+/// names.
+fn refuse_faults(
+    faults: &mut FaultPlan,
+    all_faults: bool,
+    side: &str,
+    refused: fn(FaultKind) -> Option<&'static str>,
+) -> Vec<String> {
+    if all_faults {
+        for kind in FaultKind::ALL {
+            if let Some(reason) = refused(*kind) {
+                println!(
+                    "[soak] all faults on {side} leave out {}: {reason}",
+                    kind.label()
+                );
+            }
+        }
+        faults.kinds.retain(|kind| refused(*kind).is_none());
+    }
+    faults
+        .kinds
+        .iter()
+        .filter_map(|kind| {
+            refused(*kind)
+                .map(|reason| format!("fault {} is refused on {side}: {reason}", kind.label()))
+        })
+        .collect()
 }
 
 fn parse_duration(text: &str) -> Result<Duration, String> {
@@ -380,7 +406,21 @@ fn main() -> ExitCode {
                 }
             };
             let drive_prefix = match provider {
-                ProviderArg::Filesystem => None,
+                ProviderArg::Filesystem => {
+                    let reasons = refuse_faults(
+                        &mut faults,
+                        all_faults,
+                        "a disk",
+                        vapor_soak::faults::refused_on_disk,
+                    );
+                    if !reasons.is_empty() {
+                        for reason in reasons {
+                            eprintln!("[soak] {reason}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                    None
+                }
                 ProviderArg::Gdrive => {
                     if let Err(reasons) =
                         refuse_on_drive(&load, &mut faults, all_faults, cloud_image_mb.is_some())
@@ -455,7 +495,24 @@ fn main() -> ExitCode {
             release,
             keep,
             supervisor,
+            provider,
+            drive_prefix,
         } => {
+            let drive = match provider {
+                ProviderArg::Filesystem => None,
+                ProviderArg::Gdrive => {
+                    if only.is_some() || supervisor || !soak_report.is_empty() {
+                        eprintln!(
+                            "[perf] --provider gdrive runs the Google Drive cases alone: it takes no --only, --supervisor, or --soak-report"
+                        );
+                        return ExitCode::from(2);
+                    }
+                    Some(perf::bench::DrivePlace {
+                        repo_root: repo_root.clone(),
+                        prefix: drive_prefix,
+                    })
+                }
+            };
             let mut groups = Vec::new();
             for name in only.iter().flat_map(|names| names.split(',')) {
                 let Some(group) = Group::named(name.trim()) else {
@@ -485,6 +542,7 @@ fn main() -> ExitCode {
                 budgets,
                 soak_reports: soak_report,
                 supervisor,
+                drive,
             };
             // A refused supervisor case is a bad invocation, never a skip
             // of a host that lacks something.
@@ -741,5 +799,19 @@ mod tests {
         );
         assert_eq!(refused("bulk", "none", false), Err(1));
         assert_eq!(refused("large", "none", true), Err(2));
+        assert!(kept.contains(&FaultKind::NetworkCut));
+    }
+
+    #[test]
+    fn a_cloud_folder_on_a_disk_takes_every_fault_but_the_cut_of_the_network() {
+        let mut all = FaultPlan::parse("all").unwrap();
+        let refused = |plan: &mut FaultPlan, all| {
+            refuse_faults(plan, all, "a disk", vapor_soak::faults::refused_on_disk)
+        };
+        assert!(refused(&mut all, true).is_empty());
+        assert_eq!(all.kinds.len(), FaultKind::ALL.len() - 1);
+        assert!(!all.has(FaultKind::NetworkCut));
+        let mut named = FaultPlan::parse("crash,network-cut").unwrap();
+        assert_eq!(refused(&mut named, false).len(), 1);
     }
 }

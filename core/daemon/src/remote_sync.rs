@@ -23,6 +23,7 @@ use vapor_providers::{
     ChangesPoll, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
     RemoteEntryKind,
 };
+use vapor_shared::logging::LogLevel;
 use vapor_shared::{SyncMode, ThrottleState, constants};
 
 use crate::DaemonApp;
@@ -165,6 +166,8 @@ pub struct RemotePoller {
     last_page: Option<(Instant, Duration)>,
     /// The last poll failed, or the provider refused it.
     last_poll_failed: bool,
+    /// The polls that failed in a row, for the log.
+    failures: PollFailures,
     /// When the page that gave the cursor its start landed. `None` for
     /// a cursor of an earlier run, which is older than anything that
     /// this run did.
@@ -202,6 +205,51 @@ pub struct RemotePoller {
     removals_taken: std::collections::HashMap<PathBuf, SystemTime>,
 }
 
+/// The polls that failed in a row. The log gets one line when the run
+/// starts and one when a poll answers again; the polls between are at
+/// debug level. A cloud that cannot be reached now (no route, a rate
+/// limit, a server error) is no warning. A cause that the user must act
+/// on is one, once in a run, also when it comes after the start.
+#[derive(Debug, Default)]
+struct PollFailures {
+    /// When the first poll of the run failed, and how many failed.
+    run: Option<(Instant, u64)>,
+    /// The run had its line at WARNING.
+    warned: bool,
+}
+
+impl PollFailures {
+    /// A poll that failed with `kind` at `at`: the level of its line,
+    /// and how many polls of the run failed.
+    fn failed(&mut self, kind: vapor_shared::ProviderErrorKind, at: Instant) -> (LogLevel, u64) {
+        let for_now = matches!(
+            kind,
+            vapor_shared::ProviderErrorKind::Transient
+                | vapor_shared::ProviderErrorKind::RateLimited { .. }
+        );
+        let (_, count) = self.run.get_or_insert((at, 0));
+        *count += 1;
+        let level = if !for_now && !self.warned {
+            self.warned = true;
+            LogLevel::Warning
+        } else if *count == 1 {
+            LogLevel::Info
+        } else {
+            LogLevel::Debug
+        };
+        (level, *count)
+    }
+
+    /// A poll that answered at `at` ends the run: how many polls of it
+    /// failed, and for how long. `None` with no run.
+    fn answered(&mut self, at: Instant) -> Option<(u64, Duration)> {
+        self.warned = false;
+        self.run
+            .take()
+            .map(|(since, count)| (count, at.saturating_duration_since(since)))
+    }
+}
+
 impl RemotePoller {
     pub fn new(profile_id: &str) -> Self {
         Self {
@@ -225,6 +273,7 @@ impl RemotePoller {
             page_landed: Arc::default(),
             last_page: None,
             last_poll_failed: false,
+            failures: PollFailures::default(),
             cursor_origin: None,
             walk_may_predate_cursor: false,
             last_removal_inst: None,
@@ -558,7 +607,7 @@ impl RemotePoller {
         landed: (Instant, Option<Duration>),
         report: &mut RemotePollReport,
     ) -> Result<(), StateDbError> {
-        let poll = self.unwrap_poll(result, report);
+        let poll = self.unwrap_poll(result, landed.0, report);
         if settles {
             // An answer with a removal sets the read as owed again. A
             // poll that failed says nothing about what the cloud
@@ -576,13 +625,26 @@ impl RemotePoller {
     /// Logs a failed poll (provider error or a panic on the poll thread)
     /// and yields `None`; the next cadence retries. A refused sign-in is
     /// handed to the runtime instead of logged: it holds the profile.
+    /// `landed` is when the answer landed.
     fn unwrap_poll(
         &mut self,
         result: Result<Result<ChangesPoll, ProviderError>, String>,
+        landed: Instant,
         report: &mut RemotePollReport,
     ) -> Option<ChangesPoll> {
         match result {
-            Ok(Ok(poll)) => Some(poll),
+            Ok(Ok(poll)) => {
+                if let Some((count, lasted)) = self.failures.answered(landed) {
+                    logging::info(
+                        "Remote changes poll answers again",
+                        &[
+                            ("failed_polls", count.to_string()),
+                            ("failed_for_seconds", lasted.as_secs().to_string()),
+                        ],
+                    );
+                }
+                Some(poll)
+            }
             Ok(Err(error)) if error.kind == vapor_shared::ProviderErrorKind::Authentication => {
                 self.last_poll_failed = true;
                 report.sign_in_refused = true;
@@ -592,11 +654,14 @@ impl RemotePoller {
             Ok(Err(error)) => {
                 self.last_poll_failed = true;
                 self.end_wait_without_cursor();
-                logging::warning(
+                let (level, count) = self.failures.failed(error.kind, landed);
+                logging::log(
+                    level,
                     "Remote changes poll failed; will retry on the next cadence",
                     &[
                         ("failure", error.kind.label().to_string()),
                         ("error", error.message),
+                        ("failed_polls", count.to_string()),
                     ],
                 );
                 None
@@ -2383,6 +2448,7 @@ mod tests {
 
     #[test]
     fn a_baseline_after_a_poll_that_failed_schedules_one_more_reconcile() {
+        use crate::clock::Clock;
         let mut fixture = Fixture::new();
         assert!(fixture.poller.awaits_cursor());
 
@@ -2391,6 +2457,7 @@ mod tests {
         let mut report = RemotePollReport::default();
         let failed = fixture.poller.unwrap_poll(
             Ok(Err(ProviderError::transient("the network is down"))),
+            fixture.clock.now(),
             &mut report,
         );
         assert!(failed.is_none());
@@ -2448,11 +2515,13 @@ mod tests {
 
     #[test]
     fn a_poll_that_fails_with_a_cursor_in_hand_schedules_no_reconcile() {
+        use crate::clock::Clock;
         let mut fixture = Fixture::new();
         fixture.poll(ts(0)); // baseline
         let mut report = RemotePollReport::default();
         fixture.poller.unwrap_poll(
             Ok(Err(ProviderError::transient("the network is down"))),
+            fixture.clock.now(),
             &mut report,
         );
 
@@ -2460,6 +2529,73 @@ mod tests {
 
         assert!(next.polled);
         assert_eq!(next.enqueued_intents, 0);
+    }
+
+    /// A run of failed polls gives one line when it starts and one when
+    /// a poll answers again, with the count and the time; the polls
+    /// between are at debug level. A cloud that cannot be reached is no
+    /// warning, and a cause that the user must act on is one, also in
+    /// the middle of a run.
+    #[test]
+    fn a_run_of_failed_polls_gives_one_line_when_it_starts_and_one_when_it_ends() {
+        use crate::clock::Clock;
+        use vapor_shared::ProviderErrorKind as Kind;
+        let mut fixture = Fixture::new();
+        fixture.poll(ts(0)); // baseline
+        let away = || {
+            Ok(Err(ProviderError::transient(
+                "Drive API unreachable: Proxy Failed to connect",
+            )))
+        };
+
+        // Sixty polls fail, thirty seconds apart: one run.
+        let started = fixture.clock.now();
+        for _ in 0..60 {
+            let mut report = RemotePollReport::default();
+            let poll = fixture
+                .poller
+                .unwrap_poll(away(), fixture.clock.now(), &mut report);
+            assert!(poll.is_none());
+            fixture.clock.advance(Duration::from_secs(30));
+        }
+        assert_eq!(fixture.poller.failures.run, Some((started, 60)));
+        // The answer that ends it gives the count and the time.
+        assert_eq!(
+            fixture.poller.failures.answered(fixture.clock.now()),
+            Some((60, Duration::from_secs(30 * 60)))
+        );
+        assert_eq!(
+            fixture.poller.failures.answered(started),
+            None,
+            "no run, no line"
+        );
+
+        // The levels of the lines of a run: one line, and no warning
+        // for a cloud that is away.
+        let mut run = PollFailures::default();
+        let levels: Vec<LogLevel> = (0..60)
+            .map(|_| run.failed(Kind::Transient, started).0)
+            .collect();
+        assert_eq!(levels[0], LogLevel::Info);
+        assert!(levels[1..].iter().all(|level| *level == LogLevel::Debug));
+        run.answered(started);
+        // A cause to act on is a warning once, also after the start.
+        assert_eq!(
+            run.failed(Kind::RateLimited { retry_after: None }, started),
+            (LogLevel::Info, 1)
+        );
+        assert_eq!(run.failed(Kind::Permanent, started), (LogLevel::Warning, 2));
+        assert_eq!(run.failed(Kind::Permanent, started), (LogLevel::Debug, 3));
+        run.answered(started);
+        assert_eq!(run.failed(Kind::Permanent, started), (LogLevel::Warning, 1));
+
+        // A poll that answers ends the run of the poller.
+        let mut report = RemotePollReport::default();
+        fixture
+            .poller
+            .unwrap_poll(away(), fixture.clock.now(), &mut report);
+        fixture.poll(ts(10));
+        assert!(fixture.poller.failures.run.is_none());
     }
 
     #[test]

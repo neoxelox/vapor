@@ -94,8 +94,7 @@ Status: open. The installed product was used hard in a Mac guest for
 one session, and what it did wrong is in the task files. The owner
 decides the order; this is the order by what a user loses.
 
-- Speed: `core.md` P-9, the cases of the perf gate for Google
-  Drive. They join with the Drive leg, `core.md` TR-8.
+- Speed: `core.md` P-9.
 - The rest: `core.md` P-15,
   `macos.md` O-5, M3-20, M3-21.
 - Left by the cloud side of the volume boundary of a sync root
@@ -330,8 +329,9 @@ under `assets/linux/`; see `assets/README.md`.
 ## Runs continuously: tests, tools, operations
 
 Not a wave. `core.md` "Tests and tools" holds work
-that lands when its trigger comes: the Drive leg of the soak and the
-first release gate with Google Drive (TR-8, TR-12). The standing invariants that
+that lands when its trigger comes: the rest of the Drive leg of the
+soak and of the perf gate, and the first release gate with Google
+Drive (TR-8, TR-12). The standing invariants that
 every change must keep (crash and restart recovery, throttle
 discipline, a light watcher callback, echo suppression, the conflict
 policy, scope safety) are rules, not tasks: `AGENTS.md` §9.2 and §11

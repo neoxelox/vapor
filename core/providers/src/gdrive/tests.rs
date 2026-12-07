@@ -5595,6 +5595,40 @@ fn classifies_daily_and_storage_quota_403s_distinctly() {
 }
 
 #[test]
+fn a_failed_attempt_is_one_that_drive_did_not_answer() {
+    let answer = |status: u16, body: &[u8]| {
+        Ok(HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        })
+    };
+    let rate_limit = br#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+    let denied = br#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#;
+    let unreachable = Err(HttpTransportError {
+        message: "Network Error: connection refused".to_string(),
+    });
+
+    assert_eq!(failed_attempt(&unreachable).as_deref(), Some("unreachable"));
+    assert_eq!(failed_attempt(&answer(429, b"")).as_deref(), Some("429"));
+    assert_eq!(failed_attempt(&answer(503, b"")).as_deref(), Some("503"));
+    assert_eq!(
+        failed_attempt(&answer(403, rate_limit)).as_deref(),
+        Some("403")
+    );
+    for (status, body) in [
+        (200, &b""[..]),
+        (308, b""),
+        (401, b""),
+        (403, denied),
+        (404, b""),
+        (412, b""),
+    ] {
+        assert_eq!(failed_attempt(&answer(status, body)), None, "{status}");
+    }
+}
+
+#[test]
 fn resumable_range_header_parses_committed_offset() {
     assert_eq!(parse_resumable_range_end("bytes=0-262143"), Some(262_143));
     assert_eq!(parse_resumable_range_end("bytes=0-0"), Some(0));

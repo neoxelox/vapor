@@ -4,13 +4,13 @@
 # made, before its branch is pushed, so the tree that it tests is the
 # tree that merges. Format, lint, the Tier 1 suite, the e2e suite once
 # per provider the harness knows, one soak cell of 30 minutes against
-# Google Drive, and the Tier VM suite, which installs the release's
-# installer in a macOS guest. The Google Drive legs need the dedicated
-# test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth
-# client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET), exported
-# or in .env. They never run in CI and never against a personal
-# account. The Tier VM leg needs Tart and the guest image
-# (./scripts/vm.sh --setup).
+# Google Drive, the latency cases against Google Drive, and the Tier VM
+# suite, which installs the release's installer in a macOS guest. The
+# Google Drive legs need the dedicated test account: its sign-in
+# (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth client
+# (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET), exported or in
+# .env. They never run in CI and never against a personal account. The
+# Tier VM leg needs Tart and the guest image (./scripts/vm.sh --setup).
 # A missing leg fails the gate: a release is not good to go until every
 # provider and the installed app have run.
 # Process: docs/operations/release-process.md.
@@ -53,13 +53,21 @@ done
 # the change of the release: two-way, steady load, every fault that
 # Google Drive takes, the throttle inputs on a walk (the throttle-walk
 # fault moves them), seed 7. A violation or a busy account fails it.
+# The network-cut fault judges SLO-4: the rate of failed attempts of
+# the daemon after its route to Google Drive comes back.
 step "soak --provider gdrive (30 minutes)"
 "$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 7 \
   --mode two-way --load steady --throttle walk \
-  --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload
+  --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut
+
+# What a user waits for with a cloud folder in Google Drive. The figures
+# gate nothing until three rounds have given them budgets; a case that
+# fails fails the gate.
+step "perf --provider gdrive (the Google Drive cases)"
+"$ROOT_DIR/scripts/perf.sh" --provider gdrive
 
 step "vm (Tier VM)"
 "$ROOT_DIR/scripts/vm.sh"
 
 echo
-echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive soak cell, and Tier VM"
+echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive soak cell, the Google Drive latency cases, and Tier VM"

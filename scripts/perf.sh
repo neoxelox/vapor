@@ -28,6 +28,13 @@
 #                                         (changes, bulk, ten-thousand,
 #                                         remote-apply, adapter); parts 1
 #                                         and 2 do not run
+#   ./scripts/perf.sh --provider gdrive   the one-change cases with the cloud
+#                                         folder in the Google Drive test
+#                                         account, alone; parts 1 and 2 do
+#                                         not run. It reads the OAuth client
+#                                         and the sign-in of the account from
+#                                         the environment or from .env, and
+#                                         never runs in CI
 #
 # The budgets and the runs they came from are in
 # tools/soak/src/perf/budgets.json. The fuzz leg of the gate is a job of
@@ -56,15 +63,28 @@ budgets=""
 rounds="1"
 only=""
 supervisor=0
+provider="filesystem"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --budgets) needs_value "$@"; budgets="$2"; shift 2 ;;
     --rounds) needs_value "$@"; rounds="$2"; shift 2 ;;
     --only) needs_value "$@"; only="$2"; shift 2 ;;
     --supervisor) supervisor=1; shift ;;
+    --provider) needs_value "$@"; provider="$2"; shift 2 ;;
     *) echo "[perf] unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+case "$provider" in
+  filesystem) ;;
+  gdrive)
+    if [[ -n "$only" || "$supervisor" -eq 1 ]]; then
+      echo "[perf] --provider gdrive runs the Google Drive cases alone: it takes no --only and no --supervisor" >&2
+      exit 2
+    fi
+    ;;
+  *) echo "[perf] --provider takes filesystem or gdrive, and got: $provider" >&2; exit 2 ;;
+esac
 
 # The supervisor case registers jobs with the service manager of the
 # host. Only a GitHub-hosted runner, which is thrown away after the job,
@@ -105,7 +125,7 @@ slo_status=0
 # The report of the soak cell of each round, for the latency suite.
 soak_reports=()
 
-if [[ -z "$only" ]]; then
+if [[ -z "$only" && "$provider" == "filesystem" ]]; then
   # Tier 1 runs each property 256 times. A counterexample that shows one
   # time in thousands needs thousands of cases.
   PROPERTY_CASES="${VAPOR_PERF_PROPERTY_CASES:-4000}"
@@ -183,7 +203,10 @@ fi
 if [[ "$supervisor" -eq 1 ]]; then
   perf_args+=(--supervisor)
 fi
-if [[ -n "$only" ]]; then
+if [[ "$provider" == "gdrive" ]]; then
+  perf_args+=(--provider gdrive)
+  echo "[perf] the Google Drive cases of the latency suite: not the gate"
+elif [[ -n "$only" ]]; then
   perf_args+=(--only "$only")
   echo "[perf] a part of the latency suite ($only): not the gate"
 else
@@ -193,6 +216,17 @@ fi
 # The tool gives each daemon a runtime directory of its own; the one of
 # the invoking shell must never reach it.
 unset VAPOR_DIR
+if [[ "$provider" == "gdrive" ]]; then
+  # As in ./scripts/soak.sh: the OAuth client reaches the tool and the
+  # daemon in their environment, and the tool reads the sign-in of the
+  # test account from .env itself. The tool is a client of Google Drive,
+  # and the provider crate logs under the runtime directory of its
+  # process: a directory of the harness, never the one of a real install.
+  # shellcheck source=scripts/dotenv.sh
+  source "$ROOT_DIR/scripts/dotenv.sh"
+  vapor_load_build_env "$ROOT_DIR"
+  export VAPOR_DIR="$ROOT_DIR/.vapor/e2e/harness"
+fi
 perf_status=0
 "$PERF_BIN" --repo-root "$ROOT_DIR" perf "${perf_args[@]}" || perf_status=$?
 # Exit 3 names a need of the host that the suite cannot do without (no

@@ -375,6 +375,21 @@ fn trusted_roots() -> rustls::RootCertStore {
     roots
 }
 
+/// A transport failure in words, with no URL: the path and the query
+/// of a request name the files of a user, and the message reaches the
+/// error of an intent and the log.
+fn without_the_url(transport: &ureq::Transport) -> String {
+    let mut message = transport.kind().to_string();
+    if let Some(detail) = transport.message() {
+        message.push_str(": ");
+        message.push_str(detail);
+    }
+    if let Some(source) = std::error::Error::source(transport) {
+        message.push_str(&format!(": {source}"));
+    }
+    message
+}
+
 /// The host of `url`: what a bypass rule is matched on.
 fn host_of(url: &str) -> &str {
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -407,7 +422,7 @@ impl HttpTransport for NativeHttpTransport {
             Err(ureq::Error::Status(_code, response)) => response,
             Err(ureq::Error::Transport(transport)) => {
                 return Err(HttpTransportError {
-                    message: transport.to_string(),
+                    message: without_the_url(&transport),
                 });
             }
         };
@@ -513,6 +528,30 @@ mod tests {
             Some("CONNECT 127.0.0.1:9 HTTP/1.1"),
             "the request asked the proxy for a tunnel to the host"
         );
+    }
+
+    #[test]
+    fn a_transport_failure_names_no_part_of_the_url() {
+        // A closed port of this device: the request fails before any
+        // byte goes out, and nothing leaves the device.
+        let transport = NativeHttpTransport::with_route(|| None);
+        let refused = transport
+            .execute(HttpRequest {
+                method: "GET",
+                url: "https://127.0.0.1:9/drive/v3/files/the-file-id?q=name%3D%27diary.txt%27"
+                    .to_string(),
+                headers: Vec::new(),
+                body: Arc::new(Vec::new()),
+            })
+            .expect_err("a closed port");
+        assert!(!refused.message.is_empty());
+        for part in ["127.0.0.1", "the-file-id", "diary", "drive/v3"] {
+            assert!(
+                !refused.message.contains(part),
+                "{part} in {:?}",
+                refused.message
+            );
+        }
     }
 
     #[test]

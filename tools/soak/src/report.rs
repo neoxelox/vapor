@@ -171,6 +171,11 @@ pub struct SloChecks {
     pub crashes_recovered_without_loss: bool,
     /// Every phase converged inside its deadline.
     pub every_phase_converged: bool,
+    /// SLO-4: after each cut of the network, the failed-attempt rate of
+    /// the daemon was below 5 % in the tenth minute. `None` when no cut
+    /// reached its tenth minute in the run.
+    #[serde(default)]
+    pub failed_attempts_recovered: Option<bool>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -216,6 +221,47 @@ pub struct DriveRecord {
     /// The pauses of 60 s after an operation that Google refused as
     /// busy at every try.
     pub busy_pauses: u32,
+    /// Each cut of the route between the daemon and Google Drive.
+    #[serde(default)]
+    pub network_cuts: Vec<NetworkCutRecord>,
+}
+
+/// One cut of the route between the daemon and Google Drive, and the
+/// attempts of the daemon during it and after it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NetworkCutRecord {
+    pub phase: usize,
+    /// How long the route was cut.
+    pub seconds: f64,
+    /// The tunnels to Google that the proxy refused during the cut.
+    pub refused_tunnels: u64,
+    /// The attempts of the daemon while the route was cut, read when
+    /// the phase of the cut ends.
+    pub during: Option<Attempts>,
+    /// The attempts of each minute after the route came back, up to the
+    /// tenth, read when the tenth minute has passed.
+    pub minutes_after: Vec<Attempts>,
+    /// The failed-attempt rate of the tenth minute was below 5 %.
+    pub recovered: Option<bool>,
+}
+
+/// The requests of the daemon to the Drive API in a span of time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Attempts {
+    pub attempts: u64,
+    /// The attempts that failed: no answer, a rate limit, or an error
+    /// of the server.
+    pub failed: u64,
+    /// Of the failed attempts, those that got no answer.
+    pub unreachable: u64,
+}
+
+impl Attempts {
+    /// The failed attempts are less than `share` of the attempts. A
+    /// span with no attempt has no failed one either.
+    pub fn failed_below(&self, share: f64) -> bool {
+        (self.failed as f64) < share * self.attempts.max(1) as f64
+    }
 }
 
 pub fn unix_now() -> u64 {
@@ -239,4 +285,22 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), Failure> {
     std::fs::write(&temp, text)?;
     std::fs::rename(&temp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_of_failed_attempts_counts_only_below_its_bound() {
+        let attempts = |attempts, failed| Attempts {
+            attempts,
+            failed,
+            unreachable: 0,
+        };
+        assert!(attempts(0, 0).failed_below(0.05), "no attempt, no failure");
+        assert!(attempts(21, 1).failed_below(0.05));
+        assert!(!attempts(20, 1).failed_below(0.05), "5 % is not below 5 %");
+        assert!(!attempts(0, 1).failed_below(0.05));
+    }
 }

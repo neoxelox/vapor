@@ -72,10 +72,18 @@ other than `Idle`.
 |---|---|
 | Retry backoff is exponential with jitter, at most 15 minutes, and a provider `Retry-After` is honoured even when longer | tested |
 | On a 429/5xx burst, uploads, downloads, and planner probes narrow to one each within 10 seconds | tested |
-| After network recovery, the failed-attempt rate falls below 5% within 10 minutes | not measured |
+| After network recovery, the failed-attempt rate falls below 5% within 10 minutes | gated: the Google Drive soak cell of `./scripts/release.sh` |
 
-No run measures SLO-4 on a live provider until the Google Drive soak
-mode exists. The `filesystem` provider has no network to recover.
+The Google Drive soak cell cuts the route of its daemon to Google
+Drive for 60 to 300 s (the `network-cut` fault). The daemon logs each
+attempt that reached no server, met a rate limit, or met a server
+error, and the driver counts the attempts of each minute after the
+route comes back. In the tenth minute, fewer than 5% of them may fail.
+More is a `failed-attempts` violation, and a cut that the daemon never
+saw is a violation too; either one fails the gate
+(`docs/development/soak-testing.md`, "Google Drive mode"). The cell
+runs on the maintainer's Mac and never in CI. The `filesystem`
+provider has no network to recover.
 
 ### SLO-5 Crash/restart durability and replay
 
@@ -144,7 +152,9 @@ document. A fault in a parser makes the gate red too
 `release.yml` calls `perf.yml`, which runs `./scripts/perf.sh` on a
 GitHub-hosted `macos-latest` runner. That run is the gate of a
 release. `./scripts/release.sh`, which runs on the maintainer's Mac,
-does not run the perf gate.
+does not run the perf gate. It runs the Google Drive cases of the
+latency suite (`./scripts/perf.sh --provider gdrive`, "The cases"),
+which `perf.yml` never runs.
 
 A budget belongs to one class of host, so each entry of the `perf.yml`
 matrix names its class, and `perf.sh` takes it as `--budgets <class>`.
@@ -199,8 +209,8 @@ how to read its report are in `docs/development/soak-testing.md`.
 `vapor-soak perf` (`tools/soak/src/perf/`) starts the real `vapord` in
 a sandbox under `.vapor/e2e/` and drives it through `vapor`, as a user
 does. The daemon has what a user's daemon has: the default settings,
-the default log level, the `filesystem` provider, and a link that it
-measures. Only its throttle inputs come from a file
+the default log level, the `filesystem` provider (Google Drive in the
+`drive-changes` group), and a link that it measures. Only its throttle inputs come from a file
 (`VAPOR_THROTTLE_INPUTS=file:`), so a run is not shaped by who types on
 the host. "A user at the device" is that file saying so. The one
 exception is the idle window of the `ten-thousand` group, which reads
@@ -244,6 +254,7 @@ gave it.
 | `bulk` | A save next to a folder that a tool rewrites twice a second, 300 files at a time: the first save, and the median of the seven after it (`busy-neighbour-first`, `busy-neighbour-save`). A burst of 1 500 small files, from its last write (`burst-first`, `burst-last`). 6 000 files of 100 bytes, from the last write, and the time until the queue is empty (`small-files-rate`, `storm-drained`). The CPU of the daemon during that burst, from its first write until the last file is in the cloud folder, as a share of the whole host (`small-files-cpu`): a faster burst that costs more CPU shows here. It has no budget in a class until runs of that class measured it. The last write is when the user who made a burst starts to wait; a file that reaches the cloud folder before it gets a `NOTE` line. One file of 256 MiB each way (`large-file-up`, `large-file-down`). The three figures that follow the runner's disk are also set against a probe of the host taken just before each sample (see "A busy runner or a slower build"): `small-files-ratio`, `storm-drained-ratio`, `large-file-down-ratio`. |
 | `ten-thousand` | 10 000 files of 1 KiB wait in the durable queue when the daemon is killed, three times, each time with a daemon that never ran before. From the next start: the first file that moves, 9 500 files in the cloud folder, all of them, and the most memory the daemon held (`replay-begins`, `replay-95`, `sync-10k`, `sync-10k-rss`). Then ten minutes idle on the throttle inputs of the host (`idle-10k-cpu-avg`, `idle-10k-cpu-p95`, `idle-10k-disk-p95`, `idle-suspended`). |
 | `remote-apply` | 8 000 new files in the cloud folder, three times, each batch put there whole by one rename. The time of a batch, and the time of its last quarter against its second quarter, which is 1 when the cost of a file does not grow with the number of files (`remote-apply-8k`, `remote-apply-growth`). The two quarters run on the same host in the same half minute, and the wait before the first file is in neither. |
+| `drive-changes` | Only with `--provider gdrive`, and then alone: the cloud folder is a folder of the Google Drive test account, and the daemon has the sign-in of that account. One change at a time, each direction, seven times: a new 300-byte file, an edit, a new 5 MB file, a rename, a deletion (`drive-new-file-*`, `drive-edit-*`, `drive-file-5mb-*`, `drive-rename-*`, `drive-delete-*`). A change in Google Drive is timed from the answer to the request that made it. The tool looks at Google Drive every 500 ms and not every 20, as each look costs requests of the shared account. The figures have no budget yet, so they gate nothing; a case that fails fails the run. |
 | `adapter` | In the tool's own process: 200 uploads of 1 KiB through `FilesystemProvider`, against the same bytes written under a temporary name, flushed to the drive, and renamed (`adapter-upload`, `adapter-overhead`). |
 | `supervisor` | On a GitHub-hosted runner only. `vapor service install` registers the daemon and its supervisor with the service manager, and the daemon is killed three times. The figure is the time from the kill to a new daemon that answers as running (`supervisor-restart`). The crash history is cleared between kills, so each one is a first crash. After a restart the supervisor looks again soon, so a daemon that crashes again is seen then: the first kill after the install takes about 10 s, the two after it about 7.5 s. |
 
@@ -588,6 +599,11 @@ change makes a case faster or slower on purpose. A case that gets
 slower on purpose is a decision for the project owner, with the new
 figures in the same change.
 
+A round for a class of the maintainer's Mac runs with no other build or
+test on the host, because a busy host makes a loose budget. The report
+of each round holds the load average of the host at its start and at
+its end (`load_at_start`, `load_at_end`), and the tool prints both.
+
 1. Start `perf.yml` by hand with `rounds` at 3, two times, so that two
    runners measure. Such a run runs the soak cell and the latency
    suite three times, and gates no latency figure.
@@ -632,8 +648,9 @@ makes every gate on the new `main` red.
 
 ### What the gate does not measure
 
-- Google Drive. The same cases join with the Drive leg of the harness.
-- The failed-attempt rate after a network recovery (SLO-4).
+- The budgets of the Google Drive cases. Their figures are printed
+  and kept in the report, and gate nothing until rounds on a quiet
+  host have measured them.
 - A class of host other than the runner. A platform joins `perf.yml`
   when its class has measured budgets.
 

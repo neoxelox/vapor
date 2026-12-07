@@ -133,16 +133,20 @@ enum CloudRootOutcome {
     /// that it makes the folder, and the next probe makes it.
     NewPlaceIsFree,
     Unreachable(String),
+    /// The cloud gave no answer for now: no route to it, a rate limit,
+    /// a server error. It goes away by itself, so it is no error.
+    Away(String),
     /// A try that makes the cloud folder, or takes the one that the
-    /// profile made, failed: unreachable as [`Self::Unreachable`]. The
-    /// tick records the identity of the folder that the try read as the
-    /// one of the folder that the profile makes. With none, the probe
-    /// saw no folder at the place, and the create of the try returned
-    /// or got no answer: it may have made a folder that it could not
-    /// read.
+    /// profile made, failed: unreachable as [`Self::Unreachable`], or
+    /// away as [`Self::Away`] when `away`. The tick records the identity
+    /// of the folder that the try read as the one of the folder that the
+    /// profile makes. With none, the probe saw no folder at the place,
+    /// and the create of the try returned or got no answer: it may have
+    /// made a folder that it could not read.
     TryFailed {
         message: String,
         made: Option<String>,
+        away: bool,
     },
     Replaced {
         found: Option<String>,
@@ -358,6 +362,10 @@ fn probe_cloud_root(
         vapor_shared::ProviderErrorKind::StoreUnavailable => {
             CloudRootOutcome::StoreUnavailable(error.message)
         }
+        vapor_shared::ProviderErrorKind::Transient
+        | vapor_shared::ProviderErrorKind::RateLimited { .. } => {
+            CloudRootOutcome::Away(error.message)
+        }
         _ => CloudRootOutcome::Unreachable(error.message),
     };
     // Adopts the folder at the path and has the provider take it. The
@@ -434,18 +442,24 @@ fn probe_cloud_root(
             read,
             may_have_made,
         } = failed;
-        match (outcome, read.or_else(|| found.cloned())) {
-            (CloudRootOutcome::Unreachable(message), Some(made)) => CloudRootOutcome::TryFailed {
+        let (message, away) = match outcome {
+            CloudRootOutcome::Unreachable(message) => (message, false),
+            CloudRootOutcome::Away(message) => (message, true),
+            outcome => return outcome,
+        };
+        match read.or_else(|| found.cloned()) {
+            Some(made) => CloudRootOutcome::TryFailed {
                 message,
                 made: Some(made),
+                away,
             },
-            (CloudRootOutcome::Unreachable(message), None) if saw_none && may_have_made => {
-                CloudRootOutcome::TryFailed {
-                    message,
-                    made: None,
-                }
-            }
-            (outcome, _) => outcome,
+            None if saw_none && may_have_made => CloudRootOutcome::TryFailed {
+                message,
+                made: None,
+                away,
+            },
+            None if away => CloudRootOutcome::Away(message),
+            None => CloudRootOutcome::Unreachable(message),
         }
     };
     let first_contact = |found: Option<&String>, saw_none: bool| match adopt(true, found) {
@@ -468,13 +482,7 @@ fn probe_cloud_root(
         }
     }
     let probe = match provider.root_identity(cloud_root) {
-        Err(error)
-            if matches!(
-                error.kind,
-                vapor_shared::ProviderErrorKind::Authentication
-                    | vapor_shared::ProviderErrorKind::StoreUnavailable
-            ) =>
-        {
+        Err(error) if error.kind != vapor_shared::ProviderErrorKind::NotFound => {
             return unreachable(error);
         }
         probe => probe,
@@ -858,6 +866,10 @@ pub struct DaemonRuntime {
     /// now. The run reason names it, so a store that cannot be asked is
     /// never shown as a cloud that is away.
     cloud_root_error: Option<String>,
+    /// The cloud gave that probe no answer for now (no route, a rate
+    /// limit, a server error): a profile that waits for it starts, and
+    /// is in no error.
+    cloud_root_away: bool,
     /// What the secret store said when the last probe of the cloud root
     /// could not read the sign-in. While the profile waits for a
     /// sign-in, the run reason gives it: the store comes first.
@@ -2649,6 +2661,7 @@ impl DaemonRuntime {
             }
             CloudRootOutcome::NewPlaceIsFree
             | CloudRootOutcome::Unreachable(_)
+            | CloudRootOutcome::Away(_)
             | CloudRootOutcome::StoreUnavailable(_) => false,
             CloudRootOutcome::SignInRequired(message) => {
                 startup_sign_in_hold = Some(message);
@@ -2808,6 +2821,7 @@ impl DaemonRuntime {
             cloud_root_taken: cloud_root_ready,
             cloud_root_seen_missing: cloud_missing,
             cloud_root_error: None,
+            cloud_root_away: false,
             store_unavailable: None,
             configured_local_root,
             local_root_elsewhere: None,
@@ -3728,6 +3742,8 @@ impl DaemonRuntime {
             return;
         }
         self.cloud_root_ready = false;
+        // A cloud that answers that the root is gone is not away.
+        self.cloud_root_away = false;
         // The provider said that the root it works in is not there: the
         // next probe has it take the root again. A check on its way read
         // the root before that news, and what it found is not taken.
@@ -3814,9 +3830,11 @@ impl DaemonRuntime {
         self.cloud_root_seen_missing = matches!(outcome, CloudRootOutcome::Missing);
         self.cloud_root_error = match &outcome {
             CloudRootOutcome::Unreachable(message)
+            | CloudRootOutcome::Away(message)
             | CloudRootOutcome::StoreUnavailable(message) => Some(message.clone()),
             _ => None,
         };
+        self.cloud_root_away = matches!(outcome, CloudRootOutcome::Away(_));
         self.note_store_answer(&outcome);
         // A probe that read the root got through with the sign-in. The
         // run state is derived again, because a hold of the root that
@@ -3957,6 +3975,7 @@ impl DaemonRuntime {
                 self.last_cloud_root_attempt_inst = None;
             }
             CloudRootOutcome::Unreachable(message)
+            | CloudRootOutcome::Away(message)
             | CloudRootOutcome::TryFailed { message, .. }
             | CloudRootOutcome::StoreUnavailable(message) => {
                 // The root gave no answer: the probe after this one is
@@ -4068,6 +4087,11 @@ impl DaemonRuntime {
             self.note_made_cloud_folder(made.as_deref(), now);
         }
         match outcome {
+            CloudRootOutcome::TryFailed {
+                message,
+                away: true,
+                ..
+            } => CloudRootOutcome::Away(message),
             CloudRootOutcome::TryFailed { message, .. } => CloudRootOutcome::Unreachable(message),
             outcome => outcome,
         }
@@ -4318,6 +4342,33 @@ impl DaemonRuntime {
         }
     }
 
+    /// A check of a ready root that the cloud did not answer for now
+    /// keeps the state, and the reason of `running` says that the cloud
+    /// cannot be reached now. The next check that gets through takes it
+    /// back. A check with no answer for another cause changes nothing.
+    fn note_the_cloud_away_while_running(&mut self, outcome: &CloudRootOutcome) {
+        let away = match outcome {
+            CloudRootOutcome::Away(message)
+            | CloudRootOutcome::TryFailed {
+                message,
+                away: true,
+                ..
+            } => Some(message),
+            CloudRootOutcome::Unreachable(_)
+            | CloudRootOutcome::TryFailed { .. }
+            | CloudRootOutcome::StoreUnavailable(_) => return,
+            _ => None,
+        };
+        if away.is_some() == self.cloud_root_away {
+            return;
+        }
+        self.cloud_root_away = away.is_some();
+        self.cloud_root_error = away.cloned();
+        if self.app.snapshot().run_state == RunState::Running {
+            self.restore_run_state_after_root_recovery("the cloud answers again");
+        }
+    }
+
     /// Re-derives the run state once a root is back. An explicit pause
     /// (the user's) stays a pause: recovery never resumes silently.
     fn restore_run_state_after_root_recovery(&mut self, what: &str) {
@@ -4337,6 +4388,19 @@ impl DaemonRuntime {
             return;
         }
         if !self.cloud_root_ready {
+            if self.cloud_root_away
+                && let Some(error) = &self.cloud_root_error
+            {
+                self.app.set_run_state(
+                    RunState::Starting,
+                    format!(
+                        "checking the cloud folder {}: it cannot be reached now ({error}); \
+                         Vapor keeps trying",
+                        self.sync_scope.cloud_root
+                    ),
+                );
+                return;
+            }
             let reason = match &self.cloud_root_error {
                 Some(error) => format!(
                     "cloud root {} cannot be checked: {error}",
@@ -4393,10 +4457,20 @@ impl DaemonRuntime {
             return;
         }
         match self.sync_scope.local_root.as_ref() {
-            Some(path) => self.app.set_run_state(
-                RunState::Running,
-                format!("{what}; watching {}", path.display()),
-            ),
+            Some(path) => {
+                let reason = match self
+                    .cloud_root_error
+                    .as_ref()
+                    .filter(|_| self.cloud_root_away)
+                {
+                    Some(error) => format!(
+                        "watching {}; the cloud cannot be reached now ({error}); Vapor keeps trying",
+                        path.display()
+                    ),
+                    None => format!("{what}; watching {}", path.display()),
+                };
+                self.app.set_run_state(RunState::Running, reason);
+            }
             None => self
                 .app
                 .set_run_state(RunState::Paused, "no local root configured"),
@@ -5017,6 +5091,7 @@ impl DaemonRuntime {
             && let Some(outcome) = self.harvest_or_start_cloud_probe(now_inst, cloud_interval, now)
         {
             self.note_store_answer(&outcome);
+            self.note_the_cloud_away_while_running(&outcome);
             match outcome {
                 // A root recorded with an empty identity got one. The
                 // retry records it with the profile held, as another
@@ -5033,6 +5108,7 @@ impl DaemonRuntime {
                     self.mark_sign_in_required(&message, now);
                 }
                 CloudRootOutcome::Unreachable(message)
+                | CloudRootOutcome::Away(message)
                 | CloudRootOutcome::TryFailed { message, .. }
                 | CloudRootOutcome::StoreUnavailable(message) => logging::debug(
                     "Cloud root check failed; keeping the last known state",
@@ -9825,6 +9901,10 @@ mod tests {
         /// (a locked keychain). The store is asked before the cloud, so
         /// this comes before a refused sign-in.
         store_away: Mutex<Option<String>>,
+        /// While set, each call about the root that got past the
+        /// sign-in fails with this kind and message: a cloud with no
+        /// route to it, or one that refuses the root.
+        root_fails: Mutex<Option<(vapor_shared::ProviderErrorKind, String)>>,
     }
 
     impl RootCalls {
@@ -9872,6 +9952,13 @@ mod tests {
                     vapor_shared::ProviderErrorKind::StoreUnavailable,
                     message,
                 )),
+                None => Ok(()),
+            }
+        }
+
+        fn cloud_answers(&self) -> Result<(), vapor_providers::ProviderError> {
+            match self.root_fails.lock().expect("fails").clone() {
+                Some((kind, message)) => Err(vapor_providers::ProviderError::new(kind, message)),
                 None => Ok(()),
             }
         }
@@ -10007,6 +10094,7 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.root_calls.store_answers()?;
             self.gate()?;
+            self.root_calls.cloud_answers()?;
             self.root_calls.enter();
             self.root_calls
                 .ensures
@@ -10020,6 +10108,7 @@ mod tests {
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.root_calls.store_answers()?;
             self.gate()?;
+            self.root_calls.cloud_answers()?;
             self.root_calls.enter();
             self.root_calls
                 .takes
@@ -10032,6 +10121,7 @@ mod tests {
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.root_calls.store_answers()?;
             self.gate()?;
+            self.root_calls.cloud_answers()?;
             self.root_calls.enter();
             let identity = self.inner.root_identity(dir);
             let mut removal = self.root_calls.remove_after_a_read.lock().expect("removal");
@@ -10051,6 +10141,7 @@ mod tests {
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.root_calls.store_answers()?;
             self.gate()?;
+            self.root_calls.cloud_answers()?;
             self.root_calls.enter();
             if self
                 .root_calls
@@ -11089,11 +11180,15 @@ mod tests {
             "the sign-in is stored: nothing asks for it any more"
         );
         let snapshot = fixture.runtime.app().snapshot();
-        assert_eq!(snapshot.run_state, RunState::Error);
+        assert_eq!(
+            snapshot.run_state,
+            RunState::Starting,
+            "a cloud that cannot be reached now is no error"
+        );
         assert!(
             snapshot
                 .reason
-                .contains("cannot be checked: the cloud is unreachable")
+                .contains("cannot be reached now (the cloud is unreachable)")
                 && !snapshot.reason.contains("sign in"),
             "the reason is the cloud now: {}",
             snapshot.reason
@@ -11193,6 +11288,279 @@ mod tests {
             fixture.runtime.app().snapshot().reason
         );
         assert!(!fixture.runtime.sign_in_required());
+    }
+
+    /// A daemon that starts while the cloud cannot be reached for now
+    /// (a name that does not resolve, a refused connection, a proxy
+    /// that does not connect, a server error, a rate limit) says that
+    /// it starts, and why, and runs at the first check of the root that
+    /// gets through. A cause that does not go away by itself is an
+    /// error. The messages are those of the Google Drive provider.
+    #[test]
+    fn a_start_with_no_route_to_the_cloud_is_a_start_and_a_lasting_cause_an_error() {
+        use vapor_shared::ProviderErrorKind as Kind;
+        let cases = [
+            (
+                Kind::Transient,
+                "Drive API unreachable: Dns Failed: resolve dns name 'www.googleapis.com:443'",
+                RunState::Starting,
+            ),
+            (
+                Kind::Transient,
+                "Drive API unreachable: Connection Failed: Connect error: Connection refused",
+                RunState::Starting,
+            ),
+            (
+                Kind::Transient,
+                "Drive API unreachable: Proxy Failed to connect",
+                RunState::Starting,
+            ),
+            (
+                Kind::Transient,
+                "Drive server error (503)",
+                RunState::Starting,
+            ),
+            (
+                Kind::RateLimited { retry_after: None },
+                "Drive rate limit exceeded (429)",
+                RunState::Starting,
+            ),
+            (
+                Kind::Permanent,
+                "Drive denied the operation (403): insufficientFilePermissions",
+                RunState::Error,
+            ),
+        ];
+        for (kind, message, expected) in cases {
+            let root_calls = Arc::new(RootCalls::default());
+            *root_calls.root_fails.lock().expect("fails") = Some((kind, message.to_string()));
+            let calls = root_calls.clone();
+            let mut fixture =
+                BidirectionalFixture::new().restarted_in_the_daemon(move |provider| {
+                    Box::new(SwitchedProvider {
+                        inner: provider,
+                        signed_out: Arc::default(),
+                        downloads_fail: Arc::default(),
+                        device_full: Arc::default(),
+                        cloud_full: Arc::default(),
+                        offline: Arc::default(),
+                        listings_held: Arc::default(),
+                        root_calls: calls,
+                        owed_copies: Arc::default(),
+                        held_upload: Arc::default(),
+                    })
+                });
+            assert!(
+                fixture.tick_until(1_000, |fixture| fixture
+                    .runtime
+                    .app()
+                    .snapshot()
+                    .reason
+                    .contains(message)),
+                "{kind:?}: the reason names the cause: {}",
+                fixture.runtime.app().snapshot().reason
+            );
+            let snapshot = fixture.runtime.app().snapshot();
+            assert_eq!(
+                snapshot.run_state, expected,
+                "{kind:?}: {}",
+                snapshot.reason
+            );
+            assert!(
+                !snapshot.reason.contains("://"),
+                "{kind:?}: the reason holds no address: {}",
+                snapshot.reason
+            );
+
+            // The cloud answers again.
+            *root_calls.root_fails.lock().expect("fails") = None;
+            assert!(
+                fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                    == RunState::Running),
+                "{kind:?}: the next check of the root runs the profile: {}",
+                fixture.runtime.app().snapshot().reason
+            );
+        }
+    }
+
+    /// A running profile that loses its route to the cloud keeps
+    /// running, and its reason says that the cloud cannot be reached
+    /// now. The first check of the root that gets through takes the
+    /// words back.
+    #[test]
+    fn a_running_profile_that_loses_its_route_says_so_and_keeps_running() {
+        const AWAY: &str = "Drive API unreachable: Proxy Failed to connect";
+        let root_calls = Arc::new(RootCalls::default());
+        let calls = root_calls.clone();
+        let mut fixture = BidirectionalFixture::new().restarted_in_the_daemon(move |provider| {
+            Box::new(SwitchedProvider {
+                inner: provider,
+                signed_out: Arc::default(),
+                downloads_fail: Arc::default(),
+                device_full: Arc::default(),
+                cloud_full: Arc::default(),
+                offline: Arc::default(),
+                listings_held: Arc::default(),
+                root_calls: calls,
+                owed_copies: Arc::default(),
+                held_upload: Arc::default(),
+            })
+        });
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                == RunState::Running)
+        );
+
+        *root_calls.root_fails.lock().expect("fails") =
+            Some((vapor_shared::ProviderErrorKind::Transient, AWAY.to_string()));
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .runtime
+                .app()
+                .snapshot()
+                .reason
+                .contains(&format!("the cloud cannot be reached now ({AWAY})"))),
+            "the reason says that the cloud is away: {}",
+            fixture.runtime.app().snapshot().reason
+        );
+        assert_eq!(
+            fixture.runtime.app().snapshot().run_state,
+            RunState::Running
+        );
+
+        // The route is back: the next check takes the words back.
+        *root_calls.root_fails.lock().expect("fails") = None;
+        let check = constants::engine::ROOT_CHECK_INTERVAL_SECONDS;
+        for _ in 0..=check {
+            fixture.tick(1_000);
+        }
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Running);
+        assert!(
+            !snapshot.reason.contains("cannot be reached"),
+            "one check after the route came back: {}",
+            snapshot.reason
+        );
+    }
+
+    /// A try that makes the cloud folder at a place that the user set,
+    /// and whose adoption gets no answer, keeps both facts: the record
+    /// of the folder that it may have made, and a cloud that cannot be
+    /// reached now. The profile says `starting`, and the next try
+    /// adopts that folder with no question.
+    #[test]
+    fn a_new_cloud_folder_whose_adoption_gets_no_answer_says_starting_and_is_kept() {
+        const LOST: &str = "the answer of the request did not come";
+        let BidirectionalFixture {
+            _temp,
+            watch_root,
+            cloud_root,
+            runtime,
+            feed,
+            clock,
+            now_ms,
+            ..
+        } = BidirectionalFixture::new();
+        drop(runtime);
+        // The user set another cloud folder, and no folder is there.
+        let cloud_root = cloud_root.parent().expect("parent").join("cloud-b");
+        let root_calls = Arc::new(RootCalls::default());
+        root_calls
+            .adopt_answers_lost
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let app = DaemonApp::new_with_clock(
+            Box::new(SwitchedProvider {
+                inner: vapor_providers::FilesystemProvider::new(),
+                signed_out: Arc::default(),
+                downloads_fail: Arc::default(),
+                device_full: Arc::default(),
+                cloud_full: Arc::default(),
+                offline: Arc::default(),
+                listings_held: Arc::default(),
+                root_calls: root_calls.clone(),
+                owed_copies: Arc::default(),
+                held_upload: Arc::default(),
+            }),
+            clock.clone(),
+        );
+        let runtime = DaemonRuntime::build_with_app(
+            SyncScope {
+                local_root: Some(watch_root.clone()),
+                cloud_root: cloud_root.to_string_lossy().into_owned(),
+                sync_mode: vapor_shared::SyncMode::TwoWay,
+            },
+            EventPathFilterOptions::default(),
+            DurableStateDb::open(_temp.path().join("state/vapor.sqlite")).expect("open"),
+            app,
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            Startup::DaemonProfile,
+        )
+        .expect("runtime");
+        let mut fixture = BidirectionalFixture {
+            _temp,
+            watch_root,
+            cloud_root,
+            runtime,
+            feed,
+            clock,
+            now_ms,
+            watched_tree: None,
+        };
+
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .runtime
+                .app()
+                .snapshot()
+                .reason
+                .contains(&format!("it cannot be reached now ({LOST})"))),
+            "the failed try says that the cloud is away: {}",
+            fixture.runtime.app().snapshot().reason
+        );
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(
+            snapshot.run_state,
+            RunState::Starting,
+            "{}",
+            snapshot.reason
+        );
+        assert!(fixture.cloud_root.is_dir(), "the try made the folder");
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .state(constants::state::CLOUD_ROOT_PENDING_KEY)
+                .expect("read")
+                .is_some(),
+            "the record of the folder that the try made holds"
+        );
+
+        // The next try gets its answer: it adopts the folder that the
+        // failed try made, and asks nothing about it.
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                == RunState::Running),
+            "{}",
+            fixture.runtime.app().snapshot().reason
+        );
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .decisions(true)
+                .expect("decisions")
+                .iter()
+                .all(|decision| decision.kind != crate::root_identity::DECISION_KIND),
+            "a check asked about the folder that the try made"
+        );
+        assert!(
+            fixture
+                .cloud_root
+                .join(constants::provider::ROOT_MARKER_FILE_NAME)
+                .is_file(),
+            "the folder is adopted"
+        );
     }
 
     /// A profile that waits for a sign-in goes on waiting while its
@@ -12772,21 +13140,29 @@ mod tests {
                 assert!(root.is_dir());
                 std::fs::remove_dir(&root).expect("remove");
             }
-            // A create that the backend refused made nothing.
-            for refused in [Permanent, RateLimited { retry_after: None }] {
+            // A create that the backend refused made nothing. A rate
+            // limit passes: the cloud is away.
+            for (refused, away) in [
+                (Permanent, false),
+                (RateLimited { retry_after: None }, true),
+            ] {
                 let outcome = probe(Some(refused), elsewhere);
                 assert!(
-                    matches!(outcome, CloudRootOutcome::Unreachable(_)),
+                    matches!(
+                        (&outcome, away),
+                        (CloudRootOutcome::Unreachable(_), false)
+                            | (CloudRootOutcome::Away(_), true)
+                    ),
                     "{refused:?}, {elsewhere}: {outcome:?}"
                 );
                 assert!(!root.exists());
             }
             // A folder with no identity is at the place: the try made
-            // no folder.
+            // no folder. Its adoption got no answer: the cloud is away.
             std::fs::create_dir(&root).expect("a folder of someone else");
             let outcome = probe(None, elsewhere);
             assert!(
-                matches!(outcome, CloudRootOutcome::Unreachable(_)),
+                matches!(outcome, CloudRootOutcome::Away(_)),
                 "{elsewhere}: {outcome:?}"
             );
             std::fs::remove_dir(&root).expect("remove");

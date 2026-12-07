@@ -23,7 +23,7 @@ use vapor_e2e::host::{Host, Need, Provider};
 use vapor_e2e::runner::{self, RunPaths};
 
 use crate::Failure;
-use crate::perf::bench::{Bench, HostControls};
+use crate::perf::bench::{Bench, DrivePlace, HostControls};
 use crate::perf::budgets::{BudgetFile, Limit, median, number, percentile};
 use crate::perf::spec::{Better, Group, SPECS, Spec, spec};
 use crate::report::{Report, write_json};
@@ -49,6 +49,9 @@ pub struct Config {
     /// Add the supervisor case, which installs a real service. Only a
     /// GitHub-hosted runner may: the run refuses it anywhere else.
     pub supervisor: bool,
+    /// Run the one-change cases with the cloud folder in the Google
+    /// Drive test account, and no other group.
+    pub drive: Option<DrivePlace>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -77,6 +80,13 @@ pub struct Round {
     #[serde(default)]
     pub notes: Vec<String>,
     pub seconds: f64,
+    /// The load average of the host over 1, 5, and 15 minutes when the
+    /// round started and when it ended, where the host gives one. They
+    /// say whether a round that measures budgets had the host alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_at_start: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_at_end: Option<[f64; 3]>,
 }
 
 /// A sample this many times worse than the median of its case gets a
@@ -237,6 +247,39 @@ pub fn host_cpus() -> usize {
     std::thread::available_parallelism().map_or(0, |cpus| cpus.get())
 }
 
+/// The load average of the host over 1, 5, and 15 minutes: from
+/// `/proc/loadavg` on Linux, from `sysctl -n vm.loadavg` on macOS, and
+/// none where neither answers.
+pub fn host_load() -> Option<[f64; 3]> {
+    let text = fs::read_to_string("/proc/loadavg").ok().or_else(|| {
+        std::process::Command::new("sysctl")
+            .args(["-n", "vm.loadavg"])
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    })?;
+    load_from(&text)
+}
+
+/// The first three numbers of `/proc/loadavg` (`0.52 0.58 0.59 1/389
+/// 4242`) or of `vm.loadavg` (`{ 8.33 11.98 13.00 }`).
+fn load_from(text: &str) -> Option<[f64; 3]> {
+    let mut numbers = text
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "{" | "}"))
+        .map(|word| word.parse::<f64>().ok());
+    Some([numbers.next()??, numbers.next()??, numbers.next()??])
+}
+
+fn load_text(load: Option<[f64; 3]>) -> String {
+    load.map_or_else(
+        || "unknown".to_string(),
+        |[one, five, fifteen]| format!("{one:.2} {five:.2} {fifteen:.2}"),
+    )
+}
+
 /// Why a gated run on a host of `cpus` CPUs gives no verdict, if it
 /// gives none: the class whose budgets it names comes from hosts with
 /// another count. A run of several rounds gates nothing, so any host
@@ -263,7 +306,11 @@ pub fn host_blockers(cfg: &Config) -> Vec<String> {
     let root = runner::e2e_root(&cfg.repo_root);
     let _ = fs::create_dir_all(&root);
     let host = Host::detect(&root, false, Provider::Filesystem);
-    [Need::NativeWatcher, Need::Unix]
+    let mut needs = vec![Need::NativeWatcher, Need::Unix];
+    if cfg.drive.is_some() {
+        needs.push(Need::SecretStore);
+    }
+    needs
         .into_iter()
         .filter_map(|need| host.check(need).err())
         .collect()
@@ -323,7 +370,9 @@ pub fn run(cfg: &Config) -> Result<PerfReport, Failure> {
     let _ = vapor_e2e::sandbox::remove_tree(&logs);
 
     let started = Instant::now();
-    let mut groups: Vec<Group> = if cfg.only.is_empty() {
+    let mut groups: Vec<Group> = if cfg.drive.is_some() {
+        vec![Group::DriveChanges]
+    } else if cfg.only.is_empty() {
         Group::RUNNABLE.to_vec()
     } else {
         cfg.only.clone()
@@ -335,7 +384,10 @@ pub fn run(cfg: &Config) -> Result<PerfReport, Failure> {
     let mut kept = false;
     for index in 1..=cfg.rounds.max(1) {
         let round_root = run_root.join(format!("r{index}"));
-        let mut round = Round::default();
+        let mut round = Round {
+            load_at_start: host_load(),
+            ..Round::default()
+        };
         let round_started = Instant::now();
         let mut controls = HostControls::default();
         for group in &groups {
@@ -346,7 +398,7 @@ pub fn run(cfg: &Config) -> Result<PerfReport, Failure> {
                 &paths,
                 &round_root,
                 &logs.join(format!("r{index}")),
-                cfg.keep,
+                cfg,
                 &mut round,
                 &mut controls,
             );
@@ -366,6 +418,12 @@ pub fn run(cfg: &Config) -> Result<PerfReport, Failure> {
             round.failures.push(format!("soak-cell: {error}"));
         }
         round.seconds = round_started.elapsed().as_secs_f64();
+        round.load_at_end = host_load();
+        println!(
+            "[perf] round {index}: load average of the host {} at the start, {} at the end",
+            load_text(round.load_at_start),
+            load_text(round.load_at_end)
+        );
         rounds.push(round);
     }
 
@@ -433,31 +491,44 @@ fn run_group(
     paths: &RunPaths,
     round_root: &Path,
     log_dir: &Path,
-    keep: bool,
+    cfg: &Config,
     round: &mut Round,
     controls: &mut HostControls,
 ) -> bool {
+    let keep = cfg.keep;
     let outcome = (|| -> Result<(), Failure> {
         if group == Group::Adapter {
             let dir = round_root.join(group.label());
             fs::create_dir_all(&dir)?;
             return cases::adapter(&dir, round);
         }
-        let mut bench = if group == Group::Supervisor {
-            Bench::create_keeping_user_home(paths, round_root, group.label(), log_dir)?
-        } else {
-            Bench::create(paths, round_root, group.label(), log_dir)?
+        let mut bench = match (group, &cfg.drive) {
+            (Group::Supervisor, _) => {
+                Bench::create_keeping_user_home(paths, round_root, group.label(), log_dir)?
+            }
+            (Group::DriveChanges, Some(place)) => {
+                Bench::create_on_drive(paths, round_root, group.label(), log_dir, place)?
+            }
+            (Group::DriveChanges, None) => {
+                return Err(Failure::new(
+                    "the Google Drive cases need a cloud folder in Google Drive",
+                ));
+            }
+            _ => Bench::create(paths, round_root, group.label(), log_dir)?,
         };
         let outcome = match group {
             Group::Changes => cases::changes(&mut bench, round),
             Group::Bulk => cases::bulk(&mut bench, round),
             Group::TenThousand => cases::ten_thousand(&mut bench, round),
             Group::RemoteApply => cases::remote_apply(&mut bench, round),
+            Group::DriveChanges => cases::drive_changes(&mut bench, round),
             Group::Supervisor => supervisor::supervisor(&mut bench, &paths.vapord_bin, round),
             Group::Adapter | Group::SoakCell | Group::Host => Ok(()),
         };
         let finished = bench.finish().map(|host| controls.merge(host));
-        outcome.and(finished)
+        // A folder in Google Drive stays with a sandbox that stays.
+        let ended = bench.end_drive(keep || outcome.is_err() || finished.is_err());
+        outcome.and(finished).and(ended)
     })();
     let failed = outcome.is_err();
     if let Err(error) = outcome {
@@ -765,6 +836,20 @@ fn print_verdict(report: &PerfReport, file: &BudgetFile, limits: &BTreeMap<&'sta
 mod tests {
     use super::*;
     use crate::perf::budgets::Rule;
+
+    #[test]
+    fn the_load_average_is_read_in_the_words_of_linux_and_of_macos() {
+        assert_eq!(
+            load_from("0.52 0.58 0.59 1/389 4242\n"),
+            Some([0.52, 0.58, 0.59])
+        );
+        assert_eq!(
+            load_from("{ 8.33 11.98 13.00 }\n"),
+            Some([8.33, 11.98, 13.0])
+        );
+        assert_eq!(load_from("{ 8.33 }"), None);
+        assert_eq!(load_from("unknown oid 'vm.loadavg'"), None);
+    }
 
     fn report_with(figures: &[(&str, f64)], budgets: Option<&str>) -> PerfReport {
         let mut round = Round::default();
