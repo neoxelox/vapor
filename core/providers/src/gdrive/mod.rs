@@ -2554,6 +2554,15 @@ impl GoogleDriveProvider {
     /// object: what requests of this run found, and what the engine
     /// handed back at the start.
     fn forget_the_objects_it_knows(&self) {
+        // The count first: a walk that binds after the clear would write
+        // what it read under the root that went.
+        let mut confirmed = self
+            .folder_confirmed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        confirmed.clear();
+        self.trust_changes.fetch_add(1, Ordering::SeqCst);
+        drop(confirmed);
         for cache in [&self.id_by_path, &self.path_by_id, &self.engine_has] {
             cache
                 .lock()
@@ -2564,13 +2573,6 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        let mut confirmed = self
-            .folder_confirmed_at
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        confirmed.clear();
-        self.trust_changes.fetch_add(1, Ordering::SeqCst);
-        drop(confirmed);
         self.forget_what_the_trash_held();
     }
 
@@ -3002,7 +3004,7 @@ impl GoogleDriveProvider {
     /// the trust there, so a binding can slip in between the two. It is
     /// then one that the feed moves along with the rest, or one that no
     /// confirmation backs and that a read checks by its id.
-    fn bind_in(&self, mut seen: Option<&mut u64>, path: &str, id: &str) -> bool {
+    fn bind_in(&self, seen: Option<&mut u64>, path: &str, id: &str) -> bool {
         let mut path_by_id = self
             .path_by_id
             .lock()
@@ -3046,15 +3048,15 @@ impl GoogleDriveProvider {
         }
         drop(id_by_path);
         drop(path_by_id);
+        // The drops of trust that this binding makes, and the count
+        // after the last one.
+        let mut own_drops = 0;
+        let mut count = None;
         // The folders that a request confirmed under the path are in
         // the object that it stood for.
-        let mut goes_on = true;
         if another_object {
-            let count = self.distrust_folders_at(path);
-            if let Some(seen) = seen.as_mut() {
-                goes_on = count == **seen + 1;
-                **seen = count;
-            }
+            count = Some(self.distrust_folders_at(path));
+            own_drops += 1;
         }
         let mut engine_has = self
             .engine_has
@@ -3063,18 +3065,33 @@ impl GoogleDriveProvider {
         if let Some(before) = &lost {
             engine_has.remove(before);
         }
-        let Some(old) = moved else { return goes_on };
-        // What the cache holds under the old place hangs off this
-        // object and went along with it. The engine has none of it at
-        // the new place: the object itself, and what is under it, give
-        // a walk at their next entry.
-        let below = format!("{old}/");
-        engine_has.retain(|known, place| known != id && !place.starts_with(&below));
-        drop(engine_has);
-        if !old_is_taken {
-            self.reroot_under(&old, path);
+        if let Some(old) = moved {
+            // What the cache holds under the old place hangs off this
+            // object and went along with it. The engine has none of it
+            // at the new place: the object itself, and what is under
+            // it, give a walk at their next entry.
+            let below = format!("{old}/");
+            engine_has.retain(|known, place| known != id && !place.starts_with(&below));
+            drop(engine_has);
+            if !old_is_taken {
+                // A walk that reads under the old place reads a place
+                // that is gone.
+                count = Some(self.distrust_folders_at(&old));
+                own_drops += 1;
+                self.reroot_under(&old, path);
+            }
         }
-        goes_on
+        match (seen, count) {
+            (Some(seen), Some(count)) => {
+                // Another drop in between is a change for the walk.
+                let goes_on = count == *seen + own_drops;
+                if goes_on {
+                    *seen = count;
+                }
+                goes_on
+            }
+            _ => true,
+        }
     }
 
     /// Notes that the object `id` is at `path`, and binds the path to
@@ -3352,6 +3369,17 @@ impl GoogleDriveProvider {
     /// ([`Self::trust_changes`]).
     fn trust_changes_so_far(&self) -> u64 {
         self.trust_changes.load(Ordering::SeqCst)
+    }
+
+    /// Counts a change of an object that the cache did not know, with no
+    /// trust to drop: a walk can be reading that object at the place
+    /// that it left.
+    fn count_a_change_of_an_unknown_object(&self) {
+        let _confirmed = self
+            .folder_confirmed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.trust_changes.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Where the cache last saw the object `id`. A place of an object is
@@ -4974,9 +5002,13 @@ impl Provider for GoogleDriveProvider {
         }
         // What a listing reads in a folder that joins is not where its
         // path says, and no cache holds it.
+        // A listing that a drop of trust passed binds nothing, as a walk.
         if !found.joined {
+            let mut seen = found.seen;
             for (path, file) in by_name.values() {
-                self.cache_mapping(path.as_str(), &file.id);
+                if !self.bind_in(Some(&mut seen), path.as_str(), &file.id) {
+                    break;
+                }
             }
         }
         let mut entries: Vec<RemoteEntry> = by_name
@@ -5870,6 +5902,7 @@ impl Provider for GoogleDriveProvider {
                     EndedPlace::Unknown => {
                         // A deletion of a file we never mapped cannot be
                         // applied by path; reconcile owns that convergence.
+                        self.count_a_change_of_an_unknown_object();
                         logging::debug(
                             "Skipping Drive deletion of an unmapped file id",
                             &[("file_id", change.file_id.clone())],
@@ -5949,6 +5982,7 @@ impl Provider for GoogleDriveProvider {
                     // from the trash. The feed may never name what it
                     // holds, so the engine walks it. Its place is bound
                     // here, so the entries of its files cost no request.
+                    self.count_a_change_of_an_unknown_object();
                     match self.path_for_changed_file(file) {
                         ChangedPath::InScope(resolved) => {
                             if let Ok(path) = RemotePath::new(resolved.new_path.clone()) {

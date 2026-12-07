@@ -397,9 +397,12 @@ things do not map. Each one is skipped and reported, never forced:
   folder by its id up to the root, confirms a path at the time of its
   first request. An entry of the feed for a folder (another name,
   another place, the trash) ends the trust of that folder and of each
-  folder under it at once. A walk that such an entry passed, while one
-  of its requests ran, keeps nothing that it found: the next look
-  walks again. While
+  folder under it at once. A walk or a listing keeps nothing that it
+  found when, while one of its requests ran, a trust was dropped, the
+  feed placed or ended an object that the provider did not know, or a
+  look found a folder at another place: the next look walks again.
+  The check holds for the whole cache, so the deletion of any file
+  also costs the walks in flight what they would have kept. While
   this device owes the check of a new folder, its name can stand for a
   folder that another device made first: a look lists that name in the
   folder above it, so it starts no deeper than that folder, and it

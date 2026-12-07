@@ -92,8 +92,11 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   list in each folder. A folder that a request confirmed stands for
   60 seconds for a read and 5 seconds for a write, from the oldest
   request on its way, until the feed reports that it or a folder above
-  it changed. A walk that such a report passed keeps nothing that it
-  found. A look starts at the deepest such folder on its way:
+  it changed. A walk or a listing keeps nothing that it found when a
+  change of the cache came while one of its requests ran (a dropped
+  trust, an object that the feed placed or ended and the provider did
+  not know, a folder that a look found elsewhere), whatever the path
+  of that change. A look starts at the deepest such folder on its way:
   a new file next to one that an upload sent a moment ago costs one
   list. While this device owes the check of a new folder of a name on
   the way, the look lists that name in the folder above it, because

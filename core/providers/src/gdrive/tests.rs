@@ -2265,6 +2265,85 @@ fn a_walk_that_no_change_passed_keeps_what_it_found() {
 }
 
 #[test]
+fn a_walk_keeps_nothing_of_a_folder_that_the_feed_placed_elsewhere_while_it_ran() {
+    // The cache does not know `b` yet. Another device renames it `c`,
+    // and the feed reports that while the walk lists `b` in `a`.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-b", "c", "id-a"),
+        vec![r#"{"files":[]}"#],
+    );
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(kept_at(&provider, "a/b"), (None, None));
+    assert_eq!(
+        provider.id_by_path.lock().expect("lock").get("a/c"),
+        Some(&"id-b".to_string()),
+        "the place that the feed gave the folder stays"
+    );
+}
+
+#[test]
+fn a_walk_keeps_nothing_under_a_folder_that_a_look_found_elsewhere_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_with_a_confirmed_folder(&transport));
+    transport.push_response(200, folder_listed("id-q", "q", "id-p"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    // Another look reads `t/p` by its id under the name `p2` while the
+    // walk lists `q` in it.
+    let look = Arc::downgrade(&provider);
+    transport.while_request_runs(1, move || {
+        look.upgrade()
+            .expect("the provider")
+            .cache_mapping("t/p2", "id-p");
+    });
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(kept_at(&provider, "t/p/q"), (None, None));
+}
+
+#[test]
+fn a_listing_binds_nothing_in_a_folder_that_the_feed_moved_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_with_a_confirmed_folder(&transport));
+    // The read of the known folder by its id, then its one page.
+    transport.push_response(
+        200,
+        r#"{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder","parents":["id-t"]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-x","name":"x.txt","mimeType":"text/plain","md5Checksum":"aa","size":"1","parents":["id-p"]}]}"#,
+    );
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-p", "p2", "id-t"),
+        Vec::new(),
+    );
+    let listing = provider
+        .enumerate(&RemotePath::new("t/p").expect("path"))
+        .expect("listing");
+    assert_eq!(listing.len(), 1, "the answer of the listing stands");
+    assert_eq!(kept_at(&provider, "t/p/x.txt").0, None);
+}
+
+#[test]
 fn a_read_of_a_folder_by_its_id_stands_no_longer_than_the_folder_above_it() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = provider_with_a_confirmed_folder(&transport);
