@@ -205,6 +205,20 @@ pub struct RemotePoller {
     removals_taken: std::collections::HashMap<PathBuf, SystemTime>,
     /// The cloud size of each file that this run queued for download.
     cloud_sizes: CloudSizes,
+    /// How far the reads of the feed came.
+    reads: FeedReads,
+    /// The number of the read in flight.
+    in_flight_read: u64,
+}
+
+/// How far the reads of the changes feed came in this run: how many
+/// started, and the number of the last one that answered with no page
+/// left after it. A read that started after a moment answered once
+/// `answered` is above the `started` of that moment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FeedReads {
+    pub started: u64,
+    pub answered: u64,
 }
 
 /// The cloud size of each file that a download was queued for, by
@@ -309,6 +323,8 @@ impl RemotePoller {
             in_flight_settles: false,
             removals_taken: std::collections::HashMap::new(),
             cloud_sizes: CloudSizes::default(),
+            reads: FeedReads::default(),
+            in_flight_read: 0,
         }
     }
 
@@ -437,6 +453,18 @@ impl RemotePoller {
         &self.cloud_sizes
     }
 
+    /// How far the reads of the feed came.
+    pub fn feed_reads(&self) -> FeedReads {
+        self.reads
+    }
+
+    /// The downloads for `paths` left the queue: their sizes go.
+    pub(crate) fn forget_cloud_sizes(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            self.cloud_sizes.note(path, None);
+        }
+    }
+
     /// The sizes of the cloud files that a scan queued downloads for.
     pub(crate) fn note_cloud_sizes(&mut self, sizes: impl IntoIterator<Item = (PathBuf, u64)>) {
         for (path, size_bytes) in sizes {
@@ -536,6 +564,7 @@ impl RemotePoller {
             self.in_flight = None;
             let kept = self.in_flight_cadence.take();
             let settles = std::mem::take(&mut self.in_flight_settles);
+            let read = std::mem::take(&mut self.in_flight_read);
             if self.discard_history {
                 // Started before the recovery: whatever it carries is
                 // the outage's history.
@@ -544,7 +573,7 @@ impl RemotePoller {
             report.polled = true;
             self.take_answer(
                 result,
-                settles,
+                (read, settles),
                 state_db,
                 &mut env,
                 now,
@@ -605,6 +634,8 @@ impl RemotePoller {
         let cursor = self.cursor.clone();
         self.page_landed = Arc::default();
         let page_landed = Arc::clone(&self.page_landed);
+        self.reads.started += 1;
+        let read = self.reads.started;
         let mut call = ProviderCall::start(mode, "poll-changes", move || {
             let page = provider.poll_changes(
                 cursor.as_deref(),
@@ -617,12 +648,13 @@ impl RemotePoller {
             self.in_flight = Some(call);
             self.in_flight_cadence = Some(cadence);
             self.in_flight_settles = settles;
+            self.in_flight_read = read;
             return Ok(report);
         };
         report.polled = true;
         self.take_answer(
             result,
-            settles,
+            (read, settles),
             state_db,
             &mut env,
             now,
@@ -632,15 +664,15 @@ impl RemotePoller {
         Ok(report)
     }
 
-    /// Works the answer of a poll. `settles` says that the poll was
-    /// the read that the feed owes after the quiet of a removal.
-    /// `landed` is when the answer landed, and the cadence that its
-    /// poll kept.
+    /// Works the answer of a poll. `read` is the number of the poll,
+    /// and `settles` says that it was the read that the feed owes after
+    /// the quiet of a removal. `landed` is when the answer landed, and
+    /// the cadence that its poll kept.
     #[allow(clippy::too_many_arguments)]
     fn take_answer(
         &mut self,
         result: Result<Result<ChangesPoll, ProviderError>, String>,
-        settles: bool,
+        (read, settles): (u64, bool),
         state_db: &mut DurableStateDb,
         env: &mut PollEnv<'_>,
         now: SystemTime,
@@ -656,10 +688,14 @@ impl RemotePoller {
             self.settle_poll_failed = poll.is_none();
             self.settle_poll_owed = self.settle_poll_failed;
         }
-        match poll {
-            Some(poll) => self.apply_poll(poll, state_db, env, now, landed, report),
-            None => Ok(()),
+        let Some(poll) = poll else {
+            return Ok(());
+        };
+        self.apply_poll(poll, state_db, env, now, landed, report)?;
+        if !self.more_pages {
+            self.reads.answered = self.reads.answered.max(read);
         }
+        Ok(())
     }
 
     /// Logs a failed poll (provider error or a panic on the poll thread)

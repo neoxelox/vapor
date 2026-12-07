@@ -1556,6 +1556,7 @@ impl DaemonRuntime {
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
+                feed_reads: self.remote_poller.feed_reads(),
                 syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
@@ -1924,6 +1925,7 @@ impl DaemonRuntime {
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
+                feed_reads: self.remote_poller.feed_reads(),
                 syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
@@ -1991,6 +1993,8 @@ impl DaemonRuntime {
         report.conflict_paths.extend(executor_report.conflict_paths);
         report.moves += executor_report.moves;
         report.cloud_deletes.extend(executor_report.cloud_deletes);
+        self.remote_poller
+            .forget_cloud_sizes(&executor_report.downloads_ended);
         if executor_report.cloud_root_unavailable > 0 {
             self.mark_cloud_root_unavailable("a provider transfer reported the root missing", now);
         }
@@ -15843,6 +15847,30 @@ mod tests {
             fixture.runtime.state_db().queue_depth().expect("depth"),
             0,
             "remote apply must complete durably"
+        );
+    }
+
+    #[test]
+    fn the_cloud_size_of_a_download_is_forgotten_when_the_download_ends() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        std::fs::write(fixture.cloud_root.join("song.mp3"), b"a song").expect("seed remote");
+        fixture.feed.emit_created(
+            fixture.cloud_root.join("song.mp3"),
+            timestamp_ms(fixture.now_ms),
+        );
+        let local = fixture.watch_root.join("song.mp3");
+
+        fixture.converge(12);
+        assert!(local.exists(), "the download landed");
+        // The feed said 6 bytes. A later download of the path that says
+        // no size can be of any.
+        assert!(
+            fixture
+                .runtime
+                .remote_poller
+                .cloud_sizes()
+                .could_be(&local, 1_000)
         );
     }
 

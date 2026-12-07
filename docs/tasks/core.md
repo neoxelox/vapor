@@ -951,3 +951,13 @@ is not counted as open work (`README.md`).
       status reason could name it. Found by the work on the pull
       request that shows a lasting cloud cause as an error,
       2026-12-07.
+- [ ] E-159 The waits for a move that the changes feed has not
+      reported do not check that a read of the feed answered: the
+      wait of an upload whose cloud object is not under the old name,
+      and the wait of a folder move whose cloud folder is not there.
+      A read that fails in a wait leaves the next look without what
+      the feed said, and the move becomes file-by-file work. That
+      costs transfers and loses no data. The second look at the files
+      of a folder already waits for an answered read. Found by the
+      review of the pull request that keeps renames as moves after
+      edits and behind slow uploads, 2026-12-07.

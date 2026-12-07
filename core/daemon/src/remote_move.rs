@@ -704,7 +704,7 @@ fn file_is_what_its_row_holds(path: &Path, row: &crate::state_db::SyncIndexEntry
 /// How many of `rows` index rows must be unchanged in a folder that is
 /// the folder of those rows: the share that the engine asks of a full
 /// set of evidence rows, rounded up.
-fn unchanged_rows_needed(rows: usize) -> usize {
+pub(crate) fn unchanged_rows_needed(rows: usize) -> usize {
     (rows * vapor_shared::constants::engine::SAME_FOLDER_EVIDENCE_UNCHANGED)
         .div_ceil(TWIN_EVIDENCE_ROWS)
 }

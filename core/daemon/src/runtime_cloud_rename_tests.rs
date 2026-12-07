@@ -3451,13 +3451,23 @@ fn a_file_that_the_cloud_put_back_under_the_old_name_leaves_the_rename_to_the_fi
     assert_eq!(device.runtime().conflict_count(), 0);
 }
 
-/// A device with [`PHOTOS`] synced, whose index holds the ids of the
+/// [`PHOTOS`] with two photos more: a second look at the files of
+/// `Photos` may leave out one of its four.
+const MORE_PHOTOS: &[(&str, &[u8])] = &[
+    ("Photos/a.jpg", b"the first photo"),
+    ("Photos/c.jpg", b"the third photo"),
+    ("Photos/d.jpg", b"the fourth photo, of a cat"),
+    ("Photos/2026/b.jpg", b"the second photo, a longer one"),
+    ("report.txt", b"quarterly numbers"),
+];
+
+/// A device with `files` synced, whose index holds the ids of the
 /// files and none for their folders: no scan listed a folder since
 /// this device made it in the cloud, and the uploads named no folder.
-fn device_whose_folders_have_no_id() -> Device {
+fn device_whose_folders_have_no_id(files: &[(&str, &[u8])]) -> Device {
     let mut device = Device::new(SyncMode::TwoWay);
     device.cloud.book().transfers_name_no_folders = true;
-    for (name, body) in PHOTOS {
+    for (name, body) in files {
         let path = device.local(name);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("folders");
         std::fs::write(&path, body).expect("seed");
@@ -3501,7 +3511,7 @@ fn a_folder_with_no_id_in_the_index_is_one_move_too() {
 
     // A cloud with ids, where the index holds the ids of the files and
     // none for the folder.
-    let mut device = device_whose_folders_have_no_id();
+    let mut device = device_whose_folders_have_no_id(PHOTOS);
     device.stop();
     let before = device.cloud.traffic();
     std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
@@ -3539,7 +3549,7 @@ fn trashed(device: &Device) -> Vec<PathBuf> {
 
 #[test]
 fn a_file_that_the_cloud_removed_leaves_the_look_at_the_folder_once_the_feed_says_so() {
-    let mut device = device_whose_folders_have_no_id();
+    let mut device = device_whose_folders_have_no_id(MORE_PHOTOS);
     let before = device.cloud.traffic();
 
     // Another device removes a file of the folder in the moment that
@@ -3565,7 +3575,7 @@ fn a_file_that_the_cloud_removed_leaves_the_look_at_the_folder_once_the_feed_say
     );
     assert_eq!(
         files_under(&device.cloud.root),
-        vec!["Pics/2026/b.jpg", "report.txt"]
+        vec!["Pics/2026/b.jpg", "Pics/c.jpg", "Pics/d.jpg", "report.txt"]
     );
     assert_eq!(trashed(&device), vec![device.local("Pics/a.jpg")]);
     let state_db = device.runtime().state_db();
@@ -3576,7 +3586,7 @@ fn a_file_that_the_cloud_removed_leaves_the_look_at_the_folder_once_the_feed_say
 
 #[test]
 fn another_folder_at_the_old_name_is_not_moved_after_the_feed_says_what_left() {
-    let mut device = device_whose_folders_have_no_id();
+    let mut device = device_whose_folders_have_no_id(PHOTOS);
     let before = device.cloud.traffic();
 
     // Another device removes the folder and makes another one under its
@@ -3631,7 +3641,7 @@ fn another_folder_at_the_old_name_is_not_moved_after_the_feed_says_what_left() {
 
 #[test]
 fn a_file_that_the_cloud_renamed_in_the_folder_leaves_the_look_once_the_feed_says_so() {
-    let mut device = device_whose_folders_have_no_id();
+    let mut device = device_whose_folders_have_no_id(MORE_PHOTOS);
     let before = device.cloud.traffic();
 
     // Another device renames a file of the folder in the moment that
@@ -3656,7 +3666,16 @@ fn a_file_that_the_cloud_renamed_in_the_folder_leaves_the_look_once_the_feed_say
         .into_iter()
         .map(|(file, _)| file)
         .collect();
-    assert_eq!(files, vec!["Pics/2026/b.jpg", "Pics/a2.jpg", "report.txt"]);
+    assert_eq!(
+        files,
+        vec![
+            "Pics/2026/b.jpg",
+            "Pics/a2.jpg",
+            "Pics/c.jpg",
+            "Pics/d.jpg",
+            "report.txt"
+        ]
+    );
     assert!(
         device
             .runtime()
@@ -3670,7 +3689,7 @@ fn a_file_that_the_cloud_renamed_in_the_folder_leaves_the_look_once_the_feed_say
 
 #[test]
 fn a_folder_whose_first_files_the_cloud_all_removed_goes_file_by_file() {
-    let mut device = device_whose_folders_have_no_id();
+    let mut device = device_whose_folders_have_no_id(PHOTOS);
     let before = device.cloud.traffic();
 
     // Another device removes each file of the folder in the moment that
