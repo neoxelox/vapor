@@ -149,6 +149,7 @@ in its pull request and in the documents under `docs/`.
 - A release goes through a pull request: `scripts/version.sh` commits it on a branch of its own, the gate tests that commit, and `scripts/version.sh tag` tags the commit of the merge. Release preflight refuses a tag on any other commit.
 - Tier 1 is faster, on Windows most of all: the script tests run their cases side by side, and the timed run no longer compiles the daemon again. A checkout with no `.git/packed-refs`, which is what CI makes, compiled it at every cargo call.
 - The Swift lint can fail now, the Tier 1 time budget does not count the compiler, and lint refuses an em dash and a locale catalog that does not parse.
+- A trash test no longer fails on Linux now and then: the purge names its claim of a folder that a stopped removal left so that it never has the name of the old claim.
 - `scripts/version.sh` refuses a version that does not sort above the current one. The release gate checks the format and changes no file. The assets of a published release are not replaced.
 - Tier E2E (`./scripts/e2e.sh`) drives the real binaries in sandboxes on every pull request. Tier S (`./scripts/soak.sh`) is hours of seeded file churn with a no-loss check, as a release gate.
 - The soak fails a run when a file that both sides had synced comes back after its removal, and it lists in the report each file that comes back for a reason that keeps data.

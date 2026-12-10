@@ -1711,16 +1711,18 @@ fn restored_beside(original: &Path, id: &str) -> PathBuf {
 /// that fails leaves the entry as it is; `NotFound` says that a restore
 /// or another removal took the entry first.
 fn remove_entry_dir(entry_dir: &Path) -> io::Result<()> {
-    let claimed = claim(entry_dir, entry_dir)?;
+    let claimed = claim(entry_dir, entry_dir, SystemTime::now())?;
     remove_claimed(&claimed, entry_dir)
 }
 
 /// Claims the entry `entry_dir` for one walk: one rename of `from`, the
 /// entry folder or a claim of it that a removal left, to a claim made
-/// now. Only the walk that made a claim walks it. A rename that fails
-/// leaves `from` as it is.
-fn claim(from: &Path, entry_dir: &Path) -> io::Result<PathBuf> {
-    let claimed = claim_path(entry_dir, SystemTime::now());
+/// `at`. Only the walk that made a claim walks it. A rename that fails
+/// leaves `from` as it is. It also fails on Linux, and not on macOS,
+/// when `from` already has that name, so a claim of an older one needs
+/// another time.
+fn claim(from: &Path, entry_dir: &Path, at: SystemTime) -> io::Result<PathBuf> {
+    let claimed = claim_path(entry_dir, at);
     if let Err(error) = rename_to_a_claim(from, &claimed) {
         if error.kind() != io::ErrorKind::NotFound {
             crate::logging::warning(
@@ -1847,7 +1849,11 @@ fn remove_a_stopped_claim(
             return;
         }
     };
-    if let Ok(taken) = claim(claimed, entry_dir) {
+    // `now` is the start of a purge, which can be long: a claim with that
+    // time alone would look older than it is. The clock alone can have
+    // gone back to the time of the old claim. The later one is always
+    // past the wait, so the new name is never the old one.
+    if let Ok(taken) = claim(claimed, entry_dir, now.max(SystemTime::now())) {
         let _ = remove_claimed(&taken, entry_dir);
     }
     drop(hold);
@@ -2586,6 +2592,50 @@ mod tests {
         LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
 
         assert!(second.get());
+        assert!(names_in(trash.root()).is_empty());
+    }
+
+    /// The new claim of what a stopped removal left has the time of its
+    /// purge at least, also where the clock shows an earlier time. With
+    /// the time of that clock it can get the name of the old claim, and
+    /// Linux refuses the rename of a folder to its own name.
+    #[test]
+    fn a_new_claim_of_a_stopped_removal_never_has_the_name_of_the_old_one() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let file = root.join("a.txt");
+        fs::write(&file, b"a").expect("file");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+        let Disposition::Managed(id) = trash
+            .discard(&file, "cloud-delete", at(100), &|| true)
+            .expect("discard")
+        else {
+            panic!("managed trash expected");
+        };
+        let entry_dir = trash.entry_dir(&id).expect("the entry");
+        // The clock of the device is at the time of the old claim.
+        let stopped_at = SystemTime::now();
+        let stopped = claim_path(&entry_dir, stopped_at);
+        fs::rename(&entry_dir, &stopped).expect("a claim that stopped");
+        let purge_at = stopped_at + Duration::from_secs(2 * 3_600);
+        let claims = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _hook = after_a_claim({
+            let (location, claims) = (trash.root().to_path_buf(), claims.clone());
+            move |_| claims.borrow_mut().extend(names_in(&location))
+        });
+
+        trash.purge_expired(purge_at);
+
+        let expected = claim_path(&entry_dir, purge_at);
+        assert!(
+            claims
+                .borrow()
+                .iter()
+                .any(|name| trash.root().join(name) == expected),
+            "{:?}",
+            claims.borrow()
+        );
         assert!(names_in(trash.root()).is_empty());
     }
 
