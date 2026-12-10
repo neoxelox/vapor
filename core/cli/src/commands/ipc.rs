@@ -20,8 +20,8 @@ use std::io;
 use std::path::PathBuf;
 
 use vapor_ipc::{
-    AckResponse, Client, ClientError, CloudTrashRequest, CloudTrashResponse, DiagnosticsResponse,
-    FrameError, StatusResponse, TimelineResponse, TransportError,
+    AckResponse, Client, ClientError, DiagnosticsResponse, FrameError, StatusResponse,
+    TimelineResponse, TransportError,
 };
 use vapor_shared::{constants, runtime_paths};
 
@@ -37,10 +37,6 @@ pub enum IpcCliError {
     /// fires when a wedged but accepting daemon would otherwise stall
     /// us.
     DaemonUnresponsive,
-    /// The connection was made, and it ended before the daemon
-    /// answered. A command that acts on its own when no daemon runs
-    /// takes this for a daemon that runs.
-    ConnectionEnded,
     Client(ClientError),
 }
 
@@ -51,10 +47,6 @@ impl Display for IpcCliError {
             Self::DaemonUnresponsive => {
                 write!(f, "daemon is not responding: check `vapor logs`")
             }
-            Self::ConnectionEnded => write!(
-                f,
-                "the daemon ended the connection before it answered: try again in a moment"
-            ),
             Self::Client(error) => write!(f, "IPC client error: {error}"),
         }
     }
@@ -120,15 +112,13 @@ pub fn socket_path() -> PathBuf {
 }
 
 fn connect() -> Result<Client, IpcCliError> {
-    Client::connect(&socket_path(), &client_id()).map_err(IpcCliError::from)
-}
-
-fn client_id() -> String {
-    format!(
+    let path = socket_path();
+    let client_id = format!(
         "vapor-cli/{} ({})",
         vapor_daemon::build_info::VERSION,
         vapor_daemon::build_info::GIT_COMMIT_SHORT
-    )
+    );
+    Client::connect(&path, &client_id).map_err(IpcCliError::from)
 }
 
 /// Whether a daemon answers on the socket: a connection and the
@@ -164,51 +154,6 @@ pub fn resume(profile: Option<&str>) -> Result<AckResponse, IpcCliError> {
 pub fn reconcile(profile: Option<&str>) -> Result<AckResponse, IpcCliError> {
     let mut client = connect()?;
     client.reconcile(profile).map_err(IpcCliError::from)
-}
-
-/// Asks the daemon to act on the trash of the cloud folder of
-/// `profile`. The call waits up to `CLOUD_TRASH_CALL_TIMEOUT_SECONDS`.
-/// Only a connection that cannot be made is
-/// [`IpcCliError::DaemonNotRunning`]: the caller then acts on the trash
-/// itself, which it must never do beside a daemon that runs.
-pub fn cloud_trash(
-    profile: &str,
-    request: CloudTrashRequest,
-) -> Result<CloudTrashResponse, IpcCliError> {
-    let mut client = Client::connect(&socket_path(), &client_id()).map_err(at_the_connection)?;
-    client
-        .cloud_trash(
-            profile,
-            request,
-            std::time::Duration::from_secs(constants::ipc::CLOUD_TRASH_CALL_TIMEOUT_SECONDS),
-        )
-        .map_err(after_the_connection)
-}
-
-/// An error of the connect and the handshake: only a socket that is
-/// missing or refuses means that no daemon runs.
-fn at_the_connection(error: ClientError) -> IpcCliError {
-    match &error {
-        ClientError::Transport(TransportError::Io(io)) if is_no_listener(io.kind()) => {
-            IpcCliError::DaemonNotRunning
-        }
-        _ => after_the_connection(error),
-    }
-}
-
-/// An error once the connection is made: its end is never "no daemon".
-fn after_the_connection(error: ClientError) -> IpcCliError {
-    match IpcCliError::from(error) {
-        IpcCliError::DaemonNotRunning => IpcCliError::ConnectionEnded,
-        other => other,
-    }
-}
-
-fn is_no_listener(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
 }
 
 pub fn timeline() -> Result<TimelineResponse, IpcCliError> {
@@ -521,39 +466,6 @@ mod tests {
     fn daemon_not_running_classification_does_not_misclassify_parse_errors() {
         let error = ClientError::Parse("garbage".to_string());
         assert!(!is_daemon_not_running(&error));
-    }
-
-    /// The trash of a cloud folder is acted on with no daemon only when
-    /// the connection cannot be made. A connection that ends after it
-    /// was made (a daemon at its limit of connections, a daemon that
-    /// restarts) is a daemon that runs.
-    #[test]
-    fn a_cloud_trash_call_takes_only_a_failed_connection_for_no_daemon() {
-        let io_error = |kind| ClientError::Transport(TransportError::Io(io::Error::new(kind, "x")));
-        assert!(matches!(
-            at_the_connection(io_error(io::ErrorKind::NotFound)),
-            IpcCliError::DaemonNotRunning
-        ));
-        assert!(matches!(
-            at_the_connection(io_error(io::ErrorKind::ConnectionRefused)),
-            IpcCliError::DaemonNotRunning
-        ));
-        assert!(matches!(
-            at_the_connection(io_error(io::ErrorKind::ConnectionReset)),
-            IpcCliError::ConnectionEnded
-        ));
-        assert!(matches!(
-            at_the_connection(ClientError::Frame(FrameError::UnexpectedEof)),
-            IpcCliError::ConnectionEnded
-        ));
-        assert!(matches!(
-            after_the_connection(io_error(io::ErrorKind::NotFound)),
-            IpcCliError::ConnectionEnded
-        ));
-        assert!(matches!(
-            after_the_connection(io_error(io::ErrorKind::TimedOut)),
-            IpcCliError::DaemonUnresponsive
-        ));
     }
 
     #[test]

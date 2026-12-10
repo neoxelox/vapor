@@ -104,7 +104,28 @@ pub fn apply_hint(key: &str, value: &str) -> String {
         hint.push('\n');
         hint.push_str(USER_ACTIVITY_HAS_NO_EFFECT);
     }
+    if key == constants::config::KEY_DEVICE_ID {
+        hint.push('\n');
+        hint.push_str(&trash_of_the_old_device_id());
+    }
     hint
+}
+
+/// What `config set deviceId` adds: the trash folders of an install on
+/// another disk are named after its device id, so the folders of the
+/// old id stay where they are, and no reader of the trash finds them.
+fn trash_of_the_old_device_id() -> String {
+    use constants::provider::{CLOUD_TRASH_COMPARING_DIRECTORY, CLOUD_TRASH_DIRECTORY};
+    use constants::runtime::{VAPOR_DIRECTORY_NAME, VOLUME_TRASH_DIRECTORY_NAME};
+    format!(
+        "The trash folders of the old device id stay, and Vapor no longer lists or purges them:\n  \
+         <disk>/{VAPOR_DIRECTORY_NAME}/{VOLUME_TRASH_DIRECTORY_NAME}/<install>/ on a disk other than \
+         the one of the runtime directory\n  \
+         <cloud folder>/{VAPOR_DIRECTORY_NAME}/{CLOUD_TRASH_DIRECTORY}/{CLOUD_TRASH_COMPARING_DIRECTORY}/<install>/ \
+         in a cloud folder on a disk\n\
+         <install> is a name made from the device id. Remove the folder of the old id by hand when \
+         you no longer need what it holds."
+    )
 }
 
 /// What `config set userActivity` adds where the daemon of the installed
@@ -607,6 +628,21 @@ mod tests {
         );
         assert!(!apply_hint("syncMode", "two-way").contains("Warning"));
         assert!(!apply_hint("provider", "pull-only").contains("Warning"));
+    }
+
+    #[test]
+    fn setting_the_device_id_says_where_the_trash_of_the_old_id_stays() {
+        let hint = apply_hint("deviceId", "studio");
+        assert!(hint.contains("restart the daemon"), "{hint}");
+        assert!(
+            hint.contains("<disk>/.vapor/volume-trash/<install>/"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("<cloud folder>/.vapor/cloud-trash/comparing/<install>/"),
+            "{hint}"
+        );
+        assert!(!apply_hint("timelineLimit", "50").contains("<install>"));
     }
 
     #[test]

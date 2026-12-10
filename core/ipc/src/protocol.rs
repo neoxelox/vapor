@@ -86,22 +86,6 @@ pub enum Method {
     Timeline,
     /// Per-intent "why stuck" diagnostics.
     Diagnostics,
-    /// Acts on the trash of the cloud folder of the disk profile that
-    /// the call names, under the lock of its provider, so no deletion
-    /// of the daemon is between the move of its file and the note of
-    /// its place.
-    CloudTrash(CloudTrashRequest),
-}
-
-/// What a [`Method::CloudTrash`] call does.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "kebab-case")]
-pub enum CloudTrashRequest {
-    /// Puts the file `id` (its path in the trash, `2026-12-06/docs/a.txt`)
-    /// back in the cloud folder.
-    Restore { id: String },
-    /// Removes every file of the trash for good.
-    Empty,
 }
 
 /// Top-level request envelope.
@@ -137,27 +121,6 @@ pub enum ResponseBody {
     Ack(AckResponse),
     Timeline(TimelineResponse),
     Diagnostics(DiagnosticsResponse),
-    CloudTrash(CloudTrashResponse),
-}
-
-/// The answer to a [`Method::CloudTrash`] call.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudTrashResponse {
-    pub schema_version: u32,
-    /// Whether a runtime of the daemon holds the profile. When it is
-    /// false, the daemon did nothing, and the caller acts on the trash
-    /// with the records that the profile stored.
-    pub held: bool,
-    /// Where a restore put the file, from the cloud folder.
-    #[serde(default)]
-    pub restored_to: String,
-    /// How many files an empty removed.
-    #[serde(default)]
-    pub removed: u64,
-    /// Why the request failed; empty when it did not.
-    #[serde(default)]
-    pub error: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -595,39 +558,6 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&for_one).expect("serialize"),
             r#"{"kind":"Call","payload":{"method":"Pause","profile":"work"}}"#
-        );
-    }
-
-    #[test]
-    fn a_cloud_trash_call_names_its_action_and_its_profile() {
-        let restore = Request::Call {
-            method: Method::CloudTrash(CloudTrashRequest::Restore {
-                id: "2026-12-06/docs/a.txt".to_string(),
-            }),
-            profile: Some("work".to_string()),
-        };
-        assert_eq!(
-            serde_json::to_string(&restore).expect("serialize"),
-            r#"{"kind":"Call","payload":{"method":{"CloudTrash":{"action":"restore","id":"2026-12-06/docs/a.txt"}},"profile":"work"}}"#
-        );
-        let empty = Request::Call {
-            method: Method::CloudTrash(CloudTrashRequest::Empty),
-            profile: Some("work".to_string()),
-        };
-        assert_eq!(
-            serde_json::to_string(&empty).expect("serialize"),
-            r#"{"kind":"Call","payload":{"method":{"CloudTrash":{"action":"empty"}},"profile":"work"}}"#
-        );
-        let answer = CloudTrashResponse {
-            schema_version: 5,
-            held: true,
-            restored_to: "docs/a.txt".to_string(),
-            removed: 0,
-            error: String::new(),
-        };
-        assert_eq!(
-            serde_json::to_string(&answer).expect("serialize"),
-            r#"{"schemaVersion":5,"held":true,"restoredTo":"docs/a.txt","removed":0,"error":""}"#
         );
     }
 

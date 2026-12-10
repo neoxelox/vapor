@@ -233,7 +233,7 @@ impl Daemon {
             EventPathFilterOptions::from_config(&config),
             host.clone(),
             clock.clone(),
-            "ceilings",
+            vapor_shared::device_id::DeviceId::stored("ceilings"),
             false,
             Some(temp.path().join("state")),
             EffectiveBudgetConfig::resolve(&config),

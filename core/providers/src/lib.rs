@@ -1006,9 +1006,9 @@ pub trait Provider: Send + Sync {
     }
 
     /// Removes what the trash that the backend keeps for Vapor holds
-    /// past the retention of [`Self::set_deleted_retention`], and
-    /// keeps what a deletion whose comparison did not end needs.
-    /// Returns how many days went. The engine calls it on a worker,
+    /// past the retention of [`Self::set_deleted_retention`]: never an
+    /// object whose deletion is still compared. Returns how many days
+    /// went. The engine calls it on a worker,
     /// one time in `trash::PURGE_INTERVAL_SECONDS`, for each profile
     /// with a runtime, also a paused one.
     ///
@@ -1016,51 +1016,6 @@ pub trait Provider: Send + Sync {
     fn purge_trash(&self, now: SystemTime) -> usize {
         let _ = now;
         0
-    }
-
-    /// Puts the entry `id` of the trash that the backend keeps for
-    /// Vapor back in the cloud folder: at the path it had, or next to
-    /// it when that path is taken, and with no op-id, so the engine
-    /// syncs it as a file that is new in the cloud. Returns where it is
-    /// now. The file of a deletion whose comparison did not end is no
-    /// entry yet. `vapor trash restore` calls it over IPC, on a thread
-    /// of the IPC server, for a profile that the daemon runs.
-    ///
-    /// `still_held` says whether the runtime of this provider still
-    /// holds the profile. The backend calls it under the lock of its
-    /// trash, after it read the file and before it moves it. `false`
-    /// means that another runtime, with another provider and its own
-    /// records, can act in the trash now: the backend moves nothing
-    /// and fails as `Transient`.
-    ///
-    /// The default is for a backend that keeps no such trash.
-    fn restore_from_trash(
-        &self,
-        id: &str,
-        still_held: &dyn Fn() -> bool,
-    ) -> Result<RemotePath, ProviderError> {
-        let _ = (id, still_held);
-        Err(ProviderError::permanent(
-            "this provider keeps no trash that Vapor can restore from",
-        ))
-    }
-
-    /// Removes every entry of the trash that the backend keeps for
-    /// Vapor, for good, but the files of the deletions whose comparison
-    /// did not end. Returns how many went. `vapor trash empty` calls it
-    /// as [`Self::restore_from_trash`] is called.
-    ///
-    /// The backend calls `still_held` under the lock of its trash,
-    /// after it listed the files of a part of the trash and before it
-    /// removes them, for each part. `false` stops the empty there: it
-    /// fails as `Transient` and says how many files went before.
-    ///
-    /// The default is for a backend that keeps no such trash.
-    fn empty_trash(&self, still_held: &dyn Fn() -> bool) -> Result<usize, ProviderError> {
-        let _ = still_held;
-        Err(ProviderError::permanent(
-            "this provider keeps no trash that Vapor can empty",
-        ))
     }
 
     /// What the trash that the backend keeps for Vapor gave to uploads
@@ -1299,7 +1254,7 @@ pub fn select_provider_for_profile(
 ) -> Result<Box<dyn Provider>, ProviderError> {
     match kind.trim() {
         value if value == vapor_shared::constants::provider::FILESYSTEM => {
-            Ok(Box::new(FilesystemProvider::new()))
+            Ok(Box::new(FilesystemProvider::for_profile(profile_id)))
         }
         value if value == vapor_shared::constants::provider::GDRIVE => {
             Ok(Box::new(GoogleDriveProvider::for_profile(profile_id)?))

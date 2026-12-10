@@ -209,6 +209,16 @@ run from the host name (the part before the first dot, lowercase,
 name still write different copies. Written once and never regenerated,
 so renaming the machine does not change it.
 
+It also names two trash folders of this install, by 16 hex digits of a
+hash of it: `.vapor/volume-trash/<install>/` on a disk other than the
+one of `<vapor_dir>`, and `.vapor/cloud-trash/comparing/<install>/` in
+a cloud folder on a disk (`trash`, below). When you change `deviceId`,
+the folders of the old id stay where they are, and Vapor no longer
+lists or purges them. The output of `vapor config set deviceId` says
+so. Remove the folders by hand when you no longer need what they hold.
+Two installs with one `deviceId` share the folders, so do not copy the
+value to another device.
+
 ### `profiles`
 
 Named sync profiles. Absent means one implicit profile named `default`
@@ -408,11 +418,24 @@ cloud, a `pull-only` mirror removal, or a conflict version you did not
 keep. Defaults `{ enabled: true, retentionDays: 7, useSystem: false }`.
 
 The managed trash lives under `<vapor_dir>/trash/<profile>/`, or
-`<volume root>/.vapor/trash/<profile>/` when the sync root is on another
-volume, so a discard there is a rename and never a copy. `vapor trash
-list` and `vapor trash restore <id>` read it; `vapor trash empty` asks
-first, or takes `--yes`; entries older than `retentionDays` are purged,
-for every profile on disk. A download that finds the disk full takes
+`<volume root>/.vapor/volume-trash/<install>/<profile>/` when the sync
+root is on another volume, so a discard there is a rename and never a
+copy. `<install>` comes from the `deviceId` of `vapor.json`, so each
+install that uses the volume (another device that shares the disk, a
+second runtime directory) has a folder of its own. The first user of a
+device who syncs a folder on a volume keeps `.vapor` there closed to
+other users. What Vapor removes for a second user on that volume is
+copied to the trash under the `<vapor_dir>` of that user, and the
+daemon log says so one time for each volume in a run. `vapor trash
+list` and `vapor trash restore <id>` read the trash; `vapor trash
+empty` asks first, or takes `--yes`; entries older than
+`retentionDays` are purged. The commands and the purge read the same
+folders: the ones of every profile under `<vapor_dir>`, and the ones
+of every profile of this install on the volume of each local folder in
+`vapor.json`, also for a profile that you disabled or removed. The
+trash of a removed profile on a volume that no local folder is on any
+more is not reached, and stays past `retentionDays`: remove that
+folder by hand. A download that finds the disk full takes
 the oldest days of this trash on that disk first, only as many as make
 it fit, and the timeline says so. `useSystem: true` tries the system trash
 first (the Finder's Trash on macOS, the freedesktop trash on Linux) and
@@ -423,7 +446,16 @@ keeps the name that version had. `enabled: false` deletes for good.
 The same settings cover a cloud folder that is a folder on a disk (the
 `filesystem` provider). A file that a deletion removes from it moves
 to `.vapor/cloud-trash/<day>/<its path>` inside the cloud folder, where
-`<day>` is the UTC day of the deletion (`2026-11-29`). A file whose
+`<day>` is the UTC day of the deletion (`2026-11-29`). While Vapor
+compares the file with the version that it last saw, the file waits
+in `.vapor/cloud-trash/comparing/`, which no command lists, and a file
+that a stop left there goes back to its path at the next start. The
+path of the file there is about 66 bytes and the profile id longer
+than its path in the cloud folder. Where the whole path is then past
+the limit of the OS (1 023 bytes on macOS, 4 095 on Linux), the
+deletion waits, and `vapor status` shows the path as blocked because
+its name is too long: give the file or a folder above it a shorter
+name. A file whose
 place under the day is taken (the same file, deleted two times in one
 day) keeps its path under a folder of its own in that day, named
 `~<number>-<number>`. So does a file whose path starts with a name of

@@ -3,12 +3,12 @@
 //! `vapor_dir/trash/<profile>/`, and on the volume of a local folder
 //! when that is another volume. The CLI reads and moves its files with
 //! or without a running daemon. The trash that Vapor keeps in a cloud
-//! folder on a disk is the other place. For a profile that the daemon
-//! runs, a restore and an empty there go through the daemon, so no
-//! deletion of the daemon is between the move of a file and the note
-//! of its place. For any other profile, they work from the records that
-//! the profile stored. A restored file lands in its folder and syncs
-//! like any other write. Every trash on disk is in reach: the one of a
+//! folder on a disk is the other place, and the CLI acts on it directly
+//! too: a file is in that trash only once the comparison of its
+//! deletion ended, so no daemon acts on it any more. A restore and an
+//! empty act on the files of their list only. A restored file lands in
+//! its folder and syncs like any other write. Every trash on disk is in
+//! reach: the one of a
 //! profile that is disabled, and on this device the one of a profile
 //! that left `vapor.json`, hold the user's files as much as the others.
 //! Design: `docs/architecture/data-flow.md` §Remote to local.
@@ -17,14 +17,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use vapor_daemon::profiles::resolve_profiles;
-use vapor_daemon::root_identity::StoredCloudRoot;
-use vapor_daemon::singleton::{SingletonLock, SingletonLockError};
 use vapor_daemon::trash::{LocalTrash, TrashEntry};
-use vapor_ipc::{ClientError, CloudTrashRequest, CloudTrashResponse, ErrorBody};
-use vapor_providers::filesystem::{CloudTrashEntry, ListedCloudTrash, StoredCloudTrash};
+use vapor_providers::filesystem::{CloudTrashEntry, ListedCloudTrash};
 use vapor_shared::config::VaporConfig;
-
-use super::ipc::IpcCliError;
 
 /// Where a trash entry is.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, clap::ValueEnum)]
@@ -74,74 +69,6 @@ pub struct EmptyReport {
     pub cloud: usize,
 }
 
-/// What `vapor trash` asks of the daemon for the trash of a cloud
-/// folder.
-pub trait TrashDaemon {
-    /// Runs `request` on the trash of the cloud folder of `profile` in
-    /// the daemon.
-    fn call(
-        &mut self,
-        profile: &str,
-        request: CloudTrashRequest,
-    ) -> Result<CloudTrashResponse, IpcCliError>;
-
-    /// Takes the lock that a daemon holds on its runtime directory for
-    /// its whole life, and holds it until the answer drops. `Err` says
-    /// that a daemon holds it, or why it cannot be taken.
-    fn hold_the_runtime_directory(&mut self) -> Result<Box<dyn std::any::Any>, String>;
-}
-
-/// The daemon of this runtime directory.
-pub struct Daemon;
-
-impl TrashDaemon for Daemon {
-    fn call(
-        &mut self,
-        profile: &str,
-        request: CloudTrashRequest,
-    ) -> Result<CloudTrashResponse, IpcCliError> {
-        super::ipc::cloud_trash(profile, request)
-    }
-
-    fn hold_the_runtime_directory(&mut self) -> Result<Box<dyn std::any::Any>, String> {
-        held_or_refused(SingletonLock::acquire_for_current_vapor_dir())
-    }
-}
-
-/// The lock that `taken` took, or why `vapor trash` acts on no file.
-fn held_or_refused(
-    taken: Result<SingletonLock, SingletonLockError>,
-) -> Result<Box<dyn std::any::Any>, String> {
-    match taken {
-        Ok(lock) => Ok(Box::new(lock)),
-        Err(SingletonLockError::AlreadyRunning(_)) => Err(
-            "a daemon that does not answer, or another vapor command, holds the runtime \
-             directory: try again in a moment"
-                .to_string(),
-        ),
-        Err(error) => Err(format!("cannot tell whether a daemon runs: {error}")),
-    }
-}
-
-/// A closure in a test answers for the daemon and holds nothing.
-#[cfg(test)]
-impl<F> TrashDaemon for F
-where
-    F: FnMut(&str, CloudTrashRequest) -> Result<CloudTrashResponse, IpcCliError>,
-{
-    fn call(
-        &mut self,
-        profile: &str,
-        request: CloudTrashRequest,
-    ) -> Result<CloudTrashResponse, IpcCliError> {
-        self(profile, request)
-    }
-
-    fn hold_the_runtime_directory(&mut self) -> Result<Box<dyn std::any::Any>, String> {
-        Ok(Box::new(()))
-    }
-}
-
 fn to_json(entry: TrashEntry) -> TrashEntryJson {
     TrashEntryJson {
         profile_id: entry.profile_id,
@@ -161,9 +88,7 @@ pub struct CloudTrashOf {
     pub profile_id: String,
     /// The cloud folder as `vapor.json` names it.
     pub cloud_root: PathBuf,
-    /// The state database of the profile, which holds its records.
-    database: PathBuf,
-    trash: StoredCloudTrash,
+    trash: ListedCloudTrash,
 }
 
 impl CloudTrashOf {
@@ -183,88 +108,14 @@ impl CloudTrashOf {
             size_bytes: entry.size_bytes,
         }
     }
-
-    /// Runs `request` through the daemon when it holds the profile, and
-    /// with `direct` when no daemon holds it. The direct way lists the
-    /// trash before it asks, and reads the records of the profile after
-    /// the answer. A file in the list was in the trash before the ask:
-    /// the runtime that moved it there still ran or still ended at the
-    /// ask, and then the daemon holds the profile; or it had ended, and
-    /// its records were stored before they are read here. A file that
-    /// came after the list is not acted on.
-    ///
-    /// With no daemon on the socket, a daemon can still run with no IPC
-    /// server, or still stop: the records are read from the state
-    /// database of the profile while the lock of the runtime directory
-    /// is held, which a daemon holds for its whole life. The hold covers
-    /// that read only. The trash on the disk of the cloud folder is read
-    /// after it, so a disk that does not answer keeps no daemon from
-    /// its start. A daemon that starts meanwhile fails for a moment
-    /// only, and moves only files that come after the list.
-    fn act<T>(
-        &self,
-        request: CloudTrashRequest,
-        daemon: &mut dyn TrashDaemon,
-        direct: impl FnOnce(&StoredCloudTrash) -> Result<T, String>,
-        from_daemon: impl FnOnce(CloudTrashResponse) -> T,
-    ) -> Result<T, String> {
-        let listed = self.list_again()?;
-        match daemon.call(&self.profile_id, request) {
-            Ok(answer) if answer.held && answer.error.is_empty() => Ok(from_daemon(answer)),
-            Ok(answer) if answer.held => Err(answer.error),
-            Ok(_) => direct(&self.with_records(listed, self.stored())?),
-            Err(IpcCliError::DaemonNotRunning) => {
-                let hold = daemon.hold_the_runtime_directory()?;
-                let stored = self.stored();
-                drop(hold);
-                direct(&self.with_records(listed, stored)?)
-            }
-            Err(IpcCliError::Client(ClientError::Server(ErrorBody::MethodNotFound(_)))) => Err(
-                "the daemon that runs is older than this vapor and cannot act on the trash of a \
-                 cloud folder: restart it with `vapor service restart`, then try again"
-                    .to_string(),
-            ),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    fn list_again(&self) -> Result<ListedCloudTrash, String> {
-        vapor_daemon::root_identity::stored_cloud_root(&self.database)
-            .and_then(|stored| ListedCloudTrash::list(&self.cloud_root, &stored.identity))
-            .ok_or_else(|| self.not_the_adopted_folder())
-    }
-
-    /// The adopted cloud root and the records that the state database of
-    /// the profile holds. It reads this device's runtime directory only.
-    fn stored(&self) -> Option<StoredCloudRoot> {
-        vapor_daemon::root_identity::stored_cloud_root(&self.database)
-    }
-
-    fn with_records(
-        &self,
-        listed: ListedCloudTrash,
-        stored: Option<StoredCloudRoot>,
-    ) -> Result<StoredCloudTrash, String> {
-        stored
-            .and_then(|stored| listed.with_records(&stored.identity, &stored.follow_ups))
-            .ok_or_else(|| self.not_the_adopted_folder())
-    }
-
-    fn not_the_adopted_folder(&self) -> String {
-        format!(
-            "the cloud folder {} is not the one that profile {} adopted, or cannot be read",
-            self.cloud_root.display(),
-            self.profile_id
-        )
-    }
 }
 
-/// The trash of `cloud_root` with the records of the state database
-/// `database`, when the folder is the cloud root that the profile
-/// adopted.
-fn open_cloud_trash(database: &Path, cloud_root: &Path) -> Option<StoredCloudTrash> {
-    let stored = vapor_daemon::root_identity::stored_cloud_root(database)?;
-    StoredCloudTrash::open(cloud_root, &stored.identity, &stored.follow_ups)
+/// The trash of `cloud_root`, when the folder is the cloud root that
+/// the profile of the state database `database` adopted. It reads this
+/// device's runtime directory only.
+fn open_cloud_trash(database: &Path, cloud_root: &Path) -> Option<ListedCloudTrash> {
+    let identity = vapor_daemon::root_identity::stored_cloud_identity(database)?;
+    ListedCloudTrash::list(cloud_root, &identity)
 }
 
 /// The trash of the cloud folder of each profile of `vapor.json` whose
@@ -287,44 +138,42 @@ fn cloud_trashes(
             Some(CloudTrashOf {
                 profile_id,
                 cloud_root,
-                database,
                 trash,
             })
         })
         .collect()
 }
 
-/// Every profile that can hold a trash on this device: the profiles of
-/// `vapor.json`, enabled or not, and every profile directory under
-/// `trash_root`, which is what a removed profile leaves.
-fn trash_profile_ids(config: &VaporConfig, trash_root: &Path) -> Vec<String> {
-    let mut ids: Vec<String> = resolve_profiles(config)
-        .into_iter()
-        .map(|profile| profile.id)
+/// The trash of this device, one for each profile folder: at home
+/// under `trash_root`, and in the folder of this install (`device_id`,
+/// the one of `vapor.json`) in the trash on the volume of each local
+/// folder of `vapor.json`. These are the folders that the purge of the
+/// daemon reads, so a profile that is disabled or that left
+/// `vapor.json`, and a folder that a local folder left on its old
+/// volume, are in reach as much as the others.
+fn device_trashes(
+    config: &VaporConfig,
+    trash_root: &Path,
+    device_id: &str,
+) -> Vec<(String, LocalTrash)> {
+    let profiles = resolve_profiles(config);
+    let local_roots: Vec<PathBuf> = profiles
+        .iter()
+        .filter_map(|profile| profile.scope.local_root.clone())
         .collect();
-    let on_disk = std::fs::read_dir(trash_root)
+    vapor_daemon::trash::profile_trash_folders(trash_root, &local_roots, device_id)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-        .filter(|name| vapor_daemon::profiles::is_valid_profile_id(name));
-    for id in on_disk {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
-/// The profile's trash on this device, home location plus the sync
-/// root's volume when that is another volume.
-fn open(config: &VaporConfig, trash_root: &Path, profile_id: &str) -> LocalTrash {
-    let sync_root = resolve_profiles(config)
-        .into_iter()
-        .find(|profile| profile.id == profile_id)
-        .and_then(|profile| profile.scope.local_root);
-    LocalTrash::open(profile_id, trash_root.join(profile_id)).with_sync_root(sync_root)
+        .map(|(profile_id, folder)| {
+            // A restore stays in the local folder that the profile has
+            // now, and goes through no link out of it.
+            let sync_root = profiles
+                .iter()
+                .find(|profile| profile.id == profile_id)
+                .and_then(|profile| profile.scope.local_root.clone());
+            let trash = LocalTrash::open(&profile_id, folder).with_sync_root(sync_root);
+            (profile_id, trash)
+        })
+        .collect()
 }
 
 /// Every entry of every profile in `location`, or in both places,
@@ -332,15 +181,16 @@ fn open(config: &VaporConfig, trash_root: &Path, profile_id: &str) -> LocalTrash
 pub fn list_trash(
     config: &VaporConfig,
     trash_root: &Path,
+    device_id: &str,
     state_directory: &Path,
     location: Option<Location>,
 ) -> TrashListReport {
     let mut entries: Vec<TrashEntryJson> = Vec::new();
     if location != Some(Location::Cloud) {
         entries.extend(
-            trash_profile_ids(config, trash_root)
+            device_trashes(config, trash_root, device_id)
                 .iter()
-                .flat_map(|profile_id| open(config, trash_root, profile_id).list())
+                .flat_map(|(_, trash)| trash.list())
                 .map(to_json),
         );
     }
@@ -364,19 +214,24 @@ pub fn list_trash(
 pub fn restore(
     config: &VaporConfig,
     trash_root: &Path,
+    device_id: &str,
     state_directory: &Path,
     id: &str,
     profile: Option<&str>,
     location: Option<Location>,
-    daemon: &mut dyn TrashDaemon,
 ) -> Result<RestoreReport, String> {
-    let mut on_device: Vec<String> = Vec::new();
+    let mut on_device: Vec<(String, LocalTrash)> = Vec::new();
     if location != Some(Location::Cloud) {
-        on_device = trash_profile_ids(config, trash_root)
-            .into_iter()
-            .filter(|profile_id| profile.is_none_or(|profile| profile == profile_id))
-            .filter(|profile_id| open(config, trash_root, profile_id).entry(id).is_some())
-            .collect();
+        for (profile_id, trash) in device_trashes(config, trash_root, device_id) {
+            // Two folders of one profile that hold the id: the first
+            // one, at home before a volume.
+            if profile.is_none_or(|profile| profile == profile_id)
+                && trash.entry(id).is_some()
+                && !on_device.iter().any(|(held_by, _)| *held_by == profile_id)
+            {
+                on_device.push((profile_id, trash));
+            }
+        }
     }
     let mut in_cloud: Vec<CloudTrashOf> = Vec::new();
     if location != Some(Location::Device) {
@@ -388,7 +243,7 @@ pub fn restore(
     if on_device.len() + in_cloud.len() > 1 {
         let mut holders: Vec<String> = on_device
             .iter()
-            .map(|profile_id| format!("{profile_id} on this device"))
+            .map(|(profile_id, _)| format!("{profile_id} on this device"))
             .collect();
         holders.extend(
             in_cloud
@@ -405,8 +260,8 @@ pub fn restore(
             holders.join(", ")
         ));
     }
-    if let Some(profile_id) = on_device.first() {
-        let restored_to = open(config, trash_root, profile_id)
+    if let Some((profile_id, trash)) = on_device.first() {
+        let restored_to = trash
             .restore(id)
             .map_err(|error| format!("cannot restore trash entry {id}: {error}"))?;
         return Ok(RestoreReport {
@@ -419,25 +274,15 @@ pub fn restore(
     let Some(cloud) = in_cloud.first() else {
         return Err(format!("no trash holds entry {id}"));
     };
-    let restore = CloudTrashRequest::Restore { id: id.to_string() };
     let restored_to = cloud
-        .act(
-            restore,
-            daemon,
-            |trash| {
-                trash
-                    .restore(id)
-                    .map(|path| path.as_str().to_string())
-                    .map_err(|error| error.message)
-            },
-            |answer| answer.restored_to,
-        )
-        .map_err(|error| format!("cannot restore trash entry {id}: {error}"))?;
+        .trash
+        .restore(id)
+        .map_err(|error| format!("cannot restore trash entry {id}: {}", error.message))?;
     Ok(RestoreReport {
         profile_id: cloud.profile_id.clone(),
         location: Location::Cloud,
         id: id.to_string(),
-        restored_to: cloud.cloud_root.join(restored_to),
+        restored_to: cloud.cloud_root.join(restored_to.as_str()),
     })
 }
 
@@ -446,8 +291,8 @@ pub struct EmptyPlace {
     pub location: Location,
     pub count: usize,
     pub size_bytes: u64,
-    /// The profiles whose trash on this device the place is.
-    profiles: Vec<String>,
+    /// The folders of the trash of this device that the place is.
+    trashes: Vec<LocalTrash>,
     cloud: Option<CloudTrashOf>,
 }
 
@@ -475,25 +320,24 @@ impl EmptyPlace {
 pub fn empty_places(
     config: &VaporConfig,
     trash_root: &Path,
+    device_id: &str,
     state_directory: &Path,
     profile: Option<&str>,
     location: Option<Location>,
 ) -> Vec<EmptyPlace> {
     let mut places = Vec::new();
     if location != Some(Location::Cloud) {
-        let profiles = match profile {
-            Some(profile) => vec![profile.to_string()],
-            None => trash_profile_ids(config, trash_root),
-        };
-        let entries: Vec<TrashEntry> = profiles
-            .iter()
-            .flat_map(|profile_id| open(config, trash_root, profile_id).list())
+        let trashes: Vec<LocalTrash> = device_trashes(config, trash_root, device_id)
+            .into_iter()
+            .filter(|(profile_id, _)| profile.is_none_or(|profile| profile == profile_id))
+            .map(|(_, trash)| trash)
             .collect();
+        let entries: Vec<TrashEntry> = trashes.iter().flat_map(LocalTrash::list).collect();
         places.push(EmptyPlace {
             location: Location::Device,
             count: entries.len(),
             size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
-            profiles,
+            trashes,
             cloud: None,
         });
     }
@@ -504,7 +348,7 @@ pub fn empty_places(
                 location: Location::Cloud,
                 count: entries.len(),
                 size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
-                profiles: Vec::new(),
+                trashes: Vec::new(),
                 cloud: Some(cloud),
             });
         }
@@ -514,49 +358,19 @@ pub fn empty_places(
 }
 
 /// Removes everything in `places`, for good. The caller has the user's
-/// confirmation for each. A place that fails does not stop the others.
-pub fn empty(
-    config: &VaporConfig,
-    trash_root: &Path,
-    places: Vec<EmptyPlace>,
-    daemon: &mut dyn TrashDaemon,
-) -> Result<EmptyReport, String> {
+/// confirmation for each.
+pub fn empty(places: Vec<EmptyPlace>) -> EmptyReport {
     let mut report = EmptyReport::default();
-    let mut failures = Vec::new();
     for place in places {
         match &place.cloud {
             None => {
-                report.device += place
-                    .profiles
-                    .iter()
-                    .map(|profile_id| open(config, trash_root, profile_id).empty())
-                    .sum::<usize>();
+                report.device += place.trashes.iter().map(LocalTrash::empty).sum::<usize>();
             }
-            Some(cloud) => match cloud.act(
-                CloudTrashRequest::Empty,
-                daemon,
-                |trash| Ok(trash.empty()),
-                |answer| usize::try_from(answer.removed).unwrap_or(usize::MAX),
-            ) {
-                Ok(removed) => report.cloud += removed,
-                Err(error) => failures.push(format!(
-                    "cannot empty the trash of the cloud folder {}: {error}",
-                    cloud.cloud_root.display()
-                )),
-            },
+            Some(cloud) => report.cloud += cloud.trash.empty(),
         }
     }
     report.removed = report.device + report.cloud;
-    if failures.is_empty() {
-        return Ok(report);
-    }
-    if report.removed > 0 {
-        failures.push(format!(
-            "{} item(s) were removed from the other places",
-            report.removed
-        ));
-    }
-    Err(failures.join("; "))
+    report
 }
 
 pub fn render_list(report: &TrashListReport) -> String {
@@ -597,9 +411,8 @@ mod tests {
     use super::*;
     use vapor_shared::config::ProfileConfig;
 
-    fn no_daemon(_: &str, _: CloudTrashRequest) -> Result<CloudTrashResponse, IpcCliError> {
-        Err(IpcCliError::DaemonNotRunning)
-    }
+    /// The device id of `vapor.json` in these tests.
+    const DEVICE_ID: &str = "this-device";
 
     /// Profiles whose cloud folders are on a disk, each with a state
     /// that adopted its cloud folder.
@@ -689,28 +502,44 @@ mod tests {
         }
 
         fn list(&self, location: Option<Location>) -> Vec<(Location, String)> {
-            list_trash(&self.config, &self.trash_root, &self.state, location)
-                .entries
-                .into_iter()
-                .map(|entry| (entry.location, entry.id))
-                .collect()
+            list_trash(
+                &self.config,
+                &self.trash_root,
+                DEVICE_ID,
+                &self.state,
+                location,
+            )
+            .entries
+            .into_iter()
+            .map(|entry| (entry.location, entry.id))
+            .collect()
         }
 
-        fn restore(
-            &self,
-            id: &str,
-            profile: Option<&str>,
-            daemon: &mut dyn TrashDaemon,
-        ) -> Result<RestoreReport, String> {
+        fn restore(&self, id: &str, profile: Option<&str>) -> Result<RestoreReport, String> {
             restore(
                 &self.config,
                 &self.trash_root,
+                DEVICE_ID,
                 &self.state,
                 id,
                 profile,
                 None,
-                daemon,
             )
+        }
+
+        fn empty_places(&self) -> Vec<EmptyPlace> {
+            empty_places(
+                &self.config,
+                &self.trash_root,
+                DEVICE_ID,
+                &self.state,
+                None,
+                None,
+            )
+        }
+
+        fn empty(&self, places: Vec<EmptyPlace>) -> EmptyReport {
+            empty(places)
         }
     }
 
@@ -754,7 +583,7 @@ mod tests {
             ids.push(entry);
         }
 
-        let listed = list_trash(&config, &trash_root, &state, None);
+        let listed = list_trash(&config, &trash_root, DEVICE_ID, &state, None);
         let mut profiles: Vec<&str> = listed
             .entries
             .iter()
@@ -764,21 +593,13 @@ mod tests {
         assert_eq!(profiles, vec!["gone", "paused", "work"]);
 
         // Restore finds the entry of the removed profile with no flag.
-        let restored = restore(
-            &config,
-            &trash_root,
-            &state,
-            &ids[2],
-            None,
-            None,
-            &mut no_daemon,
-        )
-        .expect("restore");
+        let restored =
+            restore(&config, &trash_root, DEVICE_ID, &state, &ids[2], None, None).expect("restore");
         assert_eq!(restored.profile_id, "gone");
         assert_eq!(restored.location, Location::Device);
         assert!(root.join("gone.txt").is_file());
 
-        let places = empty_places(&config, &trash_root, &state, None, None);
+        let places = empty_places(&config, &trash_root, DEVICE_ID, &state, None, None);
         assert_eq!(places.len(), 1);
         assert_eq!((places[0].count, places[0].size_bytes), (2, 18));
         assert!(
@@ -788,24 +609,30 @@ mod tests {
             "{}",
             places[0].question()
         );
-        let report = empty(&config, &trash_root, places, &mut no_daemon).expect("empty");
+        let report = empty(places);
         assert_eq!((report.removed, report.device, report.cloud), (2, 2, 0));
         assert!(
-            list_trash(&config, &trash_root, &state, None)
+            list_trash(&config, &trash_root, DEVICE_ID, &state, None)
                 .entries
                 .is_empty()
         );
     }
 
     #[test]
-    fn the_trash_of_a_cloud_folder_on_a_disk_is_listed_restored_and_emptied_with_no_daemon() {
+    fn the_trash_of_a_cloud_folder_on_a_disk_is_listed_restored_and_emptied() {
         let disks = DiskProfiles::new(&["disk"]);
         let cloud = disks.cloud("disk");
         disks.discarded("disk", "2026-12-06/docs/a.txt", b"first");
         disks.discarded("disk", "2026-12-05/b.txt", b"bb");
         let on_device = disks.discarded_on_device("disk", b"device");
 
-        let listed = list_trash(&disks.config, &disks.trash_root, &disks.state, None);
+        let listed = list_trash(
+            &disks.config,
+            &disks.trash_root,
+            DEVICE_ID,
+            &disks.state,
+            None,
+        );
         assert_eq!(listed.entries.len(), 3);
         let first = listed
             .entries
@@ -831,7 +658,7 @@ mod tests {
         );
 
         let restored = disks
-            .restore("2026-12-06/docs/a.txt", None, &mut no_daemon)
+            .restore("2026-12-06/docs/a.txt", None)
             .expect("restore");
         assert_eq!(
             (restored.profile_id.as_str(), restored.location),
@@ -844,7 +671,7 @@ mod tests {
         );
 
         // One question for each place, this device first.
-        let places = empty_places(&disks.config, &disks.trash_root, &disks.state, None, None);
+        let places = disks.empty_places();
         let asked: Vec<(Location, usize, u64)> = places
             .iter()
             .map(|place| (place.location, place.count, place.size_bytes))
@@ -866,344 +693,36 @@ mod tests {
             .into_iter()
             .filter(|place| place.location == Location::Cloud)
             .collect();
-        let report =
-            empty(&disks.config, &disks.trash_root, cloud_only, &mut no_daemon).expect("empty");
+        let report = disks.empty(cloud_only);
         assert_eq!((report.removed, report.device, report.cloud), (1, 0, 1));
         assert_eq!(disks.list(None).len(), 1);
         assert_eq!(disks.list(Some(Location::Device)).len(), 1);
     }
 
+    /// An empty removes the files of its list only: a file that a
+    /// deletion puts in the trash after the list stays, and so does a
+    /// file that took the path of a listed one. A restore puts back a
+    /// listed file only.
     #[test]
-    fn a_profile_that_the_daemon_runs_restores_and_empties_through_the_daemon() {
-        let disks = DiskProfiles::new(&["disk"]);
-        let in_trash = disks.discarded("disk", "2026-12-06/a.txt", b"a");
-        let mut asked = Vec::new();
-        let mut daemon = |profile: &str,
-                          request: CloudTrashRequest|
-         -> Result<CloudTrashResponse, IpcCliError> {
-            asked.push((profile.to_string(), request));
-            Ok(CloudTrashResponse {
-                schema_version: 1,
-                held: true,
-                restored_to: "a~restored-2026-12-07.txt".to_string(),
-                removed: 4,
-                error: String::new(),
-            })
-        };
-        let restored = disks
-            .restore("2026-12-06/a.txt", None, &mut daemon)
-            .expect("restore");
-        assert_eq!(
-            restored.restored_to,
-            disks.cloud("disk").join("a~restored-2026-12-07.txt")
-        );
-        let places = empty_places(&disks.config, &disks.trash_root, &disks.state, None, None);
-        let report = empty(&disks.config, &disks.trash_root, places, &mut daemon).expect("empty");
-        assert_eq!((report.removed, report.cloud), (4, 4));
-        // The daemon did the work: the command moved no file itself.
-        assert!(in_trash.is_file());
-        assert_eq!(
-            asked,
-            vec![
-                (
-                    "disk".to_string(),
-                    CloudTrashRequest::Restore {
-                        id: "2026-12-06/a.txt".to_string()
-                    }
-                ),
-                ("disk".to_string(), CloudTrashRequest::Empty),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_daemon_that_fails_is_said_and_only_a_daemon_that_does_not_hold_the_profile_lets_the_command_act()
-     {
-        let disks = DiskProfiles::new(&["disk"]);
-        let in_trash = disks.discarded("disk", "2026-12-06/a.txt", b"a");
-        let id = "2026-12-06/a.txt";
-        let answer = |held: bool, error: &str| {
-            let error = error.to_string();
-            move |_: &str, _: CloudTrashRequest| -> Result<CloudTrashResponse, IpcCliError> {
-                Ok(CloudTrashResponse {
-                    schema_version: 1,
-                    held,
-                    restored_to: String::new(),
-                    removed: 0,
-                    error: error.clone(),
-                })
-            }
-        };
-
-        let failed = disks
-            .restore(id, None, &mut answer(true, "the cloud folder is not there"))
-            .expect_err("the daemon failed");
-        assert!(failed.contains("the cloud folder is not there"), "{failed}");
-        let older = disks
-            .restore(id, None, &mut |_: &str,
-                                     _: CloudTrashRequest|
-             -> Result<
-                CloudTrashResponse,
-                IpcCliError,
-            > {
-                Err(IpcCliError::Client(ClientError::Server(
-                    ErrorBody::MethodNotFound("CloudTrash".to_string()),
-                )))
-            })
-            .expect_err("an older daemon");
-        assert!(older.contains("vapor service restart"), "{older}");
-        disks
-            .restore(id, None, &mut |_: &str,
-                                     _: CloudTrashRequest|
-             -> Result<
-                CloudTrashResponse,
-                IpcCliError,
-            > {
-                Err(IpcCliError::DaemonUnresponsive)
-            })
-            .expect_err("a daemon that does not answer");
-        let ended = disks
-            .restore(id, None, &mut |_: &str,
-                                     _: CloudTrashRequest|
-             -> Result<
-                CloudTrashResponse,
-                IpcCliError,
-            > {
-                Err(IpcCliError::ConnectionEnded)
-            })
-            .expect_err("a daemon that ended the connection");
-        assert!(ended.contains("try again"), "{ended}");
-        let ending = disks
-            .restore(
-                id,
-                None,
-                &mut answer(true, "a runtime of profile disk still ends"),
-            )
-            .expect_err("a runtime that still ends");
-        assert!(ending.contains("still ends"), "{ending}");
-        assert!(in_trash.is_file(), "a failure moved the file");
-
-        // A daemon that runs, with no runtime for this profile.
-        let restored = disks
-            .restore(id, None, &mut answer(false, ""))
-            .expect("restore");
-        assert_eq!(restored.restored_to, disks.cloud("disk").join("a.txt"));
-        assert!(!in_trash.exists());
-    }
-
-    /// The direct way lists the trash, asks the daemon, and reads the
-    /// records after the answer. A runtime that ended at the ask stored
-    /// its records: its file stays. A deletion after the list put a file
-    /// in the trash: the direct way does not act on it.
-    #[test]
-    fn the_direct_way_lists_before_it_asks_and_reads_the_records_after() {
-        let disks = DiskProfiles::new(&["disk"]);
-        let compared = disks.discarded("disk", "2026-12-06/a.txt", b"a");
-        let other = disks.discarded("disk", "2026-12-06/b.txt", b"b");
-        let places = empty_places(&disks.config, &disks.trash_root, &disks.state, None, None);
-        assert_eq!(places[0].count, 2);
-
-        let root = vapor_shared::paths::canonicalize(&disks.cloud("disk")).expect("cloud");
-        let record = serde_json::json!({
-            "deletionCheck": {
-                "root": root.to_string_lossy(),
-                "path": "a.txt",
-                "place": ".vapor/cloud-trash/2026-12-06/a.txt",
-                "size": 1,
-                "modifiedS": 0,
-                "modifiedNs": 0,
-                "keep": true,
-                "notedAtMs": 0,
-            }
-        });
-        let database = vapor_shared::runtime_paths::profile_database_path_in(&disks.state, "disk");
-        let late = vapor_providers::filesystem::cloud_trash_root(&disks.cloud("disk"))
-            .join("2026-12-06/late.txt");
-        let mut ended_at_the_ask =
-            |_: &str, _: CloudTrashRequest| -> Result<CloudTrashResponse, IpcCliError> {
-                // The runtime that took `a.txt` out ended and stored its
-                // record; a deletion of another runtime came after the
-                // list.
-                vapor_daemon::state_db::DurableStateDb::open(&database)
-                    .expect("db")
-                    .set_state(
-                        &format!(
-                            "{}op-1",
-                            vapor_shared::constants::provider::FOLLOW_UP_STATE_KEY_PREFIX
-                        ),
-                        &record.to_string(),
-                        std::time::SystemTime::now(),
-                    )
-                    .expect("record");
-                std::fs::write(&late, b"late").expect("a late file");
-                Err(IpcCliError::DaemonNotRunning)
-            };
-
-        let report = empty(
-            &disks.config,
-            &disks.trash_root,
-            places,
-            &mut ended_at_the_ask,
-        )
-        .expect("empty");
-        assert_eq!(report.cloud, 1);
-        assert!(compared.is_file(), "the file of a compared deletion went");
-        assert!(late.is_file(), "a file that came after the list went");
-        assert!(!other.exists());
-    }
-
-    /// A daemon that is not on the socket, whose runtime directory has
-    /// its lock at `lock`. When `late` is set, a daemon starts the
-    /// moment that the hold ends, and puts `late` in the trash. When
-    /// `linked` is set, the second path gets a link to the first one
-    /// at that moment.
-    struct NotOnTheSocket {
-        lock: PathBuf,
-        late: Option<PathBuf>,
-        linked: Option<(PathBuf, PathBuf)>,
-    }
-
-    struct Hold {
-        lock: Option<SingletonLock>,
-        late: Option<PathBuf>,
-        linked: Option<(PathBuf, PathBuf)>,
-    }
-
-    impl Drop for Hold {
-        fn drop(&mut self) {
-            drop(self.lock.take());
-            if let Some(late) = &self.late {
-                std::fs::write(late, b"late").expect("a late file");
-            }
-            if let Some((file, link)) = &self.linked {
-                std::fs::create_dir_all(link.parent().expect("a folder")).expect("folder");
-                std::fs::hard_link(file, link).expect("a link");
-            }
-        }
-    }
-
-    impl TrashDaemon for NotOnTheSocket {
-        fn call(
-            &mut self,
-            _: &str,
-            _: CloudTrashRequest,
-        ) -> Result<CloudTrashResponse, IpcCliError> {
-            Err(IpcCliError::DaemonNotRunning)
-        }
-
-        fn hold_the_runtime_directory(&mut self) -> Result<Box<dyn std::any::Any>, String> {
-            match SingletonLock::acquire(&self.lock) {
-                Ok(lock) => Ok(Box::new(Hold {
-                    lock: Some(lock),
-                    late: self.late.clone(),
-                    linked: self.linked.clone(),
-                })),
-                Err(error) => held_or_refused(Err(error)),
-            }
-        }
-    }
-
-    /// A daemon that is not on the socket can still run with no IPC
-    /// server, or still stop and store its records: while it holds the
-    /// runtime directory, the direct way acts on no file.
-    #[test]
-    fn the_direct_way_acts_on_no_file_while_a_daemon_holds_the_runtime_directory() {
-        let disks = DiskProfiles::new(&["disk"]);
-        let file = disks.discarded("disk", "2026-12-06/a.txt", b"a");
-        let lock = disks.temp.path().join("vapord.lock");
-        let held = SingletonLock::acquire(&lock).expect("a daemon that does not answer");
-        let mut daemon = NotOnTheSocket {
-            lock: lock.clone(),
-            late: None,
-            linked: None,
-        };
-
-        let refused = disks
-            .restore("2026-12-06/a.txt", Some("disk"), &mut daemon)
-            .expect_err("held");
-        assert!(refused.contains("does not answer"), "{refused}");
-        let places = empty_places(&disks.config, &disks.trash_root, &disks.state, None, None);
-        let refused =
-            empty(&disks.config, &disks.trash_root, places, &mut daemon).expect_err("held");
-        assert!(refused.contains("does not answer"), "{refused}");
-        assert!(file.is_file());
-
-        drop(held);
-        let places = empty_places(&disks.config, &disks.trash_root, &disks.state, None, None);
-        let report = empty(&disks.config, &disks.trash_root, places, &mut daemon).expect("empty");
-        assert_eq!(report.cloud, 1);
-        assert!(!file.exists());
-    }
-
-    /// The hold ends before the act. A file that a daemon puts in the
-    /// trash after it is not in the list, and stays.
-    #[test]
-    fn a_file_that_comes_after_the_hold_stays() {
+    fn a_restore_and_an_empty_act_on_the_files_of_their_list_only() {
         let disks = DiskProfiles::new(&["disk"]);
         let listed = disks.discarded("disk", "2026-12-06/a.txt", b"a");
-        let late = vapor_providers::filesystem::cloud_trash_root(&disks.cloud("disk"))
-            .join("2026-12-06/late.txt");
-        let mut daemon = NotOnTheSocket {
-            lock: disks.temp.path().join("vapord.lock"),
-            late: Some(late.clone()),
-            linked: None,
-        };
+        let replaced = disks.discarded("disk", "2026-12-06/b.txt", b"b");
+        let places = disks.empty_places();
+        assert_eq!(places[0].count, 2);
 
-        let places = empty_places(&disks.config, &disks.trash_root, &disks.state, None, None);
-        let report = empty(&disks.config, &disks.trash_root, places, &mut daemon).expect("empty");
+        let late = disks.discarded("disk", "2026-12-06/late.txt", b"late");
+        std::fs::remove_file(&replaced).expect("an earlier restore");
+        std::fs::write(&replaced, b"another deletion").expect("a new file at the path");
+        let report = disks.empty(places);
 
         assert_eq!(report.cloud, 1);
         assert!(!listed.exists());
-        assert!(late.is_file(), "a file that came after the hold went");
-    }
-
-    /// The hold covers the read of the state database only: the trash
-    /// on the disk of the cloud folder is read after it. A record whose
-    /// place reaches a listed file by another path from the moment the
-    /// hold ends keeps that file.
-    #[cfg(unix)]
-    #[test]
-    fn the_cloud_folder_is_read_after_the_hold() {
-        let disks = DiskProfiles::new(&["disk"]);
-        let listed = disks.discarded("disk", "2026-12-06/docs/b.txt", b"b");
-        let place = vapor_providers::filesystem::cloud_trash_root(&disks.cloud("disk"))
-            .join("2026-12-06/link/b.txt");
-        let root = vapor_shared::paths::canonicalize(&disks.cloud("disk")).expect("cloud");
-        let record = serde_json::json!({
-            "deletionCheck": {
-                "root": root.to_string_lossy(),
-                "path": "link/b.txt",
-                "place": ".vapor/cloud-trash/2026-12-06/link/b.txt",
-                "size": 1,
-                "modifiedS": 0,
-                "modifiedNs": 0,
-                "keep": true,
-                "notedAtMs": 0,
-            }
-        });
-        let database = vapor_shared::runtime_paths::profile_database_path_in(&disks.state, "disk");
-        vapor_daemon::state_db::DurableStateDb::open(&database)
-            .expect("db")
-            .set_state(
-                &format!(
-                    "{}op-1",
-                    vapor_shared::constants::provider::FOLLOW_UP_STATE_KEY_PREFIX
-                ),
-                &record.to_string(),
-                std::time::SystemTime::now(),
-            )
-            .expect("record");
-        let mut daemon = NotOnTheSocket {
-            lock: disks.temp.path().join("vapord.lock"),
-            late: None,
-            linked: Some((listed.clone(), place)),
-        };
-
-        let places = empty_places(&disks.config, &disks.trash_root, &disks.state, None, None);
-        let report = empty(&disks.config, &disks.trash_root, places, &mut daemon).expect("empty");
-
-        assert_eq!(report.cloud, 0);
-        assert!(listed.is_file(), "the place was read under the hold");
+        assert!(late.is_file(), "a file that came after the list went");
+        assert_eq!(
+            std::fs::read(&replaced).expect("the new file"),
+            b"another deletion"
+        );
     }
 
     #[test]
@@ -1213,9 +732,7 @@ mod tests {
         disks.discarded("one", id, b"1");
         disks.discarded("two", id, b"2");
 
-        let both = disks
-            .restore(id, None, &mut no_daemon)
-            .expect_err("two profiles hold it");
+        let both = disks.restore(id, None).expect_err("two profiles hold it");
         assert!(
             both.contains("(one in the cloud folder, two in the cloud folder); pass --profile"),
             "{both}"
@@ -1224,18 +741,16 @@ mod tests {
             restore(
                 &disks.config,
                 &disks.trash_root,
+                DEVICE_ID,
                 &disks.state,
                 id,
                 None,
                 Some(Location::Device),
-                &mut no_daemon,
             )
             .expect_err("not on this device")
             .contains("no trash holds entry")
         );
-        let restored = disks
-            .restore(id, Some("two"), &mut no_daemon)
-            .expect("restore");
+        let restored = disks.restore(id, Some("two")).expect("restore");
         assert_eq!(restored.restored_to, disks.cloud("two").join("a.txt"));
         assert_eq!(
             std::fs::read(disks.cloud("two").join("a.txt")).expect("restored"),
@@ -1246,6 +761,7 @@ mod tests {
             empty_places(
                 &disks.config,
                 &disks.trash_root,
+                DEVICE_ID,
                 &disks.state,
                 profile,
                 location,

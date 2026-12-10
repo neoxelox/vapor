@@ -30,7 +30,7 @@ fn daemon(temp: &TempDir, config_path: &Path, clock: Arc<ManualClock>) -> MultiP
         EventPathFilterOptions::default(),
         Arc::new(StaticMetricsSampler::default()),
         clock,
-        "testdev",
+        vapor_shared::device_id::DeviceId::stored("testdev"),
         false,
         Some(state_root(temp)),
         EffectiveBudgetConfig::resolve(&load.config),

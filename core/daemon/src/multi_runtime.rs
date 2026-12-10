@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use vapor_shared::device_id::DeviceId;
 use vapor_shared::{RunState, ThrottleState, constants};
 
 use crate::DaemonApp;
@@ -115,9 +116,6 @@ struct ProfileSlot {
     /// The retry of the suspension is due, and waits for
     /// [`Self::workers_end`].
     waits_for_its_workers: bool,
-    /// The runtime holds the provider of the profile. A placeholder
-    /// holds one that refuses every call.
-    holds_provider: bool,
 }
 
 /// The looks at the cloud folder of a profile that is held for the
@@ -242,9 +240,6 @@ pub struct MultiProfileRuntime {
     tick_waker: Arc<TickWaker>,
     external_control: Option<Arc<RuntimeControl>>,
     status_publisher: Option<Arc<dyn StatusPublisher>>,
-    /// Where the IPC service finds the provider of a profile for a
-    /// request on the trash of its cloud folder.
-    profile_providers: Option<Arc<crate::ipc_service::ProfileProviders>>,
     timeline: Arc<crate::timeline::TimelineBuffer>,
     clock: SharedClock,
     tick_interval: Duration,
@@ -311,9 +306,6 @@ pub struct MultiProfileRuntime {
     /// enabled or not: the trash of a profile that does not run can be
     /// on the volume of its folder.
     local_roots: Vec<PathBuf>,
-    /// The ids of every profile that the configuration names, enabled
-    /// or not: on a volume, the purge reaches the trash of these alone.
-    profile_ids: Vec<String>,
     /// The id and the cloud folder of every profile on a disk that the
     /// configuration names, enabled or not: the purge reaches the trash
     /// of the cloud folder of one that has no runtime.
@@ -370,7 +362,7 @@ impl MultiProfileRuntime {
         filter_options: EventPathFilterOptions,
         metrics_sampler: Arc<dyn MetricsSampler>,
         clock: SharedClock,
-        device_id: &str,
+        device: DeviceId<'_>,
         start_watchers: bool,
         budget_config: crate::resource_budget::EffectiveBudgetConfig,
     ) -> Result<Self, DaemonRuntimeError> {
@@ -379,7 +371,7 @@ impl MultiProfileRuntime {
             filter_options,
             metrics_sampler,
             clock,
-            device_id,
+            device,
             start_watchers,
             None,
             budget_config,
@@ -491,7 +483,7 @@ impl MultiProfileRuntime {
         filter_options: EventPathFilterOptions,
         metrics_sampler: Arc<dyn MetricsSampler>,
         clock: SharedClock,
-        device_id: &str,
+        device: DeviceId<'_>,
         start_watchers: bool,
         state_root: Option<PathBuf>,
         budget_config: crate::resource_budget::EffectiveBudgetConfig,
@@ -519,13 +511,20 @@ impl MultiProfileRuntime {
         let shared_bandwidth = Arc::new(crate::bandwidth::TransferBandwidth::default());
         let idle_notifier: Arc<dyn vapor_platform::IdleNotifier> =
             Arc::new(vapor_platform::NativeIdleNotifier::for_current_host());
+        // An id for this run only would name a folder in the trash of a
+        // volume that no later run reads.
+        let volume_trash_id = if device.stored {
+            device.id.to_string()
+        } else {
+            String::new()
+        };
 
         let mut composer = SlotComposer {
             state_root,
             filter_options,
             metrics_sampler,
             clock: clock.clone(),
-            device_id: device_id.to_string(),
+            device_id: device.id.to_string(),
             shared_workgate,
             timeline: timeline.clone(),
             shared_budget: shared_budget.clone(),
@@ -534,7 +533,9 @@ impl MultiProfileRuntime {
             device_room: crate::device_room::DeviceRoom::with_trash(
                 Arc::new(vapor_platform::NativeVolumeSpace),
                 Some(trash_directory),
+                &volume_trash_id,
             ),
+            volume_trash_id,
             concurrent_transfers,
             trash_settings: crate::trash::TrashSettings::default(),
             filters_by_root: BTreeMap::new(),
@@ -548,8 +549,6 @@ impl MultiProfileRuntime {
             .map(|profile| profile.id.clone())
             .collect();
         let local_roots = local_roots_of(&profiles);
-        let profile_ids = profile_ids_of(&profiles);
-        composer.device_room.know_profiles(profile_ids.clone());
         let cloud_folders = crate::profiles::cloud_folders_on_a_disk(&profiles);
         for profile in profiles.into_iter().filter(|profile| profile.enabled) {
             profile_order.push(profile.id.clone());
@@ -568,7 +567,6 @@ impl MultiProfileRuntime {
             tick_waker,
             external_control: None,
             status_publisher: None,
-            profile_providers: None,
             timeline,
             clock,
             tick_interval: Duration::from_millis(constants::engine::DEBOUNCE_TICK_MILLIS),
@@ -596,7 +594,6 @@ impl MultiProfileRuntime {
             profile_order,
             disabled_profiles,
             local_roots,
-            profile_ids,
             cloud_folders,
             user_activity: Arc::default(),
         })
@@ -1028,10 +1025,6 @@ impl MultiProfileRuntime {
             .map(|profile| profile.id.clone())
             .collect();
         self.local_roots = local_roots_of(&set.profiles);
-        self.profile_ids = profile_ids_of(&set.profiles);
-        self.composer
-            .device_room
-            .know_profiles(self.profile_ids.clone());
         self.cloud_folders = crate::profiles::cloud_folders_on_a_disk(&set.profiles);
         let wanted: Vec<ResolvedProfile> = set
             .profiles
@@ -1742,39 +1735,6 @@ impl MultiProfileRuntime {
         self.status_publisher = Some(publisher);
     }
 
-    pub fn attach_profile_providers(
-        &mut self,
-        providers: Arc<crate::ipc_service::ProfileProviders>,
-    ) {
-        self.profile_providers = Some(providers);
-        self.share_profile_providers();
-    }
-
-    /// Shares the provider of each slot that holds one, and the profiles
-    /// whose runtime still ends. A slot that was composed again holds
-    /// another provider, and the old one leaves.
-    fn share_profile_providers(&self) {
-        let Some(shared) = self.profile_providers.as_ref() else {
-            return;
-        };
-        shared.share(
-            self.slots
-                .iter()
-                .filter(|slot| slot.holds_provider)
-                .map(|slot| {
-                    (
-                        slot.profile.id.as_str(),
-                        slot.runtime.app().provider_handle(),
-                    )
-                }),
-            self.retiring
-                .iter()
-                .filter(|(_, handle)| !handle.is_finished())
-                .map(|(profile, _)| profile.id.clone())
-                .collect(),
-        );
-    }
-
     pub fn profile_count(&self) -> usize {
         self.slots.len()
     }
@@ -1860,12 +1820,18 @@ impl MultiProfileRuntime {
             .filter(|(_, handle)| !handle.is_finished())
             .map(|(profile, _)| profile.id.clone())
             .collect();
-        let running: Vec<String> = self
+        let running: Vec<(String, Option<PathBuf>)> = self
             .slots
             .iter()
             .filter(|slot| slot.failed.is_none())
-            .map(|slot| slot.profile.id.clone())
-            .chain(ending.iter().cloned())
+            .map(|slot| &slot.profile)
+            .chain(
+                self.retiring
+                    .iter()
+                    .filter(|(profile, _)| ending.contains(&profile.id))
+                    .map(|(profile, _)| profile),
+            )
+            .map(|profile| (profile.id.clone(), profile.scope.local_root.clone()))
             .collect();
         // A slot that waits for its local folder can run an inert
         // runtime, whose provider purges nothing.
@@ -1885,7 +1851,7 @@ impl MultiProfileRuntime {
         let local = crate::trash::purge_other_profiles_job(
             self.composer.trash_directory(),
             self.local_roots.clone(),
-            self.profile_ids.clone(),
+            self.composer.volume_trash_id.clone(),
             running,
             settings.retention,
             now,
@@ -1912,9 +1878,6 @@ impl MultiProfileRuntime {
         // A profile composed since the last tick is judged before it
         // ticks, from the folders that its last run recorded.
         self.hold_profiles_whose_cloud_roots_hold_each_other(now);
-        // A runtime composed since the last tick is shared before its
-        // first deletion, and one that ends stays named until it ended.
-        self.share_profile_providers();
 
         let mut report = MultiTickReport::default();
         let now_inst = self.clock.now();
@@ -2015,7 +1978,6 @@ impl MultiProfileRuntime {
         }
         self.compose_again_where_the_local_path_leads_elsewhere(now);
         self.hold_profiles_whose_cloud_roots_hold_each_other(now);
-        self.share_profile_providers();
 
         let now_inst = self.clock.now();
         // Publish a fresh status snapshot only when something observable
@@ -2653,6 +2615,10 @@ struct SlotComposer {
     metrics_sampler: Arc<dyn MetricsSampler>,
     clock: SharedClock,
     device_id: String,
+    /// The device id that names the folder of this install in the trash
+    /// of a volume: the one of `vapor.json`, and empty when the file
+    /// could not store it.
+    volume_trash_id: String,
     shared_workgate: Arc<Mutex<ThrottleWorkgate>>,
     timeline: Arc<crate::timeline::TimelineBuffer>,
     shared_budget: Arc<Mutex<crate::resource_budget::ResourceBudget>>,
@@ -2673,15 +2639,10 @@ struct SlotComposer {
     earlier_polls: BTreeMap<String, Vec<crate::remote_sync::EarlierPoll>>,
 }
 
-fn profile_ids_of(profiles: &[ResolvedProfile]) -> Vec<String> {
-    profiles.iter().map(|profile| profile.id.clone()).collect()
-}
-
 /// Purges the trash of each cloud folder of `profiles`, each with the
 /// path of the state database of its profile, as the runtime of a disk
-/// profile does: only in the cloud root that the profile adopted, and
-/// a day that holds the file of a record stored in that database
-/// stays. A profile with no database, or with no adopted cloud root,
+/// profile does: only in the cloud root that the profile adopted. A
+/// profile with no database, or with no adopted cloud root,
 /// never put a file in that trash, and a database that cannot be read
 /// says nothing: each keeps the trash whole. Returns how many days
 /// went.
@@ -2693,13 +2654,12 @@ fn purge_cloud_trashes(
     profiles
         .iter()
         .filter_map(|(cloud_folder, database)| {
-            let stored = crate::root_identity::stored_cloud_root(database)?;
+            let identity = crate::root_identity::stored_cloud_identity(database)?;
             Some(vapor_providers::filesystem::purge_trash_of_stored(
                 cloud_folder,
-                &stored.identity,
+                &identity,
                 retention,
                 now,
-                &stored.follow_ups,
             ))
         })
         .sum()
@@ -2952,7 +2912,8 @@ fn compose_slot(
             composer.trash_settings,
             Arc::new(vapor_platform::NativeTrashBin::for_current_host()),
         )
-        .with_sync_root(profile.scope.local_root.clone()),
+        .with_sync_root(profile.scope.local_root.clone())
+        .with_device_id(&composer.volume_trash_id),
     );
     runtime.set_concurrent_transfers(composer.concurrent_transfers);
     runtime.attach_device_room(composer.device_room.clone());
@@ -3001,7 +2962,6 @@ fn compose_slot(
         neighbour_hold: None,
         workers_end: None,
         waits_for_its_workers: false,
-        holds_provider: true,
     }
 }
 
@@ -3055,7 +3015,6 @@ fn suspended_placeholder(
         neighbour_hold: None,
         workers_end: None,
         waits_for_its_workers: false,
-        holds_provider: false,
     }
 }
 
@@ -3235,7 +3194,6 @@ fn missing_root_placeholder(
         neighbour_hold: None,
         workers_end: None,
         waits_for_its_workers: false,
-        holds_provider: false,
     }
 }
 
@@ -3432,7 +3390,7 @@ mod tests {
                 EventPathFilterOptions::default(),
                 Arc::new(StaticMetricsSampler::default()),
                 clock.clone(),
-                "testdev",
+                DeviceId::stored("testdev"),
                 false,
                 Some(temp.path().join("state")),
                 crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -3513,6 +3471,58 @@ mod tests {
         }
     }
 
+    /// The trash of a profile has a folder of this install on another
+    /// volume only when `vapor.json` stores the device id: an id that
+    /// changes at each start would leave a folder behind at each start.
+    #[test]
+    fn the_trash_has_a_folder_on_another_volume_only_for_a_stored_device_id() {
+        for stored in [true, false] {
+            let temp = TempDir::new().expect("temp dir");
+            let (local_root, cloud_root) = (temp.path().join("local"), temp.path().join("cloud"));
+            for root in [&local_root, &cloud_root] {
+                std::fs::create_dir_all(root).expect("root");
+            }
+            let mut multi = MultiProfileRuntime::start_with_state_root(
+                vec![ResolvedProfile {
+                    id: "default".to_string(),
+                    name: "default".to_string(),
+                    provider_kind: "filesystem".to_string(),
+                    scope: SyncScope {
+                        local_root: Some(local_root),
+                        cloud_root: cloud_root.to_string_lossy().into_owned(),
+                        sync_mode: SyncMode::TwoWay,
+                    },
+                    enabled: true,
+                    invalid: None,
+                }],
+                EventPathFilterOptions::default(),
+                Arc::new(StaticMetricsSampler::default()),
+                Arc::new(ManualClock::at_now()),
+                DeviceId {
+                    id: "testdev",
+                    stored,
+                },
+                false,
+                Some(temp.path().join("state")),
+                crate::resource_budget::EffectiveBudgetConfig::resolve(
+                    &vapor_shared::config::VaporConfig::default(),
+                ),
+            )
+            .expect("multi runtime");
+            let scope = multi
+                .runtime_for("default")
+                .expect("runtime")
+                .trash()
+                .expect("a trash")
+                .volume_scope()
+                .map(str::to_string);
+            let expected = stored
+                .then(|| vapor_shared::runtime_paths::volume_trash_scope("testdev"))
+                .flatten();
+            assert_eq!(scope, expected, "stored: {stored}");
+        }
+    }
+
     /// A profile whose adopted local root is gone at start.
     fn parked_profile() -> (TempDir, Arc<ManualClock>, MultiProfileRuntime, PathBuf) {
         parked_profile_in(SyncMode::TwoWay)
@@ -3547,7 +3557,7 @@ mod tests {
                 EventPathFilterOptions::default(),
                 Arc::new(StaticMetricsSampler::default()),
                 clock,
-                "testdev",
+                DeviceId::stored("testdev"),
                 false,
                 Some(temp.path().join("state")),
                 crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -3662,58 +3672,6 @@ mod tests {
             }
         }
         assert!(temp.path().join("cloud/after.txt").exists());
-    }
-
-    #[test]
-    fn a_profile_shares_its_provider_only_while_its_runtime_holds_one() {
-        use crate::ipc_service::ProfileHold;
-        let (temp, clock, mut multi, local_root) = parked_profile();
-        let providers = Arc::new(crate::ipc_service::ProfileProviders::default());
-        multi.attach_profile_providers(providers.clone());
-        assert!(
-            matches!(providers.of("default"), ProfileHold::None),
-            "a parked profile holds a provider that refuses every call"
-        );
-
-        std::fs::rename(temp.path().join("parked"), &local_root).expect("plug in");
-        for _ in 0..4 {
-            clock.advance(Duration::from_secs(16));
-            clock.advance_system(Duration::from_secs(16));
-            multi.tick_all(clock.now_system());
-        }
-        assert_eq!(multi.failed_profile_count(), 0);
-        let ProfileHold::Provider(shared) = providers.of("default") else {
-            panic!("the provider of the profile that runs");
-        };
-        let held = multi
-            .runtime_for("default")
-            .expect("runtime")
-            .app()
-            .provider_handle();
-        assert!(Arc::ptr_eq(&shared, &held));
-
-        // A runtime of the profile still ends beside the one that runs:
-        // its deletions can still move a file into the trash, under the
-        // lock of its own provider.
-        let ending = multi.slots[0].profile.clone();
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let handle = std::thread::spawn(move || {
-            let _ = wait.recv();
-        });
-        multi.retiring.push((ending, handle));
-        multi.tick_all(clock.now_system());
-        assert!(matches!(providers.of("default"), ProfileHold::Ending));
-
-        drop(release);
-        while !multi
-            .retiring
-            .iter()
-            .all(|(_, handle)| handle.is_finished())
-        {
-            std::thread::yield_now();
-        }
-        multi.tick_all(clock.now_system());
-        assert!(matches!(providers.of("default"), ProfileHold::Provider(_)));
     }
 
     #[test]
@@ -3987,7 +3945,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -4416,7 +4374,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -4496,7 +4454,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -4574,7 +4532,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -6012,7 +5970,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock,
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(&load.config),
@@ -6700,7 +6658,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(&applied),
@@ -6799,7 +6757,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -8504,7 +8462,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -8562,7 +8520,7 @@ mod tests {
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
-            "testdev",
+            DeviceId::stored("testdev"),
             false,
             Some(temp.path().join("state")),
             crate::resource_budget::EffectiveBudgetConfig::resolve(
@@ -8624,23 +8582,12 @@ mod tests {
                 .root_id
         };
         // The database of a profile that adopted a cloud root with
-        // `identity` and stored `records`.
-        let database = |name: &str, identity: Option<&str>, records: &[String]| {
+        // `identity`.
+        let database = |name: &str, identity: Option<&str>| {
             let path = temp.path().join(format!("{name}.sqlite"));
             let mut db = DurableStateDb::open(&path).expect("state db");
             if let Some(identity) = identity {
                 record_identity(&mut db, RootSide::Cloud, identity, now).expect("identity");
-            }
-            for (index, record) in records.iter().enumerate() {
-                db.set_state(
-                    &format!(
-                        "{}op-{index}",
-                        constants::provider::FOLLOW_UP_STATE_KEY_PREFIX
-                    ),
-                    record,
-                    now,
-                )
-                .expect("record");
             }
             path
         };
@@ -8650,37 +8597,31 @@ mod tests {
                     .expect("trash")
                     .flatten()
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name != constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY)
                     .collect();
             days.sort();
             days
         };
 
         // The adopted folder, with a deletion whose comparison did not
-        // end: its file is in the first day.
+        // end: its file is in the comparing area.
         let stored = cloud_with_days("stored");
-        let record = serde_json::json!({
-            "deletionCheck": {
-                "root": stored.to_string_lossy(),
-                "path": "f.bin",
-                "place": ".vapor/cloud-trash/2026-01-01/f.bin",
-                "size": 1,
-                "modifiedS": 0,
-                "modifiedNs": 0,
-                "keep": true,
-                "notedAtMs": 0,
-            }
-        });
-        let stored_db = database("stored", Some(&marker_of(&stored)), &[record.to_string()]);
+        let compared = vapor_providers::filesystem::cloud_trash_root(&stored)
+            .join(constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY)
+            .join("0123456789abcdef/default/0123456789abcdef-0/f.bin");
+        std::fs::create_dir_all(compared.parent().expect("a folder")).expect("entry");
+        std::fs::write(&compared, b"c").expect("file");
+        let stored_db = database("stored", Some(&marker_of(&stored)));
         // A profile that holds for a replaced cloud root: the folder at
         // its path has a marker with another identity.
         let replaced = cloud_with_days("replaced");
         marker_of(&replaced);
-        let replaced_db = database("replaced", Some("the-folder-it-adopted"), &[]);
+        let replaced_db = database("replaced", Some("the-folder-it-adopted"));
         // A profile that never ran has no database.
         let never_ran = cloud_with_days("never-ran");
         // A profile that ran and never adopted its cloud root.
         let not_adopted = cloud_with_days("not-adopted");
-        let not_adopted_db = database("not-adopted", None, &[]);
+        let not_adopted_db = database("not-adopted", None);
         // A database that cannot be read keeps its trash whole.
         let unreadable = cloud_with_days("unreadable");
         let unreadable_db = temp.path().join("unreadable.sqlite");
@@ -8688,7 +8629,7 @@ mod tests {
         // A root that the profile adopted with no identity: nothing
         // tells that the folder at the path is that root.
         let by_place = cloud_with_days("by-place");
-        let by_place_db = database("by-place", Some(""), &[]);
+        let by_place_db = database("by-place", Some(""));
 
         let purged = purge_cloud_trashes(
             &[
@@ -8703,8 +8644,9 @@ mod tests {
             now,
         );
 
-        assert_eq!(purged, 1);
-        assert_eq!(days_left(&stored), vec!["2026-01-01"]);
+        assert_eq!(purged, 2);
+        assert!(days_left(&stored).is_empty());
+        assert!(compared.is_file(), "the purge reached the comparing area");
         for kept in [&replaced, &never_ran, &not_adopted, &unreadable, &by_place] {
             assert_eq!(
                 days_left(kept),

@@ -44,6 +44,7 @@ const STRUCTURAL_NAMES: &[&str] = &[
     constants::runtime::STATE_DIRECTORY_NAME,
     constants::runtime::LOGS_DIRECTORY_NAME,
     constants::runtime::TRASH_DIRECTORY_NAME,
+    constants::runtime::VOLUME_TRASH_DIRECTORY_NAME,
     constants::runtime::PROFILES_DIRECTORY_NAME,
     constants::runtime::REPORTS_DIRECTORY_NAME,
     constants::runtime::CONFIGURATION_FILE_NAME,

@@ -222,7 +222,8 @@ fn resolve_conflict(
         TrashSettings::resolve(config),
         Arc::new(vapor_platform::NativeTrashBin::for_current_host()),
     )
-    .with_sync_root(sync_root);
+    .with_sync_root(sync_root)
+    .with_device_id(&device_id);
     answer_conflict(db, current, choice, &device_id, &trash, &root_is_there, now)
 }
 

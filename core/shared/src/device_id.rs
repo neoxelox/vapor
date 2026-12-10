@@ -55,18 +55,56 @@ pub fn derive_device_id() -> String {
     }
 }
 
-static PROCESS_DEVICE_ID: OnceLock<String> = OnceLock::new();
+/// The device id of a daemon, and whether `vapor.json` holds it. One
+/// that it does not hold is of this run only.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceId<'a> {
+    pub id: &'a str,
+    pub stored: bool,
+}
+
+impl<'a> DeviceId<'a> {
+    /// The id that `vapor.json` holds.
+    pub fn stored(id: &'a str) -> Self {
+        Self { id, stored: true }
+    }
+}
+
+struct ProcessDeviceId {
+    id: String,
+    stored: bool,
+}
+
+static PROCESS_DEVICE_ID: OnceLock<ProcessDeviceId> = OnceLock::new();
+
+fn process_device_id() -> &'static ProcessDeviceId {
+    PROCESS_DEVICE_ID.get_or_init(|| ProcessDeviceId {
+        id: derive_device_id(),
+        stored: false,
+    })
+}
 
 /// The device id of this process. The daemon sets it to the id that
 /// `vapor.json` holds ([`use_for_process`]); a process that never set
 /// one (a test, a tool) derives one, one time.
 pub fn for_process() -> String {
-    PROCESS_DEVICE_ID.get_or_init(derive_device_id).clone()
+    process_device_id().id.clone()
 }
 
-/// Makes `device_id` the id of this process. The first call wins.
-pub fn use_for_process(device_id: &str) {
-    let _ = PROCESS_DEVICE_ID.set(device_id.to_string());
+/// Whether the device id of this process is the one that `vapor.json`
+/// holds. A daemon that could not store one, and a process that never
+/// set one, has an id for this run only.
+pub fn process_id_is_stored() -> bool {
+    process_device_id().stored
+}
+
+/// Makes `device_id` the id of this process. `stored` says whether
+/// `vapor.json` holds it. The first call wins.
+pub fn use_for_process(device_id: &str, stored: bool) {
+    let _ = PROCESS_DEVICE_ID.set(ProcessDeviceId {
+        id: device_id.to_string(),
+        stored,
+    });
 }
 
 /// The device id `vapor.json` holds, without deriving one: `None`

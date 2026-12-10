@@ -149,17 +149,17 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     // Stable device identifier: persisted at first run, never
     // silently regenerated. A write failure degrades to an ephemeral id
     // for this run rather than blocking the daemon.
-    let device_id = match vapor_shared::device_id::resolve_or_persist(&config_path) {
-        Ok(device_id) => device_id,
+    let (device_id, stored) = match vapor_shared::device_id::resolve_or_persist(&config_path) {
+        Ok(device_id) => (device_id, true),
         Err(error) => {
             logging::warning(
                 "Could not persist device id; using an ephemeral one for this run",
                 &[("error", error.to_string())],
             );
-            vapor_shared::device_id::derive_device_id()
+            (vapor_shared::device_id::derive_device_id(), false)
         }
     };
-    vapor_shared::device_id::use_for_process(&device_id);
+    vapor_shared::device_id::use_for_process(&device_id, stored);
 
     // One runtime per enabled profile over a shared workgate and
     // deduplicated watchers. A configuration with roots at the top
@@ -231,7 +231,10 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
         filter_options,
         metrics_sampler,
         system_clock(),
-        &device_id,
+        vapor_shared::device_id::DeviceId {
+            id: &device_id,
+            stored,
+        },
         true,
         budget_config,
     )?;
@@ -289,7 +292,6 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
         runtime.timeline(),
     ));
     runtime.attach_status_publisher(ipc_service.clone());
-    runtime.attach_profile_providers(ipc_service.providers());
     let ipc_handle = match ipc_server::spawn(ipc_service as Arc<dyn Service>) {
         Ok(handle) => Some(handle),
         Err(error) => {

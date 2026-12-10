@@ -73,6 +73,21 @@ impl Home {
         self.dir.join(constants::runtime::CONFIGURATION_FILE_NAME)
     }
 
+    /// The folder of this home in the trash of the volume whose root is
+    /// `volume_root`, which holds a folder for each profile. It is
+    /// named after the device id that the daemon wrote to `vapor.json`:
+    /// `None` before that.
+    pub fn volume_trash(&self, volume_root: &Path) -> Option<PathBuf> {
+        let device_id = vapor_shared::device_id::persisted(&self.config_path())?;
+        let scope = vapor_shared::runtime_paths::volume_trash_scope(&device_id)?;
+        Some(
+            volume_root
+                .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+                .join(constants::runtime::VOLUME_TRASH_DIRECTORY_NAME)
+                .join(scope),
+        )
+    }
+
     pub fn lifecycle_state(&self) -> PathBuf {
         self.dir
             .join(constants::runtime::STATE_DIRECTORY_NAME)

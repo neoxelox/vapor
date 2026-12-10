@@ -17,7 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
-use super::on_another_volume;
+use super::{CopyRecord, Tally, on_another_volume};
 
 /// [`super::remove_on_one_volume`].
 pub(super) fn remove(path: &Path) -> io::Result<()> {
@@ -38,9 +38,32 @@ pub(super) fn copy_on_device(
     source: &Path,
     destination: &Path,
     device: libc::dev_t,
+    record: &mut CopyRecord,
 ) -> io::Result<()> {
     let (parent, name) = parent_and_name(source)?;
-    copy_entry(&parent, &name, device, destination, source)
+    let mut copy = TreeCopy {
+        device,
+        record,
+        place: Vec::new(),
+    };
+    copy.entry(&parent, &name, destination, source)
+}
+
+/// [`super::remove_as_copied`].
+pub(super) fn remove_as_copied(
+    path: &Path,
+    device: libc::dev_t,
+    record: &CopyRecord,
+    tally: &mut Tally,
+) -> io::Result<()> {
+    let (parent, name) = parent_and_name(path)?;
+    let mut removal = TreeRemoval {
+        device,
+        record,
+        tally,
+        place: Vec::new(),
+    };
+    removal.entry(&parent, &name, path)
 }
 
 #[cfg(test)]
@@ -95,70 +118,255 @@ fn remove_entry(
     unlink_at(folder, name, libc::AT_REMOVEDIR)
 }
 
-/// Copies `name` in `folder` to `destination`, and for a folder
-/// everything in it, as long as each entry is on `device`. Each entry
-/// is read through the folder that was opened for it, so a disk
-/// mounted at a folder of the tree while the copy runs is never read:
-/// a folder opened before it came is the folder of the tree, and one
-/// opened after is on another device and stops the copy.
-fn copy_entry(
-    folder: &OwnedFd,
-    name: &CStr,
+/// A copy of a tree on one device, and the record of what it read.
+struct TreeCopy<'a> {
     device: libc::dev_t,
-    destination: &Path,
-    shown: &Path,
-) -> io::Result<()> {
-    #[cfg(feature = "copy-hook")]
-    super::copy_hook::run(destination);
-    let found = stat_at(folder, name)?;
-    if found.st_dev != device {
-        return Err(on_another_volume(shown));
-    }
-    match found.st_mode & libc::S_IFMT {
-        libc::S_IFDIR => {
-            let inner = open_dir_at(folder, name)?;
-            if device_of(&inner)? != device {
-                return Err(on_another_volume(shown));
-            }
-            // Not `create_dir_all`: a folder of the destination that
-            // went away stops the copy, and is never made again.
-            std::fs::create_dir(destination)?;
-            for child in names_in(&inner)? {
-                let child_name = OsStr::from_bytes(child.to_bytes());
-                copy_entry(
-                    &inner,
-                    &child,
-                    device,
-                    &destination.join(child_name),
-                    &shown.join(child_name),
-                )?;
-            }
-            Ok(())
+    record: &'a mut CopyRecord,
+    /// The place in the tree of the entry that the copy reads.
+    place: Vec<u8>,
+}
+
+impl TreeCopy<'_> {
+    /// Copies `name` in `folder` to `destination`, and for a folder
+    /// everything in it, as long as each entry is on the device. Each
+    /// entry is read through the folder that was opened for it, so a
+    /// disk mounted at a folder of the tree while the copy runs is never
+    /// read: a folder opened before it came is the folder of the tree,
+    /// and one opened after is on another device and stops the copy.
+    /// The state of a file is read from the open file before its
+    /// content, so a write during the copy changes it.
+    fn entry(
+        &mut self,
+        folder: &OwnedFd,
+        name: &CStr,
+        destination: &Path,
+        shown: &Path,
+    ) -> io::Result<()> {
+        #[cfg(any(test, feature = "copy-hook"))]
+        super::copy_hook::run(destination);
+        let found = stat_at(folder, name)?;
+        if found.st_dev != self.device {
+            return Err(on_another_volume(shown));
         }
-        libc::S_IFREG => {
-            let mut source = std::fs::File::from(open_file_at(folder, name)?);
-            let opened = stat_of(&source)?;
-            if opened.st_dev != device {
-                return Err(on_another_volume(shown));
+        match found.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                let inner = open_dir_at(folder, name)?;
+                let opened = stat_of(&inner)?;
+                if opened.st_dev != self.device {
+                    return Err(on_another_volume(shown));
+                }
+                if !self.record.note(&Seen::folder(&self.place, &opened)) {
+                    return Ok(());
+                }
+                // Not `create_dir_all`: a folder of the destination that
+                // went away stops the copy, and is never made again.
+                std::fs::create_dir(destination)?;
+                for child in names_in(&inner)? {
+                    let child_name = OsStr::from_bytes(child.to_bytes());
+                    let mark = enter(&mut self.place, &child);
+                    let copied = self.entry(
+                        &inner,
+                        &child,
+                        &destination.join(child_name),
+                        &shown.join(child_name),
+                    );
+                    self.place.truncate(mark);
+                    copied?;
+                }
+                Ok(())
             }
-            if opened.st_mode & libc::S_IFMT != libc::S_IFREG {
-                // Replaced by something with no content since the look.
+            libc::S_IFREG => {
+                let mut source = std::fs::File::from(open_file_at(folder, name)?);
+                let opened = stat_of(&source)?;
+                if opened.st_dev != self.device {
+                    return Err(on_another_volume(shown));
+                }
+                if opened.st_mode & libc::S_IFMT != libc::S_IFREG {
+                    // Replaced by something with no content since the
+                    // look. Not in the record: the removal leaves it.
+                    return Ok(());
+                }
+                if !self.record.note(&Seen::entry(&self.place, &opened)) {
+                    return Ok(());
+                }
+                let mut target = std::fs::File::create(destination)?;
+                let copied = io::copy(&mut source, &mut target)?;
+                self.record.add_bytes(copied);
+                #[cfg(target_os = "macos")]
+                copy_extended_attributes(&source, &target)?;
+                let metadata = source.metadata()?;
+                target.set_permissions(metadata.permissions())?;
+                if let Ok(modified) = metadata.modified() {
+                    target.set_modified(modified)?;
+                }
+                Ok(())
+            }
+            // A link goes as a link with the same target, and is never
+            // followed. It is in the record only once its copy exists,
+            // so the removal takes it only then, and only while it
+            // stays as it is.
+            libc::S_IFLNK => {
+                if self.record.has_room() {
+                    let made = read_link_at(folder, name).and_then(|target| {
+                        std::os::unix::fs::symlink(OsStr::from_bytes(&target), destination)
+                    });
+                    self.record
+                        .note_link(&Seen::entry(&self.place, &found), made);
+                }
+                Ok(())
+            }
+            // A special file carries no content. The record holds it,
+            // so the removal takes it while it stays as it is.
+            _ => {
+                self.record.note(&Seen::entry(&self.place, &found));
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A removal of what a copy read, on one device.
+struct TreeRemoval<'a> {
+    device: libc::dev_t,
+    record: &'a CopyRecord,
+    tally: &'a mut Tally,
+    /// The place in the tree of the entry that the removal looks at.
+    place: Vec<u8>,
+}
+
+impl TreeRemoval<'_> {
+    /// Removes `name` in `folder` while the record holds it as it is
+    /// now, and for a folder first what the record holds in it. Stops
+    /// at the first entry on another device and leaves it, and the
+    /// folders on the way to it.
+    fn entry(&mut self, folder: &OwnedFd, name: &CStr, shown: &Path) -> io::Result<()> {
+        let found = stat_at(folder, name)?;
+        if found.st_dev != self.device {
+            return Err(on_another_volume(shown));
+        }
+        if found.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            if !self.record.holds(&Seen::entry(&self.place, &found)) {
+                self.tally.left = true;
                 return Ok(());
             }
-            let mut target = std::fs::File::create(destination)?;
-            io::copy(&mut source, &mut target)?;
-            #[cfg(target_os = "macos")]
-            copy_extended_attributes(&source, &target)?;
-            let metadata = source.metadata()?;
-            target.set_permissions(metadata.permissions())?;
-            if let Ok(modified) = metadata.modified() {
-                target.set_modified(modified)?;
-            }
-            Ok(())
+            unlink_at(folder, name, 0)?;
+            self.tally.took = true;
+            return Ok(());
         }
-        // A link or a special file carries no content.
-        _ => Ok(()),
+        let inner = open_dir_at(folder, name)?;
+        // The folder that is open, not the one that was looked at: a
+        // disk mounted at the name between the two calls is caught here.
+        let opened = stat_of(&inner)?;
+        if opened.st_dev != self.device {
+            return Err(on_another_volume(shown));
+        }
+        if !self.record.holds(&Seen::folder(&self.place, &opened)) {
+            self.tally.left = true;
+            return Ok(());
+        }
+        for child in names_in(&inner)? {
+            let mark = enter(&mut self.place, &child);
+            let removed = self.entry(
+                &inner,
+                &child,
+                &shown.join(OsStr::from_bytes(child.to_bytes())),
+            );
+            self.place.truncate(mark);
+            match removed {
+                // Gone in the meantime: nothing is left to remove.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+        match unlink_at(folder, name, libc::AT_REMOVEDIR) {
+            Ok(()) => self.tally.took = true,
+            // An entry stays in it, or another item took its name.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR)
+                ) =>
+            {
+                self.tally.left = true;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
+}
+
+/// The state of an entry as a copy reads it, at its place in the tree.
+#[derive(Hash)]
+struct Seen<'a> {
+    place: &'a [u8],
+    kind: libc::mode_t,
+    node: u64,
+    size: i64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl<'a> Seen<'a> {
+    /// A file, a link, or a special file: a write, a change of its
+    /// metadata, and a replacement by another node each change it.
+    fn entry(place: &'a [u8], found: &libc::stat) -> Self {
+        Self {
+            place,
+            kind: found.st_mode & libc::S_IFMT,
+            node: found.st_ino,
+            size: found.st_size,
+            modified: (found.st_mtime, found.st_mtime_nsec),
+            changed: (found.st_ctime, found.st_ctime_nsec),
+        }
+    }
+
+    /// A folder, by its node only: its size and its times change when
+    /// an entry comes or goes, also by the removal itself.
+    fn folder(place: &'a [u8], opened: &libc::stat) -> Self {
+        Self {
+            place,
+            kind: opened.st_mode & libc::S_IFMT,
+            node: opened.st_ino,
+            size: 0,
+            modified: (0, 0),
+            changed: (0, 0),
+        }
+    }
+}
+
+/// Adds `name` to the place `place`, and returns the length to cut it
+/// back to. A name holds no NUL, so the NUL between two names keeps
+/// two places apart.
+fn enter(place: &mut Vec<u8>, name: &CStr) -> usize {
+    let mark = place.len();
+    place.push(0);
+    place.extend_from_slice(name.to_bytes());
+    mark
+}
+
+/// The target of the link `name` in `folder`, as the bytes of its text.
+fn read_link_at(folder: &OwnedFd, name: &CStr) -> io::Result<Vec<u8>> {
+    // One byte more than the longest path: a target that fills the
+    // buffer was cut.
+    let mut target = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: `folder` is an open descriptor, `name` ends with a NUL,
+    // and `target` holds `target.len()` bytes that the call may write.
+    let read = unsafe {
+        libc::readlinkat(
+            folder.as_raw_fd(),
+            name.as_ptr(),
+            target.as_mut_ptr().cast(),
+            target.len(),
+        )
+    };
+    let Ok(read) = usize::try_from(read) else {
+        return Err(io::Error::last_os_error());
+    };
+    if read >= target.len() {
+        return Err(io::Error::other("the target of the link is too long"));
+    }
+    target.truncate(read);
+    Ok(target)
 }
 
 /// Copies the extended attributes of a file (Finder tags, where a
