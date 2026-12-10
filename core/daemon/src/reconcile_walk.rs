@@ -135,6 +135,8 @@ struct CloudFolder {
     /// The cloud folder holds two names that differ in case only as
     /// one name (`LeftOut::folds_names`).
     left_out_folds_names: bool,
+    /// The order ticket of the moment the listing was asked for.
+    listed: u64,
 }
 
 /// A remote listing that was asked for and is not compared yet: its
@@ -223,6 +225,13 @@ pub struct ReconcileWalker {
     /// cloud's spelling that waits for work under the name, and a move
     /// that is still owed. Nothing under them was looked at.
     entries_left_out: Vec<PathBuf>,
+    /// The changes of spelling that wait for work under the entry in
+    /// the folder that the walk compares now, each by the path under
+    /// the cloud's spelling.
+    spelling_waits_here: Vec<(PathBuf, SystemTime)>,
+    /// What the walk decided about the changes of spelling in each
+    /// folder that it compared.
+    spelling_verdicts: Vec<crate::spelling_waits::SpellingVerdict>,
     /// Cloud folders that earlier walks set aside. Each one that this
     /// walk lists with no error moves to `set_aside_dirs_listed`.
     set_aside_before: std::collections::BTreeSet<PathBuf>,
@@ -315,6 +324,8 @@ impl ReconcileWalker {
             compared_since_stop: false,
             dirs_waiting_for_rules: Vec::new(),
             entries_left_out: Vec::new(),
+            spelling_waits_here: Vec::new(),
+            spelling_verdicts: Vec::new(),
             set_aside_before: std::collections::BTreeSet::new(),
             set_aside_dirs_listed: Vec::new(),
             other_volume_dirs: Vec::new(),
@@ -573,6 +584,10 @@ impl ReconcileWalker {
         std::mem::take(&mut self.entries_left_out)
     }
 
+    pub fn take_spelling_verdicts(&mut self) -> Vec<crate::spelling_waits::SpellingVerdict> {
+        std::mem::take(&mut self.spelling_verdicts)
+    }
+
     /// The cloud folders that earlier walks set aside and this walk
     /// listed with no error so far.
     pub fn take_set_aside_dirs_listed(&mut self) -> Vec<PathBuf> {
@@ -704,6 +719,11 @@ impl ReconcileWalker {
     /// A one-way mode has one side that decides: `push-only` keeps the
     /// spelling of this device, `pull-only` the cloud's.
     ///
+    /// A change of spelling waits while work runs under the spelling of
+    /// its rows. The names of rows that wait under a spelling that is on
+    /// neither side come back, so that they are not taken for the rows
+    /// of a name that left both sides.
+    ///
     /// Two cloud entries that fold together are left to the collision
     /// path, and so is a pair of different kinds.
     fn settle_spellings(
@@ -714,7 +734,8 @@ impl ReconcileWalker {
         pairs: &mut BTreeMap<String, EntryPair>,
         batch: &mut Vec<(PathBuf, PendingIntentKind, SystemTime)>,
         now: SystemTime,
-    ) -> Result<(), WalkError> {
+    ) -> Result<Vec<String>, WalkError> {
+        let mut rows_kept = Vec::new();
         let mut by_fold: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
         for (name, pair) in pairs.iter() {
             let group = by_fold
@@ -775,6 +796,30 @@ impl ReconcileWalker {
                 SyncMode::TwoWay => {
                     match synced_under_a_third_spelling(state_db, directory, &local_path)? {
                         Some(third) => {
+                            // Work that runs under the spelling of the
+                            // rows writes its row there when it ends:
+                            // the rows move after it.
+                            if let Some(since) =
+                                state_db.work_in_progress_since_at_or_under(&third)?
+                            {
+                                self.wait_for_the_work_under(
+                                    directory,
+                                    (local_name.as_str(), remote_name.as_str()),
+                                    since,
+                                    pairs,
+                                    batch,
+                                    now,
+                                );
+                                // The spelling of the rows is on
+                                // neither side, and its rows are not
+                                // the rows of a name that left both.
+                                if let Some(name) = third.file_name().and_then(|name| name.to_str())
+                                {
+                                    rows_kept.push(name.to_string());
+                                }
+                                self.entries_left_out.push(third);
+                                continue;
+                            }
                             // Both sides renamed the entry. The cloud
                             // object is under the cloud's spelling
                             // now, so the rows are too; the spelling
@@ -813,33 +858,16 @@ impl ReconcileWalker {
             // Work that runs under the spelling of this device was
             // planned by it, and writes its index row and its echo by
             // it when it ends. A rename made now would leave that row
-            // under a name that is gone. So the rename waits, the
-            // entry is in no comparison until then, and this folder
-            // is walked again after as long as that work has been due
-            // so far: a long transfer is not asked about each second.
-            // A clock that went back gives no such time, and the
-            // longest wait.
+            // under a name that is gone.
             if let Some(since) = state_db.work_in_progress_since_at_or_under(&local_path)? {
-                let wait = now
-                    .duration_since(since)
-                    .unwrap_or(SPELLING_WAIT_LONGEST)
-                    .clamp(SPELLING_WAIT_SHORTEST, SPELLING_WAIT_LONGEST);
-                crate::logging::info(
-                    "A rename to the cloud's spelling of a name waits for the work that runs under it",
-                    &[
-                        ("from", local_path.display().to_string()),
-                        ("to", cloud_spelled.display().to_string()),
-                        ("walk_again_in_ms", wait.as_millis().to_string()),
-                    ],
+                self.wait_for_the_work_under(
+                    directory,
+                    (local_name.as_str(), remote_name.as_str()),
+                    since,
+                    pairs,
+                    batch,
+                    now,
                 );
-                batch.push((
-                    directory.to_path_buf(),
-                    PendingIntentKind::ReconcileSubtree,
-                    now + wait,
-                ));
-                pairs.remove(local_name);
-                pairs.remove(remote_name);
-                self.entries_left_out.extend([local_path, cloud_spelled]);
                 continue;
             }
             // The listings are of an earlier tick. An entry of another
@@ -876,7 +904,48 @@ impl ReconcileWalker {
             }
             self.renamed.push((local_path, cloud_spelled));
         }
-        Ok(())
+        Ok(rows_kept)
+    }
+
+    /// A change of spelling of the entry `names` (the name of this
+    /// device, the cloud's) in `directory` waits for work that has run
+    /// since `since` under the spelling of its rows. The entry is in no
+    /// comparison until then, and the folder is walked again after as
+    /// long as that work has been due so far: a long transfer is not
+    /// asked about each second. A clock that went back gives no such
+    /// time, and the longest wait.
+    fn wait_for_the_work_under(
+        &mut self,
+        directory: &Path,
+        (local_name, remote_name): (&str, &str),
+        since: SystemTime,
+        pairs: &mut BTreeMap<String, EntryPair>,
+        batch: &mut Vec<(PathBuf, PendingIntentKind, SystemTime)>,
+        now: SystemTime,
+    ) {
+        let (local_path, cloud_spelled) = (directory.join(local_name), directory.join(remote_name));
+        let wait = now
+            .duration_since(since)
+            .unwrap_or(SPELLING_WAIT_LONGEST)
+            .clamp(SPELLING_WAIT_SHORTEST, SPELLING_WAIT_LONGEST);
+        crate::logging::info(
+            "A rename to the cloud's spelling of a name waits for the work that runs under it",
+            &[
+                ("from", local_path.display().to_string()),
+                ("to", cloud_spelled.display().to_string()),
+                ("walk_again_in_ms", wait.as_millis().to_string()),
+            ],
+        );
+        batch.push((
+            directory.to_path_buf(),
+            PendingIntentKind::ReconcileSubtree,
+            now + wait,
+        ));
+        pairs.remove(local_name);
+        pairs.remove(remote_name);
+        self.spelling_waits_here
+            .push((cloud_spelled.clone(), now + wait));
+        self.entries_left_out.extend([local_path, cloud_spelled]);
     }
 
     /// A name of this device that still has to go to the cloud as one
@@ -1255,6 +1324,7 @@ impl ReconcileWalker {
             let PendingEnumeration {
                 directory,
                 requested_at,
+                requested_ticket,
                 ..
             } = self
                 .pending_enumerations
@@ -1319,6 +1389,7 @@ impl ReconcileWalker {
                     entries: listing.entries,
                     left_out_folds_names: left_out.folds_names,
                     left_out: left_out.names,
+                    listed: requested_ticket,
                 },
                 requested_at,
                 now,
@@ -1552,6 +1623,7 @@ impl ReconcileWalker {
             entries: remote_entries,
             left_out: left_out_in_the_cloud,
             left_out_folds_names,
+            listed: listing_ticket,
         } = cloud;
         let mut pairs: BTreeMap<String, EntryPair> = BTreeMap::new();
         // Names that an ignore rule kept out of this comparison.
@@ -1912,7 +1984,29 @@ impl ReconcileWalker {
         }
         self.leave_out_what_is_owed_a_move(state_db, directory, &mut pairs, &mut listed, now)?;
         self.settle_moves(sync_mode, state_db, directory, &mut pairs, &mut listed, now)?;
-        self.settle_spellings(sync_mode, state_db, directory, &mut pairs, &mut batch, now)?;
+        listed.extend(
+            self.settle_spellings(sync_mode, state_db, directory, &mut pairs, &mut batch, now)?,
+        );
+        // The holder pass compares one name, and a second look the held
+        // names: the records of the other entries of the folder stay.
+        let compared = match (&held_here, self.pass_in(directory)) {
+            (Some(held), _) => crate::spelling_waits::Compared::Names(
+                held.iter()
+                    .map(|name| crate::name_collision::fold(name))
+                    .collect(),
+            ),
+            (None, Some(folded)) => {
+                crate::spelling_waits::Compared::Names(BTreeSet::from([folded.to_string()]))
+            }
+            (None, None) => crate::spelling_waits::Compared::Every,
+        };
+        self.spelling_verdicts
+            .push(crate::spelling_waits::SpellingVerdict {
+                directory: directory.to_path_buf(),
+                compared,
+                listed: listing_ticket,
+                waits: std::mem::take(&mut self.spelling_waits_here),
+            });
         if held_here.is_none() {
             self.forget_names_that_left_both_sides(
                 sync_mode,
@@ -2404,8 +2498,9 @@ impl ReconcileWalker {
 /// is under it, which near the root is most of the scope. Work that
 /// keeps starting under the name gives the shortest wait each time, so
 /// that wait is not a second or two.
-const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(10);
-const SPELLING_WAIT_LONGEST: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+pub(crate) const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const SPELLING_WAIT_LONGEST: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
 
 /// Whether the index rows of the name `path` hold the id of a cloud
 /// object: the row of the name, its folder row, or the first row under
@@ -5994,6 +6089,7 @@ mod tests {
                         entries: Vec::new(),
                         left_out: vec!["docs".to_string()],
                         left_out_folds_names: true,
+                        listed: 0,
                     },
                     ts(0),
                     ts(0),
@@ -6178,6 +6274,162 @@ mod tests {
                 .iter()
                 .all(|intent| intent.kind != PendingIntentKind::ReconcileSubtree),
             "no walk is asked for when no work is in the way"
+        );
+    }
+
+    #[test]
+    fn the_holder_pass_says_that_it_compared_its_one_name_only() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        folder_with_a_cloud_file(&fixture, "Moved");
+        folder_with_a_cloud_file(&fixture, "other");
+        let moved = root.join("Moved");
+        let mut walker = ReconcileWalker::new(&root, &moved, None)
+            .with_volumes(fixture.volumes())
+            .with_holder_pass();
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+
+        // The pass in the folder above compares the folded name of the
+        // folder, and no other entry there; the folder is compared in
+        // whole.
+        let verdicts = walker.take_spelling_verdicts();
+        let compared_in = |directory: &Path| {
+            &verdicts
+                .iter()
+                .find(|verdict| verdict.directory == directory)
+                .expect("a verdict")
+                .compared
+        };
+        assert!(
+            matches!(
+                compared_in(&root),
+                crate::spelling_waits::Compared::Names(names)
+                    if names == &BTreeSet::from(["moved".to_string()])
+            ),
+            "{:?}",
+            compared_in(&root)
+        );
+        assert!(matches!(
+            compared_in(&moved),
+            crate::spelling_waits::Compared::Every
+        ));
+    }
+
+    #[test]
+    fn a_spelling_of_both_sides_waits_for_work_that_runs_under_the_spelling_of_the_rows() {
+        let mut fixture = Fixture::with_cloud_names(CaseSensitivity::Insensitive);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Three names are three folders on this volume.
+            return;
+        }
+        // The folder is synced as `docs`. This device calls it `DOCS`
+        // now, and the cloud `Docs`.
+        let (local, cloud) = (fixture.local_root.clone(), fixture.cloud_root.clone());
+        std::fs::create_dir_all(local.join("DOCS")).expect("folder");
+        std::fs::write(local.join("DOCS/kept.txt"), b"kept").expect("file");
+        std::fs::write(local.join("DOCS/a.txt"), b"new").expect("file");
+        std::fs::create_dir_all(cloud.join("Docs")).expect("cloud folder");
+        std::fs::write(cloud.join("Docs/kept.txt"), b"kept").expect("cloud file");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local.join("docs/kept.txt"),
+                "hash",
+                4,
+                None,
+                Some(ts(0)),
+                "op",
+                ts(0) - std::time::Duration::from_secs(60),
+            )
+            .expect("index");
+        // An upload of a file of the folder is in work. It was planned
+        // under the spelling of the rows, and writes its row there when
+        // it ends.
+        fixture
+            .state_db
+            .enqueue_intent(&local.join("docs/a.txt"), PendingIntentKind::Upload, ts(0))
+            .expect("enqueue");
+        let in_work = fixture
+            .state_db
+            .lease_next_ready(ts(0))
+            .expect("lease")
+            .expect("the upload");
+        let has_row = |fixture: &Fixture, name: &str| {
+            fixture
+                .state_db
+                .sync_index(&fixture.local_root.join(name))
+                .expect("row")
+                .is_some()
+        };
+        let queued = |fixture: &Fixture| -> Vec<(PathBuf, PendingIntentKind)> {
+            fixture
+                .state_db
+                .list_queue_intents(16)
+                .expect("queue")
+                .into_iter()
+                .filter(|intent| intent.id != in_work.id)
+                .map(|intent| (intent.path, intent.kind))
+                .collect()
+        };
+
+        // While the upload runs, the rows stay, nothing of the folder is
+        // compared, and one walk of the folder above is in the queue
+        // for a later time.
+        let mut walker = whole_scope_walker(&fixture);
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert_eq!(
+            walker.take_entries_left_out(),
+            vec![local.join("DOCS"), local.join("Docs"), local.join("docs")],
+            "nothing in the folder is looked at"
+        );
+        assert!(has_row(&fixture, "docs/kept.txt") && !has_row(&fixture, "Docs/kept.txt"));
+        assert_eq!(
+            queued(&fixture),
+            vec![(local.clone(), PendingIntentKind::ReconcileSubtree)]
+        );
+
+        // The upload ended and wrote its row under the spelling of the
+        // rows, and the walk that waited is due. The rows, that one
+        // too, move to the cloud's spelling, and the spelling of this
+        // device goes to the cloud.
+        std::fs::write(cloud.join("Docs/a.txt"), b"new").expect("the upload landed");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local.join("docs/a.txt"),
+                "hash-new",
+                3,
+                None,
+                Some(ts(0)),
+                "op",
+                ts(0),
+            )
+            .expect("the row of the upload");
+        assert!(
+            fixture
+                .state_db
+                .complete_leased(in_work.id)
+                .expect("complete")
+        );
+        let walk = fixture
+            .state_db
+            .lease_next_ready(ts(0) + SPELLING_WAIT_SHORTEST)
+            .expect("lease")
+            .expect("the walk that waited");
+        assert_eq!(walk.kind, PendingIntentKind::ReconcileSubtree);
+        fixture.run_walk(SyncMode::TwoWay);
+        assert!(fixture.state_db.complete_leased(walk.id).expect("complete"));
+        for name in ["kept.txt", "a.txt"] {
+            assert!(
+                has_row(&fixture, &format!("Docs/{name}"))
+                    && !has_row(&fixture, &format!("docs/{name}")),
+                "{name}"
+            );
+        }
+        assert!(
+            queued(&fixture).contains(&(local.join("Docs"), PendingIntentKind::Delete)),
+            "the spelling of this device goes to the cloud: {:?}",
+            queued(&fixture)
         );
     }
 

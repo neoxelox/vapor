@@ -3383,21 +3383,24 @@ const ROOM_WAIT_PREFIXES: [&str; 3] = [
     constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
 ];
 
-/// The stored reasons of the waits of a deletion that end by themselves.
-const DELETION_WAIT_REASONS: [&str; 3] = [
+/// The stored reasons of the waits that end by themselves: those of a
+/// deletion, and the wait of work for the capitals of its folder.
+const SELF_ENDING_WAIT_REASONS: [&str; 4] = [
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
     constants::engine::RENAME_HALF_WAIT_REASON,
     constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
+    constants::engine::SPELLING_WAIT_REASON,
 ];
 
 /// Whether a stored error marks a wait that is no failure of the file:
 /// room in the cloud or on this device, a file that has to stay the
 /// same, a cloud that is still removing, a transfer or a walk that can
-/// find the new name of the file. Such a row is never blocked, and a requeue
+/// find the new name of the file, a folder that has to take the
+/// capitals of the cloud. Such a row is never blocked, and a requeue
 /// that is no try keeps the mark, which the status, the blocked count,
 /// and the end of the wait read.
 pub(crate) fn is_wait_mark(last_error: &str) -> bool {
-    DELETION_WAIT_REASONS.contains(&last_error)
+    SELF_ENDING_WAIT_REASONS.contains(&last_error)
         || ROOM_WAIT_PREFIXES
             .iter()
             .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
@@ -3420,13 +3423,14 @@ fn blocked_predicate() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
     // Nor is a deletion that waits for the cloud to stop removing, for
-    // a transfer of its size, or for a walk: each wait ends by itself.
+    // a transfer of its size, or for a walk, nor work that waits for
+    // the capitals of its folder: each wait ends by itself.
     let waits: Vec<String> = ROOM_WAIT_PREFIXES
         .iter()
         .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
         .map(|prefix| without_prefix(prefix))
         .chain(
-            DELETION_WAIT_REASONS
+            SELF_ENDING_WAIT_REASONS
                 .iter()
                 .map(|reason| format!("last_error <> '{}'", reason.replace('\'', "''"))),
         )
@@ -6187,11 +6191,12 @@ mod tests {
     }
 
     #[test]
-    fn a_deletion_that_waits_for_the_cloud_a_transfer_of_its_size_or_a_walk_is_not_blocked() {
+    fn a_row_that_waits_for_the_cloud_a_transfer_a_walk_or_new_capitals_is_not_blocked() {
         for reason in [
             constants::engine::CLOUD_REMOVAL_WAIT_REASON,
             constants::engine::RENAME_HALF_WAIT_REASON,
             constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
+            constants::engine::SPELLING_WAIT_REASON,
         ] {
             let temp_dir = TempDir::new().expect("temp dir");
             let mut database =
@@ -6207,8 +6212,9 @@ mod tests {
             assert_eq!(database.blocked_depth().expect("blocked"), 1);
 
             // The next look finds a wait that has its own end: the cloud
-            // still removes, or a transfer of the same size waits. It is
-            // no further try.
+            // still removes, a transfer of the same size or a walk runs,
+            // or the folder waits for the capitals of the cloud. It is no
+            // further try.
             let due = failed_at + 100 * 3_600_000;
             let leased = database
                 .lease_next_ready(timestamp_ms(due))

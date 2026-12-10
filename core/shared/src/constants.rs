@@ -1502,14 +1502,22 @@ pub mod engine {
     /// that other due work leaves.
     pub const RENAME_HALF_WAIT_REASON: &str =
         "waits for a transfer of the same size, which can be this file under a new name";
-    /// The stored reason of the deletion of a synced file that waits
-    /// while a scan of the folders runs: the scan has not queued every
-    /// change on this device yet, and can still find the file at a new
-    /// place. The wait ends with the scan, or at
-    /// `RENAME_HALF_WAIT_MAX_SECONDS`, and the lease reads it as it
-    /// reads `RENAME_HALF_WAIT_REASON`.
+    /// The stored reason of the deletion of a synced file, on this
+    /// device or in the cloud, that waits while a scan of the folders
+    /// runs: the scan has not queued every change of either side yet,
+    /// and can still find the file at a new place. The wait ends with
+    /// the scan, or at `RENAME_HALF_WAIT_MAX_SECONDS`, and the lease
+    /// reads it as it reads `RENAME_HALF_WAIT_REASON`.
     pub const RENAME_HALF_SCAN_WAIT_REASON: &str =
         "waits for the scan of the folders, which can find this file under a new name";
+    /// The stored reason of work under a folder that the cloud gave
+    /// other capitals, while the rename of the folder on this device
+    /// waits for other work under it. The planner holds such work, and
+    /// the upload gate holds work that was planned before. The hold ends
+    /// with the walk that renames the folder or finds no change of
+    /// spelling, or 5 minutes after that walk was due. It counts no try.
+    pub const SPELLING_WAIT_REASON: &str =
+        "waits for its folder to take the capitals that the cloud gave it";
     /// How many cloud sizes of queued downloads the daemon keeps in
     /// memory for each profile, so that a deletion that the cloud made
     /// waits only for a download of its size. At this many the record

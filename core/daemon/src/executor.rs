@@ -381,9 +381,12 @@ pub struct ExecutionEnv<'a> {
     /// may be among them, so a deletion waits for it.
     pub local_changes_pending: bool,
     /// A reconcile walk of this profile runs. It has not queued every
-    /// change on this device yet, so the create half of a rename that
-    /// it found gone may still come.
+    /// change yet, so the other half of a rename that it found gone
+    /// may still come.
     pub walk_running: bool,
+    /// The entries whose change to the cloud's spelling waits for work
+    /// under them. Other work under them waits for the rename.
+    pub spelling_waits: &'a crate::spelling_waits::SpellingWaits,
     /// How long a deletion that the cloud made waits before it is
     /// looked at again, because the cloud may still be removing (the
     /// changes feed reported a removal a moment ago, or an answer of
@@ -3768,6 +3771,9 @@ impl StagedExecutor {
         now_inst: Instant,
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
+        if waits_for_new_capitals(state_db, env, &intent, now, report)? {
+            return Ok(None);
+        }
         if intent.kind == PendingIntentKind::Delete {
             // A provider that knows its objects by id finds the object
             // under the path, then removes it by its id. A move that
@@ -4105,6 +4111,12 @@ impl StagedExecutor {
         now_inst: Instant,
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
+        // The look at the object, or the move that the cloud refused,
+        // took its time since the gate let the upload go.
+        if waits_for_new_capitals(state_db, env, &intent, now, report)? {
+            app.release_work(permit);
+            return Ok(None);
+        }
         // A provider commits only bytes with the hash that the plan
         // read. Every upload comes here through the hash of its file,
         // so a plan with no hash is a fault of the engine: nothing
@@ -4311,11 +4323,31 @@ impl StagedExecutor {
     /// still holds. And work on a folder above one of the names counts:
     /// the removal of a folder that the cloud deleted was planned
     /// before the move puts a folder into it.
+    ///
+    /// Where the volume folds names, work counts under any spelling of
+    /// the two names. Work that was planned under a spelling that both
+    /// sides have left (`docs`, for a move from `Docs` to `DOCS`)
+    /// records its outcome under that spelling. Only work under the
+    /// exact new name is on its way to it. Where the volume keeps the
+    /// spellings apart, `DOCS` is another folder, and its work is not
+    /// in the way.
     fn in_the_way_of(&self, respelling: &Respelling) -> InTheWay {
         let mut in_the_way = InTheWay::Nothing;
+        let folds = respelling
+            .new
+            .parent()
+            .is_some_and(crate::name_collision::folds_case_at);
+        let name_of = |path: &Path| {
+            if folds {
+                crate::name_collision::folded_path(path)
+            } else {
+                path.to_path_buf()
+            }
+        };
+        let (old, new) = (name_of(&respelling.old), name_of(&respelling.new));
         let touches = |path: &Path| {
-            is_at_under_or_above(path, &respelling.old)
-                || is_at_under_or_above(path, &respelling.new)
+            let path = name_of(path);
+            is_at_under_or_above(&path, &old) || is_at_under_or_above(&path, &new)
         };
         for execution in self.active.values() {
             let path = &execution.intent.path;
@@ -5497,6 +5529,16 @@ fn plan_intent(
             message: "no local root configured".to_string(),
         };
     };
+    // The cloud gave a folder above this path other capitals, and its
+    // rename here waits for other work under it. A cloud that matches
+    // names exactly has nothing at this path until then: the work waits
+    // for the rename, and asks the cloud nothing.
+    if let Some(delay) = env.spelling_waits.hold(&intent.path, now) {
+        return PlanOutcome::Hold {
+            delay,
+            reason: constants::engine::SPELLING_WAIT_REASON,
+        };
+    }
     // The cloud object of a local file normally lives at the mirror of
     // its path. An intent that names its remote path explicitly (a
     // download from a colliding name), or a local file that is the
@@ -5710,30 +5752,50 @@ fn plan_intent(
             }
             // A synced file the cloud removed may be the other half of
             // a cloud-side rename; the download's move detection needs
-            // the local file still here. The wait for a quiet cloud
-            // above ends when the feed has handed over what the cloud
-            // did until then, so a create that came with the removal is
-            // a queued download by now: the removal waits, a few
-            // minutes at most, while one of the same size or of a size
-            // that nothing said could be the new name. A large file
-            // can wait that long behind others for its transfer.
-            if env.sync_mode == vapor_shared::SyncMode::TwoWay
-                && let Ok(Some(row)) = state_db.sync_index(&intent.path)
+            // the local file still here. A walk that runs has not
+            // listed every cloud folder yet and can still find the file
+            // at a new place, so the removal waits for it, a few
+            // minutes at most. The wait for a quiet cloud above ends
+            // when the feed has handed over what the cloud did until
+            // then, so a create that came with the removal is a queued
+            // download by now: the removal also waits while one of the
+            // same size or of a size that nothing said could be the new
+            // name. A large file can wait that long behind others for
+            // its transfer.
+            if let Ok(Some(row)) = state_db.sync_index(&intent.path)
                 && fs::symlink_metadata(&intent.path).is_ok()
                 && rename_half_can_wait(env, intent, now)
-                && env.move_hints.download_could_be_a_move(
-                    state_db,
-                    &intent.path,
-                    row.size_bytes,
-                    env.cloud_sizes,
-                )
             {
-                return rename_half_hold(
-                    env,
-                    intent,
-                    now,
-                    constants::engine::RENAME_HALF_WAIT_REASON,
-                );
+                // A removal that the user answered a decision with is
+                // a removal: a walk finds no new name that changes it.
+                // In `pull-only` only the id of the object pairs it with
+                // a new place, since a download finds a move only in
+                // `two-way`: with no id, a wait would only delay it.
+                let a_walk_can_find_the_move =
+                    env.sync_mode != vapor_shared::SyncMode::PullOnly || row.remote_id.is_some();
+                if env.walk_running && !intent.approved && a_walk_can_find_the_move {
+                    return rename_half_hold(
+                        env,
+                        intent,
+                        now,
+                        constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
+                    );
+                }
+                if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                    && env.move_hints.download_could_be_a_move(
+                        state_db,
+                        &intent.path,
+                        row.size_bytes,
+                        env.cloud_sizes,
+                    )
+                {
+                    return rename_half_hold(
+                        env,
+                        intent,
+                        now,
+                        constants::engine::RENAME_HALF_WAIT_REASON,
+                    );
+                }
             }
             // Two-way deletion guard: "data preservation wins
             // over deletion". A remote deletion only applies when the
@@ -7953,9 +8015,9 @@ fn note_download_ended(intent: &DurableIntentRecord, report: &mut StagedExecutor
 }
 
 /// How long the deletion of a synced file has waited for a transfer
-/// of its size, which can be the same file under a new name. The wait
-/// counts from the later of two moments: the deletion was queued, or
-/// this run started to sync.
+/// of its size or for a walk, either of which can find the same file
+/// under a new name. The wait counts from the later of two moments:
+/// the deletion was queued, or this run started to sync.
 fn rename_half_age(
     env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
@@ -7966,7 +8028,7 @@ fn rename_half_age(
 }
 
 /// Whether the deletion of a synced file may still wait for a transfer
-/// of its size.
+/// of its size or for a walk.
 fn rename_half_can_wait(
     env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
@@ -7999,6 +8061,30 @@ fn rename_half_delay(age: Duration) -> Duration {
     let longest = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS);
     let end = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS);
     age.clamp(first, longest).min(end.saturating_sub(age))
+}
+
+/// Puts the work `intent` back when the cloud gave a folder at or above
+/// its path other capitals after its plan: a cloud that matches names
+/// exactly would make a second folder for an upload. The work waits for
+/// the rename, as work planned now does. `true` says that it was put
+/// back.
+fn waits_for_new_capitals(
+    state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<bool, StateDbError> {
+    let Some(delay) = env.spelling_waits.hold(&intent.path, now) else {
+        return Ok(false);
+    };
+    state_db.requeue_leased(
+        intent.id,
+        now + delay,
+        Some(constants::engine::SPELLING_WAIT_REASON),
+    )?;
+    report.retried += 1;
+    Ok(true)
 }
 
 /// How long the removal on this device that a cloud deletion asked for
@@ -10044,6 +10130,8 @@ mod tests {
         local_changes_pending: bool,
         /// What the runtime would say about a walk of the profile.
         walk_running: bool,
+        /// The changes of spelling that wait, as the runtime holds them.
+        spelling_waits: crate::spelling_waits::SpellingWaits,
         /// What the runtime would say about removals in the cloud.
         cloud_removals_settle_in: Option<Duration>,
         /// What the changes feed and the scans said of the sizes of
@@ -10100,6 +10188,7 @@ mod tests {
                 now: fixture_now(),
                 local_changes_pending: false,
                 walk_running: false,
+                spelling_waits: Default::default(),
                 cloud_removals_settle_in: None,
                 cloud_sizes: crate::remote_sync::CloudSizes::default(),
                 feed_reads: crate::remote_sync::FeedReads::default(),
@@ -10201,6 +10290,7 @@ mod tests {
                 device_room: None,
                 local_changes_pending: self.local_changes_pending,
                 walk_running: self.walk_running,
+                spelling_waits: &self.spelling_waits,
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
                 cloud_removals_taken: &std::collections::HashMap::new(),
                 cloud_sizes: &self.cloud_sizes,
@@ -10301,6 +10391,7 @@ mod tests {
                     device_room: None,
                     local_changes_pending: false,
                     walk_running: false,
+                    spelling_waits: &self.spelling_waits,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
                     cloud_removals_taken: &std::collections::HashMap::new(),
                     cloud_sizes: &self.cloud_sizes,
@@ -11078,6 +11169,114 @@ mod tests {
         assert!(!old.exists(), "the removal went at the longest wait");
     }
 
+    /// A synced `old.txt` that the cloud removed, with its removal on
+    /// this device queued at 0 with `approval`, and nothing else in
+    /// the queue.
+    fn cloud_removal_of_a_synced_file(
+        fixture: &mut Fixture,
+        approval: crate::state_db::Approval,
+    ) -> PathBuf {
+        let old = fixture.local_root.join("old.txt");
+        std::fs::write(&old, b"synced").expect("local");
+        seed_synced_index(fixture, &old, b"synced");
+        fixture
+            .state_db
+            .enqueue_intents_coalesced_with(
+                &[(
+                    old.clone(),
+                    PendingIntentKind::ApplyRemoteDelete,
+                    timestamp_ms(0),
+                )],
+                crate::safeguards::IntentSource::Fresh,
+                approval,
+            )
+            .expect("enqueue the removal");
+        old
+    }
+
+    #[test]
+    fn a_cloud_removal_waits_while_a_walk_runs_and_goes_at_the_longest_wait() {
+        // In `two-way` a download finds the move with no id. In
+        // `pull-only` only a walk does, by the id of the object.
+        for (sync_mode, id) in [
+            (vapor_shared::SyncMode::TwoWay, None),
+            (vapor_shared::SyncMode::TwoWay, Some("id-old")),
+            (vapor_shared::SyncMode::PullOnly, Some("id-old")),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.sync_mode = sync_mode;
+            fixture.walk_running = true;
+            let old = cloud_removal_of_a_synced_file(&mut fixture, crate::state_db::Approval::None);
+            if let Some(id) = id {
+                fixture
+                    .state_db
+                    .set_sync_index_remote_id(&old, id)
+                    .expect("id");
+            }
+            let past_the_quiet = constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS * 1_000 + 1_000;
+            let longest = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000;
+
+            // The walk can still find the file at a new place in the
+            // cloud: the removal waits, as no try and no failure, and
+            // says what it waits for.
+            for at in [past_the_quiet, 20_000, longest - 1_000] {
+                let waiting = plan_deletion_at(&mut fixture, &old, timestamp_ms(at))
+                    .expect("the removal waits for the walk");
+                assert_eq!(
+                    waiting.last_error.as_deref(),
+                    Some(constants::engine::RENAME_HALF_SCAN_WAIT_REASON),
+                    "{sync_mode:?}, {id:?}"
+                );
+                assert_eq!(waiting.tries(), 0, "{sync_mode:?}, {id:?} at {at} ms");
+                assert!(old.exists(), "{sync_mode:?}, {id:?} at {at} ms");
+            }
+            assert_eq!(fixture.state_db.blocked_depth().expect("blocked"), 0);
+
+            // The walk still runs, and the longest wait is over: the
+            // removal goes.
+            assert!(
+                plan_deletion_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none(),
+                "{sync_mode:?}, {id:?}"
+            );
+            assert!(!old.exists(), "{sync_mode:?}, {id:?}");
+        }
+    }
+
+    #[test]
+    fn a_mirror_removal_with_no_id_waits_for_no_walk() {
+        // In `pull-only`, a walk pairs a file with a new place by its
+        // id only, and a download finds no move: with no id, nothing
+        // can turn the removal into a move.
+        let past_the_quiet = constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS * 1_000 + 1_000;
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        fixture.walk_running = true;
+        let old = cloud_removal_of_a_synced_file(&mut fixture, crate::state_db::Approval::None);
+
+        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(past_the_quiet)).is_none());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_cloud_removal_waits_for_no_walk_when_none_runs_or_when_an_answer_queued_it() {
+        let past_the_quiet = constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS * 1_000 + 1_000;
+        for (walk_running, approval) in [
+            (false, crate::state_db::Approval::None),
+            (true, crate::state_db::Approval::Guards),
+            (true, crate::state_db::Approval::NamedPath),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.walk_running = walk_running;
+            let old = cloud_removal_of_a_synced_file(&mut fixture, approval);
+
+            assert!(
+                plan_deletion_at(&mut fixture, &old, timestamp_ms(past_the_quiet)).is_none(),
+                "{approval:?}"
+            );
+            assert!(!old.exists(), "{approval:?}");
+        }
+    }
+
     #[test]
     fn a_delete_with_no_index_row_keeps_the_cloud_file_and_downloads_it() {
         let mut fixture = Fixture::new();
@@ -11106,6 +11305,47 @@ mod tests {
             .expect("a download brings the file back");
         assert_eq!(restored.kind, PendingIntentKind::Download);
         assert_eq!(restored.path, local_file);
+    }
+
+    #[test]
+    fn a_delete_under_a_spelling_that_its_folder_left_removes_nothing_and_brings_nothing_down() {
+        let mut fixture = Fixture::new();
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        // The folder took the capitals of the cloud, with its rows. The
+        // removal of one of its files was queued under its old spelling
+        // before that.
+        let folder = fixture.local_root.join("Docs");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("Docs")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("Docs/c.txt"), b"removed here").expect("remote");
+        seed_synced_index(&mut fixture, &folder.join("c.txt"), b"removed here");
+        let old = fixture.local_root.join("docs/c.txt");
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("enqueue the deletion");
+
+        // The rows of the old spelling moved, and the cloud answers by
+        // the exact name: it has nothing at the old path. The walk of
+        // the folder decides, and this deletion removes nothing and
+        // brings nothing down.
+        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(4_000)).is_none());
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Docs/c.txt")).expect("the cloud file stays"),
+            b"removed here"
+        );
+        assert!(
+            fixture
+                .state_db
+                .list_queue_intents(8)
+                .expect("queue")
+                .is_empty(),
+            "no download is queued"
+        );
+        assert!(!folder.join("c.txt").exists());
     }
 
     #[test]
@@ -15788,6 +16028,7 @@ mod tests {
             device_room: None,
             local_changes_pending: false,
             walk_running: false,
+            spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
             cloud_removals_settle_in: None,
             cloud_removals_taken: &std::collections::HashMap::new(),
             cloud_sizes: &crate::remote_sync::CloudSizes::default(),
@@ -19431,6 +19672,95 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_planned_before_its_folder_got_other_capitals_waits_at_the_gate() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.state.lock().expect("held").hold_answers = true;
+        let file = fixture.local_root.join("Photos/f00.txt");
+        std::fs::write(&file, b"an edit").expect("edit");
+        let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        // The planner asks the cloud, and the answer is on its way.
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        the_upload_waits_for_the_new_capitals(&mut fixture, &held, &file);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Photos/f00.txt")).expect("cloud file"),
+            b"file number 0",
+            "the upload sends nothing"
+        );
+    }
+
+    #[test]
+    fn an_upload_whose_folder_got_other_capitals_during_its_preflight_waits() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.state.lock().expect("held").hold_answers = true;
+        // Both sides hold a file that the index does not know, so the
+        // upload looks at the cloud object once more before it goes.
+        let file = fixture.local_root.join("Photos/new.txt");
+        let cloud_file = fixture.cloud_root.join("Photos/new.txt");
+        std::fs::write(&file, b"written here").expect("local");
+        std::fs::write(&cloud_file, b"written there").expect("cloud");
+        let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        // The planner gets its answer, and the one of the preflight is
+        // on its way.
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+        held.release();
+        crate::test_wait::until("the answer to the planner", || held.waiting() == 0);
+        held.state.lock().expect("held").hold = true;
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+        assert!(
+            fixture
+                .executor
+                .active
+                .values()
+                .all(|execution| matches!(execution.stage, ActiveStage::UploadPreflight { .. }))
+        );
+
+        // The folder got other capitals: a cloud that matches names
+        // exactly has nothing at the old path now.
+        std::fs::remove_file(&cloud_file).expect("gone from the old path");
+        the_upload_waits_for_the_new_capitals(&mut fixture, &held, &file);
+        assert!(!cloud_file.exists(), "the upload sends nothing");
+    }
+
+    /// The cloud gives `Photos` other capitals while the upload of
+    /// `file` waits for an answer, and its rename here waits for a walk.
+    /// The answer comes, and the upload goes back to the queue.
+    fn the_upload_waits_for_the_new_capitals(fixture: &mut Fixture, held: &Held, file: &Path) {
+        let photos = fixture.local_root.join("PHOTOS");
+        fixture
+            .spelling_waits
+            .left_to_a_walk(&photos, 1, fixture_now());
+        held.release();
+        let report = fixture.run_on_worker_threads();
+
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.failed, 0);
+        let waiting = fixture
+            .state_db
+            .lease_next_ready(fixture_now() + Duration::from_secs(600))
+            .expect("lease")
+            .expect("the upload waits");
+        assert_eq!(waiting.path, file);
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some(constants::engine::SPELLING_WAIT_REASON)
+        );
+        assert_eq!(waiting.tries(), 0, "a wait, and no failed try");
+    }
+
+    #[test]
     fn a_local_folder_is_not_removed_on_an_answer_older_than_an_upload_into_it() {
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         held.state.lock().expect("held").hold_answers = true;
@@ -21096,6 +21426,119 @@ mod tests {
         for file in ["big.bin", "f00.txt", "f01.txt"] {
             assert!(row(&fixture, new.join(file)).is_some(), "{file}");
             assert!(row(&fixture, old.join(file)).is_none(), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_capitals_waits_for_work_under_a_spelling_that_both_sides_left() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Three names are three folders on this volume.
+            return;
+        }
+        let (first, rows_at, here) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+            fixture.local_root.join("PHOTOS"),
+        );
+        // A new file of the folder is on its way to the cloud, planned
+        // under the first spelling.
+        std::fs::write(first.join("big.bin"), b"a large file").expect("new file");
+        let upload = fixture.enqueue_and_lease(&first.join("big.bin"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        // The cloud gives the folder other capitals, and the rows
+        // follow it. This device gives it a third spelling, and the
+        // watcher reports a file under it.
+        std::fs::rename(
+            fixture.cloud_root.join("Photos"),
+            fixture.cloud_root.join("photos"),
+        )
+        .expect("cloud rename");
+        fixture
+            .state_db
+            .rekey_sync_index_under(&first, &rows_at)
+            .expect("rekey");
+        std::fs::rename(&first, &here).expect("local rename");
+        let carrier = fixture.enqueue_and_lease(&here.join("f00.txt"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, carrier.clone(), timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 1);
+
+        // The upload is under neither name of the move, only under
+        // another spelling of them, and it ends in the same folder.
+        assert!(
+            held.moves().is_empty(),
+            "the move is not sent while the upload runs"
+        );
+
+        held.release();
+        fixture.run_on_worker_threads();
+        run_the_move_that_waited(&mut fixture, &carrier);
+        assert_eq!(
+            held.moves(),
+            vec![("photos".to_string(), "PHOTOS".to_string())]
+        );
+        assert_eq!(stored_names_in(&fixture.cloud_root), vec!["PHOTOS"]);
+        for file in ["f00.txt", "f01.txt"] {
+            let row = |path: PathBuf| fixture.state_db.sync_index(&path).expect("read");
+            assert!(row(here.join(file)).is_some(), "{file}");
+            assert!(row(rows_at.join(file)).is_none(), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_move_to_other_capitals_does_not_wait_for_a_third_folder_where_the_volume_keeps_them_apart()
+    {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if crate::name_collision::folds_case_at(&fixture.local_root) {
+            // The three spellings are one folder on this volume.
+            return;
+        }
+        let (photos, lower, upper) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+            fixture.local_root.join("PHOTOS"),
+        );
+        // A file of another folder, whose name is a third spelling of
+        // the two, is on its way to the cloud.
+        std::fs::create_dir_all(&upper).expect("third folder");
+        std::fs::write(upper.join("big.bin"), b"a large file").expect("new file");
+        let upload = fixture.enqueue_and_lease(&upper.join("big.bin"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        std::fs::rename(&photos, &lower).expect("local rename");
+        start_the_move_of_the_folder_to(&mut fixture, "photos");
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 1);
+
+        // The move went while the upload waits at the provider.
+        assert_eq!(held.waiting(), 1);
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "photos".to_string())]
+        );
+        for file in ["f00.txt", "f01.txt"] {
+            let row = |path: PathBuf| fixture.state_db.sync_index(&path).expect("read");
+            assert!(row(lower.join(file)).is_some(), "{file}");
+            assert!(row(photos.join(file)).is_none(), "{file}");
         }
     }
 

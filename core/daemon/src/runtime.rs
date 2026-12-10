@@ -1206,6 +1206,10 @@ pub struct DaemonRuntime {
     /// Survives slice pauses so a large tree converges across slices
     /// instead of restarting from scratch (strict mirror).
     reconcile_walker: Option<crate::reconcile_walk::ReconcileWalker>,
+    /// The entries whose change to the cloud's spelling waits for the
+    /// work under them, as the changes feed and the walks reported. The
+    /// planner holds other work under them until the rename.
+    spelling_waits: crate::spelling_waits::SpellingWaits,
     /// The folders that moved in the cloud whose walk starts with the
     /// holder pass. In memory only: after a restart, the walk of such a
     /// folder goes without it, and the scan at start compares the folder
@@ -1680,6 +1684,12 @@ impl DaemonRuntime {
                     self.walks_with_holder_pass.insert(folder);
                 }
             }
+            for (cloud_spelled, landed) in
+                std::mem::take(&mut report.remote_poll.spellings_left_to_a_walk)
+            {
+                self.spelling_waits
+                    .left_to_a_walk(&cloud_spelled, landed, now);
+            }
             if let Some((folder, holder_pass)) = report.remote_poll.walk_under_way_again.take() {
                 let earlier = self
                     .walk_once_more
@@ -1765,6 +1775,7 @@ impl DaemonRuntime {
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
+                spelling_waits: &self.spelling_waits,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
@@ -1934,11 +1945,17 @@ impl DaemonRuntime {
                                 &[("folders", unreadable.len().to_string())],
                             );
                         }
+                        // A folder that the walk compared ends the waits
+                        // of its entries that wait for no walk any more.
+                        for verdict in walker.take_spelling_verdicts() {
+                            self.spelling_waits.take(verdict, now);
+                        }
                         // The walk renamed these on this device, for a
                         // name or a place that the cloud changed. The
                         // watcher reports each one as the old path
                         // leaving and the new one coming.
                         for (old_path, new_path) in walker.take_renamed() {
+                            self.spelling_waits.renamed(&new_path);
                             self.local_echoes.record_rename(&old_path, &new_path, now);
                             report.moves += 1;
                         }
@@ -2145,6 +2162,7 @@ impl DaemonRuntime {
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
+                spelling_waits: &self.spelling_waits,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
@@ -3131,6 +3149,7 @@ impl DaemonRuntime {
             cloud_root_in_question: false,
             sign_in_hold: false,
             reconcile_walker: None,
+            spelling_waits: Default::default(),
             walks_with_holder_pass: std::collections::BTreeSet::new(),
             walk_once_more: None,
             whole_scope_rescan_wanted: false,

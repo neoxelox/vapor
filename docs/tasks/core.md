@@ -61,43 +61,6 @@ A folder that this device renames or moves is one move of the cloud
 folder now (`docs/architecture/data-flow.md` §A name or a place that
 this device changed). What that change found and did not build:
 
-- [ ] E-135 With Google Drive, a file that the user saves in a folder
-      can go to the trash of this device, or make a second cloud
-      folder, while the folder has other capitals in the cloud. The
-      condition: another device gave the folder a name in other
-      capitals (`docs` to `Docs`), a transfer runs under the folder on
-      this device, and the user saves a file under it in that time.
-      This device still names the folder `docs`, and Google Drive
-      matches names exactly, so the cloud has no object at the path
-      of the saved file. A file that was saved with no change reads
-      as a file that the cloud deleted: it goes to the trash of this
-      device, and a download brings it back after the rename. A file
-      with new content is sent, and the upload makes a second cloud
-      folder `docs` next to `Docs`. The gap was there before, for the
-      seconds from the rename in the cloud to the walk that renames
-      the local folder. Since the walk waits for the work under the
-      folder (`docs/architecture/data-flow.md` §Directory and symlink
-      semantics), the gap lasts as long as that work, and new work
-      makes it longer. Two directions of a fix. The Google Drive
-      provider holds an upload whose parent folder exists in another
-      spelling, as the filesystem provider does. Or the planner holds
-      new work under a folder whose change of spelling waits. Found
-      by the review of that wait, 2026-12-05. Read from the code; no
-      run showed it.
-- [ ] E-136 A folder that both sides give other capitals, each in its
-      own way, while an upload runs under its old name, can leave an
-      index row under a spelling that is gone. This device renames
-      `docs` to `DOCS`, the cloud renames it to `Docs`, and a file
-      under `docs/` is on its way. The walk moves the index rows to
-      the cloud's spelling with no wait for that upload (the rule for
-      a third spelling in `settle_spellings`). The check for work in
-      the way of the move to the cloud compares names exactly, so it
-      does not see work under `docs` for a move from `Docs` to
-      `DOCS`. The upload then records its row under `docs/`. A fix
-      needs both halves: the walk waits as it does for a rename that
-      only the cloud made, and the check folds the names. It needs a
-      recipe of its own first. Found by the review of that wait,
-      2026-12-05. Read from the code; no run showed it.
 - [ ] E-137 A folder that the user renames on this device while a file
       in it downloads ends in two parts on both sides. The recipe,
       with a cloud folder on a disk: a synced folder `docs` holds five

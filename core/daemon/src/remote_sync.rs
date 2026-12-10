@@ -77,6 +77,13 @@ pub struct RemotePollReport {
     /// The walk under way listed the folder before the change, and the
     /// request joins the queue row of that walk, which ends with it.
     pub walk_under_way_again: Option<(PathBuf, bool)>,
+    /// The folders that got other capitals in the cloud and whose rename
+    /// on this device this poll left to a walk, by their path under the
+    /// new capitals, each with the order ticket of the landing of its
+    /// page.
+    /// The work under each waits from now, and not only from the walk
+    /// that compares it.
+    pub spellings_left_to_a_walk: Vec<(PathBuf, u64)>,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -866,6 +873,13 @@ impl RemotePoller {
                     std::mem::take(&mut page.changes).into();
                 // Where this page renamed an entry on this device.
                 let mut renamed_to: Vec<PathBuf> = Vec::new();
+                // A page with no ticket of its own takes one now, later
+                // than its landing: fewer listings count as newer than
+                // the page.
+                let landed = match self.page_landed.swap(0, Ordering::SeqCst) {
+                    0 => order_ticket(),
+                    ticket => ticket,
+                };
                 while let Some(change) = changes.pop_front() {
                     let change = &change;
                     if let RemoteChangeKind::Moved { from, entry_kind } = &change.kind {
@@ -898,8 +912,15 @@ impl RemotePoller {
                         // place. A move that is not settled here is
                         // worked as the changes it stands for.
                         let renamed_before = report.renamed_on_device;
-                        let unsettled =
-                            settle_move(state_db, env, change, from, *entry_kind, now, report)?;
+                        let unsettled = settle_move(
+                            state_db,
+                            env,
+                            change,
+                            from,
+                            *entry_kind,
+                            (now, landed),
+                            report,
+                        )?;
                         if report.renamed_on_device > renamed_before {
                             renamed_to.push(change.path.to_local(local_root));
                         }
@@ -1124,13 +1145,6 @@ impl RemotePoller {
                         }
                     }
                 }
-                // A page with no ticket of its own takes one now, later
-                // than its landing: fewer listings count as newer than
-                // the page.
-                let landed = match self.page_landed.swap(0, Ordering::SeqCst) {
-                    0 => order_ticket(),
-                    ticket => ticket,
-                };
                 for (folder, event_time, holder_pass) in folders_to_walk(
                     state_db,
                     env.running_walk,
@@ -1358,7 +1372,7 @@ fn settle_move(
     change: &RemoteChange,
     from: &vapor_providers::RemotePath,
     entry_kind: RemoteEntryKind,
-    now: SystemTime,
+    (now, landed): (SystemTime, u64),
     report: &mut RemotePollReport,
 ) -> Result<Vec<RemoteChange>, StateDbError> {
     let Some(local_root) = env.local_root else {
@@ -1476,6 +1490,11 @@ fn settle_move(
                     "A move of a folder in the cloud is left to the walk of the folder that holds it",
                     &fields,
                 );
+                if only_the_capitals_changed(&from_local, &to_local) {
+                    report
+                        .spellings_left_to_a_walk
+                        .push((to_local.clone(), landed));
+                }
             } else {
                 logging::info(
                     "A move in the cloud is not applied as one rename on this device; working file by file",
@@ -1625,6 +1644,22 @@ fn is_durable_self_write_echo(
         (Some(size), None) => size == index.size_bytes,
         (None, _) => true,
     }
+}
+
+/// Whether `to` is `from` with other capitals in its name, on a volume
+/// that folds names: one folder there, whose rename to the cloud's
+/// spelling can wait for the work under it.
+fn only_the_capitals_changed(from: &Path, to: &Path) -> bool {
+    let (Some(old), Some(new)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    old != new
+        && from.parent() == to.parent()
+        && crate::name_collision::fold(&old.to_string_lossy())
+            == crate::name_collision::fold(&new.to_string_lossy())
+        && from
+            .parent()
+            .is_some_and(crate::name_collision::folds_case_at)
 }
 
 #[cfg(test)]
