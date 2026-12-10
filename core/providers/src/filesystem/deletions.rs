@@ -912,6 +912,25 @@ mod tests {
         records.remove(0)
     }
 
+    /// A path that is too long for the trash stops the deletion at each
+    /// try, and no try leaves a folder behind.
+    #[test]
+    fn a_deletion_with_no_place_in_the_trash_leaves_the_object_and_no_folder() {
+        let cloud = cloud(true);
+        write(&cloud, "a.txt", b"one", 1_000);
+        let too_long = Path::new(&"n".repeat(300)).join("a.txt");
+
+        cloud
+            .provider
+            .comparing
+            .take_in(&cloud.root, &cloud.root.join("a.txt"), &too_long)
+            .expect_err("no folder has a name of 300 bytes");
+
+        assert_eq!(fs::read(cloud.root.join("a.txt")).expect("stays"), b"one");
+        let folder = cloud.provider.comparing.folder(&cloud.root);
+        assert!(!folder.exists(), "an empty entry stays");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_removed_object_that_is_not_the_one_named_goes_back_at_the_next_daemon() {

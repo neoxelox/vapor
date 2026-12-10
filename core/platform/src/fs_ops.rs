@@ -714,8 +714,8 @@ fn remove_on_volume_impl(path: &Path, volume: &VolumeId) -> io::Result<()> {
 /// is read through the folder that holds it, so a disk mounted at a
 /// folder of the tree while the copy runs is never read. A file keeps
 /// its content, its mode, its modification time, and on macOS its
-/// extended attributes. A link and a special file carry no content and
-/// are passed over. A walk of the tree: run it on a worker.
+/// extended attributes. A special file carries no content, and the copy
+/// makes nothing for it. A walk of the tree: run it on a worker.
 ///
 /// Each folder of the copy is made new, in a folder that is there: a
 /// copy never merges into a folder that is there, and a folder of the
@@ -724,9 +724,13 @@ fn remove_on_volume_impl(path: &Path, volume: &VolumeId) -> io::Result<()> {
 /// with a part of `source` at `destination`.
 ///
 /// A link is copied as a link with the same target, and is never
-/// followed. It is in the record only once its copy exists: a link that
-/// the destination cannot make (Windows with no right to make links)
-/// stays at its path, and [`CopyRecord::kept_a_link`] says why.
+/// followed. An entry is in the record only once the copy made its
+/// place, and nothing that is there is ever written over. An entry that
+/// gets no place stays at its path, and [`CopyRecord::kept_an_entry`]
+/// says why: a link that the destination cannot make (Windows with no
+/// right to make links), and a name that folds to one the copy already
+/// made (`Notes` and `notes`, from a volume that tells case apart to one
+/// that does not).
 ///
 /// Returns the record of what it read, for [`remove_as_copied`]. A tree
 /// of more entries than [`CopyRecord::MOST_ENTRIES`] is copied in part:
@@ -795,8 +799,8 @@ pub struct CopyRecord {
     room: usize,
     whole: bool,
     copied_bytes: u64,
-    /// Why the copy could not make the first link that stays.
-    kept_link: Option<String>,
+    /// Why the copy could not make the first entry that stays.
+    kept_entry: Option<String>,
 }
 
 impl CopyRecord {
@@ -811,7 +815,7 @@ impl CopyRecord {
             room,
             whole: true,
             copied_bytes: 0,
-            kept_link: None,
+            kept_entry: None,
         }
     }
 
@@ -826,11 +830,11 @@ impl CopyRecord {
         self.copied_bytes
     }
 
-    /// Why the copy could not make a link that it read, when it could
-    /// not make one: that link is not in the record, and stays at its
-    /// path.
-    pub fn kept_a_link(&self) -> Option<&str> {
-        self.kept_link.as_deref()
+    /// Why the copy could not make an entry that it read (a link, or a
+    /// name that is taken), when it could not make one: that entry is
+    /// not in the record, and stays at its path.
+    pub fn kept_an_entry(&self) -> Option<&str> {
+        self.kept_entry.as_deref()
     }
 
     /// Whether one more entry fits. When none does, the record is no
@@ -847,29 +851,38 @@ impl CopyRecord {
         self.copied_bytes = self.copied_bytes.saturating_add(bytes);
     }
 
-    /// Notes the link `entry` when `made`, its copy, exists, and keeps
-    /// the reason of the first one that could not be made.
-    fn note_link(&mut self, entry: &impl std::hash::Hash, made: io::Result<()>) {
+    /// Keeps why the entry that goes to `destination` stays at its
+    /// path. The first reason is the one that the record gives.
+    fn keep(&mut self, destination: &Path, error: &io::Error) {
+        self.kept_entry.get_or_insert_with(|| {
+            let name = destination.file_name().unwrap_or_default();
+            format!("{}: {error}", name.to_string_lossy())
+        });
+    }
+
+    /// What `made`, the place of an entry of the tree at `destination`,
+    /// gives the copy. `None` when the name is taken: the entry stays at
+    /// its path. A name that is taken for the whole item (`is_the_item`)
+    /// is an error, as any other one.
+    fn place<T>(
+        &mut self,
+        made: io::Result<T>,
+        destination: &Path,
+        is_the_item: bool,
+    ) -> io::Result<Option<T>> {
         match made {
-            Ok(()) => {
-                self.note(entry);
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !is_the_item => {
+                self.keep(destination, &error);
+                Ok(None)
             }
-            Err(error) => {
-                self.kept_link.get_or_insert_with(|| error.to_string());
-            }
+            made => made.map(Some),
         }
     }
 
-    /// Notes an entry that the copy reads. `false` when the record is
-    /// full: the copy then passes over the entry.
-    fn note(&mut self, entry: &impl std::hash::Hash) -> bool {
-        if self.seen.len() >= self.room {
-            self.whole = false;
-            return false;
-        }
+    /// Notes an entry that the copy reads, after [`Self::has_room`].
+    fn note(&mut self, entry: &impl std::hash::Hash) {
         let digest = self.digest(entry);
         self.seen.push(digest);
-        true
     }
 
     fn holds(&self, entry: &impl std::hash::Hash) -> bool {
@@ -889,7 +902,7 @@ impl std::fmt::Debug for CopyRecord {
             .field("entries", &self.seen.len())
             .field("whole", &self.whole)
             .field("copied_bytes", &self.copied_bytes)
-            .field("kept_link", &self.kept_link)
+            .field("kept_entry", &self.kept_entry)
             .finish()
     }
 }
@@ -1152,20 +1165,25 @@ mod by_path {
         #[cfg(any(test, feature = "copy-hook"))]
         super::copy_hook::run(destination);
         let metadata = std::fs::symlink_metadata(source)?;
-        if metadata.file_type().is_symlink() {
-            if record.has_room() {
-                let made = copy_link(source, destination, &metadata);
-                record.note_link(&Seen::of(place, &metadata), made);
-            }
+        if !record.has_room() {
             return Ok(());
         }
-        if !record.note(&Seen::of(place, &metadata)) {
+        let is_the_item = place.is_empty();
+        if metadata.file_type().is_symlink() {
+            match copy_link(source, destination, &metadata) {
+                Ok(()) => record.note(&Seen::of(place, &metadata)),
+                Err(error) => record.keep(destination, &error),
+            }
             return Ok(());
         }
         if metadata.is_dir() {
             // Not `create_dir_all`: a folder of the destination that
             // went away stops the copy, and is never made again.
-            std::fs::create_dir(destination)?;
+            let made = std::fs::create_dir(destination);
+            if record.place(made, destination, is_the_item)?.is_none() {
+                return Ok(());
+            }
+            record.note(&Seen::of(place, &metadata));
             for entry in std::fs::read_dir(source)? {
                 let name = entry?.file_name();
                 let mark = enter(place, &name);
@@ -1175,9 +1193,17 @@ mod by_path {
             }
             Ok(())
         } else if metadata.is_file() {
+            // The copy of the OS writes over a name that is taken, so
+            // the name is made first.
+            let made = std::fs::File::create_new(destination);
+            if record.place(made, destination, is_the_item)?.is_none() {
+                return Ok(());
+            }
+            record.note(&Seen::of(place, &metadata));
             std::fs::copy(source, destination).map(|bytes| record.add_bytes(bytes))
         } else {
             // A special file carries no content.
+            record.note(&Seen::of(place, &metadata));
             Ok(())
         }
     }
@@ -1584,7 +1610,7 @@ mod volume_tests {
         let copy = temp.path().join("copy");
         let record = copy_on_volume(&tree, &copy, &volume).expect("copied");
         assert_eq!(record.copied_bytes(), 7, "the bytes of the two files");
-        assert_eq!(record.kept_a_link(), None);
+        assert_eq!(record.kept_an_entry(), None);
         assert_eq!(std::fs::read(copy.join("top.txt")).expect("top"), b"top");
         assert_eq!(
             std::fs::read(copy.join("a/b/deep.sh")).expect("deep"),
@@ -1648,6 +1674,99 @@ mod volume_tests {
             std::fs::read_dir(&there).expect("there").next().is_none(),
             "nothing is merged"
         );
+    }
+
+    /// A volume that tells case apart holds `Notes` and `notes`, and the
+    /// destination has one name for both. The hook gives the destination
+    /// what the copy of the first one left at the name: the second one
+    /// writes over nothing, through no link, and stays at its path.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_never_writes_to_a_name_that_is_taken_and_leaves_that_entry() {
+        type Make = fn(&Path, &Path);
+        let makes: [(&str, Make); 3] = [
+            ("a file", |_, taken| {
+                std::fs::write(taken, b"the first one").expect("file");
+            }),
+            ("a link to a file outside", |outside, taken| {
+                std::os::unix::fs::symlink(outside, taken).expect("link");
+            }),
+            ("a folder", |_, taken| {
+                std::fs::create_dir(taken).expect("folder");
+            }),
+        ];
+        for (case, make) in makes {
+            for second in ["a file", "a folder", "a link"] {
+                let temp = tempfile::TempDir::new().expect("temp");
+                let outside = temp.path().join("outside.txt");
+                std::fs::write(&outside, b"outside").expect("file");
+                let tree = temp.path().join("tree");
+                std::fs::create_dir(&tree).expect("folder");
+                std::fs::write(tree.join("other.txt"), b"other").expect("file");
+                let entry = tree.join("notes");
+                match second {
+                    "a file" => std::fs::write(&entry, b"the second one").expect("file"),
+                    "a folder" => {
+                        std::fs::create_dir(&entry).expect("folder");
+                        std::fs::write(entry.join("inner.txt"), b"inner").expect("file");
+                    }
+                    _ => std::os::unix::fs::symlink("other.txt", &entry).expect("link"),
+                }
+                let copy = temp.path().join("copy");
+                let taken = copy.join("notes");
+                let hook = {
+                    let (taken, outside) = (taken.clone(), outside.clone());
+                    copy_hook::set(move |destination| {
+                        if destination == taken {
+                            make(&outside, &taken);
+                        }
+                    })
+                };
+                let volume = volume_of(&tree).expect("volume");
+
+                let record = copy_on_volume(&tree, &copy, &volume).expect("copied");
+                drop(hook);
+                let shown = format!("{second} after {case}");
+                assert!(
+                    record
+                        .kept_an_entry()
+                        .is_some_and(|why| why.contains("notes")),
+                    "{shown}: {record:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&outside).expect("file"),
+                    b"outside",
+                    "{shown}"
+                );
+                match case {
+                    "a file" => assert_eq!(
+                        std::fs::read(&taken).expect("the first one"),
+                        b"the first one",
+                        "{shown}"
+                    ),
+                    "a folder" => assert!(
+                        std::fs::read_dir(&taken).expect("folder").next().is_none(),
+                        "{shown}: merged"
+                    ),
+                    _ => assert_eq!(
+                        std::fs::read_link(&taken).expect("link"),
+                        outside,
+                        "{shown}"
+                    ),
+                }
+
+                assert_eq!(
+                    remove_as_copied(&tree, &volume, &record).expect("removed"),
+                    Removal::Part,
+                    "{shown}"
+                );
+                assert!(!tree.join("other.txt").exists(), "{shown}");
+                assert!(
+                    std::fs::symlink_metadata(&entry).is_ok(),
+                    "{shown}: the second one went, and the copy holds nothing of it"
+                );
+            }
+        }
     }
 
     /// The names of the files of `folder` whose copy is in `copy`.

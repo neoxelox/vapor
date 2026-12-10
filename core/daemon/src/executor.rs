@@ -9058,13 +9058,23 @@ fn discard_on_worker(
         Err(error)
             if matches!(
                 crate::trash::why_it_stays(&error),
-                Some(crate::trash::Stays::Changed | crate::trash::Stays::LinkKept)
+                Some(crate::trash::Stays::Changed | crate::trash::Stays::EntryKept)
             ) =>
         {
             Err(LocalWorkError::ChangedWhileCopied(error.to_string()))
         }
-        // Gone in the meantime: nothing is left to discard.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                // Gone in the meantime: nothing is left to discard.
+                Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                // Something in the item, or the folder of the trash, went
+                // away during the copy. The item is still there.
+                _ => Err(LocalWorkError::ChangedWhileCopied(format!(
+                    "{failed} {}: {error}",
+                    path.display()
+                ))),
+            }
+        }
         Err(error) if fs_ops::is_on_another_volume(&error) => Err(LocalWorkError::OnAnotherVolume),
         Err(error) => Err(LocalWorkError::Failed(format!(
             "{failed} {}: {error}",
@@ -13607,6 +13617,49 @@ mod tests {
             Ok(()),
             "gone: nothing is left to discard"
         );
+    }
+
+    /// A file of a folder that goes away while the folder is copied to
+    /// a trash on another volume says nothing about the folder, which is
+    /// still there: the removal waits, and does not end.
+    #[test]
+    fn a_folder_that_loses_a_file_during_its_copy_is_not_taken_for_gone() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let folder = temp.path().join("root/folder");
+        std::fs::create_dir_all(&folder).expect("folder");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(folder.join(name), name).expect("file");
+        }
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            temp.path().join("trash"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )
+        .with_sync_root(Some(temp.path().join("root")));
+        trash.rename_crosses_devices = true;
+        let hook = {
+            let folder = folder.clone();
+            vapor_platform::fs_ops::copy_hook::set(move |destination| {
+                if destination.ends_with("b.txt") {
+                    std::fs::remove_file(folder.join("b.txt")).expect("a program removes it");
+                }
+            })
+        };
+        let at = SystemTime::UNIX_EPOCH;
+
+        let waits = discard_on_worker(Some(&trash), &folder, None, "test", at, None);
+        drop(hook);
+        assert!(
+            matches!(waits, Err(LocalWorkError::ChangedWhileCopied(_))),
+            "{waits:?}"
+        );
+        assert!(folder.join("a.txt").is_file());
+        assert_eq!(
+            discard_on_worker(Some(&trash), &folder, None, "test", at, None),
+            Ok(())
+        );
+        assert!(!folder.exists());
     }
 
     #[test]

@@ -573,15 +573,7 @@ impl LocalTrash {
             discarded_at_ms: millis(now),
             size_bytes,
         };
-        let written = serde_json::to_vec_pretty(&entry)
-            .map_err(io::Error::other)
-            .and_then(|meta| {
-                fs::write(
-                    entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
-                    meta,
-                )
-            });
-        if let Err(error) = written {
+        if let Err(error) = write_entry(&entry_dir, &entry) {
             let _ = remove_entry_dir(&entry_dir);
             return Err(error);
         }
@@ -792,7 +784,7 @@ impl LocalTrash {
             }
             fs_ops::copy_on_volume(from, to, volume)
         };
-        let (removal, record) = copy_then_remove(path, &filling, volume, copy, || {
+        let (removal, record) = copy_then_remove(path, &filling, volume, copy, |record| {
             // The copy took time, and the removal goes by path: in
             // another root it would take another item.
             if !root_is_there() {
@@ -804,37 +796,38 @@ impl LocalTrash {
             if folder.is_some_and(|folder| self.holds_a_disk_now(folder)) {
                 return Some(fs_ops::on_another_volume(path));
             }
-            fs_ops::atomic_noclobber_rename(&filling, destination).err()
+            // The entry holds what the copy wrote, which is less than the
+            // look counted when a part of the item stays. Written while
+            // the item is still whole: a write that stops part way then
+            // loses nothing.
+            destination
+                .parent()
+                .map_or(Ok(()), |entry| set_entry_size(entry, record.copied_bytes()))
+                .and_then(|()| fs_ops::atomic_noclobber_rename(&filling, destination))
+                .err()
         })?;
-        let kept_a_link = record.kept_a_link().is_some();
+        let kept_an_entry = record.kept_an_entry().is_some();
         match removal {
             fs_ops::Removal::All => Ok(()),
             // The entry copies an item that is still whole at its path.
             fs_ops::Removal::Nothing => Err(MoveError::NothingMoved(stays_at_its_path(
                 path,
-                if kept_a_link {
-                    Stays::LinkKept
+                if kept_an_entry {
+                    Stays::EntryKept
                 } else {
                     Stays::Changed
                 },
             ))),
-            fs_ops::Removal::Part => {
-                // The entry holds what the copy wrote, and not the size
-                // of the whole item that the look counted.
-                if let Some(entry_dir) = destination.parent() {
-                    set_entry_size(entry_dir, record.copied_bytes());
-                }
-                Err(MoveError::PartStays(stays_at_its_path(
-                    path,
-                    if !record.is_whole() {
-                        Stays::TooMany
-                    } else if kept_a_link {
-                        Stays::LinkKept
-                    } else {
-                        Stays::Changed
-                    },
-                )))
-            }
+            fs_ops::Removal::Part => Err(MoveError::PartStays(stays_at_its_path(
+                path,
+                if !record.is_whole() {
+                    Stays::TooMany
+                } else if kept_an_entry {
+                    Stays::EntryKept
+                } else {
+                    Stays::Changed
+                },
+            ))),
         }
     }
 
@@ -1003,11 +996,12 @@ impl LocalTrash {
         }
     }
 
-    /// Removes every entry, and what a removal that stopped part way
-    /// left an hour ago or more. Returns how many entries were removed.
-    pub fn empty(&self) -> usize {
-        let removed = self
-            .list()
+    /// Removes the entries in `listed`, as [`Self::list`] gave them, and
+    /// what a removal that stopped part way left an hour ago or more. An
+    /// entry that came after the list stays: nobody saw it. Returns how
+    /// many entries were removed.
+    pub fn empty(&self, listed: &[TrashEntry]) -> usize {
+        let removed = listed
             .iter()
             .filter(|entry| self.remove_entry(&entry.id))
             .count();
@@ -1348,9 +1342,11 @@ pub(crate) enum Stays {
     /// ([`fs_ops::CopyRecord::MOST_ENTRIES`]): the rest goes in the
     /// next move.
     TooMany,
-    /// It holds a link that the trash cannot make (Windows with no
-    /// right to make links): the link stays at its path.
-    LinkKept,
+    /// It holds an entry that the trash could not make, which stays at
+    /// its path: a link (Windows with no right to make links), or a
+    /// name that folds to one the trash has from the same item. The
+    /// name goes in the next move.
+    EntryKept,
 }
 
 #[derive(Debug)]
@@ -1373,9 +1369,9 @@ impl std::fmt::Display for StaysAtItsPath {
                 self.path.display(),
                 fs_ops::CopyRecord::MOST_ENTRIES
             ),
-            Stays::LinkKept => write!(
+            Stays::EntryKept => write!(
                 formatter,
-                "{} stays at its path in part: a link in it cannot be made in the trash on another volume",
+                "{} stays at its path in part: a link or a name in it cannot be made in the trash on another volume",
                 self.path.display()
             ),
         }
@@ -1391,31 +1387,31 @@ fn stays_at_its_path(path: &Path, why: Stays) -> io::Error {
     })
 }
 
-/// Writes `size_bytes` into the metadata of the entry at `entry_dir`.
-/// The entry is still filled, so no reader sees the file while it is
-/// written.
-fn set_entry_size(entry_dir: &Path, size_bytes: u64) {
-    let Some(mut entry) = read_entry(entry_dir) else {
-        return;
-    };
-    entry.size_bytes = size_bytes;
-    let written = serde_json::to_vec_pretty(&entry)
-        .map_err(io::Error::other)
-        .and_then(|meta| {
-            fs::write(
-                entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
-                meta,
-            )
-        });
-    if let Err(error) = written {
-        crate::logging::debug(
-            "Could not write the size of a trash entry that holds a part of its item",
-            &[
-                ("entry", entry_dir.display().to_string()),
-                ("error", error.to_string()),
-            ],
-        );
+/// Writes `size_bytes` into the metadata of the entry at `entry_dir`,
+/// when it holds another size. The entry is still filled, so no reader
+/// sees the file while it is written. A write that fails leaves an entry
+/// that nothing lists, so the caller must not need the entry then.
+fn set_entry_size(entry_dir: &Path, size_bytes: u64) -> io::Result<()> {
+    let mut entry = read_entry(entry_dir).ok_or_else(|| {
+        io::Error::other(format!(
+            "the trash entry {} has no metadata",
+            entry_dir.display()
+        ))
+    })?;
+    if entry.size_bytes == size_bytes {
+        return Ok(());
     }
+    entry.size_bytes = size_bytes;
+    write_entry(entry_dir, &entry)
+}
+
+/// Writes the metadata file of the entry at `entry_dir`.
+fn write_entry(entry_dir: &Path, entry: &TrashEntry) -> io::Result<()> {
+    let meta = serde_json::to_vec_pretty(entry).map_err(io::Error::other)?;
+    fs::write(
+        entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
+        meta,
+    )
 }
 
 /// Whether the trash folder of a volume that refused a location,
@@ -1458,12 +1454,12 @@ fn copy_then_remove(
     destination: &Path,
     volume: &fs_ops::VolumeId,
     copy: impl FnOnce(&Path, &Path, &fs_ops::VolumeId) -> io::Result<fs_ops::CopyRecord>,
-    stays: impl FnOnce() -> Option<io::Error>,
+    stays: impl FnOnce(&fs_ops::CopyRecord) -> Option<io::Error>,
 ) -> Result<(fs_ops::Removal, fs_ops::CopyRecord), MoveError> {
     let record = copy(path, destination, volume).map_err(MoveError::NothingMoved)?;
-    if let Some(why) = record.kept_a_link() {
+    if let Some(why) = record.kept_an_entry() {
         crate::logging::info(
-            "A link in an item that goes to the trash on another volume cannot be made there; it stays at its path",
+            "A link or a name in an item that goes to the trash on another volume cannot be made there; it stays at its path",
             &[
                 ("path", path.display().to_string()),
                 ("error", why.to_string()),
@@ -1474,11 +1470,11 @@ fn copy_then_remove(
         if fs::symlink_metadata(destination).is_err() {
             return Err(MoveError::NothingMoved(stays_at_its_path(
                 path,
-                Stays::LinkKept,
+                Stays::EntryKept,
             )));
         }
     }
-    if let Some(reason) = stays() {
+    if let Some(reason) = stays(&record) {
         return Err(MoveError::NothingMoved(reason));
     }
     fs_ops::remove_as_copied(path, volume, &record)
@@ -1510,9 +1506,9 @@ fn copy_back(payload: &Path, names: [&Path; 2], id: &str) -> io::Result<PathBuf>
     let staging = staging_path(names[0], id);
     let landed = fs_ops::copy_on_volume(payload, &staging, &volume).and_then(|record| {
         // A restore puts the whole item back, or nothing of it.
-        if let Some(why) = record.kept_a_link() {
+        if let Some(why) = record.kept_an_entry() {
             return Err(io::Error::other(format!(
-                "trash entry {id} holds a link that cannot be made at its path ({why}); copy {} by hand",
+                "trash entry {id} holds a link or a name that cannot be made at its path ({why}); copy {} by hand",
                 payload.display()
             )));
         }
@@ -2434,7 +2430,7 @@ mod tests {
 
         let error = trash.restore(&id).expect_err("no lock");
         assert!(error.to_string().contains("cannot lock"), "{error}");
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert_eq!(trash.list().len(), 1);
         assert!(!file.exists(), "the item came back with no lock");
     }
@@ -2471,7 +2467,7 @@ mod tests {
 
         open_fails(Some(io::ErrorKind::PermissionDenied));
         assert_eq!(remove_days(&days()[..1]), (0, 0));
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert_eq!(trash.list().len(), 2);
 
         open_fails(Some(io::ErrorKind::StorageFull));
@@ -2484,7 +2480,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![late]
         );
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         open_fails(None);
         assert!(names_in(trash.root()).is_empty());
     }
@@ -2559,7 +2555,7 @@ mod tests {
             move |_| {
                 if emptied.get().is_none() {
                     fs::write(&saved, b"new").expect("a file saved in the restored folder");
-                    emptied.set(Some(trash.empty()));
+                    emptied.set(Some(trash.empty(&trash.list())));
                 }
             }
         });
@@ -2691,12 +2687,12 @@ mod tests {
         CLAIM_FAILS.with(|fails| fails.set(Some(io::ErrorKind::PermissionDenied)));
 
         let error = remove_entry_dir(&entry_dir).expect_err("the claim fails");
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         CLAIM_FAILS.with(|fails| fails.set(None));
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(trash.list().len(), 1);
         assert_eq!(fs::read(entry_dir.join("a.txt")).expect("the item"), b"a");
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(names_in(trash.root()).is_empty());
     }
 
@@ -2729,26 +2725,26 @@ mod tests {
         let (_, new) = claimed("new.txt", SystemTime::now());
         assert!(trash.list().is_empty());
         trash.purge_expired(SystemTime::now());
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(new.exists(), "a claim that can still run went");
         trash.purge_expired(SystemTime::now() + Duration::from_secs(2 * 3_600));
         assert!(!new.exists());
         let (_, old) = claimed("old.txt", two_hours_ago);
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(!old.exists());
 
         let (entry_dir, held) = claimed("held.txt", two_hours_ago);
         let hold = Hold::lock(&entry_dir, false).expect("lock").expect("free");
         trash.purge_expired(SystemTime::now());
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(held.exists(), "a claim whose entry is held went");
         drop(hold);
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(!held.exists());
 
         LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(Some(io::ErrorKind::Unsupported)));
         let (_, unlocked) = claimed("unlocked.txt", two_hours_ago);
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
         assert!(!unlocked.exists());
         assert!(names_in(trash.root()).is_empty());
@@ -2790,7 +2786,7 @@ mod tests {
                     }
                 });
                 trash.purge_expired(SystemTime::now());
-                assert_eq!(trash.empty(), 0);
+                assert_eq!(trash.empty(&trash.list()), 0);
                 let claimed = names_in(trash.root())
                     .into_iter()
                     .find(|name| name.contains(CLAIM_SUFFIX))
@@ -2859,7 +2855,7 @@ mod tests {
             let (trash, second, stopped) = (trash.clone(), second.clone(), stopped.clone());
             move |entry_dir| {
                 remove_a_stopped_claim(&stopped, entry_dir, stopped_at, SystemTime::now());
-                assert_eq!(trash.empty(), 0);
+                assert_eq!(trash.empty(&trash.list()), 0);
                 trash.purge_expired(SystemTime::now());
                 let claimed = names_in(trash.root())
                     .into_iter()
@@ -2958,7 +2954,7 @@ mod tests {
         assert!(trash.list().is_empty());
         let error = trash.restore("100-0000").expect_err("no entry");
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         trash.purge_expired(SystemTime::now() + Duration::from_secs(30 * 24 * 3_600));
         assert_eq!(
             fs::read(elsewhere.join("victim.txt")).expect("victim"),
@@ -3249,6 +3245,91 @@ mod tests {
         );
     }
 
+    /// The size of the entry is written while the item is still whole. A
+    /// write that fails then leaves the item at its path, and never an
+    /// entry that nothing lists with the one copy of what went.
+    #[test]
+    fn an_entry_whose_size_cannot_be_written_leaves_the_item_whole() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("album");
+        fs::create_dir_all(&folder).expect("folder");
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            fs::write(folder.join(name), b"12345").expect("file");
+        }
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        trash.copy_room = Some(2);
+        // The metadata of the entry is lost after the copy starts.
+        let hook = fs_ops::copy_hook::set(|destination| {
+            if let Some(entry_dir) = destination.parent() {
+                let _ =
+                    fs::remove_file(entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME));
+            }
+        });
+
+        trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect_err("the size cannot be written");
+        drop(hook);
+        let mut left = names_in(&folder);
+        left.sort();
+        assert_eq!(left, vec!["a.jpg", "b.jpg", "c.jpg"], "nothing went");
+        assert!(names_in(trash.root()).is_empty(), "no entry stays");
+    }
+
+    /// A folder of a volume that tells case apart holds two names that
+    /// the trash has one name for. The first one goes, the second one
+    /// stays and goes with the next discard, and each is in the trash
+    /// with its own content.
+    #[cfg(unix)]
+    #[test]
+    fn two_names_that_the_trash_folds_to_one_both_reach_the_trash() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("album");
+        fs::create_dir_all(&folder).expect("folder");
+        fs::write(folder.join("notes"), b"the second one").expect("file");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        let hook = fs_ops::copy_hook::set(|destination| {
+            if destination.ends_with("notes") {
+                fs::write(destination, b"the first one").expect("the first one");
+            }
+        });
+
+        let stays = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect_err("the second one stays");
+        drop(hook);
+        assert_eq!(why_it_stays(&stays), Some(Stays::EntryKept), "{stays}");
+        assert_eq!(
+            fs::read(folder.join("notes")).expect("stays"),
+            b"the second one"
+        );
+        trash
+            .discard(&folder, "cloud-delete", at(101), &|| true)
+            .expect("the rest goes");
+        assert!(!folder.exists());
+
+        // A restore that finds its name taken puts nothing back.
+        let id = trash.list()[0].id.clone();
+        let hook = fs_ops::copy_hook::set(|destination| {
+            if destination.ends_with("notes") {
+                fs::write(destination, b"in the way").expect("a file in the way");
+            }
+        });
+        let error = trash.restore(&id).expect_err("a part cannot be made");
+        drop(hook);
+        assert!(error.to_string().contains("by hand"), "{error}");
+        assert!(names_in(&root).is_empty(), "a part of it was put back");
+        assert_eq!(trash.restore(&id).expect("restored"), folder);
+        assert_eq!(
+            fs::read(folder.join("notes")).expect("back"),
+            b"the second one"
+        );
+    }
+
     /// A file that a program saves by a rename over it after the copy
     /// read it is another file: it stays at its path, the discard says
     /// so, and no entry describes it.
@@ -3507,7 +3588,7 @@ mod tests {
             trash.restore(&held).expect_err("held").kind(),
             io::ErrorKind::ResourceBusy
         );
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert_eq!(trash.purge_expired(later), 0);
         assert_eq!(
             remove_days(&days_in(&[trash.root().to_path_buf()], &volume, later)),
@@ -3517,7 +3598,7 @@ mod tests {
 
         lock.unlock().expect("the other process lets go");
         drop(lock);
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(names_in(trash.root()).is_empty(), "no lock file stays");
     }
 
@@ -3583,7 +3664,7 @@ mod tests {
         );
 
         fs::remove_file(trash.root().join(format!("{second}.lock"))).expect("an older entry");
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(names_in(trash.root()).is_empty());
 
         let left = trash.root().join("100000-0042.lock");
@@ -4217,7 +4298,7 @@ mod tests {
             &destination,
             &volume,
             fs_ops::copy_on_volume,
-            || None,
+            |_| None,
         );
         fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o755)).ok();
         if moved.is_ok() {
@@ -4374,7 +4455,7 @@ mod tests {
             .expect("discard again");
         assert_eq!(trash.purge_expired(at(5_000)), 1);
         assert_eq!(trash.list().len(), 1);
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(trash.list().is_empty());
     }
 

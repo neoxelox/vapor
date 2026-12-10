@@ -214,8 +214,9 @@ hash of it: `.vapor/volume-trash/<install>/` on a disk other than the
 one of `<vapor_dir>`, and `.vapor/cloud-trash/comparing/<install>/` in
 a cloud folder on a disk (`trash`, below). When you change `deviceId`,
 the folders of the old id stay where they are, and Vapor no longer
-lists or purges them. The output of `vapor config set deviceId` says
-so. Remove the folders by hand when you no longer need what they hold.
+lists or purges them. The output of `vapor config set deviceId` names
+them. A daemon that still runs uses them until it is restarted. Remove
+them by hand after the restart, when you no longer need what they hold.
 Two installs with one `deviceId` share the folders, so do not copy the
 value to another device.
 
@@ -433,9 +434,9 @@ empty` asks first, or takes `--yes`; entries older than
 folders: the ones of every profile under `<vapor_dir>`, and the ones
 of every profile of this install on the volume of each local folder in
 `vapor.json`, also for a profile that you disabled or removed. The
-trash of a removed profile on a volume that no local folder is on any
-more is not reached, and stays past `retentionDays`: remove that
-folder by hand. A download that finds the disk full takes
+trash on a volume that no local folder of `vapor.json` is on any more
+(you removed the profile, or moved its folder to another disk) is not
+reached, and stays past `retentionDays`: remove that folder by hand. A download that finds the disk full takes
 the oldest days of this trash on that disk first, only as many as make
 it fit, and the timeline says so. `useSystem: true` tries the system trash
 first (the Finder's Trash on macOS, the freedesktop trash on Linux) and

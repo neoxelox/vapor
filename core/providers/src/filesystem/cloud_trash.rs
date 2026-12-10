@@ -57,10 +57,33 @@ pub struct ListedCloudTrash {
     files: ReadFiles,
 }
 
-/// The files that a read of the trash found, each with its node on the
-/// volume where the host gives one. A file that took the path of one
-/// of them since is another node, and nothing acts on it.
-type ReadFiles = BTreeMap<PathBuf, Option<NodeId>>;
+/// The files that a read of the trash found, each with what the read
+/// saw of it. A file that took the path of one of them since is another
+/// file, and nothing acts on it.
+type ReadFiles = BTreeMap<PathBuf, SeenFile>;
+
+/// What a read of the trash saw of a file. The node alone does not name
+/// a file: ext4 gives the node of a removed file to the next one made.
+/// A new file at the path with the same node, size, and modification
+/// time is not told apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SeenFile {
+    /// `None` on a host that gives none (Windows): the size and the time
+    /// alone tell there.
+    node: Option<NodeId>,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+impl SeenFile {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            node: node_of_metadata(metadata),
+            size_bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
 
 impl ListedCloudTrash {
     /// The files in the trash of the cloud folder `root`.
@@ -162,29 +185,24 @@ pub fn purge_trash_of_stored(
 }
 
 /// The files in the day folder `day` of the trash that `edge` reads,
-/// each with its node. A file on a disk mounted in the trash is none
+/// each as it is now. A file on a disk mounted in the trash is none
 /// of them.
 fn files_of_day<'a>(
     edge: &'a TrashEdge,
     day: &str,
-) -> impl Iterator<Item = (PathBuf, Option<NodeId>)> + 'a {
+) -> impl Iterator<Item = (PathBuf, SeenFile)> + 'a {
     edge.files_under(&edge.trash().join(day))
         .into_iter()
-        .map(|file| {
-            let node = fs::symlink_metadata(&file)
-                .ok()
-                .and_then(|metadata| node_of_metadata(&metadata));
-            (file, node)
+        .filter_map(|file| {
+            let seen = SeenFile::of(&fs::symlink_metadata(&file).ok()?);
+            Some((file, seen))
         })
 }
 
-/// Whether `file` still names the file that a read found with `node`.
-/// A host that gives no node cannot tell, and takes the file at the
-/// path for it.
-fn is_the_file_read(file: &Path, node: Option<NodeId>) -> bool {
-    fs::symlink_metadata(file).is_ok_and(|metadata| {
-        metadata.is_file() && (node.is_none() || node_of_metadata(&metadata) == node)
-    })
+/// Whether `file` still names the file that a read found as `seen`.
+fn is_the_file_read(file: &Path, seen: SeenFile) -> bool {
+    fs::symlink_metadata(file)
+        .is_ok_and(|metadata| metadata.is_file() && SeenFile::of(&metadata) == seen)
 }
 
 /// The answer for a file `id` that the trash of the cloud folder `root`
@@ -251,7 +269,7 @@ fn restore(
     }
     if !seen
         .get(&file)
-        .is_some_and(|node| is_the_file_read(&file, *node))
+        .is_some_and(|seen| is_the_file_read(&file, *seen))
     {
         return Err(not_there());
     }
@@ -270,7 +288,7 @@ fn restore(
 /// folders of their days that hold nothing. Returns how many files
 /// went. A path that names another file than the read found (a new
 /// deletion of the same path, after a restore moved the file away) or
-/// no file keeps what is there. The look at the node and the removal
+/// no file keeps what is there. The look at the file and the removal
 /// are two calls: a file that takes the path between them, after a
 /// restore and a deletion that both ran since the look, still goes.
 /// A trash that is a link now removes nothing.
@@ -280,7 +298,7 @@ fn remove_files(edge: &TrashEdge, files: &ReadFiles) -> usize {
     }
     let removed = files
         .iter()
-        .filter(|(file, node)| is_the_file_read(file, **node) && fs::remove_file(file).is_ok())
+        .filter(|(file, seen)| is_the_file_read(file, **seen) && fs::remove_file(file).is_ok())
         .count();
     for day in days_of(edge.trash(), files.keys()) {
         edge.remove_empty_folders(&edge.trash().join(day));
@@ -643,7 +661,7 @@ mod tests {
     use crate::{Provider, ProviderErrorKind};
 
     struct Cloud {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
         provider: FilesystemProvider,
         root: PathBuf,
         /// The identity of the adopted root, which the provider took.
@@ -664,7 +682,7 @@ mod tests {
                 .take_cloud_root(&root.to_string_lossy(), Some(&identity))
                 .expect("taken");
             Self {
-                dir,
+                _dir: dir,
                 provider,
                 root,
                 identity,
@@ -892,7 +910,7 @@ mod tests {
         let cloud = Cloud::new();
         let file = cloud.discarded("2026-12-06/docs/a.txt", b"a");
         let nested = cloud.discarded("2026-12-06/docs/sub/b.txt", b"b");
-        let elsewhere = cloud.dir.path().join("elsewhere");
+        let elsewhere = cloud.root.with_file_name("elsewhere");
         fs::create_dir_all(&elsewhere).expect("elsewhere");
         std::os::unix::fs::symlink(&elsewhere, cloud.root.join("docs")).expect("link");
 
@@ -953,25 +971,57 @@ mod tests {
         assert!(late.is_file(), "a file that came after the list went");
     }
 
-    // Only a host that gives a node can tell two files at one path apart.
-    #[cfg(unix)]
+    /// A restore moved the file that the list read away, and a new
+    /// deletion of the same path put another file there.
     #[test]
     fn a_listed_trash_leaves_a_file_that_took_the_path_of_one_it_read() {
-        let cloud = Cloud::new();
-        let read = cloud.discarded("2026-12-06/docs/a.txt", b"a");
-        let trash = cloud.listed();
-        // A restore moved the file that the list read away, and a new
-        // deletion of the same path put another file there. Both files
-        // are there at once, so the new one is another node.
-        let new = cloud.discarded("2026-12-06/docs/new.txt", b"new");
-        fs::rename(&new, &read).expect("another file at the path");
+        type Replace = fn(&Cloud, &Path);
+        let another_file: &[(&str, Replace)] = &[
+            // Windows gives no node, and cannot tell these two apart.
+            #[cfg(unix)]
+            ("a file of the same size and time", |cloud, read| {
+                let new = cloud.discarded("2026-12-06/docs/new.txt", b"new");
+                let time = fs::metadata(read).and_then(|metadata| metadata.modified());
+                fs::File::options()
+                    .write(true)
+                    .open(&new)
+                    .and_then(|file| file.set_modified(time?))
+                    .expect("the same time");
+                fs::rename(new, read).expect("another file at the path");
+            }),
+            // ext4 gives the new file the node of the removed one.
+            ("a file made after the listed one went", |_, read| {
+                fs::remove_file(read).expect("the listed file goes");
+                fs::write(read, b"another").expect("a new file at the path");
+            }),
+            // The node stays on every host that gives one.
+            ("a file of another size with the node", |_, read| {
+                fs::write(read, b"another").expect("the same node");
+            }),
+            ("a file of another time with the node", |_, read| {
+                fs::File::options()
+                    .write(true)
+                    .open(read)
+                    .and_then(|file| {
+                        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
+                    })
+                    .expect("another time");
+            }),
+        ];
+        for (case, replace) in another_file {
+            let cloud = Cloud::new();
+            let read = cloud.discarded("2026-12-06/docs/a.txt", b"old");
+            let trash = cloud.listed();
+            replace(&cloud, &read);
+            let new = fs::read(&read).expect("the new file");
 
-        let error = trash
-            .restore("2026-12-06/docs/a.txt")
-            .expect_err("another file than the list read");
-        assert_eq!(error.kind, ProviderErrorKind::NotFound);
-        assert_eq!(trash.empty(), 0);
-        assert_eq!(fs::read(&read).expect("the new file stays"), b"new");
+            let error = trash
+                .restore("2026-12-06/docs/a.txt")
+                .expect_err("another file than the list read");
+            assert_eq!(error.kind, ProviderErrorKind::NotFound, "{case}");
+            assert_eq!(trash.empty(), 0, "{case}");
+            assert_eq!(fs::read(&read).expect("the new file stays"), new, "{case}");
+        }
     }
 
     #[test]

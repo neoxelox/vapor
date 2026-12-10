@@ -149,8 +149,10 @@ fn cloud_trashes(
 /// the one of `vapor.json`) in the trash on the volume of each local
 /// folder of `vapor.json`. These are the folders that the purge of the
 /// daemon reads, so a profile that is disabled or that left
-/// `vapor.json`, and a folder that a local folder left on its old
-/// volume, are in reach as much as the others.
+/// `vapor.json` is in reach as much as the others. The trash on a volume
+/// that no local folder of `vapor.json` is on any more is not. The
+/// folder of a profile of `vapor.json` at home can be a link, which the
+/// runtime of the profile follows, and so it is read here too.
 fn device_trashes(
     config: &VaporConfig,
     trash_root: &Path,
@@ -161,7 +163,16 @@ fn device_trashes(
         .iter()
         .filter_map(|profile| profile.scope.local_root.clone())
         .collect();
-    vapor_daemon::trash::profile_trash_folders(trash_root, &local_roots, device_id)
+    let mut folders =
+        vapor_daemon::trash::profile_trash_folders(trash_root, &local_roots, device_id);
+    for profile in &profiles {
+        let home = trash_root.join(&profile.id);
+        if home.is_dir() && !folders.iter().any(|(_, folder)| *folder == home) {
+            // At home before a volume, as the others are.
+            folders.insert(0, (profile.id.clone(), home));
+        }
+    }
+    folders
         .into_iter()
         .map(|(profile_id, folder)| {
             // A restore stays in the local folder that the profile has
@@ -291,8 +302,9 @@ pub struct EmptyPlace {
     pub location: Location,
     pub count: usize,
     pub size_bytes: u64,
-    /// The folders of the trash of this device that the place is.
-    trashes: Vec<LocalTrash>,
+    /// The folders of the trash of this device that the place is, each
+    /// with the entries that it held at the list.
+    trashes: Vec<(LocalTrash, Vec<TrashEntry>)>,
     cloud: Option<CloudTrashOf>,
 }
 
@@ -327,16 +339,20 @@ pub fn empty_places(
 ) -> Vec<EmptyPlace> {
     let mut places = Vec::new();
     if location != Some(Location::Cloud) {
-        let trashes: Vec<LocalTrash> = device_trashes(config, trash_root, device_id)
-            .into_iter()
-            .filter(|(profile_id, _)| profile.is_none_or(|profile| profile == profile_id))
-            .map(|(_, trash)| trash)
-            .collect();
-        let entries: Vec<TrashEntry> = trashes.iter().flat_map(LocalTrash::list).collect();
+        let trashes: Vec<(LocalTrash, Vec<TrashEntry>)> =
+            device_trashes(config, trash_root, device_id)
+                .into_iter()
+                .filter(|(profile_id, _)| profile.is_none_or(|profile| profile == profile_id))
+                .map(|(_, trash)| {
+                    let entries = trash.list();
+                    (trash, entries)
+                })
+                .collect();
+        let entries = || trashes.iter().flat_map(|(_, entries)| entries);
         places.push(EmptyPlace {
             location: Location::Device,
-            count: entries.len(),
-            size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
+            count: entries().count(),
+            size_bytes: entries().map(|entry| entry.size_bytes).sum(),
             trashes,
             cloud: None,
         });
@@ -357,14 +373,18 @@ pub fn empty_places(
     places
 }
 
-/// Removes everything in `places`, for good. The caller has the user's
-/// confirmation for each.
+/// Removes what `places` held at the list, for good. The caller has the
+/// user's confirmation for each.
 pub fn empty(places: Vec<EmptyPlace>) -> EmptyReport {
     let mut report = EmptyReport::default();
     for place in places {
         match &place.cloud {
             None => {
-                report.device += place.trashes.iter().map(LocalTrash::empty).sum::<usize>();
+                report.device += place
+                    .trashes
+                    .iter()
+                    .map(|(trash, entries)| trash.empty(entries))
+                    .sum::<usize>();
             }
             Some(cloud) => report.cloud += cloud.trash.empty(),
         }
@@ -697,6 +717,48 @@ mod tests {
         assert_eq!((report.removed, report.device, report.cloud), (1, 0, 1));
         assert_eq!(disks.list(None).len(), 1);
         assert_eq!(disks.list(Some(Location::Device)).len(), 1);
+    }
+
+    /// The folder of a profile in the trash of the runtime directory can
+    /// be a link to another disk: the runtime of the profile follows it,
+    /// and so does the CLI.
+    #[cfg(unix)]
+    #[test]
+    fn the_trash_of_a_profile_whose_folder_at_home_is_a_link_is_in_reach() {
+        let disks = DiskProfiles::new(&["disk"]);
+        let elsewhere = disks.temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::create_dir_all(&disks.trash_root).expect("trash");
+        std::os::unix::fs::symlink(&elsewhere, disks.trash_root.join("disk")).expect("link");
+        let id = disks.discarded_on_device("disk", b"linked");
+
+        let listed = disks.list(Some(Location::Device));
+        assert_eq!(listed.len(), 1);
+        let restored = disks.restore(&id, None).expect("restore");
+        assert_eq!(
+            (restored.profile_id.as_str(), restored.location),
+            ("disk", Location::Device)
+        );
+        assert!(restored.restored_to.is_file());
+    }
+
+    /// The question of an empty names what its list held. An item that
+    /// the daemon discards while the user reads the question stays.
+    #[test]
+    fn an_empty_of_this_device_removes_the_entries_of_its_list_only() {
+        let disks = DiskProfiles::new(&["disk"]);
+        let listed = disks.discarded_on_device("disk", b"listed");
+        let places = disks.empty_places();
+        assert_eq!((places.len(), places[0].count), (1, 1));
+        let late = disks.discarded_on_device("disk", b"late");
+        assert_ne!(listed, late);
+
+        assert_eq!(disks.empty(places).device, 1);
+        assert_eq!(
+            disks.list(Some(Location::Device)),
+            vec![(Location::Device, late)],
+            "the entry that came after the list stays"
+        );
     }
 
     /// An empty removes the files of its list only: a file that a

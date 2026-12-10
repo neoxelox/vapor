@@ -293,7 +293,7 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    there is a copy: an id of one run only would leave a folder that no
    later run reads. When the `deviceId` changes, the folder of the old
    id stays, and nothing lists or purges it; `vapor config set
-   deviceId` says so. A
+   deviceId` names it. A
    directory named `.vapor` is invisible to sync at any depth with
    everything under it (the path filter, the reconcile walk, and the
    filesystem provider's listings and feed all agree), so the volume
@@ -321,13 +321,16 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    runtime of it that still ends has ended. A profile that runs purges
    its own directory at home and on the volume of its local folder. Its
    directory on a volume that its local folder left is purged as the
-   one of a profile that does not run. The three commands read the same
-   directories as the purge (`profile_trash_folders`), so the daemon
+   one of a profile that does not run, while another local folder of
+   the configuration is on that volume. The three commands read the same
+   directories as the purge (`profile_trash_folders`), and the directory
+   at home of a profile of the configuration also when it is a link,
+   which the runtime follows, so the daemon
    purges nothing that `vapor trash list` does not show. The
    folders of other installs on that volume are never read. The trash
-   of a profile that left the configuration, on a volume that no
-   local folder of the configuration is on, is not reached and stays
-   past the retention. A download that finds its volume full takes the oldest
+   on a volume that no local folder of the configuration is on (the
+   profile left the configuration, or its local folder moved to another
+   disk) is not reached and stays past the retention. A download that finds its volume full takes the oldest
    days of the trash on that volume first (§Room on this device). An entry is written
    `meta.json` first, so a crash between the two steps leaves an entry
    with no payload, which the listing hides and the purge removes after
@@ -374,7 +377,10 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    it. A restore never replaces what is at
    the path: the item lands at its path only while the path is free,
    and next to it otherwise. `vapor trash empty` asks before it
-   removes anything, or takes `--yes`. `trash.enabled: false` unlinks.
+   removes anything, or takes `--yes`. It removes the entries of the
+   list that the question counts: an item that the daemon discards
+   while the user reads the question stays. `trash.enabled: false`
+   unlinks.
    What Vapor removes in the cloud goes to a trash too: Google Drive
    moves it to its own, and the filesystem provider moves it to the
    trash of the cloud folder (`.vapor/cloud-trash`, §Sync modes). The
@@ -418,8 +424,13 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    list the files of the trash first and act only on the listed
    files, so a file that comes later is not in the list. Right before
    a restore or an empty restores or removes a file, it checks that
-   the path still names the file that it read (the same node on the
-   volume, where the host gives one), and leaves another file there.
+   the path still names the file that it read, and leaves another file
+   there. A file is known by its node on the volume, its size, and its
+   modification time, as the list read them. The node alone does not
+   name a file: ext4 gives the node of a removed file to the next one
+   made. A new file at the path with the same node, size, and time is
+   not told apart. Windows gives no node, and there the size and the
+   time decide.
    A file on a disk mounted in the trash is neither listed, restored,
    nor removed: a walk of the trash never enters a disk. The command
    holds no lock of the daemon. A take of room or the purge that
@@ -1069,11 +1080,18 @@ takes as a copy is read through open folders
 never read. A copied file keeps its content, its mode, its time, and
 on macOS its extended attributes (Finder tags, where a download came
 from). A link is copied as a link with the same target text, inside a
-folder and as the whole item, and is never followed. A link that the
-trash cannot make (Windows, for a user with no right to make links)
-stays at its path, and the removal waits with no attempt spent. The
+folder and as the whole item, and is never followed. The copy makes
+each entry new and writes over nothing. An entry that the trash cannot
+make stays at its path, and the removal waits with no attempt spent: a
+link (Windows, for a user with no right to make links), and a name
+that is another name of the trash in other capitals (`Notes` and
+`notes`, from a volume that tells case apart to one that does not).
+The second of two such names goes with the next pass, to an entry of
+its own. The
 folder is looked at again before it is removed, and a
 disk that came meanwhile keeps the folder and removes the copy. The
+size of what the copy wrote goes into the entry before the removal
+starts, so a stop leaves the item whole or the entry complete. The
 removal after a copy takes only what the copy read
 (`fs_ops::remove_as_copied`): a file while it is the file that the
 copy read (the same node, size, modification time, and change time),
@@ -1081,7 +1099,9 @@ and a folder once it is empty. A file that a program saved, changed,
 or made in the folder during the copy stays at its path, with the
 folders on the way to it. The entry keeps what the copy read, with the
 size of that, the discard says that the path stays, and the work waits
-with no attempt spent, as for a file that a program writes. A file
+with no attempt spent, as for a file that a program writes. A file that
+goes away from the folder during the copy stops the copy, and the work
+waits the same way: the folder is still there. A file
 that changed after the planner judged it, and before the worker took
 it, waits the same way. The next plan sees what
 stays: in `two-way` a changed file wins over the deletion, and a
@@ -1800,7 +1820,7 @@ One object has one open record. A new deletion of the object replaces the record
 
 **The comparing area.** The filesystem provider takes the object of a compared deletion into an entry of its own in `.vapor/cloud-trash/comparing/<install>/<profile>/` of the cloud folder, never into a day of the trash. `<install>` is named after the device id of the install, as the folder of the install in the trash of a volume is. When the comparison ends, the object that the deletion compared moves into a day by a second rename, or goes with the trash off, and another version goes back to its name. So each compared deletion costs one more rename on the volume of the cloud folder. The folders that the entry needed go when they hold nothing. No reader of the trash looks in the comparing area: the list, a restore, and an empty of `vapor trash`, the purge (`trash.retentionDays`), and a take of room see a file only once its comparison ended, on every device and in every profile on that cloud folder. A provider makes its entries, and looks for the ones that a stop left, in the folder of its own install and profile only. A record comes from the state database of its profile, so it ends its entry in the folder of that profile under any install: the device id can change between two runs.
 
-A path in the comparing area is longer than the path of the object in the cloud folder, by about 66 bytes and the length of the profile id. A path in a day of the trash is 30 bytes longer. One call to the OS takes a path of 1 023 bytes at most on macOS and 4 095 on Linux, counted from `/`. A compared deletion whose longer path is past that limit removes nothing: the move fails, and the error names the path and says that the file name is too long. The engine tries again after the wait of each retry, with no end, and `vapor status` shows the path as blocked with that reason after five tries. The object stays in the cloud folder until it, or a folder above it, gets a shorter name.
+A path in the comparing area is longer than the path of the object in the cloud folder, by about 66 bytes and the length of the profile id. A path in a day of the trash is 30 bytes longer. One call to the OS takes a path of 1 023 bytes at most on macOS and 4 095 on Linux, counted from `/`. A compared deletion whose longer path is past that limit removes nothing: the move fails, and the error names the path and says that the file name is too long. The engine tries again after the wait of each retry, 15 minutes at most, and gives up after 10 000 tries (about 100 days). `vapor status` shows the path as blocked with that reason after five tries. The object stays in the cloud folder until it, or a folder above it, gets a shorter name.
 
 A stop between the take and the end leaves the object in the comparing area. At the next start of the same profile, its record ends it as above. An entry that no record names (the record never noted its place, the state database was set aside, or the profile was made again) goes back at the first changes poll of the run, on a worker: to its path with no replace, and next to it when the path is taken, as a restore names it (`notes~restored-2026-12-07.txt`). A folder whose name is a folder there goes into it, by the same rule for what it holds. It comes back with no op-id, and syncs as a file that is new in the cloud. One INFO line names each path. Keeping data wins: nothing tells what the deletion compared. A move that fails leaves the entry with one WARNING, and the next start tries again. An entry of a provider that still lives in the daemon (a runtime of the profile that still ends) is not of an earlier run: its deletion can still run, and a later start puts it back.
 

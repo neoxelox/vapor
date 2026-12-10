@@ -2530,10 +2530,15 @@ fn modified_at_ms(metadata: &fs::Metadata) -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Removes the folders of the trash that held `taken` and hold nothing
-/// now, up to the cloud root. A folder that holds something stays.
+/// Removes the folders of the trash that held `taken`, or were made to
+/// hold it, and hold nothing now, up to the cloud root. A folder that
+/// holds something stays. The folders nearest to `taken` can be missing:
+/// a path that is too long stops before they are made.
 fn remove_empty_trash_folders(root: &Path, taken: &Path) {
-    let mut folder = taken.parent();
+    let mut folder = taken
+        .ancestors()
+        .skip(1)
+        .find(|folder| fs::symlink_metadata(folder).is_ok());
     while let Some(current) = folder.filter(|folder| *folder != root && folder.starts_with(root)) {
         if fs::remove_dir(current).is_err() {
             return;

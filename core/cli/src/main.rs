@@ -701,8 +701,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     set_auto_launch_key(&path, &value)
                 }
                 ConfigAction::Set { key, value } => {
+                    let old_device_id = vapor_shared::device_id::persisted(&path);
                     config_cmd::set(&path, &key, &value).map_err(|e| e.to_string())?;
                     println!("{}", config_cmd::set_hint(&path, &key, &value));
+                    if let Some(hint) =
+                        config_cmd::old_device_id_hint(&key, old_device_id.as_deref(), &value)
+                    {
+                        println!("{hint}");
+                    }
                     Ok(ExitCode::SUCCESS)
                 }
             }

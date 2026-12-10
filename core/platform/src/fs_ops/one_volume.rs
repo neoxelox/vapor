@@ -148,6 +148,10 @@ impl TreeCopy<'_> {
         if found.st_dev != self.device {
             return Err(on_another_volume(shown));
         }
+        if !self.record.has_room() {
+            return Ok(());
+        }
+        let is_the_item = self.place.is_empty();
         match found.st_mode & libc::S_IFMT {
             libc::S_IFDIR => {
                 let inner = open_dir_at(folder, name)?;
@@ -155,12 +159,13 @@ impl TreeCopy<'_> {
                 if opened.st_dev != self.device {
                     return Err(on_another_volume(shown));
                 }
-                if !self.record.note(&Seen::folder(&self.place, &opened)) {
-                    return Ok(());
-                }
                 // Not `create_dir_all`: a folder of the destination that
                 // went away stops the copy, and is never made again.
-                std::fs::create_dir(destination)?;
+                let made = std::fs::create_dir(destination);
+                if self.record.place(made, destination, is_the_item)?.is_none() {
+                    return Ok(());
+                }
+                self.record.note(&Seen::folder(&self.place, &opened));
                 for child in names_in(&inner)? {
                     let child_name = OsStr::from_bytes(child.to_bytes());
                     let mark = enter(&mut self.place, &child);
@@ -186,10 +191,13 @@ impl TreeCopy<'_> {
                     // look. Not in the record: the removal leaves it.
                     return Ok(());
                 }
-                if !self.record.note(&Seen::entry(&self.place, &opened)) {
+                // Not `File::create`: it writes over the file of a name
+                // that folds to this one, and through a link.
+                let made = std::fs::File::create_new(destination);
+                let Some(mut target) = self.record.place(made, destination, is_the_item)? else {
                     return Ok(());
-                }
-                let mut target = std::fs::File::create(destination)?;
+                };
+                self.record.note(&Seen::entry(&self.place, &opened));
                 let copied = io::copy(&mut source, &mut target)?;
                 self.record.add_bytes(copied);
                 #[cfg(target_os = "macos")]
@@ -206,12 +214,12 @@ impl TreeCopy<'_> {
             // so the removal takes it only then, and only while it
             // stays as it is.
             libc::S_IFLNK => {
-                if self.record.has_room() {
-                    let made = read_link_at(folder, name).and_then(|target| {
-                        std::os::unix::fs::symlink(OsStr::from_bytes(&target), destination)
-                    });
-                    self.record
-                        .note_link(&Seen::entry(&self.place, &found), made);
+                let made = read_link_at(folder, name).and_then(|target| {
+                    std::os::unix::fs::symlink(OsStr::from_bytes(&target), destination)
+                });
+                match made {
+                    Ok(()) => self.record.note(&Seen::entry(&self.place, &found)),
+                    Err(error) => self.record.keep(destination, &error),
                 }
                 Ok(())
             }
