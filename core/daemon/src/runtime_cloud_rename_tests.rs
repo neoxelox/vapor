@@ -4388,6 +4388,14 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
     // folder at its time: the held work does not make it wait again.
     landed.release();
     tick_with_workers_until(&mut device, &waker, |device| device.has_row("docs/big.bin"));
+    // The feed reports the same capitals on a page that is newer than
+    // the listing of that walk.
+    let (renamed, now) = (device.local("Docs"), timestamp_ms(device.now_ms));
+    device
+        .running()
+        .runtime
+        .spelling_waits
+        .left_to_a_walk(&renamed, u64::MAX, now);
     let due = device
         .runtime()
         .spelling_waits
@@ -4402,6 +4410,7 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
         );
         names_in(&device.watch_root) == vec!["Docs"]
     });
+    assert_eq!(waits(&device), None, "the rename ends the wait");
 
     // The work that waited goes to the folder under its new name. The
     // saved file goes nowhere and never comes down, the removed file

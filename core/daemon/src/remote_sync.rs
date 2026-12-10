@@ -78,8 +78,9 @@ pub struct RemotePollReport {
     /// request joins the queue row of that walk, which ends with it.
     pub walk_under_way_again: Option<(PathBuf, bool)>,
     /// The folders that got other capitals in the cloud and whose rename
-    /// on this device this poll left to a walk, by their path on this
-    /// device, each with the order ticket of the landing of its page.
+    /// on this device this poll left to a walk, by their path under the
+    /// new capitals, each with the order ticket of the landing of its
+    /// page.
     /// The work under each waits from now, and not only from the walk
     /// that compares it.
     pub spellings_left_to_a_walk: Vec<(PathBuf, u64)>,
@@ -1492,7 +1493,7 @@ fn settle_move(
                 if only_the_capitals_changed(&from_local, &to_local) {
                     report
                         .spellings_left_to_a_walk
-                        .push((from_local.clone(), landed));
+                        .push((to_local.clone(), landed));
                 }
             } else {
                 logging::info(

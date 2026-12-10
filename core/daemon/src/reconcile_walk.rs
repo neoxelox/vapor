@@ -222,7 +222,8 @@ pub struct ReconcileWalker {
     /// that is still owed. Nothing under them was looked at.
     entries_left_out: Vec<PathBuf>,
     /// The changes of spelling that wait for work under the entry in
-    /// the folder that the walk compares now.
+    /// the folder that the walk compares now, each by the path under
+    /// the cloud's spelling.
     spelling_waits_here: Vec<(PathBuf, SystemTime)>,
     /// What the walk decided about the changes of spelling in each
     /// folder that it compared.
@@ -933,7 +934,7 @@ impl ReconcileWalker {
         pairs.remove(local_name);
         pairs.remove(remote_name);
         self.spelling_waits_here
-            .push((local_path.clone(), now + wait));
+            .push((cloud_spelled.clone(), now + wait));
         self.entries_left_out.extend([local_path, cloud_spelled]);
     }
 

@@ -817,38 +817,41 @@ copy of a file that nobody else touched. Four rules keep the order:
   spelling, and the walk waits in the same way for work under that
   spelling before it moves the rows.
 - While the rename of an entry to the cloud's spelling waits, new work
-  at or under the entry waits in the planner, and work that was
-  planned before waits at the upload gate. Neither asks the cloud
-  anything. A cloud that matches names exactly (Google Drive) has
-  nothing at the old path until the rename: a file saved with no
-  change would read as a file that the cloud deleted, and a file with
-  new content would make a second cloud folder. The hold begins when
-  the changes feed reports the new capitals and leaves the rename to a
-  walk, or at the end of the slice of a walk that compares the folder,
-  whichever comes first. Such a hold exists only on a volume that
-  folds names, so it holds the work under every spelling of the entry:
-  the watcher reports a path as the program named it. The wait ends
-  with a walk that renames the entry or finds no change of spelling,
-  or 5 minutes after the walk that decides the entry was due. A walk
-  ends only the waits of the entries that it compared, and only when
-  it asked for the listing of the folder after the newest report of
-  the change: an older listing can predate the change. It counts no try, and the status shows the work as pending with
-  its reason, never as blocked. Work that waits is not in work, so it
-  does not make the walk wait longer: the rename comes with the first
-  walk of the folder after the work that was in work ends. The cost:
-  while the rename waits, all other work under the folder waits too,
-  in every spelling and from both sides, for as long as the transfers
-  run that were in work when the cloud changed the capitals. Then it
-  lasts until the next walk of the folder, which is due at most as
-  long again and never more than 5 minutes later. A file that the user
-  moves into the folder in that time waits with the other work, and
-  the removal of its old place waits 5 minutes at most, as the other
-  half of a rename does. When the rename waits longer, the file leaves
-  the cloud for a short time, comes back as a new object, and its
-  history in the cloud starts again. The wait ends by itself, and
-  nothing is lost. The daemon keeps the entries that wait in memory:
-  after a start, the hold begins when the feed reports the change or
-  the scan reaches the folder.
+  at or under the entry waits in the planner, and an upload or a
+  deletion that was planned before waits at the upload gate. Work that
+  waits sends nothing to the cloud. A cloud that matches names exactly
+  (Google Drive) has nothing at the old path until the rename: a file
+  saved with no change would read as a file that the cloud deleted,
+  and a file with new content would make a second cloud folder. The
+  hold begins when the changes feed reports the new capitals and
+  leaves the rename to a walk, or at the end of the slice of a walk
+  that compares the folder, whichever comes first. Such a hold exists
+  only on a volume that folds names, so it holds the work under every
+  spelling of the entry: the watcher reports a path as the program
+  named it. The wait ends with a walk that renames the entry or finds
+  no change of spelling, or 5 minutes after the walk that decides the
+  entry was due. A walk ends only the waits of the entries that it
+  compared. A walk that renames the entry to the capitals of the
+  newest report ends the wait in each case. Any other walk ends it
+  only when it asked for the listing of the folder after that report:
+  an older listing can predate the change. The wait counts no try, and
+  the status shows the work as pending with its reason, never as
+  blocked. Work that waits is not in work, so it does not make the
+  walk wait longer: the rename comes with the first walk of the folder
+  after the work that was in work ends. The cost: while the rename
+  waits, all other work under the folder waits too, in every spelling
+  and from both sides, for as long as the transfers run that were in
+  work when the cloud changed the capitals. Then it lasts until the
+  next walk of the folder, which is due at most as long again and
+  never more than 5 minutes later. A file that the user moves into the
+  folder in that time waits with the other work, and the removal of
+  its old place waits 5 minutes at most, as the other half of a rename
+  does. When the rename waits longer, the file leaves the cloud for a
+  short time, comes back as a new object, and its history in the cloud
+  starts again. The wait ends by itself, and nothing is lost. The
+  daemon keeps the entries that wait in memory: after a start, the
+  hold begins when the feed reports the change or the scan reaches the
+  folder.
 
 The echo check itself has no rule for spellings: a write is an echo
 only when its own record names it.
