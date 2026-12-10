@@ -425,7 +425,7 @@ impl Agents {
                     now + Duration::from_secs(constants::provider::HTTP_PROXY_RECHECK_SECONDS);
                 let setting = self.host.setting();
                 if setting != state.setting {
-                    state.change_to(setting, now);
+                    state.change_to(setting);
                 }
             }
             state.script.settle_open(now);
@@ -456,6 +456,14 @@ impl Agents {
             if state.script.open.is_some()
                 || state.script.idle_until.is_some_and(|until| now < until)
             {
+                // The failure that began the pause can be one of a
+                // script that another setting has replaced.
+                if !state.script.failing {
+                    state.script.fail(
+                        "No proxy auto-configuration script runs yet, after one that gave no answer; requests go directly",
+                        &[],
+                    );
+                }
                 return None;
             }
             state.script.running = true;
@@ -563,10 +571,12 @@ impl Agents {
                             generation: run.generation,
                             until: pause,
                         });
-                        script.fail(
-                            "The proxy auto-configuration script gave no answer in time; requests go directly, and no script runs for an hour",
-                            &[("seconds", self.host.script_timeout.as_secs().to_string())],
-                        );
+                        if current {
+                            script.fail(
+                                "The proxy auto-configuration script gave no answer in time; requests go directly, and no script runs for an hour",
+                                &[("seconds", self.host.script_timeout.as_secs().to_string())],
+                            );
+                        }
                         None
                     }
                     Ran::Answered(ScriptAnswer::Failed(reason)) => {
@@ -733,7 +743,7 @@ impl Drop for Running<'_> {
 }
 
 impl State {
-    fn change_to(&mut self, setting: Setting, now: Instant) {
+    fn change_to(&mut self, setting: Setting) {
         self.proxied.clear();
         let script = &mut self.script;
         script.generation += 1;
@@ -754,12 +764,6 @@ impl State {
                     "Requests follow a proxy auto-configuration script",
                     &[("script", shown_source(&script_setting.source))],
                 );
-                if script.idle_until.is_some_and(|until| now < until) {
-                    script.fail(
-                        "No proxy auto-configuration script runs yet, after one that gave no answer; requests go directly",
-                        &[],
-                    );
-                }
             }
         }
         self.setting = setting;
@@ -832,16 +836,14 @@ impl ScriptState {
 
     /// Keeps the answer of the script for `host` until `until`.
     fn record(&mut self, host: &str, routes: &[ScriptRoute], until: Instant) {
-        let route = first_usable(routes);
         self.answers
-            .insert(host.to_string(), (route.clone(), until));
+            .insert(host.to_string(), (first_usable(routes), until));
         self.answered();
-        if route.is_none()
+        let names_only_other_kinds = !routes.is_empty()
             && routes
                 .iter()
-                .any(|route| matches!(route, ScriptRoute::Other(_)))
-            && !self.warned_of_kinds
-        {
+                .all(|route| matches!(route, ScriptRoute::Other(_)));
+        if names_only_other_kinds && !self.warned_of_kinds {
             self.warned_of_kinds = true;
             logging::warning(
                 "The proxy auto-configuration script names only kinds of proxy that are not supported; requests go directly",
@@ -1255,6 +1257,9 @@ mod tests {
         "function FindProxyForURL(url, host) { return \"PROXY proxy.example:3128\"; }";
 
     const RECHECK: u64 = constants::provider::HTTP_PROXY_RECHECK_SECONDS;
+
+    /// The line of a script that cannot run yet.
+    const NO_SCRIPT_YET: &str = "No proxy auto-configuration script runs yet, after one that gave no answer; requests go directly. ";
 
     fn route(address: &str, bypass: &[&str]) -> ProxyRoute {
         ProxyRoute::new(
@@ -1809,6 +1814,112 @@ mod tests {
         );
         assert!(agents.lock().script.failing);
         assert_eq!(runs.hosts(), ["www.googleapis.com"]);
+    }
+
+    /// Agents whose script names `then` as the next setting while its
+    /// first run goes on, as a device that joins another network does,
+    /// and gives no answer. `nas.local` goes around every script.
+    fn overtaken_by(then: HttpsProxy, clock: &TestClock) -> (Arc<Agents>, Arc<FixedProxySettings>) {
+        let running = Arc::new(OnceLock::<(Arc<Agents>, Arc<FixedProxySettings>)>::new());
+        let system = Arc::new(
+            FixedProxySettings::new(script(
+                ScriptSource::Text(PROXY_SCRIPT.to_string()),
+                &["nas.local"],
+            ))
+            .with_runner({
+                let (running, clock) = (running.clone(), clock.clone());
+                move |_, _| {
+                    let (agents, system) = running.get().expect("the agents");
+                    system.set(then.clone());
+                    clock.advance(RECHECK);
+                    // This request reads the setting again.
+                    agents.route_for("nas.local");
+                    None
+                }
+            }),
+        );
+        let agents = Arc::new(Agents::new(host_with(&system, clock)));
+        assert!(running.set((agents.clone(), system.clone())).is_ok());
+        (agents, system)
+    }
+
+    #[test]
+    fn a_run_that_a_fixed_proxy_overtook_starts_no_failure() {
+        let clock = TestClock::new();
+        let (agents, system) = overtaken_by(
+            HttpsProxy::Fixed(vapor_platform::SystemProxy {
+                host: "proxy.example".to_string(),
+                port: 3128,
+                bypass: Vec::new(),
+            }),
+            &clock,
+        );
+        let _ = crate::logging::seen::take_warnings();
+        agents.route_for("www.googleapis.com");
+        assert!(!agents.lock().script.failing);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            Some(route("proxy.example:3128", &[]))
+        );
+        assert_eq!(crate::logging::seen::take_warnings(), Vec::<String>::new());
+        // The script still runs in the system, so the pause holds when
+        // the device comes back to the network of the script.
+        system.set(script(ScriptSource::Text(PROXY_SCRIPT.to_string()), &[]));
+        clock.advance(RECHECK);
+        for _ in 0..2 {
+            assert_eq!(agents.route_for("www.googleapis.com"), None);
+        }
+        assert_eq!(crate::logging::seen::take_warnings(), [NO_SCRIPT_YET]);
+    }
+
+    #[test]
+    fn a_script_that_waits_for_the_run_of_another_one_is_one_warning() {
+        let clock = TestClock::new();
+        let (agents, _) = overtaken_by(
+            script(
+                ScriptSource::Text(PROXY_SCRIPT.replace("3128", "8080")),
+                &["nas.local"],
+            ),
+            &clock,
+        );
+        let _ = crate::logging::seen::take_warnings();
+        agents.route_for("www.googleapis.com");
+        for _ in 0..2 {
+            assert_eq!(agents.route_for("www.googleapis.com"), None);
+        }
+        assert_eq!(crate::logging::seen::take_warnings(), [NO_SCRIPT_YET]);
+    }
+
+    #[test]
+    fn only_an_answer_with_no_route_to_take_warns_of_the_kinds_of_proxy() {
+        let socks = || ScriptRoute::Other("kCFProxyTypeSOCKS".to_string());
+        let proxy = || ScriptRoute::Proxy {
+            host: "proxy.example".to_string(),
+            port: 3128,
+        };
+        for (routes, warnings) in [
+            (vec![socks(), ScriptRoute::Direct], 0),
+            (vec![ScriptRoute::Direct, socks()], 0),
+            (vec![socks(), proxy()], 0),
+            (vec![socks()], 1),
+        ] {
+            let system = Arc::new(
+                FixedProxySettings::new(script(ScriptSource::Text(PROXY_SCRIPT.to_string()), &[]))
+                    .with_runner({
+                        let answer = ScriptAnswer::Routes(routes.clone());
+                        move |_, _| Some(answer.clone())
+                    }),
+            );
+            let agents = Agents::new(host_with(&system, &TestClock::new()));
+            let _ = crate::logging::seen::take_warnings();
+            agents.route_for("www.googleapis.com");
+            agents.route_for("oauth2.googleapis.com");
+            assert_eq!(
+                crate::logging::seen::take_warnings().len(),
+                warnings,
+                "{routes:?}"
+            );
+        }
     }
 
     #[test]

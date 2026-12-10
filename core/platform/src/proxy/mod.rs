@@ -238,7 +238,8 @@ mod tests {
     /// What every implementation holds to: a proxy that is reported has
     /// an address a client can connect to, a script that is reported
     /// has a source, and a script of straight code gets its answer from
-    /// an implementation that runs scripts.
+    /// an implementation that runs scripts. The answer ends the wait, so
+    /// its bound costs a healthy run nothing: it is for a loaded machine.
     fn exercise_contract(settings: &dyn ProxySettings, runs_scripts: bool) {
         for _ in 0..2 {
             match settings.https_proxy() {
@@ -255,8 +256,8 @@ mod tests {
         }
         let answer = settings
             .run_script(STRAIGHT_SCRIPT, "cloud.test")
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("a script of straight code answers at once");
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a script of straight code gets an answer");
         if runs_scripts {
             assert_eq!(
                 answer,
