@@ -431,7 +431,9 @@ impl Bench {
     }
 
     /// On Google Drive, adds the rate-limited answers of the daemon that
-    /// runs, from its status, before it stops.
+    /// runs, from its status, before it stops. It reads nothing while a
+    /// case holds `drive`: a case that restarts the daemon must read the
+    /// count before the restart.
     fn read_rate_limited(&mut self) {
         if self.drive.is_none() || self.pid().is_none() {
             return;

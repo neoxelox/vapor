@@ -375,14 +375,17 @@ folder through the provider crate, as the e2e harness does.
   quota units, the rate-limited answers, and the requests by kind, of
   the daemon and of the driver. The console names the busiest minute
   of each. The last minute of a phase can be short.
-  - The daemon's figures come from the request counts of
-    `vapor status --json`, which the driver reads every 10 s: the
-    figure of a minute is exact to one read. A daemon that a crash
-    restarts counts from zero. What its old process sent after its
-    last read is lost, and the minute says `daemon_lower_bound`.
+  - The driver reads both counts every 10 s, so the figure of a minute
+    is exact to one read: what was sent between two reads is in the
+    minute of the later one. Nothing is read while the oracle checks a
+    phase, so all the requests of that check are in the last minute.
+  - The daemon's counts are the request counts of
+    `vapor status --json`. A daemon that a crash restarts counts from
+    zero. What its old process sent after its last read is lost, and
+    the minute says `daemon_lower_bound`.
   - The driver counts each request to Drive that it sends, as a
-    provider counts its own (`vapor_providers::gdrive::count_request`),
-    so its figure is exact. A refresh of the sign-in is not counted.
+    provider counts its own (`vapor_providers::gdrive::count_request`).
+    A refresh of the sign-in is not counted.
   - The units count every request sent, whatever its answer. A
     rate-limited answer is a request that Google refused for its rate
     limit or its quota, as the provider classes it. A request that

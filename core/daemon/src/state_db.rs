@@ -4322,14 +4322,11 @@ fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError>
     // (the daemon and a command at a first start) both read it first.
     // SQLite refuses the second one at once instead of waiting, since it
     // waits on a lock that the first one can never get. It tries again.
-    let mut tries = 0;
-    while let Err(error) = connection.execute_batch("PRAGMA journal_mode = WAL;") {
-        let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
-        if !busy || !wait_for_the_lock(tries) {
-            return Err(error.into());
-        }
-        tries += 1;
-    }
+    ask_until_not_busy(
+        || connection.execute_batch("PRAGMA journal_mode = WAL;"),
+        Instant::now,
+        || std::thread::sleep(LOCK_PAUSE),
+    )?;
     // `synchronous = NORMAL` is the documented durability point for WAL
     // mode: the database can never corrupt, and at most the final
     // transaction(s) before an OS crash / power loss are rolled back.
@@ -4347,6 +4344,9 @@ fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError>
 /// holds. A deadline, not a count of tries: a sleep of one millisecond
 /// lasts up to about 16 ms on Windows.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The pause between two tries for a lock.
+const LOCK_PAUSE: Duration = Duration::from_millis(1);
 
 thread_local! {
     /// When the wait for a lock on this thread began. SQLite calls the
@@ -4367,8 +4367,31 @@ fn wait_for_the_lock(tries: i32) -> bool {
     if !lock_wait_goes_on(tries, Instant::now()) {
         return false;
     }
-    std::thread::sleep(Duration::from_millis(1));
+    std::thread::sleep(LOCK_PAUSE);
     true
+}
+
+/// Runs a statement that SQLite can refuse as busy at once, again and
+/// again, until it is not busy or [`LOCK_WAIT`] has passed. The start is
+/// the one of this loop: a try can wait in the busy handler too, and
+/// each such wait has a start of its own.
+fn ask_until_not_busy(
+    mut statement: impl FnMut() -> rusqlite::Result<()>,
+    now: impl Fn() -> Instant,
+    pause: impl Fn(),
+) -> rusqlite::Result<()> {
+    let start = now();
+    loop {
+        match statement() {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && now().saturating_duration_since(start) < LOCK_WAIT =>
+            {
+                pause();
+            }
+            ended => return ended,
+        }
+    }
 }
 
 /// Whether the wait for a lock goes on at `now`. Try 0 starts a wait.
@@ -6889,6 +6912,47 @@ mod tests {
         assert!(lock_wait_goes_on(0, clock.now()));
         clock.advance(LOCK_WAIT - Duration::from_millis(1));
         assert!(lock_wait_goes_on(1, clock.now()));
+    }
+
+    #[test]
+    fn the_tries_of_a_busy_statement_end_at_their_own_deadline() {
+        use crate::clock::{Clock, ManualClock};
+        let busy = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )
+        };
+        let clock = ManualClock::at_now();
+        let tries = std::cell::Cell::new(0);
+        let ended = ask_until_not_busy(
+            || {
+                tries.set(tries.get() + 1);
+                assert!(tries.get() < 100, "the tries go on past the deadline");
+                // Each try waits in the busy handler first, which starts
+                // a wait of its own.
+                assert!(lock_wait_goes_on(0, clock.now()));
+                Err(busy())
+            },
+            || clock.now(),
+            || clock.advance(LOCK_WAIT / 5),
+        );
+        assert_eq!(
+            ended.expect_err("still busy").sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(tries.get(), 6, "at 0, 1, 2, 3, 4, and 5 seconds");
+        // A statement that is free again ends the tries with its answer.
+        tries.set(0);
+        ask_until_not_busy(
+            || {
+                tries.set(tries.get() + 1);
+                if tries.get() < 3 { Err(busy()) } else { Ok(()) }
+            },
+            || clock.now(),
+            || clock.advance(LOCK_PAUSE),
+        )
+        .expect("free at the third try");
     }
 
     #[test]

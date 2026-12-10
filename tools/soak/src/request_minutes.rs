@@ -3,9 +3,12 @@
 //! and of the driver.
 //!
 //! The daemon's counts come from `vapor status --json`, read every
-//! [`READ_EVERY`]: the figure of a minute is exact to one read. The
-//! driver counts its own requests as they go, so its figure is exact.
-//! Only the driver's figure decides the violation.
+//! [`READ_EVERY`]. The driver counts its own requests as they go, and
+//! the same reads put them in a minute. So the figure of a minute is
+//! exact to one read on both sides: what was sent between two reads is
+//! in the minute of the later one, and all that the check at the end of
+//! a phase sends is in the last minute. Only the driver's figure decides
+//! the violation.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
