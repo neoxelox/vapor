@@ -33,11 +33,12 @@ are provider-neutral unless a section says otherwise.
   under the id that the first profile gets (`default`) and the
   provider. It stays when the user stops before the folders: the next
   run goes on at the folders, `vapor auth status` lists it as waiting
-  for its profile, and `vapor auth logout` removes it. When the profile
-  is then written for another provider, the sign-in of the first one is
-  removed. The look of `vapor init` uses the sign-in of that run from
-  memory and reads no secret store: on a build with no Developer ID the
-  keychain gives the stored item to `vapord` only.
+  for its profile, and `vapor auth logout` removes it. When `vapor init`
+  or `vapor profiles add` then writes the profile for another provider,
+  the sign-in of the first one is removed. The look of `vapor init` uses
+  the sign-in of that run from memory and reads no secret store: on a
+  build with no Developer ID the keychain gives the stored item to
+  `vapord` only.
 - No backend takes part. PKCE and the loopback redirect protect the
   code exchange, and the app talks to Google directly.
 - Requested scope is `https://www.googleapis.com/auth/drive` (full

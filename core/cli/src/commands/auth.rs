@@ -405,24 +405,31 @@ pub fn signed_in(store: &dyn SecretStore, account: &Account) -> Result<bool, Aut
 
 /// Removes the sign-ins a profile id holds for every provider but
 /// `keep`: what a sign-in made before the profile existed leaves behind
-/// when the profile is then written for another provider.
+/// when the profile is then written for another provider. The profile is
+/// written by then, so a store that does not answer fails nothing: the
+/// caller gets the line to show.
 pub fn forget_other_providers(
     store: &dyn SecretStore,
     profile_id: &str,
     keep: &str,
-) -> Result<(), AuthError> {
-    let stored = stored_names(store)?;
-    for provider in constants::provider::ALL {
-        let name = key(profile_id, provider);
-        if *provider == keep || !stored.contains(&name) {
-            continue;
+) -> Option<String> {
+    let forget = || -> Result<(), SecretStoreError> {
+        let stored = store.list()?;
+        for provider in constants::provider::ALL {
+            let name = key(profile_id, provider);
+            if *provider == keep || !stored.contains(&name) {
+                continue;
+            }
+            match store.delete(&name) {
+                Ok(()) | Err(SecretStoreError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
-        match store.delete(&name) {
-            Ok(()) | Err(SecretStoreError::NotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
+        Ok(())
+    };
+    forget().err().map(|error| {
+        format!("A sign-in to another provider can be left in the secret store: {error}")
+    })
 }
 
 /// The names the store holds. The store answers this from the items'
@@ -468,6 +475,10 @@ pub struct AuthStatusReport {
     /// The sign-ins that are for no profile yet. An onboarding that
     /// stopped after its sign-in goes on from here.
     pub pending: Vec<Account>,
+    /// Why this host keeps no sign-in, when it has no secret store. No
+    /// sign-in can be made here until that is fixed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// The sign-in state of `profile`, or of every profile when `None`.
@@ -511,6 +522,7 @@ pub fn status_from(
     Ok(AuthStatusReport {
         profiles: entries,
         pending,
+        problem: None,
     })
 }
 
@@ -1303,7 +1315,10 @@ pub(super) mod tests {
         for provider in constants::provider::ALL {
             signed_in_as(&store, &account("default", provider), "ya29.test");
         }
-        forget_other_providers(&store, "default", constants::provider::GDRIVE).expect("forget");
+        assert_eq!(
+            forget_other_providers(&store, "default", constants::provider::GDRIVE),
+            None
+        );
         let kept = |provider| signed_in(&store, &account("default", provider)).expect("store");
         assert!(kept(constants::provider::GDRIVE));
         assert!(!kept(constants::provider::FILESYSTEM));
@@ -1324,20 +1339,25 @@ pub(super) mod tests {
 
     #[test]
     fn status_json_shape_is_locked() {
-        let report = AuthStatusReport {
+        let mut report = AuthStatusReport {
             profiles: vec![AuthStatusEntry {
                 profile_id: "work".into(),
                 provider: "gdrive".into(),
                 state: constants::auth::STATE_SIGNED_IN,
             }],
             pending: vec![account("photos", "gdrive")],
+            problem: None,
         };
+        let fields = concat!(
+            r#""profiles":[{"profileId":"work","provider":"gdrive","state":"signed-in"}],"#,
+            r#""pending":[{"profileId":"photos","provider":"gdrive"}]"#
+        );
+        let shape = |report: &AuthStatusReport| serde_json::to_string(report).expect("serialize");
+        assert_eq!(shape(&report), format!("{{{fields}}}"));
+        report.problem = Some("this host keeps no sign-in".into());
         assert_eq!(
-            serde_json::to_string(&report).expect("serialize"),
-            concat!(
-                r#"{"profiles":[{"profileId":"work","provider":"gdrive","state":"signed-in"}],"#,
-                r#""pending":[{"profileId":"photos","provider":"gdrive"}]}"#
-            )
+            shape(&report),
+            format!(r#"{{{fields},"problem":"this host keeps no sign-in"}}"#)
         );
     }
 

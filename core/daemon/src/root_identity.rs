@@ -1041,7 +1041,13 @@ pub fn settle_local_look(
         _ => false,
     };
     match (recorded, look) {
-        (_, LocalRootLook::CannotMake(error)) => {
+        // The folder of a first contact: making it is the work of Vapor,
+        // and the next check tries again. The profile lost no folder, so
+        // nothing is asked.
+        (None, LocalRootLook::CannotMake(error)) => {
+            Ok(RootStatus::Unreachable(cannot_make_reason(root, &error)))
+        }
+        (Some(_), LocalRootLook::CannotMake(error)) => {
             crate::logging::error(
                 "Failed to create missing local root",
                 &[("path", root.display().to_string()), ("error", error)],
@@ -1917,6 +1923,52 @@ mod tests {
         assert!(
             matches!(status, RootStatus::Unreachable(ref reason) if reason.contains("cannot read")),
             "{status:?}"
+        );
+    }
+
+    /// A refusal is more than a permission: a disk that gives an I/O
+    /// error, a loop of links above the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_fails_for_another_cause_is_no_folder_that_is_gone() {
+        let temp = TempDir::new().expect("temp");
+        let around = temp.path().join("around");
+        std::os::unix::fs::symlink(&around, &around).expect("a link to itself");
+        let root = around.join("Vapor");
+        assert!(
+            matches!(
+                local_root_folder(&root),
+                LocalRootFolder::Refused(reason)
+                    if reason.contains(&format!("cannot read {}", root.display()))
+                        && !reason.contains("permission denied")
+            ),
+            "{:?}",
+            local_root_folder(&root)
+        );
+    }
+
+    /// The folder of a first contact that the system refuses between
+    /// the start and the first look: the profile lost nothing, so
+    /// nothing is asked.
+    #[test]
+    fn a_first_contact_that_cannot_make_its_folder_is_not_a_missing_root() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("Vapor");
+        let refused = || LocalRootLook::CannotMake("permission denied".to_string());
+        let first = settle_local_look(&mut state_db, &root, refused(), at(1)).expect("settle");
+        assert!(
+            matches!(&first, RootStatus::Unreachable(reason)
+                if reason.contains("cannot make the local root")
+                    && reason.contains("permission denied")),
+            "{first:?}"
+        );
+
+        record_identity(&mut state_db, RootSide::Local, "adopted", at(2)).expect("record");
+        assert_eq!(
+            settle_local_look(&mut state_db, &root, refused(), at(3)).expect("settle"),
+            RootStatus::Missing,
+            "the folder that the profile had is gone"
         );
     }
 

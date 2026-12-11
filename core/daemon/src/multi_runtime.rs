@@ -3415,7 +3415,7 @@ fn start_deduplicated_watchers(
     // watcher failure suspends only the affected profiles, never the whole
     // daemon.
     let mut suspend: Vec<(String, String)> = Vec::new();
-    for slot in slots.iter() {
+    for slot in slots.iter_mut() {
         if slot.failed.is_some() {
             continue;
         }
@@ -3436,11 +3436,19 @@ fn start_deduplicated_watchers(
         }
         let canonical = match normalize_watch_root(root) {
             Ok(canonical) => canonical,
+            // The folder went, or the system does not show it, since the
+            // last root check. The next check tells which, and the
+            // profile goes on when it is back.
             Err(error) => {
-                suspend.push((
-                    slot.profile.id.clone(),
-                    format!("watch root unavailable: {error:?}"),
-                ));
+                logging::info(
+                    "No filesystem watcher can start on the local root now; the next root check says why",
+                    &[
+                        ("profile_id", slot.profile.id.clone()),
+                        ("error", error.to_string()),
+                    ],
+                );
+                slot.runtime
+                    .doubt_the_local_root(format!("cannot watch the local root: {error}"));
                 continue;
             }
         };
@@ -3981,6 +3989,10 @@ mod tests {
                         multi.tick_all(clock.now_system());
                     }
                 };
+                // A second name of the file, out of the refused folder:
+                // a change through it is one that no event tells.
+                let second_name = temp.path().join("second-name.txt");
+                std::fs::hard_link(local_root.join("kept.txt"), &second_name).expect("link");
                 let mut multi = if refused_at_start {
                     if !refuse_looks_in(&home) {
                         return;
@@ -4000,6 +4012,7 @@ mod tests {
                     multi
                 };
                 check(&mut multi);
+                std::fs::write(&second_name, b"changed while refused").expect("change");
 
                 let status = run_status(&mut multi);
                 let asked = questions();
@@ -4018,9 +4031,25 @@ mod tests {
                     "{case}: the folder is not known to be missing"
                 );
 
-                // It can be read again: the profile syncs, and nothing
-                // was taken for a deletion.
+                // It can be read again: the profile syncs, with what
+                // changed in the meantime, and nothing was taken for a
+                // deletion.
                 check(&mut multi);
+                let settled = || {
+                    let text = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+                    let wanted = match sync_mode {
+                        SyncMode::PullOnly => "kept",
+                        _ => "changed while refused",
+                    };
+                    text(&cloud_file) == wanted && text(&local_root.join("kept.txt")) == wanted
+                };
+                for _ in 0..30 {
+                    if settled() {
+                        break;
+                    }
+                    check(&mut multi);
+                }
+                assert!(settled(), "{case}: the change has to sync");
                 let status = run_status(&mut multi);
                 assert_eq!(status.run_state, RunState::Running, "{case}: {status:?}");
                 assert_eq!(multi.failed_profile_count(), 0, "{case}");
@@ -7548,6 +7577,43 @@ mod tests {
             fixture.multi.failed_profile_count(),
             0,
             "the profile keeps its runtime and its wait"
+        );
+    }
+
+    /// The watchers start again for a change of another profile, and one
+    /// root went or is refused since the last root check.
+    #[test]
+    fn a_root_that_no_check_saw_go_before_the_watchers_start_again_suspends_nothing() {
+        let mut fixture = MultiFixture::new(&[("only", SyncMode::TwoWay, false)]);
+        fixture.tick(6_000);
+        let local = fixture.local_roots["only"].clone();
+        let parked = local.with_file_name("parked");
+        std::fs::rename(&local, &parked).expect("the drive is unplugged");
+        let waker = fixture.multi.tick_waker.clone();
+        let watchers = start_deduplicated_watchers(&mut fixture.multi.slots, &waker);
+        assert!(watchers.is_empty(), "there is no folder to watch");
+        assert_eq!(fixture.multi.failed_profile_count(), 0);
+        let runtime = fixture.multi.runtime_for("only").expect("runtime");
+        assert!(runtime.waits_for_its_local_root());
+        assert!(
+            runtime.app().snapshot().reason.contains("cannot watch"),
+            "{:?}",
+            runtime.app().snapshot()
+        );
+
+        // Back before a check saw it go, and with a file that no
+        // watcher reported.
+        std::fs::rename(&parked, &local).expect("the drive is back");
+        std::fs::write(local.join("unseen.txt"), b"unseen").expect("write");
+        fixture.tick(16_000);
+        fixture.tick(16_000);
+        let runtime = fixture.multi.runtime_for("only").expect("runtime");
+        assert!(!runtime.waits_for_its_local_root());
+        assert_eq!(runtime.app().snapshot().run_state, RunState::Running);
+        fixture.converge(16);
+        assert_eq!(
+            std::fs::read(fixture.cloud_roots["only"].join("unseen.txt")).expect("uploaded"),
+            b"unseen"
         );
     }
 

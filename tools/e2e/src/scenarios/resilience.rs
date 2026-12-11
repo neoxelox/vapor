@@ -161,7 +161,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S218",
             name: "adopted-local-root-refused",
-            proves: "an adopted local folder that the system does not show, under a running daemon and at a start, holds the profile with no question: the status names the folder and the cause and never says that it is missing, no file is deleted on either side, and the profile syncs again with no restart when the permission is back",
+            proves: "an adopted local folder that the system does not show, under a running daemon and at a start, holds the profile with no question: the status names the folder and the cause and never says that it is missing, no file is deleted on either side, and when the permission is back the profile syncs with no restart what changed on each side in the meantime",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: adopted_local_root_refused,
@@ -1512,26 +1512,53 @@ fn adopted_local_root_refused(ctx: &mut Ctx) -> Result<(), Failure> {
         Ok(())
     };
 
+    // One line for each hold, whatever the number of looks.
+    let hold_lines = || -> Result<usize, Failure> {
+        Ok(fs::read_to_string(home.daemon_log())?
+            .lines()
+            .filter(|line| line.contains(HOLD_LINE))
+            .count())
+    };
+
+    // Both sides change while the system refuses the folder. The local
+    // file changes through a second name, so no event tells of it.
+    let second_name = ctx.sandbox.root.join("second-name.txt");
+    fs::hard_link(home.local.join("kept.txt"), &second_name)?;
     set_mode(&above, 0o000)?;
     write_file(&home.cloud.join("meanwhile.txt"), "meanwhile\n")?;
+    fs::write(&second_name, "kept and changed\n")?;
     holds_with_its_cause("while the daemon runs")?;
+    let lines = hold_lines()?;
+    ensure!(
+        lines == 1,
+        "while the daemon runs: {lines} lines for a hold"
+    );
+    set_mode(&above, 0o755)?;
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    ctx.wait_exists(&home.local.join("meanwhile.txt"), CONVERGE_TIMEOUT)?;
+    wait::wait_until(
+        CONVERGE_TIMEOUT,
+        "the cloud copy to have the change that was made during the hold",
+        || {
+            fs::read_to_string(home.cloud.join("kept.txt"))
+                .is_ok_and(|text| text == "kept and changed\n")
+        },
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    set_mode(&above, 0o000)?;
     ctx.stop_daemon(running)?;
+    write_file(&home.cloud.join("later.txt"), "later\n")?;
+    let before = hold_lines()?;
     // The daemon comes up serving status with the profile on hold, so
     // Running is not what to wait for here.
     ctx.start_daemon_in(&home, DaemonKind::CliRun, false)?;
     holds_with_its_cause("at a start")?;
-    let lines = fs::read_to_string(home.daemon_log())?
-        .lines()
-        .filter(|line| line.contains(HOLD_LINE))
-        .count();
-    ensure!(
-        lines == 1,
-        "the hold gets one line in the log, whatever the number of looks: {lines}"
-    );
-
+    let lines = hold_lines()? - before;
+    ensure!(lines == 1, "at a start: {lines} lines for a hold");
     set_mode(&above, 0o755)?;
     cli.wait_run_state("running", Duration::from_secs(60))?;
-    ctx.wait_exists(&home.local.join("meanwhile.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.local.join("later.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(
         home.local.join("kept.txt").is_file() && home.cloud.join("kept.txt").is_file(),

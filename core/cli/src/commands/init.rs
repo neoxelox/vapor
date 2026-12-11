@@ -359,10 +359,13 @@ fn first_profile(
     // look into the account. The profile does not exist yet: the
     // sign-in is stored under the id the first profile gets.
     let id = constants::profile::DEFAULT_PROFILE_ID;
-    let provider = match (&request.provider, prompter.as_deref_mut()) {
-        (Some(provider), _) => provider.clone(),
-        (None, Some(prompter)) => match signed_in_before(config_path, secrets, id) {
-            Some(provider) => {
+    let provider = match &request.provider {
+        Some(provider) => provider.clone(),
+        None => match (
+            signed_in_before(config_path, secrets, id),
+            prompter.as_deref_mut(),
+        ) {
+            (Some(provider), _) => {
                 host.note(&format!(
                     "You are signed in to {}. Vapor goes on with the folders. For another \
                      provider: vapor init --provider <provider>",
@@ -370,9 +373,9 @@ fn first_profile(
                 ));
                 provider
             }
-            None => profiles::ask_provider(prompter)?,
+            (None, Some(prompter)) => profiles::ask_provider(prompter)?,
+            (None, None) => constants::provider::DEFAULT.to_string(),
         },
-        (None, None) => constants::provider::DEFAULT.to_string(),
     };
     let account = Account {
         profile_id: id.to_string(),
@@ -452,16 +455,12 @@ fn first_profile(
         }
     }
     let outcome = profiles::add(config_path, storage, &add, None, now)?;
-    // The profile is written, so a store that does not answer stops
-    // nothing here.
-    if let Err(error) = auth::forget_other_providers(
+    if let Some(left) = auth::forget_other_providers(
         secrets.store,
         &outcome.profile.id,
         &outcome.profile.provider,
     ) {
-        host.note(&format!(
-            "A sign-in to another provider can be left in the secret store: {error}"
-        ));
+        host.note(&left);
     }
     Ok(FirstProfile::Written(Written {
         sign_in,
@@ -526,10 +525,24 @@ fn confirm_mirrors(
         if !mirror.waits(storage) {
             continue;
         }
-        if let Some(prompter) = prompter.as_deref_mut()
-            && settle_mirror(config_path, &load, storage, &mirror, prompter, host, now)?
-        {
-            continue;
+        let settled = match prompter.as_deref_mut() {
+            Some(prompter) => {
+                settle_mirror(config_path, &load, storage, &mirror, prompter, host, now)
+            }
+            None => Ok(false),
+        };
+        match settled {
+            Ok(true) => continue,
+            Ok(false) => {}
+            // The input ended. The profile is written, so the run goes
+            // on as one with no terminal does.
+            Err(InitError::Io(error)) => {
+                prompter = None;
+                host.note(&format!(
+                    "No answer came ({error}). The question stays open: vapor decisions list"
+                ));
+            }
+            Err(error) => return Err(error),
         }
         match mirror.ask(&load, storage, now) {
             // Answered on another surface since the look.
@@ -1381,15 +1394,30 @@ mod tests {
         );
     }
 
+    /// A run with no terminal and no provider takes the one that the
+    /// user signed in to, and says so. Another provider has to be named.
     #[test]
     fn a_profile_for_another_provider_drops_the_sign_in_made_before_it() {
-        let install = Install::fresh();
-        install.sign_in_before();
-        let mut host = Scripted::default();
-        install
-            .run(&install.flags(), None, &mut host)
-            .expect("init with the filesystem provider");
-        assert!(!install.holds_a_sign_in());
+        for (named, provider) in [(None, "gdrive"), (Some("filesystem"), "filesystem")] {
+            let install = Install::fresh();
+            install.sign_in_before();
+            let mut host = Scripted::default();
+            let request = InitRequest {
+                provider: named.map(str::to_string),
+                ..install.flags()
+            };
+            let report = install.run(&request, None, &mut host).expect("init");
+            assert_eq!(report.profiles[0].provider, provider);
+            assert_eq!(install.holds_a_sign_in(), provider == "gdrive");
+            assert_eq!(
+                host.notes
+                    .iter()
+                    .any(|note| note.starts_with("You are signed in to Google Drive.")),
+                named.is_none(),
+                "{:?}",
+                host.notes
+            );
+        }
     }
 
     #[test]
@@ -1450,6 +1478,40 @@ mod tests {
             }
             let acknowledged = state_db.state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY);
             assert_eq!(acknowledged.expect("read"), None, "{after:?}");
+        }
+    }
+
+    /// The user said yes to the start, so the rest of the start happens
+    /// although the terminal goes away before the one-way question has
+    /// an answer.
+    #[test]
+    fn an_input_that_ends_after_the_start_leaves_the_question_and_starts_the_service() {
+        for after in [&[LEAVES][..], &["no", LEAVES][..]] {
+            let install = Install::fresh();
+            let mut host = Scripted::default();
+            let mut answers = Answers::new(&["", "push-only", "yes", "yes"]);
+            answers.answers.extend(after);
+            let report = install
+                .run(&install.flags(), Some(&mut answers), &mut host)
+                .expect("init");
+            assert_eq!(
+                states(&report),
+                [
+                    ("profile", "waits"),
+                    ("sign-in", "not-needed"),
+                    ("service", "done")
+                ],
+                "{after:?}"
+            );
+            assert_eq!(report.profiles[0].sync_mode, "push-only", "{after:?}");
+            assert!(report.question.is_some(), "{after:?}");
+            assert!(
+                host.notes
+                    .iter()
+                    .any(|note| note.contains("No answer came")),
+                "{after:?}: {:?}",
+                host.notes
+            );
         }
     }
 

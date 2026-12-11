@@ -1184,6 +1184,14 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 std::time::SystemTime::now(),
             )
             .map_err(|e| e.to_string())?;
+            let (store, _) = auth_cmd::build_native_store();
+            if let Some(left) = auth_cmd::forget_other_providers(
+                store.as_ref(),
+                &outcome.profile.id,
+                &outcome.profile.provider,
+            ) {
+                eprintln!("vapor: note: {left}");
+            }
             if json {
                 print_json(serde_json::to_value(&outcome).map_err(|e| e.to_string())?)?;
             } else {
@@ -1818,15 +1826,16 @@ fn run_auth(
             })
         }
         AuthAction::Status { profile, json } => {
-            let report = auth_cmd::status_from(store.as_ref(), config, profile.as_deref())?;
-            if let Some(reason) = no_store
-                && !json
-            {
-                eprintln!("vapor: note: {reason}; this host keeps no sign-in.");
-            }
+            let report = auth_cmd::AuthStatusReport {
+                problem: no_store.map(|reason| format!("this host keeps no sign-in: {reason}")),
+                ..auth_cmd::status_from(store.as_ref(), config, profile.as_deref())?
+            };
             if json {
                 print_json(serde_json::to_string_pretty(&report))
             } else {
+                if let Some(problem) = &report.problem {
+                    eprintln!("vapor: note: {problem}");
+                }
                 Ok(auth_cmd::render_status(&report))
             }
         }

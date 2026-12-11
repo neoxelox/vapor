@@ -42,10 +42,13 @@ exists. The sign-in is stored under the id that the first profile gets
 (`default`, or the `--profile` that is given) and stays until `auth
 logout`. It takes `--browser` or `--token -` as before, and answers
 `{"profileId", "provider", "state": "signed-in"}` once the sign-in is
-stored. `auth status --json` has the sign-ins of the profiles in
-`profiles` (`profileId`, `provider`, `state`) and the ones that wait
-for their profile in `pending` (`profileId`, `provider`). A refusal of
-the two is `{"code", "message"}` with `--json`:
+stored. A sign-in in the browser writes the address to open and how
+long it waits on stderr, also with `--json`. `auth status --json` has
+the sign-ins of the profiles in `profiles` (`profileId`, `provider`,
+`state`) and the ones that wait for their profile in `pending`
+(`profileId`, `provider`). On a host with no secret store it has the
+reason in `problem`, and no sign-in can be made. A refusal of the two
+is `{"code", "message"}` with `--json`:
 
 | `code` | Meaning |
 |---|---|
@@ -128,7 +131,7 @@ code first and the output second.
 | Code | Meaning | Output |
 |---|---|---|
 | `0` | The command did what it was asked. "Nothing to do" counts: an empty list, a profile that is enabled already. | The result on stdout. |
-| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, `trash empty`, or `auth login`, and a command that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
+| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, `trash empty`, or `auth login`, and a command that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr, where a sign-in in the browser still has its address. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
 | `2` | The command line is wrong: an unknown command, an unknown option, a missing value. | The usage message on stderr. |
 
 A command that needs the daemon exits with `1` within seconds when no

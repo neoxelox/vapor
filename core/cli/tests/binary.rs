@@ -801,6 +801,24 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     let status = json(&run(&["auth", "status", "--json"], None));
     assert_eq!(status["profiles"][0]["state"], "signed-out", "{status}");
 
+    // A sign-in made before its profile goes when the profile is then
+    // written for another provider.
+    let args = |line: &'static str| line.split(' ').collect::<Vec<_>>();
+    let early = run(
+        &args("auth login --profile disk --provider gdrive --token -"),
+        Some(&format!("{token}\n")),
+    );
+    assert!(early.status.success(), "{}", stderr(&early));
+    assert_eq!(kept_files().len(), 1);
+    let mut disk = args("profiles add --id disk --provider filesystem");
+    let local = home.path().join("disk");
+    let cloud = home.path().join("cloud");
+    let (local, cloud) = (local.to_string_lossy(), cloud.to_string_lossy());
+    disk.extend(["--local", &local, "--cloud", &cloud]);
+    let added = run(&disk, None);
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(kept_files().is_empty());
+
     // The token went in on standard input, in every call.
     let called = std::fs::read_to_string(&calls).expect("the calls");
     assert!(called.contains("set "), "{called}");

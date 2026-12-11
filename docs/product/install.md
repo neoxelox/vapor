@@ -168,6 +168,9 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
 
 - `--local` and `--cloud` are required: a folder that nobody chose is
   no choice.
+- With no `--provider` the profile takes the cloud that you signed in
+  to before (`vapor auth login --provider`), or `filesystem` with no
+  such sign-in.
 - `--token -` reads a sign-in token from stdin, for a host with no
   browser: `<command that prints the token> | vapor init --provider
   gdrive --local ~/Vapor --cloud /Vapor --token -`. A token is never
