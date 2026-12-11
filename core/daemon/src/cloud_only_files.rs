@@ -7,9 +7,9 @@
 //! that took the name of the folder here stays, and the question says
 //! so.
 //!
-//! `remove` moves the named files to the trash of the cloud, each one
-//! only while it is still what the question names. A file that changed
-//! since stays and gets a question of its own. Then the folder goes on
+//! `remove` removes the named files from the cloud, each one only while
+//! it is still what the question names. A file that changed since stays
+//! and gets a question of its own. Then the folder goes on
 //! both sides, when neither side holds anything more, and a file that
 //! took its name here goes up in its place. `keep` leaves both as they
 //! are, and a file that took the name of the folder gets a walk that
@@ -188,33 +188,32 @@ pub fn question(local_path: &Path, objects: &[UnlistedObject], here: Here) -> St
         Here::TheFolder => format!(
             "You removed the folder {path} on this device. In the cloud it holds {what} that Vapor \
              does not sync: {names}. {they_stay} in the cloud with the folder, and the folder is \
-             back on this device, empty. Choose remove to move {them} to the trash of the cloud \
-             and remove the folder, or keep to keep {them}.{with_all}"
+             back on this device, empty. Choose remove to remove {them} from the cloud and to \
+             remove the folder, or keep to keep {them}.{with_all}"
         ),
         Here::YourFile => format!(
             "You replaced the folder {path} with a file on this device. In the cloud the folder \
              holds {what} that Vapor does not sync: {names}. {they_stay} in the cloud with the \
-             folder, and your file stays on this device. Choose remove to move {them} to the trash \
-             of the cloud. The folder then leaves the cloud when it holds nothing more, and your \
-             file takes its place there. Choose keep to keep {them} and the folder in the cloud. \
-             Vapor then asks whether your file or the folder stays.{with_all}"
+             folder, and your file stays on this device. Choose remove to remove {them} from the \
+             cloud. The folder then leaves the cloud when it holds nothing more, and your file \
+             takes its place there. Choose keep to keep {them} and the folder in the cloud. Vapor \
+             then asks whether your file or the folder stays.{with_all}"
         ),
         Here::SomethingElse => format!(
             "You removed the folder {path} on this device, and a link or a special file has its \
              name there now. In the cloud the folder holds {what} that Vapor does not sync: \
              {names}. {they_stay} in the cloud with the folder, and the link or special file stays \
-             on this device. Choose remove to move {them} to the trash of the cloud. The folder \
-             stays in the cloud while its name is taken on this device. Choose keep to keep \
-             {them}.{with_all}"
+             on this device. Choose remove to remove {them} from the cloud. The folder stays in \
+             the cloud while its name is taken on this device. Choose keep to keep {them}.{with_all}"
         ),
     }
 }
 
-/// The start of the summary of a `remove` answer: "moved 1 named item
-/// to the trash of the cloud", or the count of several.
-pub fn moved_to_the_trash(count: usize) -> String {
+/// The start of the summary of a `remove` answer: "removed 1 named item
+/// from the cloud", or the count of several.
+pub fn removed_from_the_cloud(count: usize) -> String {
     let items = if count == 1 { "item" } else { "items" };
-    format!("moved {count} named {items} to the trash of the cloud")
+    format!("removed {count} named {items} from the cloud")
 }
 
 /// "a file", "3 files", "a folder", "2 files and a folder".
@@ -247,8 +246,8 @@ pub fn options(objects: &[UnlistedObject], here: Here) -> [DecisionOption; 2] {
         DecisionOption {
             key: OPTION_REMOVE.to_string(),
             label: match here {
-                Here::SomethingElse => format!("Move {what} to the trash of the cloud"),
-                _ => format!("Move {what} to the trash of the cloud, and remove the folder"),
+                Here::SomethingElse => format!("Remove {what} from the cloud"),
+                _ => format!("Remove {what} from the cloud, and remove the folder"),
             },
         },
         DecisionOption {
@@ -416,7 +415,10 @@ mod tests {
         assert!(text.contains("/home/ana/Plans"), "{text}");
         assert!(text.contains("12 files"), "{text}");
         assert!(text.contains("They stay in the cloud"), "{text}");
-        assert!(text.contains("to move them to"), "{text}");
+        assert!(
+            text.contains("Choose remove to remove them from the cloud and to remove the folder"),
+            "{text}"
+        );
         assert!(
             text.contains("\"Doc 9\" and 2 more (the evidence of this question in `vapor decisions list --json` names each one)"),
             "{text}"
@@ -425,12 +427,12 @@ mod tests {
         let one = question(Path::new("/home/ana/Plans"), &many[..1], Here::TheFolder);
         assert!(one.contains("holds a file that"), "{one}");
         assert!(one.contains("It stays in the cloud"), "{one}");
-        assert!(one.contains("to move it to"), "{one}");
+        assert!(one.contains("to remove it from the cloud"), "{one}");
         assert!(one.contains("or keep to keep it."), "{one}");
         assert!(!one.contains("folder among"), "{one}");
         assert_eq!(
             options(&many[..1], Here::TheFolder)[0].label,
-            "Move this file to the trash of the cloud, and remove the folder"
+            "Remove this file from the cloud, and remove the folder"
         );
     }
 
@@ -447,7 +449,7 @@ mod tests {
         let [remove, keep] = options(&both, Here::TheFolder);
         assert_eq!(
             remove.label,
-            "Move these files and folders to the trash of the cloud, and remove the folder"
+            "Remove these files and folders from the cloud, and remove the folder"
         );
         assert_eq!(
             keep.label,
@@ -467,7 +469,7 @@ mod tests {
         let [remove, _] = options(&both[1..], Here::TheFolder);
         assert_eq!(
             remove.label,
-            "Move this folder with all it holds to the trash of the cloud, and remove the folder"
+            "Remove this folder with all it holds from the cloud, and remove the folder"
         );
     }
 
@@ -517,10 +519,17 @@ mod tests {
             taken.contains("The folder stays in the cloud while its name is taken on this device."),
             "{taken}"
         );
+        for here in [Here::TheFolder, Here::YourFile, Here::SomethingElse] {
+            let text = question(path, &objects, here);
+            assert!(
+                !text.contains("trash"),
+                "the stored words name no trash, which the user can turn off later: {text}"
+            );
+        }
         assert!(!taken.contains("back on this device"), "{taken}");
         assert!(!taken.contains("takes its place"), "{taken}");
         let [remove, keep] = options(&objects, Here::SomethingElse);
-        assert_eq!(remove.label, "Move this file to the trash of the cloud");
+        assert_eq!(remove.label, "Remove this file from the cloud");
         assert_eq!(keep.label, "Keep the folder and this file in the cloud");
     }
 }

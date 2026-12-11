@@ -799,12 +799,20 @@ pub mod decision {
     pub const OPTION_SKIP: &str = "skip";
     /// `one-way-mode`: run the mirror for this mode and these two roots.
     pub const OPTION_ENABLE: &str = "enable";
-    /// `cloud-only-files`: move the files that the question names to
-    /// the trash of the cloud, then remove the folder; or keep them.
+    /// `cloud-only-files`: remove the files that the question names
+    /// from the cloud, then remove the folder; or keep them.
     pub const OPTION_REMOVE: &str = "remove";
     pub const OPTION_KEEP: &str = "keep";
     // A `conflict` has one option per version, keyed by the version's
     // file name, so it has no fixed option keys.
+
+    /// What an option loses: nothing is removed or overwritten.
+    pub const LOSS_NONE: &str = "none";
+    /// What the option removes goes to a trash.
+    pub const LOSS_TRASH: &str = "trash";
+    /// What the option removes or overwrites is gone for good. A
+    /// surface asks for a confirmation first.
+    pub const LOSS_PERMANENT: &str = "permanent";
 
     /// What a decision covers.
     pub const SCOPE_PATH: &str = "path";

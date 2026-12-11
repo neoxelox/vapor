@@ -15,11 +15,12 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use vapor_daemon::conflict::{self, Conflict};
+use vapor_daemon::decision_loss::{self, Trashes};
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::root_identity::{AdoptedLocalRoot, LOCAL_ROOT_NOT_ADOPTED};
 use vapor_daemon::state_db::{DecisionRecord, DurableStateDb};
 use vapor_daemon::trash::{LocalTrash, TrashSettings};
-use vapor_shared::config::VaporConfig;
+use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants;
 
 #[derive(Debug, Serialize)]
@@ -27,6 +28,9 @@ use vapor_shared::constants;
 pub struct DecisionOptionJson {
     pub key: String,
     pub label: String,
+    /// What the option loses: `none`, `trash` (an undo exists), or
+    /// `permanent`, before which a surface asks for a confirmation.
+    pub loss: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,11 +65,13 @@ fn millis(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn to_json(profile_id: &str, record: DecisionRecord) -> DecisionJson {
+/// `trashes` says what each side of the profile keeps now: what an
+/// option loses follows the settings of this moment, not those of the
+/// moment when the daemon asked.
+fn to_json(profile_id: &str, trashes: Trashes, record: DecisionRecord) -> DecisionJson {
     DecisionJson {
         profile_id: profile_id.to_string(),
         id: record.id,
-        kind: record.kind,
         scope: record.scope.label().to_string(),
         path: record.path,
         question: record.question,
@@ -73,10 +79,18 @@ fn to_json(profile_id: &str, record: DecisionRecord) -> DecisionJson {
             .options
             .into_iter()
             .map(|option| DecisionOptionJson {
+                loss: decision_loss::of_option(
+                    &record.kind,
+                    &option.key,
+                    &record.evidence,
+                    trashes,
+                )
+                .as_str(),
                 key: option.key,
                 label: option.label,
             })
             .collect(),
+        kind: record.kind,
         evidence: record.evidence,
         created_at_ms: millis(record.created_at),
         resolved_at_ms: record.resolved_at.map(millis),
@@ -94,10 +108,10 @@ fn open_profile_db(profile_id: &str) -> Result<DurableStateDb, String> {
 }
 
 /// Every decision of every enabled profile (open ones first).
-pub fn list_decisions(config: &VaporConfig, include_closed: bool) -> DecisionListReport {
+pub fn list_decisions(load: &VaporConfigLoadResult, include_closed: bool) -> DecisionListReport {
     let mut decisions = Vec::new();
     let mut skipped_profiles = Vec::new();
-    for profile in resolve_profiles(config)
+    for profile in resolve_profiles(&load.config)
         .into_iter()
         .filter(|profile| profile.enabled)
     {
@@ -105,13 +119,14 @@ pub fn list_decisions(config: &VaporConfig, include_closed: bool) -> DecisionLis
         if !path.exists() {
             continue;
         }
+        let trashes = Trashes::of_profile(load, &profile.id);
         match DurableStateDb::open(&path) {
             Ok(db) => match db.decisions(include_closed) {
                 Ok(records) => decisions.extend(
                     records
                         .into_iter()
                         .filter(|record| !is_settled_conflict(record))
-                        .map(|record| to_json(&profile.id, record)),
+                        .map(|record| to_json(&profile.id, trashes, record)),
                 ),
                 Err(_) => skipped_profiles.push(profile.id.clone()),
             },
@@ -139,17 +154,18 @@ fn is_settled_conflict(record: &DecisionRecord) -> bool {
 /// One decision by id; `profile` disambiguates when several profiles
 /// exist (ids are per profile).
 pub fn show_decision(
-    config: &VaporConfig,
+    load: &VaporConfigLoadResult,
     id: i64,
     profile: Option<&str>,
 ) -> Result<DecisionJson, String> {
-    let profile_id = pick_profile(config, id, profile)?;
+    let profile_id = pick_profile(&load.config, id, profile)?;
     let db = open_profile_db(&profile_id)?;
     let record = db
         .decision(id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("no decision {id} in profile {profile_id}"))?;
-    Ok(to_json(&profile_id, record))
+    let trashes = Trashes::of_profile(load, &profile_id);
+    Ok(to_json(&profile_id, trashes, record))
 }
 
 /// Records the answer. The daemon applies it on its next tick; with the
@@ -157,34 +173,35 @@ pub fn show_decision(
 /// operations, so it is applied here and now: the daemon syncs the
 /// result like any edit, and it works with the daemon stopped.
 pub fn resolve_decision(
-    config: &VaporConfig,
+    load: &VaporConfigLoadResult,
     id: i64,
     choice: &str,
     profile: Option<&str>,
 ) -> Result<DecisionJson, String> {
-    let profile_id = pick_profile(config, id, profile)?;
+    let profile_id = pick_profile(&load.config, id, profile)?;
     let mut db = open_profile_db(&profile_id)?;
+    let trashes = Trashes::of_profile(load, &profile_id);
     let now = SystemTime::now();
     let current = db
         .decision(id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("no decision {id} in profile {profile_id}"))?;
     if current.is_open() && current.options.is_empty() {
-        let shown = to_json(&profile_id, current);
+        let shown = to_json(&profile_id, trashes, current);
         return Err(no_answer_lines(&shown).join("\n"));
     }
     if current.kind == constants::decision::KIND_CONFLICT && current.is_open() {
-        resolve_conflict(config, &profile_id, &mut db, &current, choice, now)?;
+        resolve_conflict(&load.config, &profile_id, &mut db, &current, choice, now)?;
         let record = db
             .decision(id)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("decision {id} vanished"))?;
-        return Ok(to_json(&profile_id, record));
+        return Ok(to_json(&profile_id, trashes, record));
     }
     let record = db
         .resolve_decision(id, choice, now)
         .map_err(|error| error.to_string())?;
-    Ok(to_json(&profile_id, record))
+    Ok(to_json(&profile_id, trashes, record))
 }
 
 /// Applies a conflict answer with the profile's trash and this device's
@@ -359,7 +376,7 @@ pub fn render_list(report: &DecisionListReport) -> String {
             decision.id, decision.profile_id, decision.kind, state, decision.question
         ));
         if decision.choice.is_none() {
-            for option in option_lines(&decision.options) {
+            for option in option_lines(&decision.options, true) {
                 lines.push(format!("    {option}"));
             }
             if decision.options.is_empty() {
@@ -400,17 +417,31 @@ fn no_answer_lines(decision: &DecisionJson) -> Vec<String> {
 }
 
 /// `--choose <key>  <label>`, keys padded to the longest so the labels
-/// line up (a conflict's keys are file names).
-fn option_lines(options: &[DecisionOptionJson]) -> Vec<String> {
+/// line up (a conflict's keys are file names). Under it, while the
+/// question is `open`, what the option loses: the value is the one of
+/// this moment, and it says nothing about an answer given before.
+fn option_lines(options: &[DecisionOptionJson], open: bool) -> Vec<String> {
     let width = options
         .iter()
         .map(|option| option.key.len())
         .max()
         .unwrap_or(0);
-    options
-        .iter()
-        .map(|option| format!("--choose {:<width$}  {}", option.key, option.label))
-        .collect()
+    let mut lines = Vec::new();
+    for option in options {
+        lines.push(format!("--choose {:<width$}  {}", option.key, option.label));
+        if open {
+            lines.push(format!("    {}", loss_in_words(option.loss)));
+        }
+    }
+    lines
+}
+
+fn loss_in_words(loss: &str) -> &'static str {
+    match loss {
+        constants::decision::LOSS_NONE => "Loses nothing.",
+        constants::decision::LOSS_TRASH => "What it removes goes to a trash.",
+        _ => "What it removes or overwrites is gone for good.",
+    }
 }
 
 pub fn render_show(decision: &DecisionJson) -> String {
@@ -429,7 +460,7 @@ pub fn render_show(decision: &DecisionJson) -> String {
         lines.extend(no_answer_lines(decision));
     } else {
         lines.push("Options:".to_string());
-        for option in option_lines(&decision.options) {
+        for option in option_lines(&decision.options, decision.choice.is_none()) {
             lines.push(format!("  {option}"));
         }
     }
@@ -660,6 +691,7 @@ mod tests {
                 options: vec![DecisionOptionJson {
                     key: "recreate".into(),
                     label: "Create the folder again".into(),
+                    loss: constants::decision::LOSS_NONE,
                 }],
                 evidence: serde_json::json!({ "side": "local" }),
                 created_at_ms: 1_700_000_000_000,
@@ -684,7 +716,8 @@ mod tests {
       "options": [
         {
           "key": "recreate",
-          "label": "Create the folder again"
+          "label": "Create the folder again",
+          "loss": "none"
         }
       ],
       "evidence": {
@@ -713,6 +746,7 @@ mod tests {
             options: vec![DecisionOptionJson {
                 key: "keep-both".into(),
                 label: "Keep both".into(),
+                loss: constants::decision::LOSS_NONE,
             }],
             evidence: serde_json::Value::Null,
             created_at_ms: 1,
@@ -744,6 +778,59 @@ mod tests {
             skipped_profiles: vec![],
         });
         assert!(answered.contains("answered keep-both, waiting for the daemon"));
+    }
+
+    #[test]
+    fn each_option_of_an_open_question_says_in_words_what_it_loses() {
+        use constants::decision::{LOSS_NONE, LOSS_PERMANENT, LOSS_TRASH};
+        let option = |key: &str, loss| DecisionOptionJson {
+            key: key.into(),
+            label: format!("Label of {key}"),
+            loss,
+        };
+        let decision = |choice: Option<&str>| DecisionJson {
+            profile_id: "default".into(),
+            id: 1,
+            kind: "type-mismatch".into(),
+            scope: "path".into(),
+            path: None,
+            question: "Which one?".into(),
+            options: vec![
+                option("keep", LOSS_NONE),
+                option("to-the-trash", LOSS_TRASH),
+                option("gone", LOSS_PERMANENT),
+            ],
+            evidence: serde_json::Value::Null,
+            created_at_ms: 1,
+            resolved_at_ms: choice.map(|_| 2),
+            choice: choice.map(str::to_string),
+            applied_at_ms: None,
+        };
+        let shown = render_show(&decision(None));
+        assert!(
+            shown.contains(
+                "Options:
+  --choose keep          Label of keep
+      Loses nothing.
+  --choose to-the-trash  Label of to-the-trash
+      What it removes goes to a trash.
+  --choose gone          Label of gone
+      What it removes or overwrites is gone for good.
+Status: open"
+            ),
+            "{shown}"
+        );
+        let listed = render_list(&DecisionListReport {
+            decisions: vec![decision(None)],
+            skipped_profiles: vec![],
+        });
+        assert!(
+            listed.contains("What it removes or overwrites is gone for good."),
+            "{listed}"
+        );
+        let answered = render_show(&decision(Some("gone")));
+        assert!(answered.contains("--choose gone"), "{answered}");
+        assert!(!answered.contains("gone for good"), "{answered}");
     }
 
     #[test]

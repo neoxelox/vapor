@@ -6149,7 +6149,7 @@ fn a_remove_answer_lets_a_file_that_took_the_name_of_a_folder_take_its_place_in_
     let summary = applied(&timeline, question.id);
     assert!(
         summary.ends_with(
-            ") moved 1 named item to the trash of the cloud; the folder goes when the cloud folder holds nothing more, and the file on this device takes its place"
+            ") removed 1 named item from the cloud; the folder goes when the cloud folder holds nothing more, and the file on this device takes its place"
         ),
         "{summary}"
     );

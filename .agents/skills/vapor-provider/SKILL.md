@@ -242,6 +242,7 @@ Full checklist with acceptance criteria:
 
 - `provider::ALL` in `core/shared/src/constants.rs` and the Swift
   `Provider` mirror, so `provider = "<kind>"` validates and displays.
-- `select_provider_for_profile` in `core/providers/src/lib.rs`.
+- `select_provider_for_profile` and `keeps_removed_files` in
+  `core/providers/src/lib.rs`.
 - Root `README.md` **Providers** row; `core/providers/README.md`;
   the onboarding and auth-operations docs; `CHANGELOG.md`.

@@ -545,6 +545,7 @@ impl MultiProfileRuntime {
             volume_trash_id,
             concurrent_transfers,
             trash_settings: crate::trash::TrashSettings::default(),
+            configuration: None,
             filters_by_root: BTreeMap::new(),
             earlier_polls: BTreeMap::new(),
         };
@@ -1650,9 +1651,13 @@ impl MultiProfileRuntime {
         applied: vapor_shared::config::VaporConfig,
         loaded: crate::config_reload::FileStamp,
     ) {
-        self.config_reloader = Some(crate::config_reload::ConfigReloader::new(
-            path, applied, loaded,
-        ));
+        let reloader = crate::config_reload::ConfigReloader::new(path, applied, loaded);
+        let read = reloader.read_version();
+        for slot in &mut self.slots {
+            slot.runtime.attach_configuration(read.clone());
+        }
+        self.composer.configuration = Some(read);
+        self.config_reloader = Some(reloader);
     }
 
     /// Restart-required keys changed since the daemon started.
@@ -2683,6 +2688,8 @@ struct SlotComposer {
     device_room: Arc<crate::device_room::DeviceRoom>,
     concurrent_transfers: Option<usize>,
     trash_settings: crate::trash::TrashSettings,
+    /// `None` in a daemon that watches no configuration file.
+    configuration: Option<Arc<crate::config_reload::ReadVersion>>,
     /// One ignore-rule filter per canonical local root: profiles that
     /// watch the same directory share the instance, so an ignore-file
     /// reload observed by the deduplicated watcher reaches every runtime
@@ -2999,6 +3006,9 @@ fn compose_slot(
     );
     runtime.set_concurrent_transfers(composer.concurrent_transfers);
     runtime.attach_device_room(composer.device_room.clone());
+    if let Some(configuration) = &composer.configuration {
+        runtime.attach_configuration(configuration.clone());
+    }
     runtime.attach_timeline(composer.timeline.clone());
     runtime.attach_resource_management(
         composer.shared_budget.clone(),
@@ -7769,13 +7779,27 @@ mod tests {
         }
 
         fn set(&mut self, local: &str, cloud: &str, mode: &str) {
-            self.edits += 1;
-            rewrite_config(
-                &self.config_path,
-                &Self::config(self.temp.path(), local, cloud, mode),
-                self.edits * 5,
-            );
+            self.write(&Self::config(self.temp.path(), local, cloud, mode));
             self.tick();
+        }
+
+        /// Writes the file. The daemon did not read it yet.
+        fn write(&mut self, contents: &str) {
+            self.edits += 1;
+            rewrite_config(&self.config_path, contents, self.edits * 5);
+        }
+
+        /// The file `notes` in the local folder and a folder of that
+        /// name in the cloud folder, with the question about them open.
+        fn ask_about_a_file_against_a_folder(&mut self, local: &str, cloud: &str) {
+            std::fs::create_dir_all(self.path(cloud).join("notes")).expect("a cloud folder");
+            std::fs::write(self.path(cloud).join("notes/inner.txt"), b"inner").expect("its file");
+            self.queue_an_upload(local, "notes");
+            assert!(
+                self.tick_until(|profile| profile.asks("type-mismatch (?)")),
+                "{:?}",
+                self.open_questions()
+            );
         }
 
         fn tick(&mut self) {
@@ -8062,6 +8086,97 @@ mod tests {
         assert!(profile.runs());
         assert_eq!(profile.database().failed_depth().expect("failed"), 0);
         assert!(profile.path("cloud-a/first.txt").is_file());
+    }
+
+    #[test]
+    fn an_answer_is_applied_with_the_trash_setting_that_the_user_had_when_they_answered() {
+        use crate::clock::Clock as _;
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        let with_trash = |enabled: bool, root: &Path| {
+            let mut document: serde_json::Value =
+                serde_json::from_str(&ChangingProfile::config(root, "home", "cloud-a", "two-way"))
+                    .expect("the configuration");
+            document["trash"] = serde_json::json!({ "enabled": enabled });
+            document.to_string()
+        };
+        let off = with_trash(false, profile.temp.path());
+        let on = with_trash(true, profile.temp.path());
+        profile.write(&off);
+        profile.ask_about_a_file_against_a_folder("home", "cloud-a");
+
+        // The trash goes on, the answer follows at once, and the daemon
+        // ticks before it looks at the file again.
+        profile.write(&on);
+        profile.answer("type-mismatch", crate::type_mismatch::OPTION_PREFER_CLOUD);
+        profile.clock.advance(Duration::from_millis(100));
+        profile.clock.advance_system(Duration::from_millis(100));
+        profile.multi.tick_all(profile.clock.now_system());
+        assert!(
+            profile.path("home/notes").is_file(),
+            "the answer waits until the daemon read the file"
+        );
+        assert!(profile.tick_until(|profile| !profile.path("home/notes").is_file()));
+        let kept: Vec<_> = profile
+            .multi
+            .runtime_for("home")
+            .and_then(|runtime| runtime.trash())
+            .expect("the trash of the profile")
+            .list()
+            .into_iter()
+            .map(|entry| entry.original_path)
+            .collect();
+        assert_eq!(kept, [profile.indexed("home", "notes")]);
+    }
+
+    #[test]
+    fn a_question_about_a_file_against_a_folder_ends_when_the_profile_becomes_a_mirror() {
+        for mode in ["pull-only", "push-only"] {
+            let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+            profile.ask_about_a_file_against_a_folder("home", "cloud-a");
+            profile.write(&ChangingProfile::config(
+                profile.temp.path(),
+                "home",
+                "cloud-a",
+                mode,
+            ));
+            profile.answer("type-mismatch", crate::type_mismatch::OPTION_PREFER_LOCAL);
+            assert!(
+                profile.tick_until(|profile| profile.asks("one-way-mode (?)")),
+                "{mode}"
+            );
+            for _ in 0..5 {
+                profile.tick();
+            }
+            assert!(profile.path("home/notes").is_file(), "{mode}");
+            assert!(profile.path("cloud-a/notes/inner.txt").is_file(), "{mode}");
+
+            // The walk of the mirror meets the pair again, and its
+            // source of truth decides: the question does not come back.
+            profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+            assert!(
+                profile.tick_until(|profile| {
+                    if mode == "pull-only" {
+                        !profile.path("home/notes").is_file()
+                    } else {
+                        profile.path("cloud-a/notes").is_file()
+                    }
+                }),
+                "{mode}: {:?}",
+                profile.open_questions()
+            );
+            for _ in 0..5 {
+                profile.tick();
+            }
+            let asked: Vec<_> = profile
+                .database()
+                .decisions(true)
+                .expect("decisions")
+                .into_iter()
+                .filter(|decision| decision.kind == crate::type_mismatch::DECISION_KIND)
+                .map(|decision| decision.choice)
+                .collect();
+            assert_eq!(asked, [Some("withdrawn".to_string())], "{mode}");
+        }
     }
 
     #[test]

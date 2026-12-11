@@ -1288,6 +1288,19 @@ pub use filesystem::FilesystemProvider;
 
 pub use gdrive::GoogleDriveProvider;
 
+/// Whether a file that Vapor removes in the cloud of the provider `kind`
+/// stays in a trash. Google Drive has a trash of its own. A cloud folder
+/// on a disk keeps one for Vapor, while the user has the trash on
+/// ([`Provider::set_deleted_retention`]).
+pub fn keeps_removed_files(kind: &str, trash_enabled: bool) -> bool {
+    use vapor_shared::constants::provider;
+    match kind.trim() {
+        provider::GDRIVE => true,
+        provider::FILESYSTEM => trash_enabled,
+        _ => false,
+    }
+}
+
 /// Resolves the configured `provider` value onto a provider instance
 ///. Unknown values are a configuration error the caller must
 /// surface, never a silent fallback, because a wrong provider guess

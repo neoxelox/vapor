@@ -20,6 +20,7 @@
 //! key is reported and ignored.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_shared::config::{VaporConfig, load_from};
@@ -99,7 +100,7 @@ pub struct ConfigReloader {
     /// The `deviceId` the daemon started with; it names conflict copies
     /// and op-ids, so a new one waits for a restart.
     started_device_id: Option<String>,
-    last_seen: FileStamp,
+    read: Arc<ReadVersion>,
     /// The last poll found the file gone or empty and did not act on
     /// it yet.
     saw_gone: bool,
@@ -111,6 +112,26 @@ pub struct ConfigReloader {
 /// there is no file.
 pub type FileStamp = Option<(SystemTime, u64)>;
 
+/// The version of the configuration file that the daemon read last. The
+/// runtime of each profile shares it.
+#[derive(Debug)]
+pub struct ReadVersion {
+    path: PathBuf,
+    stamp: Mutex<FileStamp>,
+}
+
+impl ReadVersion {
+    /// Whether the file is still the one that the daemon read. One
+    /// `stat`.
+    pub fn is_current(&self) -> bool {
+        file_stamp(&self.path) == *self.stamp()
+    }
+
+    fn stamp(&self) -> MutexGuard<'_, FileStamp> {
+        self.stamp.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl ConfigReloader {
     /// `loaded` is the stamp of the file taken before `applied` was read
     /// from it. A write or a removal since then changes the stamp, and
@@ -118,7 +139,10 @@ impl ConfigReloader {
     pub fn new(path: &Path, applied: VaporConfig, loaded: FileStamp) -> Self {
         Self {
             path: path.to_path_buf(),
-            last_seen: loaded,
+            read: Arc::new(ReadVersion {
+                path: path.to_path_buf(),
+                stamp: Mutex::new(loaded),
+            }),
             started_device_id: vapor_shared::device_id::persisted(path),
             applied,
             saw_gone: false,
@@ -129,6 +153,10 @@ impl ConfigReloader {
 
     pub fn applied(&self) -> &VaporConfig {
         &self.applied
+    }
+
+    pub fn read_version(&self) -> Arc<ReadVersion> {
+        self.read.clone()
     }
 
     /// Returns the change and the freshly loaded configuration when the
@@ -143,7 +171,7 @@ impl ConfigReloader {
         }
         self.last_poll = Some(now);
         let stamp = file_stamp(&self.path);
-        if stamp == self.last_seen {
+        if stamp == *self.read.stamp() {
             self.saw_gone = false;
             return None;
         }
@@ -157,7 +185,7 @@ impl ConfigReloader {
             return None;
         }
         self.saw_gone = false;
-        self.last_seen = stamp;
+        *self.read.stamp() = stamp;
         let loaded = load_from(&self.path);
         if loaded.unreadable {
             logging::warning(

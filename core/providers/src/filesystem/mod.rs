@@ -1221,7 +1221,7 @@ impl FilesystemProvider {
             ProviderError::transient(format!("cannot delete remote directory {path}: {error}"))
         })?;
         crate::logging::info(
-            "A mirror removed a cloud folder with objects that no listing shows; they are in the trash of the cloud folder",
+            "A mirror removed a cloud folder with objects that no listing shows",
             &[
                 ("path", path.as_str().to_string()),
                 ("objects", unlisted.len().to_string()),

@@ -212,7 +212,10 @@ text and stores it whole.
    Swift `VaporConstants.Providers`, and document the config value in
    the root `README.md` **Configuration** table.
 5. **Selection.** Wire the name into `select_provider_for_profile` in
-   `core/providers/src/lib.rs`.
+   `core/providers/src/lib.rs`, and say in `keeps_removed_files` next to
+   it whether a removed file stays in a trash of the provider. A question
+   reads that to say what an answer loses (`data-flow.md` §Decisions),
+   and a provider with no line there counts as one with no trash.
 6. **Contract suite.** Run the parameterized provider contract tests
    (`core/providers/tests/provider_contract.rs`) against the new
    provider (with a scripted/in-memory backend). This is the gate for

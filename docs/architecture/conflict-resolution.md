@@ -135,9 +135,12 @@ enabled profile. A conflict reads `kind: "conflict"`, `scope: "path"`,
 
 Option labels say whose edit each version is: "Keep the version already
 under the name", "Keep this device's edit", "Keep the edit made on
-mac-studio", "Keep the version that another upload replaced". The list reads the profile state databases directly, so it
-works with the daemon stopped; a conflict with no copy left is left out
-until the daemon withdraws it. The `--json` shape is locked in
+mac-studio", "Keep the version that another upload replaced". Each
+option also has a `loss`, which says whether the versions not kept go to
+the trash or are gone for good (`data-flow.md` §Decisions). The list
+reads the profile state databases directly, so it works with the daemon
+stopped; a conflict with no copy left is left out until the daemon
+withdraws it. The `--json` shape is locked in
 `core/cli/src/commands/decisions.rs`.
 
 ### 3. Resolve

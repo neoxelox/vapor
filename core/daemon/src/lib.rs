@@ -32,6 +32,7 @@ pub mod cloud_only_files;
 pub mod config_reload;
 pub mod conflict;
 pub mod debounce;
+pub mod decision_loss;
 pub mod device_room;
 pub mod event_intents;
 pub mod executor;
