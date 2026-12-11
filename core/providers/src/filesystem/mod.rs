@@ -3218,8 +3218,7 @@ impl FilesystemUploadSession {
             let current =
                 current.and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)));
             if !same_file || current != guard.verified_size_mtime {
-                let _ = fs::remove_file(&self.temp_path);
-                self.finished = true;
+                self.remove_staged_file();
                 return Err(ProviderError::precondition_failed(format!(
                     "upload target {} changed after its hash was verified",
                     self.remote_path
@@ -3240,8 +3239,7 @@ impl FilesystemUploadSession {
         // changes feed as another writer's edit.
         if needs_side_file && let Err(error) = self.tags.write_side_file(&self.target, &self.op_id)
         {
-            let _ = fs::remove_file(&self.temp_path);
-            self.finished = true;
+            self.remove_staged_file();
             return Err(ProviderError::transient(format!(
                 "cannot record the op-id tag for {}: {error}",
                 self.remote_path
@@ -7082,6 +7080,64 @@ mod tests {
         assert!(!cloud.join("docs/new/deeper").exists());
         assert!(cloud.join("docs/new/other.txt").is_file());
         assert!(cloud.join("docs/kept.txt").is_file());
+    }
+
+    /// The folder of the object gets another name in the cloud while the
+    /// bytes are sent. The temp file goes with it, and a removal by path
+    /// would look for it under the old name.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_whose_folder_gets_another_name_leaves_no_temp_file_in_it() {
+        let (dir, cloud, provider, _mounts) = provider_with_mounts();
+        let source = dir.path().join("source.txt");
+        fs::write(&source, vec![b'x'; 64 * 1024]).expect("source");
+        let synced = hash_hex_of_bytes(b"synced before the disk came");
+        let end_of_upload = |path: &str, precondition: RemotePrecondition| {
+            let mut session = provider
+                .begin_upload(UploadRequest {
+                    planned_hash: planned_hash(&source),
+                    local_source: source.clone(),
+                    remote_path: remote(path),
+                    op_id: "op-upload".to_string(),
+                    precondition,
+                })
+                .expect("the upload begins");
+            let staged = temp_file_name("op-upload");
+            assert!(cloud.join("docs").join(&staged).is_file(), "{path}");
+            fs::rename(cloud.join("docs"), cloud.join("renamed")).expect("the folder is renamed");
+            let error = loop {
+                match session.step(8 * 1024) {
+                    Ok(TransferStep::Progressed { .. }) => continue,
+                    Ok(TransferStep::Completed(_)) => panic!("{path} landed in a folder that left"),
+                    Err(error) => break error,
+                }
+            };
+            drop(session);
+            let left: Vec<_> = fs::read_dir(cloud.join("renamed"))
+                .expect("the renamed folder")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            let _ = fs::remove_file(cloud.join("renamed").join(&staged));
+            fs::rename(cloud.join("renamed"), cloud.join("docs")).expect("the name is put back");
+            (error.kind, left)
+        };
+        let only_the_synced_file = vec![std::ffi::OsString::from("kept.txt")];
+        assert_eq!(
+            [
+                end_of_upload("docs/new.txt", RemotePrecondition::Absent),
+                end_of_upload("docs/kept.txt", RemotePrecondition::HashEquals(synced)),
+            ],
+            [
+                (
+                    vapor_shared::ProviderErrorKind::Transient,
+                    only_the_synced_file.clone()
+                ),
+                (
+                    vapor_shared::ProviderErrorKind::PreconditionFailed,
+                    only_the_synced_file
+                ),
+            ]
+        );
     }
 
     #[test]

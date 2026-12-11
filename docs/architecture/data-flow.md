@@ -1246,7 +1246,8 @@ never left to tell the two apart from a name that is missing.
   is written on the disk. The staged file and the folders made for it
   go through the open folders, under the disk, so nothing of the
   upload is there when the disk leaves. An upload that ends before
-  its commit for another reason takes them back the same way; a
+  its commit for another reason takes them back the same way, also
+  when their folder has another name in the cloud by then; a
   folder that holds anything else stays. The trash of a
   cloud folder takes a file by a rename only: a file on another volume
   is never copied into it.
