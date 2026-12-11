@@ -1,35 +1,86 @@
-# Sourced by the script tests: runs the cases of a test side by side.
+# Sourced by the script tests. It runs the cases of a test side by side,
+# and it makes a test that fails say which command ended it.
+
+# A test calls this before its first step. From there on, a command that
+# ends the shell is named in the output, with its status and the calls
+# that led to it. The command itself can write nothing: a process that
+# Windows fails to start ends with status 127 and no text.
 #
+# The text goes to a descriptor of its own, so that a `2>/dev/null`
+# around a helper does not hide it. The bash of macOS (3.2) gives the
+# line where the function starts in place of the line of the command.
+explain_failures() {
+  exec 3>&2
+  set -E
+  trap 'print_failed_command "$?" "$BASH_COMMAND"' ERR
+}
+
+# Once for each shell: a command that fails a function fails the call of
+# that function too, and the second text says nothing new.
+print_failed_command() {
+  trap - ERR
+  {
+    printf 'status %s from: %s\n' "$1" "$2"
+    print_calls
+  } >&3
+}
+
+# Ends the test with a message and the calls that led to it.
+fail() {
+  {
+    printf 'FAIL: %s\n' "$1"
+    print_calls
+  } >&3
+  exit 1
+}
+
+# The calls outside this file, the innermost first.
+print_calls() {
+  local depth
+  for ((depth = 2; depth < ${#FUNCNAME[@]}; depth++)); do
+    [[ "${BASH_SOURCE[depth]}" != "${BASH_SOURCE[0]}" ]] || break
+    printf '  at %s:%s, in %s\n' "${BASH_SOURCE[depth]##*/}" "${BASH_LINENO[depth - 1]}" "${FUNCNAME[depth]}"
+  done
+}
+
 # A case is a function that exits non-zero when it fails and that
 # shares no file that it writes with another case. Each case runs in a
 # subshell of its own, in the background, with its output in a log of
 # its own: a case starts tens of processes, and a process starts slowly
 # on Windows. Every case is waited for, and the failures are printed in
-# the order of the list, each with its name and its log, so two runs
-# print the same text.
+# the order of the list, each with its name, its status, and its log, so
+# two runs print the same text. The log is the one place that says why a
+# case failed, so a case keeps the error output of the script that it
+# tests.
 #
 # usage: run_cases <tag> <log directory> <case>...
 #
-# It returns 1 when a case failed. Call it as a plain command, never in
-# a condition: bash ignores errexit in a subshell that a condition
-# starts, so a case would go on after a failed step.
+# It ends the test with status 1 when a case failed. Call it as a plain
+# command, never in a condition: bash ignores errexit in a subshell that
+# a condition starts, so a case would go on after a failed step.
 run_cases() {
-  local tag="$1" log_dir="$2" name index failed=false
+  local tag="$1" log_dir="$2" name index status failed=false
   shift 2
   local cases=("$@") pids=()
 
   for name in "${cases[@]}"; do
-    ("$name") >"$log_dir/$name.log" 2>&1 &
+    (
+      explain_failures
+      "$name"
+    ) >"$log_dir/$name.log" 2>&1 &
     pids+=("$!")
   done
 
   for index in "${!cases[@]}"; do
-    if ! wait "${pids[$index]}"; then
+    status=0
+    wait "${pids[$index]}" || status=$?
+    if [[ "$status" != 0 ]]; then
       failed=true
-      printf '[%s] %s failed:\n' "$tag" "${cases[$index]}" >&2
-      cat "$log_dir/${cases[$index]}.log" >&2
+      printf '[%s] %s failed with status %s:\n' "$tag" "${cases[$index]}" "$status" >&2
+      cat "$log_dir/${cases[$index]}.log" >&2 ||
+        printf 'the log is not printed: cat ended with status %s\n' "$?" >&2
     fi
   done
 
-  [[ "$failed" == false ]]
+  [[ "$failed" == false ]] || exit 1
 }

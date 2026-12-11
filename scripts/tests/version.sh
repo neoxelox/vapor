@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SOURCE_SCRIPT="$ROOT_DIR/scripts/version.sh"
 # shellcheck source=scripts/tests/cases.sh
 source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
 
 # These tests build isolated fixture repos via `git init`. When the test runs
 # inside a parent `git` operation (e.g. the project's pre-commit hook), git
@@ -43,11 +44,6 @@ cleanup() {
 }
 
 trap cleanup EXIT
-
-fail() {
-  printf '[version-test] %s\n' "$1" >&2
-  exit 1
-}
 
 assert_equals() {
   local actual="$1"

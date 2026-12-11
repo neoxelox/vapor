@@ -2,14 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
-
-fail() {
-  echo "[dotenv-test] FAIL: $1"
-  exit 1
-}
 
 # Each case runs in a subshell so exports never leak between cases or
 # into the caller.
