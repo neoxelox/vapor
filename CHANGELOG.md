@@ -146,6 +146,7 @@ in its pull request and in the documents under `docs/`.
 - The trash on another disk keeps every version: a file saved during a copy there stays, links are kept, and two installs never share a folder. Devices that sync one cloud folder on a disk no longer remove a version that another still compares. `vapor trash empty` removes only what its question counted. Breaking: a disk's old `.vapor/trash` is no longer read.
 - Google Drive: two devices that make the same new sync folder in the cloud at the same moment no longer end with two folders and a question. The device of the later folder moves what it put there into the first one and syncs with it.
 - After `vapor service restart`, `vapor service start`, or the start of the Mac app, a daemon that the crash guard holds now comes up by itself, within 30 seconds of the end of the delay. Before, sync could stay stopped until you started it. In the crash-loop pause it starts only after you acknowledge.
+- A folder that the cloud removed no longer stays on this device when it holds only a file that your OS wrote, such as `.DS_Store`, and its disk keeps no trash folder of Vapor: the file goes to the trash, and the folder goes.
 
 ### Docs
 

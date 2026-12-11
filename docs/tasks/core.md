@@ -27,20 +27,6 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
-### Left open by the rename in one step (2026-11-25)
-
-A file or a folder that gets another name or place in the cloud is one
-rename on the device now, where the provider has an id for it
-(`docs/specs/2026-11-25-cloud-folder-rename.md`). What that change
-found and did not build:
-
-- [ ] E-50 A leftover folder stays when its volume takes a copy for
-      the trash. A folder that the cloud no longer has, and that holds
-      only files an OS wrote by itself (`.DS_Store` and the like), is
-      removed with them. On a volume that refuses a trash folder the
-      discard of such a file needs a copy, which only a worker makes.
-      The file then stays, and the folder with it. Read from the code;
-      no run showed it.
 
 ### Left open by the folder rename as one move (2026-11-29)
 
