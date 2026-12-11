@@ -234,6 +234,13 @@ impl Ctx {
         Ok((home, side))
     }
 
+    /// Makes `side` the other device of `home` from now on, for the
+    /// oracle and the dump of a failure: the cloud folder of `home` is
+    /// another folder at the same path now.
+    pub fn replace_cloud_side(&mut self, home: &Home, side: Arc<CloudSide>) {
+        self.cloud_sides.insert(home.label.clone(), side);
+    }
+
     /// The sign-in that the store of `home` holds now, as the product
     /// wrote it. For a comparison only: a scenario never prints it.
     pub fn stored_sign_in(&self, home: &Home) -> Option<String> {

@@ -245,7 +245,14 @@ command lists the trash of this device. The rules:
   asks again when the profile first reaches it. Before that confirmation nothing is removed or
   overwritten; after it the mirror runs over the new pair. In a
   one-way mode the `root-replaced` question says so, and so does the
-  `root-missing` question where it offers `recreate`.
+  `root-missing` question where it offers `recreate`. One switch to
+  another folder keeps the acknowledgement: on Google Drive, the cloud
+  root that two devices made at the same moment, when the device of
+  the later folder merges it into the first one and takes that one
+  with no question (`data-flow.md` §Root identity). The
+  acknowledgement names the paths, and the folder made first is the
+  one that the profile would have adopted if Drive had shown it at the
+  first contact.
 - **An unknown value stops the profile.** A `syncMode` the build does
   not know suspends that profile with the value in its reason. It never
   falls back to `two-way`, which would upload from a folder the user

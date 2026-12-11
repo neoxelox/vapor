@@ -220,6 +220,18 @@ nothing that Vapor does stops it.
 | D44 | After a certificate of an unknown issuer, Vapor reads the certificate authorities of the system again, at most one time each 10 minutes. An authority that an administrator adds while the daemon runs is then trusted with no restart (coordinator, 2026-12-07). |
 | D46 | Vapor bounds what it starts in the process of the system that runs a script, because it cannot stop a script there. (1) At most one run is in flight in the process, and the other requests wait for its answer. The answer for each host is kept for the recheck time of 30 seconds, so a normal script runs one time for each host and interval. (2) With no answer in 5 seconds, requests go directly, with one WARNING when that state starts and one INFO when it ends. No lock is held while a run is open. (3) A script text that gave no answer is not run again in that process, and no script at all runs for one hour after it. So a server that gives a new looping text at each read starts at most one run each hour. (4) A run with no answer in 5 seconds stays open, because the system still delivers the answer to a client that waits for it. A late answer ends the mark of its text, the pause, and the WARNING state, so a script that was only slow works again with no restart. A late failure keeps the mark and the pause. Measured in a Tier VM guest: a script that ended after 12 seconds answered at 12 seconds; a script that never ends kept one core of the system process busy for about 2 minutes, then the system ended that process for its CPU use, the open run got a failure (CFNetwork error 308), and the next script answered at once. The same script with the run abandoned after 5 seconds also kept a core busy for about 2 minutes in the guest, with no failure to the client, and for 6 to 7 minutes on a Mac host. The thread of a run that the system never answers ends the run after 10 minutes, which counts as a late failure, so one run thread at most exists in the process. The read of the script gets one deadline of 30 seconds, the name lookup of its host included, and a read that ends later counts as a script that cannot be read. (5) No test and no tool of the repository runs a script that loops or waits on a host or on a CI runner (coordinator, 2026-12-07). |
 
+### Round 11, 2026-12-07
+
+Two devices that make the same new cloud root in Google Drive at the
+same moment make two folders of that path (`core.md` P-25). The owner
+ruled on the merge on 2026-12-06 (D31). The coordinator settled the
+details on 2026-12-07.
+
+| # | Decision |
+|---|---|
+| D31 | When two devices make one new cloud root in Google Drive at the same moment, the device of the folder that Drive made later merges it into the folder made first, and takes that folder as its root. An empty later folder goes to the trash of Drive. The files of a later folder move into the folder made first by the merge of two folders, and the later folder then goes to the trash (owner, 2026-12-06). A child whose name the folder made first holds goes to the trash with the later folder only when this device made it and it still holds what this device sent. Any other such child stops the merge: nothing goes to the trash, and the profile asks `root-replaced` as before. No child gets the name of a conflict copy. The switch drops the sync index, as every change of root does. A later folder with more than one page of children is not merged, and the profile asks `root-replaced`; that is a stated limit (coordinator, 2026-12-07). |
+| D47 | The engine learns the new root by a question to the provider at the probe of the cloud root, and the state in Drive is the record. While the merge runs, the profile holds with no question: the status shows the hold with its reason, the daemon logs one INFO line at its start and one at its end, and no try is counted. The hold always ends: in the folder made first, or in the question `root-replaced`. The provider moves files only while no work of the profile is in flight. A pause by the user stops the merge, as it stops each other write to the cloud, and a pause that outlasts the time of the record ends it: the profile then asks (coordinator, 2026-12-10). A `push-only` profile switches with no new confirmation: its confirmation is for the folder at that path (coordinator, 2026-12-07). D31 and D47 make the one exception to the rule of `AGENTS.md` §1 that a root that is present without the adopted identity is put to the user as a decision. |
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -680,6 +692,51 @@ owner:
   of the CLI hold none: a take that counted a day before a restore
   moved a file out of it gives less room than it counted, and the
   upload waits as it does on a full volume.
+
+D31 and D47 are built as the coordinator approved them on 2026-12-07.
+Built 2026-12-07.
+
+- The walk that makes the cloud root leaves one follow-up record for
+  the folders that it made, and each of them carries a token. Its
+  check runs at the first poll after the walk, and when the feed shows
+  a folder at the place of one of them, for 10 minutes (`TWIN_GRACE`).
+  The record lives 20 minutes (`ROOT_RECORD_LIFE`, two times
+  `TWIN_GRACE`). These are design values of the build.
+- The folder made first is one that Vapor made, at most `TWIN_GRACE`
+  before the own one. Any other folder at the path asks, as it did
+  before D31 (coordinator, 2026-12-10). Each folder of the path below
+  it follows the same rule: one that has no twin stops the merge.
+- The check only starts the merge, and the merge acts from the next
+  poll or call on, when the engine has stored its record. A merge has
+  64 requests in a poll or a call, next to the 8 of the other checks:
+  a path of four new folders takes more than those 8 for one pass.
+  Both came out of the review of the build (2026-12-11).
+- A merge whose time is over gets one last step, which takes a folder
+  back out of the trash when files in it moved nowhere. When Drive
+  does not answer that step, the record stays and the step runs again:
+  an outage never leaves such a folder in the trash (coordinator,
+  2026-12-10).
+- In the common case the read after the creates shows the folder made
+  first, the profile adopts it, and the provider puts its own empty
+  folders in the trash with no part of the engine. In the rare case
+  the profile adopted its own folder. The provider then reports a
+  change of the cloud root, and the probe asks
+  `Provider::root_merge`, whose default answers that no merge runs.
+- The provider moves files out of the adopted root only while the
+  engine holds the profile for the merge and no work of the profile
+  runs. Work that runs 120 seconds after the hold began
+  (`ROOT_MERGE_DRAIN_SECONDS`) is stopped, and its rows go back to the
+  queue. That bound is a design value of the build too. A worker that
+  is at a request ends it before the provider moves a file.
+- `pull-only` makes the cloud root at a first contact as the other
+  modes do, so it can be the later device too. It keeps its
+  confirmation across the switch for the same reason as `push-only`.
+- Two facts of Google Drive came out of the build. A walk names the top
+  of My Drive by the alias `root`, while the `parents` of an answer
+  hold its real id, so the record keeps the id that a listing gave.
+  Drive can read a folder inside a folder in the trash as not in the
+  trash, so the read of the end of a merge goes up to the first folder
+  in the trash.
 
 ## Verification
 

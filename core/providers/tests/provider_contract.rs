@@ -28,8 +28,8 @@ use vapor_providers::filesystem::{ManualFeedHandle, hash_hex_of_bytes};
 use vapor_providers::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder,
     PlannedHash, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
-    RemoteIdentity, RemoteListing, RemotePath, RemotePrecondition, RemovalLook, TransferOutcome,
-    TransferSession, TransferStep, UnlistedObject, UploadRequest,
+    RemoteIdentity, RemoteListing, RemotePath, RemotePrecondition, RemovalLook, RootMerge,
+    TransferOutcome, TransferSession, TransferStep, UnlistedObject, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -1331,6 +1331,41 @@ fn contract_a_take_never_makes_a_root_and_two_spellings_of_one_are_one_place() {
         assert!(
             provider.stat(&path).expect("stat").is_some(),
             "{name}: an upload after the take lands in the root"
+        );
+    }
+}
+
+#[test]
+fn contract_a_backend_with_one_object_for_a_name_merges_no_root() {
+    // None of these backends holds two folders of one name in one
+    // folder: no root is the later one of two, and the answer changes
+    // nothing, whatever the engine allows.
+    for under_test in providers_under_test() {
+        let name = under_test.name;
+        let provider = under_test.provider.as_ref();
+        let adopted = provider
+            .adopt_root(&under_test.roots.root, "contract-device")
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"))
+            .unwrap_or_default();
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        upload(
+            provider,
+            scratch.path(),
+            "kept.txt",
+            b"kept",
+            RemotePrecondition::None,
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        for may_act in [false, true] {
+            let answer = provider
+                .root_merge(&adopted, "another folder", may_act)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(answer, RootMerge::None, "{name}");
+        }
+        let path = RemotePath::new("kept.txt").expect("path");
+        assert!(
+            provider.stat(&path).expect("stat").is_some(),
+            "{name}: the root keeps what it holds"
         );
     }
 }

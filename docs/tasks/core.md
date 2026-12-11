@@ -134,24 +134,6 @@ a task costs a user.
 
 ## Providers
 
-- [ ] P-25 Two devices that make the same new cloud root folder in
-      Google Drive at the same moment make it twice. A first contact
-      looks for the folder and then creates it, and Drive lets two
-      folders in one place have one name. That holds for two fresh
-      profiles on one path, for a cloud folder path that the user sets
-      and that names no folder, and for two devices that answer
-      `recreate` in the same moment. Since 2026-11-29 a folder that an
-      upload makes on its way leaves a record, and the device whose
-      folder Drive made later merges it into the first one
-      (`data-flow.md` §The check after a Google Drive create). The
-      cloud root is made with no such record. What happens now: each
-      device adopts its own folder, the path names the one that Drive
-      made first on every device, and the device of the later one
-      holds with a `root-replaced` question. Nothing is mirrored and
-      nothing is lost. To close it: give the create of the root a
-      record, and let the device of the later folder take the first
-      one as its root when its own folder is empty. Read from the
-      code; no run showed it.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the

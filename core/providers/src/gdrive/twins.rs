@@ -38,6 +38,10 @@ use super::{
 };
 use crate::{FollowUpChange, ProviderError, RemoteChange, RemoteChangeKind, RemotePath, logging};
 
+mod root;
+
+pub(super) use root::RootReport;
+
 /// The property of a folder that an upload made on its way: a random
 /// token, which is also in the record of that create. A folder that
 /// carries the token of a record is the folder of that create.
@@ -266,6 +270,14 @@ fn property<'a>(object: &'a GdFile, name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// When Drive made `object`, or the time that a writer gave it.
+fn created_at(object: &GdFile) -> Option<SystemTime> {
+    object
+        .created_time
+        .as_deref()
+        .and_then(parse_rfc3339_millis)
+}
+
 /// Whether `object` is in the trash because a device took it out as
 /// the later one of two under one name ([`TWIN_PROPERTY`]).
 pub(super) fn left_as_the_later_of_two(object: &GdFile) -> bool {
@@ -320,13 +332,7 @@ pub(super) fn is_a_young_pair(one: &GdFile, other: &GdFile, now: SystemTime) -> 
     if !two_folders && !two_equal_files {
         return false;
     }
-    let made = |object: &GdFile| {
-        object
-            .created_time
-            .as_deref()
-            .and_then(parse_rfc3339_millis)
-    };
-    let (Some(first), Some(second)) = (made(one), made(other)) else {
+    let (Some(first), Some(second)) = (created_at(one), created_at(other)) else {
         return false;
     };
     // A time a little ahead of this clock is young too: the clocks
@@ -461,6 +467,13 @@ pub(super) struct TwinState {
     /// a question whose name holds one object again, so the next walk
     /// that is asked for is one of everything.
     walk_everything: bool,
+    /// The walks to the cloud root that made a folder and whose check
+    /// has not ended, by the text of their record ([`root`]).
+    roots: BTreeMap<String, root::RootMade>,
+    /// A check found that a merge changes the cloud root that the
+    /// provider works in: the next answer of the feed says that the
+    /// root changed.
+    root_in_question: bool,
 }
 
 impl TwinState {
@@ -526,6 +539,9 @@ impl TwinState {
     /// of what it holds as the proof that this device made it, so the
     /// folder is checked first.
     fn waits_for_its_folder(&self, made: &Made) -> bool {
+        if self.waits_for_a_root_check(made.record.parent_id(), made.record.made_at_ms()) {
+            return true;
+        }
         self.made.values().any(|other| {
             if !other.record.is_a_folder() {
                 return false;
@@ -1181,7 +1197,7 @@ impl GoogleDriveProvider {
     /// `Err` with the record when it is none of these, or too old.
     pub(super) fn resume_twin_record(&self, record: String) -> Result<(), String> {
         let Ok(parsed) = serde_json::from_str::<TwinRecord>(&record) else {
-            return Err(record);
+            return self.resume_root_record(record);
         };
         if parsed.is_out_of_date(SystemTime::now()) {
             return Err(record);
@@ -1638,6 +1654,7 @@ impl GoogleDriveProvider {
         };
         let mut budget = Budget(TWIN_REQUESTS_PER_POLL);
         self.place_the_told_creates(&mut budget);
+        self.settle_root_twins(&mut budget);
         // While a folder is merged, the merges keep half of the poll:
         // a merge refuses writes under its folder for as long as it
         // runs, and a burst of new files must not starve it.

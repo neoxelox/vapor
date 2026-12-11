@@ -50,8 +50,8 @@ use crate::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash,
     Provider, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
     RemoteChangesPage, RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath,
-    RemotePrecondition, RemovalLook, TransferOutcome, TransferSession, TransferStep, UploadRequest,
-    logging,
+    RemotePrecondition, RemovalLook, RootMerge, TransferOutcome, TransferSession, TransferStep,
+    UploadRequest, logging,
 };
 use oauth::StoredTokens;
 
@@ -769,6 +769,9 @@ macro_rules! file_fields {
 }
 
 const FILE_FIELDS: &str = file_fields!();
+/// The alias of the top of My Drive in a request. An answer names that
+/// folder by its id.
+const MY_DRIVE: &str = "root";
 /// [`FILE_FIELDS`] and the id of the version that holds the name. The
 /// check for a version that an upload replaced knows a version by its
 /// id ([`ReplacedCheck`]), and the id comes in three answers that the
@@ -3644,6 +3647,10 @@ impl GoogleDriveProvider {
     /// `make`, a folder that is missing on the way is made; without,
     /// the walk ends with `NotFound` there. Returns the id of the
     /// folder, which is its identity.
+    ///
+    /// Another device can make the same folders in the same moment, so
+    /// a walk that makes one leaves a record, and its folders carry the
+    /// token of that record ([`twins`]).
     fn take_root(
         &self,
         cloud_root: &str,
@@ -3652,9 +3659,10 @@ impl GoogleDriveProvider {
     ) -> Result<String, ProviderError> {
         let walk = self.start_root_walk();
         let segments = cloud_root_segments(cloud_root)?;
-        let mut parent_id = "root".to_string();
+        let mut parent_id = MY_DRIVE.to_string();
         let mut chain = Vec::with_capacity(segments.len());
-        for segment in &segments {
+        let mut made: Option<twins::RootReport> = None;
+        for (at, segment) in segments.iter().enumerate() {
             let folder = match self.find_child(&parent_id, segment)? {
                 Some(existing) if existing.mime_type == FOLDER_MIME => existing,
                 Some(_) => {
@@ -3662,7 +3670,23 @@ impl GoogleDriveProvider {
                         "cloudRoot component '{segment}' exists in Drive but is not a folder"
                     )));
                 }
-                None if make => self.create_folder(&parent_id, segment)?,
+                None if make => {
+                    let report = made.get_or_insert_with(|| {
+                        twins::RootReport::begin(&self.twins, &parent_id, &segments[at..])
+                    });
+                    match self.create_folder(&parent_id, segment, report.token()) {
+                        Ok(folder) => {
+                            report.made(&folder.id);
+                            folder
+                        }
+                        Err(error) => {
+                            if let Some(report) = made.take() {
+                                report.failed(&error);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
                 None => {
                     return Err(ProviderError::not_found(format!(
                         "the cloud root {cloud_root} has no folder '{segment}' in Google Drive"
@@ -3671,6 +3695,9 @@ impl GoogleDriveProvider {
             };
             chain.push(RootFolder::found(&folder, segment, &parent_id));
             parent_id = folder.id;
+        }
+        if let Some(report) = made {
+            report.landed();
         }
         self.remember_root_chain(walk, chain);
         // Another folder at the path: the provider keeps the root and
@@ -4379,7 +4406,14 @@ impl GoogleDriveProvider {
         }
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<GdFile, ProviderError> {
+    /// Makes a folder on the way to the cloud root, with the token of
+    /// the walk that makes it.
+    fn create_folder(
+        &self,
+        parent_id: &str,
+        name: &str,
+        token: &str,
+    ) -> Result<GdFile, ProviderError> {
         self.api_json(
             "POST",
             format!("{API_BASE}/files?fields=id,parents"),
@@ -4387,6 +4421,7 @@ impl GoogleDriveProvider {
                 "name": name,
                 "mimeType": FOLDER_MIME,
                 "parents": [parent_id],
+                "appProperties": { twins::MADE_PROPERTY: token },
             })),
         )
     }
@@ -4832,7 +4867,7 @@ impl Provider for GoogleDriveProvider {
         // The folder id is the identity: a folder re-created at the
         // same path gets a new id, and a renamed folder keeps its own.
         let walk = self.start_root_walk();
-        let mut parent_id = "root".to_string();
+        let mut parent_id = MY_DRIVE.to_string();
         let mut chain = Vec::new();
         for segment in cloud_root_segments(cloud_root)? {
             let folder = match self.find_child(&parent_id, segment)? {
@@ -4854,6 +4889,15 @@ impl Provider for GoogleDriveProvider {
         self.remember_root_chain(walk, chain);
         self.learn_the_account();
         Ok(Some(parent_id))
+    }
+
+    fn root_merge(
+        &self,
+        adopted: &str,
+        found: &str,
+        may_act: bool,
+    ) -> Result<RootMerge, ProviderError> {
+        self.root_merge_of(adopted, found, may_act)
     }
 
     fn request_counts(&self) -> Vec<RequestCount> {
@@ -5821,6 +5865,10 @@ impl Provider for GoogleDriveProvider {
         self.keep_replaced_versions();
         self.settle_twins();
         self.settle_deletion_checks();
+        // A merge of a cloud root that two devices made at the same
+        // moment waits for the engine, which hears of it as a change of
+        // the root.
+        let root_in_question = self.take_root_in_question();
         let Some(cursor) = cursor else {
             // The feed starts again here, and the changes before this
             // point are not read.
@@ -5831,7 +5879,7 @@ impl Provider for GoogleDriveProvider {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: start.start_page_token,
-                root_changed: false,
+                root_changed: root_in_question,
                 has_more: false,
             }));
         };
@@ -5868,11 +5916,12 @@ impl Provider for GoogleDriveProvider {
         // read. The feed does not report it again, so the engine is
         // told to compare everything.
         let mut place_unknown = false;
-        let mut root_changed = false;
+        let mut root_changed = root_in_question;
         let mut changes = Vec::new();
         for change in &list.changes {
             if let Some(file) = &change.file {
                 self.forget_trash_answers_of(file);
+                self.arm_root_checks_for(file);
             }
             let (on_the_root_path, moves_the_root) = self.root_path_change(change);
             root_changed |= moves_the_root;

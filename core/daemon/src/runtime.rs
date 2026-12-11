@@ -151,6 +151,12 @@ enum CloudRootOutcome {
     Replaced {
         found: Option<String>,
     },
+    /// The folder at the path is another one, of the same name, that
+    /// came first, and the provider merges the adopted root into it
+    /// ([`Provider::root_merge`]). The profile holds with no question
+    /// until the merge ends; then the folder at the path is adopted
+    /// ([`Self::Ready`]).
+    Merging,
     /// The provider refused the sign-in, so nothing about the root is
     /// known. Carries the provider's message.
     SignInRequired(String),
@@ -246,6 +252,9 @@ struct RootHold {
     decision_id: Option<i64>,
     /// An absence rather than a replacement.
     missing: bool,
+    /// A hold with no question, while the provider merges the adopted
+    /// cloud root into the folder at its path: since when.
+    merging: Option<Instant>,
 }
 
 /// A scan whose walk stopped for the provider and keeps its place.
@@ -325,6 +334,18 @@ struct FailedTry {
     may_have_made: bool,
 }
 
+/// What the state of the profile lets a probe of the cloud root do.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeLeave {
+    /// The provider works in the adopted root: a check reads the
+    /// identity, and takes nothing.
+    holds_the_root: bool,
+    /// The provider may move what the adopted root holds into the
+    /// folder at its path, when it merges the two: the profile holds
+    /// for that merge, and none of its work runs.
+    merge_may_act: bool,
+}
+
 /// Checks the cloud root, on whichever thread calls it, and carries out
 /// an answer about it. With no adopted root the root is made (when the
 /// backend allows) and adopted: the first contact. With one, the
@@ -335,26 +356,40 @@ struct FailedTry {
 /// folder that is there already asks.
 ///
 /// The provider works in the folder that it took last. While it holds
-/// the adopted root (`holds_the_root`), a check reads the identity and
-/// calls nothing that can make a folder. Otherwise a root that matches
-/// is taken ([`take_the_root`]), and so is every folder that the probe
-/// adopts.
+/// the adopted root ([`ProbeLeave::holds_the_root`]), a check reads the
+/// identity and calls nothing that can make a folder. Otherwise a root
+/// that matches is taken ([`take_the_root`]), and so is every folder
+/// that the probe adopts.
 ///
 /// `answer` is what the user answered about the root, while the
 /// profile holds for that question. It acts only on the root that the
 /// question was about: a root that settled another way in the meantime
 /// (the adopted folder came back, another folder came or went) gets the
 /// outcome of a check, and the answer is not carried out.
+///
+/// A folder at the path that is not the adopted one can be a twin: two
+/// devices made the folder of the root at the same moment, and the
+/// adopted one came second. The provider says whether it merges the
+/// adopted folder into the first one ([`Provider::root_merge`]); while
+/// it does, the profile holds with no question. A merge that ended is
+/// adopted only when the provider may act in it
+/// ([`ProbeLeave::merge_may_act`]), so no work of the profile spans the
+/// switch. A folder at a place that the user set since the adoption is
+/// no twin: it is asked about.
 fn probe_cloud_root(
     provider: Arc<dyn Provider>,
     cloud_root: &str,
     adopted: Option<crate::root_identity::AdoptedCloudRoot>,
     makes_a_new_folder: bool,
-    holds_the_root: bool,
+    leave: ProbeLeave,
     answer: Option<CloudAnswer>,
     device_id: &str,
 ) -> CloudRootOutcome {
     use crate::root_identity::{RootStatus, classify_cloud_probe};
+    let ProbeLeave {
+        holds_the_root,
+        merge_may_act,
+    } = leave;
     let unreachable = |error: vapor_providers::ProviderError| match error.kind {
         vapor_shared::ProviderErrorKind::Authentication => {
             CloudRootOutcome::SignInRequired(error.message)
@@ -563,6 +598,26 @@ fn probe_cloud_root(
                 Err(failed) => failed.outcome,
             }
         }
+        RootStatus::Replaced {
+            found: Some(found), ..
+        } if !adopted.identity.is_empty() && !adopted.elsewhere => {
+            match provider.root_merge(&adopted.identity, &found, merge_may_act) {
+                Ok(vapor_providers::RootMerge::UnderWay) => CloudRootOutcome::Merging,
+                Ok(vapor_providers::RootMerge::Done) if merge_may_act => {
+                    match adopt(false, Some(&found)) {
+                        Ok(identity) => CloudRootOutcome::Ready {
+                            adopted: Some(identity),
+                        },
+                        Err(failed) => failed.outcome,
+                    }
+                }
+                Ok(vapor_providers::RootMerge::Done) => CloudRootOutcome::Merging,
+                Ok(vapor_providers::RootMerge::None) => {
+                    CloudRootOutcome::Replaced { found: Some(found) }
+                }
+                Err(error) => unreachable(error),
+            }
+        }
         RootStatus::Replaced { found, .. } => CloudRootOutcome::Replaced { found },
     }
 }
@@ -710,6 +765,8 @@ fn forget_ended_removals(workers: &mut Vec<RemovalWorker>) {
 pub(crate) struct WorkersOfAnEnd {
     work: crate::provider_jobs::WorkInFlight,
     removals: Vec<RemovalWorker>,
+    /// The probe that merges two cloud folders of the root's name.
+    root_merge: Option<crate::provider_jobs::ProviderCall<CloudRootOutcome>>,
     provider: Arc<dyn vapor_providers::Provider>,
     database: PathBuf,
     clock: SharedClock,
@@ -726,28 +783,38 @@ pub(crate) struct StillRunning {
     /// The jobs of every kind that the pool runs, compared deletions
     /// included.
     pub(crate) jobs: usize,
+    /// The merge of two cloud folders of the root's name.
+    pub(crate) root_merge: bool,
 }
 
 impl StillRunning {
     pub(crate) fn any(self) -> bool {
-        self.deletions > 0 || self.removals > 0 || self.jobs > 0
+        self.deletions > 0 || self.removals > 0 || self.jobs > 0 || self.root_merge
     }
 }
 
 impl WorkersOfAnEnd {
     /// What still runs after a wait until `deadline` for the compared
-    /// deletions and the moves of files that do not sync. The other
-    /// jobs are counted with no wait.
+    /// deletions, the moves of files that do not sync, and the merge of
+    /// the cloud root. The other jobs are counted with no wait.
     pub(crate) fn wait(&mut self, deadline: Instant) -> StillRunning {
         let deletions = self.work.wait(deadline);
         for worker in &mut self.removals {
             worker.call.wait_until(deadline);
         }
         forget_ended_removals(&mut self.removals);
+        if self
+            .root_merge
+            .as_mut()
+            .is_some_and(|call| call.wait_until(deadline))
+        {
+            self.root_merge = None;
+        }
         StillRunning {
             deletions,
             removals: self.removals.len(),
             jobs: self.work.jobs(),
+            root_merge: self.root_merge.is_some(),
         }
     }
 
@@ -768,9 +835,11 @@ impl WorkersOfAnEnd {
     /// Waits for the workers until the deadline, and stores what the
     /// provider reported. When a worker still runs, waits on with no
     /// deadline, first for the compared deletions, then for each move
-    /// of files that do not sync, then for the other jobs of the pool,
-    /// and stores after each end. A worker that stopped acts on one
-    /// object at most, and it reports its record before it acts. The
+    /// of files that do not sync, then for the merge of the cloud root,
+    /// then for the other jobs of the pool, and stores after each end. A
+    /// worker that stopped acts on one object at most, and it reports
+    /// its record before it acts. A merge ends with the requests of one
+    /// probe ([`vapor_providers::Provider::root_merge`]). The
     /// pool runs no job after this, so its drop waits for no step: a
     /// job still in its queue only aborts the session that it holds.
     pub(crate) fn end(mut self, profile_id: &str) {
@@ -789,6 +858,10 @@ impl WorkersOfAnEnd {
                     still.removals.to_string(),
                 ),
                 ("provider_jobs", still.jobs.to_string()),
+                (
+                    "merges_of_the_cloud_root",
+                    u8::from(still.root_merge).to_string(),
+                ),
             ],
         );
         let mut deletions = still.deletions;
@@ -800,6 +873,10 @@ impl WorkersOfAnEnd {
         while let Some(worker) = self.removals.first_mut() {
             worker.call.wait();
             forget_ended_removals(&mut self.removals);
+            self.store(profile_id);
+        }
+        if let Some(mut call) = self.root_merge.take() {
+            call.wait();
             self.store(profile_id);
         }
         let mut jobs = self.work.jobs();
@@ -1038,6 +1115,9 @@ pub struct DaemonRuntime {
     provider_call_mode: crate::provider_jobs::ProviderCallMode,
     /// A cloud-root ensure or identity probe started on an earlier tick.
     cloud_root_call: Option<crate::provider_jobs::ProviderCall<CloudRootOutcome>>,
+    /// Whether that call may move files between two cloud folders of
+    /// the root's name ([`ProbeLeave::merge_may_act`]).
+    cloud_root_call_may_merge: bool,
     /// The answered decision that the probe in flight carries out.
     cloud_answer_call: Option<i64>,
     /// The answered decision that the next probe was started early for.
@@ -2864,7 +2944,7 @@ impl DaemonRuntime {
                     now,
                 )?,
                 makes_a_new_cloud_folder(sync_scope.sync_mode),
-                false,
+                ProbeLeave::default(),
                 None,
                 &device_id,
             ))
@@ -2890,6 +2970,7 @@ impl DaemonRuntime {
             CloudRootOutcome::Missing
         };
         let mut cloud_replacement: Option<Option<String>> = None;
+        let mut cloud_merging = false;
         let mut cloud_missing = false;
         let mut cloud_root_is_another_folder = false;
         let mut startup_sign_in_hold: Option<String> = None;
@@ -2926,6 +3007,12 @@ impl DaemonRuntime {
             CloudRootOutcome::Replaced { found } => {
                 crate::root_identity::forget_cloud_creation(&mut state_db)?;
                 cloud_replacement = Some(found);
+                false
+            }
+            // The profile holds with no question; the provider moves
+            // nothing before a later probe lets it.
+            CloudRootOutcome::Merging => {
+                cloud_merging = true;
                 false
             }
             CloudRootOutcome::Missing => {
@@ -3102,6 +3189,7 @@ impl DaemonRuntime {
             remote_poller: RemotePoller::new(DEFAULT_PROFILE_ID),
             provider_call_mode: crate::provider_jobs::ProviderCallMode::Inline,
             cloud_root_call: None,
+            cloud_root_call_may_merge: false,
             cloud_answer_call: None,
             cloud_answer_requested: None,
             cloud_answer_taken: None,
@@ -3197,6 +3285,8 @@ impl DaemonRuntime {
             runtime.hold_for_replaced_root(crate::root_identity::RootSide::Cloud, found, now)?;
         } else if cloud_missing {
             runtime.hold_for_missing_root(crate::root_identity::RootSide::Cloud, now)?;
+        } else if cloud_merging {
+            runtime.hold_for_root_merge(now)?;
         } else if let Some(message) = startup_sign_in_hold {
             runtime.mark_sign_in_required(&message, now);
         }
@@ -4156,6 +4246,7 @@ impl DaemonRuntime {
             outcome,
             CloudRootOutcome::Missing
                 | CloudRootOutcome::Replaced { .. }
+                | CloudRootOutcome::Merging
                 | CloudRootOutcome::Answered { .. }
                 | CloudRootOutcome::NewPlaceIsFree
         ) && self.release_sign_in_hold(now)
@@ -4272,6 +4363,7 @@ impl DaemonRuntime {
                     );
                 }
             }
+            CloudRootOutcome::Merging => self.hold_for_root_merge(now)?,
             CloudRootOutcome::Missing => {
                 crate::root_identity::forget_cloud_creation(&mut self.state_db)?;
                 self.hold_for_missing_root(crate::root_identity::RootSide::Cloud, now)?;
@@ -4498,7 +4590,11 @@ impl DaemonRuntime {
         let cloud_root = self.sync_scope.cloud_root.clone();
         let device_id = self.device_id.clone();
         let makes_a_new_folder = makes_a_new_cloud_folder(self.sync_scope.sync_mode);
-        let holds_the_root = self.cloud_root_taken;
+        let leave = ProbeLeave {
+            holds_the_root: self.cloud_root_taken,
+            merge_may_act: self.the_merge_may_act(now_inst, now),
+        };
+        self.cloud_root_call_may_merge = leave.merge_may_act;
         let mut call = crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "probe-cloud-root",
@@ -4508,7 +4604,7 @@ impl DaemonRuntime {
                     cloud_root.as_str(),
                     adopted,
                     makes_a_new_folder,
-                    holds_the_root,
+                    leave,
                     answer,
                     &device_id,
                 )
@@ -4777,7 +4873,12 @@ impl DaemonRuntime {
         }
         if let Some(hold) = self.root_holds.any() {
             let reason = hold.reason.clone();
-            self.app.set_run_state(RunState::Error, reason);
+            // A merge asks nothing of the user.
+            let state = match hold.merging {
+                Some(_) => RunState::Starting,
+                None => RunState::Error,
+            };
+            self.app.set_run_state(state, reason);
             return;
         }
         if let Some(reason) = self.one_way_hold.clone() {
@@ -5261,9 +5362,14 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         use crate::root_identity::{DECISION_KIND, OPTION_REATTACH, question};
-        if self.root_holds.of(side).is_some_and(|hold| !hold.missing) {
+        if self
+            .root_holds
+            .of(side)
+            .is_some_and(|hold| !hold.missing && hold.merging.is_none())
+        {
             return Ok(());
         }
+        self.note_a_root_merge_that_stopped(side, "asks which folder to sync");
         self.stop_cloud_only_removals_at_a_hold(side);
         self.withdraw_root_decisions(side, crate::root_identity::MISSING_DECISION_KIND, now)?;
         let root = self.root_text(side);
@@ -5301,6 +5407,7 @@ impl DaemonRuntime {
             reason: reason.clone(),
             decision_id: Some(decision_id),
             missing: false,
+            merging: None,
         });
         if self.app.snapshot().run_state != RunState::Paused {
             self.app.set_run_state(RunState::Error, reason);
@@ -5320,6 +5427,7 @@ impl DaemonRuntime {
         if self.root_holds.of(side).is_some_and(|hold| hold.missing) {
             return Ok(());
         }
+        self.note_a_root_merge_that_stopped(side, "waits for the folder");
         self.stop_cloud_only_removals_at_a_hold(side);
         self.withdraw_root_decisions(side, crate::root_identity::DECISION_KIND, now)?;
         let root = self.root_text(side);
@@ -5344,11 +5452,139 @@ impl DaemonRuntime {
             reason: reason.clone(),
             decision_id: Some(decision_id),
             missing: true,
+            merging: None,
         });
         if self.app.snapshot().run_state != RunState::Paused {
             self.app.set_run_state(RunState::Error, reason);
         }
         Ok(())
+    }
+
+    /// Holds the profile with no question while the provider merges the
+    /// adopted cloud root into the folder of the same name at its path,
+    /// which came first. A question about the cloud root goes: the
+    /// root is not missing, and the merge decides which folder syncs.
+    /// The provider bounds the merge; when it cannot end it, the
+    /// profile asks as for any other folder at the path.
+    fn hold_for_root_merge(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        use crate::root_identity::RootSide;
+        if self
+            .root_holds
+            .of(RootSide::Cloud)
+            .is_some_and(|hold| hold.merging.is_some())
+        {
+            return Ok(());
+        }
+        self.stop_cloud_only_removals_at_a_hold(RootSide::Cloud);
+        self.withdraw_root_questions(RootSide::Cloud, now)?;
+        let cloud_root = self.sync_scope.cloud_root.clone();
+        logging::info(
+            "Two cloud folders have the path of the cloud root, and the one that this profile adopted came second; holding the profile while the provider merges it into the first one",
+            &[
+                ("profile_id", self.profile_id.clone()),
+                ("cloud_root", cloud_root.clone()),
+            ],
+        );
+        let reason = format!(
+            "merging two cloud folders named {cloud_root} into one; sync waits until the merge ends"
+        );
+        self.root_holds.set(RootHold {
+            side: RootSide::Cloud,
+            reason: reason.clone(),
+            decision_id: None,
+            missing: false,
+            merging: Some(self.clock.now()),
+        });
+        if self.app.snapshot().run_state != RunState::Paused {
+            self.app.set_run_state(RunState::Starting, reason);
+        }
+        Ok(())
+    }
+
+    /// Writes the end of a merge of the cloud root that stopped, when
+    /// the hold of `side` is the one of that merge: the profile now
+    /// `asks` about the root.
+    fn note_a_root_merge_that_stopped(&self, side: crate::root_identity::RootSide, asks: &str) {
+        if self
+            .root_holds
+            .of(side)
+            .is_some_and(|hold| hold.merging.is_some())
+        {
+            logging::info(
+                "The merge of the two cloud folders of the cloud root cannot go on; the profile keeps the folder that it adopted and asks about the root",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("cloud_root", self.sync_scope.cloud_root.clone()),
+                    ("now", asks.to_string()),
+                ],
+            );
+        }
+    }
+
+    /// Whether the provider may move what the adopted cloud root holds,
+    /// in the probe that starts now. It may while the profile holds for
+    /// the merge of the root, the user did not pause sync, the throttle
+    /// state is not `Suspended`, and no work of the profile runs: no
+    /// transfer, scan, or removal reads or writes the root while its
+    /// files move. Work that still runs
+    /// [`constants::engine::ROOT_MERGE_DRAIN_SECONDS`] after the hold
+    /// began is stopped, and its rows go back to the queue.
+    ///
+    /// Each worker that is at a request then ends it first: a deletion
+    /// can take its object back out of the trash, and a changes poll
+    /// can do that for a deletion of an earlier run. An object that
+    /// comes back into a folder that the merge put in the trash would
+    /// stay there. No poll starts while the profile holds. A request
+    /// with no answer can still land later; the provider checks the
+    /// folder again after it moves the files.
+    fn the_merge_may_act(&mut self, now_inst: Instant, now: SystemTime) -> bool {
+        let Some(since) = self
+            .root_holds
+            .of(crate::root_identity::RootSide::Cloud)
+            .and_then(|hold| hold.merging)
+        else {
+            return false;
+        };
+        if self.user_paused
+            || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended
+        {
+            return false;
+        }
+        // Forgets the stopped removals that ended.
+        self.stop_cloud_only_removals(|_| false);
+        let executor = self.staged_executor.snapshot();
+        let running = executor.active_total > 0
+            || executor.owed_transfer
+            || self.running_reconcile_intent_id.is_some();
+        if running {
+            let waited = now_inst.saturating_duration_since(since);
+            if waited < Duration::from_secs(constants::engine::ROOT_MERGE_DRAIN_SECONDS) {
+                return false;
+            }
+            logging::info(
+                "Work of the profile still runs while the cloud root waits for its merge; stopping it, and its rows go back to the queue",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("executions", executor.active_total.to_string()),
+                    ("waited_seconds", waited.as_secs().to_string()),
+                ],
+            );
+            self.abort_and_release(now);
+            // No work of the profile runs now, so each leased row is one
+            // that the stop left: it goes back to the queue at once, as
+            // at a start.
+            if let Err(error) = self.state_db.recover_leased(now) {
+                logging::warning(
+                    "Could not put the stopped work back into the queue; the sweep of stale leases does it later",
+                    &[("error", error.to_string())],
+                );
+            }
+        }
+        self.earlier_polls.retain_mut(|poll| !poll.ended());
+        self.stopped_removals.is_empty()
+            && self.staged_executor.work_in_flight().jobs() == 0
+            && self.earlier_polls.is_empty()
+            && !self.remote_poller.poll_is_out()
     }
 
     /// Stops each `remove` answer that runs when the cloud root holds:
@@ -5420,10 +5656,20 @@ impl DaemonRuntime {
         }
         self.root_holds.clear(side);
         self.local_root_changed |= side == crate::root_identity::RootSide::Local;
-        logging::info(
-            "Sync root is back; releasing the profile",
-            &[("side", side.label().to_string())],
-        );
+        if hold.merging.is_some() {
+            logging::info(
+                "The merge of the two cloud folders of the cloud root ended; the profile syncs with the folder at its path",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("cloud_root", self.sync_scope.cloud_root.clone()),
+                ],
+            );
+        } else {
+            logging::info(
+                "Sync root is back; releasing the profile",
+                &[("side", side.label().to_string())],
+            );
+        }
     }
 
     /// Checks both roots on a cadence, each through a worker: the local
@@ -5564,6 +5810,15 @@ impl DaemonRuntime {
                     self.cloud_root_ready = false;
                     self.cloud_root_seen_missing = false;
                     self.hold_for_replaced_root(crate::root_identity::RootSide::Cloud, found, now)?;
+                }
+                CloudRootOutcome::Merging => {
+                    self.release_sign_in_hold(now);
+                    // The retry asks the provider again at the pace of
+                    // this check, and lets it move files once no work of
+                    // the profile runs.
+                    self.cloud_root_ready = false;
+                    self.cloud_root_seen_missing = false;
+                    self.hold_for_root_merge(now)?;
                 }
                 // A root that is ready has its place on record, and only
                 // the probe of a held root carries an answer, so no probe
@@ -6869,13 +7124,14 @@ impl DaemonRuntime {
         Ok(flushed)
     }
 
-    /// Waits until `deadline` at most for the compared deletions that
-    /// still run, and stores the work that the provider reported. A
-    /// deletion that compares what it takes out reports its record
-    /// before it takes anything out, and its end when the comparison
-    /// ends: a deletion that outlasts the wait after it reported its
-    /// record leaves that record stored, and the next start ends its
-    /// comparison.
+    /// Waits until `deadline` at most for the compared deletions and
+    /// the merge of the cloud root that still run, and stores the work
+    /// that the provider reported. A deletion that compares what it
+    /// takes out reports its record before it takes anything out, and
+    /// its end when the comparison ends: a deletion that outlasts the
+    /// wait after it reported its record leaves that record stored, and
+    /// the next start ends its comparison. A merge leaves its record
+    /// the same way.
     pub fn end_compared_deletions(&mut self, deadline: Instant) -> Result<(), DaemonRuntimeError> {
         let mut workers = self.hand_over_workers(deadline);
         let still = workers.wait(deadline);
@@ -6891,6 +7147,12 @@ impl DaemonRuntime {
                         removals_running.to_string(),
                     ),
                 ],
+            );
+        }
+        if still.root_merge {
+            logging::info(
+                "The merge of the two cloud folders of the cloud root still ran at the end of the wait of the stop; its record is stored, and the next start goes on with it",
+                &[("profile_id", self.profile_id.clone())],
             );
         }
         let now = self.clock.now_system();
@@ -6915,6 +7177,8 @@ impl DaemonRuntime {
     /// Stops the workers of this runtime that act in the cloud and
     /// hands them over: no compared deletion starts from now on, and
     /// each move of files that do not sync stops before its next file.
+    /// A probe that merges the cloud root goes with them. Any other
+    /// probe moves no file, and nothing waits for it.
     /// It moves the workers out and clones handles, and runs no other
     /// part of the runtime, so it serves a runtime that failed.
     /// `deadline` ends the first wait of [`WorkersOfAnEnd::end`].
@@ -6934,6 +7198,9 @@ impl DaemonRuntime {
         WorkersOfAnEnd {
             work,
             removals,
+            root_merge: self
+                .cloud_root_call
+                .take_if(|_| self.cloud_root_call_may_merge),
             provider: self.app.provider_arc(),
             database: self.state_db.path().to_path_buf(),
             clock: self.clock.clone(),
@@ -11162,6 +11429,77 @@ mod tests {
         /// sign-in fails with this error: a cloud with no route to it,
         /// or one that refuses the root.
         root_fails: Mutex<Option<vapor_providers::ProviderError>>,
+        /// While set, the provider merges the adopted cloud root into
+        /// the folder at its path, as Google Drive does with the later
+        /// one of two roots that two devices made at the same moment.
+        merge: Mutex<Option<MergeScript>>,
+        /// Once armed, the next call that merges the root with leave to
+        /// act waits before it acts.
+        acting_merge: CallHold,
+        /// Once armed, the next poll of the changes feed waits.
+        poll: CallHold,
+    }
+
+    /// A merge of the cloud root by [`SwitchedProvider`].
+    struct MergeScript {
+        /// The adopted folder, away from the path.
+        adopted: PathBuf,
+        /// The folder at the path, which came first.
+        into: PathBuf,
+        /// The calls with leave to act that answer `UnderWay` before
+        /// the one that moves the files.
+        steps: usize,
+        /// The leave of each call, in order.
+        asked: Vec<bool>,
+        /// The merge cannot go on: each call answers `None`.
+        gives_up: bool,
+        ended: bool,
+    }
+
+    impl MergeScript {
+        fn new(adopted: PathBuf, into: PathBuf, steps: usize) -> Self {
+            Self {
+                adopted,
+                into,
+                steps,
+                asked: Vec::new(),
+                gives_up: false,
+                ended: false,
+            }
+        }
+
+        fn answer(&mut self, may_act: bool) -> vapor_providers::RootMerge {
+            use vapor_providers::RootMerge;
+            self.asked.push(may_act);
+            if self.gives_up {
+                return RootMerge::None;
+            }
+            if self.ended {
+                return RootMerge::Done;
+            }
+            if !may_act {
+                return RootMerge::UnderWay;
+            }
+            if self.steps > 0 {
+                self.steps -= 1;
+                return RootMerge::UnderWay;
+            }
+            // Each file whose name is free moves; the marker of the
+            // adopted folder stays with it.
+            for entry in std::fs::read_dir(&self.adopted).expect("the adopted folder") {
+                let entry = entry.expect("an entry");
+                let name = entry.file_name();
+                if !entry.file_type().expect("a type").is_file()
+                    || name == constants::provider::ROOT_MARKER_FILE_NAME
+                    || self.into.join(&name).exists()
+                {
+                    continue;
+                }
+                std::fs::rename(entry.path(), self.into.join(&name)).expect("the move");
+            }
+            self.ended = true;
+            RootMerge::Done
+        }
     }
 
     impl RootCalls {
@@ -11330,6 +11668,27 @@ mod tests {
     impl Provider for SwitchedProvider {
         fn name(&self) -> &'static str {
             self.inner.name()
+        }
+        fn set_deleted_retention(&self, retention: Option<Duration>) {
+            self.inner.set_deleted_retention(retention);
+        }
+        fn root_merge(
+            &self,
+            adopted: &str,
+            found: &str,
+            may_act: bool,
+        ) -> Result<vapor_providers::RootMerge, vapor_providers::ProviderError> {
+            self.root_calls.store_answers()?;
+            self.gate()?;
+            self.root_calls.cloud_answers()?;
+            self.root_calls.enter();
+            if may_act {
+                self.root_calls.acting_merge.wait_if_armed();
+            }
+            match self.root_calls.merge.lock().expect("merge").as_mut() {
+                Some(script) => Ok(script.answer(may_act)),
+                None => self.inner.root_merge(adopted, found, may_act),
+            }
         }
         fn take_owed_transfer(
             self: Arc<Self>,
@@ -11517,6 +11876,7 @@ mod tests {
             max: usize,
         ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
             self.gate()?;
+            self.root_calls.poll.wait_if_armed();
             self.inner.poll_changes(cursor, max)
         }
     }
@@ -14307,6 +14667,9 @@ mod tests {
         ensure_fails: Option<vapor_shared::ProviderErrorKind>,
         /// Each adoption fails, the way a request with no answer does.
         adopt_fails: bool,
+        /// How often the provider was asked to merge the folder at the
+        /// path with the adopted one. It always says that it does.
+        merges_asked: std::sync::atomic::AtomicUsize,
     }
 
     impl ScriptedRoot {
@@ -14317,6 +14680,7 @@ mod tests {
                 taken,
                 ensure_fails: None,
                 adopt_fails: false,
+                merges_asked: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -14337,6 +14701,16 @@ mod tests {
     impl Provider for ScriptedRoot {
         fn name(&self) -> &'static str {
             self.inner.name()
+        }
+        fn root_merge(
+            &self,
+            _adopted: &str,
+            _found: &str,
+            _may_act: bool,
+        ) -> Result<vapor_providers::RootMerge, vapor_providers::ProviderError> {
+            self.merges_asked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vapor_providers::RootMerge::UnderWay)
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
             self.inner.capabilities()
@@ -14528,7 +14902,7 @@ mod tests {
                 creation: crate::root_identity::CloudCreation::None,
             }),
             true,
-            false,
+            ProbeLeave::default(),
             None,
             "testdev",
         );
@@ -14539,6 +14913,49 @@ mod tests {
             ),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn a_folder_at_a_place_that_the_user_set_is_not_merged() {
+        use crate::root_identity::{AdoptedCloudRoot, CloudCreation};
+        let temp = TempDir::new().expect("temp dir");
+        let root = temp.path().join("cloud");
+        std::fs::create_dir_all(&root).expect("root");
+        // Another folder is at the path of the adopted root, or at the
+        // path that the user set since the adoption.
+        for (elsewhere, merges) in [(false, 1), (true, 0)] {
+            let provider = Arc::new(ScriptedRoot::new(&["another"], None));
+            let outcome = probe_cloud_root(
+                provider.clone(),
+                &root.to_string_lossy(),
+                Some(AdoptedCloudRoot {
+                    identity: "adopted".to_string(),
+                    elsewhere,
+                    adopted_at: None,
+                    creation: CloudCreation::None,
+                }),
+                true,
+                ProbeLeave::default(),
+                None,
+                "testdev",
+            );
+            assert_eq!(
+                matches!(outcome, CloudRootOutcome::Merging),
+                !elsewhere,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                matches!(outcome, CloudRootOutcome::Replaced { .. }),
+                elsewhere,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                provider
+                    .merges_asked
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                merges
+            );
+        }
     }
 
     #[test]
@@ -14561,7 +14978,7 @@ mod tests {
                     creation: CloudCreation::Made("made".to_string()),
                 }),
                 true,
-                false,
+                ProbeLeave::default(),
                 answer,
                 "testdev",
             )
@@ -14604,7 +15021,7 @@ mod tests {
                     creation: CloudCreation::Recent,
                 }),
                 true,
-                false,
+                ProbeLeave::default(),
                 (!elsewhere).then_some(CloudAnswer::Recreate),
                 "testdev",
             )
@@ -14666,7 +15083,7 @@ mod tests {
                     creation,
                 }),
                 true,
-                false,
+                ProbeLeave::default(),
                 None,
                 "testdev",
             )
@@ -16891,6 +17308,345 @@ mod tests {
                 .join(constants::provider::ROOT_MARKER_FILE_NAME)
                 .is_file(),
             "the reattached folder carries a marker now"
+        );
+    }
+
+    /// Parks the adopted cloud root away from its path, and puts a
+    /// folder that another device adopted at the path, with the files
+    /// `theirs`: the root that the other device made first. The
+    /// provider merges the parked folder into it after `steps` calls
+    /// with leave to act. Returns the identity of that folder.
+    fn a_root_that_another_device_made_first(
+        fixture: &BidirectionalFixture,
+        calls: &RootCalls,
+        theirs: &[&str],
+        steps: usize,
+    ) -> String {
+        let parked = fixture._temp.path().join("parked");
+        std::fs::rename(&fixture.cloud_root, &parked).expect("park");
+        std::fs::create_dir_all(&fixture.cloud_root).expect("the first folder");
+        let identity = vapor_providers::FilesystemProvider::new()
+            .adopt_root(&fixture.cloud_root.to_string_lossy(), "other-device")
+            .expect("adopt")
+            .expect("an identity");
+        for name in theirs {
+            std::fs::write(fixture.cloud_root.join(name), name).expect("theirs");
+        }
+        *calls.merge.lock().expect("merge") =
+            Some(MergeScript::new(parked, fixture.cloud_root.clone(), steps));
+        identity
+    }
+
+    fn holds_for_the_merge(fixture: &BidirectionalFixture) -> bool {
+        fixture
+            .runtime
+            .root_holds
+            .of(crate::root_identity::RootSide::Cloud)
+            .is_some_and(|hold| hold.merging.is_some())
+    }
+
+    fn merge_calls(calls: &RootCalls) -> Vec<bool> {
+        calls
+            .merge
+            .lock()
+            .expect("merge")
+            .as_ref()
+            .map(|script| script.asked.clone())
+            .unwrap_or_default()
+    }
+
+    /// The provider is asked twice more, and has no leave to act.
+    fn assert_no_leave(fixture: &mut BidirectionalFixture, calls: &RootCalls) {
+        let before = merge_calls(calls).len();
+        assert!(fixture.tick_until(1_000, |_| merge_calls(calls).len() >= before + 2));
+        let asked = merge_calls(calls);
+        assert!(asked.iter().all(|may_act| !may_act), "{asked:?}");
+    }
+
+    /// A fixture whose one file is synced, with the provider of
+    /// [`BidirectionalFixture::new_with_root_calls`].
+    fn synced_with_root_calls(
+        sync_mode: vapor_shared::SyncMode,
+    ) -> (BidirectionalFixture, Arc<RootCalls>, Arc<ListingHold>) {
+        let (mut fixture, calls, hold) = BidirectionalFixture::new_with_root_calls(sync_mode);
+        fixture.tick(6_000);
+        let ours = fixture.watch_root.join("ours.txt");
+        std::fs::write(&ours, b"ours").expect("seed");
+        fixture.record_local_event(&ours, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            1
+        );
+        (fixture, calls, hold)
+    }
+
+    #[test]
+    fn a_cloud_root_that_another_device_made_first_is_merged_with_no_question() {
+        use crate::root_identity::RootSide;
+        let (mut fixture, calls, _hold) = synced_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        let first = a_root_that_another_device_made_first(&fixture, &calls, &["theirs.txt"], 1);
+
+        assert!(fixture.tick_until(6_000, holds_for_the_merge));
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Starting, "{snapshot:?}");
+        assert!(snapshot.reason.contains("merging"), "{}", snapshot.reason);
+        assert!(
+            fixture
+                .runtime
+                .root_holds
+                .any()
+                .is_some_and(|hold| hold.decision_id.is_none()),
+            "the hold asks nothing"
+        );
+
+        assert!(
+            fixture.tick_until(6_000, |fixture| fixture.runtime.root_holds.any().is_none()),
+            "the merge ends"
+        );
+        let asked = merge_calls(&calls);
+        assert_eq!(asked.first(), Some(&false), "{asked:?}");
+        assert!(
+            asked.ends_with(&[true, true]),
+            "the provider acts only while the profile holds: {asked:?}"
+        );
+        assert_eq!(
+            crate::root_identity::recorded_identity(fixture.runtime.state_db(), RootSide::Cloud)
+                .expect("read"),
+            Some(first),
+            "the folder made first is the cloud root"
+        );
+        fixture.converge(60);
+        assert_eq!(
+            fixture.runtime.app().snapshot().run_state,
+            RunState::Running
+        );
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join("theirs.txt")).expect("theirs came down"),
+            b"theirs.txt"
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("ours.txt")).expect("ours moved"),
+            b"ours"
+        );
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .decisions(true)
+                .expect("decisions")
+                .is_empty(),
+            "no question was ever asked"
+        );
+    }
+
+    #[test]
+    fn a_merge_that_cannot_go_on_asks_about_the_cloud_root() {
+        use crate::root_identity::{DECISION_KIND, RootSide};
+        let (mut fixture, calls, _hold) = synced_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        a_root_that_another_device_made_first(&fixture, &calls, &[], usize::MAX);
+        assert!(fixture.tick_until(6_000, holds_for_the_merge));
+
+        calls
+            .merge
+            .lock()
+            .expect("merge")
+            .as_mut()
+            .expect("script")
+            .gives_up = true;
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture
+                .open_root_question(DECISION_KIND, RootSide::Cloud)
+                .is_some()
+        }));
+        assert!(!holds_for_the_merge(&fixture));
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            1,
+            "nothing changes before the answer"
+        );
+    }
+
+    #[test]
+    fn work_that_outlasts_the_drain_is_stopped_before_the_provider_moves_files() {
+        let calls = Arc::new(RootCalls::default());
+        let upload = Arc::new(CallHold::default());
+        let (root_calls, held_upload) = (calls.clone(), upload.clone());
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: Arc::default(),
+                    downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: Arc::default(),
+                    listings_held: Arc::default(),
+                    root_calls,
+                    owed_copies: Arc::default(),
+                    held_upload,
+                })
+            },
+        );
+        let _release = ReleaseOnDrop(&upload);
+        fixture.on_workers(&calls);
+        fixture.tick(6_000);
+        // An upload that does not end runs when the hold starts.
+        upload.arm();
+        let slow = fixture.watch_root.join("slow.txt");
+        std::fs::write(&slow, b"slow").expect("seed");
+        fixture.record_local_event(&slow, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.tick_until(250, |_| upload.is_holding()));
+        a_root_that_another_device_made_first(&fixture, &calls, &[], 0);
+        assert!(fixture.tick_until(1_000, holds_for_the_merge));
+        let held_at = fixture.now_ms;
+
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.staged_executor.snapshot().active_total == 0
+        }));
+        assert!(
+            fixture.now_ms - held_at >= constants::engine::ROOT_MERGE_DRAIN_SECONDS * 1_000,
+            "the upload had its time to end: {} ms",
+            fixture.now_ms - held_at
+        );
+        // The upload is stopped, and its worker is still at a request.
+        assert_no_leave(&mut fixture, &calls);
+        upload.release();
+        assert!(fixture.tick_until(1_000, |_| merge_calls(&calls).contains(&true)));
+        assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.root_holds.any().is_none()));
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .cloud_root
+                .join("slow.txt")
+                .is_file()),
+            "the stopped upload runs again, into the first folder"
+        );
+    }
+
+    #[test]
+    fn a_pause_stops_the_merge_of_the_cloud_root_until_the_user_resumes() {
+        let (mut fixture, calls, _hold) = synced_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        a_root_that_another_device_made_first(&fixture, &calls, &[], 0);
+        assert!(fixture.tick_until(6_000, holds_for_the_merge));
+        control.request_pause();
+        assert_no_leave(&mut fixture, &calls);
+        assert!(holds_for_the_merge(&fixture));
+
+        control.request_resume();
+        assert!(fixture.tick_until(6_000, |fixture| fixture.runtime.root_holds.any().is_none()));
+        assert!(merge_calls(&calls).contains(&true));
+    }
+
+    #[test]
+    fn a_poll_that_is_out_ends_before_the_provider_moves_files() {
+        for of_an_earlier_runtime in [false, true] {
+            let (mut fixture, calls, _hold) =
+                synced_with_root_calls(vapor_shared::SyncMode::TwoWay);
+            let _release = ReleaseOnDrop(&calls.poll);
+            fixture.on_workers(&calls);
+            calls.poll.arm();
+            assert!(fixture.tick_until(1_000, |_| calls.poll.is_holding()));
+            if of_an_earlier_runtime {
+                let polls = fixture.runtime.take_polls_in_flight();
+                assert_eq!(polls.len(), 1);
+                fixture.runtime.poll_after(polls);
+            }
+            a_root_that_another_device_made_first(&fixture, &calls, &[], 0);
+            assert!(fixture.tick_until(1_000, holds_for_the_merge));
+
+            assert_no_leave(&mut fixture, &calls);
+            calls.poll.release();
+            assert!(
+                fixture.tick_until(1_000, |fixture| fixture.runtime.root_holds.any().is_none()),
+                "the merge ends: {:?}",
+                merge_calls(&calls)
+            );
+            assert!(merge_calls(&calls).contains(&true));
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_runtime_waits_for_a_merge_of_the_cloud_root() {
+        let (mut fixture, calls, _hold) = synced_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        let _release = ReleaseOnDrop(&calls.acting_merge);
+        fixture.on_workers(&calls);
+        a_root_that_another_device_made_first(&fixture, &calls, &[], 0);
+        // A probe with no leave moves nothing, and no end waits for it.
+        calls.hold();
+        assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.cloud_root_call.is_some()));
+        let mut workers = fixture.runtime.hand_over_workers(Instant::now());
+        assert!(!workers.wait(Instant::now()).any());
+        assert!(fixture.runtime.cloud_root_call.is_some());
+        calls.release();
+
+        calls.acting_merge.arm();
+        assert!(fixture.tick_until(1_000, |_| calls.acting_merge.is_holding()));
+        let mut workers = fixture.runtime.hand_over_workers(Instant::now());
+        let still = workers.wait(Instant::now());
+        assert!(still.root_merge && still.any());
+        assert!(merge_calls(&calls).iter().all(|may_act| !may_act));
+        calls.acting_merge.release();
+        workers.end("default");
+        assert_eq!(merge_calls(&calls).last(), Some(&true), "the merge ended");
+    }
+
+    #[test]
+    fn a_push_only_profile_keeps_its_confirmation_across_the_merge_and_its_mirror_trashes() {
+        let (mut fixture, calls, _hold) = synced_with_root_calls(vapor_shared::SyncMode::PushOnly);
+        // As with a trash on this device: the cloud folder keeps what a
+        // mirror removes.
+        fixture
+            .runtime
+            .app()
+            .provider()
+            .set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
+        a_root_that_another_device_made_first(&fixture, &calls, &["theirs.txt"], 0);
+        assert!(fixture.tick_until(6_000, holds_for_the_merge));
+        assert!(fixture.tick_until(6_000, |fixture| fixture.runtime.root_holds.any().is_none()));
+        assert!(
+            fixture.runtime.one_way_hold.is_none(),
+            "the confirmation is for the folder at the path, which stays"
+        );
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::one_way::DECISION_KIND, Some(&fixture.watch_root))
+                .expect("query")
+                .is_none()
+        );
+
+        fixture.converge(60);
+        assert!(fixture.cloud_root.join("ours.txt").is_file());
+        assert!(
+            !fixture.cloud_root.join("theirs.txt").exists(),
+            "the mirror removes what this device does not have"
+        );
+        let trash = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+        let trashed = std::fs::read_dir(&trash)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|day| day.path().join("theirs.txt").is_file());
+        assert!(
+            trashed,
+            "what the mirror removes goes to the trash of the cloud"
+        );
+        assert!(
+            !fixture.watch_root.join("theirs.txt").exists(),
+            "a push-only profile downloads nothing"
         );
     }
 

@@ -633,6 +633,26 @@ pub enum FollowUpChange {
     Finished(String),
 }
 
+/// What [`Provider::root_merge`] says of the adopted cloud root when
+/// the root path names another folder now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootMerge {
+    /// The backend did not merge the adopted root into that folder, and
+    /// does not: the engine asks the user, as for any other folder at
+    /// the path.
+    None,
+    /// The backend merges the adopted root into that folder and has not
+    /// finished. The engine holds the profile with no question, and
+    /// asks again. The answer is bounded: while the cloud answers, it
+    /// turns into `Done` or `None` within a time that the backend
+    /// states. A step that fails is an error, and not this answer.
+    UnderWay,
+    /// Everything that the adopted root held is in that folder, or in
+    /// the trash of the backend with the adopted root. The engine takes
+    /// that folder as the cloud root, with no question.
+    Done,
+}
+
 /// One entry of [`Provider::take_trash_gifts`]: the oldest days of the
 /// trash that a backend keeps for Vapor went to make room for an
 /// upload.
@@ -734,6 +754,32 @@ pub trait Provider: Send + Sync {
     ) -> Result<Option<String>, ProviderError> {
         let _ = device_id;
         self.root_identity(cloud_root)
+    }
+
+    /// Whether the adopted cloud root, the folder `adopted`, goes into
+    /// the folder `found` that the root path names now. A backend where
+    /// two folders can have one name in one folder can see two devices
+    /// make the same new cloud root at the same moment. The device of
+    /// the folder made later moves what it put there into the folder
+    /// made first, and puts its own folder in the trash.
+    ///
+    /// The probe of the root calls it on a worker. `may_act` is true
+    /// when the engine holds the profile for this merge and no work of
+    /// the profile is in flight: the backend may then move what the
+    /// adopted root holds. With no leave, the backend moves nothing out
+    /// of the adopted root, and puts neither it nor a folder that holds
+    /// it in the trash.
+    ///
+    /// The default is for a backend whose folder can have one object
+    /// under a name: another folder at the path is never a twin.
+    fn root_merge(
+        &self,
+        adopted: &str,
+        found: &str,
+        may_act: bool,
+    ) -> Result<RootMerge, ProviderError> {
+        let _ = (adopted, found, may_act);
+        Ok(RootMerge::None)
     }
 
     /// Lists the immediate children of `directory` (non-recursive, so
