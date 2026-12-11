@@ -281,6 +281,9 @@ The release procedure itself is the `vapor-release` skill and
   allowlist **before** a workflow references it (nested actions inside
   a composite action included), then SHA-pin it. Current list and the
   commands: `docs/ci/overview.md`.
+- A published release does not change: the repository setting
+  "immutable releases" locks its files and its tag. A release with a
+  wrong file gets a new version (owner, 2026-12-11).
 - App/daemon version compatibility rules must be maintained and tested
   per OS.
 - Product release version source-of-truth is the repository root `VERSION`

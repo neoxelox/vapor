@@ -201,7 +201,7 @@ to scripts.
   - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, and the assets of every published release (`./scripts/rollback.sh`)
   - calls `lint`, `test`, `perf`, and `soak` in parallel
   - `package (<platform>)` declares `needs: [preflight, lint, test, perf, soak]`, one matrix entry per shipping platform (`macos` on `macos-latest` under `release-macos` today), `./scripts/build.sh package`, the installer checked and installed on the runner (`verify-package.sh --install`), assets uploaded as the `release-<platform>` artifact
-  - `publish` declares `needs: [preflight, package]`, downloads every platform's assets, writes `Checksums.txt`, `gh release create/edit/upload`
+  - `publish` declares `needs: [preflight, package]`, downloads every platform's assets, writes `Checksums.txt`, `gh release create/edit/upload` on a draft, then `./scripts/rollback.sh --draft <tag>`
 
 ## Local parity command set
 

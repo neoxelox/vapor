@@ -2,12 +2,13 @@
 # The release gate: everything a release must pass, run by hand on the
 # maintainer's machine on the release commit that ./scripts/version.sh
 # made, before its branch is pushed, so the tree that it tests is the
-# tree that merges. Format, lint, the Tier 1 suite, the e2e suite once
-# per provider the harness knows, one soak cell of 30 minutes against
-# Google Drive, the latency cases against Google Drive, and the Tier VM
-# suite, which installs the release's installer in a macOS guest. The
-# Google Drive legs need the dedicated test account: its sign-in
-# (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth client
+# tree that merges. The immutable releases setting of the repository
+# (read with the maintainer's gh), format, lint, the Tier 1 suite, the
+# e2e suite once per provider the harness knows, one soak cell of 30
+# minutes against Google Drive, the latency cases against Google Drive,
+# and the Tier VM suite, which installs the release's installer in a
+# macOS guest. The Google Drive legs need the dedicated test account:
+# its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth client
 # (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET), exported or in
 # .env. They never run in CI and never against a personal account. The
 # Tier VM leg needs Tart and the guest image (./scripts/vm.sh --setup).
@@ -23,6 +24,20 @@ step() {
   echo
   echo "[release] $1"
 }
+
+# With the setting on, GitHub lets nobody change the files or the tag of
+# a published release. The gate reads it because the release workflow
+# cannot: only an admin of the repository can.
+step "immutable releases: the setting of the repository"
+if ! immutable="$(cd "$ROOT_DIR" && gh api "repos/{owner}/{repo}/immutable-releases" --jq .enabled)"; then
+  echo "[release] cannot read the immutable releases setting, so the gate stops. The line above says why. HTTP 404 has two causes: the setting is off, or the sign-in of gh is not an admin of the repository. See docs/operations/release-process.md"
+  exit 1
+fi
+if [[ "$immutable" != "true" ]]; then
+  echo "[release] immutable releases is off, so the files and the tag of a published release could change, and the gate stops. An admin turns it on in the settings of the repository on GitHub: General, Releases, Enable release immutability. See docs/operations/release-process.md"
+  exit 1
+fi
+echo "[release] immutable releases is on"
 
 # The sign-in of the test account ends after 7 days. The gate asks
 # Google first, so a sign-in that is missing or over stops the gate

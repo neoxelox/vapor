@@ -38,14 +38,16 @@ bash "$ROOT_DIR/scripts/tests/notes.sh"
 # script. Each process that a test starts is one more chance, and the
 # tests of version.sh and scope.sh start thousands. The fake `gh` of the
 # rollback test is a shell script, which Python cannot start on Windows.
+# The release gate runs on a Mac only, because of its Tier VM leg.
 case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW* | MSYS* | CYGWIN*)
-    echo "[test] Host is Windows. Skipping the script tests of version.sh, scope.sh, and rollback.sh."
+    echo "[test] Host is Windows. Skipping the script tests of version.sh, scope.sh, rollback.sh, and release.sh."
     ;;
   *)
     bash "$ROOT_DIR/scripts/tests/version.sh"
     bash "$ROOT_DIR/scripts/tests/scope.sh"
     bash "$ROOT_DIR/scripts/tests/rollback.sh"
+    bash "$ROOT_DIR/scripts/tests/release.sh"
     ;;
 esac
 # The installer's script and the checks of a package build are a macOS

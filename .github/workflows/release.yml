@@ -505,3 +505,10 @@ jobs:
           fi
 
           gh release upload "$TAG_NAME" dist/* --clobber
+
+      # A person publishes this draft, and nothing in a published
+      # release can be corrected. Reads only.
+      - name: Verify the draft holds what Checksums.txt names
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/rollback.sh --draft "$TAG_NAME"
