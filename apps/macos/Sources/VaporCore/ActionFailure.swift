@@ -55,6 +55,12 @@ extension VaporLocalizedCatalog {
   /// Why an action failed, for a person: the words of the CLI when it
   /// gave any, and the app's own when it could not.
   public func reason(for error: any Error) -> String {
+    if let held = error as? DaemonStartHeldBack {
+      return held.seconds.isFinite
+        ? formatted("failure_reason_start_held_back_format", Int64(held.seconds.rounded(.up)))
+        : formatted(
+          "failure_reason_crash_loop_paused_format", text("menubar_acknowledge_crash_loop_pause"))
+    }
     guard let error = error as? VaporCLIServiceError else {
       return (error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription
     }

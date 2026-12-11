@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// The questions waiting on the user (conflicts included), as counted
 /// by the daemon's status. Empty when nothing is waiting. The count is

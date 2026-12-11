@@ -4,6 +4,7 @@ import VaporTestSupport
 
 @testable import Vapor
 @testable import VaporCore
+@testable import VaporShell
 
 // What the app shows between a click and the next health tick: the read
 // that follows every action, and the reason when an action failed.
@@ -32,15 +33,17 @@ func theDaemonIsReadAfterEveryAction() async throws {
     ("restart", { $0.restartDaemon() }),
     ("uninstall(keep-running)", { $0.toggleAutoLaunch() }),
     ("uninstall(stop-now)", { $0.disableAutoLaunchAndStopNow() }),
-    ("acknowledge", { $0.acknowledgeCrashLoopPause() }),
     ("sign-in(default)", { $0.signIn() }),
   ]
   for action in actions {
     for failure in [nil, RecordingServiceController.Failure()] {
       let app = try AppFixture()
-      let held = [SignInRequest(providerKind: "gdrive", profileId: "default")]
-      app.viewModel.state.signInRequired = held
-      app.controller.statuses = [.sample(signInRequired: held)]
+      let held = DaemonStatusSnapshot.sample(
+        signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])
+      app.controller.statuses = [held]
+      app.viewModel.apply(
+        DaemonReading(
+          service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: held))
       app.controller.failures[action.operation] = failure
 
       action.start(app.viewModel)
@@ -147,6 +150,53 @@ func aFailedSignInKeepsTheNoticeAndSaysWhyUntilTheProfileIsSignedIn() async thro
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
       status: .sample(provider: "gdrive")))
   #expect(app.viewModel.state.actionFailure == nil)
+}
+
+@MainActor
+@Test
+func aFailureGoesWhenTheDaemonShowsWhatTheActionWasFor() throws {
+  let app = try AppFixture()
+  func fail(_ action: ShellAction) {
+    app.viewModel.state.actionFailure = ActionFailure(action: action, reason: "why")
+  }
+  func read(
+    _ status: DaemonStatusSnapshot?, _ health: ServiceHealthOutcome = .running,
+    autoLaunch: Bool = true
+  ) -> ShellAction? {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: autoLaunch),
+        status: status))
+    return app.viewModel.state.actionFailure?.action
+  }
+
+  // A refused restart leaves the old daemon up, and that is no success.
+  #expect(read(.sample()) == nil)
+  fail(.restart)
+  #expect(read(.sample()) == .restart)
+  #expect(read(nil) == .restart)
+  #expect(read(.sample()) == nil, "the daemon went away and came back")
+
+  // The setting is the one that the user asked for, from a terminal or
+  // from a command that ended late.
+  for action in [ShellAction.startAtLogin, .stopNow] {
+    fail(action)
+    #expect(read(.sample()) == action)
+    #expect(read(nil, .notInstalled, autoLaunch: false) == nil)
+    #expect(read(.sample()) == nil)
+  }
+
+  fail(.acknowledgeCrashLoop)
+  #expect(read(nil, .crashLoopPaused) == .acknowledgeCrashLoop)
+  #expect(read(nil, .stoppedExpected) == nil)
+
+  fail(.syncNow)
+  #expect(read(.sample()) == .syncNow)
+  #expect(read(.sample(reconcileState: "running")) == nil)
+
+  // No read of the daemon says that a file was written.
+  fail(.language)
+  #expect(read(.sample()) == .language)
 }
 
 @MainActor

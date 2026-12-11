@@ -124,6 +124,32 @@ func aFailedReadIsReportedOnceAfterTheLastTry() {
 }
 
 @Test
+func theTimerReadsWithNoRequest() async {
+  let controller = RecordingServiceController()
+  let queue = DispatchQueue(label: "test.daemon-health.timer")
+  let (readings, continuation) = AsyncStream.makeStream(of: DaemonReading.self)
+  let monitor = DaemonHealthMonitor(
+    manager: DaemonLifecycleManager(launchAgentController: controller),
+    interval: 0.001,
+    queue: queue,
+    clock: { 0 },
+    schedule: { _, _ in },
+    onReading: { continuation.yield($0) },
+    onFailure: { _ in }
+  )
+
+  monitor.start()
+  // Two of them: each read sets the timer again.
+  var read: [DaemonReading] = []
+  for await reading in readings.prefix(2) {
+    read.append(reading)
+  }
+  monitor.stop()
+
+  #expect(read == [reading(.running, .sample()), reading(.running, .sample())])
+}
+
+@Test
 func aStoppedMonitorReadsNothingMore() {
   let reads = MonitorFixture()
   reads.controller.statuses = [nil]

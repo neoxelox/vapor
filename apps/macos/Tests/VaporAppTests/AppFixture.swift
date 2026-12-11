@@ -1,8 +1,8 @@
 import Foundation
 import VaporTestSupport
 
-@testable import Vapor
 @testable import VaporCore
+@testable import VaporShell
 
 /// An app shell over the recording fake, with a runtime directory of its
 /// own.

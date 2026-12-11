@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// Why the last action did not work, next to its control. Empty while
 /// the failure is of none of `actions`.

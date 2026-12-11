@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// Which names sync never looks at: the ignore files of the folders, and
 /// the user's own rules before and after them.

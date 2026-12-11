@@ -58,6 +58,16 @@ func aFailureWithNoWordsOfTheCLIGetsTheAppsOwn() {
 }
 
 @Test
+func aStartThatTheCrashLoopGuardHoldsBackSaysWhatEndsTheWait() {
+  let catalog = shippedCatalog()
+
+  #expect(catalog.reason(for: DaemonStartHeldBack(seconds: 7.2)).hasSuffix("Try again in 8 s."))
+  #expect(
+    catalog.reason(for: DaemonStartHeldBack(seconds: .infinity))
+      .contains(catalog.text("menubar_acknowledge_crash_loop_pause")))
+}
+
+@Test
 func everyActionHasItsSentenceInTheCatalog() {
   let catalog = shippedCatalog()
   for action in ShellAction.allCases {
@@ -72,8 +82,6 @@ private func reason(standardError: String, exitCode: Int32 = 1) -> String {
       arguments: ["auth", "login"], exitCode: exitCode, standardError: standardError))
 }
 
-/// The English catalog of the app. The store that finds its own bundle
-/// can find one that another test made.
 private func shippedCatalog() -> VaporLocalizedCatalog {
-  VaporLocalizationStore(bundle: .module).resolve(languageCode: "en")
+  VaporLocalizationStore().resolve(languageCode: "en")
 }

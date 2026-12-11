@@ -50,6 +50,14 @@ extension AppShellViewModel {
     )
   }
 
+  /// A command can work and start no daemon, because the crash-loop
+  /// guard holds the start back. For the user that is a failure.
+  func reportHeldBackStart(_ result: DaemonLifecycleActionResult, of action: ShellAction) {
+    if case .relaunchDeferred(let seconds) = result {
+      report(DaemonStartHeldBack(seconds: seconds), of: action)
+    }
+  }
+
   func clearFailure(of action: ShellAction) {
     if state.actionFailure?.action == action {
       state.actionFailure = nil

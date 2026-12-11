@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 private enum SidebarDestination: CaseIterable, Identifiable {
   case dashboard

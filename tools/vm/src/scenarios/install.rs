@@ -86,7 +86,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V45",
             name: "first-start-writes-no-default",
-            proves: "after the first start vapor.json holds the start-at-login choice and the identity of the device and no other setting, and a setting changed in Settings adds its own key only",
+            proves: "after the first start vapor.json holds the start-at-login choice and the identity of the device and no other setting, the runtime directory is private to the user, and a setting changed in Settings adds its own key only",
             guest: GuestKind::Fresh,
             run: first_start_writes_no_default,
         },
@@ -251,6 +251,17 @@ fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
         "after the first start vapor.json holds the keys {keys:?}, expected {first:?}"
     );
     ctx.note(format!("after the first start: {}", keys.join(", ")));
+    // The app is the first thing that runs on a new install, and its log
+    // is what makes the runtime directory.
+    let modes = ctx
+        .guest
+        .sh_ok("cd ~/.vapor && stat -f '%Lp %N' . logs logs/vapor.log")?;
+    ensure!(
+        modes
+            .lines()
+            .eq(["700 .", "700 logs", "600 logs/vapor.log"]),
+        "other users of the Mac can read the runtime directory: {modes}"
+    );
 
     ctx.app().click(SETTINGS_USE_GITIGNORE, None)?;
     wait_until(

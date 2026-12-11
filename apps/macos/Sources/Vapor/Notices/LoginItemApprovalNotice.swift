@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// Shown when macOS blocks the login item: the toggle alone would
 /// claim "starts at login" while the app never launches. Follows the

@@ -13,6 +13,18 @@ public enum DaemonLifecycleActionResult: Equatable, Sendable {
   case notInstalled
 }
 
+/// Why a command that worked started no daemon: the crash-loop guard
+/// holds the start back.
+public struct DaemonStartHeldBack: Error, Equatable, Sendable {
+  /// How long the guard still holds it: without end in a crash-loop
+  /// pause, which only the user ends.
+  public var seconds: TimeInterval
+
+  public init(seconds: TimeInterval) {
+    self.seconds = seconds
+  }
+}
+
 /// The health of the daemon job, as `vapor service status` reads it.
 /// The supervisor job does the restarts; the app only shows what it
 /// finds. `restartDeferred` covers an exit that the supervisor has not
@@ -22,6 +34,8 @@ public enum ServiceHealthOutcome: Equatable, Sendable {
   case notInstalled
   case stoppedExpected
   case restartDeferred(TimeInterval)
+  /// The daemon does not run, and no start works until the user
+  /// acknowledges the pause.
   case crashLoopPaused
 }
 

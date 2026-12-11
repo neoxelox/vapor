@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// What does not sync for now, and why: folders on another disk, and
 /// files that a program still writes. The daemon counts both; each line

@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 struct DiagnosticsView: View {
   @ObservedObject var viewModel: AppShellViewModel

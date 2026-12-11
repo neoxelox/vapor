@@ -3,7 +3,7 @@ import VaporCore
 
 /// The settings the app writes to `vapor.json`.
 extension AppShellViewModel {
-  func setUseGitignore(_ enabled: Bool) {
+  public func setUseGitignore(_ enabled: Bool) {
     guard configuration.useGitignore != enabled else {
       return
     }
@@ -13,7 +13,7 @@ extension AppShellViewModel {
     }
   }
 
-  func setUseVaporignore(_ enabled: Bool) {
+  public func setUseVaporignore(_ enabled: Bool) {
     guard configuration.useVaporignore != enabled else {
       return
     }
@@ -25,15 +25,15 @@ extension AppShellViewModel {
     }
   }
 
-  func updatePreIgnoreRulesDraft(_ rules: String) {
+  public func updatePreIgnoreRulesDraft(_ rules: String) {
     state.preIgnoreRules = rules
   }
 
-  func updatePostIgnoreRulesDraft(_ rules: String) {
+  public func updatePostIgnoreRulesDraft(_ rules: String) {
     state.postIgnoreRules = rules
   }
 
-  func saveIgnoreRuleSettings() {
+  public func saveIgnoreRuleSettings() {
     let preIgnoreRules = VaporConfiguration.rules(fromEditorText: state.preIgnoreRules)
     let postIgnoreRules = VaporConfiguration.rules(fromEditorText: state.postIgnoreRules)
     state.preIgnoreRules = VaporConfiguration.editorText(for: preIgnoreRules)
@@ -63,7 +63,7 @@ extension AppShellViewModel {
     }
   }
 
-  func setLanguage(_ language: String) {
+  public func setLanguage(_ language: String) {
     let sanitizedLanguage = Self.normalizedLanguage(language)
 
     guard configuration.language != sanitizedLanguage else {

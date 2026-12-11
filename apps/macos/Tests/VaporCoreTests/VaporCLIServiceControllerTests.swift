@@ -106,19 +106,25 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
     try controller.status()
       == ServiceStatusSnapshot(health: .crashLoopPaused, autoLaunchEnabled: true))
 
-  func health(_ report: String) throws -> ServiceHealthOutcome {
-    runner.standardOutput = report
+  func health(_ health: String, paused: Bool = false) throws -> ServiceHealthOutcome {
+    runner.standardOutput = """
+      {"health":"\(health)","remainingSeconds":2.0,"autoLaunch":false,
+       "crashLoop":{"paused":\(paused)}}
+      """
     return try controller.status().health
   }
-  #expect(try health(#"{"health":"running","autoLaunch":false}"#) == .running)
-  #expect(try health(#"{"health":"not-installed","autoLaunch":false}"#) == .notInstalled)
+  #expect(try health("running") == .running)
+  #expect(try health("not-installed") == .notInstalled)
   // A service manager out of reach has no job of this install.
-  #expect(try health(#"{"health":"not-reached","autoLaunch":false}"#) == .notInstalled)
-  #expect(try health(#"{"health":"stopped-expected","autoLaunch":false}"#) == .stoppedExpected)
-  #expect(
-    try health(#"{"health":"restart-deferred","remainingSeconds":2.0,"autoLaunch":false}"#)
-      == .restartDeferred(2.0))
+  #expect(try health("not-reached") == .notInstalled)
+  #expect(try health("stopped-expected") == .stoppedExpected)
+  #expect(try health("restart-deferred") == .restartDeferred(2.0))
   #expect(try !controller.status().autoLaunchEnabled)
+
+  // Quit Vapor stops the daemon on purpose, and the pause outlives it.
+  // A daemon that login started next to a pause runs all the same.
+  #expect(try health("stopped-expected", paused: true) == .crashLoopPaused)
+  #expect(try health("running", paused: true) == .running)
 
   // `check` restarts a daemon, and the supervisor job is its one
   // caller. The app only reads.
@@ -126,7 +132,7 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
 
   // A value the read cannot give is refused, not guessed.
   #expect(throws: VaporCLIServiceError.self) {
-    try health(#"{"health":"restarted-after-crash","autoLaunch":false}"#)
+    try health("restarted-after-crash")
   }
 }
 

@@ -1,8 +1,8 @@
 import Foundation
 import Testing
 
-@testable import Vapor
 @testable import VaporCore
+@testable import VaporShell
 
 @MainActor
 @Test

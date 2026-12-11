@@ -7,7 +7,7 @@ extension AppShellViewModel {
   /// cloud folder, and the reads after the sign-in wait for that. A
   /// failure leaves the notice up with the reason, so the user can try
   /// again; one profile that fails does not keep the next from its turn.
-  func signIn() {
+  public func signIn() {
     guard !state.signInInProgress, !state.signInRequired.isEmpty else {
       return
     }

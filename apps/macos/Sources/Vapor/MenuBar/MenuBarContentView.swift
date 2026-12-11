@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 struct MenuBarContentView: View {
   @Environment(\.openWindow) private var openWindow
@@ -50,7 +51,7 @@ struct MenuBarContentView: View {
       Button(viewModel.localized("menubar_restart_daemon")) {
         viewModel.restartDaemon()
       }
-      .disabled(!viewModel.state.autoLaunchEnabled)
+      .disabled(!viewModel.state.canRestart)
       .help(viewModel.localized("restart_needs_auto_launch_hint"))
       ActionFailureNotice(viewModel: viewModel, actions: [.restart])
       Divider()

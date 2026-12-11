@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// Shown while a provider refused the sign-in: what happened, that
 /// nothing is lost, and the button that opens the consent page. The

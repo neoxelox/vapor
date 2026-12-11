@@ -1,17 +1,17 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
-/// The on-demand sync on the Dashboard: a button, and while the scan
-/// is held by the throttle, one line saying the button is the way past
-/// it. Hidden while the daemon is not reachable, since there is nothing
-/// to ask.
+/// The on-demand sync on the Dashboard: a button, and while sync is
+/// suspended, one line that says when the scan starts. Hidden while the
+/// daemon is not reachable, since there is nothing to ask.
 struct SyncNowControl: View {
   @ObservedObject var viewModel: AppShellViewModel
 
   var body: some View {
     if viewModel.state.daemonIsReachable {
       VStack(alignment: .leading, spacing: 4) {
-        if viewModel.state.scanIsWaiting {
+        if viewModel.state.scanWaitsForResume {
           Text(viewModel.localized("scan_waiting_hint"))
             .font(.caption)
             .foregroundStyle(.secondary)

@@ -570,6 +570,7 @@ pub const MENU_AUTO_LAUNCH: &str = "menubar_toggle_auto_launch";
 pub const MENU_SYNC_NOW: &str = "menubar_sync_now";
 pub const MENU_RESTART: &str = "menubar_restart_daemon";
 pub const MENU_QUIT: &str = "menubar_quit_vapor";
+pub const MENU_ACKNOWLEDGE: &str = "menubar_acknowledge_crash_loop_pause";
 /// The Settings item of the app menu. SwiftUI adds it and gives it no
 /// identifier; its title is the system's own.
 pub const APP_MENU_SETTINGS: &str = "title=Settings…";
@@ -658,6 +659,7 @@ mod tests {
             MENU_SYNC_NOW,
             MENU_RESTART,
             MENU_QUIT,
+            MENU_ACKNOWLEDGE,
         ] {
             assert!(!copy.get(key).expect("a menu item's key").is_empty());
         }

@@ -3,11 +3,11 @@ import Foundation
 import VaporCore
 
 @MainActor
-final class AppShellViewModel: ObservableObject {
-  /// Views read the state; only the view model writes it. Each group of
-  /// actions has an extension in a file of its own, which is why neither
-  /// this nor the parts below are private.
-  @Published var state: AppShellState = .initial
+public final class AppShellViewModel: ObservableObject {
+  /// Views read the state, and only this module writes it. Each group of
+  /// actions has an extension in a file of its own, which is why the
+  /// parts below are not private.
+  @Published public internal(set) var state: AppShellState = .initial
   var daemonLifecycleManager: DaemonLifecycleManager
   let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
@@ -22,6 +22,8 @@ final class AppShellViewModel: ObservableObject {
   var runtimeController: (any AppRuntimeControlling)?
   var lifecycleCoordinator: AppLifecycleCoordinator?
   var hasScheduledBootstrap = false
+  /// Whether a daemon answered the last read.
+  var daemonAnswers = false
   /// Changes of the start-at-login setting that have not ended.
   var autoLaunchChangesInProgress = 0
   /// The main queue keeps the readings in their order, so an older one
@@ -36,7 +38,7 @@ final class AppShellViewModel: ObservableObject {
     }
   )
 
-  convenience init() {
+  public convenience init() {
     let configurationStore = VaporConfigurationStore()
     let configurationLoadResult = configurationStore.loadResult()
     let configuration = configurationLoadResult.configuration
@@ -122,37 +124,37 @@ final class AppShellViewModel: ObservableObject {
     )
   }
 
-  var availableLanguageCodes: [String] {
+  public var availableLanguageCodes: [String] {
     localization.availableLanguageCodes
   }
 
   /// The state, and the provider it is about. Before the first answer of
   /// the daemon there is no state of a provider to speak of.
-  var statusLine: String {
+  public var statusLine: String {
     let label = localized(state.syncState.labelLocalizationKey)
     return state.syncState == .checking
       ? label : localized("status_line_format", label, state.providerName)
   }
 
-  var versionDisplay: String {
+  public var versionDisplay: String {
     VaporBuildInfo.displayVersion
   }
 
-  var buildVersionDisplay: String {
+  public var buildVersionDisplay: String {
     VaporBuildInfo.buildVersion
   }
 
-  var hasPendingIgnoreRuleChanges: Bool {
+  public var hasPendingIgnoreRuleChanges: Bool {
     VaporConfiguration.rules(fromEditorText: state.preIgnoreRules) != configuration.preIgnoreRules
       || VaporConfiguration.rules(fromEditorText: state.postIgnoreRules)
         != configuration.postIgnoreRules
   }
 
-  func localized(_ key: String) -> String {
+  public func localized(_ key: String) -> String {
     localization.text(key)
   }
 
-  func localized(_ key: String, _ arguments: CVarArg...) -> String {
+  public func localized(_ key: String, _ arguments: CVarArg...) -> String {
     localization.formatted(key, arguments)
   }
 

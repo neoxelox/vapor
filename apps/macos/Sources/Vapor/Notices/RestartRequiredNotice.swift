@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// Shown while the daemon reports that a setting needing a restart
 /// changed, with the action that applies it. Empty otherwise.
@@ -17,7 +18,7 @@ struct RestartRequiredNotice: View {
           viewModel.restartDaemon()
         }
         .controlSize(.small)
-        .disabled(!viewModel.state.autoLaunchEnabled)
+        .disabled(!viewModel.state.canRestart)
         .help(viewModel.localized("restart_needs_auto_launch_hint"))
         .accessibilityIdentifier(AccessibilityID.Notice.restart)
       }

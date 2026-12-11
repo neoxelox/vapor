@@ -199,8 +199,10 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     // this install.
     case VaporConstants.ServiceHealth.notInstalled, VaporConstants.ServiceHealth.notReached:
       return .notInstalled
+    // Quit stops the daemon on purpose, in a pause too. The pause is
+    // what keeps the next start from working, so it comes first.
     case VaporConstants.ServiceHealth.stoppedExpected:
-      return .stoppedExpected
+      return response.crashLoop.paused ? .crashLoopPaused : .stoppedExpected
     case VaporConstants.ServiceHealth.restartDeferred:
       return .restartDeferred(response.remainingSeconds ?? 0)
     case VaporConstants.ServiceHealth.crashLoopPaused:
@@ -300,9 +302,14 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   }
 
   private struct StatusResponse: Decodable {
+    struct CrashLoop: Decodable {
+      let paused: Bool
+    }
+
     let health: String
     let remainingSeconds: Double?
     let autoLaunch: Bool
+    let crashLoop: CrashLoop
   }
 
   /// Mirrors `core/ipc/src/protocol.rs::StatusResponse` (the fields the

@@ -3,7 +3,8 @@ import VaporCore
 
 /// The main window, the menu bar item, and the end of the app.
 extension AppShellViewModel {
-  func configureAppRuntimeControllerIfNeeded(_ runtimeController: any AppRuntimeControlling) {
+  public func configureAppRuntimeControllerIfNeeded(_ runtimeController: any AppRuntimeControlling)
+  {
     guard self.runtimeController == nil else {
       return
     }
@@ -13,7 +14,7 @@ extension AppShellViewModel {
     logger.debug("Configured app runtime lifecycle controller")
   }
 
-  func prepareMenubarOnlyStartupSurface() {
+  public func prepareMenubarOnlyStartupSurface() {
     DispatchQueue.main.async { [weak self] in
       guard let self else {
         return
@@ -24,15 +25,15 @@ extension AppShellViewModel {
     }
   }
 
-  func handleMainWindowClosed() {
+  public func handleMainWindowClosed() {
     lifecycleCoordinator?.handleMainWindowClosed()
   }
 
-  func handleOpenFromMenuBar() {
+  public func handleOpenFromMenuBar() {
     lifecycleCoordinator?.handleOpenFromMenuBar()
   }
 
-  func handleQuitFromMenuBar() async {
+  public func handleQuitFromMenuBar() async {
     // Drain the health tick off the main actor first: `stop()` blocks on
     // the health queue behind any in-flight `vapor service status`, which
     // could otherwise beachball the main thread. Running it on

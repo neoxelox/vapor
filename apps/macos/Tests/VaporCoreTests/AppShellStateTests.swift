@@ -112,6 +112,26 @@ func needsUserActionFollowsEveryStateOnlyTheUserCanClear() {
   #expect(state.needsUserAction)
   state.syncState = .paused
   #expect(!state.needsUserAction)
+
+  // Nobody clicked when the daemon did not start with the app. The
+  // other failures answer a click, and the user has seen them.
+  for action in ShellAction.allCases {
+    state.actionFailure = ActionFailure(action: action, reason: "why")
+    #expect(state.needsUserAction == (action == .bootstrap))
+  }
+}
+
+@Test
+func onlyASuspensionMakesAScanWaitForSyncToResume() {
+  var state = AppShellState.initial
+  state.scanIsWaiting = true
+  for syncState in SyncSurfaceState.allCases {
+    state.syncState = syncState
+    #expect(state.scanWaitsForResume == (syncState == .suspended))
+  }
+  state.syncState = .suspended
+  state.scanIsWaiting = false
+  #expect(!state.scanWaitsForResume)
 }
 
 @Test

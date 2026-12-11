@@ -124,8 +124,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// (`vapor decisions list`): a conflict, a missing or replaced sync
   /// root, a file that changed type.
   public var decisions: UInt64
-  /// The whole-scope scan is queued but the throttle holds it (the
-  /// user is active, the machine is busy). Sync now runs it anyway.
+  /// A scan is queued and has not started. The daemon gives the reason,
+  /// which is in `syncDetail`: sync is suspended, the ignore rules are
+  /// not read yet, or a folder that took a burst settles first.
   public var scanIsWaiting: Bool
   /// The whole-scope scan holds the reconcile permit right now.
   public var scanIsRunning: Bool
@@ -140,8 +141,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// Files that wait for their writer: each syncs when its writes
   /// pause.
   public var filesStillWritten: UInt64
-  /// Why the last action did not work, until another one starts. The
-  /// views show it at the control of that action.
+  /// Why the last action did not work, until another one starts or the
+  /// daemon shows what the action was for. The views show it at the
+  /// control of that action.
   public var actionFailure: ActionFailure?
 
   public init(
@@ -252,6 +254,17 @@ public struct AppShellState: Equatable, Codable, Sendable {
     configurationIssuePath != nil
   }
 
+  /// A scan waits until sync resumes. No other wait does.
+  public var scanWaitsForResume: Bool {
+    scanIsWaiting && syncState == .suspended
+  }
+
+  /// A restart can bring the daemon up: there is a background service,
+  /// and no crash-loop pause holds its start back.
+  public var canRestart: Bool {
+    autoLaunchEnabled && !crashLoopPaused
+  }
+
   /// A running daemon answered the last status read, so a control that
   /// talks to it (Sync now) has someone to talk to.
   public var daemonIsReachable: Bool {
@@ -267,10 +280,12 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// sign in again, answer a parked question, pick a side of a
   /// conflict, acknowledge a crash-loop pause, approve the login item,
   /// restart after a restart-required setting, fix an unreadable config
-  /// file, or look at an Error state (a sync root the daemon cannot
-  /// ensure, a failed intent, a lifecycle command that failed), which
-  /// the status text already labels "Action required". The menu bar
-  /// mark turns the brand colour while this holds.
+  /// file, look at an Error state (a sync root the daemon cannot
+  /// ensure, a failed intent), which the status text already labels
+  /// "Action required", or at a daemon that did not start with the app.
+  /// Nobody looks at the app then, as with a start at login; every
+  /// other failure is the answer to a click. The menu bar mark turns
+  /// the brand colour while this holds.
   public var needsUserAction: Bool {
     !signInRequired.isEmpty
       || decisions > 0
@@ -279,5 +294,6 @@ public struct AppShellState: Equatable, Codable, Sendable {
       || restartRequired != nil
       || hasConfigurationIssue
       || syncState == .error
+      || actionFailure?.action == .bootstrap
   }
 }

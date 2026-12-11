@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// Shown on the Dashboard while `vapor.json` cannot be read: which file
 /// was kept, why, and that the defaults are in use. Empty otherwise.

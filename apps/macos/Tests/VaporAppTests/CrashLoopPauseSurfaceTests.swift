@@ -1,8 +1,8 @@
 import Testing
 import VaporTestSupport
 
-@testable import Vapor
 @testable import VaporCore
+@testable import VaporShell
 
 // The crash-loop pause itself is decided and persisted by the Rust
 // lifecycle core (tested in core/lifecycle); these tests cover the
@@ -29,9 +29,55 @@ func theCrashLoopPauseShowsUntilAReadFindsTheDaemonOutOfIt() async throws {
 
   app.controller.failures = [:]
   app.controller.healths = [.running]
+  app.controller.operations = []
   app.viewModel.acknowledgeCrashLoopPause()
   await app.settle()
+  #expect(
+    app.controller.operations.prefix(2) == ["acknowledge", "bootstrap"],
+    "nothing else starts a daemon that a Quit stopped in the pause")
   #expect(!app.viewModel.state.crashLoopPaused)
   #expect(app.viewModel.state.actionFailure == nil)
   #expect(app.viewModel.state.syncState == .idle)
+}
+
+@MainActor
+@Test
+func aStartThatFailsAfterTheAcknowledgementIsAFailedStart() async throws {
+  let app = try AppFixture()
+  app.controller.healths = [.stoppedExpected]
+  app.controller.failures["bootstrap"] = VaporCLIServiceError.commandFailed(
+    arguments: [], exitCode: 1, standardError: "vapor: launchd said no\n")
+
+  app.viewModel.acknowledgeCrashLoopPause()
+  await app.settle()
+
+  #expect(!app.viewModel.state.crashLoopPaused)
+  #expect(
+    app.viewModel.state.actionFailure
+      == ActionFailure(action: .bootstrap, reason: "launchd said no"))
+}
+
+@MainActor
+@Test
+func aStartThatTheGuardHoldsBackIsAFailureAndNotAnAnswer() async throws {
+  let app = try AppFixture()
+  app.controller.healths = [.stoppedExpected]
+  app.controller.bootstrapResult = .relaunchDeferred(4)
+  app.controller.restartResult = .relaunchDeferred(.infinity)
+
+  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
+  await app.settle()
+  #expect(app.viewModel.state.actionFailure?.action == .bootstrap)
+  #expect(app.viewModel.state.needsUserAction)
+
+  app.viewModel.restartDaemon()
+  await app.settle()
+  #expect(app.viewModel.state.actionFailure?.action == .restart)
+
+  // In the pause no restart works, so none is offered.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .crashLoopPaused, autoLaunchEnabled: true),
+      status: nil))
+  #expect(!app.viewModel.state.canRestart)
 }

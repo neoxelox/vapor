@@ -24,6 +24,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   private var answers = Answers()
 
   public var bootstrapResult: DaemonLifecycleActionResult = .started
+  public var restartResult: DaemonLifecycleActionResult = .started
   public var uninstallResult: DaemonLifecycleActionResult = .unchanged
   /// Hears each operation as it happens.
   public var onOperation: (String) -> Void = { _ in }
@@ -117,7 +118,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 
   public func restartDaemon() throws -> DaemonLifecycleActionResult {
     try record("restart")
-    return .started
+    return restartResult
   }
 
   public func daemonStatus() throws -> DaemonStatusSnapshot {
@@ -142,11 +143,11 @@ extension DaemonStatusSnapshot {
   public static func sample(
     runState: String = "running", runReason: String? = nil, throttleState: String = "idle",
     provider: String = "filesystem", queued: UInt64 = 0, failed: UInt64 = 0,
-    signInRequired: [SignInRequest] = []
+    reconcileState: String = "", signInRequired: [SignInRequest] = []
   ) -> DaemonStatusSnapshot {
     DaemonStatusSnapshot(
       runState: runState, throttleState: throttleState, throttleReason: "",
       provider: provider, queued: queued, failed: failed, runReason: runReason,
-      signInRequired: signInRequired)
+      reconcileState: reconcileState, signInRequired: signInRequired)
   }
 }

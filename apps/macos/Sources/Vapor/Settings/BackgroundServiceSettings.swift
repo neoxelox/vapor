@@ -1,5 +1,6 @@
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// The daemon behind the app: where it keeps its files, a restart that a
 /// setting needs, and the way to stop it.

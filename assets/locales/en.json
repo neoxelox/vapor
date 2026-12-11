@@ -85,5 +85,7 @@
   "failure_reason_exit_code_format": "the command ended with code %lld and gave no reason",
   "failure_reason_timed_out_format": "there was no answer within %lld seconds",
   "failure_reason_cli_missing": "a part of Vapor is missing. Install Vapor again.",
+  "failure_reason_start_held_back_format": "it ended by itself several times, so the next start has to wait. Try again in %lld s.",
+  "failure_reason_crash_loop_paused_format": "it ended by itself too many times. Open the Vapor menu and choose %@.",
   "failure_reason_unreadable": "the app cannot read the answer of the background service"
 }

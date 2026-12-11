@@ -13,16 +13,16 @@ extension AppShellViewModel {
     }
   }
 
-  func openLoginItemSettings() {
+  public func openLoginItemSettings() {
     logger.info("Opening System Settings at the Login Items pane")
     daemonLifecycleManager.openLoginItemSettings()
   }
 
-  func toggleAutoLaunch() {
+  public func toggleAutoLaunch() {
     changeAutoLaunch(to: !state.autoLaunchEnabled, for: .startAtLogin)
   }
 
-  func disableAutoLaunchAndStopNow() {
+  public func disableAutoLaunchAndStopNow() {
     changeAutoLaunch(to: false, stopDaemonNow: true, for: .stopNow)
   }
 
@@ -53,6 +53,8 @@ extension AppShellViewModel {
       case .success(let (result, loginItemOutcome)):
         self.state.loginItemRequiresApproval = Self.loginItemNeedsAttention(loginItemOutcome)
         self.clearConfigurationIssueIfResolved()
+        // The setting changed, and the daemon is what did not start.
+        self.reportHeldBackStart(result, of: .bootstrap)
         self.logger.info(
           "Auto-launch changed",
           metadata: [
