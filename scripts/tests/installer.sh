@@ -3,11 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 POSTINSTALL="$ROOT_DIR/apps/macos/scripts/installer/postinstall"
-
-fail() {
-  echo "[installer-test] FAIL: $1"
-  exit 1
-}
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
 
 # The script takes the volume it installs to as its third argument, so
 # a directory stands in for the disk and nothing here needs root.

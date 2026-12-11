@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# A case that fails must say why, also when the command that ended it
+# wrote nothing. This runs cases that fail on purpose, in a script of
+# their own, and reads what `run_cases` prints about them.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
+
+fixture="$(mktemp -d)"
+trap 'rm -rf "$fixture"' EXIT
+
+cat >"$fixture/sample.sh" <<'SAMPLE'
+set -euo pipefail
+source "$1"
+silent() {
+  sh -c 'exit 7'
+}
+case_silent_command() {
+  silent
+}
+case_silent_substitution() {
+  local got
+  got="$(silent 2>/dev/null)"
+  echo "not reached: $got"
+}
+case_assertion() {
+  fail "the two differ"
+}
+case_silent_pipeline() {
+  sh -c 'exit 7' | grep x
+}
+case_green() {
+  if silent; then echo "not reached"; fi
+  echo "a green case"
+}
+run_cases sample "$2" case_silent_command case_silent_substitution case_assertion case_silent_pipeline case_green
+SAMPLE
+
+if bash "$fixture/sample.sh" "$ROOT_DIR/scripts/tests/cases.sh" "$fixture" >"$fixture/said" 2>&1; then
+  fail "a run with cases that fail passed"
+fi
+said="$(cat "$fixture/said")"
+
+expect() {
+  [[ "$said" == *"$1"* ]] || fail "want [$1] in: $said"
+}
+
+# The bash of macOS gives the line where the function starts.
+line=4
+((BASH_VERSINFO[0] > 3)) || line=3
+
+expect "[sample] case_silent_command failed with status 7:
+status 7 from: sh -c 'exit 7'
+  at sample.sh:$line, in silent
+  at sample.sh:7, in case_silent_command
+"
+expect "[sample] case_silent_substitution failed with status 7:
+status 7 from: sh -c 'exit 7'
+  at sample.sh:$line, in silent
+  at sample.sh:11, in case_silent_substitution
+status 7 from: got="
+expect "[sample] case_assertion failed with status 1:
+FAIL: the two differ
+  at sample.sh:15, in case_assertion
+"
+expect "[sample] case_silent_pipeline failed with status 1:
+status 1 from: grep x (statuses of the pipeline: 7 1)
+  at sample.sh:"
+[[ "$said" != *green* && "$said" != *"not reached"* ]] || fail "more than the cases that fail: $said"
+
+echo "[failures-test] OK"

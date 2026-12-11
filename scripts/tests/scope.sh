@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCOPE="$ROOT_DIR/scripts/scope.sh"
 # shellcheck source=scripts/tests/cases.sh
 source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
 
 # This test makes repositories of its own with `git init`. Inside a git
 # hook, git exports GIT_DIR, GIT_INDEX_FILE, and others for the
@@ -23,16 +24,11 @@ unset $(git rev-parse --local-env-vars 2>/dev/null || true) \
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_SYSTEM=/dev/null
 
-fail() {
-  echo "[scope-test] FAIL: $1" >&2
-  exit 1
-}
-
 # The mode for a list of changed files, with no event in the way.
 mode_for() {
   local workflow="$1" os="$2" files="$3"
   env -u GITHUB_EVENT_NAME -u GITHUB_REF -u GITHUB_STEP_SUMMARY VAPOR_SCOPE_FILES="$files" \
-    bash "$SCOPE" "$workflow" "$os" 2>/dev/null | grep '^mode='
+    bash "$SCOPE" "$workflow" "$os" | grep '^mode='
 }
 
 expect() {
@@ -195,14 +191,14 @@ case_single_files() {
 case_events_and_arguments() {
   local got
   # Outside a pull request and a push to main, everything runs.
-  got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_EVENT_NAME -u GITHUB_STEP_SUMMARY bash "$SCOPE" lint linux 2>/dev/null)"
+  got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_EVENT_NAME -u GITHUB_STEP_SUMMARY bash "$SCOPE" lint linux)"
   [[ "$got" == $'mode=full\nrecord=' ]] || fail "no event: want mode=full and no record, got $got"
-  got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY GITHUB_EVENT_NAME=workflow_dispatch bash "$SCOPE" test macos 2>/dev/null)"
+  got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY GITHUB_EVENT_NAME=workflow_dispatch bash "$SCOPE" test macos)"
   [[ "$got" == $'mode=full\nrecord=' ]] || fail "a run by hand: want mode=full and no record, got $got"
 
-  if bash "$SCOPE" lint 2>/dev/null; then fail "one argument was accepted"; fi
-  if bash "$SCOPE" deploy linux 2>/dev/null; then fail "an unknown workflow was accepted"; fi
-  if bash "$SCOPE" lint solaris 2>/dev/null; then fail "an unknown system was accepted"; fi
+  if bash "$SCOPE" lint; then fail "one argument was accepted"; fi
+  if bash "$SCOPE" deploy linux; then fail "an unknown workflow was accepted"; fi
+  if bash "$SCOPE" lint solaris; then fail "an unknown system was accepted"; fi
 }
 
 # The changed files of a real checkout. The script reads the
@@ -247,7 +243,7 @@ run_in() {
   shift 3
   (cd "$repo" && env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY -u GITHUB_REPOSITORY \
     -u VAPOR_SCOPE_HEAD_REF -u GITHUB_EVENT_NAME -u GITHUB_REF -u GITHUB_RUN_ATTEMPT \
-    VAPOR_SCOPE_GH="$fixture/no-gh" "$@" bash scripts/scope.sh "$workflow" "$os" 2>/dev/null)
+    VAPOR_SCOPE_GH="$fixture/no-gh" "$@" bash scripts/scope.sh "$workflow" "$os")
 }
 
 scope_in() {
@@ -351,7 +347,7 @@ output_of() {
 merge_into() {
   local repo="$1" base="$2"
   git_in "$repo" checkout --quiet --detach "$base"
-  git_in "$repo" merge --quiet --no-ff --no-edit change >/dev/null
+  git_in "$repo" merge --quiet --no-ff --no-edit change
 }
 
 # The record that `test` on linux (or the job given) names for the
@@ -726,7 +722,7 @@ case_records_of_a_checkout_with_no_code() {
   # A merge that changes nothing has no code: everything runs, and no
   # record is written.
   git_in "$repo" checkout --quiet --detach main
-  git_in "$repo" merge --quiet --no-ff --no-edit -s ours change >/dev/null
+  git_in "$repo" merge --quiet --no-ff --no-edit -s ours change
   out="$(run_in "$repo" test linux GITHUB_EVENT_NAME=pull_request)"
   [[ "$out" == $'mode=full\nrecord=' ]] || fail "a merge that changes nothing: want mode=full and no record, got $out"
 }

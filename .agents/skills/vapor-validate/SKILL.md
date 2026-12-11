@@ -61,6 +61,11 @@ account) can start after the PR opens, next to CI and the review
   a function with a fixture of its own, and a new case goes into the
   list. A case that needs the state of another one builds that state
   in its own fixture.
+- A script test sources `cases.sh` and calls `explain_failures` before
+  its first step, so a command that ends the test is named with its
+  status, its line, and the calls that led to it. A case leaves the
+  error output of the script that it tests in its log, never in
+  `/dev/null`.
 - Every `vapor … --json` command keeps an explicit shape test, and a
   new command or flag that changes the shell contract (exit code,
   stdout versus stderr) gets a case in `core/cli/tests/binary.rs`.

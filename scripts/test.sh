@@ -30,6 +30,7 @@ else
   echo "[test] Host is not macOS. Skipping Swift tests (apps/macos is macOS-only)."
 fi
 
+bash "$ROOT_DIR/scripts/tests/failures.sh"
 bash "$ROOT_DIR/scripts/tests/version.sh"
 bash "$ROOT_DIR/scripts/tests/dotenv.sh"
 bash "$ROOT_DIR/scripts/tests/notes.sh"
