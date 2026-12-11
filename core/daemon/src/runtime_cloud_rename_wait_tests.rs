@@ -219,6 +219,8 @@ fn a_folder_moved_in_the_cloud_while_a_download_runs_into_it_stays_one_folder() 
     device.cloud.make_tree(&["archive".to_string()], &[]);
     device.converge();
     let waker = with_workers(&mut device);
+    let timeline = crate::timeline::TimelineBuffer::new(64);
+    device.running().runtime.attach_timeline(timeline.clone());
     let downloaded = OpenAtTheEnd(device.cloud.book().downloaded.clone());
     downloaded.hold();
     device.cloud.create("docs/big.bin", b"a large file");
@@ -243,6 +245,16 @@ fn a_folder_moved_in_the_cloud_while_a_download_runs_into_it_stays_one_folder() 
         ],
     );
     assert!(device.trash_is_empty());
+    assert_eq!(
+        super::synced_files::rows(&timeline),
+        [
+            ("downloaded docs/big.bin".to_string(), false),
+            (
+                "moved docs to archive/docs on this device".to_string(),
+                true
+            ),
+        ]
+    );
 }
 
 /// The acts of the user under `docs` after the cloud gave the folder

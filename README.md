@@ -70,7 +70,7 @@ Available now:
 - 🚀 **Always on.** It starts at login, restarts after a crash with or without the app open, and stops retrying when something is really broken.
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync now.** Changes wait while paused, and Sync now compares both folders right away.
-- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app lists the recent activity of each profile, `vapor timeline` prints it, and a support report hides your file names.
+- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and a support report hides your file names.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
@@ -138,7 +138,7 @@ In flight and coming next:
 | `vapor service bootstrap` | `--json` | Installs and starts the service when `autoLaunch` is on. The app runs it at startup. |
 | `vapor service check` | `--loop`, `--interval <seconds>`, `--json` | Restarts the daemon if it exited unexpectedly, within the crash-loop limits. The supervisor runs it for you. |
 | `vapor service acknowledge` | `--json` | Clears a crash-loop pause so the daemon may start again. |
-| `vapor timeline` | `--json` | Shows recent activity. |
+| `vapor timeline` | `--files`, `--events`, `--json` | Shows recent activity, with a line for each file that synced. `--files` shows only those lines, `--events` only the others. |
 | `vapor diagnostics` | `--json` | Lists queued and in-flight work, with the reason each item waits. |
 | `vapor logs` | `--tail <lines>` | Prints the daemon log. |
 | `vapor doctor` | `--json` | Checks that this device can run Vapor and says what to fix. On a Linux server it says when Vapor would stop at your logout. |
@@ -163,7 +163,7 @@ The Applies column says when a change takes effect: **live** within a few second
 | `useVaporignore` | `true` | live | Honour `.vaporignore` files under the local root. [Ignore rules](docs/product/ignore-rules.md). |
 | `preIgnoreRules` | a built-in list | live | Rules applied before the ignore files, one `.gitignore` rule per entry. [Ignore rules](docs/product/ignore-rules.md). |
 | `postIgnoreRules` | `[]` | live | Rules applied after the ignore files; `!rule` here wins over everything. [Ignore rules](docs/product/ignore-rules.md). |
-| `timelineLimit` | `1000` | live | How many entries `vapor timeline` keeps, at most `10000`. |
+| `timelineLimit` | `1000` | live | How many events `vapor timeline` keeps, and how many synced files for each profile, from `64` to `10000`. |
 | `language` | `"en"` | app | The app's language. |
 | `deviceId` | the host name plus four random characters | restart | This device's name in conflict copies, and what its trash folder on another disk is named after. Written once on the first run. |
 | `profiles` | none: one profile named `default` | live | Several sync pairs at once, each with its own state. A profile that is added, enabled, disabled, or renamed applies at once. Other folders, another provider, or another mode start that profile again within seconds; the others go on. See below. |

@@ -111,6 +111,13 @@ that is empty, `decisions`, `ignored`, `auth`, and `init` fail with
 `configuration-unreadable`, and `trash list` and `profiles list` give
 the reason in `problems`.
 
+`timeline` merges two lists by time: the events, and the files that
+synced. `--files` gives the entries of the kind `file` only, and
+`--events` the others. The fields of an entry and the meaning of
+`truncated` and `olderFiles` are in `docs/architecture/ipc-contracts.md`
+(Timeline). With a flag the filter runs in the CLI, so `truncated` and
+`olderFiles` still speak of the whole answer.
+
 The option of `decisions resolve` and the id of `trash restore` can be
 file names, and they match in each Unicode form of an accent. When two
 stored names differ only in that form, both are refused, because an app

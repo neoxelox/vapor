@@ -48,6 +48,7 @@ use crate::provider_jobs::{
 use crate::retry::RetryFailureKind;
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableIntentRecord, DurableStateDb, StateDbError};
+use crate::timeline::{FileAction, FileDirection, SyncedFile};
 use crate::workgate::WorkgateSnapshot;
 use crate::{DaemonApp, workgate::WorkClass};
 
@@ -99,6 +100,8 @@ pub struct StagedExecutorReport {
     pub completed: usize,
     pub retried: usize,
     pub failed: usize,
+    /// The path of the first of `failed`.
+    pub first_failed: Option<PathBuf>,
     /// Strict-mirror local removals performed this advance (pull-only
     /// restore path found no remote counterpart).
     pub mirror_deletes: usize,
@@ -110,8 +113,6 @@ pub struct StagedExecutorReport {
     pub conflict_paths: Vec<PathBuf>,
     /// Renames carried out as server-side moves instead of re-uploads.
     pub moves: usize,
-    /// What this advance removed from the cloud, each with the cause.
-    pub cloud_deletes: Vec<(PathBuf, &'static str)>,
     /// The downloads that left the queue in this advance: done, ended
     /// by the planner, or failed for good. The record of cloud sizes
     /// forgets their paths.
@@ -427,6 +428,9 @@ pub struct ExecutionEnv<'a> {
     /// a path on another volume (a disk mounted inside the root) does
     /// nothing. `None` in a fixture with no runtime around it.
     pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
+    /// The files that this tick synced, for the timeline: each place
+    /// that ends the work of a file adds its row here.
+    pub synced_files: &'a mut Vec<SyncedFile>,
 }
 
 /// One row of [`StagedExecutor::active_stages`].
@@ -666,6 +670,9 @@ struct TransferPlan {
     /// The rows under a path that left both sides go only when they
     /// were written before that.
     probed_at: Option<SystemTime>,
+    /// For a deletion in the cloud, whether the planner's probe found a
+    /// folder at the path.
+    is_folder: bool,
 }
 
 /// A cloud object as a probe of the planner saw it.
@@ -787,6 +794,7 @@ enum ActiveStage {
     DiscardRunning {
         mirror_delete: bool,
         cloud_folder_waits: bool,
+        what: DiscardOf,
         os_files: Option<RemovedByWorker>,
     },
     WaitingForDownload {
@@ -801,6 +809,18 @@ enum ActiveStage {
         plan: TransferPlan,
         held: HeldDownload,
     },
+}
+
+/// What a worker takes to the trash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiscardOf {
+    File,
+    /// A folder as a whole, which only a mirror removes.
+    Folder,
+    /// A folder of `two-way` in which only files that an OS writes by
+    /// itself are left: the worker takes those files and the folders
+    /// that they leave empty, and nothing else.
+    OsFilesOfAFolder,
 }
 
 /// What a download waits with, and for what.
@@ -953,13 +973,10 @@ enum PlanOutcome {
     /// the trash of the runtime directory on another volume. A copy
     /// reads the file, so a worker makes it. `cloud_folder_waits` says
     /// that the cloud holds a folder under the name: its files come
-    /// down when the name is free here. `only_os_files` says that the
-    /// item is a folder of `two-way` in which only files that an OS
-    /// writes by itself are left: the worker takes those files and
-    /// the folders that they leave empty, and nothing else.
+    /// down when the name is free here.
     DiscardOnWorker {
         cloud_folder_waits: bool,
-        only_os_files: bool,
+        what: DiscardOf,
     },
     /// A cloud deletion is about to remove a local file, and the cloud
     /// root is not known to be the folder the profile adopted. The
@@ -2135,7 +2152,7 @@ impl StagedExecutor {
             }
             PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits,
-                only_os_files,
+                what,
             } => {
                 if self.discard_copy_must_wait(app, state_db, &intent, now, report)? {
                     return Ok(None);
@@ -2148,7 +2165,7 @@ impl StagedExecutor {
                     DiscardKind {
                         mirror_delete: false,
                         cloud_folder_waits,
-                        only_os_files,
+                        what,
                     },
                     now_inst,
                 )
@@ -2420,6 +2437,14 @@ impl StagedExecutor {
                                 &plan,
                                 remote_entry.map(|entry| entry.op_id.as_deref()),
                             );
+                            note_write_that_landed_before(
+                                app,
+                                env,
+                                state_db,
+                                &intent,
+                                &plan,
+                                cloud_op_id,
+                            );
                             record_upload_index(
                                 state_db,
                                 &plan,
@@ -2606,6 +2631,12 @@ impl StagedExecutor {
                         ],
                     );
                     report.moves += 1;
+                    env.synced_files.push(SyncedFile::moved(
+                        &source.path,
+                        &plan.local_path,
+                        FileDirection::Up,
+                        false,
+                    ));
                     self.complete(state_db, &intent, report)?;
                     Ok(None)
                 }
@@ -2694,6 +2725,7 @@ impl StagedExecutor {
                     .map_or(0, |wait| wait.waits);
                 let the_feed_was_read_for_its_files =
                     self.waited_after_a_look_at_its_files(&respelling);
+                let mut made_by_this_device = true;
                 let (result, op_id) = match outcome {
                     ProviderJobOutcome::Move(result) => (result, op_id),
                     ProviderJobOutcome::MoveMadeEarlier { op_id: tagged } => {
@@ -2709,6 +2741,9 @@ impl StagedExecutor {
                                 ("to", respelling.new.display().to_string()),
                             ],
                         );
+                        made_by_this_device = tagged.as_deref().is_some_and(|tag| {
+                            tag.starts_with(&own_op_id_prefix(env.device_id, env.profile_id))
+                        });
                         (Ok(()), tagged.unwrap_or(op_id))
                     }
                     ProviderJobOutcome::MoveSourceMissing {
@@ -2775,8 +2810,14 @@ impl StagedExecutor {
                     Ok(()) => {
                         env.folder_waits.seen(&respelling.new);
                         self.folder_moves_waiting.remove(&respelling.new);
-                        let comparison_replaces_uploads =
-                            finish_respelling(env, state_db, &respelling, &to, &op_id, now)?;
+                        let comparison_replaces_uploads = finish_respelling(
+                            env,
+                            state_db,
+                            &respelling,
+                            &to,
+                            (&op_id, made_by_this_device),
+                            now,
+                        )?;
                         report.moves += 1;
                         let made_for_the_move = respelling.owed_from.is_some()
                             && intent.kind == PendingIntentKind::Rename
@@ -2911,12 +2952,16 @@ impl StagedExecutor {
             ActiveStage::DiscardRunning {
                 mirror_delete,
                 cloud_folder_waits,
+                what,
                 os_files: _,
             } => match outcome {
                 ProviderJobOutcome::LocalWork(Ok(())) => {
                     // What an inline discard does after the move.
                     let _ = env.tags.remove(&intent.path);
                     env.local_echoes.record_delete(path_key(&intent.path), now);
+                    if what != DiscardOf::OsFilesOfAFolder {
+                        note_removed_here(env, &intent.path, what == DiscardOf::Folder);
+                    }
                     forget_deleted_path(state_db, &intent.path);
                     ask_about_emptied_folder(env, state_db, &intent.path, now);
                     if cloud_folder_waits {
@@ -3083,7 +3128,15 @@ impl StagedExecutor {
                                     ("cause", cause.to_string()),
                                 ],
                             );
-                            report.cloud_deletes.push((plan.local_path.clone(), cause));
+                            // The files of a folder went before it, each
+                            // with a row of its own.
+                            if !plan.is_folder {
+                                env.synced_files.push(SyncedFile::removed(
+                                    &plan.local_path,
+                                    FileDirection::Up,
+                                    cause,
+                                ));
+                            }
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
@@ -3218,6 +3271,22 @@ impl StagedExecutor {
                     if plan.reverts_the_cloud {
                         report.mirror_reverts += 1;
                     }
+                    let action = if plan.precondition == RemotePrecondition::Absent {
+                        FileAction::Added
+                    } else {
+                        FileAction::Changed
+                    };
+                    env.synced_files.push(
+                        SyncedFile::transferred(
+                            &plan.local_path,
+                            FileDirection::Up,
+                            action,
+                            outcome.bytes_total,
+                        )
+                        .because(plan.reverts_the_cloud.then_some(
+                            "push-only mirror: it was put back over a change in the cloud",
+                        )),
+                    );
                     self.complete(state_db, &intent, report)?;
                     Ok(None)
                 }
@@ -3413,19 +3482,19 @@ impl StagedExecutor {
                     } else {
                         // What the mirror replaces is judged before the
                         // payload goes over it.
-                        reverts_this_device = env.sync_mode == vapor_shared::SyncMode::PullOnly
-                            && mirror_replaces_other_bytes(
-                                state_db
-                                    .sync_index(&plan.local_path)
-                                    .ok()
-                                    .flatten()
-                                    .as_ref(),
-                                &plan.local_path,
-                                &outcome.content_hash,
-                                displaced.as_ref(),
-                            );
+                        let replaced;
+                        (replaced, reverts_this_device) = what_a_mirror_replaces(
+                            state_db
+                                .sync_index(&plan.local_path)
+                                .ok()
+                                .flatten()
+                                .as_ref(),
+                            &plan.local_path,
+                            &outcome.content_hash,
+                            displaced.as_ref(),
+                        );
                         apply_downloaded_payload(env, &plan)
-                            .map(|()| DownloadApply::Applied)
+                            .map(|()| DownloadApply::Applied(replaced))
                             .map_err(|error| {
                                 format!("local apply of downloaded payload failed: {error}")
                             })
@@ -3462,6 +3531,27 @@ impl StagedExecutor {
                             }
                             if reverts_this_device {
                                 report.mirror_reverts += 1;
+                            }
+                            let action = match applied {
+                                DownloadApply::Applied(Displaced::Nothing) => {
+                                    Some(FileAction::Added)
+                                }
+                                // Both sides held the same bytes.
+                                DownloadApply::Applied(Displaced::SameBytes) => None,
+                                _ => Some(FileAction::Changed),
+                            };
+                            if let Some(action) = action {
+                                env.synced_files.push(
+                                    SyncedFile::transferred(
+                                        &plan.local_path,
+                                        FileDirection::Down,
+                                        action,
+                                        outcome.bytes_total,
+                                    )
+                                    .because(reverts_this_device.then_some(
+                                        "pull-only mirror: it was put back over a change on this device",
+                                    )),
+                                );
                             }
                             note_own_write_the_index_does_not_know(
                                 app,
@@ -3698,7 +3788,7 @@ impl StagedExecutor {
             PlanOutcome::AppliedLocally => report.mirror_deletes += 1,
             PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits,
-                only_os_files,
+                what,
             } => {
                 if self.discard_copy_must_wait(app, state_db, intent, now, report)? {
                     return Ok(None);
@@ -3712,7 +3802,7 @@ impl StagedExecutor {
                     DiscardKind {
                         mirror_delete: true,
                         cloud_folder_waits,
-                        only_os_files,
+                        what,
                     },
                     now_inst,
                 );
@@ -4268,6 +4358,11 @@ impl StagedExecutor {
                 &plan,
                 plan.seen_object.as_ref().map(|seen| seen.op_id.as_deref()),
             );
+            let cloud_op_id = plan
+                .seen_object
+                .as_ref()
+                .and_then(|seen| seen.op_id.as_deref());
+            note_write_that_landed_before(app, env, state_db, &intent, &plan, cloud_op_id);
             record_upload_index(
                 state_db,
                 &plan,
@@ -4453,7 +4548,7 @@ impl StagedExecutor {
             constants::trash::REASON_MIRROR_DELETE
         };
         let at = self.clock.now_system();
-        let os_files = kind.only_os_files.then(RemovedByWorker::default);
+        let os_files = (kind.what == DiscardOf::OsFilesOfAFolder).then(RemovedByWorker::default);
         let removed = os_files.clone();
         self.jobs.dispatch(
             intent.id,
@@ -4484,6 +4579,7 @@ impl StagedExecutor {
             stage: ActiveStage::DiscardRunning {
                 mirror_delete: kind.mirror_delete,
                 cloud_folder_waits: kind.cloud_folder_waits,
+                what: kind.what,
                 os_files,
             },
             stage_started_inst: now_inst,
@@ -5171,7 +5267,7 @@ impl StagedExecutor {
                 )?;
                 end_of_a_deletion(state_db, intent)?;
                 note_download_ended(intent, report);
-                report.failed += 1;
+                note_failed_for_good(intent, report);
                 crate::logging::error(
                     "Intent failed terminally after exhausting its retry budget",
                     &[
@@ -5207,7 +5303,7 @@ impl StagedExecutor {
                 app.finalize_failure(state_db, intent.id, failure, message, now)?;
                 end_of_a_deletion(state_db, intent)?;
                 note_download_ended(intent, report);
-                report.failed += 1;
+                note_failed_for_good(intent, report);
                 crate::logging::error(
                     "Intent failed terminally",
                     &[
@@ -5797,7 +5893,9 @@ fn respelling_to_carry(
 
 /// The cloud holds the entry under its new spelling: the index rows
 /// follow, the file's row takes the op-id the move wrote, and what the
-/// feed says about the move is this daemon's own change.
+/// feed says about the move is this daemon's own change. The timeline
+/// gets a row when this device made the move: another device can have
+/// given a folder the same name.
 ///
 /// `true` when the comparison of the folder that this queues does the
 /// work of the uploads under it: they were withdrawn.
@@ -5806,7 +5904,7 @@ fn finish_respelling(
     state_db: &mut DurableStateDb,
     respelling: &Respelling,
     to: &RemotePath,
-    op_id: &str,
+    (op_id, made_by_this_device): (&str, bool),
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
     let mut comparison_replaces_uploads = false;
@@ -5887,7 +5985,17 @@ fn finish_respelling(
         )?;
         env.remote_echoes.record_delete(from.as_str(), now);
     }
-    if let Some(row) = state_db.sync_index(&respelling.new)? {
+    // The index has a row for each synced file and none for a folder.
+    let row_of_a_file = state_db.sync_index(&respelling.new)?;
+    if made_by_this_device {
+        env.synced_files.push(SyncedFile::moved(
+            cloud_was_at,
+            &respelling.new,
+            FileDirection::Up,
+            row_of_a_file.is_none(),
+        ));
+    }
+    if let Some(row) = row_of_a_file {
         if let Some(remote_modified_at) = row.remote_modified_at {
             state_db.set_sync_index_remote_state(&respelling.new, remote_modified_at, op_id)?;
         }
@@ -6260,6 +6368,7 @@ fn plan_intent(
                 a_guard_failed: false,
                 delete_only: None,
                 probed_at: None,
+                is_folder: false,
             };
             // Best-effort: probe the remote object's op-id so the sync
             // index records the writer's id, not this device's download
@@ -6475,6 +6584,7 @@ fn plan_delete(
         a_guard_failed: false,
         delete_only: None,
         probed_at: None,
+        is_folder: false,
     };
     // Every mode probes first: the stat tells a directory (which
     // expands into per-entry deletes, since no provider deletes a tree
@@ -6685,6 +6795,7 @@ fn continue_plan_delete(
             plan.delete_only = Some(Box::new(remote_entry.clone()));
         }
         if remote_entry.kind == vapor_providers::RemoteEntryKind::Directory {
+            plan.is_folder = true;
             return continue_plan_directory_delete(state_db, env, intent, plan, probe, now);
         }
         if let Some(outcome) =
@@ -7264,6 +7375,7 @@ fn plan_upload(
         a_guard_failed: false,
         delete_only: None,
         probed_at: None,
+        is_folder: false,
     };
     let mirror = match env.sync_mode {
         vapor_shared::SyncMode::TwoWay => false,
@@ -8737,6 +8849,12 @@ fn apply_local_move(
         remote.id.as_deref().or(source.remote_id.as_deref()),
     );
     ask_about_emptied_folder(env, state_db, &source.path, now);
+    env.synced_files.push(SyncedFile::moved(
+        &source.path,
+        &plan.local_path,
+        FileDirection::Down,
+        false,
+    ));
     crate::logging::info(
         "Renamed the local file instead of downloading a moved cloud object",
         &[
@@ -8866,9 +8984,9 @@ fn continue_apply_remote_delete(
         LinkInTheRemoval::Stays,
         now,
     ) {
-        PlanOutcome::DiscardOnWorker { only_os_files, .. } => PlanOutcome::DiscardOnWorker {
+        PlanOutcome::DiscardOnWorker { what, .. } => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: cloud_holds_a_folder,
-            only_os_files,
+            what,
         },
         other => other,
     };
@@ -9146,9 +9264,9 @@ fn continue_mirror_remote_delete(
         },
         now,
     ) {
-        PlanOutcome::DiscardOnWorker { only_os_files, .. } => PlanOutcome::DiscardOnWorker {
+        PlanOutcome::DiscardOnWorker { what, .. } => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: cloud_holds_a_folder,
-            only_os_files,
+            what,
         },
         other => other,
     };
@@ -9242,6 +9360,15 @@ fn note_download_ended(intent: &DurableIntentRecord, report: &mut StagedExecutor
     if intent.kind == PendingIntentKind::Download {
         report.downloads_ended.push(intent.path.clone());
     }
+}
+
+/// Counts an intent that failed for good, and keeps the path of the
+/// first one: the timeline names it.
+fn note_failed_for_good(intent: &DurableIntentRecord, report: &mut StagedExecutorReport) {
+    report.failed += 1;
+    report
+        .first_failed
+        .get_or_insert_with(|| intent.path.clone());
 }
 
 /// How long the deletion of a synced file has waited for a transfer
@@ -9816,6 +9943,61 @@ fn record_upload_index(
     );
 }
 
+/// Adds the row of a file whose upload or move landed at an earlier try
+/// of this intent, and whose answer never came: the cloud holds what
+/// this device has, so the try that looked again sent nothing. The op-id
+/// on the object says which intent wrote it, and when. An object that an
+/// older intent wrote is no news: after a loss of the index, a scan meets
+/// every object again, and intent ids start again from one. Nor is an
+/// object whose op-id the index row holds: that write has its row.
+///
+/// Uploads and moves have op-ids of one form. An index row with the same
+/// content whose file left its name is what made the earlier try a move.
+fn note_write_that_landed_before(
+    app: &DaemonApp,
+    env: &mut ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    intent: &DurableIntentRecord,
+    plan: &TransferPlan,
+    cloud_op_id: Option<&str>,
+) {
+    let tag_of_the_intent = format!(
+        "{}{}-a",
+        own_op_id_prefix(env.device_id, env.profile_id),
+        intent.id
+    );
+    let written_at = cloud_op_id
+        .and_then(|op_id| op_id.strip_prefix(&tag_of_the_intent))
+        .and_then(|rest| rest.split_once("-t"))
+        .and_then(|(_, at_ms)| at_ms.parse().ok())
+        .map(|at_ms| SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms));
+    if written_at.is_none_or(|at| at < intent.enqueued_at) {
+        return;
+    }
+    let index = state_db.synced_row(&plan.local_path).ok().flatten();
+    if index
+        .as_ref()
+        .is_some_and(|row| Some(row.last_op_id.as_str()) == cloud_op_id)
+    {
+        return;
+    }
+    let row = match renamed_from(state_db, env, app, intent, plan, |_, _| true) {
+        Some((source, _)) => {
+            SyncedFile::moved(&source.path, &plan.local_path, FileDirection::Up, false)
+        }
+        None => SyncedFile::transferred(
+            &plan.local_path,
+            FileDirection::Up,
+            match index {
+                Some(_) => FileAction::Changed,
+                None => FileAction::Added,
+            },
+            size_of_the_hashed_file(plan),
+        ),
+    };
+    env.synced_files.push(row);
+}
+
 /// The size for an index row that holds the hash which `plan` read,
 /// when the cloud holds these bytes already: the size of the bytes that
 /// were hashed. The file at the path can be another size by now (a save
@@ -9994,18 +10176,33 @@ fn record_folder_ids(
     }
 }
 
+/// [`renamed_from`] for an upload that can go as a move: a fresh create,
+/// with no object at the cloud path.
+fn move_source_for(
+    state_db: &DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    app: &DaemonApp,
+    intent: &DurableIntentRecord,
+    plan: &TransferPlan,
+    usable: impl FnMut(&crate::state_db::SyncIndexEntry, &RemotePath) -> bool,
+) -> Option<(crate::state_db::SyncIndexEntry, RemotePath)> {
+    if plan.precondition != RemotePrecondition::Absent {
+        return None;
+    }
+    renamed_from(state_db, env, app, intent, plan, usable)
+}
+
 /// The synced file this upload is a rename of, when there is one: an
 /// index row with the same content whose local path is gone, on a
-/// backend that can move objects. Only for a path with no index row
-/// of its own (an edit is never a move) and a fresh create (the remote
-/// destination is absent). Never for a conflict copy: the daemon made
-/// that file itself while the canonical path is being restored, so
-/// moving the cloud canonical under the copy's name would destroy the
-/// other side's version. The same holds for any candidate whose path
-/// has a restore queued. Each candidate comes with the cloud path that
-/// a move takes its object from, and the first that `usable` accepts
-/// is the source.
-fn move_source_for(
+/// backend that can move objects. Only for a path with no index row of
+/// its own: an edit is never a move. Never for a conflict copy: the
+/// daemon made that file itself while the canonical path is being
+/// restored, so moving the cloud canonical under the copy's name would
+/// destroy the other side's version. The same holds for any candidate
+/// whose path has a restore queued. Each candidate comes with the cloud
+/// path that a move takes its object from, and the first that `usable`
+/// accepts is the source.
+fn renamed_from(
     state_db: &DurableStateDb,
     env: &ExecutionEnv<'_>,
     app: &DaemonApp,
@@ -10018,8 +10215,7 @@ fn move_source_for(
     if !matches!(
         intent.kind,
         PendingIntentKind::Upload | PendingIntentKind::Rename
-    ) || plan.precondition != RemotePrecondition::Absent
-        || !app.provider().capabilities().supports_server_side_move
+    ) || !app.provider().capabilities().supports_server_side_move
     {
         return None;
     }
@@ -10413,13 +10609,12 @@ fn local_root_is_in_doubt(env: &ExecutionEnv<'_>, state_db: &DurableStateDb) -> 
 
 /// What a discard on a worker is: whether it counts as a removal of a
 /// strict mirror, whether the cloud holds a folder under the name
-/// (see [`PlanOutcome::DiscardOnWorker`]), and whether only the files
-/// that an OS wrote are left to take.
+/// (see [`PlanOutcome::DiscardOnWorker`]), and what it takes.
 #[derive(Clone, Copy)]
 struct DiscardKind {
     mirror_delete: bool,
     cloud_folder_waits: bool,
-    only_os_files: bool,
+    what: DiscardOf,
 }
 
 /// The files and the folders that a worker removed on this device, one
@@ -10875,13 +11070,14 @@ fn apply_remote_delete_locally(
                 // for a disk mounted in the folder since this look.
                 return PlanOutcome::DiscardOnWorker {
                     cloud_folder_waits: false,
-                    only_os_files: false,
+                    what: DiscardOf::Folder,
                 };
             }
             match discard_local(env, path, now) {
                 Ok(()) => {
                     let _ = env.tags.remove(path);
                     env.local_echoes.record_delete(path_key(path), now);
+                    note_removed_here(env, path, false);
                     PlanOutcome::AppliedLocally
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -10892,7 +11088,7 @@ fn apply_remote_delete_locally(
                 Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                     PlanOutcome::DiscardOnWorker {
                         cloud_folder_waits: false,
-                        only_os_files: false,
+                        what: DiscardOf::File,
                     }
                 }
                 Err(error) => PlanOutcome::Fail {
@@ -10902,6 +11098,18 @@ fn apply_remote_delete_locally(
             }
         }
     }
+}
+
+/// Adds the row of a file, or of a folder that went as a whole, which
+/// the cloud or a mirror removed from this device.
+fn note_removed_here(env: &mut ExecutionEnv<'_>, path: &Path, is_folder: bool) {
+    let cause = if env.sync_mode == vapor_shared::SyncMode::PullOnly {
+        "pull-only mirror: it is not in the cloud"
+    } else {
+        "it was deleted in the cloud"
+    };
+    env.synced_files
+        .push(SyncedFile::removed(path, FileDirection::Down, cause).as_folder(is_folder));
 }
 
 /// Removes a local file or directory the way the configuration asks:
@@ -10976,7 +11184,7 @@ fn guarded_remove_dir(
         }
         Ok(Left::OsFilesThatNeedACopy) => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: false,
-            only_os_files: true,
+            what: DiscardOf::OsFilesOfAFolder,
         },
         Err(message) => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
@@ -11064,6 +11272,7 @@ fn remove_dir_preserving_unsynced(
                         let _ = env.tags.remove(&child);
                         env.local_echoes.record_delete(path_key(&child), now);
                         forget_deleted_path(state_db, &child);
+                        note_removed_here(env, &child, false);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     // A file of a disk mounted here since the look at
@@ -11207,8 +11416,8 @@ fn not_behind_a_link(local_root: Option<&Path>, path: &Path) -> bool {
 /// What the apply of a downloaded payload did.
 #[derive(Debug, PartialEq)]
 enum DownloadApply {
-    /// The payload is at the path now.
-    Applied,
+    /// The payload is at the path now, in the place of this.
+    Applied(Displaced),
     /// The payload is at the path, and the local file it displaced is
     /// next to it as a conflict copy.
     KeptBoth,
@@ -11217,8 +11426,19 @@ enum DownloadApply {
     RemoteUnchanged(crate::state_db::SyncIndexEntry),
 }
 
-/// Whether a `pull-only` download replaces other bytes of this device
-/// than the payload: a revert of the mirror. A missing file that the
+/// The file that a downloaded payload took the place of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Displaced {
+    Nothing,
+    /// A file that held the bytes of the payload already.
+    SameBytes,
+    /// A file with other bytes, or one whose bytes nobody compared.
+    OtherBytes,
+}
+
+/// What a `pull-only` download takes the place of, and whether that
+/// reverts this device: the payload replaces other bytes than the cloud
+/// gave it. A missing file that the
 /// index knows was removed here. A file that the quick check clears
 /// holds the bytes of the last sync, so the cloud changed. Otherwise
 /// the content decides, and a touched file that holds the payload or
@@ -11227,29 +11447,36 @@ enum DownloadApply {
 /// that still has the size and the time that the worker saw. A file
 /// with no such hash (another size, larger than one hash step, written
 /// after the read) counts: nobody compared its bytes.
-fn mirror_replaces_other_bytes(
+fn what_a_mirror_replaces(
     index: Option<&crate::state_db::SyncIndexEntry>,
     local_path: &Path,
     incoming_hash: &str,
     displaced_hash: Option<&LocalFileHash>,
-) -> bool {
+) -> (Displaced, bool) {
     let Ok(metadata) = fs::symlink_metadata(local_path) else {
-        return index.is_some();
+        return (Displaced::Nothing, index.is_some());
     };
     if !metadata.is_file() {
-        return true;
+        return (Displaced::Nothing, true);
     }
+    let synced_hash = index.and_then(|index| known_hash(&index.content_hash));
     let (size_bytes, modified_at) = (metadata.len(), metadata.modified().ok());
-    if index.is_some_and(|index| index.matches_local(size_bytes, modified_at)) {
-        return false;
-    }
-    match displaced_hash.and_then(|hash| hash.of_file_with(size_bytes, modified_at)) {
-        Some(hash) => {
-            hash != incoming_hash
-                && index.is_none_or(|index| known_hash(&index.content_hash) != Some(hash))
-        }
-        None => true,
-    }
+    let untouched = index.is_some_and(|index| index.matches_local(size_bytes, modified_at));
+    let held = if untouched {
+        synced_hash
+    } else {
+        displaced_hash.and_then(|hash| hash.of_file_with(size_bytes, modified_at))
+    };
+    let replaced = if held == Some(incoming_hash) {
+        Displaced::SameBytes
+    } else {
+        Displaced::OtherBytes
+    };
+    let holds_the_last_sync = untouched || (held.is_some() && held == synced_hash);
+    (
+        replaced,
+        replaced == Displaced::OtherBytes && !holds_the_last_sync,
+    )
 }
 
 /// Moves a fully-downloaded staging payload into place atomically and
@@ -11370,7 +11597,7 @@ fn apply_downloaded_payload_keep_both(
     }
 
     let Some((aside_size, aside_modified_at)) = displaced else {
-        return Ok(DownloadApply::Applied);
+        return Ok(DownloadApply::Applied(Displaced::Nothing));
     };
 
     // The displaced bytes are unchanged when the quick check says they
@@ -11384,19 +11611,24 @@ fn apply_downloaded_payload_keep_both(
     let quick_unchanged = index
         .as_ref()
         .is_some_and(|index| index.matches_local(aside_size, aside_modified_at));
+    let aside_hash =
+        displaced_hash.and_then(|hash| hash.of_file_with(aside_size, aside_modified_at));
+    let same_bytes = aside_hash == Some(incoming_hash);
     let unchanged = quick_unchanged
-        || displaced_hash
-            .and_then(|hash| hash.of_file_with(aside_size, aside_modified_at))
-            .is_some_and(|aside_hash| {
-                aside_hash == incoming_hash
-                    || index
-                        .as_ref()
-                        .is_some_and(|index| aside_hash == index.content_hash)
-            });
+        || same_bytes
+        || aside_hash.is_some_and(|aside_hash| {
+            index
+                .as_ref()
+                .is_some_and(|index| aside_hash == index.content_hash)
+        });
     if unchanged {
         let _ = fs::remove_file(&aside);
         let _ = env.tags.remove(&aside);
-        return Ok(DownloadApply::Applied);
+        return Ok(DownloadApply::Applied(if same_bytes {
+            Displaced::SameBytes
+        } else {
+            Displaced::OtherBytes
+        }));
     }
 
     // The displaced bytes diverged from both the last sync and the
@@ -11977,11 +12209,40 @@ mod tests {
         volumes: Option<crate::volumes::VolumeBoundary>,
         /// The ignore rules of the profile, for the tests that have them.
         path_filter: Option<Arc<crate::fs_events::SharedEventPathFilter>>,
+        /// The rows that the work gave the timeline so far.
+        synced_files: Vec<SyncedFile>,
         device_id: &'static str,
         profile_id: &'static str,
     }
 
     impl Fixture {
+        /// The rows that the work gave the timeline since the last call,
+        /// each as its side, its action, its path, and its cause.
+        fn take_rows(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.synced_files)
+                .into_iter()
+                .map(|file| {
+                    let relative = file
+                        .path
+                        .strip_prefix(&self.local_root)
+                        .expect("in the root");
+                    let mut row = format!(
+                        "{} {} {}",
+                        file.direction.wire_name(),
+                        file.action.wire_name(),
+                        relative.to_string_lossy().replace('\\', "/")
+                    );
+                    if file.is_folder {
+                        row.push_str(" as a folder");
+                    }
+                    if let Some(cause) = file.cause {
+                        row.push_str(&format!(" ({cause})"));
+                    }
+                    row
+                })
+                .collect()
+        }
+
         fn new() -> Self {
             Self::with_provider(|cloud_root| {
                 Box::new(FilesystemProvider::with_root(cloud_root).expect("provider"))
@@ -12027,6 +12288,7 @@ mod tests {
                 syncing_since: timestamp_ms(0),
                 trash: None,
                 volumes: None,
+                synced_files: Vec::new(),
                 path_filter: None,
                 device_id: "testdev",
                 profile_id: "default",
@@ -12133,6 +12395,7 @@ mod tests {
                 syncing_since: self.syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
+                synced_files: &mut self.synced_files,
             };
             // Wall time sits past the move-settle window, so a delete
             // under test is never mistaken for a rename in flight; move
@@ -12236,6 +12499,7 @@ mod tests {
                     syncing_since: self.syncing_since,
                     path_filter: self.path_filter.as_deref(),
                     volumes: self.volumes.as_ref(),
+                    synced_files: &mut self.synced_files,
                 };
                 let report = self
                     .executor
@@ -14714,6 +14978,10 @@ mod tests {
 
             assert_eq!((report.completed, report.failed), (1, 0));
             assert!(!album.exists(), "a mirror removes the folder as a whole");
+            assert_eq!(
+                fixture.take_rows(),
+                ["down removed album as a folder (pull-only mirror: it is not in the cloud)"]
+            );
             assert!(
                 fixture
                     .state_db
@@ -14767,6 +15035,10 @@ mod tests {
         assert!(!synced.exists());
         assert!(unsynced.exists());
         assert!(dir.exists());
+        assert_eq!(
+            fixture.take_rows(),
+            ["down removed project/synced.txt (it was deleted in the cloud)"]
+        );
         // The preserved child has an Upload re-enqueued to restore it.
         let restore = fixture
             .state_db
@@ -14884,6 +15156,16 @@ mod tests {
             assert_eq!(report.failed, 0, "no delete may fail on the way down");
         }
         assert!(!remote_dir.exists(), "the cloud-only folder is gone");
+        let mut rows = fixture.take_rows();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                "up removed folder/a.txt (push-only mirror: it is not on this device)",
+                "up removed folder/sub/b.txt (push-only mirror: it is not on this device)",
+            ],
+            "each file has a row, and no folder has one"
+        );
         assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
     }
 
@@ -16183,6 +16465,10 @@ mod tests {
 
         assert!(!inbox.exists(), "the folder goes with the file of the OS");
         assert_eq!(names_in_the_trash(&fixture), vec![".DS_Store", "a.txt"]);
+        assert_eq!(
+            fixture.take_rows(),
+            ["down removed Inbox/a.txt (it was deleted in the cloud)"]
+        );
         assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
         assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
     }
@@ -21254,6 +21540,7 @@ mod tests {
             a_guard_failed: false,
             delete_only: None,
             probed_at: None,
+            is_folder: false,
         };
         let mut env = ExecutionEnv {
             local_root: Some(&fixture.local_root),
@@ -21281,6 +21568,7 @@ mod tests {
             syncing_since: timestamp_ms(0),
             path_filter: None,
             volumes: None,
+            synced_files: &mut Vec::new(),
         };
         let made_copy = apply_downloaded_payload_keep_both(
             &mut env,
@@ -23633,6 +23921,84 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_whose_answer_was_lost_still_gets_its_row_at_the_next_look() {
+        use vapor_shared::SyncMode::{PushOnly, TwoWay};
+        for (sync_mode, hashes_in_stat) in [
+            (TwoWay, false),
+            (TwoWay, true),
+            (PushOnly, false),
+            (PushOnly, true),
+        ] {
+            let case = format!("{sync_mode:?}, hashes in the stat: {hashes_in_stat}");
+            let (mut fixture, noted, local, _object) = fixture_with_a_new_file();
+            fixture.sync_mode = sync_mode;
+            noted
+                .hashes_in_stat
+                .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+            // A new file, then a save of it.
+            for (sent, action) in [(1, "added"), (2, "changed")] {
+                noted
+                    .answer_of_the_next_upload_lost
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, timestamp_ms(0));
+                assert_eq!(fixture.run_to_quiescence(16).retried, 1, "{case}");
+                assert!(fixture.take_rows().is_empty(), "no outcome yet, {case}");
+
+                let retried = fixture
+                    .state_db
+                    .lease_next_ready(fixture_now() + Duration::from_secs(3_600))
+                    .expect("lease")
+                    .expect("the retried upload");
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, retried, timestamp_ms(0));
+                assert_eq!(fixture.run_to_quiescence(16).completed, 1, "{case}");
+                assert_eq!(noted.uploads(), sent, "the object was there, {case}");
+                assert_eq!(
+                    fixture.take_rows(),
+                    [format!("up {action} doc.txt")],
+                    "{case}"
+                );
+                std::fs::write(&local, b"a later and longer save").expect("save");
+            }
+        }
+    }
+
+    #[test]
+    fn an_object_that_an_older_intent_sent_gives_no_row_after_a_loss_of_the_index() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PushOnly,
+        ] {
+            // The object of the first intent of the database before this
+            // one, and this one numbers its intents from one again.
+            let older = op_id_for("testdev", "default", 1, 0, timestamp_ms(1_000));
+            let (mut fixture, noted, local) =
+                fixture_with_the_same_content_on_both_sides(Some(&older));
+            fixture.sync_mode = sync_mode;
+            fixture
+                .state_db
+                .enqueue_intent(&local, PendingIntentKind::Upload, timestamp_ms(2_000))
+                .expect("enqueue");
+            let intent = fixture
+                .state_db
+                .lease_next_ready(fixture_now())
+                .expect("lease")
+                .expect("the upload");
+            assert_eq!(intent.id, 1);
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0));
+            assert_eq!(fixture.run_to_quiescence(16).completed, 1);
+            assert_eq!(noted.uploads(), 0);
+            assert!(fixture.take_rows().is_empty(), "{sync_mode:?}");
+        }
+    }
+
+    #[test]
     fn the_record_of_an_upload_leaves_with_the_next_outcome_of_its_path() {
         // A record whose upload never had an outcome (a kill) stays
         // until its path gets one: a transfer, or a deletion.
@@ -23799,6 +24165,18 @@ mod tests {
             let new = fixture.local_root.join("new.txt");
             std::fs::write(&new, b"new").expect("a new file");
             assert_eq!(reverts(&mut fixture, &new), 0, "{case}");
+            let put_back = "(push-only mirror: it was put back over a change in the cloud)";
+            assert_eq!(
+                fixture.take_rows(),
+                [
+                    "up changed doc.txt".to_string(),
+                    format!("up changed doc.txt {put_back}"),
+                    format!("up added doc.txt {put_back}"),
+                    format!("up changed doc.txt {put_back}"),
+                    "up added new.txt".to_string(),
+                ],
+                "{case}"
+            );
 
             assert_eq!(noted.uploads(), 5, "{case}");
             assert_eq!(std::fs::read(&object).expect("object"), b"a later edit");
@@ -23865,6 +24243,20 @@ mod tests {
         touch(&local);
         assert_eq!(reverts(&mut fixture), 1, "an edit of the same size");
 
+        let put_back = "(pull-only mirror: it was put back over a change on this device)";
+        assert_eq!(
+            fixture.take_rows(),
+            [
+                "down added doc.txt".to_string(),
+                "down changed doc.txt".to_string(),
+                format!("down added doc.txt {put_back}"),
+                format!("down changed doc.txt {put_back}"),
+                "down changed doc.txt".to_string(),
+                format!("down changed doc.txt {put_back}"),
+            ],
+            "a download that replaced the same bytes has no row"
+        );
+
         assert_eq!(std::fs::read(&local).expect("local"), b"B CLOUD CHANGE");
     }
 
@@ -23898,12 +24290,10 @@ mod tests {
         };
         let read = check.run(9, &|| true).expect("hashing is allowed");
         assert!(read.is_some(), "the worker reads a touched file");
-        assert!(!mirror_replaces_other_bytes(
-            Some(&index),
-            &local,
-            &index.content_hash,
-            read.as_ref()
-        ));
+        let replaced = |read: Option<&LocalFileHash>| {
+            what_a_mirror_replaces(Some(&index), &local, &index.content_hash, read)
+        };
+        assert_eq!(replaced(read.as_ref()), (Displaced::SameBytes, false));
         // A write after the read: nobody compared these bytes. Its time
         // is neither the time of the row nor the time that the worker
         // saw, as on a filesystem whose clock steps in milliseconds.
@@ -23913,12 +24303,7 @@ mod tests {
             .open(&local)
             .and_then(|file| file.set_modified(later + Duration::from_secs(60)))
             .expect("a time of its own");
-        assert!(mirror_replaces_other_bytes(
-            Some(&index),
-            &local,
-            &index.content_hash,
-            read.as_ref()
-        ));
+        assert_eq!(replaced(read.as_ref()), (Displaced::OtherBytes, true));
     }
 
     /// The payloads that wait, staged, in the local root.

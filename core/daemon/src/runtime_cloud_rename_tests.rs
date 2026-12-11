@@ -28,6 +28,9 @@ mod down;
 #[path = "runtime_cloud_rename_wait_tests.rs"]
 mod waits;
 
+#[path = "runtime_synced_files_tests.rs"]
+mod synced_files;
+
 #[path = "runtime_under_a_file_tests.rs"]
 mod under_a_file;
 
@@ -60,6 +63,9 @@ struct CloudBook {
     transfers_name_no_folders: bool,
     /// How the next move that a daemon asks for goes wrong.
     next_move: Option<MoveFault>,
+    /// The op-id that a move left on a folder, by the path that the
+    /// folder had then.
+    folder_tags: BTreeMap<String, String>,
     /// Another device writes the file at the second path just before
     /// the cloud removes the object at the first one.
     before_delete: Option<(String, String)>,
@@ -437,6 +443,9 @@ impl IdProvider {
         if book.lists_hashes && entry.kind == RemoteEntryKind::File {
             entry.content_hash = self.inner.content_hash(&entry.path).ok();
         }
+        if entry.kind == RemoteEntryKind::Directory {
+            entry.op_id = book.folder_tags.get(entry.path.as_str()).cloned();
+        }
         entry
     }
 }
@@ -730,6 +739,10 @@ impl Provider for IdProvider {
             book.rekey(from.as_str(), to.as_str());
             book.moves
                 .push((from.as_str().to_string(), to.as_str().to_string()));
+            if self.cloud.root.join(to.as_str()).is_dir() {
+                book.folder_tags
+                    .insert(to.as_str().to_string(), op_id.to_string());
+            }
             !book.without_ids
         };
         // A cloud with ids has the move in its feed, also when this
@@ -1002,6 +1015,23 @@ impl Device {
         running.suppressed_echoes += report.suppressed_local_echoes;
         self.deliver_local_tree_changes();
         report
+    }
+
+    /// A tick whose commit fails, as on a full drive, and its error.
+    fn tick_that_is_not_saved(&mut self, advance_ms: u64) -> DaemonRuntimeError {
+        self.deliver_local_tree_changes();
+        self.now_ms += advance_ms;
+        let (now, host) = (timestamp_ms(self.now_ms), self.host);
+        let running = self.running();
+        running.clock.advance(Duration::from_millis(advance_ms));
+        // The batch of the tick is the one that is open here.
+        let state_db = running.runtime.state_db_mut();
+        state_db.begin_batch().expect("the batch of the tick");
+        state_db.fail_the_commit_of_the_open_batch();
+        running
+            .runtime
+            .tick_with_inputs(now, host)
+            .expect_err("the commit fails")
     }
 
     /// Ticks until the queue is empty and nothing is in work, with a
@@ -5387,24 +5417,10 @@ fn a_move_whose_record_is_not_saved_is_not_half_recorded() {
 
     // The tick that makes the move cannot save what it wrote, as on a
     // full drive, and the daemon dies. The cloud made the move.
-    device.deliver_local_tree_changes();
-    device.now_ms += 1_000;
-    let now = timestamp_ms(device.now_ms);
-    let running = device.running();
-    running.clock.advance(Duration::from_millis(1_000));
-    running
-        .runtime
-        .state_db_mut()
-        .begin_batch()
-        .expect("the batch of the tick");
-    running
-        .runtime
-        .state_db_mut()
-        .fail_the_commit_of_the_open_batch();
-    let outcome = running
-        .runtime
-        .tick_with_inputs(now, ThrottleInputs::default());
-    assert!(matches!(outcome, Err(DaemonRuntimeError::TickNotSaved(_))));
+    assert!(matches!(
+        device.tick_that_is_not_saved(1_000),
+        DaemonRuntimeError::TickNotSaved(_)
+    ));
     assert_eq!(
         traffic_since(&device, &before).3,
         one_move("Album", "Shots")

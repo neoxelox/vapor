@@ -300,8 +300,7 @@ public enum VaporConstants {
     case decision
     case conflict
     case collision
-    case mirror
-    case cloudDelete = "cloud-delete"
+    case file
     case failure
     case reconcile
     case feed

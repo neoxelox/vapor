@@ -8,7 +8,7 @@ use serde_json::Value;
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::timeline::{
-    INSTALL_PROFILE_ID, KIND_CLOUD_DELETE, KIND_CONFIG, KIND_RECONCILE,
+    ACTION_ADDED, ACTION_REMOVED, INSTALL_PROFILE_ID, KIND_CONFIG, KIND_FILE, KIND_RECONCILE,
 };
 
 use crate::scenario::{
@@ -39,7 +39,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V72",
             name: "activity-of-a-file",
-            proves: "the Activity pane lists the events of the daemon with the newest first, and after a synced file is deleted on this Mac it names the file that left the cloud folder",
+            proves: "the Activity pane lists the events of the daemon with the newest first, and names a file that reached the cloud folder and, after its deletion on this Mac, the file that left it",
             guest: GuestKind::Shared(Start::Profile),
             run: activity_of_a_file,
         },
@@ -112,6 +112,19 @@ fn wait_event(ctx: &Ctx, profile: &str, kind: &str, subject: &str) -> Result<Val
             events(ctx, profile)?
                 .into_iter()
                 .find(|event| event["kind"] == kind && message(event).contains(subject))
+        },
+    )
+}
+
+/// Waits for the row of the file at `path` with this action.
+fn wait_file(ctx: &Ctx, profile: &str, path: &str, action: &str) -> Result<Value, Failure> {
+    wait_for(
+        STATUS_TIMEOUT,
+        &format!("the timeline to have a row `{action}` for the file `{path}`"),
+        || {
+            events(ctx, profile)?.into_iter().find(|event| {
+                event["kind"] == KIND_FILE && event["path"] == path && event["action"] == action
+            })
         },
     )
 }
@@ -219,12 +232,19 @@ fn activity_of_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
         ))
     })?;
 
+    let upload = wait_file(ctx, DEFAULT, FILE, ACTION_ADDED)?;
+
     open_activity(ctx)?;
     let before = wait_list(ctx, DEFAULT)?;
-    ctx.shot("after-the-start")?;
+    ctx.shot("after-the-upload")?;
+    ensure!(
+        before.iter().any(|shown| shown == message(&upload)),
+        "the pane does not show \"{}\": {before:?}",
+        message(&upload)
+    );
 
     ctx.guest.sh_ok(&format!("rm ~/{LOCAL_ROOT}/{FILE}"))?;
-    let event = wait_event(ctx, DEFAULT, KIND_CLOUD_DELETE, FILE)?;
+    let event = wait_file(ctx, DEFAULT, FILE, ACTION_REMOVED)?;
     ctx.app().wait(
         &format!("value={}", message(&event)),
         Some(MAIN_WINDOW),

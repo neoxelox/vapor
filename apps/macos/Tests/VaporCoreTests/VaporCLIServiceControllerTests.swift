@@ -375,7 +375,7 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
         "entries": [
           {"timestampMs": 1700000000000, "kind": "throttle",
            "message": "idle: idle, plugged in, and cool", "profileId": "default"},
-          {"timestampMs": 1700000000001, "kind": "cloud-delete", "message": "removed a.md"}
+          {"timestampMs": 1700000000001, "kind": "file", "message": "uploaded a.md"}
         ],
         "truncated": true
       }
@@ -388,7 +388,7 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
   #expect(
     list.events == [
       TimelineEvent(
-        profileId: "", kind: "cloud-delete", message: "removed a.md",
+        profileId: "", kind: "file", message: "uploaded a.md",
         timestampMs: 1_700_000_000_001),
       TimelineEvent(
         profileId: "default", kind: "throttle", message: "idle: idle, plugged in, and cool",

@@ -132,15 +132,40 @@ pub struct AckResponse {
     pub note: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineEntry {
+    /// Counts up over every entry of the daemon's run: the order of the
+    /// entries, and what tells two of them apart.
+    #[serde(default)]
+    pub sequence: u64,
     pub timestamp_ms: u64,
     pub kind: String,
     pub message: String,
     /// Profile the event belongs to.
     #[serde(default)]
     pub profile_id: String,
+    /// The file that an entry of the kind `file`, `conflict`, or
+    /// `failure` is about: relative to the profile's local folder, with
+    /// `/` between the names. Only an entry of the kind `file` has the
+    /// fields after this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Where a moved file was before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// The side that changed: one of `constants::timeline::DIRECTION_*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// What happened there: one of `constants::timeline::ACTION_*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// The size in bytes of a file whose content was sent or fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// The entry is a folder that moved or went as a whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
 }
 
 /// One queued or in-flight piece of work with the reason it is not
@@ -198,6 +223,11 @@ pub struct TimelineResponse {
     /// response fits one frame.
     #[serde(default)]
     pub truncated: bool,
+    /// How many synced files are older than the `file` entries of this
+    /// response, over the profiles in it: the daemon counted them, and
+    /// keeps their rows no more or had no room for them here.
+    #[serde(default)]
+    pub older_files: u64,
 }
 
 /// Wrapper response sent over the wire. Distinguishes success

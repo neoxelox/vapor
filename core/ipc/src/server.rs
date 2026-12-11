@@ -54,6 +54,7 @@ pub trait Service: Send + Sync {
             schema_version: daemon_supported_versions().0,
             entries: Vec::new(),
             truncated: false,
+            older_files: 0,
         }
     }
 }

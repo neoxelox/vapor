@@ -2,7 +2,7 @@ import Foundation
 
 /// One thing that Vapor did or noticed, as `vapor timeline` gives it.
 public struct TimelineEvent: Equatable, Identifiable, Sendable {
-  /// The daemon numbers no event, and two events can have one time.
+  /// Two events can have one time.
   public struct ID: Hashable, Sendable {
     var timestampMs: UInt64
     var number: Int

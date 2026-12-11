@@ -190,6 +190,22 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: deletion_burst_needs_no_answer,
         },
+        Scenario {
+            id: "S215",
+            name: "each-synced-file-has-a-row",
+            proves: "a file that is added, changed, renamed, and removed on this device, and one that comes from the cloud and goes there, each have a row in vapor timeline with the name, the side, and what happened; --files gives only those rows and --events none of them",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: each_synced_file_has_a_row,
+        },
+        Scenario {
+            id: "S216",
+            name: "large-sync-keeps-the-events",
+            proves: "a sync of more files than timelineLimit pushes neither a conflict nor the file of another profile out of vapor timeline: each profile keeps its newest files, and the answer counts the ones it dropped",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: large_sync_keeps_the_events,
+        },
     ]
 }
 
@@ -199,6 +215,219 @@ pub fn start_primary(ctx: &mut Ctx) -> Result<usize, Failure> {
     let home = ctx.primary.clone();
     ctx.configure_scope(&home)?;
     ctx.start_daemon()
+}
+
+/// The entries of `vapor timeline --json` of one kind, oldest first.
+pub(crate) fn timeline_of(
+    cli: &crate::cli::Cli,
+    kind: &str,
+) -> Result<Vec<serde_json::Value>, Failure> {
+    let timeline = cli.json(&["timeline", "--json"])?;
+    Ok(timeline["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["kind"] == kind)
+        .cloned()
+        .collect())
+}
+
+fn each_synced_file_has_a_row(ctx: &mut Ctx) -> Result<(), Failure> {
+    use constants::timeline::{
+        ACTION_ADDED, ACTION_CHANGED, ACTION_MOVED, ACTION_REMOVED, DIRECTION_DOWN, DIRECTION_UP,
+        KIND_FILE,
+    };
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let wait_row = |ctx: &Ctx, message: &str, direction: &str, action: &str| {
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            &format!("the timeline to have the row '{message}'"),
+            || {
+                timeline_of(&ctx.cli(), KIND_FILE).is_ok_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["message"] == message
+                            && row["direction"] == direction
+                            && row["action"] == action
+                    })
+                })
+            },
+        )
+    };
+
+    fs::create_dir_all(home.local.join("docs"))?;
+    let report = home.local.join("docs/report.txt");
+    write_file(&report, "first draft\n")?;
+    wait_row(ctx, "uploaded docs/report.txt", DIRECTION_UP, ACTION_ADDED)?;
+    write_file(&report, "second draft, longer\n")?;
+    wait_row(
+        ctx,
+        "uploaded docs/report.txt",
+        DIRECTION_UP,
+        ACTION_CHANGED,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::rename(&report, home.local.join("docs/final.txt"))?;
+    wait_row(
+        ctx,
+        "renamed docs/report.txt to docs/final.txt in the cloud",
+        DIRECTION_UP,
+        ACTION_MOVED,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_file(home.local.join("docs/final.txt"))?;
+    wait_row(
+        ctx,
+        "removed docs/final.txt from the cloud: it was deleted on this device",
+        DIRECTION_UP,
+        ACTION_REMOVED,
+    )?;
+
+    write_file(&home.cloud.join("from-cloud.txt"), "born in the cloud\n")?;
+    wait_row(
+        ctx,
+        "downloaded from-cloud.txt",
+        DIRECTION_DOWN,
+        ACTION_ADDED,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_file(home.cloud.join("from-cloud.txt"))?;
+    wait_row(
+        ctx,
+        "removed from-cloud.txt from this device: it was deleted in the cloud",
+        DIRECTION_DOWN,
+        ACTION_REMOVED,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // One row for each thing that happened, with the name in a field of
+    // its own for a surface that shows it.
+    let rows = timeline_of(&ctx.cli(), KIND_FILE)?;
+    let seen: Vec<(Option<&str>, Option<&str>)> = rows
+        .iter()
+        .map(|row| (row["path"].as_str(), row["oldPath"].as_str()))
+        .collect();
+    let expected = [
+        (Some("docs/report.txt"), None),
+        (Some("docs/report.txt"), None),
+        (Some("docs/final.txt"), Some("docs/report.txt")),
+        (Some("docs/final.txt"), None),
+        (Some("from-cloud.txt"), None),
+        (Some("from-cloud.txt"), None),
+    ];
+    ensure!(seen == expected, "the file rows are {rows:?}");
+
+    let said = ctx.cli().ok(&["timeline", "--files"])?;
+    ensure!(
+        said.lines().count() == expected.len() && said.contains("file: uploaded docs/report.txt"),
+        "vapor timeline --files says: {said}"
+    );
+    let events = ctx.cli().json(&["timeline", "--events", "--json"])?;
+    ensure!(
+        events["entries"].as_array().is_some_and(|entries| {
+            !entries.is_empty() && entries.iter().all(|entry| entry["kind"] != KIND_FILE)
+        }),
+        "vapor timeline --events gives: {events}"
+    );
+    Ok(())
+}
+
+fn large_sync_keeps_the_events(ctx: &mut Ctx) -> Result<(), Failure> {
+    use constants::timeline::{KIND_CONFLICT, KIND_FILE, MIN_ENTRIES};
+    const FILES: usize = MIN_ENTRIES + 86;
+    let home = ctx.primary.clone();
+    let cloud = ctx.sandbox.root.join("cloud");
+    let (busy, busy_cloud) = (ctx.sandbox.root.join("busy"), cloud.join("Busy"));
+    let (quiet, quiet_cloud) = (ctx.sandbox.root.join("quiet"), cloud.join("Quiet"));
+    let cli = ctx.cli();
+    cli.config_set(
+        "profiles",
+        &serde_json::json!([
+            { "id": "busy", "name": "Busy", "enabled": true,
+              "localRoot": busy.to_string_lossy(), "cloudRoot": busy_cloud.to_string_lossy() },
+            { "id": "quiet", "name": "Quiet", "enabled": true,
+              "localRoot": quiet.to_string_lossy(), "cloudRoot": quiet_cloud.to_string_lossy() },
+        ])
+        .to_string(),
+    )?;
+    cli.config_set(
+        constants::config::KEY_TIMELINE_LIMIT,
+        &MIN_ENTRIES.to_string(),
+    )?;
+    let first = ctx.start_daemon()?;
+    write_file(&busy.join("doc.txt"), "version one\n")?;
+    ctx.wait_exists(&busy_cloud.join("doc.txt"), CONVERGE_TIMEOUT)?;
+    let busy_db = crate::db::StateDb::at(&home.profile_state_db("busy"));
+    ctx.wait_until(CONVERGE_TIMEOUT, "the first upload to be recorded", || {
+        busy_db.queue_drained()
+    })?;
+    ctx.stop_daemon(first)?;
+    write_file(&busy.join("doc.txt"), "edited here while down\n")?;
+    write_file(
+        &busy_cloud.join("doc.txt"),
+        "edited in the cloud while down\n",
+    )?;
+    ctx.start_daemon()?;
+    let conflicts = |ctx: &Ctx| timeline_of(&ctx.cli(), KIND_CONFLICT).unwrap_or_default();
+    ctx.wait_until(CONVERGE_TIMEOUT, "the conflict on the timeline", || {
+        !conflicts(ctx).is_empty()
+    })?;
+    let conflict = conflicts(ctx);
+    write_file(&quiet.join("alone.txt"), "the one file of this profile\n")?;
+    ctx.wait_exists(&quiet_cloud.join("alone.txt"), CONVERGE_TIMEOUT)?;
+
+    fs::create_dir_all(busy.join("photos"))?;
+    for index in 0..FILES {
+        write_file(
+            &busy.join(format!("photos/photo-{index:03}.txt")),
+            format!("photo {index}\n"),
+        )?;
+    }
+    let names_of = |rows: &[serde_json::Value], profile: &str| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["profileId"] == profile)
+            .filter_map(|row| row["path"].as_str().map(str::to_string))
+            .collect()
+    };
+    let answer = || ctx.cli().json(&["timeline", "--json"]).unwrap_or_default();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the timeline to count every synced file",
+        || answer()["olderFiles"].as_u64() >= Some((FILES - MIN_ENTRIES) as u64),
+    )?;
+
+    let rows = timeline_of(&ctx.cli(), KIND_FILE)?;
+    let newest = names_of(&rows, "busy");
+    ensure!(
+        newest.len() == MIN_ENTRIES && newest.iter().all(|path| path.starts_with("photos/")),
+        "the busy profile does not keep its {MIN_ENTRIES} newest files: {newest:?}"
+    );
+    ensure!(
+        names_of(&rows, "quiet") == ["alone.txt"],
+        "the sync of one profile took the file of the other: {rows:?}"
+    );
+    ensure!(
+        conflicts(ctx) == conflict,
+        "the conflict left the timeline: {}",
+        answer()
+    );
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+
+    ctx.wait_until(CONVERGE_TIMEOUT, "the last uploads to be recorded", || {
+        busy_db.queue_drained()
+    })?;
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    for (local, cloud) in [(&busy, &busy_cloud), (&quiet, &quiet_cloud)] {
+        let report = oracle.compare(local, cloud)?;
+        ensure!(report.is_clean(), "{}", report.summary(10));
+    }
+    ctx.set_oracle(crate::scenario::OracleMode::Skip(
+        "profiles use their own roots; compared explicitly above".to_string(),
+    ));
+    Ok(())
 }
 
 fn bidirectional_round_trip(ctx: &mut Ctx) -> Result<(), Failure> {
