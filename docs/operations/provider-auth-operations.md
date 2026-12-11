@@ -11,7 +11,10 @@ are provider-neutral unless a section says otherwise.
 - OAuth 2.0 with PKCE (`S256` code challenge, RFC 7636).
   `vapor auth login` runs the whole flow: it starts a
   loopback listener on `127.0.0.1`, opens the consent page in the
-  default browser, receives the redirect, and exchanges the code. It
+  default browser, receives the redirect, exchanges the code, and
+  stores the sign-in. The browser gets its page last: it says that Vapor
+  is authorized, or that the sign-in did not complete and that Vapor
+  shows the reason. `vapor init` does the same. The command
   waits up to 30 minutes for the consent. The consent page stays open
   in the browser after that and looks alive, so a wait that timed out
   leaves a small process on the redirect address for one day (`vapor
