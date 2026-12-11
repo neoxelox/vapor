@@ -272,6 +272,9 @@ public protocol LaunchAgentControlling {
   /// The questions that wait for the user (`vapor decisions list
   /// --json`). The status only counts them.
   func openQuestions() throws -> OpenQuestionList
+  /// What the running daemon did of late (`vapor timeline --json`).
+  /// Throws when the daemon is not running.
+  func timeline() throws -> TimelineEventList
   /// Signs the profile in to its provider again (`vapor auth login
   /// --profile <profile> --browser`; the profile's provider decides the
   /// flow): the CLI opens the consent page and blocks until the browser
@@ -353,6 +356,8 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   public func resume(profile _: String?) throws {}
 
   public func openQuestions() throws -> OpenQuestionList { OpenQuestionList() }
+
+  public func timeline() throws -> TimelineEventList { TimelineEventList() }
 
   public func signIn(profile _: String, cancellation _: VaporCLICancellation) throws {}
 }
@@ -518,6 +523,11 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// The questions that wait for the user. Read-only, as `daemonStatus`.
   public func openQuestions() throws -> OpenQuestionList {
     try launchAgentController.openQuestions()
+  }
+
+  /// What the daemon did of late. Read-only, as `daemonStatus`.
+  public func timeline() throws -> TimelineEventList {
+    try launchAgentController.timeline()
   }
 
   /// Signs a profile in to its provider again. Stays off the lifecycle

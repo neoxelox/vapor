@@ -668,6 +668,15 @@ is not counted as open work (`README.md`).
       must be in a pause already, and the kill must come between two
       writes of small files. Found by the work on the pull request that
       says why a folder that the user ordered waits, 2026-12-11.
+- [ ] P-72 Say when the timeline has dropped events. The buffer drops
+      the oldest one over `timelineLimit`, and three quarters of them
+      when Vapor is over its share of the memory. The answer does not
+      say so: `truncated` is only for an answer that is too long for
+      one frame. So `vapor timeline` and the Activity pane of the Mac
+      app show a list that looks whole, and a quiet profile next to a
+      busy one can look as if nothing happened in it. The idea: the
+      answer says it when the buffer no longer has its first event.
+      Found by the review of the Activity pane, 2026-12-11.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.

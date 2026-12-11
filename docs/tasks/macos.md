@@ -41,11 +41,6 @@ colour while something waits for the user.
       has `blocked` and `blockedFiles` (path, reason, next try). The
       state of a profile gives their count and the first one with its
       reason; the diagnostics panel has to name each of them.
-- [ ] M3-5 Implement the live timeline tab (bounded buffer; default 1000
-      events; non-persistent across relaunch; say so when the answer
-      was `truncated`).
-- [ ] M3-6 Tests for timeline ordering, truncation at max length,
-      IPC field-omission.
 - [ ] M3-8 Conflict notification: native user notification on
       `conflict` timeline events, opening the M3-9 pane. Timeline events
       are the trigger, never the ledger: the pane always lists from

@@ -376,6 +376,42 @@ func openQuestionsDecodesTheListOfTheCLI() throws {
 }
 
 @Test
+func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
+  // Mirrors the `timeline_json_shape_is_stable` lock in
+  // core/cli/src/commands/ipc.rs.
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "schemaVersion": 5,
+        "entries": [
+          {"timestampMs": 1700000000000, "kind": "throttle",
+           "message": "idle: idle, plugged in, and cool", "profileId": "default"},
+          {"timestampMs": 1700000000001, "kind": "cloud-delete", "message": "removed a.md"}
+        ],
+        "truncated": true
+      }
+      """)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let list = try controller.timeline()
+
+  #expect(runner.invocations == [["timeline", "--json"]])
+  #expect(
+    list.events == [
+      TimelineEvent(
+        profileId: "", kind: "cloud-delete", message: "removed a.md",
+        timestampMs: 1_700_000_000_001),
+      TimelineEvent(
+        profileId: "default", kind: "throttle", message: "idle: idle, plugged in, and cool",
+        timestampMs: 1_700_000_000_000),
+    ])
+  #expect(list.isTruncated)
+
+  runner.standardOutput = #"{"schemaVersion": 5}"#
+  #expect(try controller.timeline() == TimelineEventList())
+}
+
+@Test
 func pauseAndResumeNameAProfileOrNone() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: #"{"schemaVersion":4,"accepted":true,"note":"pause requested"}"#)

@@ -19,6 +19,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var statuses: [DaemonStatusSnapshot?] = [.sample()]
     var questions: [OpenQuestion] = []
     var skippedProfiles: [String] = []
+    var timeline = TimelineEventList()
     var autoLaunchEnabled = true
     var profiles: [SyncProfile] = []
   }
@@ -78,6 +79,12 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var skippedProfiles: [String] {
     get { lock.withLock { answers.skippedProfiles } }
     set { lock.withLock { answers.skippedProfiles = newValue } }
+  }
+
+  /// What the daemon did of late.
+  public var timelineAnswer: TimelineEventList {
+    get { lock.withLock { answers.timeline } }
+    set { lock.withLock { answers.timeline = newValue } }
   }
 
   /// The start-at-login setting, which an install and an uninstall that
@@ -178,6 +185,11 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public func openQuestions() throws -> OpenQuestionList {
     try record("questions")
     return OpenQuestionList(questions: questions, skippedProfiles: skippedProfiles)
+  }
+
+  public func timeline() throws -> TimelineEventList {
+    try record("timeline")
+    return timelineAnswer
   }
 
   /// Waits for its browser while `signInsWait` is on, as the real one
