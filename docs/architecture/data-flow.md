@@ -1453,11 +1453,19 @@ entries (§Remote to local); a rename that it cannot tell, and every
 file, is worked file by file.
 
 **The rename.** `remote_move::DeviceRenames` makes it, on the tick
-thread, as a metadata operation. The old path must be on this device,
-and nothing may be queued or in work under it; removals that a scan
-queued for the same move are withdrawn. The folders above the new path
-are made, and the rename is a call that fails when the new path is
-taken, so nothing is ever replaced. The index rows, the folder rows,
+thread, as a metadata operation. The old path must be on this device.
+Nothing may be in work under the two paths of a folder: while a
+transfer or a deletion runs there, the rename waits (**Work under the
+folder** below). An upload, a download, a rename, or a deletion that
+waits in the queue goes along to the new path in the same transaction,
+and so does a move that the cloud is owed under the folder. A removal
+that the cloud asked for and that waits under the old path is
+withdrawn: a scan can have queued it for the same move, and the
+comparison of the folder after the rename asks for the others again. A
+file is renamed only when nothing is queued or in work for it, apart
+from such a removal. The folders above the new path are made, and the
+rename is a call that fails when the new path is taken, so nothing is
+ever replaced. The index rows, the folder rows,
 and the name aliases move in the transaction of the tick. Two callers
 use it: the changes poll for a `Moved` change, and the reconcile walk
 for a cloud entry whose id the index holds under another path (a feed
@@ -1469,6 +1477,97 @@ where the planner still turns a moved file into a local rename. A move
 to a name that an ignore rule hides, or from one, is a removal or a
 new entry. A file that the rename took out of its folder leaves the
 folder to the check of §Directory and symlink semantics.
+
+**Work under the folder.** A folder that gets another name in the
+cloud while a file in it uploads, or just before a save in it goes up,
+stays one folder on both sides. Two waits build that, and
+`folder_waits::FolderWaits` holds them.
+
+1. *Before the feed reports the rename.* The cloud has nothing at the
+   old path, and an upload that made its folders would make the folder
+   a second time. So an upload and a move name the deepest folder above
+   the file that the sync index knows
+   (`UploadRequest::folder_known`). A provider whose cloud has nothing
+   at that path makes nothing and answers
+   `ProviderErrorKind::FolderGone`. The probe of a deletion, and of the
+   upload of a synced file, asks for the folder before it takes a
+   missing object for a removal. It asks in the way that it looked for
+   the object. The look for a removal walks from the cloud root, so
+   with Google Drive it costs one request for each level of the folder.
+   The probe makes these requests only when the object of a synced file
+   is missing. A deletion whose object left after the probe looks again
+   a moment later. An upload makes no request for the guard that it
+   does not make anyway, so a new file in a synced folder costs none.
+   All work under that folder then waits, with the reason
+   `FOLDER_NEWS_WAIT_REASON`, and the feed is read at once. The guard
+   asks for no walk.
+2. *From the report until the rename is made here.* A transfer or a
+   deletion that runs under the folder ends first. An upload to a cloud
+   folder on a disk stops at its next step, because its folder left;
+   Google Drive lands the object in the renamed folder. New work under
+   the old and the new path waits (`FOLDER_RENAME_WAIT_REASON`), and a
+   scan leaves out both paths. The removal of a folder above one of the
+   two waits too: the files that the rename takes out of that folder are
+   still in it. The removal of a file above the new path does not wait,
+   because the cloud has a folder under that name now. A file that the cloud moves into the folder that waits
+   is not renamed on its own, because that would make a folder at the
+   new path. The comparison that follows the rename brings it. When no
+   work is left, the tick renames the folder in one step, with its index
+   rows and the work that waits. A comparison of the folder follows. A
+   scan that pairs a folder by its id, with work under it, waits in the
+   same way. The user can remove files of the folder while it waits, and
+   the first files that the index knows can be among them. The folder is
+   still the entry when the queue holds the deletion of each indexed
+   file that is gone from it, up to the first one that is there. It is
+   not when the queue holds the deletion of the folder itself, or when
+   the folder can be at another path on this device. One of its first
+   files there is enough for that, with the size and the time of its
+   row, so a copy of the folder counts too. The paths are then worked
+   file by file.
+
+| Wait | `two-way` | `pull-only` | `push-only` | It ends |
+| --- | --- | --- | --- | --- |
+| For news of the folder | Yes | No: nothing goes up | No: a save makes the folder again at once, as the tree of this device says | When the feed reports the rename or the removal of the folder, or of one above it, or when the cloud is seen to have the folder there again; else with a read of the feed that began 5 minutes or more after the wait, or with a scan that compared the folder |
+| For the work under the folder | Yes | Yes | No: the cloud object is moved back | With the rename; else 5 minutes after the end of the work that ran at the report |
+
+A read of the feed ends a wait when it ended with no error, also when it
+names nothing about the folder. It must begin 5 minutes or more after
+the wait: one that began before can miss the rename, however late its
+answer comes. An answer that asks for a scan of every folder ends no
+wait, because it does not name what it missed: the feed lost its place,
+or it is a new baseline. That scan ends the wait. A feed that does not
+answer ends none at any time, so a device that was asleep or offline
+hears of the rename before it makes the folder. A scan of the whole
+scope ends a wait that began before it, except for a folder that it did
+not look at: it listed the folder above in the cloud with no error, and
+a folder that it found under another path has its rename by then. A scan
+that lists the folder at its path in the cloud says that the folder is
+back, so the next rename of it has the guard again. After a wait that
+ends with no rename, the two paths are worked file by file, and a save
+makes the folder. A save that waits is on this device the whole time, so
+the wait costs time and no data. When the feed reports the removal of
+the folder, a save in it makes the folder again, because keeping data
+wins; a walk then compares the folder, and the files that did not change
+leave this device with the removal.
+
+*What stays, by decision.* A scan ends the wait also when it could not
+list the folder that the renamed folder went into. A wait that stayed
+for each incomplete scan could have no end, where the feed never
+answers. It needs both at the same time: a feed that is silent, and a
+cloud folder that cannot be listed. The user can then see two folders in
+the cloud. The one with the old name holds the files that were saved in
+that time, and the one with the new name holds the other files and the
+earlier version of the saved ones. No file is lost.
+
+The waits count no try, they are never in the count of blocked work,
+and `vapor status` shows the reason of each. A later report that
+touches a folder that waits is made after the one that waits, in the
+order of the feed. The records are in memory. After a start, the scan
+of the start pairs the folder by its id, and a save that goes up
+before the scan gets there meets the first wait again. A cloud folder
+on a disk has no ids: after a start, the files of a folder that got
+another name while Vapor was stopped are worked file by file (**Ids**
+above).
 
 **Priority.** When both sides gave one entry another name or place
 before either synced, one side has priority and no time is compared.

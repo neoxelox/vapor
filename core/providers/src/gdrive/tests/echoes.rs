@@ -463,6 +463,7 @@ fn make_own_file(provider: &GoogleDriveProvider, drive: &Arc<StandIn>, meanwhile
     std::fs::write(&source, OWN_BYTES).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("d/n.txt").expect("path"),
@@ -748,6 +749,7 @@ fn save(provider: &GoogleDriveProvider) -> Result<Option<String>, ProviderErrorK
     std::fs::write(&source, EDITED).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("d/n.txt").expect("path"),

@@ -27,6 +27,21 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
+- [ ] P-69 In `pull-only`, compare a file before the download that a
+      local event asks for. Today the mirror answers a change that this
+      device reports at a path with a download of that file in full,
+      also when its bytes are the ones of the cloud.
+      - Seen: in a test with a stand-in watcher, which reports a folder
+        as renamed when a file lands in it. A `pull-only` device then
+        downloaded again each file that it held in that folder, and no
+        byte changed.
+      - Not checked: how often macOS or Linux reports such an event in
+        a real mirror, and what one costs with a large file.
+      - Done when: a local event at a file that did not change starts
+        no download (the size and the times that the index holds answer
+        it, or a hash on a worker), an edit here is still undone, and a
+        test counts the downloads. Found while a folder that the cloud
+        renames during a download got its wait, 2026-12-11.
 - [ ] P-70 Try an answer again soon after the user repairs its cause.
       An answer that fails, such as `recreate` for a sync folder that
       the system refuses to make, is tried again after 5 seconds, then
@@ -37,6 +52,7 @@ are never reused.
       not sync. A restart of the daemon tries the answer at once. Found
       by the work on the pull request that says why a folder that the
       user ordered waits, 2026-12-11.
+
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -630,6 +646,18 @@ is not counted as open work (`README.md`).
         and that entry then arrives a second time, under the cloud's
         name. Found by the review of the pull request for a file over a
         synced folder, 2026-12-11.
+- [ ] P-68 Keep a record on the disk of a folder rename on this device
+      while it runs. When the cloud gave a folder another name, the tick
+      renames it here and then writes its new paths to the state
+      database. A kill between the two leaves the new name on the disk
+      and the old paths in the database. The start repairs the rows of
+      the files, but a save that waited goes up with no row to compare
+      with and ends in a conflict copy, and a deletion that waited is
+      undone: the file comes back from the cloud. No data is lost. With
+      no row, keeping data wins, so the fix is a record and not another
+      rule. The window is one tick of one folder rename. Found by the
+      review of the pull request for work under a folder that the cloud
+      renames, 2026-12-11.
 - [ ] P-71 End a crash-loop pause also when `vapor config set
       autoLaunch false` is killed before its end. The command removes
       the jobs, writes the key, and clears the crash history last. A

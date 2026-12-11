@@ -37,6 +37,7 @@ pub mod decision_mark;
 pub mod device_room;
 pub mod event_intents;
 pub mod executor;
+pub mod folder_waits;
 pub(crate) mod follow_ups;
 pub mod fs_events;
 pub mod ipc_server;

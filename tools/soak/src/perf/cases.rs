@@ -1073,6 +1073,7 @@ pub fn adapter(dir: &Path, round: &mut Round) -> Result<(), Failure> {
             let remote = format!("sample{sample}/f{index}.txt");
             let mut session = provider
                 .begin_upload(UploadRequest {
+                    folder_known: None,
                     local_source: source.clone(),
                     remote_path: RemotePath::new(&remote)
                         .map_err(|error| Failure::new(format!("{remote}: {error}")))?,

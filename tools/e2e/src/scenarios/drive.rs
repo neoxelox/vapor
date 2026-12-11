@@ -274,6 +274,16 @@ pub fn scenarios() -> Vec<Scenario> {
                 ))
             },
         },
+        Scenario {
+            id: "S200",
+            name: "drive-saves-around-a-cloud-rename-of-their-folder-stay-in-it",
+            proves: "with Google Drive, a save, a new file, and a deletion in a synced folder in the moment in which another device gives the folder another name, before the changes feed reports it, end in the same cloud folder under its new name: the cloud holds one folder, a file with no change keeps its object, the saved file keeps its object with the new bytes, the deleted file is gone on both sides, and nothing goes to the trash of this device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| {
+                with_the_cloud_in_mind(saves_around_a_cloud_rename_of_their_folder_stay_in_it(ctx))
+            },
+        },
     ]
 }
 
@@ -1715,6 +1725,107 @@ fn folder_case_rename_in_the_cloud_holds_the_saves_under_it(ctx: &mut Ctx) -> Re
         trash_entries(ctx, &home)? == 0,
         "the rename put something in the trash of this device"
     );
+    Ok(())
+}
+
+fn saves_around_a_cloud_rename_of_their_folder_stay_in_it(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let here = home.local.join("docs");
+    let notes = ["docs/note-1.txt", "docs/note-2.txt", "docs/note-3.txt"];
+    for note in notes {
+        write_file(&home.local.join(note), document(note))?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    let mut before = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(TO_THE_CLOUD, "the three notes in the cloud folder", || {
+        before = cloud.listing()?;
+        Ok(before.files.keys().map(String::as_str).collect::<Vec<_>>() == notes)
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let folder_id = before.folders.get("docs").cloned().flatten();
+    ensure!(
+        folder_id.is_some(),
+        "the cloud gives the folder no id to compare"
+    );
+
+    // The saves come first: with the rename first, its report could
+    // rename the folder here in between, and a save under the old name
+    // would be a folder that the user made. They wait to settle, so they
+    // go up after the rename and, in most runs, before its report.
+    write_file(&here.join("note-1.txt"), document("saved again"))?;
+    write_file(&here.join("note-4.txt"), document("new"))?;
+    fs::remove_file(here.join("note-2.txt"))?;
+    let started = Instant::now();
+    cloud.rename("docs", "papers")?;
+
+    let expected = [
+        "papers/note-1.txt",
+        "papers/note-3.txt",
+        "papers/note-4.txt",
+    ];
+    let mut after = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        TO_THE_CLOUD + FROM_THE_CLOUD,
+        "each act of the user under the new name in the cloud, and the new name on this device",
+        || {
+            after = cloud.listing()?;
+            Ok(
+                after.files.keys().map(String::as_str).collect::<Vec<_>>() == expected
+                    && cloud.read("papers/note-1.txt")?.as_deref()
+                        == Some(document("saved again").as_slice())
+                    && names_in(&home.local).is_ok_and(|names| names == ["papers"]),
+            )
+        },
+    )?;
+    measured(
+        ctx,
+        "saves around a cloud rename of their folder, to one folder on both sides",
+        started,
+    );
+    ctx.settle(TO_THE_CLOUD)?;
+    // The queue is empty now, so this listing is the end state.
+    after = cloud.listing()?;
+
+    ensure!(
+        after.files.keys().map(String::as_str).collect::<Vec<_>>() == expected
+            && after.unsyncable.is_empty(),
+        "the cloud must hold each file one time under papers: {:?}, not syncable: {:?}",
+        after.files.keys().collect::<Vec<_>>(),
+        after.unsyncable
+    );
+    ensure!(
+        after.folders.keys().map(String::as_str).collect::<Vec<_>>() == ["papers"]
+            && after.folders.get("papers").cloned().flatten() == folder_id,
+        "the cloud must hold the same folder under its new name and no other folder: {:?}",
+        after.folders
+    );
+    for note in ["note-1.txt", "note-3.txt"] {
+        ensure!(
+            after
+                .files
+                .get(&format!("papers/{note}"))
+                .map(|entry| &entry.id)
+                == before
+                    .files
+                    .get(&format!("docs/{note}"))
+                    .map(|entry| &entry.id),
+            "{note} is not the object that it was before the rename"
+        );
+    }
+    let local_names = names_in(&home.local.join("papers"))?;
+    ensure!(
+        local_names == ["note-1.txt", "note-3.txt", "note-4.txt"],
+        "the folder on this device must hold each file one time: {local_names:?}"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "the rename put something in the trash of this device"
+    );
+    let waited = fs::read_to_string(home.daemon_log())
+        .is_ok_and(|log| log.contains("the work under it waits for news of the folder"));
+    ctx.note(format!(
+        "the saves met the rename before its report: {waited}"
+    ));
     Ok(())
 }
 

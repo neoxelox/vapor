@@ -153,6 +153,7 @@ impl CloudSide {
                 return Ok(());
             }
             let mut session = self.provider.begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash.clone(),
                 local_source: source.clone(),
                 remote_path: remote_path.clone(),
@@ -257,7 +258,10 @@ impl CloudSide {
         self.patiently(
             &format!("rename {from} to {to} in the cloud"),
             |answer_lost| {
-                match self.provider.move_object(&source, &target, &self.op_id()) {
+                match self
+                    .provider
+                    .move_object(&source, &target, &self.op_id(), None)
+                {
                     // The move that lost its answer had landed: the source
                     // is gone, and the target is there.
                     Err(error)

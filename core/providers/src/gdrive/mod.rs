@@ -4234,20 +4234,30 @@ impl GoogleDriveProvider {
 
     /// Resolves the parent folder id for `path`, creating intermediate
     /// folders as needed (uploads into fresh directories).
-    fn ensure_parent_id(&self, path: &RemotePath) -> Result<String, ProviderError> {
-        Ok(self.ensure_parent_folders(path)?.0)
+    fn ensure_parent_id(
+        &self,
+        path: &RemotePath,
+        folder_known: Option<&RemotePath>,
+    ) -> Result<String, ProviderError> {
+        Ok(self.ensure_parent_folders(path, folder_known)?.0)
     }
 
     /// [`Self::ensure_parent_id`], with the folders that it resolved,
     /// from the top down, each with its id: every folder on the way
     /// after a walk, and only the parent when an upload resolved it a
-    /// moment ago.
+    /// moment ago. A walk that finds no `folder_known`, or no folder
+    /// above it, makes none and refuses the write.
     fn ensure_parent_folders(
         &self,
         path: &RemotePath,
+        folder_known: Option<&RemotePath>,
     ) -> Result<(String, Vec<(String, String)>), ProviderError> {
         match path.parent() {
-            Some(parent) => self.ensure_folders(&parent, OnTheWay::TheNamedObject),
+            Some(parent) => self.ensure_folders(
+                &parent,
+                OnTheWay::TheNamedObject,
+                folder_known.map(|known| (known, path)),
+            ),
             None => Ok((self.require_root_id()?, Vec::new())),
         }
     }
@@ -4255,11 +4265,14 @@ impl GoogleDriveProvider {
     /// Resolves the id of the folder at `folder`, under the cloud root,
     /// and makes each folder on the way that is not there. A folder in
     /// the trash is not on the way. Gives the folders that it resolved
-    /// too, as [`Self::ensure_parent_folders`] does.
+    /// too, as [`Self::ensure_parent_folders`] does. With `known`, the
+    /// folder that the engine knows on the way and the object that it
+    /// writes, the walk makes folders below the known one only.
     fn ensure_folders(
         &self,
         folder: &RemotePath,
         on_the_way: OnTheWay,
+        known: Option<(&RemotePath, &RemotePath)>,
     ) -> Result<(String, Vec<(String, String)>), ProviderError> {
         let root_id = self.require_root_id()?;
         if folder.is_root() {
@@ -4297,7 +4310,7 @@ impl GoogleDriveProvider {
         // As in a lookup: a folder lost its trust while the walk ran,
         // and nothing more goes into the cache.
         let mut lost = false;
-        for segment in folder.as_str().split('/') {
+        for (index, segment) in folder.as_str().split('/').enumerate() {
             if !walked.is_empty() {
                 walked.push('/');
             }
@@ -4319,6 +4332,12 @@ impl GoogleDriveProvider {
                 }
             };
             let made = existing.is_none();
+            if made
+                && let Some((known, object)) = known
+                && index < known.depth()
+            {
+                return Err(ProviderError::folder_gone(known, object));
+            }
             parent_id = match existing {
                 Some(existing) => existing.id,
                 None => self.create_folder_for_an_upload(&parent_id, segment)?,
@@ -4504,7 +4523,7 @@ impl GoogleDriveProvider {
         let inside = path
             .join("entry")
             .map_err(|error| ProviderError::permanent(format!("{path} takes no entry: {error}")))?;
-        let home = self.ensure_parent_id(&inside)?;
+        let home = self.ensure_parent_id(&inside, None)?;
         for entry in went {
             // The entry and the folder it goes into are not taken out
             // while this request runs.
@@ -4818,6 +4837,7 @@ impl Provider for GoogleDriveProvider {
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
+        folder_known: Option<&RemotePath>,
     ) -> Result<(), ProviderError> {
         self.no_merge_is_under_way_at(from.as_str())?;
         self.no_merge_is_under_way_at(to.as_str())?;
@@ -4834,7 +4854,7 @@ impl Provider for GoogleDriveProvider {
                 "move destination {to} already exists"
             )));
         }
-        let new_parent = self.ensure_parent_id(to)?;
+        let new_parent = self.ensure_parent_id(to, folder_known)?;
         // The object and the folder it goes into are not taken out
         // while this request runs.
         let _open = twins::OpenUpload::begin(&self.twins, Some(&file.id), Some(&new_parent))?;
@@ -5238,6 +5258,13 @@ impl Provider for GoogleDriveProvider {
         if found.joined {
             return Err(twins::a_write_waits_for_the_merge());
         }
+        // Before the precondition: without its folder the object looks
+        // gone, and that is no change of the object.
+        if let (Some(known), Some(missing)) = (&request.folder_known, &found.missing)
+            && missing.at < known.depth()
+        {
+            return Err(ProviderError::folder_gone(known, &request.remote_path));
+        }
         let (existing, mut folders) = (found.file, found.folders);
         // The object can be one that this provider made a moment ago,
         // whose name is not checked yet: the name is settled first,
@@ -5284,7 +5311,8 @@ impl Provider for GoogleDriveProvider {
         let new_in = match &existing {
             Some(_) => None,
             None => {
-                let (parent_id, on_the_way) = self.ensure_parent_folders(&request.remote_path)?;
+                let (parent_id, on_the_way) = self
+                    .ensure_parent_folders(&request.remote_path, request.folder_known.as_ref())?;
                 folders = on_the_way;
                 Some((
                     parent_id,

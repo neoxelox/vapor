@@ -431,12 +431,13 @@ pub(super) fn open_or_make_on_device(
     relative: &Path,
     device: libc::dev_t,
 ) -> io::Result<Folder> {
-    open_or_make_on(root, open_dir(root)?, relative, device)
+    open_or_make_on(root, open_dir(root)?, Path::new(""), relative, device)
 }
 
 fn open_or_make_on(
     root: &Path,
     root_fd: OwnedFd,
+    known: &Path,
     relative: &Path,
     device: libc::dev_t,
 ) -> io::Result<Folder> {
@@ -448,16 +449,22 @@ fn open_or_make_on(
         }],
     };
     let mut shown = root.to_path_buf();
-    for component in relative.components() {
+    let must_be_there = known.components().map(|component| (component, false));
+    let can_be_made = relative.components().map(|component| (component, true));
+    for (component, may_make) in must_be_there.chain(can_be_made) {
         let step = match component {
             Component::Normal(name) => {
                 shown.push(name);
-                c_name(name).and_then(|name| folder.open_or_make_one(name, device, &shown))
+                c_name(name)
+                    .and_then(|name| folder.open_or_make_one(name, may_make, device, &shown))
             }
             Component::CurDir => Ok(()),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} is no path inside a folder", relative.display()),
+                format!(
+                    "{} is no path inside a folder",
+                    known.join(relative).display()
+                ),
             )),
         };
         if let Err(error) = step {
@@ -476,10 +483,10 @@ fn open_or_make_on(
 }
 
 impl Folder {
-    pub(super) fn open_or_make(root: &Path, relative: &Path) -> io::Result<Self> {
+    pub(super) fn open_or_make(root: &Path, known: &Path, relative: &Path) -> io::Result<Self> {
         let root_fd = open_dir(root)?;
         let device = device_of(&root_fd)?;
-        open_or_make_on(root, root_fd, relative, device)
+        open_or_make_on(root, root_fd, known, relative, device)
     }
 
     fn deepest(&self) -> &OwnedFd {
@@ -490,19 +497,21 @@ impl Folder {
             .fd
     }
 
-    /// Opens the folder `name` in the deepest folder, or makes it, and
-    /// checks that it is on `device`. A link is followed, as a path
-    /// is: the scope of the path is the caller's to check.
+    /// Opens the folder `name` in the deepest folder, or makes it when
+    /// `may_make` says so, and checks that it is on `device`. A link is
+    /// followed, as a path is: the scope of the path is the caller's to
+    /// check.
     fn open_or_make_one(
         &mut self,
         name: CString,
+        may_make: bool,
         device: libc::dev_t,
         shown: &Path,
     ) -> io::Result<()> {
         let parent = self.deepest();
         let (fd, made) = match open_dir_following(parent, &name) {
             Ok(fd) => (fd, false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if may_make && error.kind() == io::ErrorKind::NotFound => {
                 match mkdir_at(parent, &name) {
                     Ok(()) => match open_dir_at(parent, &name) {
                         Ok(fd) => (fd, true),

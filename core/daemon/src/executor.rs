@@ -390,6 +390,10 @@ pub struct ExecutionEnv<'a> {
     /// The entries whose change to the cloud's spelling waits for work
     /// under them. Other work under them waits for the rename.
     pub spelling_waits: &'a crate::spelling_waits::SpellingWaits,
+    /// The folders that are not at their path in the cloud. The work
+    /// under them waits: for what the changes feed says of the folder,
+    /// or for its rename on this device.
+    pub folder_waits: &'a mut crate::folder_waits::FolderWaits,
     /// When this run first held each download whose folder is not on
     /// this device while the index holds files under it, by the id of
     /// its intent. The wait counts from here.
@@ -879,6 +883,18 @@ enum PendingPlan {
     UnderAFile { file: PathBuf },
 }
 
+impl PendingPlan {
+    /// Whether this plan takes "no object" in the cloud for a removal:
+    /// of a synced file that this device changed or removed, or of one
+    /// that was to come down. An upload of a new file expects none.
+    fn takes_no_object_for_a_removal(&self) -> bool {
+        matches!(
+            self,
+            Self::Upload { index: Some(_), .. } | Self::Delete { .. } | Self::Download { .. }
+        )
+    }
+}
+
 /// Outcome of the planner stage.
 enum PlanOutcome {
     /// Nothing to do (file vanished, directory event, already
@@ -914,6 +930,10 @@ enum PlanOutcome {
     /// Nothing is removed and nothing comes down: the intent completes,
     /// and the user is asked about the two one time.
     LinkInTheWay(crate::type_mismatch::LinkMet),
+    /// The cloud has neither the object nor a folder above it that the
+    /// index knows. The object can be under another name of the folder,
+    /// so nothing is taken for removed until the feed names the folder.
+    FolderGone,
     /// Not now: the intent goes back to the queue for `delay` without
     /// counting as an attempt (a deletion waiting for the create it may
     /// be the other half of).
@@ -1567,6 +1587,12 @@ impl StagedExecutor {
                 // the intent with no action.
                 let path_here = PathOnThisDevice::read(env, &intent.path);
                 let outside = path_here.outside;
+                if !outside
+                    && waits_for_a_folder(state_db, env, &intent, &[&intent.path], now, report)?
+                {
+                    app.release_work(permit);
+                    return Ok(None);
+                }
                 if !outside {
                     // The deletion of a folder that has a new name next
                     // to its old one owes the cloud a move. It is found
@@ -1586,6 +1612,17 @@ impl StagedExecutor {
                             Some("waiting for the rename of its folder to reach the cloud"),
                         )?;
                         report.retried += 1;
+                        return Ok(None);
+                    }
+                    if waits_for_a_folder(
+                        state_db,
+                        env,
+                        &intent,
+                        &[&respelling.old, &respelling.new],
+                        now,
+                        report,
+                    )? {
+                        app.release_work(permit);
                         return Ok(None);
                     }
                     if let Some(until) = self.folder_move_waits_until(&respelling, now) {
@@ -1757,6 +1794,7 @@ impl StagedExecutor {
                     self.respells_running
                         .insert(respelling.old.clone(), respelling.new.clone());
                     let op_id = allocate_op_id(env, &intent, now);
+                    let folder_known = folder_to_keep(state_db, env, &respelling.new, Some(&to))?;
                     self.jobs.dispatch(
                         intent.id,
                         job_context(app, env, &self.clock, &self.root_identity),
@@ -1766,6 +1804,7 @@ impl StagedExecutor {
                             op_id: op_id.clone(),
                             cloud_root_if_missing: env.cloud_root.map(str::to_string),
                             source,
+                            folder_known,
                         },
                     );
                     return Ok(Some(ActiveExecution {
@@ -1811,7 +1850,15 @@ impl StagedExecutor {
                     return Ok(None);
                 }
                 let outcome = plan_intent(env, state_db, &intent, &path_here, now);
-                if let PlanOutcome::Probe { request, pending } = outcome {
+                if let PlanOutcome::Probe {
+                    mut request,
+                    pending,
+                } = outcome
+                {
+                    if pending.takes_no_object_for_a_removal() {
+                        request.folder_if_absent =
+                            folder_to_keep(state_db, env, &intent.path, None)?;
+                    }
                     let probe = ProbeToSend {
                         request,
                         pending,
@@ -2062,6 +2109,10 @@ impl StagedExecutor {
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
+            PlanOutcome::FolderGone => {
+                wait_for_news_of_the_folder(state_db, env, &intent, &intent.path, now, report)?;
+                Ok(None)
+            }
             PlanOutcome::Defer { delay, reason } => {
                 note_wait_for_a_disk(&intent, reason);
                 let delay = stretched_wait(delay, intent.wait_count);
@@ -2211,6 +2262,7 @@ impl StagedExecutor {
                     _ if is_on_another_volume(env, &intent.path) => {
                         PlanOutcome::Noop(ON_ANOTHER_VOLUME)
                     }
+                    _ if probe.folder_gone => PlanOutcome::FolderGone,
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(state_db, plan, index, &probe, now)
                     }
@@ -2510,6 +2562,7 @@ impl StagedExecutor {
             } => match outcome {
                 ProviderJobOutcome::Move(Ok(())) => {
                     app.release_work(permit);
+                    env.folder_waits.seen(&plan.local_path);
                     env.remote_echoes.record_delete(from.as_str(), now);
                     env.remote_echoes.record_write(
                         plan.remote_path.as_str(),
@@ -2554,6 +2607,20 @@ impl StagedExecutor {
                     );
                     report.moves += 1;
                     self.complete(state_db, &intent, report)?;
+                    Ok(None)
+                }
+                ProviderJobOutcome::Move(Err(error))
+                    if error.kind == vapor_shared::ProviderErrorKind::FolderGone =>
+                {
+                    app.release_work(permit);
+                    wait_for_news_of_the_folder(
+                        state_db,
+                        env,
+                        &intent,
+                        &plan.local_path,
+                        now,
+                        report,
+                    )?;
                     Ok(None)
                 }
                 ProviderJobOutcome::Move(Err(error))
@@ -2692,7 +2759,21 @@ impl StagedExecutor {
                     )
                 ) && !move_is_still_owed(state_db, &respelling);
                 match result {
+                    Err(error) if error.kind == vapor_shared::ProviderErrorKind::FolderGone => {
+                        // The folder that the entry goes to left its path
+                        // in the cloud. The move is still owed.
+                        wait_for_news_of_the_folder(
+                            state_db,
+                            env,
+                            &intent,
+                            &respelling.new,
+                            now,
+                            report,
+                        )?;
+                        return Ok(None);
+                    }
                     Ok(()) => {
+                        env.folder_waits.seen(&respelling.new);
                         self.folder_moves_waiting.remove(&respelling.new);
                         let comparison_replaces_uploads =
                             finish_respelling(env, state_db, &respelling, &to, &op_id, now)?;
@@ -3006,6 +3087,28 @@ impl StagedExecutor {
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
+                        Err(error)
+                            if error.kind == vapor_shared::ProviderErrorKind::NotFound
+                                && folder_to_keep(state_db, env, &plan.local_path, None)?
+                                    .is_some() =>
+                        {
+                            // The object left after the look of the plan.
+                            // Its folder can have another name now, with
+                            // the object in it: a new look says so. It
+                            // waits, because the listing of a cloud can
+                            // show for a while an object that is gone.
+                            let delay = stretched_wait(
+                                Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
+                                intent.wait_count,
+                            );
+                            state_db.defer_leased(
+                                intent.id,
+                                now + delay,
+                                "the cloud object left after the look at it; looking again",
+                            )?;
+                            report.retried += 1;
+                            Ok(None)
+                        }
                         Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
                             // Deleting something already gone is convergence.
                             env.remote_echoes
@@ -3111,6 +3214,7 @@ impl StagedExecutor {
                         &outcome.folder_ids,
                         now,
                     );
+                    env.folder_waits.seen(&plan.local_path);
                     if plan.reverts_the_cloud {
                         report.mirror_reverts += 1;
                     }
@@ -3139,13 +3243,27 @@ impl StagedExecutor {
                     let a_guard_failed = phase == TransferPhase::Step
                         && error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
                         && env.sync_mode == vapor_shared::SyncMode::TwoWay;
+                    let folder_gone = error.kind == vapor_shared::ProviderErrorKind::FolderGone;
                     if error.kind == vapor_shared::ProviderErrorKind::SourceChanged
                         || a_guard_failed
+                        || folder_gone
                     {
                         // The try landed nothing, so its op-id proves
                         // nothing. Without it, the record keeps its room
                         // for an earlier upload of the path.
                         forget_upload_try(state_db, &plan.local_path, &plan.op_id);
+                    }
+                    if folder_gone {
+                        app.release_work(permit);
+                        wait_for_news_of_the_folder(
+                            state_db,
+                            env,
+                            &intent,
+                            &plan.local_path,
+                            now,
+                            report,
+                        )?;
+                        return Ok(None);
                     }
                     if a_guard_failed && !plan.a_guard_failed {
                         // The cloud object changed underneath the
@@ -3211,6 +3329,10 @@ impl StagedExecutor {
             ActiveStage::DownloadRunning { permit, plan } => match outcome {
                 ProviderJobOutcome::TransferCompleted { outcome, displaced } => {
                     app.release_work(permit);
+                    let began = now
+                        .checked_sub(now_inst.saturating_duration_since(stage_started_inst))
+                        .unwrap_or(now);
+                    env.folder_waits.seen_since(&plan.local_path, began);
                     // The transfer can take minutes, and the root was
                     // looked at before it began. In a root that is
                     // another folder now, the landing would make
@@ -4002,7 +4124,7 @@ impl StagedExecutor {
         now_inst: Instant,
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
-        if waits_for_new_capitals(state_db, env, &intent, now, report)? {
+        if waits_for_its_folder(state_db, env, &intent, now, report)? {
             return Ok(None);
         }
         if intent.kind == PendingIntentKind::Delete {
@@ -4197,6 +4319,8 @@ impl StagedExecutor {
             // the queue goes when the move lands, and one that waits
             // for a slot waits for the move.
             let from_here = env.local_root.map(|root| from.to_local(root));
+            let folder_known =
+                folder_to_keep(state_db, env, &plan.local_path, Some(&plan.remote_path))?;
             self.jobs.dispatch(
                 intent.id,
                 job_context(app, env, &self.clock, &self.root_identity),
@@ -4210,6 +4334,7 @@ impl StagedExecutor {
                         .remote_id
                         .clone()
                         .map_or(MoveSource::NoId, MoveSource::Id),
+                    folder_known,
                 },
             );
             return Ok(Some(ActiveExecution {
@@ -4263,6 +4388,7 @@ impl StagedExecutor {
                 stat_also: None,
                 local_hashes_if_absent: None,
                 cloud_root_identity_of: None,
+                folder_if_absent: None,
             }),
         );
         ActiveExecution {
@@ -4379,7 +4505,7 @@ impl StagedExecutor {
     ) -> Result<Option<ActiveExecution>, StateDbError> {
         // The look at the object, or the move that the cloud refused,
         // took its time since the gate let the upload go.
-        if waits_for_new_capitals(state_db, env, &intent, now, report)? {
+        if waits_for_its_folder(state_db, env, &intent, now, report)? {
             app.release_work(permit);
             return Ok(None);
         }
@@ -4445,6 +4571,7 @@ impl StagedExecutor {
             );
         }
         let request = UploadRequest {
+            folder_known: folder_to_keep(state_db, env, &plan.local_path, Some(&plan.remote_path))?,
             local_source: plan.local_path.clone(),
             remote_path: plan.remote_path.clone(),
             op_id: plan.op_id.clone(),
@@ -4491,6 +4618,10 @@ impl StagedExecutor {
                 stage_started_inst,
             }));
         };
+        if waits_for_its_folder(state_db, env, &intent, now, report)? {
+            app.release_work(permit);
+            return Ok(None);
+        }
         // The plan can be old: a download waits here while other work
         // holds each slot. The staging file goes next to the file, so a
         // link on the way since then would take it out of the root.
@@ -6151,6 +6282,7 @@ fn plan_intent(
                     stat_also: None,
                     local_hashes_if_absent: None,
                     cloud_root_identity_of: None,
+                    folder_if_absent: None,
                 }),
                 pending: PendingPlan::Download { plan },
             }
@@ -6250,6 +6382,7 @@ fn plan_intent(
                             env.hash_algorithm,
                         )),
                         cloud_root_identity_of: env.cloud_root.map(str::to_owned),
+                        folder_if_absent: None,
                     }),
                     pending: PendingPlan::ApplyRemoteDelete,
                 };
@@ -6272,6 +6405,7 @@ fn plan_intent(
                     stat_also: None,
                     local_hashes_if_absent: None,
                     cloud_root_identity_of: env.cloud_root.map(str::to_owned),
+                    folder_if_absent: None,
                 }),
                 pending: PendingPlan::MirrorRemoteDelete,
             }
@@ -6432,6 +6566,7 @@ fn plan_delete(
             stat_also: None,
             local_hashes_if_absent: None,
             cloud_root_identity_of: None,
+            folder_if_absent: None,
         }),
         pending: PendingPlan::Delete {
             plan,
@@ -7172,6 +7307,7 @@ fn plan_upload(
         stat_also: None,
         local_hashes_if_absent: None,
         cloud_root_identity_of: None,
+        folder_if_absent: None,
     });
     let pending = if mirror {
         PendingPlan::MirrorUpload { plan, index }
@@ -7825,6 +7961,7 @@ fn wait_for_the_file_above(
                             stat_also: None,
                             local_hashes_if_absent: None,
                             cloud_root_identity_of: None,
+                            folder_if_absent: None,
                         }),
                         pending: PendingPlan::UnderAFile { file },
                     },
@@ -8085,6 +8222,7 @@ fn continue_plan_download(
                         stat_also: None,
                         local_hashes_if_absent: None,
                         cloud_root_identity_of: None,
+                        folder_if_absent: None,
                     }),
                     pending: PendingPlan::DownloadOwnWriteCheck { plan, index },
                 };
@@ -8119,6 +8257,7 @@ fn continue_plan_download(
                     stat_also: None,
                     local_hashes_if_absent: None,
                     cloud_root_identity_of: None,
+                    folder_if_absent: None,
                 }),
                 pending: PendingPlan::DownloadUnchangedCheck { plan, index },
             },
@@ -8153,6 +8292,7 @@ fn continue_plan_download(
                 stat_also: Some(old_name),
                 local_hashes_if_absent: None,
                 cloud_root_identity_of: None,
+                folder_if_absent: None,
             }),
             pending: PendingPlan::DownloadMoveCheck { plan, candidate },
         };
@@ -8639,7 +8779,7 @@ fn continue_apply_remote_delete(
         Some(Ok(Some(entry)))
             if entry.kind == vapor_providers::RemoteEntryKind::Directory
                 && fs::symlink_metadata(&intent.path).is_ok_and(|metadata| metadata.is_file()) => {}
-        Some(Ok(Some(_))) => {
+        Some(Ok(Some(entry))) => {
             // The remote object was recreated after the deletion was
             // observed; completing the delete would remove a file that
             // is present remotely. It can be the file of this device,
@@ -8654,6 +8794,17 @@ fn continue_apply_remote_delete(
                     &intent.path,
                     Some(asked_at),
                 );
+            }
+            // A folder that was made again, such as by a save in it on
+            // this device, does not hold what the removed one held: a
+            // walk compares the two sides. An index that cannot be read
+            // does not say that there is nothing to compare.
+            if entry.kind == vapor_providers::RemoteEntryKind::Directory
+                && state_db
+                    .sync_index_has_rows_under(&intent.path)
+                    .unwrap_or(true)
+            {
+                walk_the_folder(state_db, &intent.path, now);
             }
             return PlanOutcome::Noop("remote object exists again; deletion is stale");
         }
@@ -8725,7 +8876,7 @@ fn continue_apply_remote_delete(
         forget_deleted_path(state_db, &intent.path);
         ask_about_emptied_folder(env, state_db, &intent.path, now);
         if cloud_holds_a_folder {
-            walk_the_cloud_folder_that_took_the_name(state_db, &intent.path, now);
+            walk_the_folder(state_db, &intent.path, now);
         }
     }
     // Under a file here the path names no item, and the cloud removed
@@ -8754,19 +8905,16 @@ fn the_probe_found_a_cloud_folder(probe: &ProbeResult) -> bool {
     )
 }
 
-/// The cloud holds a folder under the name that a file had here: its
-/// files come down now that the name is free here.
-fn walk_the_cloud_folder_that_took_the_name(
-    state_db: &mut DurableStateDb,
-    path: &Path,
-    now: SystemTime,
-) {
+/// Queues the walk of a folder whose name was in question: it took the
+/// name of a file here, and its files come down now that the name is
+/// free, or it was removed in the cloud and is there again.
+fn walk_the_folder(state_db: &mut DurableStateDb, path: &Path, now: SystemTime) {
     if let Err(error) = state_db.enqueue_intents_coalesced(
         &[(path.to_path_buf(), PendingIntentKind::ReconcileSubtree, now)],
         crate::safeguards::IntentSource::Fresh,
     ) {
         crate::logging::warning(
-            "Could not queue the walk of a cloud folder that replaced a file",
+            "Could not queue the walk of a folder that the cloud holds again or in place of a file",
             &[
                 ("path", path.display().to_string()),
                 ("error", error.to_string()),
@@ -9007,7 +9155,7 @@ fn continue_mirror_remote_delete(
     if matches!(outcome, PlanOutcome::AppliedLocally) {
         forget_deleted_path(state_db, &intent.path);
         if cloud_holds_a_folder {
-            walk_the_cloud_folder_that_took_the_name(state_db, &intent.path, now);
+            walk_the_folder(state_db, &intent.path, now);
         }
     }
     outcome
@@ -9145,12 +9293,12 @@ fn rename_half_delay(age: Duration) -> Duration {
     age.clamp(first, longest).min(end.saturating_sub(age))
 }
 
-/// Puts the work `intent` back when the cloud gave a folder at or above
-/// its path other capitals after its plan: a cloud that matches names
-/// exactly would make a second folder for an upload. The work waits for
+/// Puts the work `intent` back when a folder at or above its path got
+/// other capitals, another name, or another place in the cloud after
+/// its plan: an upload would make a second folder. The work waits for
 /// the rename, as work planned now does. `true` says that it was put
 /// back.
-fn waits_for_new_capitals(
+fn waits_for_its_folder(
     state_db: &mut DurableStateDb,
     env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
@@ -9158,7 +9306,7 @@ fn waits_for_new_capitals(
     report: &mut StagedExecutorReport,
 ) -> Result<bool, StateDbError> {
     let Some(delay) = env.spelling_waits.hold(&intent.path, now) else {
-        return Ok(false);
+        return waits_for_a_folder(state_db, env, intent, &[&intent.path], now, report);
     };
     state_db.requeue_leased(
         intent.id,
@@ -9167,6 +9315,72 @@ fn waits_for_new_capitals(
     )?;
     report.retried += 1;
     Ok(true)
+}
+
+/// Puts the work `intent` back when one of `paths` is under a folder
+/// that is not at its path in the cloud, and neither a try nor a wait is
+/// counted. `true` says that it was put back.
+fn waits_for_a_folder(
+    state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    paths: &[&Path],
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<bool, StateDbError> {
+    let Some(hold) = paths
+        .iter()
+        .find_map(|path| env.folder_waits.hold(path, intent.kind, now))
+    else {
+        return Ok(false);
+    };
+    state_db.requeue_leased(intent.id, now + hold.delay, Some(hold.reason))?;
+    report.retried += 1;
+    Ok(true)
+}
+
+/// The folder above `path` that this device must not make in the cloud
+/// ([`crate::folder_waits::FolderWaits::folder_to_keep`]). `None` too
+/// when the object goes to `object`, a cloud path that is not under it:
+/// a name that syncs under another spelling.
+fn folder_to_keep(
+    state_db: &DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    path: &Path,
+    object: Option<&RemotePath>,
+) -> Result<Option<RemotePath>, StateDbError> {
+    let Some(root) = env.local_root else {
+        return Ok(None);
+    };
+    let folder = env
+        .folder_waits
+        .folder_to_keep(state_db, root, env.sync_mode, path)?;
+    Ok(folder.filter(|folder| object.is_none_or(|object| object.is_at_or_under(folder))))
+}
+
+/// The cloud no longer has the folder above `path` that the index knows.
+/// The work `intent` waits for what the changes feed says of it, and the
+/// feed is read at once. When the feed said it while the request was
+/// out, the work is planned again now.
+fn wait_for_news_of_the_folder(
+    state_db: &mut DurableStateDb,
+    env: &mut ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    path: &Path,
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<(), StateDbError> {
+    if let Some(folder) = folder_to_keep(state_db, env, path, None)?
+        && let Some(root) = env.local_root
+    {
+        env.folder_waits.found_gone(&folder.to_local(root), now);
+        report.remote_change_expected = true;
+    }
+    if !waits_for_a_folder(state_db, env, intent, &[path], now, report)? {
+        state_db.requeue_leased(intent.id, now, None)?;
+        report.retried += 1;
+    }
+    Ok(())
 }
 
 /// How long the removal on this device that a cloud deletion asked for
@@ -11744,6 +11958,7 @@ mod tests {
         walk_running: bool,
         /// The changes of spelling that wait, as the runtime holds them.
         spelling_waits: crate::spelling_waits::SpellingWaits,
+        folder_waits: crate::folder_waits::FolderWaits,
         /// The downloads that wait for their folder, as the runtime
         /// holds them.
         downloads_waiting_for_a_folder: std::collections::HashMap<i64, SystemTime>,
@@ -11804,6 +12019,7 @@ mod tests {
                 local_changes_pending: false,
                 walk_running: false,
                 spelling_waits: Default::default(),
+                folder_waits: Default::default(),
                 downloads_waiting_for_a_folder: Default::default(),
                 cloud_removals_settle_in: None,
                 cloud_sizes: crate::remote_sync::CloudSizes::default(),
@@ -11908,6 +12124,7 @@ mod tests {
                 local_changes_pending: self.local_changes_pending,
                 walk_running: self.walk_running,
                 spelling_waits: &self.spelling_waits,
+                folder_waits: &mut self.folder_waits,
                 downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
                 cloud_removals_taken: &std::collections::HashMap::new(),
@@ -12010,6 +12227,7 @@ mod tests {
                     local_changes_pending: false,
                     walk_running: false,
                     spelling_waits: &self.spelling_waits,
+                    folder_waits: &mut self.folder_waits,
                     downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
                     cloud_removals_taken: &std::collections::HashMap::new(),
@@ -21054,6 +21272,7 @@ mod tests {
             local_changes_pending: false,
             walk_running: false,
             spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
+            folder_waits: &mut crate::folder_waits::FolderWaits::default(),
             downloads_waiting_for_a_folder: &mut std::collections::HashMap::new(),
             cloud_removals_settle_in: None,
             cloud_removals_taken: &std::collections::HashMap::new(),
@@ -24292,6 +24511,7 @@ mod tests {
             from: &RemotePath,
             to: &RemotePath,
             op_id: &str,
+            folder_known: Option<&RemotePath>,
         ) -> Result<(), ProviderError> {
             self.held.wait_while(|state| state.hold_moves);
             let refused = {
@@ -24302,7 +24522,7 @@ mod tests {
             if refused {
                 return Err(ProviderError::transient("the cloud did not answer"));
             }
-            self.inner.move_object(from, to, op_id)?;
+            self.inner.move_object(from, to, op_id, folder_known)?;
             self.held
                 .state
                 .lock()

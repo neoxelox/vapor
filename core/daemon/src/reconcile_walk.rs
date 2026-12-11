@@ -227,9 +227,9 @@ pub struct ReconcileWalker {
     /// runtime walks them again when it lands.
     dirs_waiting_for_rules: Vec<PathBuf>,
     /// Entries that this walk met and did not compare: a rename to the
-    /// cloud's spelling that waits for work under the name, a move that
-    /// is still owed, and a folder under a file here. Nothing under
-    /// them was looked at.
+    /// cloud's spelling, or of a folder to its path in the cloud, that
+    /// waits for work under the name, a move that is still owed, and a
+    /// folder under a file here. Nothing under them was looked at.
     entries_left_out: Vec<PathBuf>,
     /// The changes of spelling that wait for work under the entry in
     /// the folder that the walk compares now, each by the path under
@@ -238,6 +238,17 @@ pub struct ReconcileWalker {
     /// What the walk decided about the changes of spelling in each
     /// folder that it compared.
     spelling_verdicts: Vec<crate::spelling_waits::SpellingVerdict>,
+    /// The two paths of each folder that the cloud renamed and whose
+    /// rename on this device waits for work. Nothing at or under them is
+    /// compared: the folder would read as two, and a file that the user
+    /// removed here as one that left both sides.
+    waiting_renames: Vec<[PathBuf; 2]>,
+    /// The renames that this walk found and that wait for work, until
+    /// the runtime takes them.
+    renames_to_wait_for: Vec<WaitingRename>,
+    /// The folders that this walk found in the cloud, each with the time
+    /// at which its listing was asked for, until the runtime takes them.
+    found_in_the_cloud: Vec<(PathBuf, SystemTime)>,
     /// Cloud folders that earlier walks set aside. Each one that this
     /// walk lists with no error moves to `set_aside_dirs_listed`.
     set_aside_before: std::collections::BTreeSet<PathBuf>,
@@ -290,6 +301,15 @@ pub struct ReconcileWalker {
     holder_pass: Option<HolderPass>,
 }
 
+/// A folder that has another path in the cloud, found by its id, whose
+/// rename on this device waits for the work that runs under it.
+#[derive(Debug)]
+pub(crate) struct WaitingRename {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub id: String,
+}
+
 /// The first step of the walk of a folder that moved in the cloud: the
 /// folder that holds it, listed one level. There the walk compares the
 /// name of the folder, under each spelling, and nothing else. Another
@@ -334,6 +354,9 @@ impl ReconcileWalker {
             entries_left_out: Vec::new(),
             spelling_waits_here: Vec::new(),
             spelling_verdicts: Vec::new(),
+            waiting_renames: Vec::new(),
+            found_in_the_cloud: Vec::new(),
+            renames_to_wait_for: Vec::new(),
             set_aside_before: std::collections::BTreeSet::new(),
             set_aside_dirs_listed: Vec::new(),
             other_volume_dirs: Vec::new(),
@@ -609,6 +632,24 @@ impl ReconcileWalker {
 
     pub fn take_spelling_verdicts(&mut self) -> Vec<crate::spelling_waits::SpellingVerdict> {
         std::mem::take(&mut self.spelling_verdicts)
+    }
+
+    /// The renames of folders that wait for work, for the next step of
+    /// the walk.
+    pub(crate) fn set_waiting_renames(&mut self, renames: Vec<[PathBuf; 2]>) {
+        self.waiting_renames = renames;
+    }
+
+    /// The renames that this walk found and that wait for the work under
+    /// the folder.
+    pub(crate) fn take_renames_to_wait_for(&mut self) -> Vec<WaitingRename> {
+        std::mem::take(&mut self.renames_to_wait_for)
+    }
+
+    /// The folders that this walk found in the cloud since the last
+    /// call, each with the time at which its listing was asked for.
+    pub(crate) fn take_found_in_the_cloud(&mut self) -> Vec<(PathBuf, SystemTime)> {
+        std::mem::take(&mut self.found_in_the_cloud)
     }
 
     /// The cloud folders that earlier walks set aside and this walk
@@ -1027,6 +1068,27 @@ impl ReconcileWalker {
         Ok(())
     }
 
+    /// A folder that waits for its rename is under its old path on this
+    /// device and under its new one in the cloud. Neither is compared
+    /// until the rename is made, or is given up. The comparison of the
+    /// folder follows.
+    fn leave_out_what_waits_for_its_rename(
+        &mut self,
+        directory: &Path,
+        pairs: &mut BTreeMap<String, EntryPair>,
+        listed: &mut std::collections::BTreeSet<String>,
+    ) {
+        for path in self.waiting_renames.iter().flatten() {
+            if path.parent() == Some(directory)
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            {
+                pairs.remove(name);
+                listed.insert(name.to_string());
+                self.entries_left_out.push(path.clone());
+            }
+        }
+    }
+
     /// Records the id of each entry that both sides hold, and settles
     /// the entries that got another name or place in the cloud while no
     /// changes feed said so.
@@ -1084,16 +1146,29 @@ impl ReconcileWalker {
         for (name, known_at, is_folder, id) in moved {
             let here = directory.join(&name);
             let mut renamed = Vec::new();
-            let settled = crate::remote_move::DeviceRenames {
-                state_db: &mut *state_db,
-                renamed: &mut renamed,
-                tags: self.tags.as_ref(),
-                local_root: &self.scope_root,
-                sync_mode,
-                now,
-                volumes: Some(&self.volumes),
-            }
-            .settle(&known_at, &here, is_folder, Some(&id))?;
+            // A folder whose rename waits can have one more name in the
+            // cloud by now. The feed says so, and that rename follows
+            // the one that waits.
+            let waits_already = is_folder
+                && self
+                    .waiting_renames
+                    .iter()
+                    .flatten()
+                    .any(|path| known_at.starts_with(path) || path.starts_with(&known_at));
+            let settled = if waits_already {
+                crate::remote_move::CloudMove::WaitsForWork
+            } else {
+                crate::remote_move::DeviceRenames {
+                    state_db: &mut *state_db,
+                    renamed: &mut renamed,
+                    tags: self.tags.as_ref(),
+                    local_root: &self.scope_root,
+                    sync_mode,
+                    now,
+                    volumes: Some(&self.volumes),
+                }
+                .settle(&known_at, &here, is_folder, Some(&id))?
+            };
             // An entry of this folder that was renamed away is no entry
             // of the comparison any more.
             let leaves_the_comparison = |pairs: &mut BTreeMap<String, EntryPair>, path: &Path| {
@@ -1144,6 +1219,25 @@ impl ReconcileWalker {
                     }
                     if sync_mode == SyncMode::PushOnly {
                         self.stats.mirror_reverts += 1;
+                    }
+                }
+                crate::remote_move::CloudMove::WaitsForWork => {
+                    pairs.remove(&name);
+                    leaves_the_comparison(pairs, &known_at);
+                    if known_at.parent() == Some(directory)
+                        && let Some(old_name) = known_at.file_name().and_then(|name| name.to_str())
+                    {
+                        listed.insert(old_name.to_string());
+                    }
+                    self.entries_left_out
+                        .extend([here.clone(), known_at.clone()]);
+                    if !waits_already {
+                        self.waiting_renames.push([known_at.clone(), here.clone()]);
+                        self.renames_to_wait_for.push(WaitingRename {
+                            from: known_at,
+                            to: here,
+                            id,
+                        });
                     }
                 }
                 crate::remote_move::CloudMove::FileByFile(_)
@@ -1434,6 +1528,11 @@ impl ReconcileWalker {
             if let Some(folder) = self.set_aside_before.take(&directory) {
                 self.set_aside_dirs_listed.push(folder);
             }
+            // An empty listing can stand for no folder.
+            if !listing.entries.is_empty() {
+                self.found_in_the_cloud
+                    .push((directory.clone(), requested_at));
+            }
             self.compare_directory(
                 sync_mode,
                 state_db,
@@ -1705,6 +1804,17 @@ impl ReconcileWalker {
         let mut on_another_volume: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
 
+        if self
+            .waiting_renames
+            .iter()
+            .flatten()
+            .any(|path| directory.starts_with(path))
+        {
+            // The walk was on its way into the folder when the cloud
+            // gave it another path.
+            self.entries_left_out.push(directory.to_path_buf());
+            return Ok(());
+        }
         let volumes = self.volumes.look();
         if let Some(side) = volumes.side_of_the_disk(directory) {
             // The folder itself is on a disk mounted inside the root (a
@@ -2087,6 +2197,7 @@ impl ReconcileWalker {
             pairs.retain(|name, _| held.contains(name));
         }
         self.leave_out_what_is_owed_a_move(state_db, directory, &mut pairs, &mut listed, now)?;
+        self.leave_out_what_waits_for_its_rename(directory, &mut pairs, &mut listed);
         self.settle_moves(sync_mode, state_db, directory, &mut pairs, &mut listed, now)?;
         listed.extend(
             self.settle_spellings(sync_mode, state_db, directory, &mut pairs, &mut batch, now)?,

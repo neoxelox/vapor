@@ -51,9 +51,22 @@ pub(crate) enum CloudMove {
     /// The entry keeps the path it has on this device, and the cloud
     /// object is owed one move to that path.
     OwedToCloud(PathBuf),
+    /// This device renames the folder when the work that runs under one
+    /// of its paths ends. Nothing is changed yet.
+    WaitsForWork,
     /// Nothing was paired. The caller works file by file; the text
     /// says why.
     FileByFile(String),
+}
+
+/// Why [`DeviceRenames::rename`] made no rename.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NotRenamed {
+    /// Work runs under a path of the folder. The rename can be made when
+    /// it ends.
+    WorkRuns,
+    /// The rename cannot be made; the text says why.
+    Refused(String),
 }
 
 /// What a rename on this device needs beyond the two paths.
@@ -205,6 +218,20 @@ impl DeviceRenames<'_> {
             // renamed under queued work: the mirror goes file by file.
             None
         };
+        let here = match here {
+            None if is_folder
+                && is_at(from, true)
+                && the_user_emptied_the_folder(
+                    self.state_db,
+                    self.volumes,
+                    self.local_root,
+                    from,
+                )? =>
+            {
+                Some(from.to_path_buf())
+            }
+            here => here,
+        };
         let Some(here) = here else {
             return Ok(CloudMove::FileByFile(
                 "no entry on this device is shown to be the one that the index holds: \
@@ -236,7 +263,8 @@ impl DeviceRenames<'_> {
         }
         Ok(match self.rename(&here, to, from, is_folder)? {
             Ok(()) => CloudMove::RenamedOnDevice,
-            Err(reason) => CloudMove::FileByFile(reason),
+            Err(NotRenamed::WorkRuns) => CloudMove::WaitsForWork,
+            Err(NotRenamed::Refused(reason)) => CloudMove::FileByFile(reason),
         })
     }
 
@@ -302,25 +330,30 @@ impl DeviceRenames<'_> {
     ///
     /// The new path must be free at the moment of the rename. Nothing
     /// is ever replaced.
+    ///
+    /// A folder takes the work that waits under it along. Work that runs
+    /// under one of its paths records its outcome by the old path, so
+    /// the rename waits for it. For a file, and for a change of capitals
+    /// only, any work in the queue refuses the rename: the caller then
+    /// works file by file, or leaves the capitals to a walk.
     pub(crate) fn rename(
         &mut self,
         here: &Path,
         to: &Path,
         rows_at: &Path,
         is_folder: bool,
-    ) -> Result<Result<(), String>, StateDbError> {
+    ) -> Result<Result<(), NotRenamed>, StateDbError> {
+        let refused = |reason: &str| Ok(Err(NotRenamed::Refused(reason.to_string())));
         if here == to {
             self.move_rows(rows_at, to, is_folder)?;
             return Ok(Ok(()));
         }
         let inside = |path: &Path| path != self.local_root && path.starts_with(self.local_root);
         if !inside(here) || !inside(to) || to.starts_with(here) {
-            return Ok(Err(
-                "a path of the move is not a path of the local folder".to_string()
-            ));
+            return refused("a path of the move is not a path of the local folder");
         }
         if !is_at(here, is_folder) {
-            return Ok(Err("the old path is not on this device".to_string()));
+            return refused("the old path is not on this device");
         }
         // A change of capitals only, on a volume that folds them: the
         // new path resolves to the entry itself.
@@ -329,7 +362,7 @@ impl DeviceRenames<'_> {
             && (fs::symlink_metadata(to).is_ok()
                 || crate::name_collision::colliding_local_path(to).is_some())
         {
-            return Ok(Err("the new path is taken on this device".to_string()));
+            return refused("the new path is taken on this device");
         }
         if let Some(folder) = to.parent()
             && matches!(
@@ -337,24 +370,36 @@ impl DeviceRenames<'_> {
                 crate::name_collision::LocalSpelling::Other(_)
             )
         {
-            return Ok(Err(
-                "this device stores the folder above the new path under another spelling"
-                    .to_string(),
-            ));
+            return refused(
+                "this device stores the folder above the new path under another spelling",
+            );
         }
-        // A removal that a scan queued under the old path and that
-        // still waits is the same move, read file by file: it is
-        // withdrawn below. Any other intent is work on a path that is
-        // about to change, and so is a removal that is in work: its
-        // file can be in the trash already while its index row is
-        // still here, and that row must not move to the new path.
-        for path in [here, rows_at] {
-            if self
-                .state_db
-                .intents_in_the_way_at_or_under(path, PendingIntentKind::ApplyRemoteDelete)?
-                > 0
-            {
-                return Ok(Err("work is queued under the old path".to_string()));
+        let takes_the_work_along = is_folder && !same_entry;
+        if takes_the_work_along {
+            for path in [here, rows_at, to] {
+                if self
+                    .state_db
+                    .work_in_progress_since_at_or_under(path)?
+                    .is_some()
+                {
+                    return Ok(Err(NotRenamed::WorkRuns));
+                }
+            }
+        } else {
+            // A removal that a scan queued under the old path and that
+            // still waits is the same move, read file by file: it is
+            // withdrawn below. Any other intent is work on a path that is
+            // about to change, and so is a removal that is in work: its
+            // file can be in the trash already while its index row is
+            // still here, and that row must not move to the new path.
+            for path in [here, rows_at] {
+                if self
+                    .state_db
+                    .intents_in_the_way_at_or_under(path, &[PendingIntentKind::ApplyRemoteDelete])?
+                    > 0
+                {
+                    return refused("work is queued under the old path");
+                }
             }
         }
         // The rename goes by path, and the poll that asks for it can
@@ -362,22 +407,22 @@ impl DeviceRenames<'_> {
         // that left, and another one mounted at its path), the old path
         // names an entry of that folder.
         if !crate::root_identity::local_root_is_adopted(self.state_db, self.local_root) {
-            return Ok(Err(crate::root_identity::LOCAL_ROOT_NOT_ADOPTED.to_string()));
+            return refused(crate::root_identity::LOCAL_ROOT_NOT_ADOPTED);
         }
         // Links are no part of the sync. With a link above the old
         // path, the path names an entry of another folder, and the
         // rename would take it from there.
         if let Err(reason) = crate::executor::verify_within_local_root(self.local_root, here) {
-            return Ok(Err(reason));
+            return refused(&reason);
         }
         if let Some(folder) = to.parent() {
             if let Err(reason) = crate::executor::verify_within_local_root(self.local_root, to) {
-                return Ok(Err(reason));
+                return refused(&reason);
             }
             if let Err(error) = fs::create_dir_all(folder) {
-                return Ok(Err(format!(
+                return refused(&format!(
                     "cannot make the folder above the new path: {error}"
-                )));
+                ));
             }
         }
         let renamed = if same_entry {
@@ -386,7 +431,7 @@ impl DeviceRenames<'_> {
             vapor_platform::fs_ops::atomic_noclobber_rename(here, to)
         };
         if let Err(error) = renamed {
-            return Ok(Err(format!("the rename failed: {error}")));
+            return refused(&format!("the rename failed: {error}"));
         }
         if !is_folder && let Some(tags) = self.tags {
             let _ = tags.relocate_side_file(here, to);
@@ -394,6 +439,20 @@ impl DeviceRenames<'_> {
         for path in [here, rows_at] {
             self.state_db
                 .discard_queued_of_kind_under(path, PendingIntentKind::ApplyRemoteDelete)?;
+            if takes_the_work_along
+                && let (Some(remote_from), Some(remote_to)) = (
+                    RemotePath::from_local(self.local_root, path),
+                    RemotePath::from_local(self.local_root, to),
+                )
+            {
+                self.state_db.move_waiting_work_under(
+                    path,
+                    to,
+                    (remote_from.as_str(), remote_to.as_str()),
+                    self.now,
+                )?;
+                self.state_db.rekey_name_carries_under(path, to)?;
+            }
         }
         self.move_rows(rows_at, to, is_folder)?;
         self.renamed.push((here.to_path_buf(), to.to_path_buf()));
@@ -585,26 +644,7 @@ pub(crate) fn moved_on_this_device(
     } else {
         Vec::new()
     };
-    let mut candidates = std::collections::BTreeSet::new();
-    for kind in [
-        PendingIntentKind::Upload,
-        PendingIntentKind::Rename,
-        PendingIntentKind::ReconcileSubtree,
-    ] {
-        for queued in state_db.queued_paths_of_kind(kind)? {
-            // A folder that holds `gone` is not the entry, and nor is
-            // a folder above it.
-            let mut at = Some(queued.as_path());
-            while let Some(path) = at.filter(|path| {
-                *path != local_root && path.starts_with(local_root) && !gone.starts_with(path)
-            }) {
-                if !path.starts_with(gone) {
-                    candidates.insert(path.to_path_buf());
-                }
-                at = if is_folder { path.parent() } else { None };
-            }
-        }
-    }
+    let candidates = places_in_the_queue(state_db, local_root, gone, is_folder)?;
     let volumes = volumes.map(crate::volumes::VolumeBoundary::look);
     let mut twin = None;
     for (looked, candidate) in candidates.into_iter().enumerate() {
@@ -632,6 +672,38 @@ pub(crate) fn moved_on_this_device(
         }
     }
     Ok(twin)
+}
+
+/// The paths of the queued uploads, renames, and scans, and for a
+/// folder also each folder above them. The entry at `gone`, what is in
+/// it, and the folders that hold it are left out.
+fn places_in_the_queue(
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    gone: &Path,
+    is_folder: bool,
+) -> Result<std::collections::BTreeSet<PathBuf>, StateDbError> {
+    let mut candidates = std::collections::BTreeSet::new();
+    for kind in [
+        PendingIntentKind::Upload,
+        PendingIntentKind::Rename,
+        PendingIntentKind::ReconcileSubtree,
+    ] {
+        for queued in state_db.queued_paths_of_kind(kind)? {
+            // A folder that holds `gone` is not the entry, and nor is
+            // a folder above it.
+            let mut at = Some(queued.as_path());
+            while let Some(path) = at.filter(|path| {
+                *path != local_root && path.starts_with(local_root) && !gone.starts_with(path)
+            }) {
+                if !path.starts_with(gone) {
+                    candidates.insert(path.to_path_buf());
+                }
+                at = if is_folder { path.parent() } else { None };
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 /// Why a move is not owed to the cloud: another one has a name in its
@@ -804,20 +876,160 @@ fn folder_still_holds_its_rows(
     state_db: &DurableStateDb,
     folder: &Path,
 ) -> Result<bool, StateDbError> {
+    let rows = state_db.synced_files_under(folder, None, TWIN_EVIDENCE_ROWS)?;
+    Ok(rows.is_empty() || rows.iter().any(|row| is_a_file_of_the_folder(folder, row)))
+}
+
+/// Whether the folder at `folder` is the one that the index holds there,
+/// with its first files removed by the user: each indexed file up to the
+/// first one that is at its place has its deletion in the queue, or a
+/// folder above it has. This is the second look, after
+/// [`folder_still_holds_its_rows`] found no file.
+///
+/// A folder that the user moved away has its deletions in the queue
+/// too, and another one can be at its path by now. So none of this holds
+/// when the deletion of the folder itself is queued, or when the folder
+/// can be at another path on this device ([`can_be_at_another_place`]).
+fn the_user_emptied_the_folder(
+    state_db: &DurableStateDb,
+    volumes: Option<&crate::volumes::VolumeBoundary>,
+    local_root: &Path,
+    folder: &Path,
+) -> Result<bool, StateDbError> {
+    if state_db.deletion_is_queued(folder)? {
+        return Ok(false);
+    }
+    let mut after: Option<PathBuf> = None;
+    let mut removed_folder: Option<PathBuf> = None;
+    let mut looked = 0;
+    'rows: while looked < REMOVED_ROWS_READ {
+        let rows = state_db.synced_files_under(folder, after.as_deref(), REMOVED_ROWS_PAGE)?;
+        let Some(last) = rows.last() else {
+            break;
+        };
+        looked += rows.len();
+        after = Some(last.clone());
+        for row in &rows {
+            if removed_folder
+                .as_ref()
+                .is_some_and(|removed| row.starts_with(removed))
+            {
+                continue;
+            }
+            if is_a_file_of_the_folder(folder, row) {
+                break 'rows;
+            }
+            let mut removed = None;
+            for path in row.ancestors().take_while(|path| *path != folder) {
+                if state_db.deletion_is_queued(path)? {
+                    removed = Some(path);
+                    break;
+                }
+            }
+            match removed {
+                None => return Ok(false),
+                Some(path) if path != row => removed_folder = Some(path.to_path_buf()),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(!can_be_at_another_place(
+        state_db, volumes, local_root, folder,
+    )?)
+}
+
+/// Whether the folder that the index holds at `folder` can be at
+/// another path on this device. One of its first files is enough: with
+/// the size and the time of its row, at the same place under a folder
+/// next to this one, under a place in the queue, or under a folder that
+/// synced the same file. A copy answers `true` too, and so does a look
+/// that could not read everything: only the clear "no" counts.
+fn can_be_at_another_place(
+    state_db: &DurableStateDb,
+    volumes: Option<&crate::volumes::VolumeBoundary>,
+    local_root: &Path,
+    folder: &Path,
+) -> Result<bool, StateDbError> {
+    if crate::executor::verify_within_local_root(local_root, folder).is_err() {
+        return Ok(true);
+    }
+    let Some(entries) = folder.parent().and_then(|parent| fs::read_dir(parent).ok()) else {
+        return Ok(true);
+    };
+    let mut places = places_in_the_queue(state_db, local_root, folder, true)?;
     let rows = state_db.sync_index_first_rows_under(folder, TWIN_EVIDENCE_ROWS)?;
-    Ok(rows.is_empty()
-        || rows.iter().any(|row| {
-            holds_the_files_of_the_rows(folder, folder, std::slice::from_ref(row), |file, _| {
-                is_a_file(file)
-            })
-        }))
+    for row in &rows {
+        let Ok(below) = row.path.strip_prefix(folder) else {
+            continue;
+        };
+        places.extend(
+            state_db
+                .sync_index_by_content_and_name(
+                    &row.content_hash,
+                    row.size_bytes,
+                    below,
+                    TWIN_SEARCH_ENTRIES,
+                )?
+                .iter()
+                .filter_map(|path| path.ancestors().nth(below.components().count()))
+                .map(Path::to_path_buf),
+        );
+    }
+    for (read, entry) in entries.enumerate() {
+        let Ok(entry) = entry else {
+            return Ok(true);
+        };
+        if read >= TWIN_SEARCH_ENTRIES {
+            return Ok(true);
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            places.insert(entry.path());
+        }
+    }
+    places.retain(|place| !place.starts_with(folder));
+    if places.len() > TWIN_SEARCH_ENTRIES {
+        return Ok(true);
+    }
+    let volumes = volumes.map(crate::volumes::VolumeBoundary::look);
+    Ok(places.iter().any(|place| {
+        !volumes
+            .as_ref()
+            .is_some_and(|volumes| volumes.path_is_outside(place))
+            && crate::executor::verify_within_local_root(local_root, place).is_ok()
+            && holds_a_file_of_the_rows(place, folder, &rows)
+    }))
+}
+
+/// Whether one file of `rows`, index rows under `rows_at`, is at the
+/// same place under `candidate`, with its size and its time.
+fn holds_a_file_of_the_rows(
+    candidate: &Path,
+    rows_at: &Path,
+    rows: &[crate::state_db::SyncIndexEntry],
+) -> bool {
+    let mut folders_on_the_way = std::collections::BTreeSet::new();
+    rows.iter().any(|row| {
+        row.path.strip_prefix(rows_at).is_ok_and(|below| {
+            let file = candidate.join(below);
+            is_reached_in(candidate, &file, &mut folders_on_the_way)
+                && file_is_what_its_row_holds(&file, row)
+        })
+    })
+}
+
+/// How many index rows [`the_user_emptied_the_folder`] reads at most,
+/// and how many at a time. A folder with more removed files than that
+/// was emptied, so the rest is not read.
+const REMOVED_ROWS_READ: usize = 4_096;
+const REMOVED_ROWS_PAGE: usize = 256;
+
+/// Whether the indexed file at `row` is a file at its place in `folder`.
+fn is_a_file_of_the_folder(folder: &Path, row: &Path) -> bool {
+    is_reached_in(folder, row, &mut std::collections::BTreeSet::new()) && is_a_file(row)
 }
 
 /// Whether each file of `rows`, index rows under `rows_at`, is at the
-/// same place under `candidate` and passes `is_the_file`. Each file is
-/// reached through folders of the candidate itself. A link on the way
-/// leads to another place, and a file behind it is no file of this
-/// folder, whatever it holds.
+/// same place under `candidate` and passes `is_the_file`.
 fn holds_the_files_of_the_rows(
     candidate: &Path,
     rows_at: &Path,
@@ -830,18 +1042,32 @@ fn holds_the_files_of_the_rows(
             return false;
         };
         let file = candidate.join(below);
-        let mut folder = file.parent();
-        while let Some(on_the_way) = folder.filter(|folder| *folder != candidate) {
-            if !folders_on_the_way.contains(on_the_way) {
-                if !fs::symlink_metadata(on_the_way).is_ok_and(|metadata| metadata.is_dir()) {
-                    return false;
-                }
-                folders_on_the_way.insert(on_the_way.to_path_buf());
-            }
-            folder = on_the_way.parent();
-        }
-        is_the_file(&file, row)
+        is_reached_in(candidate, &file, &mut folders_on_the_way) && is_the_file(&file, row)
     })
+}
+
+/// Whether `file` is reached through folders of `candidate` itself. A
+/// link on the way leads to another place, and a file behind it is no
+/// file of this folder, whatever it holds. `folders` keeps the folders
+/// that a look found, for the next file.
+fn is_reached_in(
+    candidate: &Path,
+    file: &Path,
+    folders: &mut std::collections::BTreeSet<PathBuf>,
+) -> bool {
+    for on_the_way in file
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| *folder != candidate)
+    {
+        if !folders.contains(on_the_way) {
+            if !fs::symlink_metadata(on_the_way).is_ok_and(|metadata| metadata.is_dir()) {
+                return false;
+            }
+            folders.insert(on_the_way.to_path_buf());
+        }
+    }
+    true
 }
 
 /// What the look for a folder renamed on this device remembers from
@@ -1289,21 +1515,30 @@ mod tests {
             let path = self.root.join(name);
             fs::create_dir_all(path.parent().expect("parent")).expect("folders");
             fs::write(&path, body).expect("seed");
-            let modified = fs::metadata(&path)
-                .and_then(|metadata| metadata.modified())
-                .ok();
+            self.record(&path);
+            path
+        }
+
+        /// The index row of the file at `path`, as a sync leaves it.
+        fn record(&mut self, path: &Path) {
+            let metadata = fs::metadata(path).expect("a file");
             self.state_db
                 .set_sync_index(
-                    &path,
+                    path,
                     "hash",
-                    body.len() as u64,
-                    modified,
+                    metadata.len(),
+                    metadata.modified().ok(),
                     None,
                     "op",
                     now(),
                 )
                 .expect("index");
-            path
+        }
+
+        fn queue(&mut self, path: &Path, kind: PendingIntentKind) {
+            self.state_db
+                .enqueue_intent(path, kind, now())
+                .expect("queue");
         }
 
         fn renames(&mut self, sync_mode: SyncMode) -> DeviceRenames<'_> {
@@ -1335,6 +1570,114 @@ mod tests {
                 cloud_at: cloud_at.to_path_buf(),
             };
             owe_cloud_move(&mut self.state_db, &self.root, owed, None, now()).expect("owe")
+        }
+    }
+
+    /// The user moved the synced folder and made another one at its
+    /// path, and the cloud then renames the old one. The new folder is
+    /// not the synced one, also while nothing proves where that one is:
+    /// a file of it has synced there, or all of them, the user removed
+    /// one of them, or it has a copy.
+    #[test]
+    fn a_new_folder_at_the_path_of_one_that_moved_here_is_not_the_synced_one() {
+        #[derive(Clone, Copy, Debug)]
+        enum Why {
+            OneSynced,
+            AllSyncedInAnotherFolder,
+            OneRemoved,
+            Copied,
+        }
+        for why in [
+            Why::OneSynced,
+            Why::AllSyncedInAnotherFolder,
+            Why::OneRemoved,
+            Why::Copied,
+        ] {
+            let mut fixture = Fixture::new();
+            let root = fixture.root.clone();
+            let names: Vec<String> = (0..20).map(|n| format!("{n:02}.txt")).collect();
+            for name in &names {
+                fixture.synced(&format!("docs/{name}"), name.as_bytes());
+            }
+            let docs = root.join("docs");
+            let archive = match why {
+                Why::AllSyncedInAnotherFolder => root.join("old").join("archive"),
+                _ => root.join("archive"),
+            };
+            fs::create_dir_all(archive.parent().expect("parent")).expect("its folder");
+            fs::rename(&docs, &archive).expect("another place");
+            fs::create_dir(&docs).expect("a new folder");
+            fs::write(docs.join("new.txt"), b"mine").expect("a new file");
+            for name in &names {
+                fixture.queue(&docs.join(name), PendingIntentKind::Delete);
+                match why {
+                    Why::AllSyncedInAnotherFolder => {
+                        fixture.record(&archive.join(name));
+                    }
+                    _ => fixture.queue(&archive.join(name), PendingIntentKind::Upload),
+                }
+            }
+            match why {
+                Why::OneSynced => fixture.record(&archive.join("05.txt")),
+                Why::AllSyncedInAnotherFolder => {}
+                Why::OneRemoved => fs::remove_file(archive.join("05.txt")).expect("remove"),
+                Why::Copied => {
+                    let copy = root.join("copy");
+                    fs::create_dir(&copy).expect("a copy");
+                    for name in &names {
+                        let modified = fs::metadata(archive.join(name))
+                            .and_then(|metadata| metadata.modified())
+                            .expect("time");
+                        fs::copy(archive.join(name), copy.join(name)).expect("copy");
+                        fs::File::options()
+                            .write(true)
+                            .open(copy.join(name))
+                            .and_then(|file| file.set_modified(modified))
+                            .expect("its time");
+                    }
+                }
+            }
+
+            let settled = fixture
+                .renames(SyncMode::TwoWay)
+                .settle(&docs, &root.join("papers"), true, None)
+                .expect("settle");
+
+            assert!(
+                matches!(settled, CloudMove::FileByFile(_)),
+                "{why:?}: {settled:?}"
+            );
+            assert!(docs.join("new.txt").is_file(), "{why:?}");
+        }
+    }
+
+    /// The first files of the folder are gone here, and the queue does
+    /// not say that the user removed them in this folder.
+    #[test]
+    fn a_folder_whose_files_are_gone_with_no_deletion_of_each_is_not_the_synced_one() {
+        for folder_is_queued in [false, true] {
+            let mut fixture = Fixture::new();
+            let docs = fixture.root.join("docs");
+            for n in 0..20 {
+                let path = fixture.synced(&format!("docs/{n:02}.txt"), b"page");
+                fs::remove_file(&path).expect("remove");
+                if folder_is_queued || n > 0 {
+                    fixture.queue(&path, PendingIntentKind::Delete);
+                }
+            }
+            fs::write(docs.join("new.txt"), b"mine").expect("a new file");
+            if folder_is_queued {
+                fixture.queue(&docs, PendingIntentKind::Delete);
+            }
+            let to = fixture.root.join("papers");
+            let settled = fixture
+                .renames(SyncMode::TwoWay)
+                .settle(&docs, &to, true, None)
+                .expect("settle");
+            assert!(
+                matches!(settled, CloudMove::FileByFile(_)),
+                "{folder_is_queued}: {settled:?}"
+            );
         }
     }
 
@@ -1636,55 +1979,112 @@ mod tests {
     }
 
     #[test]
-    fn work_that_is_queued_under_the_old_path_stops_the_rename_and_a_removal_is_withdrawn() {
+    fn a_renamed_folder_takes_the_waiting_work_along_and_a_removal_is_withdrawn() {
         let mut fixture = Fixture::new();
-        let file = fixture.synced("Photos/a.jpg", b"aaa");
         let root = fixture.root.clone();
         let (photos, pictures) = (root.join("Photos"), root.join("Pictures"));
-
+        for name in ["a", "b", "c", "d"] {
+            fixture.synced(&format!("Photos/{name}.jpg"), name.as_bytes());
+        }
+        let queue = |fixture: &mut Fixture, name: &str, kind, source| {
+            fixture
+                .state_db
+                .enqueue_intents_coalesced(&[(photos.join(name), kind, now())], source)
+                .expect("queue");
+        };
+        let fresh = crate::safeguards::IntentSource::Fresh;
+        queue(&mut fixture, "a.jpg", PendingIntentKind::Upload, fresh);
+        queue(&mut fixture, "b.jpg", PendingIntentKind::Delete, fresh);
+        queue(&mut fixture, "new.jpg", PendingIntentKind::Download, fresh);
+        // Work for the folder itself has nothing left to do.
         fixture
             .state_db
-            .enqueue_intents_coalesced(
-                &[(file.clone(), PendingIntentKind::Upload, now())],
-                crate::safeguards::IntentSource::Fresh,
-            )
-            .expect("an upload waits");
-        let busy = fixture
-            .renames(SyncMode::TwoWay)
-            .settle(&photos, &pictures, true, None)
-            .expect("settle");
-        assert!(matches!(busy, CloudMove::FileByFile(_)), "{busy:?}");
-        assert!(photos.exists());
-
-        let upload = fixture
-            .state_db
-            .lease_next_ready(now())
-            .expect("lease")
-            .expect("the upload");
-        fixture.state_db.complete_leased(upload.id).expect("done");
+            .enqueue_intents_coalesced(&[(photos.clone(), PendingIntentKind::Rename, now())], fresh)
+            .expect("queue");
         // A scan read the same move as a removal of each file.
-        fixture
-            .state_db
-            .enqueue_intents_coalesced(
-                &[(file, PendingIntentKind::ApplyRemoteDelete, now())],
-                crate::safeguards::IntentSource::ReconcileBacklog,
-            )
-            .expect("a removal waits");
+        let scan = crate::safeguards::IntentSource::ReconcileBacklog;
+        for name in ["c.jpg", "d.jpg"] {
+            queue(
+                &mut fixture,
+                name,
+                PendingIntentKind::ApplyRemoteDelete,
+                scan,
+            );
+        }
+
         let renamed = fixture
             .renames(SyncMode::TwoWay)
             .settle(&photos, &pictures, true, None)
             .expect("settle");
+
         assert_eq!(renamed, CloudMove::RenamedOnDevice);
+        assert!(pictures.join("a.jpg").exists() && !photos.exists());
+        let mut left: Vec<_> = fixture
+            .state_db
+            .list_queue_intents(16)
+            .expect("queue")
+            .into_iter()
+            .map(|intent| (intent.path, intent.kind))
+            .collect();
+        left.sort_by(|one, other| one.0.cmp(&other.0));
         assert_eq!(
-            fixture.state_db.queue_depth().expect("depth"),
-            0,
-            "the removal is withdrawn"
+            left,
+            [
+                (pictures.join("a.jpg"), PendingIntentKind::Upload),
+                (pictures.join("b.jpg"), PendingIntentKind::Delete),
+                (pictures.join("new.jpg"), PendingIntentKind::Download),
+            ]
         );
-        assert!(pictures.join("a.jpg").exists());
     }
 
     #[test]
-    fn a_removal_that_is_in_work_under_the_old_path_stops_the_rename() {
+    fn a_move_that_the_cloud_is_owed_follows_the_folder_that_the_cloud_renamed() {
+        // This device moved `Photos/a.jpg` out of the folder and renamed
+        // `Photos/b.jpg` in it, and the cloud gives the folder another
+        // name before either move went up.
+        let mut fixture = Fixture::new();
+        for name in ["a", "b", "c"] {
+            fixture.synced(&format!("Photos/{name}.jpg"), name.as_bytes());
+        }
+        let root = fixture.root.clone();
+        let (photos, pictures) = (root.join("Photos"), root.join("Pictures"));
+        for (new, old) in [
+            (root.join("a.jpg"), photos.join("a.jpg")),
+            (photos.join("best.jpg"), photos.join("b.jpg")),
+        ] {
+            fs::rename(&old, &new).expect("local rename");
+            let owed = NameCarry {
+                new,
+                rows_at: old.clone(),
+                cloud_at: old,
+            };
+            assert!(owe_cloud_move(&mut fixture.state_db, &root, owed, None, now()).expect("owe"),);
+        }
+
+        let renamed = fixture
+            .renames(SyncMode::TwoWay)
+            .settle(&photos, &pictures, true, None)
+            .expect("settle");
+
+        assert_eq!(renamed, CloudMove::RenamedOnDevice);
+        let mut owed = fixture.state_db.name_carries().expect("read");
+        owed.sort_by(|one, other| one.new.cmp(&other.new));
+        let carry = |new: PathBuf, old: &str| NameCarry {
+            new,
+            rows_at: pictures.join(old),
+            cloud_at: pictures.join(old),
+        };
+        assert_eq!(
+            owed,
+            [
+                carry(pictures.join("best.jpg"), "b.jpg"),
+                carry(root.join("a.jpg"), "a.jpg"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rename_waits_for_a_removal_that_is_in_work_under_the_old_path() {
         // A scan read the move as a removal of each file, and a worker
         // has one of them: the file is in the trash already, and its
         // index row is still under the old path.
@@ -1712,7 +2112,7 @@ mod tests {
             .settle(&photos, &pictures, true, None)
             .expect("settle");
 
-        assert!(matches!(settled, CloudMove::FileByFile(_)), "{settled:?}");
+        assert_eq!(settled, CloudMove::WaitsForWork);
         assert!(
             photos.join("b.jpg").exists() && !pictures.exists(),
             "nothing is renamed"

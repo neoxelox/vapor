@@ -107,6 +107,9 @@ pub(crate) struct PollEnv<'a> {
     /// The walk that runs now, when one does. A folder that it lists
     /// later gets no walk of its own.
     pub running_walk: Option<&'a crate::reconcile_walk::ReconcileWalker>,
+    /// The folders whose work waits: for what the feed says of the
+    /// folder, or for its rename on this device.
+    pub folder_waits: &'a mut crate::folder_waits::FolderWaits,
 }
 
 /// A poll of a runtime that ended, still out on its thread. The
@@ -216,8 +219,11 @@ pub struct RemotePoller {
     cloud_sizes: CloudSizes,
     /// How far the reads of the feed came.
     reads: FeedReads,
-    /// The number of the read in flight.
-    in_flight_read: u64,
+    /// The number of the read in flight, and when it began.
+    in_flight_read: Option<(u64, SystemTime)>,
+    /// A page before the last one of this answer asked for a scan of
+    /// every folder.
+    pages_ask_for_a_scan: bool,
 }
 
 /// How far the reads of the changes feed came in this run: how many
@@ -228,6 +234,11 @@ pub struct RemotePoller {
 pub struct FeedReads {
     pub started: u64,
     pub answered: u64,
+    /// When the last read began that answered for every change before
+    /// it. An answer that asks for a scan of every folder does not (the
+    /// feed lost its place, a new baseline, a change of the root): what
+    /// it does not name is found by that scan.
+    pub complete_from: Option<SystemTime>,
 }
 
 /// The cloud size of each file that a download was queued for, by
@@ -333,7 +344,8 @@ impl RemotePoller {
             removals_taken: std::collections::HashMap::new(),
             cloud_sizes: CloudSizes::default(),
             reads: FeedReads::default(),
-            in_flight_read: 0,
+            in_flight_read: None,
+            pages_ask_for_a_scan: false,
         }
     }
 
@@ -581,7 +593,7 @@ impl RemotePoller {
             self.in_flight = None;
             let kept = self.in_flight_cadence.take();
             let settles = std::mem::take(&mut self.in_flight_settles);
-            let read = std::mem::take(&mut self.in_flight_read);
+            let read = self.in_flight_read.take().unwrap_or((0, now));
             if self.discard_history {
                 // Started before the recovery: whatever it carries is
                 // the outage's history.
@@ -652,7 +664,7 @@ impl RemotePoller {
         self.page_landed = Arc::default();
         let page_landed = Arc::clone(&self.page_landed);
         self.reads.started += 1;
-        let read = self.reads.started;
+        let read = (self.reads.started, now);
         let mut call = ProviderCall::start(mode, "poll-changes", move || {
             let page = provider.poll_changes(
                 cursor.as_deref(),
@@ -665,7 +677,7 @@ impl RemotePoller {
             self.in_flight = Some(call);
             self.in_flight_cadence = Some(cadence);
             self.in_flight_settles = settles;
-            self.in_flight_read = read;
+            self.in_flight_read = Some(read);
             return Ok(report);
         };
         report.polled = true;
@@ -681,15 +693,15 @@ impl RemotePoller {
         Ok(report)
     }
 
-    /// Works the answer of a poll. `read` is the number of the poll,
-    /// and `settles` says that it was the read that the feed owes after
-    /// the quiet of a removal. `landed` is when the answer landed, and
-    /// the cadence that its poll kept.
+    /// Works the answer of a poll. `read` is the number of the poll and
+    /// when it began, and `settles` says that it was the read that the
+    /// feed owes after the quiet of a removal. `landed` is when the
+    /// answer landed, and the cadence that its poll kept.
     #[allow(clippy::too_many_arguments)]
     fn take_answer(
         &mut self,
         result: Result<Result<ChangesPoll, ProviderError>, String>,
-        (read, settles): (u64, bool),
+        ((read, began), settles): ((u64, SystemTime), bool),
         state_db: &mut DurableStateDb,
         env: &mut PollEnv<'_>,
         now: SystemTime,
@@ -708,9 +720,12 @@ impl RemotePoller {
         let Some(poll) = poll else {
             return Ok(());
         };
-        self.apply_poll(poll, state_db, env, now, landed, report)?;
+        self.pages_ask_for_a_scan |= self.apply_poll(poll, state_db, env, now, landed, report)?;
         if !self.more_pages {
             self.reads.answered = self.reads.answered.max(read);
+            if !std::mem::take(&mut self.pages_ask_for_a_scan) {
+                self.reads.complete_from = Some(began);
+            }
         }
         Ok(())
     }
@@ -771,8 +786,10 @@ impl RemotePoller {
         }
     }
 
-    /// Works one answer of the feed. `landed` is when it landed, and
-    /// the cadence that its poll kept.
+    /// Works one page of an answer of the feed. `landed` is when it
+    /// landed, and the cadence that its poll kept. Returns whether the
+    /// page leaves changes that it does not name to a scan of every
+    /// folder.
     fn apply_poll(
         &mut self,
         poll: ChangesPoll,
@@ -781,15 +798,18 @@ impl RemotePoller {
         now: SystemTime,
         landed: (Instant, Option<Duration>),
         report: &mut RemotePollReport,
-    ) -> Result<(), StateDbError> {
+    ) -> Result<bool, StateDbError> {
         let Some(local_root) = env.local_root else {
-            return Ok(());
+            return Ok(true);
         };
         let (landed_at, kept) = landed;
         let landed = kept.map(|kept| (landed_at, kept));
         let (path_filter, sync_mode) = (env.path_filter, env.sync_mode);
         let first_poll = !self.first_poll_done;
         self.first_poll_done = true;
+        // A baseline says where the feed goes on from, and nothing of
+        // what came before.
+        let mut asks_for_a_scan = self.cursor.is_none();
         match poll {
             ChangesPoll::CursorExpired if self.cursor.is_none() => {
                 // A poll with no cursor asks for a baseline, which
@@ -802,6 +822,7 @@ impl RemotePoller {
                 );
             }
             ChangesPoll::CursorExpired => {
+                asks_for_a_scan = true;
                 report.cursor_expired = true;
                 if first_poll {
                     logging::info(
@@ -1039,6 +1060,7 @@ impl RemotePoller {
                         // Settled above.
                         RemoteChangeKind::Moved { .. } => {}
                         RemoteChangeKind::CreatedOrModified => {
+                            env.folder_waits.seen(&local_target);
                             // The object is there again. A delete the
                             // daemon made at this path is over, and a
                             // later removal is someone's real one.
@@ -1117,6 +1139,14 @@ impl RemotePoller {
                                 continue;
                             }
                             cloud_removed = true;
+                            if sync_mode == SyncMode::TwoWay
+                                && crate::folder_waits::index_knows(state_db, &local_target)?
+                            {
+                                // The word that a save under the folder
+                                // waits for: it makes the folder again.
+                                env.folder_waits.told(&local_target, now);
+                                state_db.end_folder_waits_under(&local_target, now)?;
+                            }
                             if sync_mode == SyncMode::PushOnly {
                                 // A remote deletion of backed-up content is
                                 // divergence too: restore from local.
@@ -1178,37 +1208,18 @@ impl RemotePoller {
                         }
                     }
                 }
-                for (folder, event_time, holder_pass) in folders_to_walk(
+                queue_walks_of_moved_folders(
                     state_db,
-                    env.running_walk,
+                    env,
                     local_root,
                     moved_folders,
                     (now, landed),
-                )? {
-                    // A walk is due at once, also when the clock of
-                    // the change is ahead of this device.
-                    batch.push((
-                        folder.clone(),
-                        PendingIntentKind::ReconcileSubtree,
-                        event_time.min(now),
-                    ));
-                    // The root has no folder above it to compare.
-                    let holder_pass = holder_pass && folder != local_root;
-                    if env
-                        .running_walk
-                        .is_some_and(|walk| walk.subtree_root() == folder)
-                    {
-                        let earlier = report
-                            .walk_under_way_again
-                            .take()
-                            .is_some_and(|(_, holder_pass)| holder_pass);
-                        report.walk_under_way_again =
-                            Some((folder.clone(), holder_pass || earlier));
-                    }
-                    if holder_pass {
-                        report.walks_with_holder_pass.push(folder);
-                    }
-                }
+                    &mut batch,
+                    report,
+                )?;
+                asks_for_a_scan |= batch.iter().any(|(path, kind, _)| {
+                    path == local_root && *kind == PendingIntentKind::ReconcileSubtree
+                });
                 enqueue_remote_changes(state_db, &mut batch, report)?;
                 // The intents and the cursor are written in one
                 // transaction of the tick: both are saved, or neither.
@@ -1246,7 +1257,7 @@ impl RemotePoller {
             }
         }
 
-        Ok(())
+        Ok(asks_for_a_scan)
     }
 }
 
@@ -1380,6 +1391,47 @@ fn folders_to_walk(
     Ok(walks)
 }
 
+/// Adds the walks of the folders `moved` to `batch`
+/// ([`folders_to_walk`]), and says in the report which of them start
+/// with the holder pass and whether the walk under way runs once more.
+fn queue_walks_of_moved_folders(
+    state_db: &DurableStateDb,
+    env: &PollEnv<'_>,
+    local_root: &Path,
+    moved: Vec<MovedFolder>,
+    (now, landed): (SystemTime, u64),
+    batch: &mut Vec<(PathBuf, PendingIntentKind, SystemTime)>,
+    report: &mut RemotePollReport,
+) -> Result<(), StateDbError> {
+    for (folder, event_time, holder_pass) in
+        folders_to_walk(state_db, env.running_walk, local_root, moved, (now, landed))?
+    {
+        // A walk is due at once, also when the clock of the change is
+        // ahead of this device.
+        batch.push((
+            folder.clone(),
+            PendingIntentKind::ReconcileSubtree,
+            event_time.min(now),
+        ));
+        // The root has no folder above it to compare.
+        let holder_pass = holder_pass && folder != local_root;
+        if env
+            .running_walk
+            .is_some_and(|walk| walk.subtree_root() == folder)
+        {
+            let earlier = report
+                .walk_under_way_again
+                .take()
+                .is_some_and(|(_, holder_pass)| holder_pass);
+            report.walk_under_way_again = Some((folder.clone(), holder_pass || earlier));
+        }
+        if holder_pass {
+            report.walks_with_holder_pass.push(folder);
+        }
+    }
+    Ok(())
+}
+
 /// Whether the name of a folder that moved in the cloud can pair with
 /// another entry in the folder that holds it: this device knows the
 /// folder by its id at another place, or has the name in another
@@ -1432,6 +1484,8 @@ fn enqueue_remote_changes(
 ///   A file leaves one `CreatedOrModified` for its path, because a
 ///   file can get new content with its new name; the content of an
 ///   unchanged file reads as what the index holds, and is dropped.
+/// - The rename of a folder waits for the work that runs under it:
+///   nothing is left, and [`settle_waiting_moves`] makes it.
 /// - Nothing was paired: the changes that a feed without this kind
 ///   sends, a removal and a new file, or a folder that moved at each
 ///   of its two paths. The device then works file by file.
@@ -1448,11 +1502,6 @@ fn settle_move(
         return Ok(Vec::new());
     };
     let is_folder = entry_kind == RemoteEntryKind::Directory;
-    let (from_local, to_local) = (from.to_local(local_root), change.path.to_local(local_root));
-    let state_of_the_file = || RemoteChange {
-        kind: RemoteChangeKind::CreatedOrModified,
-        ..change.clone()
-    };
     if env.remote_echoes.matches_delete(from.as_str(), now) {
         // The daemon moved this object itself, to carry a name of this
         // device to the cloud. What the feed says about the content of
@@ -1461,60 +1510,164 @@ fn settle_move(
         return Ok(if is_folder {
             Vec::new()
         } else {
-            vec![state_of_the_file()]
+            vec![state_of_the_file(change)]
         });
     }
+    let (from_local, to_local) = (from.to_local(local_root), change.path.to_local(local_root));
+    // The feed gives the renames in their order. One that touches a
+    // folder whose rename waits is about the place that the folder has
+    // in the cloud by now, so it is made after that rename.
+    let settled = if env.folder_waits.a_move_meets(&from_local, &to_local) {
+        if is_folder {
+            CloudMove::WaitsForWork
+        } else {
+            // A file that is made at its new path now would take that
+            // path from the folder. Its download and its removal wait
+            // for the folder, each where it is under one.
+            CloudMove::FileByFile("a folder on its way waits for its own rename".to_string())
+        }
+    } else {
+        settle_entry(
+            state_db,
+            env,
+            local_root,
+            change,
+            (from, &from_local, &to_local),
+            is_folder,
+            now,
+            report,
+        )?
+    };
+    if settled == CloudMove::WaitsForWork {
+        let waiting = crate::folder_waits::WaitingMove {
+            from: from_local,
+            to: to_local,
+            change: change.clone(),
+            reported: now,
+            work_ended: None,
+        };
+        report.enqueued_intents +=
+            crate::folder_waits::wait_for_the_work(state_db, env.folder_waits, waiting, now)?;
+        return Ok(Vec::new());
+    }
+    finish_move(
+        state_db,
+        env,
+        change,
+        (from, &from_local, &to_local),
+        is_folder,
+        settled,
+        (now, landed),
+        report,
+    )
+}
+
+/// What a file is after a move, as a change of its own.
+fn state_of_the_file(change: &RemoteChange) -> RemoteChange {
+    RemoteChange {
+        kind: RemoteChangeKind::CreatedOrModified,
+        ..change.clone()
+    }
+}
+
+/// Looks at what became of the entry that the cloud moved, and makes
+/// the same rename on this device when it can.
+#[allow(clippy::too_many_arguments)]
+fn settle_entry(
+    state_db: &mut DurableStateDb,
+    env: &mut PollEnv<'_>,
+    local_root: &Path,
+    change: &RemoteChange,
+    (from, from_local, to_local): (&vapor_providers::RemotePath, &Path, &Path),
+    is_folder: bool,
+    now: SystemTime,
+    report: &mut RemotePollReport,
+) -> Result<CloudMove, StateDbError> {
     let hidden = |path: &Path| {
         env.path_filter
             .is_some_and(|filter| filter.should_ignore_kind(path, is_folder))
     };
-    let settled = if hidden(&from_local) || hidden(&to_local) {
+    if hidden(from_local) || hidden(to_local) {
         // A name that an ignore rule hides never syncs, so a move to
         // it or from it is a removal or a new entry.
-        CloudMove::FileByFile("an ignore rule hides one of the two paths".to_string())
-    } else if state_db.name_alias(from.as_str())?.is_some()
+        return Ok(CloudMove::FileByFile(
+            "an ignore rule hides one of the two paths".to_string(),
+        ));
+    }
+    if state_db.name_alias(from.as_str())?.is_some()
         || state_db.name_alias(change.path.as_str())?.is_some()
     {
-        CloudMove::FileByFile("the file syncs under another name on this device".to_string())
-    } else {
-        // A removal that waits under the old path of a folder can be a
-        // file that the cloud removed before it moved the folder. The
-        // rename withdraws it, so the new folder is compared after.
-        let removals_waited = is_folder
-            && state_db
-                .queued_paths_of_kind(PendingIntentKind::ApplyRemoteDelete)?
-                .iter()
-                .any(|path| path.starts_with(&from_local));
-        let mut renamed = Vec::new();
-        let settled = DeviceRenames {
-            state_db: &mut *state_db,
-            renamed: &mut renamed,
-            tags: env.tags,
-            local_root,
-            sync_mode: env.sync_mode,
-            now,
-            volumes: env.volumes,
+        return Ok(CloudMove::FileByFile(
+            "the file syncs under another name on this device".to_string(),
+        ));
+    }
+    // Work that waits under the old path of a folder was queued for
+    // what this device and the cloud held there. The rename takes it
+    // along or withdraws it, so the new folder is compared after.
+    let work_waited = is_folder && state_db.work_waits_under(from_local)?;
+    let mut renamed = Vec::new();
+    let settled = DeviceRenames {
+        state_db: &mut *state_db,
+        renamed: &mut renamed,
+        tags: env.tags,
+        local_root,
+        sync_mode: env.sync_mode,
+        now,
+        volumes: env.volumes,
+    }
+    .settle(from_local, to_local, is_folder, change.id.as_deref())?;
+    for (old_path, new_path) in renamed {
+        env.local_echoes.record_rename(&old_path, &new_path, now);
+    }
+    if work_waited && settled == CloudMove::RenamedOnDevice {
+        report.enqueued_intents += state_db.enqueue_intents_coalesced(
+            &[(
+                to_local.to_path_buf(),
+                PendingIntentKind::ReconcileSubtree,
+                now,
+            )],
+            crate::safeguards::IntentSource::Fresh,
+        )?;
+    }
+    Ok(settled)
+}
+
+/// Writes down what became of a move ([`settle_entry`]), and returns
+/// the changes that are still to work ([`settle_move`]).
+#[allow(clippy::too_many_arguments)]
+fn finish_move(
+    state_db: &mut DurableStateDb,
+    env: &mut PollEnv<'_>,
+    change: &RemoteChange,
+    (from, from_local, to_local): (&vapor_providers::RemotePath, &Path, &Path),
+    is_folder: bool,
+    settled: CloudMove,
+    (now, landed): (SystemTime, u64),
+    report: &mut RemotePollReport,
+) -> Result<Vec<RemoteChange>, StateDbError> {
+    if is_folder {
+        // The feed said what became of the folder. Where its rows did
+        // not follow it, a write under the old path makes the folder.
+        if matches!(
+            settled,
+            CloudMove::RenamedOnDevice | CloudMove::AlreadyThere
+        ) {
+            env.folder_waits.left(from_local);
+        } else {
+            env.folder_waits.told(from_local, now);
         }
-        .settle(&from_local, &to_local, is_folder, change.id.as_deref())?;
-        for (old_path, new_path) in renamed {
-            env.local_echoes.record_rename(&old_path, &new_path, now);
-        }
-        if removals_waited && settled == CloudMove::RenamedOnDevice {
-            report.enqueued_intents += state_db.enqueue_intents_coalesced(
-                &[(to_local.clone(), PendingIntentKind::ReconcileSubtree, now)],
-                crate::safeguards::IntentSource::Fresh,
-            )?;
-        }
-        settled
-    };
+        state_db.end_folder_waits_under(from_local, now)?;
+    }
     Ok(match settled {
+        // The caller keeps the record of it.
+        CloudMove::WaitsForWork => Vec::new(),
         CloudMove::RenamedOnDevice | CloudMove::AlreadyThere => {
             if settled == CloudMove::RenamedOnDevice {
                 report.renamed_on_device += 1;
             }
             match (&change.id, is_folder) {
-                (Some(id), true) => state_db.record_synced_folder(&to_local, id, now)?,
-                (Some(id), false) => state_db.set_sync_index_remote_id(&to_local, id)?,
+                (Some(id), true) => state_db.record_synced_folder(to_local, id, now)?,
+                (Some(id), false) => state_db.set_sync_index_remote_id(to_local, id)?,
                 (None, _) => {}
             }
             // A backend can give an object a new modification time when
@@ -1524,11 +1677,11 @@ fn settle_move(
             if !is_folder
                 && let (Some(hash), Some(modified_at)) =
                     (change.content_hash.as_deref(), change.modified_at)
-                && let Some(row) = state_db.sync_index(&to_local)?
+                && let Some(row) = state_db.sync_index(to_local)?
                 && row.content_hash == hash
             {
                 state_db.set_sync_index_remote_state(
-                    &to_local,
+                    to_local,
                     modified_at,
                     change.op_id.as_deref().unwrap_or(&row.last_op_id),
                 )?;
@@ -1536,7 +1689,7 @@ fn settle_move(
             if is_folder {
                 Vec::new()
             } else {
-                vec![state_of_the_file()]
+                vec![state_of_the_file(change)]
             }
         }
         CloudMove::OwedToCloud(_) => {
@@ -1559,10 +1712,10 @@ fn settle_move(
                     "A move of a folder in the cloud is left to the walk of the folder that holds it",
                     &fields,
                 );
-                if only_the_capitals_changed(&from_local, &to_local) {
+                if only_the_capitals_changed(from_local, to_local) {
                     report
                         .spellings_left_to_a_walk
-                        .push((to_local.clone(), landed));
+                        .push((to_local.to_path_buf(), landed));
                 }
             } else {
                 logging::info(
@@ -1586,10 +1739,145 @@ fn settle_move(
                     bare(&change.path, RemoteChangeKind::FolderMoved),
                 ]
             } else {
-                vec![bare(from, RemoteChangeKind::Removed), state_of_the_file()]
+                vec![
+                    bare(from, RemoteChangeKind::Removed),
+                    state_of_the_file(change),
+                ]
             }
         }
     })
+}
+
+/// Looks again at each rename of a folder that waits for the work that
+/// runs under it, in the order of the reports. It is made when no such
+/// work is left. It ends with no rename when the folder cannot get its
+/// new path any more, or when new work runs there for longer than the
+/// longest wait: the two paths are then walked, and worked file by file.
+///
+/// A try is metadata work, as the rename at a report is: no provider is
+/// called, and no file is read.
+pub(crate) fn settle_waiting_moves(
+    state_db: &mut DurableStateDb,
+    env: &mut PollEnv<'_>,
+    now: SystemTime,
+    report: &mut RemotePollReport,
+) -> Result<(), StateDbError> {
+    let Some(local_root) = env.local_root else {
+        return Ok(());
+    };
+    let mut over: Vec<PathBuf> = Vec::new();
+    let mut moved_folders: Vec<MovedFolder> = Vec::new();
+    let mut moves = env.folder_waits.take_moves();
+    while let Some(mut waiting) = moves.pop_front() {
+        let changes =
+            match settle_waiting_move(state_db, env, local_root, &mut waiting, now, report) {
+                Ok(Some(changes)) => changes,
+                Ok(None) => {
+                    env.folder_waits.keep(waiting);
+                    continue;
+                }
+                Err(error) => {
+                    // The next tick looks at this one and the rest again.
+                    env.folder_waits.keep(waiting);
+                    env.folder_waits.put_back(moves);
+                    return Err(error);
+                }
+            };
+        for change in changes {
+            let folder = change.path.to_local(local_root);
+            if env
+                .path_filter
+                .is_none_or(|filter| !filter.should_ignore_kind(&folder, true))
+            {
+                moved_folders.push(MovedFolder {
+                    folder,
+                    event_time: now,
+                    id: change.id,
+                });
+            }
+        }
+        over.push(waiting.to);
+    }
+    if over.is_empty() {
+        return Ok(());
+    }
+    let mut batch = Vec::new();
+    queue_walks_of_moved_folders(
+        state_db,
+        env,
+        local_root,
+        moved_folders,
+        (now, order_ticket()),
+        &mut batch,
+        report,
+    )?;
+    enqueue_remote_changes(state_db, &mut batch, report)?;
+    // After the walks: one that is due already would leave no place for
+    // a walk that starts with the holder pass.
+    for folder in over {
+        state_db.end_folder_waits_under(&folder, now)?;
+    }
+    Ok(())
+}
+
+/// One look at one of those renames. `None` when it waits on, and what
+/// is left to walk when its wait is over.
+fn settle_waiting_move(
+    state_db: &mut DurableStateDb,
+    env: &mut PollEnv<'_>,
+    local_root: &Path,
+    waiting: &mut crate::folder_waits::WaitingMove,
+    now: SystemTime,
+    report: &mut RemotePollReport,
+) -> Result<Option<Vec<RemoteChange>>, StateDbError> {
+    // One that came first and still waits goes first.
+    if env.folder_waits.a_move_meets(&waiting.from, &waiting.to) {
+        return Ok(None);
+    }
+    let mut running = None;
+    for path in [&waiting.from, &waiting.to] {
+        let since = state_db.work_in_progress_since_at_or_under(path)?;
+        running = match (running, since) {
+            (Some(one), Some(other)) => Some(std::cmp::min::<SystemTime>(one, other)),
+            (one, other) => one.or(other),
+        };
+    }
+    if running.is_some_and(|since| since <= waiting.reported) {
+        // A transfer from before the report lasts as long as it lasts.
+        return Ok(None);
+    }
+    let RemoteChangeKind::Moved { from, .. } = waiting.change.kind.clone() else {
+        return Ok(Some(Vec::new()));
+    };
+    let ended = waiting.work_ended.map_or(now, |ended| ended.min(now));
+    waiting.work_ended = Some(ended);
+    let mut settled = settle_entry(
+        state_db,
+        env,
+        local_root,
+        &waiting.change,
+        (&from, &waiting.from, &waiting.to),
+        true,
+        now,
+        report,
+    )?;
+    if settled == CloudMove::WaitsForWork {
+        if now.duration_since(ended).unwrap_or_default() < crate::folder_waits::LONGEST {
+            return Ok(None);
+        }
+        settled = CloudMove::FileByFile("work ran under the folder for too long".to_string());
+    }
+    finish_move(
+        state_db,
+        env,
+        &waiting.change,
+        (&from, &waiting.from, &waiting.to),
+        true,
+        settled,
+        (now, order_ticket()),
+        report,
+    )
+    .map(Some)
 }
 
 /// Whether a regular file exists at `path` (symlinks and directories
@@ -1741,6 +2029,7 @@ mod tests {
         local_echoes: SelfWriteCache,
         feed: ManualFeedHandle,
         clock: Arc<ManualClock>,
+        folder_waits: crate::folder_waits::FolderWaits,
     }
 
     impl Fixture {
@@ -1778,6 +2067,7 @@ mod tests {
                 local_echoes: SelfWriteCache::new(),
                 feed,
                 clock,
+                folder_waits: Default::default(),
             }
         }
 
@@ -1804,12 +2094,58 @@ mod tests {
                         sync_mode: self.sync_mode,
                         volumes: None,
                         running_walk: None,
+                        folder_waits: &mut self.folder_waits,
                     },
                     &clock,
                     now,
                     &ProviderCallMode::Inline,
                 )
                 .expect("poll")
+        }
+
+        /// Work at `path` that is due at `at` and begins. Returns its row.
+        fn work_begins(&mut self, path: &Path, at: SystemTime) -> i64 {
+            self.state_db
+                .enqueue_intents_coalesced(
+                    &[(path.to_path_buf(), PendingIntentKind::Upload, at)],
+                    crate::safeguards::IntentSource::Fresh,
+                )
+                .expect("queue");
+            let due = self
+                .state_db
+                .lease_ready_batch(at, 16, SystemTime::UNIX_EPOCH)
+                .expect("lease");
+            for row in due.iter().filter(|row| row.path != path) {
+                self.state_db
+                    .requeue_leased(row.id, row.available_at, row.last_error.as_deref())
+                    .expect("it waits on");
+            }
+            let row = due.iter().find(|row| row.path == path);
+            row.expect("it is due").id
+        }
+
+        /// One look at the renames that wait, as each tick takes.
+        fn settle(&mut self, now: SystemTime) {
+            self.try_to_settle(now).expect("look");
+        }
+
+        fn try_to_settle(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+            settle_waiting_moves(
+                &mut self.state_db,
+                &mut PollEnv {
+                    remote_echoes: &mut self.remote_echoes,
+                    local_echoes: &mut self.local_echoes,
+                    tags: None,
+                    local_root: Some(&self.local_root),
+                    path_filter: None,
+                    sync_mode: self.sync_mode,
+                    volumes: None,
+                    running_walk: None,
+                    folder_waits: &mut self.folder_waits,
+                },
+                now,
+                &mut RemotePollReport::default(),
+            )
         }
     }
 
@@ -2105,6 +2441,151 @@ mod tests {
         }
     }
 
+    /// A rename of `docs` to `papers` in the cloud, reported at `ts(0)`,
+    /// that waits for work under the folder, and a save that waits for
+    /// the rename.
+    fn a_rename_that_waits() -> Fixture {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).expect("folder");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(docs.join(name), name).expect("file");
+        }
+        fixture
+            .state_db
+            .record_synced_folder(&docs, "id-docs", ts(0))
+            .expect("the index knows the folder");
+        let place = |path: &str| vapor_providers::RemotePath::new(path).expect("path");
+        let waiting = crate::folder_waits::WaitingMove {
+            from: docs.clone(),
+            to: root.join("papers"),
+            change: vapor_providers::RemoteChange {
+                path: place("papers"),
+                kind: RemoteChangeKind::Moved {
+                    from: place("docs"),
+                    entry_kind: RemoteEntryKind::Directory,
+                },
+                observed_at: ts(0),
+                op_id: None,
+                content_hash: None,
+                size_bytes: None,
+                modified_at: None,
+                id: Some("id-docs".to_string()),
+            },
+            reported: ts(0),
+            work_ended: None,
+        };
+        crate::folder_waits::wait_for_the_work(
+            &mut fixture.state_db,
+            &mut fixture.folder_waits,
+            waiting,
+            ts(0),
+        )
+        .expect("wait");
+        let save = fixture.work_begins(&docs.join("c.txt"), ts(0));
+        fixture
+            .state_db
+            .requeue_leased(
+                save,
+                ts(0) + crate::folder_waits::LONGEST * 10,
+                Some(constants::engine::FOLDER_RENAME_WAIT_REASON),
+            )
+            .expect("the save waits");
+        fixture
+    }
+
+    #[test]
+    fn a_rename_waits_as_long_as_the_work_from_before_its_report_runs() {
+        let mut fixture = a_rename_that_waits();
+        let upload = fixture.local_root.join("docs").join("a.txt");
+        let upload = fixture.work_begins(&upload, ts(0));
+        let end = ts(0) + crate::folder_waits::LONGEST * 3;
+        fixture.settle(ts(1_000));
+        fixture.settle(end);
+        assert!(!fixture.folder_waits.is_empty());
+        assert!(fixture.local_root.join("docs").exists());
+
+        fixture.state_db.complete_leased(upload).expect("it ends");
+        fixture.settle(end + Duration::from_secs(1));
+        assert!(fixture.folder_waits.is_empty());
+        assert!(!fixture.local_root.join("docs").exists());
+        assert!(fixture.local_root.join("papers").join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_look_that_the_state_database_fails_forgets_no_rename_that_waits() {
+        let mut fixture = a_rename_that_waits();
+        let root = fixture.local_root.clone();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let file = root.join("docs").join(name);
+            let modified = std::fs::metadata(&file).and_then(|metadata| metadata.modified());
+            let size = name.len() as u64;
+            fixture
+                .state_db
+                .set_sync_index(&file, name, size, modified.ok(), None, "op", ts(0))
+                .expect("row");
+        }
+        let places = fixture.folder_waits.places();
+        // Another one waits behind the first.
+        let mut moves = fixture.folder_waits.take_moves();
+        let mut second = moves[0].clone();
+        (second.from, second.to) = (root.join("papers"), root.join("drafts"));
+        second.change.path = vapor_providers::RemotePath::new("drafts").expect("path");
+        second.change.kind = RemoteChangeKind::Moved {
+            from: vapor_providers::RemotePath::new("papers").expect("path"),
+            entry_kind: RemoteEntryKind::Directory,
+        };
+        moves.push_back(second);
+        fixture.folder_waits.put_back(moves);
+        fixture.state_db.fail_writes("UPDATE", "queue_intents", "1");
+        fixture.try_to_settle(ts(10)).expect_err("a write fails");
+        let left = fixture.folder_waits.places();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert_eq!(left[..1], places[..], "in their order");
+
+        fixture.state_db.clear_write_faults();
+        fixture.settle(ts(11));
+        fixture.settle(ts(12));
+        assert!(fixture.folder_waits.is_empty());
+        let drafts = root.join("drafts");
+        assert!(drafts.join("a.txt").exists());
+        for (folder, files) in [("docs", 0), ("papers", 0), ("drafts", 3)] {
+            let rows = fixture.state_db.sync_index_rows_under(&root.join(folder));
+            assert_eq!(rows.expect("rows").len(), files, "{folder}");
+        }
+    }
+
+    #[test]
+    fn the_wait_of_a_rename_for_new_work_ends_at_its_longest_and_not_before() {
+        let mut fixture = a_rename_that_waits();
+        let root = fixture.local_root.clone();
+        let (docs, papers) = (root.join("docs"), root.join("papers"));
+        // Work that nothing held began after the report, and more of it
+        // begins each time that some ends.
+        fixture.work_begins(&docs.join("a.txt"), ts(1_000));
+        fixture.settle(ts(2_000));
+        let longest = ts(2_000) + crate::folder_waits::LONGEST;
+        fixture.settle(longest - Duration::from_millis(1));
+        assert!(!fixture.folder_waits.is_empty());
+
+        fixture.settle(longest);
+        assert!(fixture.folder_waits.is_empty());
+        assert!(docs.exists() && !papers.exists(), "nothing is renamed");
+        let rows = fixture.state_db.list_queue_intents(16).expect("queue");
+        for row in &rows {
+            assert_eq!(row.last_error, None, "{}", row.path.display());
+        }
+        // The two folders are compared file by file, and the save goes on.
+        let due = |path: &Path, kind: PendingIntentKind| {
+            rows.iter()
+                .any(|row| row.path == path && row.kind == kind && row.available_at <= longest)
+        };
+        assert!(due(&papers, PendingIntentKind::ReconcileSubtree));
+        assert!(due(&docs, PendingIntentKind::ReconcileSubtree));
+        assert!(due(&docs.join("c.txt"), PendingIntentKind::Upload));
+    }
+
     #[test]
     fn a_folder_that_moved_in_the_cloud_asks_for_one_walk_of_the_folder() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -2168,6 +2649,7 @@ mod tests {
                         sync_mode: SyncMode::TwoWay,
                         volumes: None,
                         running_walk,
+                        folder_waits: &mut Default::default(),
                     },
                     &shared,
                     now,
@@ -2469,6 +2951,7 @@ mod tests {
                         sync_mode: SyncMode::TwoWay,
                         volumes: None,
                         running_walk: None,
+                        folder_waits: &mut Default::default(),
                     },
                     &shared,
                     now,
@@ -2534,6 +3017,7 @@ mod tests {
                         sync_mode: SyncMode::TwoWay,
                         volumes: None,
                         running_walk: None,
+                        folder_waits: &mut Default::default(),
                     },
                     &shared,
                     now,

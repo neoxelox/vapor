@@ -564,6 +564,7 @@ fn small_upload_goes_multipart_and_reports_the_drive_md5() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("small.txt").expect("path"),
@@ -615,6 +616,7 @@ fn multipart_upload_reverifies_hash_precondition_and_aborts_on_drift() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -678,6 +680,7 @@ fn resumable_upload_reverifies_hash_precondition_before_the_final_chunk() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
@@ -757,6 +760,7 @@ fn a_resumable_upload_whose_final_answer_has_no_checksum_reports_the_hash_of_its
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
@@ -826,6 +830,7 @@ fn an_open_chunked_upload(
     );
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(source),
             local_source: source.to_path_buf(),
             remote_path: RemotePath::new("big.bin").expect("path"),
@@ -948,6 +953,7 @@ fn a_small_upload_whose_file_is_not_the_planned_one_sends_nothing() {
         };
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned,
                 local_source: source,
                 remote_path: RemotePath::new("note.txt").expect("path"),
@@ -1460,6 +1466,7 @@ fn an_upload_in_one_request_has_no_session_to_give_back() {
     transport.push_response(200, r#"{"files":[]}"#); // the name is free
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned,
             local_source: source,
             remote_path: RemotePath::new("small.txt").expect("path"),
@@ -1599,7 +1606,10 @@ fn a_folder_that_a_request_confirmed_is_not_looked_up_again_until_the_feed_repor
     transport.push_response(200, folder("id-b", "b"));
     let target = RemotePath::new("a/b/one.txt").expect("path");
     let before = transport.recorded_requests().len();
-    assert_eq!(provider.ensure_parent_id(&target).expect("first"), "id-b");
+    assert_eq!(
+        provider.ensure_parent_id(&target, None).expect("first"),
+        "id-b"
+    );
     assert_eq!(
         transport.recorded_requests().len() - before,
         2,
@@ -1609,7 +1619,10 @@ fn a_folder_that_a_request_confirmed_is_not_looked_up_again_until_the_feed_repor
     // The next upload into the same folder asks nothing: the scripted
     // transport has no answer left, so any request would fail.
     let sibling = RemotePath::new("a/b/two.txt").expect("path");
-    assert_eq!(provider.ensure_parent_id(&sibling).expect("second"), "id-b");
+    assert_eq!(
+        provider.ensure_parent_id(&sibling, None).expect("second"),
+        "id-b"
+    );
     assert_eq!(
         transport.recorded_requests().len() - before,
         2,
@@ -1621,7 +1634,10 @@ fn a_folder_that_a_request_confirmed_is_not_looked_up_again_until_the_feed_repor
     provider.evict_path("a");
     transport.push_response(200, folder("id-a2", "a"));
     transport.push_response(200, folder("id-b2", "b"));
-    assert_eq!(provider.ensure_parent_id(&sibling).expect("third"), "id-b2");
+    assert_eq!(
+        provider.ensure_parent_id(&sibling, None).expect("third"),
+        "id-b2"
+    );
 }
 
 /// The folders that a transfer names, as `path=id`.
@@ -1643,6 +1659,7 @@ fn an_upload_names_the_folders_that_it_found_or_made_on_its_way() {
         std::fs::write(&source, name.as_bytes()).expect("seed");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new(name).expect("path"),
@@ -1764,7 +1781,10 @@ fn provider_with_a_confirmed_folder(transport: &Arc<ScriptedHttpTransport>) -> G
     transport.push_response(200, folder("id-t", "t"));
     transport.push_response(200, folder("id-p", "p"));
     let first = RemotePath::new("t/p/first.txt").expect("path");
-    assert_eq!(provider.ensure_parent_id(&first).expect("walk"), "id-p");
+    assert_eq!(
+        provider.ensure_parent_id(&first, None).expect("walk"),
+        "id-p"
+    );
     provider
 }
 
@@ -1799,6 +1819,133 @@ fn the_look_at_a_new_file_in_a_confirmed_folder_costs_one_list() {
         None
     );
     assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 1)]);
+}
+
+/// The answer of a lookup that finds the folder `name`.
+fn a_folder_named(id: &str, name: &str) -> String {
+    format!(
+        r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+    )
+}
+
+/// An upload of `path` by an engine that knows the folder `known`.
+fn an_upload_into(
+    scratch: &tempfile::TempDir,
+    path: &str,
+    known: Option<&str>,
+    precondition: RemotePrecondition,
+) -> UploadRequest {
+    let source = scratch.path().join("payload");
+    std::fs::write(&source, b"payload").expect("seed");
+    UploadRequest {
+        folder_known: known.map(|known| RemotePath::new(known).expect("path")),
+        planned_hash: planned_hash(&source),
+        local_source: source,
+        remote_path: RemotePath::new(path).expect("path"),
+        op_id: "dev-op1".to_string(),
+        precondition,
+    }
+}
+
+#[test]
+fn a_write_under_a_known_folder_that_left_reads_the_way_to_it_and_makes_nothing() {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let none = r#"{"files":[]}"#;
+    for precondition in [
+        RemotePrecondition::Absent,
+        RemotePrecondition::HashEquals("m-old".to_string()),
+    ] {
+        // The folder itself is gone, or the one above it.
+        for found in [vec![a_folder_named("id-t", "t")], Vec::new()] {
+            let transport = Arc::new(ScriptedHttpTransport::new());
+            let provider = ensured_provider(transport.clone());
+            let before = provider.request_counts();
+            let reads = found.len() as u64 + 1;
+            for answer in found {
+                transport.push_response(200, answer);
+            }
+            transport.push_response(200, none);
+            let refused = provider
+                .begin_upload(an_upload_into(
+                    &scratch,
+                    "t/p/q/new.txt",
+                    Some("t/p"),
+                    precondition.clone(),
+                ))
+                .err()
+                .expect("no folder, no upload");
+            assert_eq!(refused.kind, ProviderErrorKind::FolderGone, "{refused}");
+            assert_eq!(
+                sent_since(&provider, &before),
+                [(RequestKind::List, reads)],
+                "the refusal rests on the lookup that every upload makes"
+            );
+        }
+    }
+
+    // A move into it: the source is there.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"x","name":"x.txt","mimeType":"text/plain","md5Checksum":"m","parents":["root-folder"]}]}"#,
+    );
+    transport.push_response(200, none);
+    transport.push_response(200, none);
+    let known = RemotePath::new("t").expect("path");
+    let refused = provider
+        .move_object(
+            &RemotePath::new("x.txt").expect("path"),
+            &RemotePath::new("t/x.txt").expect("path"),
+            "dev-op2",
+            Some(&known),
+        )
+        .expect_err("no folder, no move");
+    assert_eq!(refused.kind, ProviderErrorKind::FolderGone, "{refused}");
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 3)],
+        "the source, its place, and the folder: no create and no move"
+    );
+}
+
+#[test]
+fn a_known_folder_costs_an_upload_no_request() {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let none = r#"{"files":[]}"#;
+    // The requests of two new files: the first one walks, and the
+    // second one finds its folder confirmed.
+    let requests = |known: Option<&str>| {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let before = provider.request_counts();
+        // The lookup of the file, then the walk that makes `q`.
+        transport.push_response(200, a_folder_named("id-t", "t"));
+        transport.push_response(200, a_folder_named("id-p", "p"));
+        transport.push_response(200, none);
+        transport.push_response(200, none);
+        transport.push_response(200, r#"{"id":"id-q"}"#);
+        transport.push_response(200, r#"{"id":"one","md5Checksum":"m1"}"#);
+        transport.push_response(200, none);
+        transport.push_response(200, r#"{"id":"two","md5Checksum":"m2"}"#);
+        for path in ["t/p/q/one.txt", "t/p/q/two.txt"] {
+            let mut session = provider
+                .begin_upload(an_upload_into(
+                    &scratch,
+                    path,
+                    known,
+                    RemotePrecondition::Absent,
+                ))
+                .unwrap_or_else(|error| panic!("{path} with {known:?}: {error}"));
+            assert!(matches!(
+                session.step(u64::MAX).expect("step"),
+                TransferStep::Completed(_)
+            ));
+        }
+        sent_since(&provider, &before)
+    };
+    assert_eq!(requests(Some("t/p")), requests(None));
 }
 
 #[test]
@@ -2061,7 +2208,7 @@ fn a_folder_that_a_look_finds_from_an_older_folder_gives_a_write_no_newer_trust(
     transport.push_response(200, FOLDER_B);
     assert_eq!(
         provider
-            .ensure_parent_id(&RemotePath::new("a/b/y.txt").expect("path"))
+            .ensure_parent_id(&RemotePath::new("a/b/y.txt").expect("path"), None)
             .expect("walk"),
         "id-b"
     );
@@ -2083,7 +2230,7 @@ fn a_folder_that_an_upload_finds_under_a_confirmed_one_stands_from_its_time() {
     );
     assert_eq!(
         provider
-            .ensure_parent_id(&RemotePath::new("t/p/y.txt").expect("path"))
+            .ensure_parent_id(&RemotePath::new("t/p/y.txt").expect("path"), None)
             .expect("walk"),
         "id-p"
     );
@@ -2235,7 +2382,7 @@ fn an_upload_walk_keeps_nothing_under_a_folder_that_the_feed_moved_while_it_ran(
     );
     assert_eq!(
         provider
-            .ensure_parent_id(&RemotePath::new("a/b/x.txt").expect("path"))
+            .ensure_parent_id(&RemotePath::new("a/b/x.txt").expect("path"), None)
             .expect("walk"),
         "id-b",
         "the upload goes where the walk found the folder, as one sent just before the move"
@@ -2677,6 +2824,7 @@ fn a_new_small_file_in_a_folder_that_an_upload_confirmed_costs_one_list_and_its_
     );
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("t/p/new.js").expect("path"),
@@ -2740,6 +2888,7 @@ fn an_upload_reports_the_checksum_that_drive_stored_also_when_it_is_another() {
     .expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
@@ -2776,6 +2925,7 @@ fn an_upload_in_one_request_reports_the_size_of_what_it_sent() {
         transport.push_response(200, r#"{"files":[]}"#); // the name is free
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned,
                 local_source: source.clone(),
                 remote_path: RemotePath::new("note.txt").expect("path"),
@@ -2831,6 +2981,7 @@ fn large_upload_is_resumable_with_content_range_chunks() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
@@ -4874,6 +5025,7 @@ fn save_under_the_old_name(
     let before = transport.recorded_requests().len();
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("Reports/new.pdf").expect("path"),
@@ -5359,6 +5511,7 @@ fn a_folder_that_this_device_moves_keeps_the_paths_of_what_it_holds() {
         &RemotePath::new("Reports").expect("path"),
         &RemotePath::new("Archive/Reports 2026").expect("path"),
         "dev-op-move",
+        None,
     );
     assert!(
         moved.is_ok(),
@@ -5645,6 +5798,7 @@ fn a_folder_that_this_device_made_gives_no_change_from_its_own_echo() {
     std::fs::write(&source, b"new payload").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("New/Inner/a.txt").expect("path"),
@@ -5800,7 +5954,7 @@ fn a_folder_that_moved_in_is_walked_when_a_write_on_its_way_found_it_first() {
     );
     assert_eq!(
         provider
-            .ensure_parent_id(&RemotePath::new("Trip/x.txt").expect("path"))
+            .ensure_parent_id(&RemotePath::new("Trip/x.txt").expect("path"), None)
             .expect("folder"),
         "trip"
     );
@@ -5989,7 +6143,7 @@ fn a_folder_that_left_and_came_back_is_walked_when_a_write_found_it_first() {
     transport.push_response(200, folder_listed("d1", "Reports", "root-folder"));
     assert_eq!(
         provider
-            .ensure_parent_id(&RemotePath::new("Reports/x.txt").expect("path"))
+            .ensure_parent_id(&RemotePath::new("Reports/x.txt").expect("path"), None)
             .expect("folder"),
         "d1"
     );
@@ -6019,6 +6173,7 @@ fn the_echo_of_a_folder_that_this_device_moved_says_nothing_new() {
             &RemotePath::new("Archive").expect("path"),
             &RemotePath::new("Old").expect("path"),
             "dev-op-move",
+            None,
         )
         .expect("move");
     assert_eq!(
@@ -6070,7 +6225,7 @@ fn a_folder_in_a_folder_that_left_is_walked_when_a_write_finds_it_after_it_came_
     transport.push_response(200, folder_listed("q1", "Q1", "d1"));
     assert_eq!(
         provider
-            .ensure_parent_id(&RemotePath::new("Reports/Q1/x.txt").expect("path"))
+            .ensure_parent_id(&RemotePath::new("Reports/Q1/x.txt").expect("path"), None)
             .expect("folder"),
         "q1"
     );
@@ -6256,7 +6411,7 @@ fn a_folder_whose_place_ended_when_the_feed_started_again_is_walked_when_it_come
         transport.push_response(200, folder_listed("d1", "Reports", "root-folder"));
         assert_eq!(
             provider
-                .ensure_parent_id(&RemotePath::new("Reports/x.txt").expect("path"))
+                .ensure_parent_id(&RemotePath::new("Reports/x.txt").expect("path"), None)
                 .expect("folder"),
             "d1"
         );
@@ -6293,7 +6448,7 @@ fn the_folders_that_the_engine_has_stay_places_of_the_cache() {
     transport.push_response(200, folder_listed("d2", "Old", "root-folder"));
     assert_eq!(
         provider
-            .ensure_parent_id(&RemotePath::new("Old/x.txt").expect("path"))
+            .ensure_parent_id(&RemotePath::new("Old/x.txt").expect("path"), None)
             .expect("folder"),
         "d2"
     );
@@ -7362,6 +7517,7 @@ fn upload_precondition_absent_fails_when_the_target_exists() {
     std::fs::write(&source, b"x").expect("seed");
     let error = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("taken.txt").expect("path"),
@@ -7826,6 +7982,7 @@ fn landed_overwrite(provider: &GoogleDriveProvider, transport: &ScriptedHttpTran
     std::fs::write(&source, b"our edit").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -8020,6 +8177,7 @@ fn overwrite_again(
     std::fs::write(&source, content).expect("seed");
     provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -8198,6 +8356,7 @@ fn a_commit_whose_answer_is_lost_still_gets_its_check() {
     std::fs::write(&source, b"our edit").expect("seed");
     let error = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -8761,6 +8920,7 @@ fn a_commit_whose_answer_is_lost_leaves_a_check_that_survives_a_stop() {
     std::fs::write(&source, b"our edit").expect("seed");
     let failed = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -9653,6 +9813,7 @@ fn a_write_that_a_stored_check_names_gets_no_second_check_from_the_call() {
     std::fs::write(&source, b"our edit").expect("seed");
     let failed = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -10379,6 +10540,7 @@ fn landed_overwrite_in_a_folder(
     std::fs::write(&source, b"our edit").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("notes/doc.txt").expect("path"),
@@ -10817,6 +10979,7 @@ fn a_move_takes_its_object_out_of_a_trash_that_the_old_folder_went_to() {
             &RemotePath::new("Old/plan.txt").expect("path"),
             &RemotePath::new("plan.txt").expect("path"),
             "dev-op-move",
+            None,
         )
         .expect("move");
 
@@ -10863,6 +11026,7 @@ fn a_move_marks_its_tag_and_a_check_for_that_tag_ends_with_no_copy() {
             &RemotePath::new("draft.txt").expect("path"),
             &RemotePath::new("doc.txt").expect("path"),
             "dev-op-move",
+            None,
         )
         .expect("move");
     let moved = transport.recorded_requests().pop().expect("the move");
@@ -11066,6 +11230,7 @@ fn overwrite_with_a_dated_look(
     std::fs::write(&source, b"our edit").expect("seed");
     provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -11337,6 +11502,7 @@ fn the_last_chunk_of_a_resumable_upload_reports_its_check_before_it_goes_out() {
     std::fs::write(&source, &content).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
@@ -11561,6 +11727,7 @@ fn resumable_overwrite(
     std::fs::write(&source, &content).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
@@ -11688,6 +11855,7 @@ fn a_step_that_never_came_to_an_outcome_hands_its_record_to_the_line() {
     std::fs::write(&source, b"our edit").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
@@ -11738,6 +11906,7 @@ fn a_check_that_waits_goes_behind_the_checks_of_other_files() {
     std::fs::write(&source, b"our edit").expect("seed");
     let step = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("other.txt").expect("path"),
@@ -11808,6 +11977,7 @@ fn landed_overwrite_of_named_versions(
     std::fs::write(&source, b"our edit").expect("seed");
     let step = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),

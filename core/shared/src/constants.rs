@@ -1605,6 +1605,28 @@ pub mod engine {
     /// spelling, or 5 minutes after that walk was due. It counts no try.
     pub const SPELLING_WAIT_REASON: &str =
         "waits for its folder to take the capitals that the cloud gave it";
+    /// The stored reason of work under a folder that the cloud no
+    /// longer has at its path, while the changes feed has not said what
+    /// became of the folder. A write there would make a second folder
+    /// when the folder has another name or place. The wait ends when
+    /// the feed says what became of the folder, with a read of the feed
+    /// that began `RENAME_HALF_WAIT_MAX_SECONDS` or more after it, or
+    /// with a scan that compared the folder. It counts no try.
+    /// A row with this reason, or with the next one, takes the places
+    /// of the planner that other due work leaves.
+    pub const FOLDER_NEWS_WAIT_REASON: &str =
+        "waits for news of its folder, which the cloud no longer has under this name";
+    /// The stored reason of work under a folder that got another name
+    /// or place in the cloud, while this device cannot rename it yet:
+    /// work that began before runs under it. The wait ends with the
+    /// rename, or at `RENAME_HALF_WAIT_MAX_SECONDS` after that work
+    /// ended. It counts no try.
+    pub const FOLDER_RENAME_WAIT_REASON: &str =
+        "waits for its folder to take the name or the place that the cloud gave it";
+    /// The stored reason of the comparison of such a folder, which
+    /// follows its rename.
+    pub const FOLDER_RENAME_WAITS_FOR_WORK_REASON: &str = "waits for the work under the folder \
+         to end, then takes the name or the place that the cloud gave it";
     /// The stored reason of a download into a folder that is not on
     /// this device while the sync index holds files under it: the user
     /// can have given the folder another name or place, and the move

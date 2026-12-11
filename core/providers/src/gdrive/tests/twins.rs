@@ -109,6 +109,7 @@ fn make_file(
     std::fs::write(&source, content).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new(path).expect("path"),
@@ -917,6 +918,7 @@ fn save_again(
     let source = scratch.path().join("source");
     std::fs::write(&source, b"a newer save").expect("seed");
     provider.begin_upload(UploadRequest {
+        folder_known: None,
         planned_hash: planned_hash(&source),
         local_source: source,
         remote_path: RemotePath::new("n.txt").expect("path"),
@@ -1185,6 +1187,7 @@ fn a_create_that_drive_refused_leaves_no_record() {
     std::fs::write(&source, b"same bytes").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("n.txt").expect("path"),
@@ -1212,6 +1215,7 @@ fn a_create_whose_answer_did_not_come_is_checked_all_the_same() {
     std::fs::write(&source, b"same bytes").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("n.txt").expect("path"),
@@ -1469,6 +1473,7 @@ fn an_upload_of_this_run_is_no_news_when_the_daemon_tells_of_it() {
     let source = scratch.path().join("source");
     std::fs::write(&source, b"same bytes").expect("seed");
     let begun = provider.begin_upload(UploadRequest {
+        folder_known: None,
         planned_hash: planned_hash(&source),
         local_source: source,
         remote_path: RemotePath::new("other.txt").expect("path"),
@@ -1874,6 +1879,7 @@ fn no_request_that_makes_an_object_sets_the_time_that_orders_two_objects() {
     );
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("large.bin").expect("path"),
@@ -2606,6 +2612,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
     std::fs::write(&source, b"on its way").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source.clone(),
             remote_path: RemotePath::new("docs/w.txt").expect("path"),
@@ -2628,6 +2635,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
     let refused = [
         provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("docs/v.txt").expect("path"),
@@ -2647,6 +2655,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
                 &RemotePath::new("docs/a.txt").expect("path"),
                 &RemotePath::new("other.txt").expect("path"),
                 "dev-x-op8",
+                None,
             )
             .err(),
         // A folder that an upload would make inside the own folder.
@@ -2813,6 +2822,7 @@ fn a_save_of_a_file_in_a_new_folder_settles_the_folder_first() {
         let source = scratch.path().join("source");
         std::fs::write(&source, b"a newer save").expect("seed");
         provider.begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("docs/a.txt").expect("path"),
@@ -3151,6 +3161,7 @@ fn save_to(
     let source = scratch.path().join("source");
     std::fs::write(&source, b"a save").expect("seed");
     provider.begin_upload(UploadRequest {
+        folder_known: None,
         planned_hash: planned_hash(&source),
         local_source: source,
         remote_path: RemotePath::new(path).expect("path"),
@@ -3351,7 +3362,12 @@ fn a_write_to_an_object_in_a_later_folder_waits_for_the_merge() {
         .expect_err("the removal waits");
     look_up_b();
     let moved = provider
-        .move_object(&b, &RemotePath::new("c.txt").expect("path"), "dev-x-op9")
+        .move_object(
+            &b,
+            &RemotePath::new("c.txt").expect("path"),
+            "dev-x-op9",
+            None,
+        )
         .expect_err("the move waits");
     for error in [saved, removed, moved] {
         assert_eq!(error.kind, ProviderErrorKind::Transient);
@@ -4527,6 +4543,7 @@ fn a_file_that_goes_in_chunks_reports_its_create_with_the_last_chunk() {
     );
     let mut session = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("large.bin").expect("path"),
@@ -4641,6 +4658,7 @@ fn a_save_after_a_restart_settles_the_name_of_its_new_object() {
     let before = transport.recorded_requests().len();
     provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("n.txt").expect("path"),
@@ -4690,6 +4708,7 @@ fn a_save_two_folders_deep_settles_the_folder_at_the_top_first() {
     let before = transport.recorded_requests().len();
     let error = provider
         .begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("docs/sub/a.txt").expect("path"),

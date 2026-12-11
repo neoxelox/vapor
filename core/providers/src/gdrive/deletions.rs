@@ -311,7 +311,7 @@ impl GoogleDriveProvider {
                 // A file that has the name of a folder on the way would
                 // take the object into a file, which Drive refuses at
                 // each poll until the record ends.
-                let folder = self.ensure_folders(folder, OnTheWay::FoldersOnly)?.0;
+                let folder = self.ensure_folders(folder, OnTheWay::FoldersOnly, None)?.0;
                 // Taken back out of the trash since the read above.
                 let moved_from = Some(was_in.cloned())
                     .filter(|was_in| was_in.as_deref() != Some(folder.as_str()));
