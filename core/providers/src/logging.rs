@@ -11,11 +11,13 @@ pub fn debug(message: &str, metadata: &[(&str, String)]) {
 
 pub fn info(message: &str, metadata: &[(&str, String)]) {
     #[cfg(test)]
-    seen::note(message, metadata);
+    seen::info(message, metadata);
     LOGGER.info(message, metadata)
 }
 
 pub fn warning(message: &str, metadata: &[(&str, String)]) {
+    #[cfg(test)]
+    seen::warning(message, metadata);
     LOGGER.warning(message, metadata)
 }
 
@@ -23,30 +25,47 @@ pub fn error(message: &str, metadata: &[(&str, String)]) {
     LOGGER.error(message, metadata)
 }
 
-/// The INFO lines that this thread wrote, for a test that checks what
-/// a line holds. Each test runs on a thread of its own.
+/// The INFO and WARNING lines that this thread wrote, for a test that
+/// checks what a line holds. Each test runs on a thread of its own.
 #[cfg(test)]
 pub(crate) mod seen {
     use std::cell::RefCell;
+    use std::thread::LocalKey;
+
+    type Lines = RefCell<Vec<String>>;
 
     thread_local! {
-        static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static INFO: Lines = const { RefCell::new(Vec::new()) };
+        static WARNING: Lines = const { RefCell::new(Vec::new()) };
     }
 
-    pub(super) fn note(message: &str, metadata: &[(&str, String)]) {
+    pub(super) fn info(message: &str, metadata: &[(&str, String)]) {
+        note(&INFO, message, metadata);
+    }
+
+    pub(super) fn warning(message: &str, metadata: &[(&str, String)]) {
+        note(&WARNING, message, metadata);
+    }
+
+    fn note(lines: &'static LocalKey<Lines>, message: &str, metadata: &[(&str, String)]) {
         let fields: Vec<String> = metadata
             .iter()
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
-        LINES.with(|lines| {
+        lines.with(|lines| {
             lines
                 .borrow_mut()
                 .push(format!("{message}. {}", fields.join(" ")))
         });
     }
 
-    /// The lines since the last take.
+    /// The INFO lines since the last take of them.
     pub(crate) fn take() -> Vec<String> {
-        LINES.with(|lines| lines.take())
+        INFO.with(|lines| lines.take())
+    }
+
+    /// The WARNING lines since the last take of them.
+    pub(crate) fn take_warnings() -> Vec<String> {
+        WARNING.with(|lines| lines.take())
     }
 }

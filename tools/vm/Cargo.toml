@@ -12,12 +12,16 @@ publish.workspace = true
 
 [dependencies]
 clap = { version = "=4.5.50", features = ["derive"] }
+# The inspecting proxy of the real check of the HTTP transport: the
+# versions and features that `vapor-providers` uses, so no new build.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 vapor-e2e = { path = "../e2e" }
 vapor-platform = { path = "../../core/platform" }
 vapor-shared = { path = "../../core/shared" }
+webpki-roots = "=0.26.11"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "=0.3.18"
@@ -38,3 +42,11 @@ path = "src/main.rs"
 [[bin]]
 name = "vapor-service-contract"
 path = "src/bin/service_contract.rs"
+
+# A proxy that inspects TLS, for the real check of the HTTP transport.
+# It sees the traffic of a test account in clear and keeps the host and
+# the byte counts of each tunnel only; it refuses to run on a machine
+# that is not a virtual machine.
+[[bin]]
+name = "vapor-inspecting-proxy"
+path = "src/bin/inspecting_proxy.rs"

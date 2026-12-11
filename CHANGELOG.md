@@ -42,6 +42,7 @@ in its pull request and in the documents under `docs/`.
 - A download that finds its volume full first takes room from the oldest days of Vapor's trash on that volume. A smaller new version of a file that the cloud had no room for goes up at once.
 - An upload to a cloud folder on a disk that finds its volume full first takes room from the oldest days of the trash of that cloud folder. That trash also ages out for a profile that is paused or disabled.
 - `vapor trash list`, `restore`, and `empty` cover the trash of a cloud folder on a disk, next to the trash of this device, and take `--location device|cloud`. `empty` asks once for each place. Breaking: each entry of `vapor trash list --json` has a `location`, and `vapor trash empty --json` adds `device` and `cloud` to `removed`.
+- On macOS Vapor follows a proxy that a proxy auto-configuration script (PAC) names, and trusts a certificate authority that an administrator adds while it runs, within 10 minutes and with no restart.
 
 ### Changed
 

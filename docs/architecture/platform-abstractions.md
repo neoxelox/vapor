@@ -349,19 +349,31 @@ and the native bin run the same contract test.
 ### `ProxySettings`
 
 The HTTPS proxy that the network settings of the system name, for the
-HTTP transport of the providers. `https_proxy()` gives a host, a port,
-and the hosts that go around the proxy, or nothing. The transport asks
-again each 30 seconds, so a device that moves to another network
-follows.
+HTTP transport of the providers. `https_proxy()` gives none, a proxy
+with a host and a port, or a proxy auto-configuration script (its
+address or its text), each with the hosts that go around it. The
+transport asks again each 30 seconds, so a device that moves to
+another network follows. `run_script()` starts a script for one host
+and gives a channel for its answer: the routes that the script names,
+or a failure in words. The run stays open until the system answers,
+late too, and the system ends a script that runs too long with a
+failure. A run that the system never answers ends after 10 minutes
+with a failure. The transport reads the script itself, waits a bounded time
+for the answer, and bounds how often a script runs, because the system
+cannot be told to stop one (`docs/product/configuration.md`, Network).
 
 | OS | Mechanism | Status |
 |---|---|---|
-| macOS | `SCDynamicStoreCopyProxies` (System Configuration): the proxies of the current network, as System Settings shows them | Shipped. A proxy with a fixed address only: a network that names its proxy with an auto-configuration script is not followed (`docs/tasks/core.md`). |
-| Windows | WinHTTP proxy settings | Planned. Reports none today. |
+| macOS | `SCDynamicStoreCopyProxies` (System Configuration): the proxies of the current network, as System Settings shows them. `CFNetworkExecuteProxyAutoConfigurationScript` (CFNetwork) runs a script in a process of the system. A thread of its own for each run waits in a run loop mode of its own until the system answers | Shipped. A network that has the device find its script (WPAD) is not followed. |
+| Windows | WinHTTP proxy settings | Planned. Reports none today, and runs no script. |
 | Linux | none in one place: a desktop keeps it in its own settings store | Reports none. The environment of the service carries the proxy, and the transport reads `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` on every OS before it asks this trait. |
 
-The fake (`FixedProxySettings`) gives a fixed answer. The fake and the
-native settings run the same contract test.
+The fake (`FixedProxySettings`) names the setting that a test sets, and
+answers each script run with a function that the test gives, or holds
+the run open for the test to answer late. The fake
+and the native settings run the same contract test. On macOS it runs a
+script of straight code, which answers at once: no test runs a script
+that loops or waits, on a host or on a CI runner.
 
 ### `MountTable`
 
@@ -458,7 +470,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 | `FilesystemCapabilities` | shipped (xattr) | shipped (xattr, side-file fallback) | stub |
 | `ProcessSupervisor` | shipped (signals) | shipped (signals) | stub |
 | `TrashBin` | shipped (`NSFileManager`) | shipped (freedesktop trash) | stub |
-| `ProxySettings` | shipped (System Configuration) | none to read; the environment carries it | reports none |
+| `ProxySettings` | shipped (System Configuration, scripts in CFNetwork) | none to read; the environment carries it | reports none |
 | `MountTable` | shipped (`getfsstat`) | shipped (`/proc/self/mountinfo`) | reports none |
 | `VolumeSpace` | shipped (`statfs`) | shipped (`statvfs`) | stub |
 

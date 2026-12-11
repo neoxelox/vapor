@@ -391,6 +391,8 @@ option of each is what is built.
    the setting. The other way is to hold sync until the setting is
    one that Vapor can use: a user who set the proxy to control what
    leaves the device may want that.
+   Since 2026-12-07 a proxy that a script names is followed on
+   macOS: D42 to D46 of `2026-11-29-core-cli-round-four.md`.
 10. **A name in the cloud that cannot be synced** is asked about with
     the same decision kind as a local one, `unsyncable-name`, and its
     one option is `skip`.

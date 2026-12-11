@@ -73,7 +73,7 @@ Available now:
 - 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. A live timeline and a support report with your file names hidden come with it.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
-- 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings or the environment and trusts the certificates your device trusts, so an office network that inspects traffic can carry sync. A proxy set by a script (PAC) or a SOCKS proxy is not followed yet.
+- 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy, a proxy sign-in other than a user and a password, and a script the device must find by itself (WPAD) are not followed yet.
 - 🔑 **Sign-in hold.** An expired cloud sign-in puts sync on hold, and signing in again resumes it where it stopped.
 - 🔕 **Menu bar app.** No window unless you ask, and the mark turns orange only when Vapor needs you.
 
@@ -205,7 +205,7 @@ vapor profiles set work --resource-limits-cpu-percent null
 | `VAPOR_GDRIVE_CLIENT_SECRET` | the secret built in | The matching client secret, read the same two ways. |
 | `VAPOR_SECRETS_COMMAND` | unset | macOS and Linux: a program that keeps Vapor's secrets (`pass`, a vault CLI), used in place of the login keychain or the desktop Secret Service. `vapor doctor` names the store in use. `vapor service install` copies it into the service, so the command line must hold no secret. The daemon gives it 30 s for an answer; the CLI waits for it. |
 | `VAPOR_THROTTLE_INPUTS` | `host` | Test harnesses only: `static` or `file:<path>` replace the device's real load readings. Never set it on a real install. |
-| `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | unset | The standard proxy variables, for a server or a container, for a proxy reached as `http://host:port`. With none set, Vapor uses the proxy of the system's network settings (macOS). |
+| `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | unset | The standard proxy variables, for a server or a container, for a proxy reached as `http://host:port`. With none set, Vapor uses the proxy of the system's network settings on macOS, a proxy script (PAC) included. |
 
 The build, release, and test variables are in `.env.example`.
 

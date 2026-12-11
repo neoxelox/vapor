@@ -54,7 +54,10 @@ pub use metrics::{
 };
 pub use mounts::{InMemoryMountTable, MountTable, NameRule, NativeMountTable};
 pub use process::{NativeProcessSupervisor, NoopProcessSupervisor, ProcessSupervisor};
-pub use proxy::{FixedProxySettings, NativeProxySettings, ProxySettings, SystemProxy};
+pub use proxy::{
+    FixedProxySettings, HttpsProxy, NativeProxySettings, ProxyScript, ProxySettings, ScriptAnswer,
+    ScriptRoute, ScriptSource, SystemProxy,
+};
 pub use secrets::{
     CommandSecretStore, InMemorySecretStore, NativeSecretStore, ScopedSecretStore, SecretAccess,
     SecretStore, SecretStoreError, open_store,

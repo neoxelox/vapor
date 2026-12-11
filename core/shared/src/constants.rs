@@ -443,6 +443,31 @@ pub mod provider {
     /// before it reads the proxy settings again. A device that moves to
     /// another network follows within this time.
     pub const HTTP_PROXY_RECHECK_SECONDS: u64 = 30;
+    /// The longest proxy auto-configuration script the HTTP transport
+    /// reads. A script is a few kilobytes.
+    pub const HTTP_PROXY_SCRIPT_MAX_BYTES: u64 = 1024 * 1024;
+    /// How long a request waits for the answer of a proxy
+    /// auto-configuration script before it goes directly. The run stays
+    /// open, and a late answer is used.
+    pub const HTTP_PROXY_SCRIPT_TIMEOUT_SECONDS: u64 = 5;
+    /// How long no proxy auto-configuration script runs after one gave
+    /// no answer in time, unless that run answers late. The system runs
+    /// a script in a process of its own and cannot be told to stop it,
+    /// so a script that never ends costs a core of that process until
+    /// the system ends it. This bounds how often Vapor starts one.
+    pub const HTTP_PROXY_SCRIPT_PAUSE_SECONDS: u64 = 3600;
+    /// How long the thread of a proxy auto-configuration script run
+    /// waits for the system. At this limit it ends the run, which gives
+    /// a failure. The system ends a script that never ends after about
+    /// 2 minutes; the limit is for a system that does not, and it is
+    /// shorter than the pause, so the one thread of an open run has
+    /// ended before another run can start.
+    pub const HTTP_PROXY_SCRIPT_RUN_LIMIT_SECONDS: u64 = 600;
+    /// After a certificate of an unknown issuer, the HTTP transport
+    /// reads the certificate authorities of the system again, at most
+    /// once in this time. An authority that an administrator added
+    /// while the daemon runs is trusted with no restart.
+    pub const HTTP_ROOTS_REREAD_SECONDS: u64 = 600;
     /// Hard cap on a single HTTP response body. Reading one extra byte
     /// past this and erroring (rather than silently truncating) keeps a
     /// mis-ranged full-file download from completing as a corrupt file.

@@ -362,6 +362,48 @@ coding workload with git, real `npm` installs, and a workload that
 moves folders. A person or an agent starts them by hand; no run of the
 suite uses them. Its `README.md` says how.
 
+### A network that inspects TLS
+
+The HTTP transport follows a proxy that a proxy auto-configuration
+script names, and trusts an authority that the system trusts, also one
+added while the daemon runs (`docs/product/configuration.md`,
+Network). The real check of both runs in a manual guest with the
+Internet and the Google Drive test account. `inspect_tls.sh` in the
+workloads makes the network inside the guest: an authority of its own,
+the script on a local server, and `vapor-inspecting-proxy`
+(`tools/vm/src/inspecting_proxy.rs`), which ends TLS with a
+certificate of that authority for the hosts of Google Drive. Both
+refuse to run outside a guest. The proxy sees the traffic in clear,
+and records only the time, the host, the byte counts, and how each
+tunnel ended.
+
+```sh
+./scripts/vm.sh --guest --second --internet
+R=$(ls -td .vapor/vm/manual-*/ | head -1); W=tools/vm/workloads
+mkdir -p "$R/tools" && cp $W/* "$R/tools/"
+VAPOR_DIR="$PWD/.vapor" VAPOR_ENV=dev cargo build -p vapor-vm --bin vapor-inspecting-proxy
+cp target/debug/vapor-inspecting-proxy "$R/tools/"
+$W/in-guest.sh '"$R/tools/inspect_tls.sh" start'
+D=/VaporE2E-<run>/sync
+$W/sign_in.py | STDIN=1 $W/in-guest.sh "vapor init --provider gdrive --local ~/VaporDrive --cloud $D --token - --auto-launch on --json"
+$W/in-guest.sh '"$R/tools/inspect_tls.sh" route'   # the settings name the script
+$W/in-guest.sh '"$R/tools/inspect_tls.sh" trust'   # the system trusts the authority
+$W/in-guest.sh '"$R/tools/inspect_tls.sh" report'  # the tunnels, by host
+./scripts/vm.sh --guest-stop
+```
+
+After `route`, the daemon log names the script within 30 seconds, the
+record shows tunnels that Vapor refused, and the daemon log has one
+warning that names `www.googleapis.com`: the authority is not trusted
+yet. After `trust`, within 10 minutes and with no restart, the daemon
+log says that requests to that server get through again, a file
+written in `~/VaporDrive` reaches the Drive folder, and the record
+shows closed tunnels with bytes in both directions for
+`www.googleapis.com`, and for `oauth2.googleapis.com` when the sign-in
+is refreshed in the run. The authority and its key stay in the home of
+the guest and go away with it. At the end, `drive_probe.py cloud trash
+/VaporE2E-<run>` puts the folder in the trash of the account.
+
 ## Scenario catalog
 
 `./scripts/vm.sh --list` is the source of truth. The first version:

@@ -184,12 +184,15 @@ text and stores it whole.
    so every flow tests offline.
 2. **Networking.** The production transport trusts the certificate
    authorities that ship with Vapor and the ones the system trusts, so
-   a network that inspects TLS with an authority of its own works. It
-   sends a request through the proxy that `HTTPS_PROXY` or `ALL_PROXY`
-   names (with `NO_PROXY` for the hosts that go around it), and with
-   neither set through the proxy of the system's network settings
-   (`ProxySettings` in `platform-abstractions.md`). A provider gets
-   both with no code of its own.
+   a network that inspects TLS with an authority of its own works.
+   After a certificate of an unknown issuer it reads the ones of the
+   system again, at most once each 10 minutes. It sends a request
+   through the proxy that `HTTPS_PROXY` or `ALL_PROXY` names (with
+   `NO_PROXY` for the hosts that go around it), and with neither set
+   through the proxy of the system's network settings, also one that
+   an auto-configuration script names (`ProxySettings` in
+   `platform-abstractions.md`). A provider gets both with no code of
+   its own.
    All HTTP goes through the `HttpTransport` seam
    (`core/providers/src/http.rs`). Production uses
    `NativeHttpTransport`; tests script `ScriptedHttpTransport`. Never
