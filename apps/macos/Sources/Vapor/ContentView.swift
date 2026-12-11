@@ -2,77 +2,41 @@ import SwiftUI
 import VaporCore
 import VaporShell
 
-private enum SidebarDestination: CaseIterable, Identifiable {
-  case dashboard
-  case diagnostics
-
-  var id: String {
-    switch self {
-    case .dashboard:
-      return "dashboard"
-    case .diagnostics:
-      return "diagnostics"
-    }
-  }
-
-  var localizationKey: String {
-    switch self {
-    case .dashboard:
-      return "nav_dashboard"
-    case .diagnostics:
-      return "nav_diagnostics"
-    }
-  }
-
-  var accessibilityID: String {
-    switch self {
-    case .dashboard:
-      return AccessibilityID.Sidebar.dashboard
-    case .diagnostics:
-      return AccessibilityID.Sidebar.diagnostics
-    }
-  }
-
-  var symbolName: String {
-    switch self {
-    case .dashboard:
-      return "speedometer"
-    case .diagnostics:
-      return "stethoscope"
-    }
-  }
-}
-
+/// The main window: the profile switcher over the list of places, and
+/// the place that is selected.
 struct ContentView: View {
   @ObservedObject var viewModel: AppShellViewModel
-  @State private var selection: SidebarDestination? = .dashboard
 
   var body: some View {
     NavigationSplitView {
-      List(SidebarDestination.allCases, selection: $selection) { destination in
-        Label(viewModel.localized(destination.localizationKey), systemImage: destination.symbolName)
-          .tag(destination)
-          .accessibilityIdentifier(destination.accessibilityID)
+      List(SidebarItem.all, selection: selection) { item in
+        Label(viewModel.localized(item.titleKey), systemImage: item.symbolName)
+          .badge(item.count(viewModel))
+          .accessibilityIdentifier(item.id)
+      }
+      .safeAreaInset(edge: .top, spacing: 0) {
+        ProfileSwitcher(viewModel: viewModel)
+          .padding(.horizontal, 10)
+          .padding(.vertical, 8)
       }
       .navigationSplitViewColumnWidth(min: 180, ideal: 210)
       .navigationTitle(viewModel.localized("app_title"))
     } detail: {
-      detailView
+      selectedItem.pane(viewModel)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .navigationTitle(
-          selection.map { viewModel.localized($0.localizationKey) }
-            ?? viewModel.localized("app_title")
-        )
+        .navigationTitle(viewModel.localized(selectedItem.titleKey))
     }
   }
 
-  @ViewBuilder
-  private var detailView: some View {
-    switch selection ?? .dashboard {
-    case .dashboard:
-      DashboardView(viewModel: viewModel)
-    case .diagnostics:
-      DiagnosticsView(viewModel: viewModel)
+  private var selectedItem: SidebarItem {
+    SidebarItem.all.first { $0.id == viewModel.selectedPane } ?? SidebarItem.all[0]
+  }
+
+  private var selection: Binding<SidebarItem.ID?> {
+    Binding {
+      selectedItem.id
+    } set: {
+      viewModel.selectedPane = $0
     }
   }
 }

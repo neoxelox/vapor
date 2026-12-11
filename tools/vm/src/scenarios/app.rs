@@ -10,10 +10,10 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS};
 
 use crate::scenario::{
-    APP_MENU_SETTINGS, Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_STATUS, DIAGNOSTICS_VERSION,
-    GuestKind, LOCAL_ROOT, LONG_PRESS, MAIN_WINDOW, MENU_BAR_ITEM, MENU_OPEN, MENU_PAUSE,
-    MENU_QUIT, MENU_SETTINGS, MENU_START_AT_LOGIN, MENU_STATUS, MENU_SYNC_NOW, PROCESS_TIMEOUT,
-    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS,
+    APP_MENU_SETTINGS, Ctx, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT, LONG_PRESS, MAIN_WINDOW,
+    MENU_BAR_ITEM, MENU_OPEN, MENU_PAUSE, MENU_QUIT, MENU_SETTINGS, MENU_START_AT_LOGIN,
+    MENU_STATUS, MENU_SYNC_NOW, OVERVIEW_AUTO_LAUNCH, OVERVIEW_STATUS, PROCESS_TIMEOUT,
+    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW,
     STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::menu::in_front;
@@ -145,9 +145,9 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.open_main_window()?;
     let app = ctx.app();
-    app.wait_for(DASHBOARD_STATUS, Some(MAIN_WINDOW))?;
-    app.wait_for(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
-    ctx.shot("dashboard")?;
+    app.wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))?;
+    app.wait_for(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.shot("overview")?;
 
     // A second Open Vapor must not make a second window.
     ctx.open_main_window()?;
@@ -165,8 +165,8 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.build.version
     );
     ctx.shot("diagnostics")?;
-    ctx.app().click(SIDEBAR_DASHBOARD, Some(MAIN_WINDOW))?;
-    ctx.app().wait_for(DASHBOARD_STATUS, Some(MAIN_WINDOW))?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+    ctx.app().wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))?;
 
     // Closing the window is a UI action only.
     ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;

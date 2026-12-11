@@ -16,6 +16,9 @@ public enum VaporConstants {
     public static let stateDirectoryName = "state"
     public static let configurationFileName = "vapor.json"
     public static let sqliteDatabaseFileName = "vapor.sqlite"
+    /// Under the state directory: what the app remembers between two
+    /// starts. The app alone reads and writes it.
+    public static let appMemoryFileName = "app.json"
     public static let appLogFileName = "vapor.log"
     public static let daemonLogFileName = "vapord.log"
     public static let daemonStdoutLogFileName = "vapord.stdout.log"
@@ -169,6 +172,17 @@ public enum VaporConstants {
         return "Filesystem"
       case let other:
         return other
+      }
+    }
+
+    /// The system symbol of a `provider` config value: what the cloud
+    /// side is, a folder on a disk or a cloud account.
+    public static func symbolName(forKind kind: String) -> String {
+      switch kind.trimmingCharacters(in: .whitespaces) {
+      case filesystem, "":
+        return "folder"
+      default:
+        return "cloud"
       }
     }
   }

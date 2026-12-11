@@ -170,7 +170,7 @@ It prints the name of the guest and the commands that work on it:
 ```
 tart exec <guest> /usr/local/bin/vapor status
 tart exec <guest> "/Volumes/My Shared Files/stage/vapor-vm-driver" tree sh.arn.vapor
-tart exec <guest> "/Volumes/My Shared Files/stage/vapor-vm-driver" click sh.arn.vapor id=dashboard.sync-now
+tart exec <guest> "/Volumes/My Shared Files/stage/vapor-vm-driver" click sh.arn.vapor id=overview.sync-now
 tart exec <guest> /usr/sbin/screencapture -x "/Volumes/My Shared Files/results/session/shot.png"
 ```
 

@@ -8,12 +8,13 @@ public final class AppShellViewModel: ObservableObject {
   /// actions has an extension in a file of its own, which is why the
   /// parts below are not private.
   @Published public internal(set) var state: AppShellState = .initial
-  /// The profile that the main window was last asked to show.
-  @Published public internal(set) var selectedProfileID: SyncProfile.ID?
+  /// The profiles of the install, and the one that the window shows.
+  @Published public internal(set) var profileSelection: ProfileSelection
   var daemonLifecycleManager: DaemonLifecycleManager
   let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore
+  let memoryStore: AppMemoryStore
   var configuration: VaporConfiguration
   var localization: VaporLocalizedCatalog
   let logger = StructuredLogger(component: "app-shell")
@@ -37,6 +38,7 @@ public final class AppShellViewModel: ObservableObject {
   /// The sidebar item that the main window shows, the first one when
   /// `nil`.
   @Published public var selectedPane: String?
+  var isMainWindowOpen = false
   var hasScheduledBootstrap = false
   /// Changes of the start-at-login setting that have not ended.
   var autoLaunchChangesInProgress = 0
@@ -44,6 +46,8 @@ public final class AppShellViewModel: ObservableObject {
   /// never ends on the screen.
   lazy var healthMonitor = DaemonHealthMonitor(
     manager: daemonLifecycleManager,
+    configurationURL: VaporPaths.configurationFileURL(
+      vaporDirectoryURL: configurationStore.resolveVaporDirectoryURL()),
     onReading: { [weak self] reading, request in
       DispatchQueue.main.async { self?.take(reading, request: request) }
     },
@@ -89,6 +93,9 @@ public final class AppShellViewModel: ObservableObject {
     self.lifecycleManagerFactory = lifecycleManagerFactory ?? { _ in daemonLifecycleManager }
     self.configurationStore = configurationStore
     self.localizationStore = localizationStore
+    self.memoryStore = AppMemoryStore(
+      vaporDirectoryURL: configurationStore.resolveVaporDirectoryURL())
+    self.profileSelection = ProfileSelection(lastChosenID: memoryStore.load().selectedProfile)
     self.configuration = resolvedConfiguration
     self.localization = localizationStore.resolve(languageCode: resolvedConfiguration.language)
 

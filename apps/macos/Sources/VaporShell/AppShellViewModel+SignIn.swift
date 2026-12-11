@@ -33,7 +33,8 @@ extension AppShellViewModel {
       // user started in the meantime.
       signInCancellations.removeValue(forKey: profile)?.cancel()
       state.signIns[profile] = .stored
-      openMainWindow(onProfile: profile)
+      // The window says there that the sign-in is stored.
+      openMainWindow(onProfile: profile, pane: AccessibilityID.Sidebar.overview)
       // The daemon takes it at its next check of the cloud folder.
       healthMonitor.readNow { reading, _ in
         reading.isSettled

@@ -359,7 +359,7 @@ file, so it holds the profile instead of failing work
   show a hold of a sync folder, a one-way hold, or a cloud folder
   not reached yet, and after it the ask for a sign-in; sync stays
   paused (`docs/tasks/core.md`). In the macOS app the menu bar mark turns orange, and
-  the Dashboard shows the notice with a Sign In button for each profile
+  the Overview shows the notice with a Sign In button for each profile
   on hold. The menu names the provider in an item that opens the window
   at that notice. The button runs `vapor auth login --profile <id>
   --browser` from the bundled CLI. When that command fails, its reason

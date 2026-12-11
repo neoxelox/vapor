@@ -141,6 +141,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// that the daemon does not speak for now has the state of the
   /// install.
   public var profiles: [ProfileState]
+  /// The state of a profile that is switched on and that the daemon has
+  /// not named.
+  public var unnamedProfileState: SyncSurfaceState
   /// A daemon answered the last read, so a control that talks to it has
   /// someone to talk to.
   public var daemonIsReachable: Bool
@@ -193,6 +196,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
     loginItemRequiresApproval: Bool = false,
     syncDetail: String? = nil,
     profiles: [ProfileState] = [],
+    unnamedProfileState: SyncSurfaceState = .checking,
     daemonIsReachable: Bool = false,
     serviceIsStopped: Bool = false,
     restartRequired: String? = nil,
@@ -221,6 +225,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
     self.loginItemRequiresApproval = loginItemRequiresApproval
     self.syncDetail = syncDetail
     self.profiles = profiles
+    self.unnamedProfileState = unnamedProfileState
     self.daemonIsReachable = daemonIsReachable
     self.serviceIsStopped = serviceIsStopped
     self.restartRequired = restartRequired

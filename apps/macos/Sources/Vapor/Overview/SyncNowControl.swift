@@ -2,7 +2,7 @@ import SwiftUI
 import VaporCore
 import VaporShell
 
-/// The on-demand sync on the Dashboard: a button, and while sync is
+/// The on-demand sync on the Overview: a button, and while sync is
 /// suspended, one line that says when the scan starts. Hidden while the
 /// daemon is not reachable, since there is nothing to ask.
 struct SyncNowControl: View {
@@ -15,7 +15,7 @@ struct SyncNowControl: View {
           Text(viewModel.localized("scan_waiting_hint"))
             .font(.caption)
             .foregroundStyle(.secondary)
-            .accessibilityIdentifier(AccessibilityID.Dashboard.scanWaiting)
+            .accessibilityIdentifier(AccessibilityID.Overview.scanWaiting)
         }
         Button(viewModel.localized("menubar_sync_now")) {
           viewModel.syncNow()
@@ -23,7 +23,7 @@ struct SyncNowControl: View {
         .controlSize(.small)
         .disabled(viewModel.state.scanIsRunning)
         .help(viewModel.localized("sync_now_hint"))
-        .accessibilityIdentifier(AccessibilityID.Dashboard.syncNow)
+        .accessibilityIdentifier(AccessibilityID.Overview.syncNow)
       }
     }
     // Outside the condition: a daemon that went away is one reason.

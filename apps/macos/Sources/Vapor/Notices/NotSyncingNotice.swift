@@ -20,7 +20,7 @@ struct NotSyncingNotice: View {
       )
       .font(.caption)
       .foregroundStyle(.secondary)
-      .accessibilityIdentifier(AccessibilityID.Dashboard.otherVolume)
+      .accessibilityIdentifier(AccessibilityID.Overview.otherVolume)
     }
     let written = viewModel.state.filesStillWritten
     if written > 0 {
@@ -31,7 +31,7 @@ struct NotSyncingNotice: View {
       )
       .font(.caption)
       .foregroundStyle(.secondary)
-      .accessibilityIdentifier(AccessibilityID.Dashboard.stillWritten)
+      .accessibilityIdentifier(AccessibilityID.Overview.stillWritten)
     }
   }
 }

@@ -118,7 +118,7 @@ Exit gate:
 
 ## Profiles UX
 
-- [ ] M4-1 App UI flows to create, rename, select, enable/disable, and
+- [ ] M4-1 App UI flows to create, rename, enable/disable, and
       delete profiles; bind each profile to a provider + authenticated
       account. The create flow is the onboarding sequence re-entered
       from Settings (O-3); the others drive `vapor profiles enable`,

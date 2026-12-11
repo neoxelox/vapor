@@ -243,43 +243,6 @@ func theQuestionsAreListedOnlyWhenTheStatusOfThemChanges() {
 }
 
 @Test
-func theProfilesAreListedOnlyToTellTurnedOffFromNotSetUp() {
-  let reads = MonitorFixture()
-  func lists(_ status: DaemonStatusSnapshot) -> Int {
-    let before = reads.controller.profileLists
-    reads.controller.statuses = [status]
-    reads.monitor.readNow()
-    reads.drain()
-    return reads.controller.profileLists - before
-  }
-  func empty(_ reason: String) -> DaemonStatusSnapshot {
-    .sample(runState: "unconfigured", runReason: reason, profiles: [])
-  }
-
-  #expect(lists(.sample()) == 0)
-
-  #expect(lists(empty("no sync profile yet")) == 1)
-  #expect(reads.readings.last?.everyProfileIsOff == false)
-  #expect(lists(empty("no sync profile yet")) == 0)
-
-  reads.controller.profileList = [
-    SyncProfile(id: "home", name: "Home", providerKind: "gdrive", isEnabled: false)
-  ]
-  #expect(lists(empty("every profile is disabled (home)")) == 1)
-  #expect(reads.readings.last?.everyProfileIsOff == true)
-  #expect(lists(empty("every profile is disabled (home)")) == 0)
-  #expect(reads.readings.last?.everyProfileIsOff == true, "the last answer stands")
-
-  // A profile that was just added, before the daemon took it.
-  reads.controller.profileList = [
-    SyncProfile(id: "home", name: "Home", providerKind: "gdrive"),
-    SyncProfile(id: "work", name: "Work", providerKind: "gdrive", isEnabled: false),
-  ]
-  #expect(lists(empty("no sync profile yet")) == 1)
-  #expect(reads.readings.last?.everyProfileIsOff == false)
-}
-
-@Test
 func somebodyWhoLooksGetsTheQuestionsAsTheyAreNow() {
   let reads = MonitorFixture()
   reads.controller.statuses = [.sample(profiles: [.sample(decisions: 1)])]

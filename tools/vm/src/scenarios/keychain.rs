@@ -13,8 +13,8 @@ use vapor_platform::secrets::LOCKED_LOGIN_KEYCHAIN;
 use vapor_shared::constants::{self, auth, env, service::DAEMON_LABEL};
 
 use crate::scenario::{
-    APP_PATH, CLI_PATH, Ctx, DASHBOARD_SYNC_DETAIL, GuestKind, MAIN_WINDOW, MENU_STATE_ACTION,
-    NOTICE_ACTION_FAILURE, NOTICE_SIGN_IN_BUTTON, PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
+    APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, MENU_STATE_ACTION, NOTICE_ACTION_FAILURE,
+    NOTICE_SIGN_IN_BUTTON, OVERVIEW_SYNC_DETAIL, PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::app::CLOSE_BUTTON;
 use crate::scenarios::menu::{daemon_reason, expect_item, expect_status};
@@ -311,7 +311,7 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         NOTICE_SIGN_IN_BUTTON,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Dashboard to offer Sign In",
+        "the Overview to offer Sign In",
         Node::is_enabled,
     )?;
     shot_with_no_dialog(ctx, "sign-in-required")?;
@@ -331,7 +331,7 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         NOTICE_ACTION_FAILURE,
         Some(MAIN_WINDOW),
         PROCESS_TIMEOUT,
-        &format!("the Dashboard to show \"{expected}\""),
+        &format!("the Overview to show \"{expected}\""),
         |node| node.text() == expected,
     )?;
     ctx.note(format!("under the button: {}", shown.text()));
@@ -339,7 +339,7 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         NOTICE_SIGN_IN_BUTTON,
         Some(MAIN_WINDOW),
         PROCESS_TIMEOUT,
-        "the Dashboard to offer Sign In again",
+        "the Overview to offer Sign In again",
         Node::is_enabled,
     )?;
     shot_with_no_dialog(ctx, "sign-in-failed")?;
@@ -545,13 +545,13 @@ fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     waits?;
     ctx.open_main_window()?;
     let detail = ctx.app().wait(
-        DASHBOARD_SYNC_DETAIL,
+        OVERVIEW_SYNC_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Dashboard to show how to unlock the keychain",
+        "the Overview to show how to unlock the keychain",
         |node| node.text().contains(LOCKED_LOGIN_KEYCHAIN),
     )?;
-    ctx.note(format!("the Dashboard shows: {}", detail.text()));
+    ctx.note(format!("the Overview shows: {}", detail.text()));
     shot_with_no_dialog(ctx, "app-waits-for-the-keychain")?;
 
     // The user unlocks it. At its next check of the cloud folder the

@@ -18,8 +18,9 @@ use super::keychain::{
 };
 use crate::guest::guest_results;
 use crate::scenario::{
-    APP_BUNDLE_ID, Ctx, DASHBOARD_STATUS, GuestKind, MAIN_WINDOW, MENU_QUIT, NOTICE_ACTION_FAILURE,
-    NOTICE_SIGN_IN_BUTTON, PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
+    APP_BUNDLE_ID, Ctx, GuestKind, MAIN_WINDOW, MENU_QUIT, NOTICE_ACTION_FAILURE,
+    NOTICE_SIGN_IN_BUTTON, OVERVIEW_STATUS, PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT,
+    Scenario, Start,
 };
 use crate::ui::{self, Node, Ui};
 
@@ -110,7 +111,7 @@ fn ask_for_sign_ins(ctx: &mut Ctx, profiles: &[Profile]) -> Result<(), Failure> 
             NOTICE_SIGN_IN_BUTTON,
             Some(&row(id)),
             STATUS_TIMEOUT,
-            &format!("the Dashboard to offer the sign-in of `{id}`"),
+            &format!("the Overview to offer the sign-in of `{id}`"),
             Node::is_enabled,
         )?;
     }
@@ -360,7 +361,7 @@ fn accept_and_come_back(ctx: &mut Ctx, profile: &str, shot: &str) -> Result<(), 
         Duration::from_secs(25),
         &format!("the notice of `{profile}` to go"),
         || {
-            ctx.app().exists(DASHBOARD_STATUS, Some(MAIN_WINDOW))
+            ctx.app().exists(OVERVIEW_STATUS, Some(MAIN_WINDOW))
                 && ctx.app().lacks(&row(profile), Some(MAIN_WINDOW))
         },
     )?;

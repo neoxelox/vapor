@@ -25,22 +25,41 @@ public enum AccessibilityID {
   }
 
   public enum Sidebar {
-    public static let dashboard = "sidebar.dashboard"
+    public static let overview = "sidebar.overview"
     public static let decisions = "sidebar.decisions"
     public static let diagnostics = "sidebar.diagnostics"
+    public static let profileSwitcher = "sidebar.profile-switcher"
+
+    /// The item of one profile in the menu of the switcher.
+    public static func profile(_ id: String) -> String { "sidebar.profile.\(id)" }
   }
 
-  public enum Dashboard {
-    public static let status = "dashboard.status"
-    public static let statusDetail = "dashboard.status-detail"
-    public static let syncDetail = "dashboard.sync-detail"
-    public static let syncNow = "dashboard.sync-now"
-    public static let scanWaiting = "dashboard.scan-waiting"
-    public static let otherVolume = "dashboard.other-volume"
-    public static let stillWritten = "dashboard.still-written"
-    public static let autoLaunch = "dashboard.auto-launch"
-    public static let runtimeDirectory = "dashboard.runtime-directory"
-    public static let configurationIssue = "dashboard.configuration-issue"
+  public enum Overview {
+    public static let status = "overview.status"
+    public static let statusDetail = "overview.status-detail"
+    public static let syncDetail = "overview.sync-detail"
+    public static let syncNow = "overview.sync-now"
+    public static let scanWaiting = "overview.scan-waiting"
+    public static let otherVolume = "overview.other-volume"
+    public static let stillWritten = "overview.still-written"
+    public static let autoLaunch = "overview.auto-launch"
+    public static let runtimeDirectory = "overview.runtime-directory"
+    public static let configurationIssue = "overview.configuration-issue"
+    public static let noProfile = "overview.no-profile"
+
+    // Each part of the row of a profile carries the id of its profile.
+    public static func profile(_ id: String) -> String { "overview.profile.\(id)" }
+    public static func profileName(_ id: String) -> String { "overview.profile-name.\(id)" }
+    public static func profileProvider(_ id: String) -> String { "overview.profile-provider.\(id)" }
+    public static func profileLocalFolder(_ id: String) -> String {
+      "overview.profile-local-folder.\(id)"
+    }
+    public static func profileCloudFolder(_ id: String) -> String {
+      "overview.profile-cloud-folder.\(id)"
+    }
+    public static func profileState(_ id: String) -> String { "overview.profile-state.\(id)" }
+    public static func profileReason(_ id: String) -> String { "overview.profile-reason.\(id)" }
+    public static func profilePause(_ id: String) -> String { "overview.profile-pause.\(id)" }
   }
 
   public enum Diagnostics {
@@ -65,7 +84,7 @@ public enum AccessibilityID {
     public static let stopNow = "settings.stop-now"
   }
 
-  /// Notices that the Dashboard, Diagnostics, and Settings share.
+  /// Notices that the Overview, Diagnostics, and Settings share.
   public enum Notice {
     public static let restartRequired = "notice.restart-required"
     public static let restart = "notice.restart"

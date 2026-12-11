@@ -88,7 +88,7 @@ extension AppShellViewModel {
     case .status:
       openMainWindow(
         onProfile: state.profilesDiffer ? state.worstProfile?.id : nil,
-        pane: AccessibilityID.Sidebar.dashboard)
+        pane: AccessibilityID.Sidebar.overview)
     case .stateAction:
       state.stateAction.map(act)
     case .pause:
@@ -111,15 +111,11 @@ extension AppShellViewModel {
   private func act(on action: StateAction) {
     switch action {
     case .showQuestion:
-      // A build with no pane for the questions says in the state what
-      // the question is about.
-      let questions = AccessibilityID.Sidebar.decisions
       openMainWindow(
-        onProfile: state.worstProfile?.id,
-        pane: panes.contains(questions) ? questions : AccessibilityID.Sidebar.dashboard)
+        onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.decisions)
     case .signIn:
       openMainWindow(
-        onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.dashboard)
+        onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.overview)
     case .acknowledgeCrashLoop:
       acknowledgeCrashLoopPause()
     case .start:

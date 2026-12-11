@@ -26,22 +26,26 @@ extension AppShellViewModel {
   }
 
   public func handleMainWindowClosed() {
+    isMainWindowOpen = false
     lifecycleCoordinator?.handleMainWindowClosed()
   }
 
   /// Opens the main window, or brings the open one to the front. The one
   /// way to it, for the menu and for everything else that leads there.
-  /// `profile` is the profile to look at, when the caller has one.
-  /// `pane` is the sidebar item to show, by its accessibility
-  /// identifier. With none, or with one that this build does not have,
-  /// the window stays on its pane.
+  /// `profile` is the profile to look at, when the caller has one. With
+  /// none, a window that opens follows the rule of `ProfileSelection`,
+  /// and an open one stays on its profile. `pane` is the sidebar item to
+  /// show, by its accessibility identifier. With none the window stays on
+  /// its pane. One that this build does not have gives the first pane,
+  /// the Overview, which says the most about every profile.
   public func openMainWindow(onProfile profile: SyncProfile.ID? = nil, pane: String? = nil) {
-    if let profile {
-      selectedProfileID = profile
+    if profile != nil || !isMainWindowOpen {
+      profileSelection.open(on: profile, states: state.profiles)
     }
-    if let pane, panes.contains(pane) {
-      selectedPane = pane
+    if let pane {
+      selectedPane = panes.contains(pane) ? pane : panes.first
     }
+    isMainWindowOpen = true
     lifecycleCoordinator?.handleOpenFromMenuBar()
     presentMainWindow()
   }
