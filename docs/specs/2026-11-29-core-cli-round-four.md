@@ -179,6 +179,32 @@ The coordinator answered the plan of the fix for a suspended profile.
 |---|---|
 | D36 | A new runtime of a profile starts only after the workers of its earlier runtime ended and their records are stored. A worker is a compared deletion, a move of files that do not sync, or another job of the worker pool, such as a hash, a probe, or a step of a transfer (coordinator, 2026-12-07). The drop of the earlier runtime then waits for no step of a job on the tick thread. The rule holds for a profile that the engine suspended after a failure, and for a profile whose runtime ends while the daemon runs, such as a change of its folders or its mode in the file. A thread of its own waits for the workers and stores their records through a connection of its own to the state database, because the runtime that failed can be in any state. While the next try of a suspended profile waits for that thread, the reason in its status says so, with no new field. A store that fails writes a WARNING. The stop of the daemon keeps its one deadline of 4 seconds. No new timeout bounds the wait: a worker whose call never returns holds the profile (coordinator, 2026-12-07). |
 
+The review of the build of D4 for the trash of this device found that
+the trash folder of a volume had no folder for each install. The
+coordinator answered four questions.
+
+| # | Decision |
+|---|---|
+| D25 | The folder of an install in the trash of a volume is named after the `deviceId` of `vapor.json`, as 16 hex digits of a hash of it. It is not a hash of the runtime directory: two Macs of one person have the same runtime directory and the same user id, and a disk that moves between them is the main case of two installs on one volume. The device id is one for each install already, needs no new file, and the CLI reads it with no daemon. The hash keeps a value set by hand from ever being a path. A change of `deviceId` leaves the folders of the old id where they are, and nothing lists or purges them: `vapor config set deviceId` and the configuration document say so. A scope that is stored at first use, and that does not follow a later change, is a BACKLOG idea. A second user of one device cannot make a folder next to the one of the first user, because `.vapor` on the volume is open to its maker only. The discards of the second user are copies to the trash of their runtime directory, with one WARNING for each volume in a run; the mode of the shared folders is a BACKLOG idea (coordinator, 2026-12-07). |
+| D26 | The place is `<volume root>/.vapor/volume-trash/<install>/<profile>`, a folder name that a runtime directory never holds. So the trash of the runtime directory and the trash of a volume never share a folder, also where the runtime directory is `<volume root>/.vapor` (coordinator, 2026-12-07). |
+| D27 | Entries in the old place, `<volume root>/.vapor/trash/<profile>`, are not read any more. Vapor is pre-GA with no users; the CHANGELOG names the folder to remove by hand (coordinator, 2026-12-07). |
+| D28 | The purge and the take read the whole folder of this install on the volume of each local folder of `vapor.json`, with no filter of profile ids. The three commands read the same folders as the purge, so the purge removes nothing that `vapor trash list` does not show. A profile that runs purges its own folder at home and on the volume of its local folder; its folder on a volume that the local folder left is purged as the one of a profile with no runtime, while another local folder of `vapor.json` is on that volume. The trash on a volume that no local folder of `vapor.json` is on (the profile left `vapor.json`, or its local folder moved to another disk) is not reached and stays past the retention; the configuration document says so. A record of each volume trash folder that an install made is a BACKLOG idea (coordinator, 2026-12-07). |
+
+### Round 9, 2026-12-07
+
+The review of the three commands for the trash of a cloud folder on a
+disk found that two devices, or two profiles of one device, on one
+cloud folder act on the file of a comparison of the other: the purge,
+a take of room, an empty, and a restore. Each one kept the files of
+its own records only. The coordinator answered.
+
+| # | Decision |
+|---|---|
+| D39 | A compared deletion in a cloud folder on a disk takes its object into the comparing area, `.vapor/cloud-trash/comparing/<install>/<profile>/`, with the `<install>` and the `<profile>` of the trash folder of an install on another volume (D25, D26). No reader of the trash reads that area: the list, a restore, an empty, the purge, and a take. At the first poll after a start, the owner ends everything in its own folder. With a record, the record decides. With no record (the database was set aside, the profile was made again), the object goes back to its path with no replace, and next to it, by the rule of a restore, where the path is taken. Keeping data wins. An install makes entries, and looks for the ones that a stop left, only in its own folder there, and the scan of it runs on a worker. A record ends its entry in the folder of any install of its profile, because it comes from the state database of that profile and the device id can change between two runs. Every rename refuses a taken name. The cost is one more rename for each compared deletion (coordinator, 2026-12-07). D39 replaces the days in use of the build of D4: no reader of the trash reads a record now. |
+| D40 | The format of the record and the schema version do not change. A record whose place is in a day of the trash ends at the next poll, and its file stays there, listed and restorable. Every item that has no case left goes, tests included (coordinator, 2026-12-07). |
+| D41 | An install that cannot store a `deviceId` gets a new id for each run, so it has no stable folder in the comparing area. A record still ends its comparison at the next start: the place that it noted decides when it is under the comparing area and names this profile, whatever its install part is. The put-back with no record runs only for a stored id. An object that such an install leaves with no record stays in the comparing area: no device lists or removes it, and a person can move it back by hand (coordinator, 2026-12-07). |
+| D45 | `vapor trash restore` and `vapor trash empty` act directly on the files of the trash of the cloud folder for every profile, also one that the daemon runs. The route through the daemon goes, because the comparing area leaves it no case: the IPC method, the two provider functions, the check that the runtime still holds the profile, and the hold of the runtime lock for the read of the records (coordinator, 2026-12-07). D45 replaces the route that the build of the three commands chose under D4. |
+
 ### Round 10, 2026-12-07
 
 The HTTP transport on a network that inspects TLS, and a proxy that a
@@ -433,11 +459,17 @@ D22 is built as the coordinator approved it on 2026-12-05.
   of the room that the take was for, as under a local snapshot that
   keeps the blocks, the trash of that volume gives no room for 24
   hours. A take and a purge pass over an entry that a discard still
-  fills. On a volume, the take and the
-  purge act only in the folders of the profile ids that `vapor.json`
-  names, because the trash folder of a volume has no scope for each
-  install yet. A count of the trash holds for 5 minutes while
-  downloads wait.
+  fills. A count of the trash holds for 5 minutes while downloads
+  wait. On a volume, the take and the purge first acted only in the
+  folders of the profile ids that `vapor.json` names; D25 to D28
+  replace that.
+  Built 2026-12-07 for the folder of each install (D25 to D28). Choices
+  of the build: an install with no `deviceId` keeps no location on
+  another volume, and a discard there is a copy to the trash of the
+  runtime directory. `vapor trash` reads the device id from
+  `vapor.json`. A copy to the trash of another volume takes a link as a
+  link, removes only what it read, and says what stays. The work then
+  waits with no attempt spent.
   Built 2026-12-06 for the trash of a cloud folder on a disk. Choices
   of the build, not rulings of the owner: "fits" is the payload alone,
   the bar that the upload has to pass. The upload reads the room before
@@ -445,14 +477,15 @@ D22 is built as the coordinator approved it on 2026-12-05.
   day that holds the file of a deletion whose comparison did not end
   stays and counts for nothing; no take removes part of a day. A take
   and a compared deletion share one lock, so a take never removes a
-  file whose place is not in its record yet. When the other days do not
+  file whose place is not in its record yet. [The day in use and the
+  shared lock are replaced by D39.] When the other days do not
   make the file fit, nothing goes, and the upload fails as a full cloud
   before it writes. A file whose size cannot be read gets no check. The
   same 24-hour pause holds. The purge of that trash runs with the purge
   of the local trash: through the provider for a profile with a
   runtime, and from the records in its state database for a disk
   profile with no runtime, only in the cloud root that the profile
-  adopted. After the review of the pull request: the uploads of a
+  adopted. [The purge reads no record since D39.] After the review of the pull request: the uploads of a
   profile hold claims on their room, as the downloads do; an upload
   makes the checks that read no content before it takes, and compares
   the hash of a target after it, since a differing hash still sends
@@ -472,7 +505,8 @@ D22 is built as the coordinator approved it on 2026-12-05.
   With no daemon, or for a profile that no runtime holds, the CLI acts
   with the records that the profile stored. A daemon that does not know
   the method is an error that says to restart it, and a daemon that
-  does not answer is an error, never the direct path. `empty` asks once
+  does not answer is an error, never the direct path. [These four
+  sentences are replaced by D45.] `empty` asks once
   for each place, this device first; `--yes` takes every place. An id
   that more than one profile holds needs `--profile`. A day of the
   trash of a cloud folder that holds a disk mounted in it stays: it
@@ -619,6 +653,33 @@ change any of them:
   with the other devices of the user (coordinator, 2026-12-07).
 - The retry policy and its backoff do not change, also for an answer
   of a daily limit (coordinator, 2026-12-07).
+
+D39 to D41 and D45 are built as the coordinator approved them on
+2026-12-07. Built 2026-12-07. Choices of the build, not rulings of the
+owner:
+
+- A provider names its entries with a token that is random for each
+  run, and the daemon keeps the tokens of the providers that live. A
+  sweep takes no entry of a live provider: a runtime of the profile
+  that still ends can still run its deletion. Such an entry goes back
+  at a later start.
+- The sweep runs once in the life of a provider, in the changes poll,
+  after the records of that poll. A folder whose name is a folder at
+  the path goes into it, by the same rule for what it holds. The
+  sweep removes the op-ids of what it put back, so the object syncs as
+  a file that is new in the cloud.
+- The empty folders of an entry go up to the cloud folder, so a
+  deletion with the trash off leaves no folder. A take that finds its
+  folder gone makes it again.
+- A path in the comparing area is longer than one in a day of the
+  trash, by about 36 bytes and the length of the profile id. A path
+  that is too long for the OS keeps the deletion waiting, and
+  `vapor status` shows it as blocked with that reason (coordinator,
+  2026-12-10: no other handling; the documents give the limit).
+- A take and the purge of a day hold one lock. A restore and an empty
+  of the CLI hold none: a take that counted a day before a restore
+  moved a file out of it gives less room than it counted, and the
+  upload waits as it does on a full volume.
 
 ## Verification
 

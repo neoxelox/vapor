@@ -515,6 +515,15 @@ pub(crate) enum LocalWorkError {
     /// The folder at the local root is not the one that the profile
     /// adopted: nothing moved, and the work waits for the root.
     NotTheAdoptedRoot,
+    /// What it removes changed since the planner judged it, or a part
+    /// of what it moves by a copy (all of it, or a link or a name that
+    /// the trash cannot make) came, changed, or stays at its path: the
+    /// work waits with no attempt spent for it to stay the same, and is
+    /// then planned again.
+    ChangedWhileCopied(String),
+    /// What it moves by a copy holds more entries than one copy reads:
+    /// a part moved, and the rest goes when the work is planned again.
+    MovedInPart,
     /// Any other failure.
     Failed(String),
 }

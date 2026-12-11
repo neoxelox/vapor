@@ -36,11 +36,10 @@ pub mod transport;
 pub use client::{Client, ClientError};
 pub use framing::{FrameError, read_frame, write_frame};
 pub use protocol::{
-    AckResponse, BandwidthCeiling, BlockedFile, Ceiling, CloudTrashRequest, CloudTrashResponse,
-    DiagnosticsResponse, ErrorBody, Hello, HelloAck, IncompatibleVersion, Method, MirrorCounts,
-    ProfileStatus, ReconcileStatus, Request, RequestCount, ResourcesStatus, Response, ResponseBody,
-    SmallLanes, StateReason, StatusResponse, TimelineEntry, TimelineResponse, WorkItem, WriterWait,
-    daemon_supported_versions,
+    AckResponse, BandwidthCeiling, BlockedFile, Ceiling, DiagnosticsResponse, ErrorBody, Hello,
+    HelloAck, IncompatibleVersion, Method, MirrorCounts, ProfileStatus, ReconcileStatus, Request,
+    RequestCount, ResourcesStatus, Response, ResponseBody, SmallLanes, StateReason, StatusResponse,
+    TimelineEntry, TimelineResponse, WorkItem, WriterWait, daemon_supported_versions,
 };
 pub use server::{ServeError, Service, serve_connection};
 pub use transport::{ListenerHandle, TransportError};

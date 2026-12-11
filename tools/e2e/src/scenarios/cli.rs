@@ -169,7 +169,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S172",
             name: "trash-commands-reach-the-cloud-trash",
-            proves: "vapor trash lists what a deletion put in the trash of a cloud folder on a disk next to the trash of this device, each with its place; restore puts a file of the cloud trash back through the running daemon and with no daemon, and the file comes down again; empty --yes removes both places and counts each",
+            proves: "vapor trash lists what a deletion put in the trash of a cloud folder on a disk next to the trash of this device, each with its place; restore puts a file of the cloud trash back while the daemon runs the profile and with no daemon, and the file comes down again; empty --yes removes both places and counts each",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: trash_commands_reach_the_cloud_trash,
@@ -1864,6 +1864,14 @@ fn trash_commands_reach_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.settle(CONVERGE_TIMEOUT)?;
 
+    // Whether the daemon runs the profile, and has not suspended it.
+    let runs_the_profile = || {
+        cli.status().is_some_and(|status| {
+            status.profiles.iter().any(|profile| {
+                !profile.suspended && profile.run.state == constants::run_state::RUNNING
+            })
+        })
+    };
     // The id of the entry of `name` in the trash at `location`.
     let entry_of = |location: &str, name: &str| -> Option<String> {
         let listed = cli.json(&["trash", "list", "--json"]).ok()?;
@@ -1909,7 +1917,8 @@ fn trash_commands_reach_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {
         cli.ok(&["trash", "list", "--json"])?
     );
 
-    // Through the daemon that runs the profile.
+    // While the daemon runs the profile: the command acts on the trash
+    // of the cloud folder itself, and the daemon syncs what came back.
     let a = entry_of("cloud", "a.txt").ok_or_else(|| Failure::new("a.txt left the trash"))?;
     let restored = cli.json(&["trash", "restore", &a, "--json"])?;
     ensure!(
@@ -1929,14 +1938,11 @@ fn trash_commands_reach_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {
         CONVERGE_TIMEOUT,
     )?;
     ensure!(
-        logs::contains(
-            &home.daemon_log(),
-            "Restored a file of the trash of the cloud folder"
-        ),
-        "the daemon must restore the file of a profile that it runs"
+        runs_the_profile(),
+        "the daemon must run the profile while the command restores a file of its cloud trash"
     );
 
-    // With no daemon, the command acts on the stored records.
+    // With no daemon, the command acts the same way.
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.stop_daemon(first)?;
     let b = entry_of("cloud", "b.txt").ok_or_else(|| Failure::new("b.txt left the trash"))?;
@@ -1971,8 +1977,8 @@ fn trash_commands_reach_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {
         "empty must remove one file in each place: {emptied}"
     );
     ensure!(
-        logs::contains(&home.daemon_log(), "Emptied the trash of the cloud folder"),
-        "the daemon must empty the trash of the cloud folder of a profile that it runs"
+        runs_the_profile(),
+        "the daemon must run the profile while the command empties its cloud trash"
     );
     ensure!(
         count("cloud")? == 0 && count("device")? == 0,

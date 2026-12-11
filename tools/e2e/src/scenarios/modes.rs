@@ -256,7 +256,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S49",
             name: "trash-on-the-sync-root-volume",
-            proves: "a sync root that is a whole volume of its own gets its trash at <volume>/.vapor/trash/: a cloud deletion is a rename on that volume (same inode, no copy onto the runtime directory's volume), vapor trash list shows it, restore puts it back, and the .vapor directory inside the root never syncs",
+            proves: "a sync root that is a whole volume of its own gets its trash in the folder of this install at <volume>/.vapor/volume-trash/<install>/: a cloud deletion is a rename on that volume (same inode, no copy onto the runtime directory's volume), vapor trash list shows it, restore puts it back, and the .vapor directory inside the root never syncs",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: trash_on_the_sync_root_volume,
@@ -2226,12 +2226,23 @@ fn trash_on_the_sync_root_volume(ctx: &mut Ctx) -> Result<(), Failure> {
     let entries = listed["entries"].as_array().cloned().unwrap_or_default();
     ensure!(entries.len() == 1, "expected one trash entry, got {listed}");
     let id = entries[0]["id"].as_str().unwrap_or_default().to_string();
-    let volume_trash = image.mount_point.join(".vapor/trash/default");
+    let volume_trash = home
+        .volume_trash(&image.mount_point)
+        .ok_or_else(|| Failure::new("vapor.json holds no device id"))?
+        .join(vapor_shared::constants::profile::DEFAULT_PROFILE_ID);
     let payload = volume_trash.join(&id).join("keep.txt");
     ensure!(
         payload.is_file(),
-        "the entry must live on the sync root's volume at {}",
+        "the entry must live in the folder of this install on the sync root's volume at {}",
         payload.display()
+    );
+    ensure!(
+        !image
+            .mount_point
+            .join(vapor_shared::constants::runtime::VAPOR_DIRECTORY_NAME)
+            .join(vapor_shared::constants::runtime::TRASH_DIRECTORY_NAME)
+            .exists(),
+        "nothing goes to the trash folder that the volume had before installs had a folder each"
     );
     ensure!(
         crate::scenarios::structure::inode_of(&payload)? == inode_before,

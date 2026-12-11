@@ -85,40 +85,19 @@ pub fn recorded_identity(
     Ok(state_db.state(side.state_key())?.map(|entry| entry.value))
 }
 
-/// What the state database of a profile says about the trash of its
-/// cloud folder, for a caller that does not run the profile.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredCloudRoot {
-    /// The identity of the cloud root that the profile adopted; empty
-    /// for a root known by its place alone.
-    pub identity: String,
-    /// The follow-up records that the profile stored. They name the
-    /// files of the deletions whose comparison did not end.
-    pub follow_ups: Vec<String>,
-}
-
-/// Reads [`StoredCloudRoot`] from the state database at `database`.
-/// `None` with no database (the profile never ran, so it put nothing
-/// in a trash), with no adopted cloud root, and with a database that
-/// cannot be read: each of them says nothing about a trash, and the
-/// caller leaves it whole. The database is not made and not set
-/// aside.
-pub fn stored_cloud_root(database: &Path) -> Option<StoredCloudRoot> {
+/// The identity of the cloud root that the profile of the state
+/// database at `database` adopted, for a caller that does not run the
+/// profile; empty for a root known by its place alone. `None` with no
+/// database (the profile never ran, so it put nothing in a trash), with
+/// no adopted cloud root, and with a database that cannot be read: each
+/// of them says nothing about a trash, and the caller leaves it whole.
+/// The database is not made and not set aside.
+pub fn stored_cloud_identity(database: &Path) -> Option<String> {
     if !database.is_file() {
         return None;
     }
     let state_db = DurableStateDb::open(database).ok()?;
-    let identity = recorded_identity(&state_db, RootSide::Cloud).ok()??;
-    let follow_ups = state_db
-        .states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)
-        .ok()?
-        .into_iter()
-        .map(|entry| entry.value)
-        .collect();
-    Some(StoredCloudRoot {
-        identity,
-        follow_ups,
-    })
+    recorded_identity(&state_db, RootSide::Cloud).ok()?
 }
 
 pub fn record_identity(

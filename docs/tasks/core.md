@@ -27,19 +27,6 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
-- [ ] E-152 Two devices, or two profiles of one device, that sync one
-      cloud folder on a disk can make a deletion final that was not
-      compared. The purge, the take of room, and `vapor trash` of one
-      act on a file of the trash of the cloud folder
-      (`.vapor/cloud-trash`) whose comparison on the other did not end.
-      A version that another writer put at the path just before the
-      deletion then does not come back. Each profile keeps the files of
-      its own deletions only. Four triggers reach such a file:
-      `retentionDays: 0`, where the purge after a UTC midnight removes
-      the day before; a take that needs the day of today; `vapor trash
-      empty`; and `vapor trash restore`, which moves the file out of
-      the trash before the other compared it. A fix needs a lock in the
-      trash of the cloud folder that every device sees.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one
@@ -165,22 +152,6 @@ a task costs a user.
       record, and let the device of the later folder take the first
       one as its root when its own folder is empty. Read from the
       code; no run showed it.
-- [ ] E-146 Give the trash folder of a volume a scope for each
-      install. The trash of a local folder on another volume is
-      `<volume>/.vapor/trash/<profile id>`, so two installs (two users
-      of the device, a dev checkout and the real install) with the
-      same profile id share one folder: `vapor trash list`, restore,
-      the purge, and the take of the oldest days for a download that
-      finds no room mix their entries. Until then the purge and the
-      take act only in the folders of the profile ids that the
-      `vapor.json` of this install holds, so a profile that left
-      `vapor.json` keeps its trash on another volume past the
-      retention. The trash folder of the runtime directory is read
-      whole, so where the runtime directory is `<volume>/.vapor` (on
-      Linux, a home folder that is a mount of its own), the purge and
-      the take of this install reach the folders of another install
-      with a local folder on that volume. Found by the review of the
-      pull request, 2026-12-06.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
@@ -759,6 +730,15 @@ is not counted as open work (`README.md`).
       leaves the name empty. Found by the review of the pull request
       that keeps a name from being empty while both versions are
       kept, 2026-12-06.
+- [ ] E-151 Keep a record of each trash folder that this install
+      made on another volume, so the purge and `vapor trash` reach it
+      after its profile left `vapor.json`. Today they find the trash
+      folder of a volume through the local folders of the profiles,
+      so a profile that left `vapor.json`, on a volume that no other
+      profile uses, keeps its entries there past the retention until
+      the user removes the folder by hand. The idea: one small file
+      under `state/` for each such folder. Idea from the scope of the
+      trash folder of a volume for each install, 2026-12-07.
 - [ ] E-153 A folder that the cloud removed can stay on this device
       with one file of Vapor in it. On a volume with no extended
       attributes, a download keeps the tag of a file in a side file
@@ -826,3 +806,21 @@ is not counted as open work (`README.md`).
       of a folder already waits for an answered read. Found by the
       review of the pull request that keeps renames as moves after
       edits and behind slow uploads, 2026-12-07.
+- [ ] E-162 Keep the name of this install's trash folders on another
+      disk in a file under `state/`, made from the `deviceId` at the
+      first use, so that a later change of `deviceId` does not leave
+      the folders behind. Today the name follows `deviceId`: after a
+      change, the trash of the old id on another disk and its
+      comparing area in a cloud folder on a disk stay, and nothing
+      lists or purges them. `vapor config set deviceId` says so. Found
+      by the review of the pull request that gives each install its
+      own trash folder on another disk, 2026-12-07.
+- [ ] E-163 Let two users of one device each keep a trash folder on
+      one disk. `<volume root>/.vapor` and `volume-trash` are made for
+      their maker only, so the second user gets no folder there, and
+      what Vapor removes for that user is copied to the trash of the
+      runtime directory. The idea: give the two shared folders a mode
+      that lets each user make a folder and keeps it closed to the
+      others, as a temporary directory does. Found by the review of
+      the pull request that gives each install its own trash folder on
+      another disk, 2026-12-07.

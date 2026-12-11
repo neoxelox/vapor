@@ -1,26 +1,28 @@
 //! The end of a compared deletion in a cloud folder on a disk.
 //!
-//! A compared deletion moves its file into the trash of the cloud
-//! folder, compares what went with what the engine saw, and puts a
-//! file that is not the one compared back. A put-back that fails, or a
-//! stop in between, leaves the file in the trash, where no listing
-//! shows it. So the deletion leaves a record before the move
-//! ([`crate::deletion_checks`]), and a changes poll ends the
-//! comparison of each record that is left. An object that no listing
-//! shows, which the user said goes, leaves the same kind of record,
-//! compared with what the question named.
+//! A compared deletion moves its file into an entry of its own in the
+//! comparing area of the trash of the cloud folder
+//! ([`super::comparing`]), compares what went with what the engine saw,
+//! and puts a file that is not the one compared back. A put-back that
+//! fails, or a stop in between, leaves the file in the comparing area,
+//! where no listing and no reader of the trash shows it. So the deletion
+//! leaves a record before the move ([`crate::deletion_checks`]), and a
+//! changes poll ends the comparison of each record that is left. An
+//! object that no listing shows, which the user said goes, leaves the
+//! same kind of record, compared with what the question named. The
+//! first poll of a run puts back each entry of an earlier run that no
+//! record names.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FilesystemProvider, cloud_trash_root, hex_of, holds_what_was_seen, marker_identity,
-    remove_empty_trash_folders, unlisted_object,
+    FilesystemProvider, cloud_trash_day, hex_of, holds_what_was_seen, marker_identity,
+    unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath};
@@ -285,25 +287,6 @@ impl FilesystemProvider {
         Ok(DeleteOutcome::NotAsSeen)
     }
 
-    /// The day folders of the trash of the cloud folder `root` that
-    /// hold a file whose comparison did not end. A purge of the trash
-    /// keeps them until it ends: the file can be a version that goes
-    /// back.
-    pub(super) fn trash_days_in_use(&self, root: &Path) -> BTreeSet<String> {
-        days_of(root, &self.trash_places_in_use(root))
-    }
-
-    /// The files in the trash of the cloud folder `root` whose
-    /// comparison did not end.
-    pub(super) fn trash_places_in_use(&self, root: &Path) -> BTreeSet<PathBuf> {
-        let checks = deletion_checks::lock(&self.deletions);
-        checks
-            .records()
-            .filter(|record| self.is_of_the_root(record, root))
-            .filter_map(|record| place_of(root, record))
-            .collect()
-    }
-
     /// Ends the comparison of each deletion whose end was lost, up to
     /// the budget of one poll, in the cloud root `root` that the poll
     /// read. A changes poll calls it, on a worker.
@@ -311,6 +294,96 @@ impl FilesystemProvider {
         deletion_checks::settle(&self.deletions, |record| {
             self.end_a_lost_comparison(record, root)
         });
+    }
+
+    /// Puts back each entry that an earlier run of this install and
+    /// profile left in its folder of the comparing area of `root`, and
+    /// that no open record names: a stop came between the move and the
+    /// end of its deletion, and nothing tells what was compared. An
+    /// entry of a provider that still lives in this process stays. Keeping
+    /// the object wins. It goes back to its path and replaces nothing;
+    /// where the path is taken, it lands next to it, as a restore names
+    /// it. It comes back with no op-id, as a file that is new in the
+    /// cloud. The first changes poll of the provider calls it, on a
+    /// worker, while the provider holds the root it took; the folders of
+    /// other installs and other profiles are never read.
+    pub(super) fn sweep_comparing(&self, root: &Path) {
+        if !self.holds_the_root_it_took(root) || !self.comparing.sweep_is_due() {
+            return;
+        }
+        let entries = match self.comparing.entries_of_earlier_runs(root) {
+            Ok(entries) => entries,
+            Err(error) => {
+                crate::logging::warning(
+                    "Could not read the comparing area of the cloud trash; what a stop left there waits for the next start",
+                    &[
+                        ("folder", self.comparing.folder(root).display().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+                return;
+            }
+        };
+        let day = cloud_trash_day(SystemTime::now());
+        for entry in entries {
+            if self.an_open_record_names(root, &entry) {
+                continue;
+            }
+            let mut moved = Vec::new();
+            let result = super::comparing::put_back_into(&entry, root, &day, &mut moved)
+                .and_then(|()| fs::remove_dir(&entry))
+                .map(|()| self.comparing.remove_empty_folders(root, &entry));
+            for path in &moved {
+                self.remove_tags_under(path);
+                crate::logging::info(
+                    "Put back a cloud object that a deletion took out to compare: a stop ended the deletion, and no record of it is left",
+                    &[("path", path.display().to_string())],
+                );
+            }
+            if let Err(error) = result {
+                crate::logging::warning(
+                    "Could not put back a cloud object that a stopped deletion left in the comparing area of the cloud trash; the next start tries again",
+                    &[
+                        ("entry", entry.display().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Whether an open record of a deletion in `root` has its object in
+    /// `entry`. A record that did not note its place names no entry: its
+    /// object goes back with the sweep.
+    fn an_open_record_names(&self, root: &Path, entry: &Path) -> bool {
+        let checks = deletion_checks::lock(&self.deletions);
+        checks
+            .records()
+            .filter(|record| self.is_of_the_root(record, root))
+            .filter_map(|record| record.place())
+            .filter_map(|place| self.comparing.entry_of(root, &root.join(place)))
+            .any(|(named, _)| named == entry)
+    }
+
+    /// Removes the op-id of each file at or under `path`. A link is not
+    /// followed.
+    fn remove_tags_under(&self, path: &Path) {
+        let mut paths = vec![path.to_path_buf()];
+        while let Some(current) = paths.pop() {
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.is_dir() => paths.extend(
+                    fs::read_dir(&current)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|child| child.path()),
+                ),
+                Ok(metadata) if metadata.is_file() => {
+                    let _ = self.tags.remove(&current);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Whether the deletion of `record` was in the cloud folder at
@@ -348,14 +421,18 @@ impl FilesystemProvider {
             return Ok(());
         }
         let Some(place) = &taken_out.place else {
+            log_left_to_the_sweep(&taken_out.path);
+            return Ok(());
+        };
+        let taken = root.join(place);
+        let Some((_, relative)) = self.comparing.entry_of(root, &taken) else {
             deletion_checks::log_left_in_the_trash(
                 &taken_out.path,
-                "the daemon stopped before it noted where in the trash the file went",
+                "its file is not in the comparing area of this profile",
             );
             return Ok(());
         };
         let failed = |error: io::Error| lost_end_error(root, &taken_out.path, &error);
-        let taken = root.join(place);
         match fs::symlink_metadata(&taken) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if !holds_the_trash_of_the_deletion(root, taken_out.root_id.as_deref())? {
@@ -365,7 +442,7 @@ impl FilesystemProvider {
                         taken_out.path
                     )));
                 }
-                deletion_checks::log_gone_for_good(&taken_out.path);
+                log_gone_from_its_entry(root, &taken_out.path);
                 return Ok(());
             }
             Err(error) => return Err(failed(error)),
@@ -375,22 +452,14 @@ impl FilesystemProvider {
             ProviderError::permanent(format!("{} is no sync path: {error}", taken_out.path))
         })?;
         if holds_what_was_seen(&taken, &taken_out.seen(&path)) {
-            if !taken_out.keep {
-                match fs::remove_file(&taken) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        return Err(failed(error));
-                    }
-                    _ => remove_empty_trash_folders(root, &taken),
-                }
-            }
-            return Ok(());
+            return self
+                .end_as_seen(root, &taken, &relative, taken_out.keep)
+                .map_err(failed);
         }
         let resolved = self.resolve_under(&path, root)?;
         self.put_back(&taken, &resolved, When::AfterALostEnd)
             .map_err(failed)?;
-        if !taken_out.keep {
-            remove_empty_trash_folders(root, &taken);
-        }
+        self.comparing.remove_empty_folders(root, &taken);
         Ok(())
     }
 
@@ -411,14 +480,19 @@ impl FilesystemProvider {
             return Ok(());
         }
         let Some(place) = &taken.place else {
-            deletion_checks::log_left_in_the_trash(
-                &taken.path,
-                "the daemon stopped before it noted where in the trash the object went",
-            );
+            log_left_to_the_sweep(&taken.path);
             return Ok(());
         };
+        let holder = root.join(place);
+        if self.comparing.entry_of(root, &holder).is_none() {
+            deletion_checks::log_left_in_the_trash(
+                &taken.path,
+                "its object is not in the comparing area of this profile",
+            );
+            return Ok(());
+        }
         let failed = |error: io::Error| lost_end_error(root, &taken.path, &error);
-        let in_the_trash = match named_in(&root.join(place), &taken.name) {
+        let in_the_trash = match named_in(&holder, &taken.name) {
             Ok(Some(in_the_trash)) => in_the_trash,
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
             _ => {
@@ -429,7 +503,7 @@ impl FilesystemProvider {
                         taken.path
                     )));
                 }
-                deletion_checks::log_gone_for_good(&taken.path);
+                log_gone_from_its_entry(root, &taken.path);
                 return Ok(());
             }
         };
@@ -440,15 +514,12 @@ impl FilesystemProvider {
             && now.size == taken.size
             && now.modified_at_ms == taken.modified_at_ms
         {
-            if !taken.keep {
-                match vapor_platform::fs_ops::remove_on_one_volume(&in_the_trash) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        return Err(failed(error));
-                    }
-                    _ => remove_empty_trash_folders(root, &in_the_trash),
-                }
-            }
-            return Ok(());
+            let Some((_, relative)) = self.comparing.entry_of(root, &in_the_trash) else {
+                return Ok(());
+            };
+            return self
+                .end_as_seen(root, &in_the_trash, &relative, taken.keep)
+                .map_err(failed);
         }
         let folder = RemotePath::new(&taken.folder).map_err(|error| {
             ProviderError::permanent(format!("{} is no sync path: {error}", taken.folder))
@@ -456,11 +527,33 @@ impl FilesystemProvider {
         let resolved = self.resolve_under(&folder, root)?.join(name);
         self.put_back(&in_the_trash, &resolved, When::AfterALostEnd)
             .map_err(failed)?;
-        if !taken.keep {
-            remove_empty_trash_folders(root, &in_the_trash);
-        }
+        self.comparing.remove_empty_folders(root, &in_the_trash);
         Ok(())
     }
+}
+
+/// The one line for a record that did not note where its object went:
+/// a stop came between the move and the note. The object is in an entry
+/// that no record names, and the first poll of the run puts it back.
+fn log_left_to_the_sweep(path: &str) {
+    crate::logging::info(
+        "Ended the comparison of a deletion that stopped before it noted where its object went; the object goes back to its path with what the stop left in the comparing area",
+        &[("path", path.to_string())],
+    );
+}
+
+/// The one line for a record whose object is not in its entry of the
+/// comparing area any more, and whether its path in the cloud folder
+/// `root` holds an object now: an earlier sweep can have put it back.
+fn log_gone_from_its_entry(root: &Path, path: &str) {
+    let path_holds_an_object = fs::symlink_metadata(root.join(path)).is_ok();
+    crate::logging::warning(
+        "The object that a stopped deletion took out is not in its entry of the comparing area any more: if its path holds no object and it was not the version that the deletion compared, that version is lost",
+        &[
+            ("path", path.to_string()),
+            ("path_holds_an_object", path_holds_an_object.to_string()),
+        ],
+    );
 }
 
 /// The entry of the folder `holder` whose name has the bytes of
@@ -511,23 +604,6 @@ fn lost_end_error(root: &Path, path: &str, error: &io::Error) -> ProviderError {
     }
 }
 
-/// [`FilesystemProvider::trash_places_in_use`] for the records that
-/// the engine stored for a profile with no runtime. No provider holds
-/// the root, so `identity` is the one in the root marker of `root` now.
-/// A record of another provider is none of these.
-pub(super) fn trash_places_in_use_of_records(
-    root: &Path,
-    identity: Option<&str>,
-    records: &[String],
-) -> BTreeSet<PathBuf> {
-    records
-        .iter()
-        .filter_map(|text| serde_json::from_str::<DiskDeletion>(text).ok())
-        .filter(|record| is_of_the_root(record, root, identity))
-        .filter_map(|record| place_of(root, &record))
-        .collect()
-}
-
 /// Whether the deletion of `record` was in the cloud folder at
 /// `root`, whose root marker holds `identity`. One folder can have two
 /// spellings when its name got other capitals: when the paths differ,
@@ -537,35 +613,19 @@ fn is_of_the_root(record: &DiskDeletion, root: &Path, identity: Option<&str>) ->
     recorded == root.to_string_lossy() || root_id.is_some_and(|root_id| identity == Some(root_id))
 }
 
-/// Where the file of `record` is in the cloud folder `root`, when the
-/// record has its place.
-fn place_of(root: &Path, record: &DiskDeletion) -> Option<PathBuf> {
-    Some(root.join(record.place()?))
-}
-
-/// The day folders of the trash of the cloud folder `root` that hold
-/// one of `places`.
-pub(super) fn days_of(root: &Path, places: &BTreeSet<PathBuf>) -> BTreeSet<String> {
-    let trash = cloud_trash_root(root);
-    places
-        .iter()
-        .filter_map(
-            |place| match place.strip_prefix(&trash).ok()?.components().next()? {
-                Component::Normal(day) => Some(day.to_string_lossy().into_owned()),
-                _ => None,
-            },
-        )
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::filesystem::ListedCloudTrash;
     use crate::{FollowUpChange, Provider};
 
     struct Cloud {
         _dir: tempfile::TempDir,
         root: PathBuf,
+        /// The identity in the root marker of the cloud folder.
+        identity: String,
         provider: FilesystemProvider,
         keep: bool,
     }
@@ -586,18 +646,38 @@ mod tests {
         let folder = dir.path().join("cloud");
         fs::create_dir_all(&folder).expect("cloud folder");
         // The engine adopts each cloud folder at its first contact.
-        crate::root_marker::adopt(&folder, "device-test", SystemTime::now()).expect("adopt");
+        let identity = crate::root_marker::adopt(&folder, "device-test", SystemTime::now())
+            .expect("adopt")
+            .root_id;
         let provider = provider_on(&folder);
         if keep {
             provider.set_deleted_retention(Some(Duration::from_secs(30 * 86_400)));
         }
         let root = vapor_shared::paths::canonicalize(&folder).expect("root");
+        provider
+            .take_cloud_root(&root.to_string_lossy(), Some(&identity))
+            .expect("taken");
         Cloud {
             _dir: dir,
             root,
+            identity,
             provider,
             keep,
         }
+    }
+
+    /// A new run of the install whose device id is `device_id`, for the
+    /// profile `default` of `cloud`. `vapor.json` holds the id when
+    /// `stored` is set.
+    fn run_of(cloud: &Cloud, device_id: &str, stored: bool) -> FilesystemProvider {
+        let provider = provider_on(&cloud.root).of_install(device_id, stored, "default");
+        if cloud.keep {
+            provider.set_deleted_retention(Some(Duration::from_secs(30 * 86_400)));
+        }
+        provider
+            .take_cloud_root(&cloud.root.to_string_lossy(), Some(&cloud.identity))
+            .expect("taken");
+        provider
     }
 
     fn remote(path: &str) -> RemotePath {
@@ -638,31 +718,34 @@ mod tests {
         held
     }
 
-    /// Takes the file at `path` out to the trash as a compared deletion
-    /// does, and stops before the comparison, as a daemon that stops
-    /// there does. The answer is the record that it left.
+    /// Takes the file at `path` out into the comparing area as a compared
+    /// deletion does, and stops before the comparison, as a daemon that
+    /// stops there does. The answer is the record that it left.
     fn take_out_and_stop(cloud: &Cloud, path: &str, seen: &RemoteEntry) -> String {
-        take_out_on_and_stop(cloud, path, seen, SystemTime::now())
+        take_out_by(&cloud.provider, cloud, path, seen, true)
     }
 
-    /// [`take_out_and_stop`] into the day of the trash of `day`.
-    fn take_out_on_and_stop(
+    /// [`take_out_and_stop`] by `provider`. With `noted` unset the stop
+    /// comes before the record notes where the file went.
+    fn take_out_by(
+        provider: &FilesystemProvider,
         cloud: &Cloud,
         path: &str,
         seen: &RemoteEntry,
-        day: SystemTime,
+        noted: bool,
     ) -> String {
-        let mut check = cloud
-            .provider
+        let mut check = provider
             .open_deletion_check(&cloud.root, &remote(path), seen, cloud.keep)
             .expect("open");
-        let taken = cloud
-            .provider
-            .move_to_trash(&cloud.root, &cloud.root.join(path), day)
+        let taken = provider
+            .comparing
+            .take_in(&cloud.root, &cloud.root.join(path), Path::new(path))
             .expect("taken out");
-        FilesystemProvider::note_the_place(&mut check, &cloud.root, &taken);
+        if noted {
+            FilesystemProvider::note_the_place(&mut check, &cloud.root, &taken);
+        }
         drop(check);
-        let mut records = records_left(&cloud.provider);
+        let mut records = records_left(provider);
         assert_eq!(records.len(), 1, "the deletion leaves one record");
         records.remove(0)
     }
@@ -698,6 +781,81 @@ mod tests {
         let mut found = Vec::new();
         walk(&super::super::cloud_trash_root(&cloud.root), &mut found);
         found
+    }
+
+    /// The files that the comparing area holds, by their content.
+    fn in_the_comparing_area(cloud: &Cloud) -> Vec<Vec<u8>> {
+        fn walk(folder: &Path, found: &mut Vec<Vec<u8>>) {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                if entry.path().is_dir() {
+                    walk(&entry.path(), found);
+                } else {
+                    found.push(fs::read(entry.path()).expect("a file"));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &super::super::cloud_trash_root(&cloud.root)
+                .join(vapor_shared::constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY),
+            &mut found,
+        );
+        found.sort();
+        found
+    }
+
+    /// The files of the comparing area, by their path in the trash.
+    fn in_the_comparing_area_by_id(cloud: &Cloud) -> Vec<String> {
+        let trash = super::super::cloud_trash_root(&cloud.root);
+        let mut folders =
+            vec![trash.join(vapor_shared::constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY)];
+        let mut ids = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                if entry.path().is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    let inside = entry
+                        .path()
+                        .strip_prefix(&trash)
+                        .expect("in the trash")
+                        .to_path_buf();
+                    let names: Vec<String> = inside
+                        .components()
+                        .map(|name| name.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    ids.push(names.join("/"));
+                }
+            }
+        }
+        ids
+    }
+
+    /// The paths that the files listed in the trash had in the cloud
+    /// folder.
+    fn listed_in_the_trash(cloud: &Cloud) -> Vec<String> {
+        let mut paths: Vec<String> = ListedCloudTrash::list(&cloud.root, &cloud.identity)
+            .expect("the trash")
+            .entries()
+            .into_iter()
+            .map(|entry| entry.original_path.as_str().to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// The records that `provider` reported as finished.
+    fn finished(provider: &FilesystemProvider) -> Vec<String> {
+        let mut records: Vec<String> = provider
+            .take_follow_up_changes()
+            .into_iter()
+            .filter_map(|change| match change {
+                FollowUpChange::Finished(record) => Some(record),
+                FollowUpChange::Started(_) => None,
+            })
+            .collect();
+        records.sort();
+        records
     }
 
     fn copies_of(cloud: &Cloud, stem: &str) -> Vec<Vec<u8>> {
@@ -740,10 +898,11 @@ mod tests {
             .expect("open");
         let taken = cloud
             .provider
-            .move_to_trash(
+            .comparing
+            .take_in(
                 &cloud.root,
                 &cloud.root.join(folder).join(name),
-                SystemTime::now(),
+                &Path::new(folder).join(name),
             )
             .expect("taken out");
         FilesystemProvider::note_the_place(&mut check, &cloud.root, &taken);
@@ -751,6 +910,25 @@ mod tests {
         let mut records = records_left(&cloud.provider);
         assert_eq!(records.len(), 1, "the removal leaves one record");
         records.remove(0)
+    }
+
+    /// A path that is too long for the trash stops the deletion at each
+    /// try, and no try leaves a folder behind.
+    #[test]
+    fn a_deletion_with_no_place_in_the_trash_leaves_the_object_and_no_folder() {
+        let cloud = cloud(true);
+        write(&cloud, "a.txt", b"one", 1_000);
+        let too_long = Path::new(&"n".repeat(300)).join("a.txt");
+
+        cloud
+            .provider
+            .comparing
+            .take_in(&cloud.root, &cloud.root.join("a.txt"), &too_long)
+            .expect_err("no folder has a name of 300 bytes");
+
+        assert_eq!(fs::read(cloud.root.join("a.txt")).expect("stays"), b"one");
+        let folder = cloud.provider.comparing.folder(&cloud.root);
+        assert!(!folder.exists(), "an empty entry stays");
     }
 
     #[cfg(unix)]
@@ -938,8 +1116,7 @@ mod tests {
         write(&cloud, "a.txt", b"one", 1_000);
         let look = seen(&cloud, "a.txt");
         write(&cloud, "a.txt", b"two", 2_000);
-        let three_days_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
-        let record = take_out_on_and_stop(&cloud, "a.txt", &look, three_days_ago);
+        let record = take_out_and_stop(&cloud, "a.txt", &look);
         let json: serde_json::Value = serde_json::from_str(&record).expect("a record");
         let root_id = json["deletionCheck"]["rootId"]
             .as_str()
@@ -952,13 +1129,10 @@ mod tests {
         );
 
         let next = provider_on(&cloud.root);
-        next.set_deleted_retention(Some(Duration::from_secs(86_400)));
         assert_eq!(
             next.resume_follow_ups(vec![respelled.clone()]),
             Vec::<String>::new()
         );
-        // The day of the record is past the retention, and stays.
-        assert_eq!(next.purge_trash(SystemTime::now()), 0);
         poll(&next);
 
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"two");
@@ -969,12 +1143,11 @@ mod tests {
     }
 
     #[test]
-    fn a_purge_of_the_trash_keeps_each_file_whose_comparison_did_not_end() {
+    fn a_purge_never_reaches_a_file_whose_comparison_did_not_end() {
         let cloud = cloud(true);
         cloud
             .provider
             .set_deleted_retention(Some(Duration::from_secs(86_400)));
-        let three_days_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
         // More files than one poll ends.
         let names: Vec<String> = (0..=deletion_checks::PER_POLL)
             .map(|number| format!("f{number}.txt"))
@@ -983,13 +1156,16 @@ mod tests {
             write(&cloud, name, b"one", 1_000);
             let look = seen(&cloud, name);
             write(&cloud, name, b"two", 2_000);
-            take_out_on_and_stop(&cloud, name, &look, three_days_ago);
+            take_out_and_stop(&cloud, name, &look);
         }
 
         // The first poll ends all the comparisons but one, whose file
-        // is still in the day.
+        // is still in the comparing area. A purge three days later than
+        // that reaches nothing there.
         poll(&cloud.provider);
-        assert_eq!(cloud.provider.purge_trash(SystemTime::now()), 0);
+        assert_eq!(in_the_comparing_area(&cloud), vec![b"two".to_vec()]);
+        let later = SystemTime::now() + Duration::from_secs(3 * 86_400);
+        assert_eq!(cloud.provider.purge_trash(later), 0);
         poll(&cloud.provider);
 
         for name in &names {
@@ -1084,5 +1260,332 @@ mod tests {
             DeleteOutcome::Removed
         );
         assert_eq!(cloud.provider.take_follow_up_changes(), Vec::new());
+    }
+
+    #[test]
+    fn a_stop_between_the_take_and_the_end_ends_at_the_next_start() {
+        let cloud = cloud(true);
+        let first = run_of(&cloud, "device-a", true);
+        write(&cloud, "same.txt", b"same", 1_000);
+        let look_same = seen(&cloud, "same.txt");
+        write(&cloud, "changed.txt", b"one", 1_000);
+        let look_changed = seen(&cloud, "changed.txt");
+        write(&cloud, "changed.txt", b"two", 2_000);
+        let mut records = vec![
+            take_out_by(&first, &cloud, "same.txt", &look_same, true),
+            take_out_by(&first, &cloud, "changed.txt", &look_changed, true),
+        ];
+        records.sort();
+        drop(first);
+        assert!(!cloud.root.join("same.txt").exists());
+        assert!(!cloud.root.join("changed.txt").exists());
+        assert!(
+            listed_in_the_trash(&cloud).is_empty(),
+            "a compared file was listed"
+        );
+
+        let next = run_of(&cloud, "device-a", true);
+        assert!(next.resume_follow_ups(records.clone()).is_empty());
+        poll(&next);
+
+        assert!(
+            !cloud.root.join("same.txt").exists(),
+            "the file that was compared came back"
+        );
+        assert_eq!(
+            fs::read(cloud.root.join("changed.txt")).expect("back"),
+            b"two"
+        );
+        assert_eq!(listed_in_the_trash(&cloud), vec!["same.txt"]);
+        assert!(in_the_comparing_area(&cloud).is_empty());
+        assert_eq!(finished(&next), records);
+    }
+
+    #[test]
+    fn an_object_that_a_stop_left_with_no_record_goes_back_at_the_first_poll() {
+        let cloud = cloud(true);
+        let first = run_of(&cloud, "device-a", true);
+        fs::create_dir_all(cloud.root.join("docs")).expect("folder");
+        write(&cloud, "a.txt", b"a", 1_000);
+        write(&cloud, "docs/b.txt", b"old b", 1_000);
+        cloud
+            .provider
+            .tag_store()
+            .write_op_id(&cloud.root.join("docs/b.txt"), "op-of-the-last-upload")
+            .expect("tag");
+        // The record of `a.txt` never noted where the file went, and the
+        // one of `docs/b.txt` went with a database that was set aside.
+        let unnoted = take_out_by(&first, &cloud, "a.txt", &seen(&cloud, "a.txt"), false);
+        take_out_by(
+            &first,
+            &cloud,
+            "docs/b.txt",
+            &seen(&cloud, "docs/b.txt"),
+            true,
+        );
+        drop(first);
+        // A new file took the path of `docs/b.txt` meanwhile.
+        write(&cloud, "docs/b.txt", b"new b", 2_000);
+
+        let next = run_of(&cloud, "device-a", true);
+        assert!(next.resume_follow_ups(vec![unnoted.clone()]).is_empty());
+        poll(&next);
+
+        assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
+        assert_eq!(
+            fs::read(cloud.root.join("docs/b.txt")).expect("the new file"),
+            b"new b"
+        );
+        let beside: Vec<PathBuf> = fs::read_dir(cloud.root.join("docs"))
+            .expect("docs")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("b~restored-") && name.ends_with(".txt"))
+            })
+            .collect();
+        assert_eq!(beside.len(), 1, "{beside:?}");
+        assert_eq!(fs::read(&beside[0]).expect("beside"), b"old b");
+        assert_eq!(
+            next.tag_store().read_op_id(&beside[0]),
+            None,
+            "an object that came back is nobody's upload"
+        );
+        assert!(in_the_comparing_area(&cloud).is_empty());
+        assert_eq!(finished(&next), vec![unnoted]);
+        // One sweep for each run.
+        write(&cloud, "c.txt", b"c", 1_000);
+        take_out_by(&next, &cloud, "c.txt", &seen(&cloud, "c.txt"), false);
+        poll(&next);
+        assert_eq!(in_the_comparing_area(&cloud), vec![b"c".to_vec()]);
+    }
+
+    #[test]
+    fn the_sweep_leaves_an_object_that_an_open_record_names() {
+        let cloud = cloud(true);
+        let first = run_of(&cloud, "device-a", true);
+        // More deletions than one poll ends, each of the file it saw.
+        let names: Vec<String> = (0..=deletion_checks::PER_POLL)
+            .map(|number| format!("f{number}.txt"))
+            .collect();
+        let mut records = Vec::new();
+        for name in &names {
+            write(&cloud, name, b"one", 1_000);
+            let look = seen(&cloud, name);
+            records.push(take_out_by(&first, &cloud, name, &look, true));
+        }
+        drop(first);
+
+        let next = run_of(&cloud, "device-a", true);
+        assert!(next.resume_follow_ups(records).is_empty());
+        poll(&next);
+        assert_eq!(in_the_comparing_area(&cloud), vec![b"one".to_vec()]);
+        poll(&next);
+
+        for name in &names {
+            assert!(!cloud.root.join(name).exists(), "{name} came back");
+        }
+        assert_eq!(listed_in_the_trash(&cloud).len(), names.len());
+        assert!(in_the_comparing_area(&cloud).is_empty());
+    }
+
+    /// One install has a comparison open in a cloud folder. Another
+    /// install of the same profile on that folder sweeps, purges, takes
+    /// room, empties, and restores, and none of them reaches the file of
+    /// the comparison. The next run of the first install ends it.
+    #[test]
+    fn a_comparison_of_one_install_outlasts_what_another_does_in_the_trash() {
+        for trigger in ["sweep", "purge", "take", "empty", "restore"] {
+            let cloud = cloud(true);
+            let first = run_of(&cloud, "device-a", true);
+            write(&cloud, "a.txt", b"compared", 1_000);
+            let record = take_out_by(&first, &cloud, "a.txt", &seen(&cloud, "a.txt"), true);
+            drop(first);
+            // A file of the other install in the day that the compared
+            // file goes into at its end.
+            let today = super::super::cloud_trash_day(SystemTime::now());
+            let old = super::super::cloud_trash_root(&cloud.root)
+                .join(&today)
+                .join("old.bin");
+            fs::create_dir_all(old.parent().expect("a folder")).expect("day");
+            fs::write(&old, vec![1u8; 30_000]).expect("file");
+
+            let other = run_of(&cloud, "device-b", true);
+            match trigger {
+                "sweep" => poll(&other),
+                "purge" => {
+                    other.set_deleted_retention(Some(Duration::from_secs(86_400)));
+                    let later = SystemTime::now() + Duration::from_secs(3 * 86_400);
+                    assert_eq!(other.purge_trash(later), 1);
+                }
+                "take" => {
+                    let other = other.with_volume_space(std::sync::Arc::new(
+                        vapor_platform::InMemoryVolumeSpace::new(
+                            vapor_platform::VolumeSpaceReading {
+                                available_bytes: 10_000,
+                                capacity_bytes: 1_000_000,
+                            },
+                        ),
+                    ));
+                    // The reading stays the same, so the take ends short.
+                    let _ = other.make_room_for(&cloud.root, 20_000, &remote("new.bin"));
+                    assert_eq!(other.take_trash_gifts().len(), 1);
+                }
+                "empty" => {
+                    let trash =
+                        ListedCloudTrash::list(&cloud.root, &cloud.identity).expect("the trash");
+                    assert_eq!(trash.empty(), 1);
+                }
+                _ => {
+                    let trash =
+                        ListedCloudTrash::list(&cloud.root, &cloud.identity).expect("the trash");
+                    let compared = in_the_comparing_area_by_id(&cloud);
+                    assert_eq!(compared.len(), 1);
+                    for id in [format!("{today}/a.txt"), compared[0].clone()] {
+                        let refused = trash.restore(&id).expect_err("no restore");
+                        assert_eq!(
+                            refused.kind,
+                            vapor_shared::ProviderErrorKind::NotFound,
+                            "{id}"
+                        );
+                    }
+                    assert_eq!(
+                        trash
+                            .restore(&format!("{today}/old.bin"))
+                            .expect("restored")
+                            .as_str(),
+                        "old.bin"
+                    );
+                }
+            }
+            assert_eq!(old.exists(), trigger == "sweep", "{trigger}");
+            assert!(!cloud.root.join("a.txt").exists(), "{trigger}");
+            assert_eq!(
+                in_the_comparing_area(&cloud),
+                vec![b"compared".to_vec()],
+                "{trigger}"
+            );
+
+            let next = run_of(&cloud, "device-a", true);
+            assert!(next.resume_follow_ups(vec![record.clone()]).is_empty());
+            poll(&next);
+            assert!(!cloud.root.join("a.txt").exists(), "{trigger}");
+            assert!(
+                listed_in_the_trash(&cloud).contains(&"a.txt".to_string()),
+                "{trigger}"
+            );
+            assert!(in_the_comparing_area(&cloud).is_empty(), "{trigger}");
+            assert_eq!(finished(&next), vec![record], "{trigger}");
+        }
+    }
+
+    /// A record comes from the database of its profile, so it ends its
+    /// entry in the folder of an earlier device id: the version that the
+    /// deletion compared goes into a day of the trash.
+    #[test]
+    fn a_record_ends_its_entry_in_the_folder_of_an_earlier_device_id() {
+        let cloud = cloud(true);
+        let first = run_of(&cloud, "device-a", true);
+        write(&cloud, "a.txt", b"a", 1_000);
+        let record = take_out_by(&first, &cloud, "a.txt", &seen(&cloud, "a.txt"), true);
+        drop(first);
+
+        let next = run_of(&cloud, "device-b", true);
+        assert!(next.resume_follow_ups(vec![record.clone()]).is_empty());
+        poll(&next);
+
+        assert!(!cloud.root.join("a.txt").exists());
+        assert_eq!(listed_in_the_trash(&cloud), vec!["a.txt"]);
+        assert!(in_the_comparing_area(&cloud).is_empty());
+        assert_eq!(finished(&next), vec![record]);
+    }
+
+    /// The device id changed between two runs, and the object that the
+    /// deletion took out is not the version that it compared: it goes
+    /// back to its path from the folder of the earlier id.
+    #[test]
+    fn a_version_goes_back_to_its_path_after_the_device_id_changed() {
+        let cloud = cloud(true);
+        let first = run_of(&cloud, "device-a", true);
+        write(&cloud, "a.txt", b"one", 1_000);
+        let look = seen(&cloud, "a.txt");
+        write(&cloud, "a.txt", b"two", 2_000);
+        let record = take_out_by(&first, &cloud, "a.txt", &look, true);
+        drop(first);
+
+        let next = run_of(&cloud, "device-b", true);
+        assert!(next.resume_follow_ups(vec![record.clone()]).is_empty());
+        poll(&next);
+
+        assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"two");
+        assert!(listed_in_the_trash(&cloud).is_empty());
+        assert!(in_the_comparing_area(&cloud).is_empty());
+        assert_eq!(finished(&next), vec![record]);
+    }
+
+    /// An install that could not store its device id has an id for each
+    /// run. A record still ends its comparison at the next run, and an
+    /// object that no record names stays where the stop left it.
+    #[test]
+    fn an_install_with_no_stored_id_ends_a_comparison_by_its_record() {
+        let cloud = cloud(true);
+        let first = run_of(&cloud, "random-first", false);
+        write(&cloud, "same.txt", b"same", 1_000);
+        let look_same = seen(&cloud, "same.txt");
+        write(&cloud, "changed.txt", b"one", 1_000);
+        let look_changed = seen(&cloud, "changed.txt");
+        write(&cloud, "changed.txt", b"two", 2_000);
+        write(&cloud, "left.txt", b"left", 1_000);
+        let look_left = seen(&cloud, "left.txt");
+        let mut records = vec![
+            take_out_by(&first, &cloud, "same.txt", &look_same, true),
+            take_out_by(&first, &cloud, "changed.txt", &look_changed, true),
+            take_out_by(&first, &cloud, "left.txt", &look_left, false),
+        ];
+        records.sort();
+        drop(first);
+
+        let next = run_of(&cloud, "random-next", false);
+        assert!(next.resume_follow_ups(records.clone()).is_empty());
+        poll(&next);
+
+        assert!(!cloud.root.join("same.txt").exists());
+        assert_eq!(listed_in_the_trash(&cloud), vec!["same.txt"]);
+        assert_eq!(
+            fs::read(cloud.root.join("changed.txt")).expect("back"),
+            b"two"
+        );
+        assert!(!cloud.root.join("left.txt").exists());
+        assert_eq!(in_the_comparing_area(&cloud), vec![b"left".to_vec()]);
+        assert_eq!(finished(&next), records);
+    }
+
+    /// A runtime of the profile that still ends has a provider that
+    /// lives, and its deletion can still run: the sweep of the next
+    /// provider leaves its entry, and a later start puts it back.
+    #[test]
+    fn the_sweep_leaves_an_entry_of_a_provider_that_still_lives() {
+        let cloud = cloud(true);
+        let ending = run_of(&cloud, "device-a", true);
+        write(&cloud, "a.txt", b"a", 1_000);
+        take_out_by(&ending, &cloud, "a.txt", &seen(&cloud, "a.txt"), false);
+
+        let next = run_of(&cloud, "device-a", true);
+        poll(&next);
+        assert_eq!(in_the_comparing_area(&cloud), vec![b"a".to_vec()]);
+        drop(ending);
+        poll(&next);
+        assert_eq!(
+            in_the_comparing_area(&cloud),
+            vec![b"a".to_vec()],
+            "one sweep for each run"
+        );
+
+        let later = run_of(&cloud, "device-a", true);
+        poll(&later);
+        assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
+        assert!(in_the_comparing_area(&cloud).is_empty());
     }
 }

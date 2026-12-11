@@ -5,19 +5,16 @@
 //! per-intent "why stuck" diagnostics, the bounded activity timeline,
 //! and the control endpoints. The runtime publishes a fresh snapshot
 //! when something observable changed; IPC handler threads never reach
-//! into the runtime itself. A request on the trash of a cloud folder
-//! calls the provider of its profile, which the runtime shares for it
-//! ([`ProfileProviders`]), on the thread of the connection.
+//! into the runtime itself.
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use vapor_ipc::{
-    AckResponse, CloudTrashRequest, CloudTrashResponse, DiagnosticsResponse, MirrorCounts,
-    ProfileStatus, ReconcileStatus, ResourcesStatus, Service, StateReason, StatusResponse,
-    TimelineEntry, TimelineResponse, WorkItem, WriterWait, daemon_supported_versions,
+    AckResponse, DiagnosticsResponse, MirrorCounts, ProfileStatus, ReconcileStatus,
+    ResourcesStatus, Service, StateReason, StatusResponse, TimelineEntry, TimelineResponse,
+    WorkItem, WriterWait, daemon_supported_versions,
 };
-use vapor_providers::Provider;
 use vapor_shared::ThrottleState;
 use vapor_shared::constants;
 
@@ -108,98 +105,12 @@ pub trait StatusPublisher: Send + Sync {
     fn publish(&self, snapshot: DaemonStatusSnapshot);
 }
 
-/// The provider of each profile whose runtime holds one, also while
-/// the profile is paused or suspended: its deletions can still run on
-/// a worker. A profile with no provider here has none in this daemon.
-#[derive(Default)]
-pub struct ProfileProviders {
-    shared: Mutex<Shared>,
-}
-
-#[derive(Default)]
-struct Shared {
-    providers: Vec<(String, Arc<dyn Provider>)>,
-    /// The profiles with a runtime that still ends. Its deletions can
-    /// still run and store their records, under the lock of its own
-    /// provider.
-    ending: Vec<String>,
-}
-
-/// What the daemon holds of one profile.
-pub(crate) enum ProfileHold {
-    Provider(Arc<dyn Provider>),
-    /// A runtime of the profile still ends.
-    Ending,
-    None,
-}
-
-impl std::fmt::Debug for ProfileProviders {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProfileProviders").finish()
-    }
-}
-
-impl ProfileProviders {
-    /// Sets the providers that the runtime holds now, and the profiles
-    /// whose runtime still ends. The list is only written when it
-    /// changed.
-    pub fn share<'a>(
-        &self,
-        held: impl Iterator<Item = (&'a str, Arc<dyn Provider>)> + Clone,
-        ending: Vec<String>,
-    ) {
-        let mut shared = self
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let unchanged = shared.providers.len() == held.clone().count()
-            && shared.providers.iter().zip(held.clone()).all(
-                |((id, provider), (held_id, held_provider))| {
-                    id == held_id && Arc::ptr_eq(provider, &held_provider)
-                },
-            );
-        if !unchanged {
-            shared.providers = held
-                .map(|(id, provider)| (id.to_string(), provider))
-                .collect();
-        }
-        shared.ending = ending;
-    }
-
-    /// A runtime that still ends comes first: a new runtime of the same
-    /// profile has another provider, and another lock.
-    pub(crate) fn of(&self, profile: &str) -> ProfileHold {
-        let shared = self
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if shared.ending.iter().any(|id| id == profile) {
-            return ProfileHold::Ending;
-        }
-        shared
-            .providers
-            .iter()
-            .find(|(id, _)| id == profile)
-            .map_or(ProfileHold::None, |(_, provider)| {
-                ProfileHold::Provider(provider.clone())
-            })
-    }
-
-    /// Whether `provider` is still the one that holds `profile`: not
-    /// while a runtime of the profile ends, and not once another runtime
-    /// holds it.
-    pub(crate) fn holds(&self, profile: &str, provider: &Arc<dyn Provider>) -> bool {
-        matches!(self.of(profile), ProfileHold::Provider(now) if Arc::ptr_eq(&now, provider))
-    }
-}
-
 /// `vapor_ipc::Service` implementation that returns the latest
 /// published snapshot plus the shared timeline buffer.
 pub struct DaemonIpcService {
     snapshot: Mutex<DaemonStatusSnapshot>,
     control: Arc<RuntimeControl>,
     timeline: Option<Arc<TimelineBuffer>>,
-    providers: Arc<ProfileProviders>,
 }
 
 impl std::fmt::Debug for DaemonIpcService {
@@ -214,7 +125,6 @@ impl DaemonIpcService {
             snapshot: Mutex::new(initial),
             control,
             timeline: None,
-            providers: Arc::default(),
         }
     }
 
@@ -227,13 +137,7 @@ impl DaemonIpcService {
             snapshot: Mutex::new(initial),
             control,
             timeline: Some(timeline),
-            providers: Arc::default(),
         }
-    }
-
-    /// Where the runtime shares the providers of its profiles.
-    pub fn providers(&self) -> Arc<ProfileProviders> {
-        self.providers.clone()
     }
 
     pub fn publish(&self, snapshot: DaemonStatusSnapshot) {
@@ -412,76 +316,6 @@ impl Service for DaemonIpcService {
             entries,
             truncated,
         }
-    }
-
-    /// Runs on the thread of the connection, never on the tick thread.
-    /// The provider takes the lock of its trash, so the request waits
-    /// for a deletion that runs and a deletion waits for it. A profile
-    /// whose runtime still ends is held too, and the request fails: that
-    /// runtime can still move a file into the trash under the lock of
-    /// its own provider.
-    fn cloud_trash(
-        &self,
-        profile: Option<&str>,
-        request: &CloudTrashRequest,
-    ) -> CloudTrashResponse {
-        let mut answer = CloudTrashResponse {
-            schema_version: daemon_supported_versions().0,
-            held: true,
-            restored_to: String::new(),
-            removed: 0,
-            error: String::new(),
-        };
-        let Some(profile) = profile else {
-            answer.error = "a request on the trash of a cloud folder names its profile".to_string();
-            return answer;
-        };
-        let provider = match self.providers.of(profile) {
-            ProfileHold::Provider(provider) => provider,
-            ProfileHold::Ending => {
-                answer.error = format!(
-                    "a runtime of profile {profile} still ends and can still act in its trash; try again in a moment"
-                );
-                return answer;
-            }
-            ProfileHold::None => {
-                answer.held = false;
-                return answer;
-            }
-        };
-        // A runtime that ends hands the profile to another one, with
-        // another provider and its own records: the provider stops at
-        // its next look.
-        let still_held = || self.providers.holds(profile, &provider);
-        let outcome =
-            match request {
-                CloudTrashRequest::Restore { id } => provider
-                    .restore_from_trash(id, &still_held)
-                    .map(|restored| {
-                        answer.restored_to = restored.as_str().to_string();
-                        crate::logging::info(
-                            "Restored a file of the trash of the cloud folder",
-                            &[
-                                ("profile", profile.to_string()),
-                                ("restored_to", answer.restored_to.clone()),
-                            ],
-                        );
-                    }),
-                CloudTrashRequest::Empty => provider.empty_trash(&still_held).map(|removed| {
-                    answer.removed = removed as u64;
-                    crate::logging::info(
-                        "Emptied the trash of the cloud folder",
-                        &[
-                            ("profile", profile.to_string()),
-                            ("removed", removed.to_string()),
-                        ],
-                    );
-                }),
-            };
-        if let Err(error) = outcome {
-            answer.error = error.message;
-        }
-        answer
     }
 }
 
@@ -747,127 +581,5 @@ mod tests {
         let status = service.status();
         assert_eq!(status.run.state, "paused");
         assert_eq!(status.throttle.state, "throttled");
-    }
-
-    #[test]
-    fn a_request_on_a_cloud_trash_runs_in_the_provider_of_its_profile_or_is_left_to_the_caller() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let cloud = temp.path().join("cloud");
-        std::fs::create_dir_all(&cloud).expect("cloud");
-        let identity =
-            vapor_providers::root_marker::adopt(&cloud, "testdev", std::time::SystemTime::now())
-                .expect("adopt")
-                .root_id;
-        let provider: Arc<dyn Provider> = Arc::new(
-            vapor_providers::filesystem::FilesystemProvider::with_root(&cloud).expect("provider"),
-        );
-        provider
-            .take_cloud_root(&cloud.to_string_lossy(), Some(&identity))
-            .expect("taken");
-        let trash = vapor_providers::filesystem::cloud_trash_root(
-            &vapor_shared::paths::canonicalize(&cloud).expect("canonical"),
-        );
-        for id in ["2026-12-05/old.txt", "2026-12-06/docs/a.txt"] {
-            let file = trash.join(id);
-            std::fs::create_dir_all(file.parent().expect("a folder")).expect("folder");
-            std::fs::write(&file, b"discarded").expect("file");
-        }
-        let service = DaemonIpcService::new(
-            snapshot("running", ThrottleState::Idle, "idle"),
-            Arc::new(RuntimeControl::new()),
-        );
-        service
-            .providers()
-            .share([("work", provider.clone())].into_iter(), Vec::new());
-
-        let restored = service.cloud_trash(
-            Some("work"),
-            &CloudTrashRequest::Restore {
-                id: "2026-12-06/docs/a.txt".to_string(),
-            },
-        );
-        assert!(restored.held);
-        assert_eq!(restored.error, "");
-        assert_eq!(restored.restored_to, "docs/a.txt");
-        assert!(cloud.join("docs/a.txt").is_file());
-
-        let missing = service.cloud_trash(
-            Some("work"),
-            &CloudTrashRequest::Restore {
-                id: "2026-12-06/docs/a.txt".to_string(),
-            },
-        );
-        assert!(missing.held);
-        assert!(missing.error.contains("holds no file"), "{}", missing.error);
-
-        // A profile with no provider in the daemon: nothing ran here,
-        // and the caller acts on the stored records.
-        let elsewhere = service.cloud_trash(Some("home"), &CloudTrashRequest::Empty);
-        assert!(!elsewhere.held);
-        assert!(trash.join("2026-12-05/old.txt").is_file());
-
-        let emptied = service.cloud_trash(Some("work"), &CloudTrashRequest::Empty);
-        assert_eq!((emptied.held, emptied.removed), (true, 1));
-        assert!(!trash.join("2026-12-05/old.txt").exists());
-
-        // A request names its profile.
-        let unnamed = service.cloud_trash(None, &CloudTrashRequest::Empty);
-        assert!(unnamed.held && !unnamed.error.is_empty());
-
-        // A runtime of the profile still ends, beside a new one: the
-        // request is held, and nothing runs.
-        std::fs::create_dir_all(trash.join("2026-12-06")).expect("day");
-        std::fs::write(trash.join("2026-12-06/b.txt"), b"discarded").expect("file");
-        service.providers().share(
-            [("work", provider.clone())].into_iter(),
-            vec!["work".to_string()],
-        );
-        let ending = service.cloud_trash(Some("work"), &CloudTrashRequest::Empty);
-        assert!(ending.held);
-        assert!(ending.error.contains("still ends"), "{}", ending.error);
-        assert!(trash.join("2026-12-06/b.txt").is_file());
-
-        // The runtime holds no provider for the profile any more.
-        service.providers().share(std::iter::empty(), Vec::new());
-        assert!(
-            !service
-                .cloud_trash(Some("work"), &CloudTrashRequest::Empty)
-                .held
-        );
-    }
-
-    /// An action on a cloud trash goes on only while its provider is the
-    /// one that holds the profile: a runtime that ends, or a runtime
-    /// that holds the profile after it, stops it.
-    #[test]
-    fn a_provider_holds_its_profile_only_while_the_daemon_shares_it() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let provider = || -> Arc<dyn Provider> {
-            Arc::new(
-                vapor_providers::filesystem::FilesystemProvider::with_root(temp.path())
-                    .expect("provider"),
-            )
-        };
-        let (first, second) = (provider(), provider());
-        let service = DaemonIpcService::new(
-            snapshot("running", ThrottleState::Idle, "idle"),
-            Arc::new(RuntimeControl::new()),
-        );
-        let providers = service.providers();
-        assert!(!providers.holds("work", &first));
-
-        providers.share([("work", first.clone())].into_iter(), Vec::new());
-        assert!(providers.holds("work", &first));
-        assert!(!providers.holds("home", &first));
-
-        providers.share(
-            [("work", first.clone())].into_iter(),
-            vec!["work".to_string()],
-        );
-        assert!(!providers.holds("work", &first));
-
-        providers.share([("work", second.clone())].into_iter(), Vec::new());
-        assert!(!providers.holds("work", &first));
-        assert!(providers.holds("work", &second));
     }
 }

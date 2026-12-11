@@ -49,10 +49,9 @@ pub struct DeviceRoom {
     /// The trash folder of the runtime directory, which holds a trash
     /// for each profile. `None` takes no room from the trash.
     trash: Option<PathBuf>,
-    /// The profiles of `vapor.json`: the trash folder of a volume holds
-    /// a folder of each of them, and can hold the ones of another
-    /// install.
-    profiles: Mutex<Vec<String>>,
+    /// The device id of this install: the trash folder of a volume
+    /// holds a folder for each install, named after its device id.
+    device_id: String,
     giving: Mutex<()>,
     /// What the trash gave, until the runtime of its profile tells it.
     gifts: Mutex<Vec<TrashGift>>,
@@ -144,31 +143,28 @@ impl NoRoom {
 
 impl DeviceRoom {
     pub fn new(space: Arc<dyn VolumeSpace>) -> Arc<Self> {
-        Self::with_trash(space, None)
+        Self::with_trash(space, None, "")
     }
 
     /// A room whose downloads take room from the trash under `trash`,
-    /// the trash folder of the runtime directory, and from the one on
-    /// the volume of their folder.
-    pub fn with_trash(space: Arc<dyn VolumeSpace>, trash: Option<PathBuf>) -> Arc<Self> {
+    /// the trash folder of the runtime directory, and from the folder
+    /// of the install `device_id` in the trash on the volume of their
+    /// folder.
+    pub fn with_trash(
+        space: Arc<dyn VolumeSpace>,
+        trash: Option<PathBuf>,
+        device_id: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
             space,
             claims: Mutex::new(Claims::default()),
             trash,
-            profiles: Mutex::new(Vec::new()),
+            device_id: device_id.to_string(),
             giving: Mutex::new(()),
             gifts: Mutex::new(Vec::new()),
             no_room_from_trash: Mutex::new(Vec::new()),
             trash_counts: Mutex::new(Vec::new()),
         })
-    }
-
-    /// Sets the profiles of `vapor.json`, enabled or not.
-    pub fn know_profiles(&self, profiles: Vec<String>) {
-        *self
-            .profiles
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = profiles;
     }
 
     /// [`Self::claim`] for a download of `profile_id`. A payload that
@@ -258,12 +254,7 @@ impl DeviceRoom {
         volume: &VolumeId,
         now: SystemTime,
     ) -> Vec<crate::trash::TrashDay> {
-        let profiles = self
-            .profiles
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let days = crate::trash::days_on_volume(home, folder, volume, &profiles, now);
+        let days = crate::trash::days_on_volume(home, folder, volume, &self.device_id, now);
         let bytes = days
             .iter()
             .map(|day| day.bytes)
@@ -626,6 +617,7 @@ mod tests {
                 capacity: 100_000,
             }),
             Some(home.clone()),
+            "this-device",
         );
         let trash = crate::trash::LocalTrash::new(
             "p",
@@ -700,7 +692,7 @@ mod tests {
             available_bytes: 10_000,
             capacity_bytes: 100_000,
         }));
-        let room = DeviceRoom::with_trash(space.clone(), Some(home.clone()));
+        let room = DeviceRoom::with_trash(space.clone(), Some(home.clone()), "this-device");
         let trash = crate::trash::LocalTrash::new(
             "p",
             home.join("p"),
@@ -782,7 +774,7 @@ mod tests {
             available_bytes: 10_000,
             capacity_bytes: 100_000,
         }));
-        let room = DeviceRoom::with_trash(space, Some(home.clone()));
+        let room = DeviceRoom::with_trash(space, Some(home.clone()), "this-device");
         let trash = crate::trash::LocalTrash::new(
             "p",
             home.join("p"),
@@ -875,6 +867,7 @@ mod tests {
                 steal: 8_000,
             }),
             Some(home.clone()),
+            "this-device",
         );
         let payload = local.join(".vapor-tmp-dl-p-op1");
 
@@ -966,7 +959,7 @@ mod tests {
             others: 6_000,
             claim: Mutex::new(None),
         });
-        let room = DeviceRoom::with_trash(volume.clone(), Some(home.clone()));
+        let room = DeviceRoom::with_trash(volume.clone(), Some(home.clone()), "this-device");
         let first = room
             .claim(&local.join(".vapor-tmp-dl-p-op1"), Some(60_000))
             .expect("the first download fits")
@@ -1033,6 +1026,7 @@ mod tests {
                 steal: 40_000,
             }),
             Some(home.clone()),
+            "this-device",
         );
         let payload = local.join(".vapor-tmp-dl-p-op1");
 
@@ -1067,7 +1061,7 @@ mod tests {
             available_bytes: 10_000,
             capacity_bytes: 100_000,
         }));
-        let room = DeviceRoom::with_trash(space, Some(home.clone()));
+        let room = DeviceRoom::with_trash(space, Some(home.clone()), "this-device");
         let trash = crate::trash::LocalTrash::new(
             "p",
             home.join("p"),
@@ -1140,7 +1134,7 @@ mod tests {
             available_bytes: 10_000,
             capacity_bytes: 100_000,
         }));
-        let room = DeviceRoom::with_trash(space, Some(home.clone()));
+        let room = DeviceRoom::with_trash(space, Some(home.clone()), "this-device");
         let trash = crate::trash::LocalTrash::new(
             "p",
             home.join("p"),

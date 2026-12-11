@@ -57,6 +57,13 @@ pub mod runtime {
     /// original name and a `meta.json` next to it. A payload that has
     /// that name itself is kept as `<name>~payload`.
     pub const TRASH_DIRECTORY_NAME: &str = "trash";
+    /// The trash on a volume other than the one of the runtime
+    /// directory: `<volume root>/.vapor/volume-trash/<install>/<profile>/`.
+    /// The folder of an install is
+    /// [`crate::runtime_paths::volume_trash_scope`], so the installs that
+    /// share a volume (two users, two devices that share a disk) never
+    /// share a folder.
+    pub const VOLUME_TRASH_DIRECTORY_NAME: &str = "volume-trash";
     /// Where `vapor report` writes by default: `vapor_dir/reports/`.
     pub const REPORTS_DIRECTORY_NAME: &str = "reports";
     pub const TRASH_ENTRY_META_FILE_NAME: &str = "meta.json";
@@ -392,6 +399,11 @@ pub mod provider {
     /// cloud root, one folder for each day (`2026-11-29`), with the
     /// path that the file had. A cloud API has a trash of its own.
     pub const CLOUD_TRASH_DIRECTORY: &str = "cloud-trash";
+    /// The folder of the cloud trash where a compared deletion keeps
+    /// its file until the comparison ends: one folder for each install
+    /// and profile in it. It is no day, so no reader of the trash lists
+    /// it.
+    pub const CLOUD_TRASH_COMPARING_DIRECTORY: &str = "comparing";
     /// How many folders of its own a deleted file is tried in when its
     /// place under the day of the cloud trash is taken.
     pub const CLOUD_TRASH_PLACE_ATTEMPTS: u8 = 8;
@@ -1074,11 +1086,6 @@ pub mod ipc {
     /// that connects and then goes silent for longer than this has its
     /// session reaped instead of holding a thread forever.
     pub const CONNECTION_IDLE_TIMEOUT_MILLIS: u64 = 300_000;
-    /// How long the CLI waits for the daemon to put back a file of the
-    /// trash of a cloud folder, or to empty that trash: an empty of a
-    /// large trash on a slow disk takes longer than a read of the
-    /// status.
-    pub const CLOUD_TRASH_CALL_TIMEOUT_SECONDS: u64 = 600;
 }
 
 pub mod self_write_cache {
@@ -1112,7 +1119,7 @@ pub mod filtering {
     /// and never sync, with everything under them: the runtime
     /// directory (`~/.vapor`, a `VAPOR_DIR` inside a sync root, a dev
     /// checkout's `./.vapor` with its logs and e2e sandboxes) and the
-    /// trash a sync root's volume carries at `<volume root>/.vapor/trash/`.
+    /// trash a sync root's volume carries under `<volume root>/.vapor/`.
     /// Matched as a whole name only, so `.vaporignore` still syncs.
     pub const INTERNAL_IGNORE_DIRECTORY_NAMES: &[&str] = &[".vapor"];
     /// The local root that setup offers (`vapor profiles add`, the

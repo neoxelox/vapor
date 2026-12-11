@@ -67,7 +67,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S174",
             name: "purge-reaches-the-trash-on-a-disk",
-            proves: "a disabled profile whose local folder is on a disk loses the entries of its trash on that disk that are past the retention, at the next start of the daemon, and the folder of a profile that vapor.json does not hold keeps its entry there",
+            proves: "a disabled profile whose local folder is on a disk loses the entries of its trash on that disk that are past the retention, at the next start of the daemon, and so does a profile that left vapor.json, in the folder of this install there; the folder of another install on that disk, with the same profile id, and the trash folder that the disk had before installs had a folder each keep their entries",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: purge_reaches_the_trash_on_a_disk,
@@ -488,10 +488,9 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_absent(&old, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
-    let on_disk = image
-        .mount_point
-        .join(constants::runtime::VAPOR_DIRECTORY_NAME)
-        .join(constants::runtime::TRASH_DIRECTORY_NAME);
+    let on_disk = home
+        .volume_trash(&image.mount_point)
+        .ok_or_else(|| Failure::new("vapor.json holds no device id"))?;
     // Each entry is a folder, with its lock file next to it.
     let mine: Vec<PathBuf> = fs::read_dir(on_disk.join(constants::profile::DEFAULT_PROFILE_ID))?
         .flatten()
@@ -500,19 +499,42 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         .collect();
     ensure!(
         mine.len() == 1,
-        "expected one entry in the trash on the disk, got {mine:?}"
+        "expected one entry in the folder of this install in the trash on the disk, got {mine:?}"
     );
     let entry = mine[0].clone();
-    // The folder of a profile of another install on the same disk.
-    let stranger = on_disk
-        .join("stranger")
-        .join(entry.file_name().unwrap_or_default());
-    fs::create_dir_all(&stranger)?;
-    for file in fs::read_dir(&entry)?.flatten() {
-        fs::copy(file.path(), stranger.join(file.file_name()))?;
-    }
+    let copy_of_the_entry = |folder: &Path| -> Result<PathBuf, Failure> {
+        let copy = folder.join(entry.file_name().unwrap_or_default());
+        fs::create_dir_all(&copy)?;
+        for file in fs::read_dir(&entry)?.flatten() {
+            fs::copy(file.path(), copy.join(file.file_name()))?;
+        }
+        Ok(copy)
+    };
+    // A profile of this install that left vapor.json.
+    let gone = copy_of_the_entry(&on_disk.join("gone"))?;
+    // The folder of the same profile id of another install on the disk.
+    let volume_trash = image
+        .mount_point
+        .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+        .join(constants::runtime::VOLUME_TRASH_DIRECTORY_NAME);
+    let other_install = vapor_shared::runtime_paths::volume_trash_scope("another-device")
+        .ok_or_else(|| Failure::new("no scope for a device id"))?;
+    let theirs = copy_of_the_entry(
+        &volume_trash
+            .join(other_install)
+            .join(constants::profile::DEFAULT_PROFILE_ID),
+    )?;
+    // The trash folder that the disk had before installs had a folder
+    // each: no install reads it.
+    let before = copy_of_the_entry(
+        &image
+            .mount_point
+            .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+            .join(constants::runtime::TRASH_DIRECTORY_NAME)
+            .join(constants::profile::DEFAULT_PROFILE_ID),
+    )?;
 
-    // Both entries are past the retention, and the profile does not
+    // Every entry is past the retention, and the profile does not
     // run, so no runtime of its own purges its trash.
     ctx.stop_daemon(daemon)?;
     let month_ago = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
@@ -520,7 +542,7 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         .duration_since(UNIX_EPOCH)
         .map_err(|error| Failure::new(error.to_string()))?
         .as_millis() as u64;
-    for folder in [&entry, &stranger] {
+    for folder in [&entry, &gone, &theirs, &before] {
         let meta = folder.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME);
         let mut fields: serde_json::Value = serde_json::from_slice(&fs::read(&meta)?)?;
         fields["discardedAtMs"] = month_ago_ms.into();
@@ -542,19 +564,24 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         !PathBuf::from(&lock).exists(),
         "the lock file of a purged entry stayed"
     );
-    ensure!(
-        stranger
-            .join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)
-            .is_file(),
-        "the trash of a profile that vapor.json does not hold lost its entry"
-    );
+    ctx.wait_absent(&gone, CONVERGE_TIMEOUT)?;
+    for (kept, whose) in [
+        (&theirs, "another install"),
+        (&before, "the folder that the disk had before"),
+    ] {
+        ensure!(
+            kept.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)
+                .is_file(),
+            "the trash of {whose} lost its entry"
+        );
+    }
     let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
     ensure!(
         log.lines().any(|line| {
             line.contains("Purged expired trash entries of profiles that do not run")
-                && line.contains("purged=1")
+                && line.contains("purged=2")
         }),
-        "the daemon log must say that the purge removed one entry"
+        "the daemon log must say that the purge removed two entries"
     );
     ctx.keep_alive(Box::new(image));
     Ok(())

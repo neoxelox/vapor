@@ -29,11 +29,12 @@
 //!   enumeration and the changes feed.
 
 mod cloud_trash;
+mod comparing;
 mod deletions;
 mod feed;
 mod trash_room;
 
-pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, StoredCloudTrash, purge_trash_of_stored};
+pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, purge_trash_of_stored};
 pub use feed::ManualFeedHandle;
 
 use std::fs;
@@ -210,20 +211,12 @@ fn is_stale_temp(metadata: &fs::Metadata, now: SystemTime) -> bool {
         })
 }
 
-/// A test hook that runs before each day of an empty, with its name.
-#[cfg(test)]
-type DayHook = Box<dyn FnMut(&str)>;
-
 #[cfg(test)]
 thread_local! {
     /// Runs once in a call that writes (an upload, a move, a deletion),
     /// right after it resolved its path under the root: another call
     /// that holds another root at that moment.
     static AFTER_THE_ROOT_IS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-    /// Runs before each day that an empty of the trash removes, with no
-    /// lock held: a deletion that runs between two days.
-    static BEFORE_A_DAY_IS_EMPTIED: std::cell::RefCell<Option<DayHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -282,6 +275,9 @@ pub struct FilesystemProvider {
     /// ([`deletions`]). A deletion adds to it, and the changes poll
     /// works it off.
     deletions: crate::deletion_checks::SharedChecks<deletions::DiskDeletion>,
+    /// Where a compared deletion keeps its object until the comparison
+    /// ends ([`comparing`]).
+    comparing: comparing::ComparingArea,
 }
 
 /// The mount points inside the cloud root, as one reading of the
@@ -516,6 +512,28 @@ impl FilesystemProvider {
             root_names: Mutex::new(NameRule::Exact),
             held_identity: Mutex::new(HeldIdentity::default()),
             deletions: Arc::default(),
+            comparing: comparing::ComparingArea::of(constants::profile::DEFAULT_PROFILE_ID),
+        }
+    }
+
+    /// The provider of the profile `profile_id`: a compared deletion
+    /// keeps its object in the folder of this install and that profile
+    /// until the comparison ends.
+    pub fn for_profile(profile_id: &str) -> Self {
+        Self {
+            comparing: comparing::ComparingArea::of(profile_id),
+            ..Self::new()
+        }
+    }
+
+    /// The provider of the profile `profile_id` of the install whose
+    /// device id is `device_id`, as another install on one cloud folder
+    /// is. `stored` says whether its `vapor.json` holds the id.
+    #[cfg(test)]
+    pub(crate) fn of_install(self, device_id: &str, stored: bool, profile_id: &str) -> Self {
+        Self {
+            comparing: comparing::ComparingArea::of_install(device_id, stored, profile_id),
+            ..self
         }
     }
 
@@ -557,15 +575,20 @@ impl FilesystemProvider {
         Ok(provider)
     }
 
-    /// Moves the file at `resolved` into the trash of the cloud root,
-    /// under the day of `now` and the path it had. When that place
-    /// cannot take the file (the file was deleted, made again, and
+    /// Moves the object at `source` into the trash of the cloud root,
+    /// under the day of `now` and `relative`, the path it had. When that
+    /// place cannot take it (the file was deleted, made again, and
     /// deleted again, or a file of the day has the name of one of its
-    /// folders), the file keeps its path under a folder of its own in
-    /// the day. Nothing in the trash is replaced. Returns where the
-    /// file is now. The error is `NotFound` only when the file is gone.
-    fn move_to_trash(&self, root: &Path, resolved: &Path, now: SystemTime) -> io::Result<PathBuf> {
-        let relative = resolved.strip_prefix(root).map_err(io::Error::other)?;
+    /// folders), it keeps its path under a folder of its own in the day.
+    /// Nothing in the trash is replaced. Returns where the object is
+    /// now. The error is `NotFound` only when the object is gone.
+    fn move_to_trash(
+        &self,
+        root: &Path,
+        source: &Path,
+        relative: &Path,
+        now: SystemTime,
+    ) -> io::Result<PathBuf> {
         let day = cloud_trash_root(root).join(cloud_trash_day(now));
         // A path whose first name has the form of a folder of its own
         // always gets one, so the trash never reads that name as one.
@@ -576,7 +599,7 @@ impl FilesystemProvider {
             .is_some_and(cloud_trash::is_own_folder);
         if !looks_own {
             let place = day.join(relative);
-            match place_in_trash(resolved, &place) {
+            match place_in_trash(source, &place) {
                 // Something has the place. Every other error (no
                 // permission, a full volume) would fail in a folder of
                 // its own too, and is the answer.
@@ -601,7 +624,7 @@ impl FilesystemProvider {
             match fs::create_dir(&own) {
                 Ok(()) => {
                     let place = own.join(relative);
-                    return place_in_trash(resolved, &place).map(|()| place);
+                    return place_in_trash(source, &place).map(|()| place);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(no_place_in_trash(&error)),
@@ -612,16 +635,46 @@ impl FilesystemProvider {
         ))
     }
 
+    /// Ends the deletion of the object at `taken` in the comparing area,
+    /// which was what the deletion saw: it goes into a day of the trash
+    /// under `relative`, the path it had, or with `keep` unset (the
+    /// trash is off) it is removed. Then the folders of its entry that
+    /// hold nothing go.
+    fn end_as_seen(
+        &self,
+        root: &Path,
+        taken: &Path,
+        relative: &Path,
+        keep: bool,
+    ) -> io::Result<()> {
+        let ended = if keep {
+            self.move_to_trash(root, taken, relative, SystemTime::now())
+                .map(|_| ())
+        } else {
+            // A disk mounted in the object since the look stays, with
+            // the folders on the way to it.
+            fs_ops::remove_on_one_volume(taken)
+        };
+        match ended {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => {
+                self.comparing.remove_empty_folders(root, taken);
+                Ok(())
+            }
+        }
+    }
+
     /// Removes the file at `resolved`, and only the file that the
     /// caller saw. The file leaves its name first, by one rename into
-    /// the trash of the cloud root, and what left is then compared
-    /// with `seen`: a look at the path before the rename could be out
-    /// of date by the time of the rename. A file that is not what the
-    /// caller saw goes back to its name. With `keep` unset (the trash
-    /// is off) the trash is only the place of the comparison, and the
-    /// file that was seen is removed from it. A compared deletion
-    /// leaves a record until its comparison ends, so a put-back that
-    /// fails is made by a later poll.
+    /// an entry of its own in the comparing area of the trash, and what
+    /// left is then compared with `seen`: a look at the path before the
+    /// rename could be out of date by the time of the rename. A file
+    /// that is not what the caller saw goes back to its name. The file
+    /// that was seen goes into a day of the trash by a second rename,
+    /// or with `keep` unset (the trash is off) it is removed. A compared
+    /// deletion leaves a record until its comparison ends, so an end
+    /// that fails is made by a later poll. With no `seen` (a mirror),
+    /// the file goes into a day of the trash at once.
     fn take_out_file(
         &self,
         root: &Path,
@@ -630,71 +683,37 @@ impl FilesystemProvider {
         seen: Option<&RemoteEntry>,
         keep: bool,
     ) -> io::Result<DeleteOutcome> {
-        // A take from the trash waits until the file is back or its
-        // place is in the record.
-        let _deleting = self.trash_room.deletion_runs();
-        let mut check = seen
-            .map(|seen| self.open_deletion_check(root, path, seen, keep))
-            .transpose()?;
-        let taken = match self.move_to_trash(root, resolved, SystemTime::now()) {
+        let relative = resolved.strip_prefix(root).map_err(io::Error::other)?;
+        let Some(seen) = seen else {
+            let taken = self.move_to_trash(root, resolved, relative, SystemTime::now())?;
+            if !keep {
+                match fs::remove_file(&taken) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => remove_empty_trash_folders(root, &taken),
+                }
+            }
+            return Ok(DeleteOutcome::Removed);
+        };
+        let mut check = self.open_deletion_check(root, path, seen, keep)?;
+        let taken = match self.comparing.take_in(root, resolved, relative) {
             Ok(taken) => taken,
             Err(error) => {
-                // The rename did not happen: nothing is in the trash.
-                if let Some(check) = check {
-                    check.done();
-                }
+                // The rename did not happen: nothing left its name.
+                check.done();
                 return Err(error);
             }
         };
-        if let Some(check) = check.as_mut() {
-            Self::note_the_place(check, root, &taken);
-        }
-        let outcome = match seen {
-            Some(seen) if !holds_what_was_seen(&taken, seen) => {
-                self.put_back(&taken, resolved, deletions::When::InTheDeletion)?
-            }
-            _ => {
-                if !keep {
-                    match fs::remove_file(&taken) {
-                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                            return Err(error);
-                        }
-                        _ => {}
-                    }
-                }
-                DeleteOutcome::Removed
-            }
-        };
-        if !keep {
-            remove_empty_trash_folders(root, &taken);
-        }
-        if let Some(check) = check {
-            check.done();
-        }
-        Ok(outcome)
-    }
-
-    /// The cloud root that holds the trash that `vapor trash` acts on.
-    fn root_of_the_trash(&self) -> Result<PathBuf, ProviderError> {
-        self.canonical_root().map_err(|_| {
-            ProviderError::cloud_root_unavailable(
-                "the profile does not hold its cloud folder now; vapor status says why",
-            )
-        })
-    }
-
-    /// Asked under the lock of the deletions, before a restore or an
-    /// empty acts in the trash of `root`: only the root that the
-    /// provider took gives its trash ([`Self::holds_the_root_it_took`]).
-    fn still_holds_the_root_of_the_trash(&self, root: &Path) -> Result<(), ProviderError> {
-        if self.holds_the_root_it_took(root) {
-            Ok(())
+        Self::note_the_place(&mut check, root, &taken);
+        let outcome = if holds_what_was_seen(&taken, seen) {
+            self.end_as_seen(root, &taken, relative, keep)?;
+            DeleteOutcome::Removed
         } else {
-            Err(ProviderError::cloud_root_unavailable(format!(
-                "the folder at {} is not the cloud folder that the profile took; its trash is out of reach",
-                root.display()
-            )))
-        }
+            let outcome = self.put_back(&taken, resolved, deletions::When::InTheDeletion)?;
+            self.comparing.remove_empty_folders(root, &taken);
+            outcome
+        };
+        check.done();
+        Ok(outcome)
     }
 
     /// Where the volume of the trash of `root` ends, by the mounts of
@@ -1040,7 +1059,7 @@ impl FilesystemProvider {
     /// root taken with no identity is never that, because nothing tells
     /// it from a folder that took its path, and neither is a root whose
     /// marker the provider found with no identity from the engine. The
-    /// purge, a take, a restore, and an empty of the trash act in no
+    /// purge, a take, and the sweep of the comparing area act in no
     /// other folder.
     pub(super) fn holds_the_root_it_took(&self, root: &Path) -> bool {
         let held = self
@@ -1202,14 +1221,14 @@ impl FilesystemProvider {
         Ok(DeleteOutcome::Removed)
     }
 
-    /// Takes `named`, the object at `place` in the folder `folder`,
-    /// into the trash of the cloud folder, and removes it from there
-    /// when `keep` is unset. The look before the call can be out of
-    /// date by the time of the rename, so what left is compared with
-    /// `named` again, and an object that is not the one named goes
-    /// back to its name. A record stays until that comparison ends,
-    /// so a put-back or a removal that fails after the rename is made
-    /// by a later poll.
+    /// Takes `named`, the object at `place` in the folder `folder`, out
+    /// of its name into an entry of its own in the comparing area of the
+    /// trash. The look before the call can be out of date by the time of
+    /// the rename, so what left is compared with `named` again: an object
+    /// that is not the one named goes back to its name, and the one named
+    /// goes into a day of the trash, or is removed when `keep` is unset.
+    /// A record stays until that comparison ends, so a put-back or an end
+    /// that fails after the rename is made by a later poll.
     fn take_named_out(
         &self,
         root: &Path,
@@ -1225,11 +1244,12 @@ impl FilesystemProvider {
                 "a disk is mounted in it, and it stays with the disk".to_string(),
             ));
         }
+        let relative = place.strip_prefix(root).map_err(io::Error::other)?;
         let mut check = self.open_unlisted_check(root, folder, named, keep)?;
-        let taken = match self.move_to_trash(root, place, SystemTime::now()) {
+        let taken = match self.comparing.take_in(root, place, relative) {
             Ok(taken) => taken,
             Err(error) => {
-                // The rename did not happen: nothing is in the trash.
+                // The rename did not happen: nothing left its name.
                 check.done();
                 return match error.kind() {
                     io::ErrorKind::NotFound => Ok(Taken::Gone),
@@ -1255,31 +1275,21 @@ impl FilesystemProvider {
                 );
                 return Ok(Taken::Changed(now));
             }
-            if !keep {
-                remove_empty_trash_folders(root, &taken);
-            }
+            self.comparing.remove_empty_folders(root, &taken);
             check.done();
             return Ok(Taken::Changed(now));
         }
-        if !keep {
-            // A disk mounted in the object since the look stays, with
-            // the folders on the way to it.
-            match fs_ops::remove_on_one_volume(&taken) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    // The object left its name, as the answer named it.
-                    // The record stays, and a later poll removes the rest.
-                    crate::logging::info(
-                        "Could not remove at once an object that left for the trash, which is off; a later poll removes it",
-                        &[
-                            ("folder", folder.as_str().to_string()),
-                            ("error", error.to_string()),
-                        ],
-                    );
-                    return Ok(Taken::Removed);
-                }
-                _ => {}
-            }
-            remove_empty_trash_folders(root, &taken);
+        if let Err(error) = self.end_as_seen(root, &taken, relative, keep) {
+            // The object left its name, as the answer named it. The
+            // record stays, and a later poll ends the rest.
+            crate::logging::info(
+                "Could not end at once the removal of an object that left its name; a later poll ends it",
+                &[
+                    ("folder", folder.as_str().to_string()),
+                    ("error", error.to_string()),
+                ],
+            );
+            return Ok(Taken::Removed);
         }
         check.done();
         Ok(Taken::Removed)
@@ -1294,7 +1304,8 @@ impl FilesystemProvider {
         place: &Path,
         keep: bool,
     ) -> io::Result<Option<PathBuf>> {
-        let taken = self.move_to_trash(root, place, SystemTime::now())?;
+        let relative = place.strip_prefix(root).map_err(io::Error::other)?;
+        let taken = self.move_to_trash(root, place, relative, SystemTime::now())?;
         if keep {
             return Ok(Some(taken));
         }
@@ -2354,6 +2365,7 @@ impl Provider for FilesystemProvider {
         self.feed
             .watch_root(&root, self.feed_mode == FeedMode::Native)?;
         self.settle_deletion_checks(&root);
+        self.sweep_comparing(&root);
         let edge = self.volume_edge(&root);
         self.feed
             .poll_within(&root, &self.tags, &edge, cursor, max_changes)
@@ -2367,14 +2379,14 @@ impl Provider for FilesystemProvider {
     }
 
     /// Removes the days of the trash of the cloud root that are past
-    /// the retention, but not a day that holds a file whose comparison
-    /// did not end or a disk ([`cloud_trash::TrashEdge`]), and only
-    /// while the provider holds the folder at the path of the root
+    /// the retention, but not a day that holds a disk
+    /// ([`cloud_trash::TrashEdge`]), and only while the provider holds
+    /// the folder at the path of the root
     /// ([`Self::holds_the_root_it_took`]): a folder that took the place
     /// of the root keeps its trash, and so does a root that the
-    /// provider took with no identity. One day at a time,
-    /// under the lock of the deletions and the takes, so a deletion or
-    /// a take waits for the removal of one day at most. The marker is
+    /// provider took with no identity. One day at a time, under the
+    /// lock of the takes, so a take waits for the removal of one day at
+    /// most. The marker is
     /// read again under the lock before each day; a folder that takes
     /// the path between that read and the removal of the day loses that
     /// day. Best effort: a day that cannot be removed is tried again at
@@ -2392,12 +2404,9 @@ impl Provider for FilesystemProvider {
         };
         let mut removed = 0;
         for day in days_past_the_retention(&root, retention, now) {
-            let _purge = self.trash_room.no_deletion_runs();
+            let _purge = self.trash_room.one_at_a_time();
             if !self.holds_the_root_it_took(&root) {
                 break;
-            }
-            if self.trash_days_in_use(&root).contains(&day) {
-                continue;
             }
             if self
                 .trash_edge(&root)
@@ -2411,67 +2420,6 @@ impl Provider for FilesystemProvider {
 
     fn take_trash_gifts(&self) -> Vec<TrashGift> {
         self.trash_room.take_gifts()
-    }
-
-    fn restore_from_trash(
-        &self,
-        id: &str,
-        still_held: &dyn Fn() -> bool,
-    ) -> Result<RemotePath, ProviderError> {
-        let root = self.root_of_the_trash()?;
-        let _alone = self.trash_room.no_deletion_runs();
-        self.still_holds_the_root_of_the_trash(&root)?;
-        let edge = self
-            .trash_edge(&root)
-            .ok_or_else(|| cloud_trash::no_edge(&root, id))?;
-        cloud_trash::restore(
-            &edge,
-            id,
-            &cloud_trash::InUse::new(self.trash_places_in_use(&root), edge.names()),
-            None,
-            still_held,
-            &self.tags,
-        )
-    }
-
-    /// One day at a time, under the lock of the deletions and the
-    /// takes, as the purge: a deletion or a take waits for the removal
-    /// of one day at most. A root that the provider stops holding
-    /// meanwhile ends the empty, and the files that went are counted.
-    /// `still_held` comes after the list of a day: a runtime that comes
-    /// after this one is shared before its first deletion, so the list
-    /// holds no file of it.
-    fn empty_trash(&self, still_held: &dyn Fn() -> bool) -> Result<usize, ProviderError> {
-        let root = self.root_of_the_trash()?;
-        {
-            let _alone = self.trash_room.no_deletion_runs();
-            self.still_holds_the_root_of_the_trash(&root)?;
-        }
-        let Some(trash) = trash_folder(&root) else {
-            return Ok(0);
-        };
-        let mut removed = 0;
-        for day in cloud_trash::days(&trash) {
-            #[cfg(test)]
-            BEFORE_A_DAY_IS_EMPTIED.with(|hook| hook.borrow_mut().as_mut().map(|hook| hook(&day)));
-            let _alone = self.trash_room.no_deletion_runs();
-            if !self.holds_the_root_it_took(&root) {
-                break;
-            }
-            let Some(edge) = self.trash_edge(&root) else {
-                break;
-            };
-            let in_use = cloud_trash::InUse::new(self.trash_places_in_use(&root), edge.names());
-            let files = cloud_trash::files_of_day_but(&edge, &day, &in_use);
-            if !still_held() {
-                return Err(ProviderError::transient(format!(
-                    "the runtime that held the cloud folder {} ended during the empty, after {removed} file(s) went; try again",
-                    root.display()
-                )));
-            }
-            removed += cloud_trash::remove_files(&edge, &files);
-        }
-        Ok(removed)
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
@@ -2582,10 +2530,15 @@ fn modified_at_ms(metadata: &fs::Metadata) -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Removes the folders of the trash that held `taken` and hold nothing
-/// now, up to the cloud root. A folder that holds something stays.
+/// Removes the folders of the trash that held `taken`, or were made to
+/// hold it, and hold nothing now, up to the cloud root. A folder that
+/// holds something stays. The folders nearest to `taken` can be missing:
+/// a path that is too long stops before they are made.
 fn remove_empty_trash_folders(root: &Path, taken: &Path) {
-    let mut folder = taken.parent();
+    let mut folder = taken
+        .ancestors()
+        .skip(1)
+        .find(|folder| fs::symlink_metadata(folder).is_ok());
     while let Some(current) = folder.filter(|folder| *folder != root && folder.starts_with(root)) {
         if fs::remove_dir(current).is_err() {
             return;
@@ -2640,19 +2593,17 @@ fn days_past_the_retention(
 }
 
 /// Removes each day folder of the trash whose day ended more than
-/// `retention` before `now` ([`days_past_the_retention`]), except the
-/// days `in_use` and a day that holds a disk ([`cloud_trash::TrashEdge`]).
-/// Returns how many days went.
+/// `retention` before `now` ([`days_past_the_retention`]), except a day
+/// that holds a disk ([`cloud_trash::TrashEdge`]). Returns how many days
+/// went.
 fn purge_cloud_trash(
     root: &Path,
     edge: &cloud_trash::TrashEdge,
     retention: std::time::Duration,
     now: SystemTime,
-    in_use: &std::collections::BTreeSet<String>,
 ) -> usize {
     days_past_the_retention(root, retention, now)
         .iter()
-        .filter(|day| !in_use.contains(*day))
         .filter(|day| {
             trash_folder(root).as_deref() == Some(edge.trash())
                 && edge.remove_day(&edge.trash().join(day))
@@ -5372,7 +5323,8 @@ mod tests {
         let file = root.join("a.txt");
         fs::write(&file, b"taken out").expect("seed");
         let taken = provider
-            .move_to_trash(&root, &file, SystemTime::now())
+            .comparing
+            .take_in(&root, &file, Path::new("a.txt"))
             .expect("taken out");
         fs::write(&file, b"newer").expect("a write got the name first");
 
@@ -5925,16 +5877,7 @@ mod tests {
             NameRule::Exact,
         )
         .expect("the trash");
-        assert_eq!(
-            purge_cloud_trash(
-                root,
-                &edge,
-                day * 7,
-                now,
-                &std::collections::BTreeSet::new()
-            ),
-            2
-        );
+        assert_eq!(purge_cloud_trash(root, &edge, day * 7, now), 2);
 
         for days_ago in [0, 6, 7] {
             assert!(folder_of(days_ago).is_dir(), "{days_ago} days ago is kept");

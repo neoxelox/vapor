@@ -2696,6 +2696,20 @@ impl StagedExecutor {
                     self.hold_for_local_root(state_db, &intent, now, report)?;
                     Ok(None)
                 }
+                // What stays at the path is planned again from its
+                // state then: in `two-way` a file that changed wins over
+                // the deletion, and a mirror moves it to an entry of its
+                // own.
+                ProviderJobOutcome::LocalWork(Err(LocalWorkError::ChangedWhileCopied(message))) => {
+                    wait_for_the_file_to_stay(state_db, &intent, &message, now)?;
+                    report.retried += 1;
+                    Ok(None)
+                }
+                ProviderJobOutcome::LocalWork(Err(LocalWorkError::MovedInPart)) => {
+                    state_db.requeue_leased(intent.id, now, None)?;
+                    report.retried += 1;
+                    Ok(None)
+                }
                 ProviderJobOutcome::LocalWork(Err(LocalWorkError::Failed(message))) => {
                     self.resolve_failure(
                         app,
@@ -4638,34 +4652,7 @@ impl StagedExecutor {
             return Ok(());
         }
         if error.kind == vapor_shared::ProviderErrorKind::SourceChanged {
-            // The file changed while it was read, or a program still
-            // writes it. The transfer waits with no try spent, so a file
-            // that is written often never fails for good. The event of
-            // the file when it stays the same makes it due at once. With
-            // no event it is tried again one quiet window later at the
-            // earliest, and each wait doubles: one read of the file at
-            // each step while the writer goes on.
-            let step = next_wait_step(
-                intent.last_error.as_deref(),
-                constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
-            );
-            let doubling = crate::retry::RetryPolicy::default()
-                .decide(intent.id, step, RetryFailureKind::Transient, now)
-                .available_at
-                .unwrap_or(now);
-            let quiet =
-                now + Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS);
-            // The message holds the path, and a redaction of the whole
-            // reason would take the prefix that marks the wait with it.
-            state_db.defer_leased(
-                intent.id,
-                doubling.max(quiet),
-                &format!(
-                    "{}({step}) {}",
-                    constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
-                    vapor_shared::logging::sanitize_diagnostic_text(&error.message)
-                ),
-            )?;
+            wait_for_the_file_to_stay(state_db, intent, &error.message, now)?;
             report.retried += 1;
             return Ok(());
         }
@@ -9023,9 +9010,9 @@ fn local_root_is_in_doubt(env: &ExecutionEnv<'_>, state_db: &DurableStateDb) -> 
 
 /// What a worker does for the discard of `path`: the move to the
 /// trash, or the removal when there is no trash. A file that changed
-/// since the planner judged it (`judged`) stays. The answer says when
-/// a disk is in the way, so that the removal waits for it and spends
-/// no attempt.
+/// since the planner judged it (`judged`) stays, and waits for the file
+/// to stay the same. The answer says when a disk is in the way, so that
+/// the removal waits for it and spends no attempt.
 ///
 /// `root` is the local root as the profile adopted it. The worker
 /// reads its marker before the first look at the item and before each
@@ -9047,7 +9034,7 @@ fn discard_on_worker(
     }
     let (done, failed) = match trash {
         Some(_) if judged.is_some() && file_size_and_time(path) != judged => {
-            return Err(LocalWorkError::Failed(format!(
+            return Err(LocalWorkError::ChangedWhileCopied(format!(
                 "{} changed while its removal waited for a worker",
                 path.display()
             )));
@@ -9065,8 +9052,29 @@ fn discard_on_worker(
         Err(error) if crate::root_identity::is_not_the_adopted_root(&error) => {
             Err(LocalWorkError::NotTheAdoptedRoot)
         }
-        // Gone in the meantime: nothing is left to discard.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if crate::trash::why_it_stays(&error) == Some(crate::trash::Stays::TooMany) => {
+            Err(LocalWorkError::MovedInPart)
+        }
+        Err(error)
+            if matches!(
+                crate::trash::why_it_stays(&error),
+                Some(crate::trash::Stays::Changed | crate::trash::Stays::EntryKept)
+            ) =>
+        {
+            Err(LocalWorkError::ChangedWhileCopied(error.to_string()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                // Gone in the meantime: nothing is left to discard.
+                Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                // Something in the item, or the folder of the trash, went
+                // away during the copy. The item is still there.
+                _ => Err(LocalWorkError::ChangedWhileCopied(format!(
+                    "{failed} {}: {error}",
+                    path.display()
+                ))),
+            }
+        }
         Err(error) if fs_ops::is_on_another_volume(&error) => Err(LocalWorkError::OnAnotherVolume),
         Err(error) => Err(LocalWorkError::Failed(format!(
             "{failed} {}: {error}",
@@ -9671,6 +9679,41 @@ fn wait_for_a_root(intent: &DurableIntentRecord) -> Duration {
         Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
         intent.wait_count,
     )
+}
+
+/// Puts back a leased intent whose file changed while it was read, or
+/// that a program still writes. It waits with no try spent, so a file
+/// that is written often never fails for good. The event of the file
+/// when it stays the same makes it due at once. With no event it is
+/// tried again one quiet window later at the earliest, and each wait
+/// doubles: one read of the file at each step while the writer goes on.
+fn wait_for_the_file_to_stay(
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    message: &str,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let step = next_wait_step(
+        intent.last_error.as_deref(),
+        constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
+    );
+    let doubling = crate::retry::RetryPolicy::default()
+        .decide(intent.id, step, RetryFailureKind::Transient, now)
+        .available_at
+        .unwrap_or(now);
+    let quiet = now + Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS);
+    // The message holds the path, and a redaction of the whole reason
+    // would take the prefix that marks the wait with it.
+    state_db.defer_leased(
+        intent.id,
+        doubling.max(quiet),
+        &format!(
+            "{}({step}) {}",
+            constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
+            vapor_shared::logging::sanitize_diagnostic_text(message)
+        ),
+    )?;
+    Ok(())
 }
 
 /// The step of a wait that doubles: one more than the step that the
@@ -13364,6 +13407,143 @@ mod tests {
         );
     }
 
+    /// A mirror removes a folder that the cloud removed by a copy to the
+    /// trash of another volume. A program saves a file that the copy
+    /// already read: the saved file stays at its path, and the entry
+    /// holds what the copy read. The work waits with no try spent, and
+    /// the next plan moves the saved file to an entry of its own, so the
+    /// trash holds both versions.
+    #[test]
+    fn a_mirror_removal_whose_file_is_saved_during_the_copy_keeps_both_versions() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        keep_vapor_files_out(&mut fixture);
+        let trash_root = fixture.local_root.with_file_name("trash");
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            trash_root,
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        trash.rename_crosses_devices = true;
+        fixture.trash = Some(Arc::new(trash));
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(&inbox).expect("local folder");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(inbox.join(name), b"synced").expect("local file");
+            seed_synced_index(&mut fixture, &inbox.join(name), b"synced");
+        }
+        let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let _hook = {
+            let (inbox, saved) = (inbox.clone(), saved.clone());
+            let saving = fixture.local_root.with_file_name("saving");
+            vapor_platform::fs_ops::copy_hook::set(move |destination| {
+                let Some(copy) = destination.parent() else {
+                    return;
+                };
+                // Before the second file: the copy read the first one.
+                let read = ["a.txt", "b.txt"]
+                    .into_iter()
+                    .find(|name| copy.join(name).is_file());
+                if let Some(name) = read
+                    && saved.borrow().is_none()
+                {
+                    std::fs::write(&saving, b"saved during the copy").expect("save");
+                    std::fs::rename(&saving, inbox.join(name)).expect("an atomic save");
+                    *saved.borrow_mut() = Some(name);
+                }
+            })
+        };
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        let report = fixture.run_to_quiescence(16);
+
+        let saved = saved.borrow().expect("a file was saved during the copy");
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(
+            names_in(&inbox),
+            vec![saved.to_string()],
+            "the save stays alone"
+        );
+        assert_eq!(
+            std::fs::read(inbox.join(saved)).expect("the save"),
+            b"saved during the copy"
+        );
+        let trash = fixture.trash.clone().expect("trash");
+        assert_eq!(trash.list().len(), 1, "the entry holds what the copy read");
+        let waiting = fixture.state_db.list_queue_intents(4).expect("queue");
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].attempt_count, 0, "no attempt is spent");
+
+        // Past the wait for the file to stay the same.
+        run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+        assert!(!inbox.exists(), "the mirror removes the rest");
+        let mut versions: Vec<Vec<u8>> = trash
+            .list()
+            .iter()
+            .filter_map(|entry| {
+                std::fs::read(trash.root().join(&entry.id).join("Inbox").join(saved)).ok()
+            })
+            .collect();
+        versions.sort();
+        assert_eq!(
+            versions,
+            vec![b"saved during the copy".to_vec(), b"synced".to_vec()],
+            "the trash holds both versions of the saved file"
+        );
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
+    /// A mirror removes a folder of more entries than one copy to the
+    /// trash of another volume reads. Each pass moves a part, and the
+    /// work goes on in the next pass with no attempt spent, until the
+    /// folder is gone and the trash holds each file.
+    #[test]
+    fn a_mirror_removal_that_moves_in_parts_spends_no_attempt() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        keep_vapor_files_out(&mut fixture);
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            fixture.local_root.with_file_name("trash"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        trash.rename_crosses_devices = true;
+        // The folder and one file in each copy.
+        trash.copy_room = Some(2);
+        fixture.trash = Some(Arc::new(trash));
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(&inbox).expect("local folder");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(inbox.join(name), name).expect("local file");
+            seed_synced_index(&mut fixture, &inbox.join(name), name.as_bytes());
+        }
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        let report = fixture.run_to_quiescence(16);
+
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(names_in(&inbox).len(), 2, "one file moved");
+        let waiting = fixture.state_db.list_queue_intents(4).expect("queue");
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].attempt_count, 0, "no attempt is spent");
+
+        run_the_queue(&mut fixture);
+        assert!(!inbox.exists(), "the mirror removes the rest");
+        let trash = fixture.trash.clone().expect("trash");
+        let mut moved: Vec<String> = trash
+            .list()
+            .iter()
+            .flat_map(|entry| names_in(&trash.root().join(&entry.id).join("Inbox")))
+            .collect();
+        moved.sort();
+        assert_eq!(moved, vec!["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
     /// Only a disk in the way makes the discard of a worker wait. Any
     /// other failure is a failure, whatever the folder holds when the
     /// answer is read.
@@ -13422,7 +13602,7 @@ mod tests {
                 at,
                 None,
             ),
-            Err(LocalWorkError::Failed(_))
+            Err(LocalWorkError::ChangedWhileCopied(_))
         ));
         assert!(root.join("other.txt").is_file());
 
@@ -13437,6 +13617,49 @@ mod tests {
             Ok(()),
             "gone: nothing is left to discard"
         );
+    }
+
+    /// A file of a folder that goes away while the folder is copied to
+    /// a trash on another volume says nothing about the folder, which is
+    /// still there: the removal waits, and does not end.
+    #[test]
+    fn a_folder_that_loses_a_file_during_its_copy_is_not_taken_for_gone() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let folder = temp.path().join("root/folder");
+        std::fs::create_dir_all(&folder).expect("folder");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(folder.join(name), name).expect("file");
+        }
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            temp.path().join("trash"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )
+        .with_sync_root(Some(temp.path().join("root")));
+        trash.rename_crosses_devices = true;
+        let hook = {
+            let folder = folder.clone();
+            vapor_platform::fs_ops::copy_hook::set(move |destination| {
+                if destination.ends_with("b.txt") {
+                    std::fs::remove_file(folder.join("b.txt")).expect("a program removes it");
+                }
+            })
+        };
+        let at = SystemTime::UNIX_EPOCH;
+
+        let waits = discard_on_worker(Some(&trash), &folder, None, "test", at, None);
+        drop(hook);
+        assert!(
+            matches!(waits, Err(LocalWorkError::ChangedWhileCopied(_))),
+            "{waits:?}"
+        );
+        assert!(folder.join("a.txt").is_file());
+        assert_eq!(
+            discard_on_worker(Some(&trash), &folder, None, "test", at, None),
+            Ok(())
+        );
+        assert!(!folder.exists());
     }
 
     #[test]
@@ -15635,8 +15858,15 @@ mod tests {
     /// runs add, one at a time. The clock is past the wait of a young
     /// cloud removal.
     fn run_the_queue(fixture: &mut Fixture) {
-        let later =
-            fixture_now() + Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS);
+        run_the_queue_at(
+            fixture,
+            fixture_now() + Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS),
+        );
+    }
+
+    /// Leases and runs each intent that is due at `later`, also the ones
+    /// that the runs add, one at a time.
+    fn run_the_queue_at(fixture: &mut Fixture, later: SystemTime) {
         for _ in 0..8 {
             let Some(intent) = fixture.state_db.lease_next_ready(later).expect("lease") else {
                 return;

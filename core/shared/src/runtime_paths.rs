@@ -255,6 +255,20 @@ fn secrets_scope_for(
     Some(format!("dir-{hash:016x}"))
 }
 
+/// The folder of this install in the trash folder of a volume, from
+/// the device id of `vapor.json`: 16 hex digits. Each install has its
+/// own device id, also two devices with one user name and one disk
+/// that moves between them. A hash, so a value set by hand is never a
+/// path. `None` for an empty id: an install with no device id has
+/// discarded nothing on a volume.
+pub fn volume_trash_scope(device_id: &str) -> Option<String> {
+    let device_id = device_id.trim();
+    if device_id.is_empty() {
+        return None;
+    }
+    Some(format!("{:016x}", fnv1a64(device_id.as_bytes())))
+}
+
 /// FNV-1a 64-bit. Implemented here (six lines) instead of relying on
 /// `DefaultHasher` because the CLI and daemon are separate binaries that
 /// may be built by different compiler versions during upgrade skew, and
@@ -530,6 +544,18 @@ fn normalize_absolute_path(path: PathBuf) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// The folder of an install on a volume stays the same from one
+    /// version to the next: FNV-1a of the trimmed device id.
+    #[test]
+    fn the_scope_of_a_volume_trash_is_a_fixed_hash_of_the_device_id() {
+        assert_eq!(volume_trash_scope("a").as_deref(), Some("af63dc4c8601ec8c"));
+        assert_eq!(
+            volume_trash_scope(" mac-studio-k3x9 \n").as_deref(),
+            Some("65834ef5ed3534b1")
+        );
+        assert_eq!(volume_trash_scope("  "), None);
+    }
+
     #[test]
     fn the_default_runtime_directory_has_no_secret_scope_and_every_other_one_has_its_own() {
         let home = std::path::Path::new("/home/sam");
@@ -556,7 +582,28 @@ mod tests {
         // With no home directory to compare with, every directory is scoped.
         assert!(secrets_scope_for(&default, None).is_some());
     }
+
     use tempfile::TempDir;
+
+    #[test]
+    fn each_device_id_has_a_volume_trash_scope_that_is_never_a_path() {
+        let mac = volume_trash_scope("sams-macbook-pro-k3x9").expect("a scope");
+        let other = volume_trash_scope("sams-macbook-pro-q7m2").expect("a scope");
+        assert_ne!(mac, other, "two devices of one user");
+        assert_eq!(
+            volume_trash_scope(" sams-macbook-pro-k3x9 "),
+            Some(mac.clone())
+        );
+        for set_by_hand in ["../..", "a/b", "a\\b", "..", "/"] {
+            let scope = volume_trash_scope(set_by_hand).expect("a scope");
+            assert!(
+                scope.len() == 16 && scope.chars().all(|c| c.is_ascii_hexdigit()),
+                "{set_by_hand} gives {scope}"
+            );
+        }
+        assert_eq!(volume_trash_scope(""), None);
+        assert_eq!(volume_trash_scope("  "), None);
+    }
 
     #[test]
     fn config_lock_serializes_concurrent_read_modify_write() {

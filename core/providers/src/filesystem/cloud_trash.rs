@@ -1,18 +1,14 @@
 //! The trash of a cloud folder on a disk as `vapor trash` shows it:
 //! the files in it, one file put back, and the whole trash emptied.
 //!
-//! The provider of a running profile does each under the lock that a
-//! take of the trash holds ([`crate::Provider::restore_from_trash`],
-//! [`crate::Provider::empty_trash`]), so no deletion is between the
-//! rename of its file and the note of its place. For a profile that the
-//! daemon does not run, [`ListedCloudTrash`] lists the files first, and
-//! the records that the engine stored are read after the list
-//! ([`StoredCloudTrash`]): a file in the list was in the trash before
-//! the records were read. Either way, the file of a deletion whose
-//! comparison did not end is not in the trash for good: it can go back
-//! to its name. It is not listed, not put back, and not removed.
+//! A file is in a day of the trash only once the comparison of its
+//! deletion ended: until then it is in the comparing area
+//! ([`super::comparing`]), which no reader here lists. So each file in
+//! a day is in the trash for good, and nothing but a restore, an empty,
+//! the purge, and a take of room acts on it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -27,8 +23,8 @@ use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
 use vapor_shared::constants;
 
 use super::{
-    cloud_trash_root, deletions, is_a_trash_day, is_internal_file_name, marker_identity,
-    purge_cloud_trash, remove_empty_trash_folders, trash_folder,
+    cloud_trash_root, is_a_trash_day, is_internal_file_name, marker_identity, purge_cloud_trash,
+    remove_empty_trash_folders, trash_folder,
 };
 use crate::tags::OpIdTagStore;
 use crate::{ProviderError, RemotePath};
@@ -48,17 +44,45 @@ pub struct CloudTrashEntry {
 }
 
 /// The files in the trash of the cloud folder of a profile at one
-/// moment, before the records of its deletions are read.
+/// moment. A restore and an empty act on these files only: a file that
+/// came after the list is the file of a deletion that the user did not
+/// see listed.
 #[derive(Debug)]
 pub struct ListedCloudTrash {
     root: PathBuf,
-    identity: String,
     /// Where the volume of the trash ends, as it was at the list.
     /// `None` when there is no trash, or its volume or the mounts of
     /// the host could not be read: nothing is listed then.
     edge: Option<TrashEdge>,
-    names: NameRule,
     files: ReadFiles,
+}
+
+/// The files that a read of the trash found, each with what the read
+/// saw of it. A file that took the path of one of them since is another
+/// file, and nothing acts on it.
+type ReadFiles = BTreeMap<PathBuf, SeenFile>;
+
+/// What a read of the trash saw of a file. The node alone does not name
+/// a file: ext4 gives the node of a removed file to the next one made.
+/// A new file at the path with the same node, size, and modification
+/// time is not told apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SeenFile {
+    /// `None` on a host that gives none (Windows): the size and the time
+    /// alone tell there.
+    node: Option<NodeId>,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+impl SeenFile {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            node: node_of_metadata(metadata),
+            size_bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
 }
 
 impl ListedCloudTrash {
@@ -102,110 +126,7 @@ impl ListedCloudTrash {
                     .collect()
             })
             .unwrap_or_default();
-        Some(Self {
-            root,
-            identity,
-            edge,
-            names,
-            files,
-        })
-    }
-
-    /// The trash with the follow-up records that the engine stored for
-    /// the profile, read after the list: the file of each deletion whose
-    /// comparison did not end leaves it. `None` when the profile adopted
-    /// another folder since the list.
-    pub fn with_records(
-        self,
-        adopted_identity: &str,
-        records: &[String],
-    ) -> Option<StoredCloudTrash> {
-        if adopted_identity != self.identity {
-            return None;
-        }
-        let in_use = InUse::new(
-            deletions::trash_places_in_use_of_records(&self.root, Some(&self.identity), records),
-            self.names,
-        );
-        let files = self
-            .files
-            .into_iter()
-            .filter(|(file, node)| !in_use.holds(file, *node))
-            .collect();
-        Some(StoredCloudTrash {
-            root: self.root,
-            edge: self.edge,
-            in_use,
-            files,
-        })
-    }
-}
-
-/// The trash of the cloud folder of a profile that no runtime holds,
-/// with the files of the deletions that its stored records still
-/// compare.
-#[derive(Debug)]
-pub struct StoredCloudTrash {
-    root: PathBuf,
-    edge: Option<TrashEdge>,
-    in_use: InUse,
-    /// The files in the trash at the list, but the ones in `in_use`. A
-    /// file that came later can be the file of a deletion that a daemon
-    /// started since, whose record was not read: this trash never acts
-    /// on it.
-    files: ReadFiles,
-}
-
-/// The files that a read of the trash found, each with its node on the
-/// volume where the host gives one. A file that took the path of one
-/// of them since is another node, and nothing acts on it.
-pub(super) type ReadFiles = BTreeMap<PathBuf, Option<NodeId>>;
-
-/// The files in the trash whose deletion is still compared. A record
-/// keeps the spelling of the path that was deleted, and the volume can
-/// keep the file under another one: on a volume that folds names, a
-/// folder of its day that was there first gives its spelling. So a file
-/// is in use when it is at one of the places by its path, by its node,
-/// or by another spelling of the same path.
-#[derive(Debug)]
-pub(super) struct InUse {
-    places: BTreeSet<PathBuf>,
-    nodes: HashSet<NodeId>,
-    names: NameRule,
-}
-
-impl InUse {
-    /// The files at `places`, on a volume whose names follow `names`.
-    pub(super) fn new(places: BTreeSet<PathBuf>, names: NameRule) -> Self {
-        let nodes = places
-            .iter()
-            .filter_map(|place| fs::symlink_metadata(place).ok())
-            .filter_map(|metadata| node_of_metadata(&metadata))
-            .collect();
-        Self {
-            places,
-            nodes,
-            names,
-        }
-    }
-
-    /// Whether the file at `file`, read with `node`, is the file of one
-    /// of the places. A node that the volume gave again to a new file
-    /// keeps that file too.
-    fn holds(&self, file: &Path, node: Option<NodeId>) -> bool {
-        self.places.contains(file)
-            || node.is_some_and(|node| self.nodes.contains(&node))
-            || (self.names == NameRule::Folded
-                && self.places.iter().any(|place| self.names.same(place, file)))
-    }
-}
-
-impl StoredCloudTrash {
-    /// The trash of the cloud folder `root`, listed now, with the
-    /// follow-up records `records` that the engine stored for the
-    /// profile. See [`ListedCloudTrash::list`].
-    pub fn open(root: &Path, adopted_identity: &str, records: &[String]) -> Option<Self> {
-        ListedCloudTrash::list(root, adopted_identity)?.with_records(adopted_identity, records)
+        Some(Self { root, edge, files })
     }
 
     /// The cloud folder, with its links resolved.
@@ -213,7 +134,7 @@ impl StoredCloudTrash {
         &self.root
     }
 
-    /// Every file in the trash at the open, oldest day first.
+    /// Every file in the trash at the list, oldest day first.
     pub fn entries(&self) -> Vec<CloudTrashEntry> {
         let trash = cloud_trash_root(&self.root);
         self.files
@@ -227,17 +148,15 @@ impl StoredCloudTrash {
     }
 
     /// Puts the file `id` back in the cloud folder, when the trash held
-    /// it at the open. See [`crate::Provider::restore_from_trash`].
+    /// it at the list: at the path it had, or next to it when that path
+    /// is taken. Returns where it is now.
     pub fn restore(&self, id: &str) -> Result<RemotePath, ProviderError> {
         let edge = self.edge.as_ref().ok_or_else(|| no_edge(&self.root, id))?;
         let tags = OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()));
-        // The direct way acts only on files that it listed while no
-        // runtime of the profile ran, whose records it read: no record
-        // of another provider holds them.
-        restore(edge, id, &self.in_use, Some(&self.files), &|| true, &tags)
+        restore(edge, id, &self.files, &tags)
     }
 
-    /// Removes the files that the trash held at the open, for good.
+    /// Removes the files that the trash held at the list, for good.
     /// Returns how many went.
     pub fn empty(&self) -> usize {
         self.edge
@@ -247,68 +166,48 @@ impl StoredCloudTrash {
 
     fn purge(&self, retention: Duration, now: SystemTime) -> usize {
         self.edge.as_ref().map_or(0, |edge| {
-            purge_cloud_trash(
-                &self.root,
-                edge,
-                retention,
-                now,
-                &deletions::days_of(&self.root, &self.in_use.places),
-            )
+            purge_cloud_trash(&self.root, edge, retention, now)
         })
     }
 }
 
 /// Purges the trash of the cloud folder `root` of a profile that has
 /// no runtime, as [`crate::Provider::purge_trash`] does, but only when
-/// [`StoredCloudTrash::open`] takes the folder for the root that the
-/// profile adopted. A day that holds the file of one of `records`
-/// stays. Returns how many days went.
+/// [`ListedCloudTrash::list`] takes the folder for the root that the
+/// profile adopted. Returns how many days went.
 pub fn purge_trash_of_stored(
     root: &Path,
     adopted_identity: &str,
     retention: Duration,
     now: SystemTime,
-    records: &[String],
 ) -> usize {
-    StoredCloudTrash::open(root, adopted_identity, records)
-        .map_or(0, |trash| trash.purge(retention, now))
+    ListedCloudTrash::list(root, adopted_identity).map_or(0, |trash| trash.purge(retention, now))
 }
 
 /// The files in the day folder `day` of the trash that `edge` reads,
-/// but the ones in `in_use`, each with its node. A file on a disk
-/// mounted in the trash is none of them.
-pub(super) fn files_of_day_but(edge: &TrashEdge, day: &str, in_use: &InUse) -> ReadFiles {
-    files_of_day(edge, day)
-        .filter(|(file, node)| !in_use.holds(file, *node))
-        .collect()
-}
-
+/// each as it is now. A file on a disk mounted in the trash is none
+/// of them.
 fn files_of_day<'a>(
     edge: &'a TrashEdge,
     day: &str,
-) -> impl Iterator<Item = (PathBuf, Option<NodeId>)> + 'a {
+) -> impl Iterator<Item = (PathBuf, SeenFile)> + 'a {
     edge.files_under(&edge.trash().join(day))
         .into_iter()
-        .map(|file| {
-            let node = fs::symlink_metadata(&file)
-                .ok()
-                .and_then(|metadata| node_of_metadata(&metadata));
-            (file, node)
+        .filter_map(|file| {
+            let seen = SeenFile::of(&fs::symlink_metadata(&file).ok()?);
+            Some((file, seen))
         })
 }
 
-/// Whether `file` still names the file that a read found with `node`.
-/// A host that gives no node cannot tell, and takes the file at the
-/// path for it.
-fn is_the_file_read(file: &Path, node: Option<NodeId>) -> bool {
-    fs::symlink_metadata(file).is_ok_and(|metadata| {
-        metadata.is_file() && (node.is_none() || node_of_metadata(&metadata) == node)
-    })
+/// Whether `file` still names the file that a read found as `seen`.
+fn is_the_file_read(file: &Path, seen: SeenFile) -> bool {
+    fs::symlink_metadata(file)
+        .is_ok_and(|metadata| metadata.is_file() && SeenFile::of(&metadata) == seen)
 }
 
 /// The answer for a file `id` that the trash of the cloud folder `root`
 /// does not hold, or holds out of reach.
-pub(super) fn no_file(root: &Path, id: &str) -> ProviderError {
+fn no_file(root: &Path, id: &str) -> ProviderError {
     ProviderError::not_found(format!(
         "the trash of the cloud folder {} holds no file {id}",
         root.display()
@@ -317,7 +216,7 @@ pub(super) fn no_file(root: &Path, id: &str) -> ProviderError {
 
 /// The answer for the file `id` of the trash of `root` when the trash
 /// has no [`TrashEdge`]: it is missing, or it is out of reach.
-pub(super) fn no_edge(root: &Path, id: &str) -> ProviderError {
+fn no_edge(root: &Path, id: &str) -> ProviderError {
     if trash_folder(root).is_none() {
         return no_file(root, id);
     }
@@ -332,15 +231,12 @@ pub(super) fn no_edge(root: &Path, id: &str) -> ProviderError {
 /// folder, at the path it had, or next to it when that path is taken:
 /// `notes.txt` comes back as `notes~restored-2026-12-06.txt`. Nothing is
 /// replaced. The file comes back with no op-id: it is nobody's upload,
-/// and syncs as a file that is new in the cloud. With `seen`, only a
-/// file in it comes back. `still_held` comes after the read of the file
-/// and before its move. Returns where it is now.
-pub(super) fn restore(
+/// and syncs as a file that is new in the cloud. Only a file in `seen`
+/// comes back. Returns where it is now.
+fn restore(
     edge: &TrashEdge,
     id: &str,
-    in_use: &InUse,
-    seen: Option<&ReadFiles>,
-    still_held: &dyn Fn() -> bool,
+    seen: &ReadFiles,
     tags: &OpIdTagStore,
 ) -> Result<RemotePath, ProviderError> {
     let root = edge.root();
@@ -371,25 +267,13 @@ pub(super) fn restore(
     {
         return Err(not_there());
     }
-    if in_use.holds(&file, metadata.as_ref().and_then(node_of_metadata)) {
-        return Err(ProviderError::transient(format!(
-            "the deletion of {id} is still being compared; try again in a minute"
-        )));
-    }
-    if seen.is_some_and(|seen| {
-        !seen
-            .get(&file)
-            .is_some_and(|node| is_the_file_read(&file, *node))
-    }) {
+    if !seen
+        .get(&file)
+        .is_some_and(|seen| is_the_file_read(&file, *seen))
+    {
         return Err(not_there());
     }
     let wanted = RemotePath::new(original.join("/")).map_err(|_| not_there())?;
-    if !still_held() {
-        return Err(ProviderError::transient(format!(
-            "the runtime that held the cloud folder {} ended during the restore of {id}; try again",
-            root.display()
-        )));
-    }
     let restored = place_back(edge, &file, &wanted, names[0])
         .map_err(|error| ProviderError::permanent(format!("cannot put {id} back: {error}")))?;
     // A tag in an attribute moved with the file; a tag in a side file
@@ -404,20 +288,19 @@ pub(super) fn restore(
 /// folders of their days that hold nothing. Returns how many files
 /// went. A path that names another file than the read found (a new
 /// deletion of the same path, after a restore moved the file away) or
-/// no file keeps what is there. The look at the node and the removal
+/// no file keeps what is there. The look at the file and the removal
 /// are two calls: a file that takes the path between them, after a
 /// restore and a deletion that both ran since the look, still goes.
 /// A trash that is a link now removes nothing.
-pub(super) fn remove_files(edge: &TrashEdge, files: &ReadFiles) -> usize {
+fn remove_files(edge: &TrashEdge, files: &ReadFiles) -> usize {
     if trash_folder(edge.root()).as_deref() != Some(edge.trash()) {
         return 0;
     }
     let removed = files
         .iter()
-        .filter(|(file, node)| is_the_file_read(file, **node) && fs::remove_file(file).is_ok())
+        .filter(|(file, seen)| is_the_file_read(file, **seen) && fs::remove_file(file).is_ok())
         .count();
-    let read: BTreeSet<PathBuf> = files.keys().cloned().collect();
-    for day in deletions::days_of(edge.root(), &read) {
+    for day in days_of(edge.trash(), files.keys()) {
         edge.remove_empty_folders(&edge.trash().join(day));
     }
     removed
@@ -481,21 +364,49 @@ fn restored_beside(wanted: &RemotePath, day: &str, attempt: u8) -> Option<Remote
         Some((folder, file_name)) => (Some(folder), file_name),
         None => (None, wanted.as_str()),
     };
-    let (stem, extension) = match file_name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
-        _ => (file_name, String::new()),
-    };
-    let suffix = if attempt == 1 {
-        day.to_string()
-    } else {
-        format!("{day}-{attempt}")
-    };
-    let name = format!("{stem}~restored-{suffix}{extension}");
+    let name = restored_name(OsStr::new(file_name), day, attempt)
+        .into_string()
+        .ok()?;
     RemotePath::new(match folder {
         Some(folder) => format!("{folder}/{name}"),
         None => name,
     })
     .ok()
+}
+
+/// The name next to `name` that a restore gives a file whose path is
+/// taken: `notes~restored-2026-12-06.txt` for `notes.txt`, and
+/// `notes~restored-2026-12-06-2.txt` at the second attempt. A name that
+/// is not text keeps its bytes, and the mark goes at its end.
+pub(super) fn restored_name(name: &OsStr, day: &str, attempt: u8) -> OsString {
+    let suffix = if attempt == 1 {
+        day.to_string()
+    } else {
+        format!("{day}-{attempt}")
+    };
+    let Some(text) = name.to_str() else {
+        let mut marked = name.to_os_string();
+        marked.push(format!("~restored-{suffix}"));
+        return marked;
+    };
+    let (stem, extension) = match text.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (text, String::new()),
+    };
+    format!("{stem}~restored-{suffix}{extension}").into()
+}
+
+/// The day folders of the trash folder `trash` that hold one of
+/// `files`.
+fn days_of<'a>(trash: &Path, files: impl Iterator<Item = &'a PathBuf>) -> BTreeSet<String> {
+    files
+        .filter_map(
+            |file| match file.strip_prefix(trash).ok()?.components().next()? {
+                Component::Normal(day) => Some(day.to_string_lossy().into_owned()),
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 fn root_path(root: &Path, path: &RemotePath) -> PathBuf {
@@ -638,10 +549,6 @@ impl TrashEdge {
         &self.trash
     }
 
-    pub(super) fn names(&self) -> NameRule {
-        self.names
-    }
-
     /// Whether the folder at `path`, with `metadata`, is on a disk
     /// mounted in the trash: by the reading of the mounts, or by its
     /// volume for a disk that the reading missed. Where the metadata
@@ -750,11 +657,11 @@ impl TrashEdge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filesystem::{BEFORE_A_DAY_IS_EMPTIED, FilesystemProvider};
+    use crate::filesystem::FilesystemProvider;
     use crate::{Provider, ProviderErrorKind};
 
     struct Cloud {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
         provider: FilesystemProvider,
         root: PathBuf,
         /// The identity of the adopted root, which the provider took.
@@ -775,7 +682,7 @@ mod tests {
                 .take_cloud_root(&root.to_string_lossy(), Some(&identity))
                 .expect("taken");
             Self {
-                dir,
+                _dir: dir,
                 provider,
                 root,
                 identity,
@@ -794,35 +701,42 @@ mod tests {
             file
         }
 
-        /// The record of a deletion whose comparison did not end, with
-        /// its file at `id` in the trash.
-        fn open_record(&self, id: &str) -> String {
-            serde_json::json!({
-                "deletionCheck": {
-                    "root": self.root.to_string_lossy(),
-                    "path": "docs/compared.txt",
-                    "place": format!(".vapor/cloud-trash/{id}"),
-                    "size": 1,
-                    "modifiedS": 0,
-                    "modifiedNs": 0,
-                    "keep": true,
-                    "notedAtMs": SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .expect("after the epoch")
-                        .as_millis() as u64,
-                }
-            })
-            .to_string()
+        /// Puts a file of `bytes` at `path` in the comparing area, where
+        /// a deletion whose comparison did not end keeps it.
+        fn compared(&self, path: &str, bytes: &[u8]) -> PathBuf {
+            self.discarded(
+                &format!(
+                    "{}/0123456789abcdef/default/0123456789abcdef-0/{path}",
+                    constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY
+                ),
+                bytes,
+            )
         }
 
-        fn stored(&self, records: &[String]) -> StoredCloudTrash {
-            StoredCloudTrash::open(&self.root, &self.identity, records)
-                .expect("the trash of the folder")
+        fn listed(&self) -> ListedCloudTrash {
+            ListedCloudTrash::list(&self.root, &self.identity).expect("the trash of the folder")
         }
     }
 
     fn day_ms(day: &str) -> u64 {
         day_start_ms(day).expect("a day")
+    }
+
+    /// The files of the trash that `edge` reads, as a list reads them.
+    fn read_files(edge: &TrashEdge) -> ReadFiles {
+        days(edge.trash())
+            .iter()
+            .flat_map(|day| files_of_day(edge, day))
+            .collect()
+    }
+
+    fn side_file_tags() -> OpIdTagStore {
+        OpIdTagStore::new(Arc::new(
+            vapor_platform::InMemoryFilesystemCapabilities::new(
+                false,
+                vapor_platform::CaseSensitivity::Sensitive,
+            ),
+        ))
     }
 
     #[test]
@@ -832,7 +746,7 @@ mod tests {
         // Deleted again the same day: a folder of its own.
         cloud.discarded("2026-12-06/~1765000000000-0/docs/a.txt", b"second");
         cloud.discarded("2026-12-05/b.txt", b"b");
-        cloud.discarded("2026-12-05/compared.txt", b"c");
+        cloud.compared("docs/compared.txt", b"c");
         // Vapor's own files, and a folder that is no day.
         cloud.discarded(
             &format!("2026-12-05/{}stage", constants::provider::TEMP_FILE_PREFIX),
@@ -840,9 +754,7 @@ mod tests {
         );
         cloud.discarded("notes/x.txt", b"x");
 
-        let entries = cloud
-            .stored(&[cloud.open_record("2026-12-05/compared.txt")])
-            .entries();
+        let entries = cloud.listed().entries();
 
         let listed: Vec<(&str, &str, u64, u64)> = entries
             .iter()
@@ -887,7 +799,7 @@ mod tests {
             .expect("tag");
         cloud.discarded("2026-12-06/~1765000000000-0/docs/a.txt", b"second");
         cloud.discarded("2026-12-06/~1765000000000-1/docs/a.txt", b"third");
-        let trash = cloud.stored(&[]);
+        let trash = cloud.listed();
 
         let restored = trash.restore("2026-12-06/docs/a.txt").expect("restore");
         assert_eq!(restored.as_str(), "docs/a.txt");
@@ -925,29 +837,32 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_name_keeps_the_extension_and_marks_a_name_that_is_not_text() {
+        let name = |name: &str, attempt| restored_name(OsStr::new(name), "2026-12-06", attempt);
+        assert_eq!(name("notes.txt", 1), "notes~restored-2026-12-06.txt");
+        assert_eq!(name("notes.txt", 2), "notes~restored-2026-12-06-2.txt");
+        assert_eq!(name(".profile", 1), ".profile~restored-2026-12-06");
+        assert_eq!(name("docs", 1), "docs~restored-2026-12-06");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let bytes = restored_name(OsStr::from_bytes(b"a\xff.txt"), "2026-12-06", 1);
+            assert_eq!(bytes.into_vec(), b"a\xff.txt~restored-2026-12-06".to_vec());
+        }
+    }
+
+    #[test]
     fn a_restored_file_leaves_no_tag_in_the_trash_where_the_tag_is_a_side_file() {
         let cloud = Cloud::new();
-        let tags = OpIdTagStore::new(Arc::new(
-            vapor_platform::InMemoryFilesystemCapabilities::new(
-                false,
-                vapor_platform::CaseSensitivity::Sensitive,
-            ),
-        ));
+        let tags = side_file_tags();
         let file = cloud.discarded("2026-12-06/docs/a.txt", b"a");
         tags.write_op_id(&file, "op-of-the-last-upload")
             .expect("tag");
 
         let mounts = vapor_platform::InMemoryMountTable::new([PathBuf::from("/")]);
         let edge = TrashEdge::read(&cloud.root, &mounts, NameRule::Exact).expect("the edge");
-        let restored = restore(
-            &edge,
-            "2026-12-06/docs/a.txt",
-            &InUse::new(BTreeSet::new(), NameRule::Exact),
-            None,
-            &|| true,
-            &tags,
-        )
-        .expect("restore");
+        let restored =
+            restore(&edge, "2026-12-06/docs/a.txt", &read_files(&edge), &tags).expect("restore");
 
         assert_eq!(restored.as_str(), "docs/a.txt");
         assert_eq!(tags.read_op_id(&cloud.root.join("docs/a.txt")), None);
@@ -958,12 +873,16 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_finds_only_a_file_of_the_trash_that_is_not_compared() {
+    fn a_restore_finds_only_a_file_in_a_day_of_the_trash() {
         let cloud = Cloud::new();
         cloud.discarded("2026-12-06/docs/a.txt", b"a");
-        cloud.discarded("2026-12-06/docs/compared.txt", b"c");
+        let compared = cloud.compared("docs/compared.txt", b"c");
         fs::write(cloud.root.join("outside.txt"), b"o").expect("a file of the cloud folder");
-        let trash = cloud.stored(&[cloud.open_record("2026-12-06/docs/compared.txt")]);
+        let trash = cloud.listed();
+        let comparing = format!(
+            "{}/0123456789abcdef/default/0123456789abcdef-0/docs/compared.txt",
+            constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY
+        );
 
         for id in [
             "2026-12-06",
@@ -975,15 +894,13 @@ mod tests {
             "/2026-12-06/docs/a.txt",
             "docs/a.txt",
             "notaday/docs/a.txt",
+            comparing.as_str(),
         ] {
             let error = trash.restore(id).expect_err(id);
             assert_eq!(error.kind, ProviderErrorKind::NotFound, "{id}: {error}");
         }
-        let error = trash
-            .restore("2026-12-06/docs/compared.txt")
-            .expect_err("compared");
-        assert_eq!(error.kind, ProviderErrorKind::Transient);
-        assert!(cloud.trash().join("2026-12-06/docs/compared.txt").is_file());
+        assert!(compared.is_file());
+        assert!(!cloud.root.join("docs/compared.txt").exists());
         assert!(cloud.root.join("outside.txt").is_file());
     }
 
@@ -993,7 +910,7 @@ mod tests {
         let cloud = Cloud::new();
         let file = cloud.discarded("2026-12-06/docs/a.txt", b"a");
         let nested = cloud.discarded("2026-12-06/docs/sub/b.txt", b"b");
-        let elsewhere = cloud.dir.path().join("elsewhere");
+        let elsewhere = cloud.root.with_file_name("elsewhere");
         fs::create_dir_all(&elsewhere).expect("elsewhere");
         std::os::unix::fs::symlink(&elsewhere, cloud.root.join("docs")).expect("link");
 
@@ -1001,7 +918,7 @@ mod tests {
             ("2026-12-06/docs/a.txt", &file),
             ("2026-12-06/docs/sub/b.txt", &nested),
         ] {
-            let error = cloud.stored(&[]).restore(id).expect_err("a link");
+            let error = cloud.listed().restore(id).expect_err("a link");
             assert_eq!(error.kind, ProviderErrorKind::Permanent, "{error}");
             assert!(file.is_file(), "the file left the trash");
         }
@@ -1017,64 +934,94 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_removes_every_file_but_the_ones_still_compared() {
+    fn an_empty_removes_every_file_in_a_day_and_nothing_in_the_comparing_area() {
         let cloud = Cloud::new();
         cloud.discarded("2026-12-05/b.txt", b"b");
         cloud.discarded("2026-12-06/docs/a.txt", b"a");
         cloud.discarded("2026-12-06/~1765000000000-0/docs/a.txt", b"a");
-        cloud.discarded("2026-12-06/docs/compared.txt", b"c");
+        let compared = cloud.compared("docs/compared.txt", b"c");
         let other = cloud.discarded("notes/x.txt", b"x");
 
-        let removed = cloud
-            .stored(&[cloud.open_record("2026-12-06/docs/compared.txt")])
-            .empty();
+        let removed = cloud.listed().empty();
 
         assert_eq!(removed, 3);
         assert!(!cloud.trash().join("2026-12-05").exists());
-        assert!(!cloud.trash().join("2026-12-06/~1765000000000-0").exists());
-        assert!(cloud.trash().join("2026-12-06/docs/compared.txt").is_file());
+        assert!(!cloud.trash().join("2026-12-06").exists());
+        assert!(compared.is_file(), "the file of a compared deletion went");
         assert!(other.is_file(), "a folder that is no day is left alone");
-        assert!(cloud.stored(&[]).entries().len() == 1);
+        assert!(cloud.listed().entries().is_empty());
     }
 
     #[test]
-    fn a_stored_trash_acts_only_on_the_files_that_it_read() {
+    fn a_listed_trash_acts_only_on_the_files_that_it_read() {
         let cloud = Cloud::new();
         let read = cloud.discarded("2026-12-06/docs/a.txt", b"a");
-        let trash = cloud.stored(&[]);
-        // A daemon that runs the profile since the read takes a file out
-        // in a deletion whose record the trash did not read.
+        let trash = cloud.listed();
+        // A daemon that runs the profile ends a deletion after the list,
+        // and its file comes into a day.
         let late = cloud.discarded("2026-12-06/docs/late.txt", b"late");
 
         assert_eq!(trash.entries().len(), 1);
         let error = trash
             .restore("2026-12-06/docs/late.txt")
-            .expect_err("a file that came after the read");
+            .expect_err("a file that came after the list");
         assert_eq!(error.kind, ProviderErrorKind::NotFound);
         assert_eq!(trash.empty(), 1);
         assert!(!read.exists());
-        assert!(late.is_file(), "a file that came after the read went");
+        assert!(late.is_file(), "a file that came after the list went");
     }
 
-    // Only a host that gives a node can tell two files at one path apart.
-    #[cfg(unix)]
+    /// A restore moved the file that the list read away, and a new
+    /// deletion of the same path put another file there.
     #[test]
-    fn a_stored_trash_leaves_a_file_that_took_the_path_of_one_it_read() {
-        let cloud = Cloud::new();
-        let read = cloud.discarded("2026-12-06/docs/a.txt", b"a");
-        let trash = cloud.stored(&[]);
-        // A restore moved the file that the trash read away, and a new
-        // deletion of the same path put another file there. Both files
-        // are there at once, so the new one is another node.
-        let new = cloud.discarded("2026-12-06/docs/new.txt", b"new");
-        fs::rename(&new, &read).expect("another file at the path");
+    fn a_listed_trash_leaves_a_file_that_took_the_path_of_one_it_read() {
+        type Replace = fn(&Cloud, &Path);
+        let another_file: &[(&str, Replace)] = &[
+            // Windows gives no node, and cannot tell these two apart.
+            #[cfg(unix)]
+            ("a file of the same size and time", |cloud, read| {
+                let new = cloud.discarded("2026-12-06/docs/new.txt", b"new");
+                let time = fs::metadata(read).and_then(|metadata| metadata.modified());
+                fs::File::options()
+                    .write(true)
+                    .open(&new)
+                    .and_then(|file| file.set_modified(time?))
+                    .expect("the same time");
+                fs::rename(new, read).expect("another file at the path");
+            }),
+            // ext4 gives the new file the node of the removed one.
+            ("a file made after the listed one went", |_, read| {
+                fs::remove_file(read).expect("the listed file goes");
+                fs::write(read, b"another").expect("a new file at the path");
+            }),
+            // The node stays on every host that gives one.
+            ("a file of another size with the node", |_, read| {
+                fs::write(read, b"another").expect("the same node");
+            }),
+            ("a file of another time with the node", |_, read| {
+                fs::File::options()
+                    .write(true)
+                    .open(read)
+                    .and_then(|file| {
+                        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
+                    })
+                    .expect("another time");
+            }),
+        ];
+        for (case, replace) in another_file {
+            let cloud = Cloud::new();
+            let read = cloud.discarded("2026-12-06/docs/a.txt", b"old");
+            let trash = cloud.listed();
+            replace(&cloud, &read);
+            let new = fs::read(&read).expect("the new file");
 
-        let error = trash
-            .restore("2026-12-06/docs/a.txt")
-            .expect_err("another file than the read found");
-        assert_eq!(error.kind, ProviderErrorKind::NotFound);
-        assert_eq!(trash.empty(), 0);
-        assert_eq!(fs::read(&read).expect("the new file stays"), b"new");
+            let error = trash
+                .restore("2026-12-06/docs/a.txt")
+                .expect_err("another file than the list read");
+            assert_eq!(error.kind, ProviderErrorKind::NotFound, "{case}");
+            assert_eq!(trash.empty(), 0, "{case}");
+            assert_eq!(fs::read(&read).expect("the new file stays"), new, "{case}");
+        }
     }
 
     #[test]
@@ -1085,156 +1032,20 @@ mod tests {
         fs::write(folder.join("a.txt"), b"a").expect("file");
         cloud
             .provider
-            .move_to_trash(&cloud.root, &folder.join("a.txt"), SystemTime::now())
+            .move_to_trash(
+                &cloud.root,
+                &folder.join("a.txt"),
+                Path::new("~1765000000000-0/a.txt"),
+                SystemTime::now(),
+            )
             .expect("taken out");
 
-        let entries = cloud.stored(&[]).entries();
+        let entries = cloud.listed().entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].original_path.as_str(), "~1765000000000-0/a.txt");
-        let restored = cloud.stored(&[]).restore(&entries[0].id).expect("restored");
+        let restored = cloud.listed().restore(&entries[0].id).expect("restored");
         assert_eq!(restored.as_str(), "~1765000000000-0/a.txt");
         assert_eq!(fs::read(folder.join("a.txt")).expect("back"), b"a");
-    }
-
-    #[test]
-    fn the_provider_keeps_the_files_of_its_open_records_and_waits_for_a_deletion() {
-        let cloud = Cloud::new();
-        cloud.discarded("2026-12-06/docs/a.txt", b"a");
-        cloud.discarded("2026-12-06/docs/compared.txt", b"c");
-        assert!(
-            cloud
-                .provider
-                .resume_follow_ups(vec![cloud.open_record("2026-12-06/docs/compared.txt")])
-                .is_empty()
-        );
-        let error = cloud
-            .provider
-            .restore_from_trash("2026-12-06/docs/compared.txt", &|| true)
-            .expect_err("compared");
-        assert_eq!(error.kind, ProviderErrorKind::Transient);
-
-        // A deletion runs: a restore and an empty wait for its end.
-        let deletion = cloud.provider.trash_room.deletion_runs();
-        std::thread::scope(|scope| {
-            let (ended, restore_ended) = std::sync::mpsc::channel();
-            let provider = &cloud.provider;
-            let restore = scope.spawn(move || {
-                let outcome = provider.restore_from_trash("2026-12-06/docs/a.txt", &|| true);
-                let _ = ended.send(());
-                outcome
-            });
-            // This wait does not decide the result: the restore cannot
-            // end while the deletion runs, however long it is given.
-            assert!(
-                restore_ended
-                    .recv_timeout(Duration::from_millis(200))
-                    .is_err(),
-                "a restore ran while a deletion ran"
-            );
-            drop(deletion);
-            let restored = restore.join().expect("the restore").expect("restored");
-            assert_eq!(restored.as_str(), "docs/a.txt");
-        });
-
-        assert_eq!(cloud.provider.empty_trash(&|| true).expect("empty"), 0);
-        assert!(cloud.trash().join("2026-12-06/docs/compared.txt").is_file());
-    }
-
-    /// A record keeps the spelling of the deleted path, and a volume
-    /// that folds names keeps the file under the spelling of a folder of
-    /// its day that was there first. Where the host gives no node, the
-    /// name rule of the volume tells that the two are one path.
-    #[test]
-    fn a_compared_file_under_another_spelling_of_its_place_is_in_use() {
-        let place = PathBuf::from("/cloud/.vapor/cloud-trash/2026-12-06/docs/b.txt");
-        let file = PathBuf::from("/cloud/.vapor/cloud-trash/2026-12-06/Docs/b.txt");
-        let places = BTreeSet::from([place.clone()]);
-
-        assert!(InUse::new(places.clone(), NameRule::Folded).holds(&file, None));
-        assert!(!InUse::new(places.clone(), NameRule::Exact).holds(&file, None));
-        assert!(InUse::new(places, NameRule::Exact).holds(&place, None));
-    }
-
-    /// Where the host gives a node, a place that leads to the file by
-    /// another path keeps it, through the provider and with no daemon.
-    #[cfg(unix)]
-    #[test]
-    fn a_compared_file_that_its_place_reaches_by_another_path_stays() {
-        let cloud = Cloud::new();
-        let compared = cloud.discarded("2026-12-06/docs/b.txt", b"b");
-        let other = cloud.discarded("2026-12-06/old/a.txt", b"a");
-        // The place of the record leads to the same node by another
-        // name, as another spelling does on a volume that folds names.
-        let place = cloud.trash().join("2026-12-06/link/b.txt");
-        fs::create_dir_all(place.parent().expect("a folder")).expect("folder");
-        fs::hard_link(&compared, &place).expect("another name of the file");
-        let record = cloud.open_record("2026-12-06/link/b.txt");
-
-        let stored = cloud.stored(std::slice::from_ref(&record));
-        let ids: Vec<String> = stored.entries().into_iter().map(|entry| entry.id).collect();
-        assert_eq!(ids, vec!["2026-12-06/old/a.txt"]);
-        assert_eq!(
-            stored
-                .restore("2026-12-06/docs/b.txt")
-                .expect_err("compared")
-                .kind,
-            ProviderErrorKind::Transient
-        );
-        assert_eq!(stored.empty(), 1);
-        assert!(compared.is_file(), "the file of a compared deletion went");
-        assert!(!other.exists());
-
-        assert!(cloud.provider.resume_follow_ups(vec![record]).is_empty());
-        assert_eq!(
-            cloud
-                .provider
-                .restore_from_trash("2026-12-06/docs/b.txt", &|| true)
-                .expect_err("compared")
-                .kind,
-            ProviderErrorKind::Transient
-        );
-        assert_eq!(cloud.provider.empty_trash(&|| true).expect("empty"), 0);
-        assert!(
-            compared.is_file(),
-            "the provider removed the file of a compared deletion"
-        );
-    }
-
-    /// A runtime that ends during an empty stops it before the next
-    /// removal: a runtime that holds the folder after it can have its
-    /// own records, which this provider does not see.
-    #[test]
-    fn an_empty_stops_at_the_day_after_its_runtime_ended() {
-        let cloud = Cloud::new();
-        let early = cloud.discarded("2026-12-05/a.txt", b"a");
-        let late = cloud.discarded("2026-12-06/b.txt", b"b");
-        let asked = std::cell::Cell::new(0);
-        let still_held = || {
-            asked.set(asked.get() + 1);
-            asked.get() == 1
-        };
-
-        let error = cloud.provider.empty_trash(&still_held).expect_err("ended");
-
-        assert_eq!(error.kind, ProviderErrorKind::Transient);
-        assert!(error.message.contains("after 1 file(s) went"), "{error:?}");
-        assert!(!early.exists());
-        assert!(late.is_file(), "a file went after its runtime ended");
-    }
-
-    #[test]
-    fn a_restore_moves_nothing_once_its_runtime_ended() {
-        let cloud = Cloud::new();
-        let file = cloud.discarded("2026-12-06/docs/a.txt", b"a");
-
-        let error = cloud
-            .provider
-            .restore_from_trash("2026-12-06/docs/a.txt", &|| false)
-            .expect_err("ended");
-
-        assert_eq!(error.kind, ProviderErrorKind::Transient);
-        assert!(file.is_file());
-        assert!(!cloud.root.join("docs").exists(), "a folder was made");
     }
 
     /// What is on a disk mounted in the cloud folder is not Vapor's: a
@@ -1247,68 +1058,18 @@ mod tests {
         let file = cloud.discarded("2026-12-06/docs/sub/a.txt", b"a");
         let mounts = vapor_platform::InMemoryMountTable::new([PathBuf::from("/"), disk.clone()]);
         let edge = TrashEdge::read(&cloud.root, &mounts, NameRule::Exact).expect("the edge");
-        let tags = OpIdTagStore::new(Arc::new(
-            vapor_platform::InMemoryFilesystemCapabilities::new(
-                false,
-                vapor_platform::CaseSensitivity::Sensitive,
-            ),
-        ));
 
         let error = restore(
             &edge,
             "2026-12-06/docs/sub/a.txt",
-            &InUse::new(BTreeSet::new(), NameRule::Exact),
-            None,
-            &|| true,
-            &tags,
+            &read_files(&edge),
+            &side_file_tags(),
         )
         .expect_err("on a disk");
 
         assert_eq!(error.kind, ProviderErrorKind::Permanent);
         assert!(!disk.join("sub").exists(), "a folder was made on the disk");
         assert!(file.is_file());
-    }
-
-    /// An empty takes the lock of the deletions for one day at a time.
-    /// A deletion that runs between two days gets the lock, and the
-    /// place that it notes keeps its file in the later day.
-    #[test]
-    fn an_empty_lets_a_deletion_run_between_two_days_and_keeps_its_file() {
-        let cloud = Cloud::new();
-        let early = cloud.discarded("2026-12-05/a.txt", b"a");
-        let compared = cloud.discarded("2026-12-06/docs/compared.txt", b"c");
-        let late = cloud.discarded("2026-12-06/b.txt", b"b");
-        let record = cloud.open_record("2026-12-06/docs/compared.txt");
-        let provider = Arc::new(cloud.provider);
-        let deletion = provider.clone();
-        BEFORE_A_DAY_IS_EMPTIED.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |day: &str| {
-                if day != "2026-12-06" {
-                    return;
-                }
-                let (taken, lock_taken) = std::sync::mpsc::channel();
-                let runs = deletion.clone();
-                std::thread::spawn(move || {
-                    let _deletion = runs.trash_room.deletion_runs();
-                    let _ = taken.send(());
-                });
-                // This wait only ends a run that would hang: the lock is
-                // free between two days.
-                assert!(
-                    lock_taken.recv_timeout(Duration::from_secs(30)).is_ok(),
-                    "the empty held its lock between two days"
-                );
-                assert!(deletion.resume_follow_ups(vec![record.clone()]).is_empty());
-            }));
-        });
-
-        let removed = provider.empty_trash(&|| true);
-        BEFORE_A_DAY_IS_EMPTIED.with(|hook| hook.borrow_mut().take());
-
-        assert_eq!(removed.expect("empty"), 2);
-        assert!(!early.exists());
-        assert!(!late.exists());
-        assert!(compared.is_file(), "the file of the deletion went");
     }
 
     /// A disk mounted at the folder that holds the trash puts the trash
@@ -1322,39 +1083,12 @@ mod tests {
             cloud.root.join(".vapor"),
         ]);
         let trash = ListedCloudTrash::list_with_mounts(&cloud.root, &cloud.identity, &mounts)
-            .and_then(|listed| listed.with_records(&cloud.identity, &[]))
             .expect("the trash of the folder");
 
         assert!(trash.entries().is_empty());
         assert_eq!(trash.empty(), 0);
         assert!(TrashEdge::read(&cloud.root, &mounts, NameRule::Exact).is_none());
         assert!(on_the_disk.is_file());
-    }
-
-    /// The direct way lists first and reads the records after: a record
-    /// that a runtime stored between the two keeps its file.
-    #[test]
-    fn a_record_stored_after_the_list_keeps_its_file() {
-        let cloud = Cloud::new();
-        let compared = cloud.discarded("2026-12-06/docs/compared.txt", b"c");
-        let other = cloud.discarded("2026-12-06/docs/a.txt", b"a");
-        let listed = ListedCloudTrash::list(&cloud.root, &cloud.identity).expect("listed");
-
-        let trash = listed
-            .with_records(
-                &cloud.identity,
-                &[cloud.open_record("2026-12-06/docs/compared.txt")],
-            )
-            .expect("the same folder");
-        assert_eq!(trash.empty(), 1);
-        assert!(compared.is_file());
-        assert!(!other.exists());
-
-        let listed = ListedCloudTrash::list(&cloud.root, &cloud.identity).expect("listed");
-        assert!(
-            listed.with_records("another-folder", &[]).is_none(),
-            "the profile adopted another folder since the list"
-        );
     }
 
     #[test]
@@ -1368,7 +1102,6 @@ mod tests {
         let mounts =
             vapor_platform::InMemoryMountTable::new([PathBuf::from("/"), disk.to_path_buf()]);
         let trash = ListedCloudTrash::list_with_mounts(&cloud.root, &cloud.identity, &mounts)
-            .and_then(|listed| listed.with_records(&cloud.identity, &[]))
             .expect("the trash of the folder");
 
         let ids: Vec<String> = trash.entries().into_iter().map(|entry| entry.id).collect();
@@ -1397,41 +1130,16 @@ mod tests {
         fs::write(&file, b"a").expect("file");
 
         // A folder with no marker.
-        assert!(StoredCloudTrash::open(&root, "the-adopted-folder", &[]).is_none());
+        assert!(ListedCloudTrash::list(&root, "the-adopted-folder").is_none());
         let identity = crate::root_marker::adopt(&root, "device-test", SystemTime::now())
             .expect("adopt")
             .root_id;
         // A folder whose marker holds another identity.
-        assert!(StoredCloudTrash::open(&root, "the-adopted-folder", &[]).is_none());
+        assert!(ListedCloudTrash::list(&root, "the-adopted-folder").is_none());
         // A root that the profile adopted with no identity: nothing tells
         // it from a folder that took its path.
-        assert!(StoredCloudTrash::open(&root, "", &[]).is_none());
-        let trash = StoredCloudTrash::open(&root, &identity, &[]).expect("adopted");
+        assert!(ListedCloudTrash::list(&root, "").is_none());
+        let trash = ListedCloudTrash::list(&root, &identity).expect("adopted");
         assert_eq!(trash.entries().len(), 1);
-    }
-
-    #[test]
-    fn the_provider_neither_restores_nor_empties_in_a_folder_that_took_the_place_of_the_root() {
-        for stranger_has_a_marker in [false, true] {
-            let cloud = Cloud::new();
-            fs::rename(&cloud.root, cloud.dir.path().join("away")).expect("the root went away");
-            let file = cloud.discarded("2026-12-06/docs/a.txt", b"a");
-            if stranger_has_a_marker {
-                crate::root_marker::adopt(&cloud.root, "device-test", SystemTime::now())
-                    .expect("adopt");
-            }
-
-            let error = cloud
-                .provider
-                .restore_from_trash("2026-12-06/docs/a.txt", &|| true)
-                .expect_err("not the root");
-            assert_eq!(error.kind, ProviderErrorKind::CloudRootUnavailable);
-            let error = cloud
-                .provider
-                .empty_trash(&|| true)
-                .expect_err("not the root");
-            assert_eq!(error.kind, ProviderErrorKind::CloudRootUnavailable);
-            assert!(file.is_file(), "{stranger_has_a_marker}");
-        }
     }
 }

@@ -701,8 +701,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     set_auto_launch_key(&path, &value)
                 }
                 ConfigAction::Set { key, value } => {
+                    let old_device_id = vapor_shared::device_id::persisted(&path);
                     config_cmd::set(&path, &key, &value).map_err(|e| e.to_string())?;
                     println!("{}", config_cmd::set_hint(&path, &key, &value));
+                    if let Some(hint) =
+                        config_cmd::old_device_id_hint(&key, old_device_id.as_deref(), &value)
+                    {
+                        println!("{hint}");
+                    }
                     Ok(ExitCode::SUCCESS)
                 }
             }
@@ -1288,17 +1294,25 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
 }
 
 fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
-    let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
+    let config_path = resolve_configuration_path();
+    let loaded = vapor_shared::config::load_from(&config_path);
     if let Some(issue) = loaded.load_issue {
         eprintln!("vapor: warning: {issue}");
     }
+    // Names the folder of this install in the trash of a volume. With
+    // none, the daemon never ran and discarded nothing there.
+    let device_id = vapor_shared::device_id::persisted(&config_path).unwrap_or_default();
     let trash_root = vapor_shared::runtime_paths::trash_directory();
     let state_directory = vapor_shared::runtime_paths::state_directory();
-    let mut daemon = trash_cmd::Daemon;
     match action {
         TrashAction::List { location, json } => {
-            let report =
-                trash_cmd::list_trash(&loaded.config, &trash_root, &state_directory, location);
+            let report = trash_cmd::list_trash(
+                &loaded.config,
+                &trash_root,
+                &device_id,
+                &state_directory,
+                location,
+            );
             if json {
                 println!(
                     "{}",
@@ -1318,11 +1332,11 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
             let report = trash_cmd::restore(
                 &loaded.config,
                 &trash_root,
+                &device_id,
                 &state_directory,
                 &id,
                 profile.as_deref(),
                 location,
-                &mut daemon,
             )?;
             if json {
                 println!(
@@ -1356,6 +1370,7 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
             let places = trash_cmd::empty_places(
                 &loaded.config,
                 &trash_root,
+                &device_id,
                 &state_directory,
                 profile.as_deref(),
                 location,
@@ -1380,7 +1395,7 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
                 println!("Nothing was removed.");
                 return Ok(ExitCode::SUCCESS);
             }
-            let report = trash_cmd::empty(&loaded.config, &trash_root, confirmed, &mut daemon)?;
+            let report = trash_cmd::empty(confirmed);
             if json {
                 println!(
                     "{}",

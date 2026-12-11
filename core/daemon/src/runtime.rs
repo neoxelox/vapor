@@ -24153,6 +24153,7 @@ mod tests {
             .attach_device_room(crate::device_room::DeviceRoom::with_trash(
                 volume,
                 Some(trash_home.clone()),
+                "this-device",
             ));
         emit_cloud_file(&fixture, "new.bin", 30_000);
         fixture.converge(4);

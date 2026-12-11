@@ -6,14 +6,15 @@
 //! under its original file name and a `meta.json` next to it with the
 //! original path, when and why it was discarded. A sync root on
 //! another volume (an external drive) gets a second location on that
-//! volume, `<volume root>/.vapor/trash/<profile>/`, with the same
-//! layout, so a discard there is a rename on that drive and never a
-//! copy onto this one; both locations are listed, restored from, and
-//! purged together. Entries older than the retention window are
-//! purged by the daemon. With `trash.useSystem` the user's own
-//! trash is tried first (the Finder's Trash on macOS) and the managed
-//! trash is the fallback, so a discard never silently degrades to an
-//! unlink.
+//! volume, `<volume root>/.vapor/volume-trash/<install>/<profile>/`,
+//! with the same layout, so a discard there is a rename on that drive
+//! and never a copy onto this one; both locations are listed, restored
+//! from, and purged together. `<install>` is a hash of the `deviceId`,
+//! so two installs on one device never share an entry. Entries older
+//! than the retention window are purged by the daemon. With
+//! `trash.useSystem` the user's own trash is tried first (the Finder's
+//! Trash on macOS) and the managed trash is the fallback, so a discard
+//! never silently degrades to an unlink.
 //!
 //! The trash takes nothing of another volume. A disk mounted inside a
 //! folder is not the folder's content: a folder that holds one is not
@@ -106,6 +107,10 @@ pub struct LocalTrash {
     /// discards come from, and so the one other volume that may hold
     /// a location of its own.
     sync_root: Option<PathBuf>,
+    /// The folder of this install in the trash of a volume
+    /// ([`vapor_shared::runtime_paths::volume_trash_scope`]). `None`
+    /// keeps no location on another volume.
+    volume_scope: Option<String>,
     /// Tests stand in a second location without a second volume.
     #[cfg(test)]
     pinned_volume: Option<PathBuf>,
@@ -119,6 +124,9 @@ pub struct LocalTrash {
     pub(crate) before_move: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) after_move: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Tests copy a tree in parts of this many entries.
+    #[cfg(test)]
+    pub(crate) copy_room: Option<usize>,
     settings: TrashSettings,
     system: Arc<dyn TrashBin>,
     /// The mounts of the host: where a disk is, with no folder read.
@@ -132,6 +140,7 @@ impl std::fmt::Debug for LocalTrash {
             .field("profile_id", &self.profile_id)
             .field("root", &self.root)
             .field("sync_root", &self.sync_root)
+            .field("volume_scope", &self.volume_scope)
             .field("settings", &self.settings)
             .finish()
     }
@@ -154,6 +163,7 @@ impl LocalTrash {
             profile_id: profile_id.to_string(),
             root,
             sync_root: None,
+            volume_scope: None,
             #[cfg(test)]
             pinned_volume: None,
             #[cfg(test)]
@@ -162,6 +172,8 @@ impl LocalTrash {
             before_move: None,
             #[cfg(test)]
             after_move: None,
+            #[cfg(test)]
+            copy_room: None,
             settings,
             system,
             mounts: Arc::new(NativeMountTable::for_current_host()),
@@ -195,8 +207,25 @@ impl LocalTrash {
         self
     }
 
+    /// Names the device id of this install, from `vapor.json`. The
+    /// trash folder of a volume keeps a folder for each install, named
+    /// after its device id. With no device id the trash keeps no
+    /// location on another volume: a discard there is copied to the
+    /// trash of the runtime directory.
+    pub fn with_device_id(mut self, device_id: &str) -> Self {
+        self.volume_scope = vapor_shared::runtime_paths::volume_trash_scope(device_id);
+        self
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The folder of this install in the trash of a volume, when the
+    /// trash keeps one.
+    #[cfg(test)]
+    pub(crate) fn volume_scope(&self) -> Option<&str> {
+        self.volume_scope.as_deref()
     }
 
     /// The location on the sync root's volume, when that volume is not
@@ -216,7 +245,8 @@ impl LocalTrash {
         if let Some(pinned) = &self.pinned_volume {
             return Some(pinned.clone());
         }
-        volume_trash_folder(path, &self.root).map(|folder| folder.join(&self.profile_id))
+        let scope = self.volume_scope.as_deref()?;
+        volume_trash_folder(path, &self.root, scope).map(|folder| folder.join(&self.profile_id))
     }
 
     /// Every location that may hold entries: the home one and, when
@@ -243,13 +273,16 @@ impl LocalTrash {
             Some(volume) => match vapor_shared::runtime_paths::ensure_private_directory(&volume) {
                 Ok(()) => volume,
                 Err(error) => {
-                    crate::logging::warning(
-                        "The sync root's volume refused a trash directory; the item is copied to the runtime directory's trash instead",
-                        &[
-                            ("volume_trash", volume.display().to_string()),
-                            ("error", error.to_string()),
-                        ],
-                    );
+                    let fields = [
+                        ("volume_trash", volume.display().to_string()),
+                        ("error", error.to_string()),
+                    ];
+                    let message = "The sync root's volume refused a trash directory; the item is copied to the runtime directory's trash instead";
+                    if first_refusal_on_the_volume_of(&volume) {
+                        crate::logging::warning(message, &fields);
+                    } else {
+                        crate::logging::debug(message, &fields);
+                    }
                     self.root.clone()
                 }
             },
@@ -272,6 +305,7 @@ impl LocalTrash {
             profile_id: self.profile_id.clone(),
             root: self.root.clone(),
             sync_root: self.sync_root.clone(),
+            volume_scope: self.volume_scope.clone(),
             #[cfg(test)]
             pinned_volume: self.pinned_volume.clone(),
             #[cfg(test)]
@@ -280,6 +314,8 @@ impl LocalTrash {
             before_move: self.before_move.clone(),
             #[cfg(test)]
             after_move: self.after_move.clone(),
+            #[cfg(test)]
+            copy_room: self.copy_room,
             settings,
             system: self.system.clone(),
             mounts: self.mounts.clone(),
@@ -474,6 +510,20 @@ impl LocalTrash {
                 let _ = remove_entry_dir(&entry_dir);
                 Err(error)
             }
+            Err(MoveError::PartStays(error)) => {
+                // The entry holds the only copy of the part that went.
+                // The discard still failed, so the caller tries again,
+                // and what stays goes to an entry of its own.
+                crate::logging::info(
+                    "Moved a part of an item to the trash; the rest stays at its path",
+                    &[
+                        ("path", path.display().to_string()),
+                        ("trash_entry", id),
+                        ("reason", error.to_string()),
+                    ],
+                );
+                Err(error)
+            }
             Err(MoveError::CopiedNotRemoved(error)) => {
                 // The entry holds the whole item, and a part of the
                 // original may be gone. The entry stays: it is the only
@@ -523,15 +573,7 @@ impl LocalTrash {
             discarded_at_ms: millis(now),
             size_bytes,
         };
-        let written = serde_json::to_vec_pretty(&entry)
-            .map_err(io::Error::other)
-            .and_then(|meta| {
-                fs::write(
-                    entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
-                    meta,
-                )
-            });
-        if let Err(error) = written {
+        if let Err(error) = write_entry(&entry_dir, &entry) {
             let _ = remove_entry_dir(&entry_dir);
             return Err(error);
         }
@@ -721,8 +763,9 @@ impl LocalTrash {
     }
 
     /// Moves `path` to `destination` on another volume: a copy, a look
-    /// at the mounts and at the sync root, then the removal of the
-    /// original.
+    /// at the mounts and at the sync root, then the removal of what the
+    /// copy read. What stays at the path makes the move fail with
+    /// [`StaysAtItsPath`].
     fn copy_then_remove(
         &self,
         path: &Path,
@@ -734,7 +777,14 @@ impl LocalTrash {
         // The item gets its name in the entry only when it is whole, so
         // a restore never copies a part of it, also with no hold.
         let filling = filling_path(destination);
-        copy_then_remove(path, &filling, volume, || {
+        let copy = |from: &Path, to: &Path, volume: &fs_ops::VolumeId| {
+            #[cfg(test)]
+            if let Some(room) = self.copy_room {
+                return fs_ops::copy_on_volume_with_room(from, to, volume, room);
+            }
+            fs_ops::copy_on_volume(from, to, volume)
+        };
+        let (removal, record) = copy_then_remove(path, &filling, volume, copy, |record| {
             // The copy took time, and the removal goes by path: in
             // another root it would take another item.
             if !root_is_there() {
@@ -746,8 +796,39 @@ impl LocalTrash {
             if folder.is_some_and(|folder| self.holds_a_disk_now(folder)) {
                 return Some(fs_ops::on_another_volume(path));
             }
-            fs_ops::atomic_noclobber_rename(&filling, destination).err()
-        })
+            // The entry holds what the copy wrote, which is less than the
+            // look counted when a part of the item stays. Written while
+            // the item is still whole: a write that stops part way then
+            // loses nothing.
+            destination
+                .parent()
+                .map_or(Ok(()), |entry| set_entry_size(entry, record.copied_bytes()))
+                .and_then(|()| fs_ops::atomic_noclobber_rename(&filling, destination))
+                .err()
+        })?;
+        let kept_an_entry = record.kept_an_entry().is_some();
+        match removal {
+            fs_ops::Removal::All => Ok(()),
+            // The entry copies an item that is still whole at its path.
+            fs_ops::Removal::Nothing => Err(MoveError::NothingMoved(stays_at_its_path(
+                path,
+                if kept_an_entry {
+                    Stays::EntryKept
+                } else {
+                    Stays::Changed
+                },
+            ))),
+            fs_ops::Removal::Part => Err(MoveError::PartStays(stays_at_its_path(
+                path,
+                if !record.is_whole() {
+                    Stays::TooMany
+                } else if kept_an_entry {
+                    Stays::EntryKept
+                } else {
+                    Stays::Changed
+                },
+            ))),
+        }
     }
 
     /// A rename that never replaces: a name that is taken fails with
@@ -915,11 +996,12 @@ impl LocalTrash {
         }
     }
 
-    /// Removes every entry, and what a removal that stopped part way
-    /// left an hour ago or more. Returns how many entries were removed.
-    pub fn empty(&self) -> usize {
-        let removed = self
-            .list()
+    /// Removes the entries in `listed`, as [`Self::list`] gave them, and
+    /// what a removal that stopped part way left an hour ago or more. An
+    /// entry that came after the list stays: nobody saw it. Returns how
+    /// many entries were removed.
+    pub fn empty(&self, listed: &[TrashEntry]) -> usize {
+        let removed = listed
             .iter()
             .filter(|entry| self.remove_entry(&entry.id))
             .count();
@@ -948,107 +1030,123 @@ impl LocalTrash {
     }
 }
 
-/// The folder of the trash on the volume of `path`, which holds a
-/// folder for each profile: `<volume root>/.vapor/trash`. `None` when
-/// `path` is on the volume of `home`, the trash folder of the runtime
-/// directory, or when the volume cannot be told.
-fn volume_trash_folder(path: &Path, home: &Path) -> Option<PathBuf> {
-    if fs_ops::same_volume(path, home).ok()? {
-        return None;
-    }
-    let top = fs_ops::volume_root_of(path).ok()?;
+/// The folder of the install `scope` in the trash on the volume of
+/// `path`, which holds a folder for each profile of the install:
+/// `<volume root>/.vapor/volume-trash/<scope>`. `None` when `path` is on
+/// the volume of `home`, the trash folder of the runtime directory, or
+/// when the volume cannot be told. The trash folder of the runtime
+/// directory is never in it, also where the runtime directory is
+/// `<volume root>/.vapor`.
+fn volume_trash_folder(path: &Path, home: &Path, scope: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    let pinned = pinned_volumes::top_of(path);
+    #[cfg(not(test))]
+    let pinned = None;
+    let top = match pinned {
+        Some(top) => top,
+        None => {
+            if fs_ops::same_volume(path, home).ok()? {
+                return None;
+            }
+            fs_ops::volume_root_of(path).ok()?
+        }
+    };
     Some(
         top.join(constants::runtime::VAPOR_DIRECTORY_NAME)
-            .join(constants::runtime::TRASH_DIRECTORY_NAME),
+            .join(constants::runtime::VOLUME_TRASH_DIRECTORY_NAME)
+            .join(scope),
     )
 }
 
-/// The trash folder of each profile: every one in `home`, the trash
-/// folder of the runtime directory, and the one of each of `profiles`
-/// in the trash folder on the volume of each of `local_roots` that is
-/// on another volume. The trash folder of a volume can hold the folders
-/// of another install, so a name that is not one of `profiles` is left
-/// alone there. A link is no folder of a profile, and is not followed.
-fn profile_trash_folders(
+/// The trash folder of each profile of this install, with the id of the
+/// profile: every one in `home`, the trash folder of the runtime
+/// directory, and every one in the folder of this install (the scope of
+/// `device_id`) in the trash on the volume of each of `local_roots`
+/// that is on another volume. The folders of other installs on that
+/// volume are never read. A link is no folder of a profile, and is not
+/// followed, and a folder whose name is no profile id is of no profile.
+/// The purge reads these folders, and `vapor trash` lists, restores,
+/// and empties the same ones.
+pub fn profile_trash_folders(
     home: &Path,
     local_roots: &[PathBuf],
-    profiles: &[String],
-) -> Vec<PathBuf> {
+    device_id: &str,
+) -> Vec<(String, PathBuf)> {
     let mut on_volumes: Vec<PathBuf> = Vec::new();
-    for root in local_roots {
-        if let Some(folder) = volume_trash_folder(root, home)
-            && !on_volumes.contains(&folder)
-        {
-            on_volumes.push(folder);
+    if let Some(scope) = vapor_shared::runtime_paths::volume_trash_scope(device_id) {
+        for root in local_roots {
+            if let Some(folder) = volume_trash_folder(root, home, &scope)
+                && !on_volumes.contains(&folder)
+            {
+                on_volumes.push(folder);
+            }
         }
     }
-    profile_folders_in(home, &on_volumes, profiles)
+    profile_folders_in(home, &on_volumes)
+        .into_iter()
+        .filter_map(|folder| Some((folder.file_name()?.to_str()?.to_string(), folder)))
+        .filter(|(profile_id, _)| crate::profiles::is_valid_profile_id(profile_id))
+        .collect()
 }
 
-fn profile_folders_in(home: &Path, on_volumes: &[PathBuf], profiles: &[String]) -> Vec<PathBuf> {
-    let is_a_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-    let mut folders: Vec<PathBuf> = fs::read_dir(home)
+/// The folders in `home` and in each of `on_volumes`, with no link.
+fn profile_folders_in(home: &Path, on_volumes: &[PathBuf]) -> Vec<PathBuf> {
+    std::iter::once(home)
+        .chain(on_volumes.iter().map(PathBuf::as_path))
+        .flat_map(folders_in)
+        .collect()
+}
+
+fn folders_in(folder: &Path) -> Vec<PathBuf> {
+    fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| is_a_folder(path))
-        .collect();
-    for on_volume in on_volumes {
-        folders.extend(
-            profiles
-                .iter()
-                .map(|id| on_volume.join(id))
-                .filter(|path| is_a_folder(path)),
-        );
-    }
-    folders
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .collect()
 }
 
-/// A purge of the trash of every profile that is not in `running`, as
-/// a job that owns what it needs: in the trash folder of the runtime
-/// directory (`trash_root`), and in the one on the volume of each of
-/// `local_roots` for each of `profiles`, the profiles of `vapor.json`.
+/// A purge of each trash folder of this install that no runtime
+/// purges, as a job that owns what it needs: in the trash folder of the
+/// runtime directory (`trash_root`), and in the folder of this install
+/// (`device_id`) in the trash on the volume of each of `local_roots`.
 /// A profile that is disabled, or that left `vapor.json`, has no
 /// runtime to purge its trash; without this its discarded files would
-/// stay for ever. The retention is the same one, counted from each
+/// stay for ever. A profile in `running`, with its local folder, purges
+/// its own folder at home and on the volume of that local folder, and
+/// nothing else: its folder on a volume that its local folder left is
+/// purged here. The retention is the same one, counted from each
 /// discard.
 pub fn purge_other_profiles_job(
     trash_root: PathBuf,
     local_roots: Vec<PathBuf>,
-    profiles: Vec<String>,
-    running: Vec<String>,
+    device_id: String,
+    running: Vec<(String, Option<PathBuf>)>,
     retention: Duration,
     now: SystemTime,
 ) -> impl FnOnce() -> usize + Send + 'static {
     move || {
-        purge_profiles_that_do_not_run(
-            &profile_trash_folders(&trash_root, &local_roots, &profiles),
-            &running,
-            retention,
-            now,
-        )
+        let scope = vapor_shared::runtime_paths::volume_trash_scope(&device_id);
+        let purged_by_a_runtime: Vec<PathBuf> = running
+            .iter()
+            .flat_map(|(id, local_root)| {
+                let on_its_volume = scope
+                    .as_deref()
+                    .zip(local_root.as_deref())
+                    .and_then(|(scope, local_root)| {
+                        volume_trash_folder(local_root, &trash_root, scope)
+                    })
+                    .map(|folder| folder.join(id));
+                std::iter::once(trash_root.join(id)).chain(on_its_volume)
+            })
+            .collect();
+        profile_trash_folders(&trash_root, &local_roots, &device_id)
+            .into_iter()
+            .filter(|(_, folder)| !purged_by_a_runtime.contains(folder))
+            .map(|(_, folder)| purge_location(&folder, retention, now))
+            .sum()
     }
-}
-
-/// Purges each of the trash folders `folders` of a profile that is not
-/// in `running`.
-fn purge_profiles_that_do_not_run(
-    folders: &[PathBuf],
-    running: &[String],
-    retention: Duration,
-    now: SystemTime,
-) -> usize {
-    folders
-        .iter()
-        .filter(|folder| {
-            folder
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| !running.iter().any(|id| id == name))
-        })
-        .map(|folder| purge_location(folder, retention, now))
-        .sum()
 }
 
 /// One UTC day of Vapor's trash on one volume: what every profile
@@ -1061,10 +1159,10 @@ pub struct TrashDay {
     entries: Vec<PathBuf>,
 }
 
-/// The days of Vapor's trash on `volume`, oldest first: every entry of
-/// every profile in `home`, the trash folder of the runtime directory,
-/// and of each of `profiles` in the trash folder on the volume of
-/// `path` ([`profile_trash_folders`]). An entry on another volume
+/// The days of the trash of this install on `volume`, oldest first:
+/// every entry of every profile in `home`, the trash folder of the
+/// runtime directory, and in the folder of this install (`device_id`)
+/// in the trash on the volume of `path` ([`profile_trash_folders`]). An entry on another volume
 /// counts for nothing. An entry counts on the day of its discard, and
 /// with no item or no readable metadata on the day that its folder last
 /// changed. Such an entry counts only once its folder has not changed
@@ -1075,14 +1173,14 @@ pub fn days_on_volume(
     home: &Path,
     path: &Path,
     volume: &fs_ops::VolumeId,
-    profiles: &[String],
+    device_id: &str,
     now: SystemTime,
 ) -> Vec<TrashDay> {
-    days_in(
-        &profile_trash_folders(home, &[path.to_path_buf()], profiles),
-        volume,
-        now,
-    )
+    let folders: Vec<PathBuf> = profile_trash_folders(home, &[path.to_path_buf()], device_id)
+        .into_iter()
+        .map(|(_, folder)| folder)
+        .collect();
+    days_in(&folders, volume, now)
 }
 
 fn days_in(folders: &[PathBuf], volume: &fs_ops::VolumeId, now: SystemTime) -> Vec<TrashDay> {
@@ -1229,25 +1327,159 @@ enum MoveError {
     /// The entry holds a complete copy, and the original could not be
     /// removed, or only a part of it was.
     CopiedNotRemoved(io::Error),
+    /// The entry holds a copy of what the copy read, and a part of the
+    /// item went from its path. The rest stays there: it came or
+    /// changed while it was copied, or the copy did not read it.
+    PartStays(io::Error),
+}
+
+/// Why a move by a copy left an item at its path, in whole or in part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stays {
+    /// A part of it came or changed while it was copied.
+    Changed,
+    /// It holds more entries than one copy reads
+    /// ([`fs_ops::CopyRecord::MOST_ENTRIES`]): the rest goes in the
+    /// next move.
+    TooMany,
+    /// It holds an entry that the trash could not make, which stays at
+    /// its path: a link (Windows with no right to make links), or a
+    /// name that folds to one the trash has from the same item. The
+    /// name goes in the next move.
+    EntryKept,
+}
+
+#[derive(Debug)]
+struct StaysAtItsPath {
+    path: PathBuf,
+    why: Stays,
+}
+
+impl std::fmt::Display for StaysAtItsPath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.why {
+            Stays::Changed => write!(
+                formatter,
+                "{} stays at its path: a part of it came or changed while it was copied to the trash",
+                self.path.display()
+            ),
+            Stays::TooMany => write!(
+                formatter,
+                "{} stays at its path in part: one move to a trash on another volume copies at most {} files and folders",
+                self.path.display(),
+                fs_ops::CopyRecord::MOST_ENTRIES
+            ),
+            Stays::EntryKept => write!(
+                formatter,
+                "{} stays at its path in part: a link or a name in it cannot be made in the trash on another volume",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StaysAtItsPath {}
+
+fn stays_at_its_path(path: &Path, why: Stays) -> io::Error {
+    io::Error::other(StaysAtItsPath {
+        path: path.to_path_buf(),
+        why,
+    })
+}
+
+/// Writes `size_bytes` into the metadata of the entry at `entry_dir`,
+/// when it holds another size. The entry is still filled, so no reader
+/// sees the file while it is written. A write that fails leaves an entry
+/// that nothing lists, so the caller must not need the entry then.
+fn set_entry_size(entry_dir: &Path, size_bytes: u64) -> io::Result<()> {
+    let mut entry = read_entry(entry_dir).ok_or_else(|| {
+        io::Error::other(format!(
+            "the trash entry {} has no metadata",
+            entry_dir.display()
+        ))
+    })?;
+    if entry.size_bytes == size_bytes {
+        return Ok(());
+    }
+    entry.size_bytes = size_bytes;
+    write_entry(entry_dir, &entry)
+}
+
+/// Writes the metadata file of the entry at `entry_dir`.
+fn write_entry(entry_dir: &Path, entry: &TrashEntry) -> io::Result<()> {
+    let meta = serde_json::to_vec_pretty(entry).map_err(io::Error::other)?;
+    fs::write(
+        entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
+        meta,
+    )
+}
+
+/// Whether the trash folder of a volume that refused a location,
+/// `location` in it, is the first of its volume to refuse in this run:
+/// the WARNING says it one time for each volume, and later discards
+/// there say it at DEBUG.
+fn first_refusal_on_the_volume_of(location: &Path) -> bool {
+    static REFUSED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    // `<volume root>/.vapor/volume-trash`, above the install and the
+    // profile.
+    let volume = location.ancestors().nth(2).unwrap_or(location);
+    REFUSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(volume.to_path_buf())
+}
+
+/// Why a discard left its item at its path, when that is the reason it
+/// failed.
+pub(crate) fn why_it_stays(error: &io::Error) -> Option<Stays> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<StaysAtItsPath>())
+        .map(|stays| stays.why)
 }
 
 /// Moves `path` to `destination` on another volume: a copy, then the
-/// removal of the original. Both take only what is on `volume`, the
-/// volume of `path` as it was looked at. A copy that fails leaves the
-/// original untouched, and so does a copy after which `stays` names a
-/// reason: a disk was mounted in the folder while it was copied, or
-/// the sync root is another folder now.
+/// removal of what the copy read. Both take only what is on `volume`,
+/// the volume of `path` as it was looked at. A copy that fails leaves
+/// the original untouched, and so does a copy after which `stays` names
+/// a reason: a disk was mounted in the folder while it was copied, or
+/// the sync root is another folder now. The removal takes an entry only
+/// while it is as the copy read it, and a folder only once it is empty,
+/// so what came or changed during the copy stays at its path. The
+/// answer says how much of the item went.
 fn copy_then_remove(
     path: &Path,
     destination: &Path,
     volume: &fs_ops::VolumeId,
-    stays: impl FnOnce() -> Option<io::Error>,
-) -> Result<(), MoveError> {
-    fs_ops::copy_on_volume(path, destination, volume).map_err(MoveError::NothingMoved)?;
-    if let Some(reason) = stays() {
+    copy: impl FnOnce(&Path, &Path, &fs_ops::VolumeId) -> io::Result<fs_ops::CopyRecord>,
+    stays: impl FnOnce(&fs_ops::CopyRecord) -> Option<io::Error>,
+) -> Result<(fs_ops::Removal, fs_ops::CopyRecord), MoveError> {
+    let record = copy(path, destination, volume).map_err(MoveError::NothingMoved)?;
+    if let Some(why) = record.kept_an_entry() {
+        crate::logging::info(
+            "A link or a name in an item that goes to the trash on another volume cannot be made there; it stays at its path",
+            &[
+                ("path", path.display().to_string()),
+                ("error", why.to_string()),
+            ],
+        );
+        // The item is that link: the copy made nothing, and the item
+        // stays whole.
+        if fs::symlink_metadata(destination).is_err() {
+            return Err(MoveError::NothingMoved(stays_at_its_path(
+                path,
+                Stays::EntryKept,
+            )));
+        }
+    }
+    if let Some(reason) = stays(&record) {
         return Err(MoveError::NothingMoved(reason));
     }
-    fs_ops::remove_on_volume(path, volume).map_err(MoveError::CopiedNotRemoved)
+    fs_ops::remove_as_copied(path, volume, &record)
+        .map(|removal| (removal, record))
+        .map_err(MoveError::CopiedNotRemoved)
 }
 
 /// Copies the item `payload` of the entry `id` from a trash on another
@@ -1272,7 +1504,21 @@ fn copy_back(payload: &Path, names: [&Path; 2], id: &str) -> io::Result<PathBuf>
     };
     let before = node();
     let staging = staging_path(names[0], id);
-    let landed = fs_ops::copy_on_volume(payload, &staging, &volume).and_then(|()| {
+    let landed = fs_ops::copy_on_volume(payload, &staging, &volume).and_then(|record| {
+        // A restore puts the whole item back, or nothing of it.
+        if let Some(why) = record.kept_an_entry() {
+            return Err(io::Error::other(format!(
+                "trash entry {id} holds a link or a name that cannot be made at its path ({why}); copy {} by hand",
+                payload.display()
+            )));
+        }
+        if !record.is_whole() {
+            return Err(io::Error::other(format!(
+                "trash entry {id} holds more than {} files and folders, the most that one restore to another volume copies; copy {} by hand",
+                fs_ops::CopyRecord::MOST_ENTRIES,
+                payload.display()
+            )));
+        }
         if before.is_none() || node() != before {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1903,6 +2149,43 @@ fn tree_size(root: &Path) -> u64 {
         .sum()
 }
 
+/// Tests stand in another volume for a folder without a second disk.
+#[cfg(test)]
+pub(crate) mod pinned_volumes {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static TOPS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Puts each path under `top` on a volume of its own whose top is
+    /// `top`, on this thread, until the guard drops.
+    #[must_use]
+    pub(crate) fn pin(top: &Path) -> Guard {
+        TOPS.with(|tops| tops.borrow_mut().push(top.to_path_buf()));
+        Guard(top.to_path_buf())
+    }
+
+    pub(crate) struct Guard(PathBuf);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TOPS.with(|tops| tops.borrow_mut().retain(|top| *top != self.0));
+        }
+    }
+
+    /// The pinned top of the volume of `path`.
+    pub(super) fn top_of(path: &Path) -> Option<PathBuf> {
+        TOPS.with(|tops| {
+            tops.borrow()
+                .iter()
+                .find(|top| path.starts_with(top))
+                .cloned()
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2147,7 +2430,7 @@ mod tests {
 
         let error = trash.restore(&id).expect_err("no lock");
         assert!(error.to_string().contains("cannot lock"), "{error}");
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert_eq!(trash.list().len(), 1);
         assert!(!file.exists(), "the item came back with no lock");
     }
@@ -2184,7 +2467,7 @@ mod tests {
 
         open_fails(Some(io::ErrorKind::PermissionDenied));
         assert_eq!(remove_days(&days()[..1]), (0, 0));
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert_eq!(trash.list().len(), 2);
 
         open_fails(Some(io::ErrorKind::StorageFull));
@@ -2197,7 +2480,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![late]
         );
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         open_fails(None);
         assert!(names_in(trash.root()).is_empty());
     }
@@ -2272,7 +2555,7 @@ mod tests {
             move |_| {
                 if emptied.get().is_none() {
                     fs::write(&saved, b"new").expect("a file saved in the restored folder");
-                    emptied.set(Some(trash.empty()));
+                    emptied.set(Some(trash.empty(&trash.list())));
                 }
             }
         });
@@ -2404,12 +2687,12 @@ mod tests {
         CLAIM_FAILS.with(|fails| fails.set(Some(io::ErrorKind::PermissionDenied)));
 
         let error = remove_entry_dir(&entry_dir).expect_err("the claim fails");
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         CLAIM_FAILS.with(|fails| fails.set(None));
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(trash.list().len(), 1);
         assert_eq!(fs::read(entry_dir.join("a.txt")).expect("the item"), b"a");
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(names_in(trash.root()).is_empty());
     }
 
@@ -2442,26 +2725,26 @@ mod tests {
         let (_, new) = claimed("new.txt", SystemTime::now());
         assert!(trash.list().is_empty());
         trash.purge_expired(SystemTime::now());
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(new.exists(), "a claim that can still run went");
         trash.purge_expired(SystemTime::now() + Duration::from_secs(2 * 3_600));
         assert!(!new.exists());
         let (_, old) = claimed("old.txt", two_hours_ago);
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(!old.exists());
 
         let (entry_dir, held) = claimed("held.txt", two_hours_ago);
         let hold = Hold::lock(&entry_dir, false).expect("lock").expect("free");
         trash.purge_expired(SystemTime::now());
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(held.exists(), "a claim whose entry is held went");
         drop(hold);
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert!(!held.exists());
 
         LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(Some(io::ErrorKind::Unsupported)));
         let (_, unlocked) = claimed("unlocked.txt", two_hours_ago);
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         LOCK_FILE_OPEN_FAILS.with(|fails| fails.set(None));
         assert!(!unlocked.exists());
         assert!(names_in(trash.root()).is_empty());
@@ -2503,7 +2786,7 @@ mod tests {
                     }
                 });
                 trash.purge_expired(SystemTime::now());
-                assert_eq!(trash.empty(), 0);
+                assert_eq!(trash.empty(&trash.list()), 0);
                 let claimed = names_in(trash.root())
                     .into_iter()
                     .find(|name| name.contains(CLAIM_SUFFIX))
@@ -2572,7 +2855,7 @@ mod tests {
             let (trash, second, stopped) = (trash.clone(), second.clone(), stopped.clone());
             move |entry_dir| {
                 remove_a_stopped_claim(&stopped, entry_dir, stopped_at, SystemTime::now());
-                assert_eq!(trash.empty(), 0);
+                assert_eq!(trash.empty(&trash.list()), 0);
                 trash.purge_expired(SystemTime::now());
                 let claimed = names_in(trash.root())
                     .into_iter()
@@ -2671,7 +2954,7 @@ mod tests {
         assert!(trash.list().is_empty());
         let error = trash.restore("100-0000").expect_err("no entry");
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         trash.purge_expired(SystemTime::now() + Duration::from_secs(30 * 24 * 3_600));
         assert_eq!(
             fs::read(elsewhere.join("victim.txt")).expect("victim"),
@@ -2764,6 +3047,329 @@ mod tests {
         let payload = payload_path(&trash.entry_dir(&id).expect("the entry"), "docs");
         assert_eq!(fs::read(payload.join("a.txt")).expect("a"), b"a");
         assert_eq!(fs::read(payload.join("inner/b.txt")).expect("b"), b"b");
+    }
+
+    /// A discard into a trash on another volume copies a link as a link
+    /// with the same target text, and never follows it: a link in a
+    /// folder, and a link that is the whole discard. The link leaves its
+    /// path only once its copy is in the entry, and the discard is done.
+    /// A restore by a copy brings it back the same way.
+    #[cfg(unix)]
+    #[test]
+    fn a_discard_by_a_copy_moves_a_link_as_a_link() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("project");
+        fs::create_dir_all(&folder).expect("folder");
+        fs::write(folder.join("a.txt"), b"a").expect("file");
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("the target");
+        fs::write(elsewhere.join("kept.txt"), b"kept").expect("a file of the target");
+        std::os::unix::fs::symlink(&elsewhere, folder.join("linked")).expect("a link");
+        let top = root.join("shortcut");
+        std::os::unix::fs::symlink("no/such/target", &top).expect("a link at the top");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+
+        for (item, name, link, target) in [
+            (&folder, "project", "linked", elsewhere.as_path()),
+            (&top, "shortcut", "", Path::new("no/such/target")),
+        ] {
+            let Disposition::Managed(id) = trash
+                .discard(item, "cloud-delete", at(100), &|| true)
+                .expect("the discard is done")
+            else {
+                panic!("managed trash expected");
+            };
+            assert!(
+                fs::symlink_metadata(item).is_err(),
+                "{name}: the item left its path"
+            );
+            let payload = payload_path(&trash.entry_dir(&id).expect("the entry"), name);
+            let copied = if link.is_empty() {
+                payload
+            } else {
+                assert_eq!(fs::read(payload.join("a.txt")).expect("a"), b"a");
+                payload.join(link)
+            };
+            assert!(
+                fs::symlink_metadata(&copied)
+                    .expect("the copy of the link")
+                    .file_type()
+                    .is_symlink(),
+                "{name}: a link is never followed"
+            );
+            assert_eq!(
+                fs::read_link(&copied).expect("its target"),
+                target,
+                "{name}"
+            );
+
+            // The restore is a copy too, and brings the link back.
+            assert_eq!(trash.restore(&id).expect("the restore"), *item);
+            // No trailing separator, which would follow the link.
+            let back = if link.is_empty() {
+                item.clone()
+            } else {
+                item.join(link)
+            };
+            assert_eq!(
+                fs::read_link(back).expect("the link is back"),
+                target,
+                "{name}"
+            );
+            assert!(trash.entry(&id).is_none(), "{name}: the entry is gone");
+        }
+        assert_eq!(
+            fs::read(elsewhere.join("kept.txt")).expect("the target stays"),
+            b"kept"
+        );
+    }
+
+    /// A discard into a trash on another volume copies the folder. While
+    /// it copies, a program saves a file of the folder by a rename over
+    /// it, appends to another, and makes a new one. Those three stay at
+    /// their path, the entry holds what the copy read, and the discard
+    /// says that the folder stays. The next discard moves the rest.
+    #[test]
+    fn a_discard_by_a_copy_leaves_what_came_or_changed_during_the_copy() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("album");
+        fs::create_dir_all(folder.join("inner")).expect("folder");
+        for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+            fs::write(folder.join(name), name).expect("file");
+        }
+        fs::write(folder.join("inner/e.jpg"), b"e").expect("file");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        let changed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let hook = {
+            let (folder, changed) = (folder.clone(), changed.clone());
+            let saved = temp.path().join("saved.tmp");
+            fs_ops::copy_hook::set(move |destination| {
+                // The copy fills the entry under a name of its own.
+                let Some(copy) = destination.ancestors().find(|ancestor| {
+                    ancestor
+                        .parent()
+                        .map(|entry| filling_path(&entry.join("album")))
+                        == Some(ancestor.to_path_buf())
+                }) else {
+                    return;
+                };
+                let mut copied: Vec<_> = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+                    .into_iter()
+                    .filter(|name| copy.join(name).is_file())
+                    .collect();
+                copied.sort_unstable();
+                if !changed.borrow().is_empty() || copied.len() < 2 {
+                    return;
+                }
+                fs::write(&saved, b"saved during the copy").expect("save");
+                fs::rename(&saved, folder.join(copied[0])).expect("an atomic save");
+                let mut grown = fs::OpenOptions::new()
+                    .append(true)
+                    .open(folder.join(copied[1]))
+                    .expect("open to append");
+                io::Write::write_all(&mut grown, b" and more").expect("grow");
+                fs::write(folder.join("new.jpg"), b"new").expect("a new file");
+                changed.borrow_mut().extend([copied[0], copied[1]]);
+            })
+        };
+
+        let stays = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect_err("a part stays");
+        drop(hook);
+        assert_eq!(why_it_stays(&stays), Some(Stays::Changed), "{stays}");
+        let changed = changed.borrow().clone();
+        assert_eq!(changed.len(), 2, "the program wrote during the copy");
+        let mut left: Vec<_> = fs::read_dir(&folder)
+            .expect("the folder stays")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut expected = vec![changed[0].to_string(), changed[1].to_string()];
+        expected.push("new.jpg".to_string());
+        expected.sort();
+        assert_eq!(
+            left, expected,
+            "what came or changed stays, and nothing else"
+        );
+        assert_eq!(
+            fs::read(folder.join(changed[0])).expect("saved"),
+            b"saved during the copy"
+        );
+        let entries = trash.list();
+        assert_eq!(entries.len(), 1, "the entry holds the part that went");
+        let payload = payload_path(&trash.entry_dir(&entries[0].id).expect("entry"), "album");
+        for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+            assert_eq!(fs::read(payload.join(name)).expect("copy"), name.as_bytes());
+        }
+        assert_eq!(fs::read(payload.join("inner/e.jpg")).expect("copy"), b"e");
+
+        trash
+            .discard(&folder, "cloud-delete", at(101), &|| true)
+            .expect("the rest goes");
+        assert!(!folder.exists());
+        assert_eq!(trash.list().len(), 2);
+    }
+
+    /// A discard that moves a part of a folder by a copy (the folder
+    /// holds more entries than one copy reads) gives the entry the size
+    /// of what it holds, and not the size of the whole folder.
+    #[test]
+    fn the_entry_of_a_part_has_the_size_of_what_it_holds() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("album");
+        fs::create_dir_all(&folder).expect("folder");
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            fs::write(folder.join(name), b"12345").expect("file");
+        }
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        // The folder and one file in each copy.
+        trash.copy_room = Some(2);
+
+        let stays = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect_err("a part stays");
+        assert_eq!(why_it_stays(&stays), Some(Stays::TooMany), "{stays}");
+        let entries = trash.list();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].size_bytes, 5,
+            "the one file that the entry holds"
+        );
+    }
+
+    /// The size of the entry is written while the item is still whole. A
+    /// write that fails then leaves the item at its path, and never an
+    /// entry that nothing lists with the one copy of what went.
+    #[test]
+    fn an_entry_whose_size_cannot_be_written_leaves_the_item_whole() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("album");
+        fs::create_dir_all(&folder).expect("folder");
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            fs::write(folder.join(name), b"12345").expect("file");
+        }
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        trash.copy_room = Some(2);
+        // The metadata of the entry is lost after the copy starts.
+        let hook = fs_ops::copy_hook::set(|destination| {
+            if let Some(entry_dir) = destination.parent() {
+                let _ =
+                    fs::remove_file(entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME));
+            }
+        });
+
+        trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect_err("the size cannot be written");
+        drop(hook);
+        let mut left = names_in(&folder);
+        left.sort();
+        assert_eq!(left, vec!["a.jpg", "b.jpg", "c.jpg"], "nothing went");
+        assert!(names_in(trash.root()).is_empty(), "no entry stays");
+    }
+
+    /// A folder of a volume that tells case apart holds two names that
+    /// the trash has one name for. The first one goes, the second one
+    /// stays and goes with the next discard, and each is in the trash
+    /// with its own content.
+    #[cfg(unix)]
+    #[test]
+    fn two_names_that_the_trash_folds_to_one_both_reach_the_trash() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let folder = root.join("album");
+        fs::create_dir_all(&folder).expect("folder");
+        fs::write(folder.join("notes"), b"the second one").expect("file");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        let hook = fs_ops::copy_hook::set(|destination| {
+            if destination.ends_with("notes") {
+                fs::write(destination, b"the first one").expect("the first one");
+            }
+        });
+
+        let stays = trash
+            .discard(&folder, "cloud-delete", at(100), &|| true)
+            .expect_err("the second one stays");
+        drop(hook);
+        assert_eq!(why_it_stays(&stays), Some(Stays::EntryKept), "{stays}");
+        assert_eq!(
+            fs::read(folder.join("notes")).expect("stays"),
+            b"the second one"
+        );
+        trash
+            .discard(&folder, "cloud-delete", at(101), &|| true)
+            .expect("the rest goes");
+        assert!(!folder.exists());
+
+        // A restore that finds its name taken puts nothing back.
+        let id = trash.list()[0].id.clone();
+        let hook = fs_ops::copy_hook::set(|destination| {
+            if destination.ends_with("notes") {
+                fs::write(destination, b"in the way").expect("a file in the way");
+            }
+        });
+        let error = trash.restore(&id).expect_err("a part cannot be made");
+        drop(hook);
+        assert!(error.to_string().contains("by hand"), "{error}");
+        assert!(names_in(&root).is_empty(), "a part of it was put back");
+        assert_eq!(trash.restore(&id).expect("restored"), folder);
+        assert_eq!(
+            fs::read(folder.join("notes")).expect("back"),
+            b"the second one"
+        );
+    }
+
+    /// A file that a program saves by a rename over it after the copy
+    /// read it is another file: it stays at its path, the discard says
+    /// so, and no entry describes it.
+    #[test]
+    fn a_file_saved_after_its_copy_stays_and_leaves_no_entry() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let file = root.join("notes.txt");
+        fs::write(&file, b"read by the copy").expect("file");
+        let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+        trash.rename_crosses_devices = true;
+        let saved = std::cell::Cell::new(false);
+        // The look at the root after the copy, before the removal.
+        let root_is_there = || {
+            let copied = fs::read_dir(trash.root())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| filling_path(&entry.path().join("notes.txt")).is_file());
+            if copied && !saved.replace(true) {
+                let saving = temp.path().join("saving.tmp");
+                fs::write(&saving, b"saved after it").expect("save");
+                fs::rename(&saving, &file).expect("an atomic save");
+            }
+            true
+        };
+
+        let stays = trash
+            .discard(&file, "cloud-delete", at(100), &root_is_there)
+            .expect_err("the file stays");
+        assert!(saved.get(), "the save came after the copy");
+        assert_eq!(why_it_stays(&stays), Some(Stays::Changed), "{stays}");
+        assert_eq!(fs::read(&file).expect("stays"), b"saved after it");
+        assert!(trash.list().is_empty());
+        assert!(
+            names_in(trash.root()).is_empty(),
+            "no entry stays: {:?}",
+            names_in(trash.root())
+        );
     }
 
     /// The names in a trash folder: the entry folders and their lock
@@ -2982,7 +3588,7 @@ mod tests {
             trash.restore(&held).expect_err("held").kind(),
             io::ErrorKind::ResourceBusy
         );
-        assert_eq!(trash.empty(), 0);
+        assert_eq!(trash.empty(&trash.list()), 0);
         assert_eq!(trash.purge_expired(later), 0);
         assert_eq!(
             remove_days(&days_in(&[trash.root().to_path_buf()], &volume, later)),
@@ -2992,7 +3598,7 @@ mod tests {
 
         lock.unlock().expect("the other process lets go");
         drop(lock);
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(names_in(trash.root()).is_empty(), "no lock file stays");
     }
 
@@ -3058,7 +3664,7 @@ mod tests {
         );
 
         fs::remove_file(trash.root().join(format!("{second}.lock"))).expect("an older entry");
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(names_in(trash.root()).is_empty());
 
         let left = trash.root().join("100000-0042.lock");
@@ -3307,7 +3913,7 @@ mod tests {
         discard("a", "newest.txt", 7, 11 * DAY + 10);
 
         let volume = fs_ops::volume_of(&root).expect("volume");
-        let days = days_on_volume(&home, &root, &volume, &[], at(12 * DAY));
+        let days = days_on_volume(&home, &root, &volume, "this-device", at(12 * DAY));
         assert_eq!(
             days.iter()
                 .map(|day| (day.day, day.bytes, day.entries.len()))
@@ -3316,7 +3922,7 @@ mod tests {
         );
 
         assert_eq!(remove_days(&days[..1]), (1, 3));
-        let left = days_on_volume(&home, &root, &volume, &[], at(12 * DAY));
+        let left = days_on_volume(&home, &root, &volume, "this-device", at(12 * DAY));
         assert_eq!(left.iter().map(|day| day.day).collect::<Vec<_>>(), vec![11]);
         let listed = |profile: &str| {
             LocalTrash::open(profile, home.join(profile))
@@ -3329,11 +3935,75 @@ mod tests {
         assert_eq!(listed("b"), vec!["newer.txt"]);
     }
 
+    /// The folder of an install on a volume: `<volume>/.vapor/volume-trash/<scope>`.
+    fn install_folder_on(disk: &Path, device_id: &str) -> PathBuf {
+        disk.join(".vapor/volume-trash")
+            .join(vapor_shared::runtime_paths::volume_trash_scope(device_id).expect("a scope"))
+    }
+
+    /// The trash folders of this install are its profile folders at home
+    /// and in its folder on the volume of each local folder: never a
+    /// folder of another install on that volume, a link, or a folder
+    /// whose name is no profile id.
+    #[test]
+    fn the_trash_folders_of_this_install_are_at_home_and_in_its_folder_on_each_volume() {
+        let temp = TempDir::new().expect("temp");
+        let home = temp.path().join("trash");
+        let disk = temp.path().join("disk");
+        let _pin = pinned_volumes::pin(&disk);
+        let ours = install_folder_on(&disk, "this-device");
+        let theirs = install_folder_on(&disk, "other-device");
+        for folder in [
+            home.join("a"),
+            home.join("removed"),
+            home.join("Not A Profile"),
+            ours.join("a"),
+            ours.join("gone"),
+            theirs.join("a"),
+            temp.path().join("elsewhere"),
+        ] {
+            fs::create_dir_all(folder).expect("folder");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join("elsewhere"), ours.join("linked"))
+            .expect("a link");
+
+        // Two local folders on one volume read its folder one time.
+        let mut found = profile_trash_folders(
+            &home,
+            &[disk.join("sync"), disk.join("other-sync")],
+            "this-device",
+        );
+        found.sort();
+        let mut expected = vec![
+            ("a".to_string(), home.join("a")),
+            ("a".to_string(), ours.join("a")),
+            ("gone".to_string(), ours.join("gone")),
+            ("removed".to_string(), home.join("removed")),
+        ];
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    /// The purge reads the folder of this install on the volume of each
+    /// local folder, and never the folder of another install. A profile
+    /// that runs keeps its folder at home and on the volume of its local
+    /// folder; its folder on a volume that its local folder left is
+    /// purged as the folder of a profile with no runtime.
     #[test]
     fn the_purge_of_profiles_that_do_not_run_reaches_each_trash_folder() {
         let temp = TempDir::new().expect("temp");
         let home = temp.path().join("trash");
-        let on_volume = temp.path().join("volume/.vapor/trash");
+        let (old_disk, new_disk) = (temp.path().join("old-disk"), temp.path().join("new-disk"));
+        let _pins = (
+            pinned_volumes::pin(&old_disk),
+            pinned_volumes::pin(&new_disk),
+        );
+        let on_old = install_folder_on(&old_disk, "this-device");
+        let on_new = install_folder_on(&new_disk, "this-device");
+        // Another install on the same volume, with a profile of the
+        // same id.
+        let theirs = install_folder_on(&old_disk, "other-device");
         let root = temp.path().join("root");
         fs::create_dir_all(&root).expect("root");
         let retention = Duration::from_secs(3_600);
@@ -3350,34 +4020,33 @@ mod tests {
             .expect("discard");
         };
         discard(&home, "off", "home.txt");
-        discard(&on_volume, "off", "volume.txt");
-        discard(&on_volume, "running", "kept.txt");
+        discard(&on_old, "off", "volume.txt");
+        discard(&home, "running", "kept-at-home.txt");
+        discard(&on_new, "running", "kept.txt");
+        // The local folder of the running profile was on the old disk.
+        discard(&on_old, "running", "left-behind.txt");
+        // A profile that left vapor.json.
+        discard(&on_old, "gone", "left.txt");
+        discard(&theirs, "off", "theirs.txt");
 
-        // A folder on the volume whose name is no profile of this
-        // install can be the trash of another install.
-        discard(&on_volume, "stranger", "theirs.txt");
-
-        let purged = purge_profiles_that_do_not_run(
-            &profile_folders_in(
-                &home,
-                std::slice::from_ref(&on_volume),
-                &["off".to_string(), "running".to_string()],
-            ),
-            &["running".to_string()],
+        let purged = purge_other_profiles_job(
+            home.clone(),
+            vec![old_disk.join("sync"), new_disk.join("sync")],
+            "this-device".to_string(),
+            vec![("running".to_string(), Some(new_disk.join("sync")))],
             retention,
             at(100 + 3_601),
-        );
-        assert_eq!(purged, 2, "both folders of the profile that does not run");
+        )();
         assert_eq!(
-            LocalTrash::open("running", on_volume.join("running"))
-                .list()
-                .len(),
-            1
+            purged, 4,
+            "both folders of the profile that does not run, the one of the profile that left, and the one that the running profile left"
         );
+        let left = |folder: PathBuf| LocalTrash::open("any", folder).list().len();
+        assert_eq!(left(home.join("running")), 1);
+        assert_eq!(left(on_new.join("running")), 1);
+        assert_eq!(left(on_old.join("running")), 0);
         assert_eq!(
-            LocalTrash::open("stranger", on_volume.join("stranger"))
-                .list()
-                .len(),
+            left(theirs.join("off")),
             1,
             "the trash of another install keeps its files"
         );
@@ -3387,7 +4056,12 @@ mod tests {
     fn a_take_counts_no_running_discard_no_link_and_no_folder_of_another_install() {
         let temp = TempDir::new().expect("temp");
         let home = temp.path().join("trash");
-        let on_volume = temp.path().join("volume/.vapor/trash");
+        let volume_trash = temp.path().join("volume/.vapor/volume-trash");
+        let scope = |device_id: &str| {
+            vapor_shared::runtime_paths::volume_trash_scope(device_id).expect("a scope")
+        };
+        let on_volume = volume_trash.join(scope("this-device"));
+        let theirs = volume_trash.join(scope("other-device"));
         let root = temp.path().join("root");
         fs::create_dir_all(&root).expect("root");
         let now = SystemTime::now();
@@ -3411,7 +4085,7 @@ mod tests {
         };
         discard(&home, "mine", "old.txt", long_ago);
         discard(&on_volume, "mine", "on-volume.txt", long_ago);
-        discard(&on_volume, "stranger", "theirs.txt", long_ago);
+        discard(&theirs, "mine", "theirs.txt", long_ago);
         // A discard that runs: the folder and the metadata are there,
         // and the item is not yet.
         let running = discard(&home, "mine", "moving.txt", now);
@@ -3431,27 +4105,17 @@ mod tests {
         }
 
         let volume = fs_ops::volume_of(&root).expect("volume");
-        let folders = profile_folders_in(
-            &home,
-            std::slice::from_ref(&on_volume),
-            &["mine".to_string()],
-        );
+        let folders = profile_folders_in(&home, std::slice::from_ref(&on_volume));
         let days = days_in(&folders, &volume, now);
         let counted: Vec<&PathBuf> = days.iter().flat_map(|day| day.entries.iter()).collect();
         assert_eq!(counted.len(), 2, "{counted:?}");
-        assert!(
-            counted
-                .iter()
-                .all(|entry| !entry.starts_with(on_volume.join("stranger")))
-        );
+        assert!(counted.iter().all(|entry| !entry.starts_with(&theirs)));
         assert_eq!(remove_days(&days).1, 20);
         assert!(running.is_dir(), "the discard that runs keeps its entry");
         #[cfg(unix)]
         assert!(temp.path().join("photos/2019-0704").is_dir());
         assert_eq!(
-            LocalTrash::open("stranger", on_volume.join("stranger"))
-                .list()
-                .len(),
+            LocalTrash::open("mine", theirs.join("mine")).list().len(),
             1
         );
     }
@@ -3465,7 +4129,7 @@ mod tests {
         let now = SystemTime::now();
         let volume = fs_ops::volume_of(&root).expect("volume");
         let counted = |home: &Path| -> usize {
-            days_in(&profile_folders_in(home, &[], &[]), &volume, now)
+            days_in(&profile_folders_in(home, &[]), &volume, now)
                 .iter()
                 .map(|day| day.entries.len())
                 .sum()
@@ -3568,8 +4232,8 @@ mod tests {
         let purge = purge_other_profiles_job(
             trash_root.clone(),
             Vec::new(),
-            Vec::new(),
-            vec!["running".to_string()],
+            "this-device".to_string(),
+            vec![("running".to_string(), None)],
             retention,
             at(100 + 3_601),
         );
@@ -3629,7 +4293,13 @@ mod tests {
         fs::create_dir_all(destination.parent().unwrap()).expect("entry");
 
         let volume = fs_ops::volume_of(&folder).expect("volume");
-        let moved = copy_then_remove(&folder, &destination, &volume, || None);
+        let moved = copy_then_remove(
+            &folder,
+            &destination,
+            &volume,
+            fs_ops::copy_on_volume,
+            |_| None,
+        );
         fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o755)).ok();
         if moved.is_ok() {
             // Running as a user that permissions do not stop.
@@ -3715,7 +4385,9 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let mut trash = managed(&temp);
         // A second location stands in for the sync root's volume.
-        let volume = temp.path().join("volume/.vapor/trash/default");
+        let volume = temp
+            .path()
+            .join("volume/.vapor/volume-trash/0123456789abcdef/default");
         trash.pinned_volume = Some(volume.clone());
         let on_volume = temp.path().join("volume/Vapor/a.txt");
         fs::create_dir_all(on_volume.parent().unwrap()).expect("root");
@@ -3783,7 +4455,7 @@ mod tests {
             .expect("discard again");
         assert_eq!(trash.purge_expired(at(5_000)), 1);
         assert_eq!(trash.list().len(), 1);
-        assert_eq!(trash.empty(), 1);
+        assert_eq!(trash.empty(&trash.list()), 1);
         assert!(trash.list().is_empty());
     }
 
@@ -4243,6 +4915,29 @@ mod tests {
             Disposition::Removed
         );
         assert!(!root.join("folder").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_trash_on_another_volume_is_the_folder_of_this_install() {
+        let temp = TempDir::new().expect("temp");
+        // `/dev` is a volume of its own.
+        let trash = managed(&temp).with_sync_root(Some(PathBuf::from("/dev")));
+        assert_eq!(
+            trash.volume_root(),
+            None,
+            "with no device id, no location on another volume"
+        );
+        let trash = trash.with_device_id("this-device");
+        let scope = vapor_shared::runtime_paths::volume_trash_scope("this-device").expect("scope");
+        assert_eq!(
+            trash.volume_root(),
+            Some(
+                PathBuf::from("/dev/.vapor/volume-trash")
+                    .join(scope)
+                    .join("default")
+            )
+        );
     }
 
     /// `/dev` is on a device of its own: a sync root there makes every

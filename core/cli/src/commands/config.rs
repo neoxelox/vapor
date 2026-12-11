@@ -107,6 +107,33 @@ pub fn apply_hint(key: &str, value: &str) -> String {
     hint
 }
 
+/// What `config set deviceId` adds when the device id was `old` before:
+/// the trash folders of an install on another disk are named after its
+/// device id, so the folders of the old id stay where they are, and no
+/// reader of the trash finds them. `None` for another key, for a first
+/// device id, and for a value that names the same folders.
+pub fn old_device_id_hint(key: &str, old: Option<&str>, value: &str) -> Option<String> {
+    use constants::provider::{CLOUD_TRASH_COMPARING_DIRECTORY, CLOUD_TRASH_DIRECTORY};
+    use constants::runtime::{VAPOR_DIRECTORY_NAME, VOLUME_TRASH_DIRECTORY_NAME};
+    use vapor_shared::runtime_paths::volume_trash_scope;
+    if key != constants::config::KEY_DEVICE_ID {
+        return None;
+    }
+    let install = volume_trash_scope(old?)?;
+    if volume_trash_scope(value).as_ref() == Some(&install) {
+        return None;
+    }
+    Some(format!(
+        "The trash folders of the old device id stay, and Vapor no longer lists or purges them:\n  \
+         <disk>/{VAPOR_DIRECTORY_NAME}/{VOLUME_TRASH_DIRECTORY_NAME}/{install}/ on a disk other than \
+         the one of the runtime directory\n  \
+         <cloud folder>/{VAPOR_DIRECTORY_NAME}/{CLOUD_TRASH_DIRECTORY}/{CLOUD_TRASH_COMPARING_DIRECTORY}/{install}/ \
+         in a cloud folder on a disk\n\
+         A daemon that still runs uses them until it is restarted. Remove them by hand after the \
+         restart, when you no longer need what they hold."
+    ))
+}
+
 /// What `config set userActivity` adds where the daemon of the installed
 /// service reads the keyboard and pointer, and the key changes nothing
 /// for it. The command may run with no such signal (over SSH) while that
@@ -607,6 +634,30 @@ mod tests {
         );
         assert!(!apply_hint("syncMode", "two-way").contains("Warning"));
         assert!(!apply_hint("provider", "pull-only").contains("Warning"));
+    }
+
+    #[test]
+    fn setting_the_device_id_says_where_the_trash_of_the_old_id_stays() {
+        assert!(apply_hint("deviceId", "studio").contains("restart the daemon"));
+        let install = vapor_shared::runtime_paths::volume_trash_scope("laptop").expect("a name");
+        let hint = old_device_id_hint("deviceId", Some("laptop"), "studio").expect("a hint");
+        assert!(
+            hint.contains(&format!("<disk>/.vapor/volume-trash/{install}/")),
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "<cloud folder>/.vapor/cloud-trash/comparing/{install}/"
+            )),
+            "{hint}"
+        );
+        for (key, old, value) in [
+            ("timelineLimit", Some("laptop"), "50"),
+            ("deviceId", None, "studio"),
+            ("deviceId", Some("laptop"), "laptop"),
+        ] {
+            assert_eq!(old_device_id_hint(key, old, value), None, "{key} {value}");
+        }
     }
 
     #[test]
