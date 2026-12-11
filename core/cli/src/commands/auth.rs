@@ -164,19 +164,52 @@ pub fn login_into(
     store_sign_in(store, &profile.id, &profile.provider_kind, token)
 }
 
-/// Signs `profile` in with the token that `token` gets: the browser
-/// sign-in, or a read of stdin. The store is asked first, so a store
-/// that cannot take the sign-in now says why before the browser opens
-/// or a token is read. The write refuses it all the same when the store
-/// changed in the meantime.
+/// A sign-in that is not stored yet: its token, and the browser that
+/// waits for the page that says how it ended. A drop tells the browser
+/// that the sign-in did not complete.
+pub struct NewSignIn {
+    token: String,
+    browser: WaitingBrowser,
+}
+
+impl NewSignIn {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Tells the browser that the sign-in is stored, and gives the
+    /// token.
+    pub fn stored(self) -> String {
+        self.browser.signed_in();
+        self.token
+    }
+}
+
+/// A token that came with no browser.
+impl From<String> for NewSignIn {
+    fn from(token: String) -> Self {
+        Self {
+            token,
+            browser: WaitingBrowser(None),
+        }
+    }
+}
+
+/// Signs `profile` in with what `sign_in` gets: the browser sign-in, or
+/// a read of stdin. The store is asked first, so a store that cannot
+/// take the sign-in now says why before the browser opens or a token is
+/// read. The write refuses it all the same when the store changed in
+/// the meantime.
 pub fn login_with(
     store: &dyn SecretStore,
     profile: &ResolvedProfile,
-    token: impl FnOnce() -> Result<String, String>,
+    sign_in: impl FnOnce() -> Result<NewSignIn, String>,
 ) -> Result<(), String> {
     can_store(store, &profile.id).map_err(|error| error.to_string())?;
-    let token = token()?;
-    login_into(store, profile, &token).map_err(|error| error.to_string())
+    let sign_in = sign_in()?;
+    login_into(store, profile, sign_in.token()).map_err(|error| error.to_string())?;
+    sign_in.stored();
+    Ok(())
 }
 
 /// Whether the store can take a sign-in for `profile_id` now. A sign-in
@@ -356,8 +389,8 @@ pub fn build_native_store() -> (Box<dyn SecretStore>, Option<String>) {
 /// Interactive OAuth-PKCE login for Google Drive: a loopback
 /// redirect listener plus the system browser. Blocking by design: the
 /// CLI waits for the consent hop. Returns the stored-token JSON that
-/// goes into the secret store.
-pub fn run_gdrive_pkce_flow() -> Result<String, String> {
+/// goes into the secret store, with the browser that waits for its page.
+pub fn run_gdrive_pkce_flow() -> Result<NewSignIn, String> {
     use vapor_providers::gdrive::oauth;
 
     let oauth::ClientCredentials {
@@ -405,8 +438,9 @@ pub fn run_gdrive_pkce_flow() -> Result<String, String> {
         "Waiting up to {} minutes for the authorization redirect on {redirect_uri} ...",
         wait.as_secs() / 60
     );
-    let code = match wait_for_redirect(&listener, &state, std::time::Instant::now() + wait) {
-        Ok(code) => code,
+    let redirect = wait_for_redirect(&listener, &state, std::time::Instant::now() + wait);
+    let (code, browser) = match redirect {
+        Ok(redirect) => redirect,
         Err(RedirectError::TimedOut) => {
             // The consent page is still open in the browser. Whoever
             // signs in on it now is told to start again, by a process
@@ -432,7 +466,10 @@ pub fn run_gdrive_pkce_flow() -> Result<String, String> {
         now_ms,
     )
     .map_err(|error| error.to_string())?;
-    serde_json::to_string(&tokens).map_err(|error| error.to_string())
+    Ok(NewSignIn {
+        token: serde_json::to_string(&tokens).map_err(|error| error.to_string())?,
+        browser,
+    })
 }
 
 /// Why a wait for the redirect of the provider ended with no code.
@@ -456,8 +493,37 @@ impl fmt::Display for RedirectError {
     }
 }
 
+const SIGNED_IN_PAGE: &str = "Vapor is authorized. You can close this tab.";
+const NOT_COMPLETE_PAGE: &str =
+    "The sign-in did not complete. Vapor shows the reason. You can close this tab.";
+
+/// The browser that brought the code of a sign-in and waits for its
+/// page, if there is one. A drop is each end but a stored sign-in: the
+/// provider refused the code, or the store refused the token.
+struct WaitingBrowser(Option<std::net::TcpStream>);
+
+impl WaitingBrowser {
+    fn signed_in(mut self) {
+        self.answer(SIGNED_IN_PAGE);
+    }
+
+    /// A browser that went away is no error of the sign-in.
+    fn answer(&mut self, page: &str) {
+        if let Some(stream) = self.0.take() {
+            let _ = write_redirect_response(&stream, page);
+        }
+    }
+}
+
+impl Drop for WaitingBrowser {
+    fn drop(&mut self) {
+        self.answer(NOT_COMPLETE_PAGE);
+    }
+}
+
 /// Waits on the loopback listener for the redirect that carries our
-/// `state` and a code, until `deadline`.
+/// `state` and a code, until `deadline`. The browser that brought it
+/// gets its page later, when the sign-in has ended.
 ///
 /// A stray or speculative connection (a browser preconnect, a local
 /// probe) must not use up the wait and end the sign-in, so each
@@ -467,7 +533,7 @@ fn wait_for_redirect(
     listener: &std::net::TcpListener,
     state: &str,
     deadline: std::time::Instant,
-) -> Result<String, RedirectError> {
+) -> Result<(String, WaitingBrowser), RedirectError> {
     listener
         .set_nonblocking(true)
         .map_err(|error| RedirectError::Listener(error.to_string()))?;
@@ -509,9 +575,7 @@ fn wait_for_redirect(
         // percent-encoded; decode before exchange (re-encoding a still-
         // encoded value yields invalid_grant).
         if let Some(code) = query_param(query, "code").filter(|code| !code.is_empty()) {
-            let _ =
-                write_redirect_response(&stream, "Vapor is authorized. You can close this tab.");
-            return Ok(code);
+            return Ok((code, WaitingBrowser(Some(stream))));
         }
     }
 }
@@ -673,8 +737,48 @@ fn percent_decode(input: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A sign-in whose browser waits, and the page that it gets in the
+    /// end.
+    pub fn sign_in_of_a_browser(token: &str) -> (NewSignIn, std::thread::JoinHandle<String>) {
+        let (listener, address) = loopback();
+        let page = std::thread::spawn(move || {
+            request(address, "GET /?code=4%2F0Aabc&state=ours HTTP/1.1")
+        });
+        (redirected(&listener, token), page)
+    }
+
+    /// The sign-in of the redirect that comes to `listener`.
+    fn redirected(listener: &std::net::TcpListener, token: &str) -> NewSignIn {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let Ok((_, browser)) = wait_for_redirect(listener, "ours", deadline) else {
+            panic!("the redirect did not come");
+        };
+        NewSignIn {
+            token: token.to_string(),
+            browser,
+        }
+    }
+
+    /// A store that answers and refuses the write.
+    pub struct Refusing(pub InMemorySecretStore);
+
+    impl SecretStore for Refusing {
+        fn get(&self, name: &str) -> Result<String, SecretStoreError> {
+            self.0.get(name)
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::Backend("remove the item first".into()))
+        }
+        fn delete(&self, name: &str) -> Result<(), SecretStoreError> {
+            self.0.delete(name)
+        }
+        fn list(&self) -> Result<Vec<String>, SecretStoreError> {
+            self.0.list()
+        }
+    }
 
     fn loopback() -> (std::net::TcpListener, std::net::SocketAddr) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -758,11 +862,31 @@ mod tests {
             &listener,
             "ours",
             std::time::Instant::now() + std::time::Duration::from_secs(30),
-        );
+        )
+        .map(|(code, _)| code);
         assert_eq!(code, Ok("4/0Aabc".to_string()));
         let (stranger, ours) = browser.join().expect("browser");
         assert!(stranger.contains("not recognized"), "{stranger}");
-        assert!(ours.contains("Vapor is authorized"), "{ours}");
+        // Nothing made a sign-in of the code, as when the provider
+        // refuses it.
+        assert!(ours.contains("did not complete"), "{ours}");
+    }
+
+    #[test]
+    fn a_browser_that_went_away_takes_nothing_from_the_sign_in() {
+        use std::io::Write;
+        let (listener, address) = loopback();
+        let mut browser = std::net::TcpStream::connect(address).expect("connect");
+        browser
+            .write_all(b"GET /?code=abc&state=ours HTTP/1.1\r\n\r\n")
+            .expect("send");
+        let sign_in = redirected(&listener, "ya29.test");
+        drop(browser);
+
+        let store = InMemorySecretStore::new();
+        let profile = select_profile(&config_with(&[("work", "gdrive")]), None).expect("work");
+        login_with(&store, &profile, || Ok(sign_in)).expect("login");
+        assert!(signed_in(&store, "work", "gdrive").expect("store"));
     }
 
     #[test]
@@ -775,14 +899,16 @@ mod tests {
             &listener,
             "ours",
             std::time::Instant::now() + std::time::Duration::from_secs(30),
-        );
+        )
+        .map(|(code, _)| code);
         assert_eq!(
             denied,
             Err(RedirectError::Denied("access_denied".to_string()))
         );
         browser.join().expect("browser");
 
-        let timed_out = wait_for_redirect(&listener, "ours", std::time::Instant::now());
+        let timed_out =
+            wait_for_redirect(&listener, "ours", std::time::Instant::now()).map(|(code, _)| code);
         assert_eq!(timed_out, Err(RedirectError::TimedOut));
         assert!(
             RedirectError::TimedOut
@@ -965,7 +1091,10 @@ mod tests {
         );
 
         store.refuse_writes(None);
-        login_with(&store, &profile, || Ok("ya29.after".to_string())).expect("login");
+        let (sign_in, page) = sign_in_of_a_browser("ya29.after");
+        login_with(&store, &profile, || Ok(sign_in)).expect("login");
+        let page = page.join().expect("browser");
+        assert!(page.contains("Vapor is authorized"), "{page}");
         assert_eq!(
             store
                 .get(&key(&profile.id, &profile.provider_kind))
@@ -974,25 +1103,10 @@ mod tests {
         );
     }
 
-    /// A store that answers and refuses the write: one sentence with its
-    /// reason, and the sign-in that it holds stays.
+    /// One sentence with the reason of the store, the browser hears of
+    /// it, and the sign-in that the store holds stays.
     #[test]
     fn a_refused_write_is_one_sentence_with_the_reason_of_the_store() {
-        struct Refusing(InMemorySecretStore);
-        impl SecretStore for Refusing {
-            fn get(&self, name: &str) -> Result<String, SecretStoreError> {
-                self.0.get(name)
-            }
-            fn set(&self, _: &str, _: &str) -> Result<(), SecretStoreError> {
-                Err(SecretStoreError::Backend("remove the item first".into()))
-            }
-            fn delete(&self, name: &str) -> Result<(), SecretStoreError> {
-                self.0.delete(name)
-            }
-            fn list(&self) -> Result<Vec<String>, SecretStoreError> {
-                self.0.list()
-            }
-        }
         let store = Refusing(InMemorySecretStore::new());
         let config = config_with(&[("work", "gdrive")]);
         let profile = select_profile(&config, Some("work")).expect("work");
@@ -1001,8 +1115,10 @@ mod tests {
             .set(&key(&profile.id, &profile.provider_kind), "ya29.before")
             .expect("set");
 
-        let refused = login_with(&store, &profile, || Ok("ya29.after".to_string()))
-            .expect_err("the store refuses");
+        let (sign_in, page) = sign_in_of_a_browser("ya29.after");
+        let refused = login_with(&store, &profile, || Ok(sign_in)).expect_err("the store refuses");
+        let page = page.join().expect("browser");
+        assert!(page.contains("did not complete"), "{page}");
         assert_eq!(
             refused,
             "the sign-in of profile 'work' cannot be stored: remove the item first"

@@ -70,10 +70,10 @@ pub enum ServiceState {
 /// What `vapor init` does outside `vapor.json` and the secret store.
 /// The binary gives the real thing; the tests give a script.
 pub trait InitHost {
-    /// Signs in to `provider` and gives the token to store. `None`
+    /// Signs in to `provider` and gives the sign-in to store. `None`
     /// when nothing here can sign in: no terminal for the browser flow
     /// and no token on stdin.
-    fn sign_in(&mut self, provider: &str) -> Option<Result<String, String>>;
+    fn sign_in(&mut self, provider: &str) -> Option<Result<auth::NewSignIn, String>>;
     /// Looks for the cloud folder in the account of `profile_id`.
     /// `sign_in` is the token this run has just stored, when it made
     /// the sign-in itself: the look then needs no read of the secret
@@ -549,9 +549,9 @@ fn sign_in_step(
             )));
         }
         match host.sign_in(provider) {
-            Some(Ok(token)) => {
-                auth::store_sign_in(store, profile_id, provider, &token)?;
-                made.push((profile_id.clone(), token));
+            Some(Ok(sign_in)) => {
+                auth::store_sign_in(store, profile_id, provider, sign_in.token())?;
+                made.push((profile_id.clone(), sign_in.stored()));
             }
             Some(Err(reason)) => {
                 return Ok(SignIn::of(InitStep::new(
@@ -641,6 +641,8 @@ mod tests {
     /// A host that answers from a script and records what it was asked.
     struct Scripted {
         sign_in: Option<Result<String, String>>,
+        /// The sign-in of a browser, in place of `sign_in`.
+        browser: Option<auth::NewSignIn>,
         folder: CloudFolder,
         service: ServiceState,
         install: Result<Option<String>, String>,
@@ -652,6 +654,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 sign_in: None,
+                browser: None,
                 folder: CloudFolder::New,
                 service: ServiceState::NotInstalled,
                 install: Ok(None),
@@ -662,9 +665,11 @@ mod tests {
     }
 
     impl InitHost for Scripted {
-        fn sign_in(&mut self, provider: &str) -> Option<Result<String, String>> {
+        fn sign_in(&mut self, provider: &str) -> Option<Result<auth::NewSignIn, String>> {
             self.calls.push(format!("sign-in {provider}"));
-            self.sign_in.clone()
+            let token = self.sign_in.clone();
+            let browser = self.browser.take().map(Ok);
+            browser.or(token.map(|token| token.map(auth::NewSignIn::from)))
         }
 
         fn cloud_folder(
@@ -975,6 +980,39 @@ mod tests {
         assert_eq!(states(&report), [("sign-in", "failed")]);
         assert!(!install.config().exists());
         assert_eq!(host.calls, ["sign-in gdrive"]);
+    }
+
+    #[test]
+    fn the_browser_hears_whether_the_sign_in_was_stored() {
+        use auth::tests::{Refusing, sign_in_of_a_browser};
+        let accounts = [("default".to_string(), "gdrive".to_string())];
+        let sign_in = |store: &dyn SecretStore| {
+            let (browser, page) = sign_in_of_a_browser("ya29.test");
+            let mut host = Scripted {
+                browser: Some(browser),
+                ..Scripted::default()
+            };
+            let secrets = Secrets {
+                store,
+                problem: None,
+            };
+            let step = sign_in_step(&secrets, &mut host, &accounts);
+            // A browser that the step never took would wait for ever.
+            drop(host);
+            (step.map(|ended| ended.made), page.join().expect("browser"))
+        };
+
+        let (made, page) = sign_in(&InMemorySecretStore::new());
+        assert_eq!(
+            made.expect("stored"),
+            [("default".to_string(), "ya29.test".to_string())]
+        );
+        assert!(page.contains("Vapor is authorized"), "{page}");
+
+        let (made, page) = sign_in(&Refusing(InMemorySecretStore::new()));
+        let refused = made.expect_err("the store refuses").to_string();
+        assert!(refused.contains("remove the item first"), "{refused}");
+        assert!(page.contains("did not complete"), "{page}");
     }
 
     #[test]

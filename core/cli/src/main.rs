@@ -824,9 +824,9 @@ struct NativeInitHost {
 }
 
 impl init_cmd::InitHost for NativeInitHost {
-    fn sign_in(&mut self, provider: &str) -> Option<Result<String, String>> {
+    fn sign_in(&mut self, provider: &str) -> Option<Result<auth_cmd::NewSignIn, String>> {
         if self.token_on_stdin {
-            return Some(resolve_auth_token(Some("-".to_string())));
+            return Some(resolve_auth_token(Some("-".to_string())).map(auth_cmd::NewSignIn::from));
         }
         if self.interactive && provider == vapor_shared::constants::provider::GDRIVE {
             return Some(auth_cmd::run_gdrive_pkce_flow());
@@ -1649,7 +1649,7 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
                 if interactive_gdrive {
                     auth_cmd::run_gdrive_pkce_flow()
                 } else {
-                    resolve_auth_token(token)
+                    resolve_auth_token(token).map(auth_cmd::NewSignIn::from)
                 }
             })?;
             if persistent {
