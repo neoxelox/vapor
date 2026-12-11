@@ -106,14 +106,15 @@ decides the order; this is the order by what a user loses.
   P-70 (the next try can come 10 minutes after the repair).
 - Left by a Tier VM run on a busy Mac (2026-12-11): `macos.md` M3-25
   (the first "Open Vapor" can leave the window behind another app).
+- Left by the Decisions pane of the Mac app (2026-12-11): `macos.md`
+  MT-11 (Tier VM clicks a control that is out of sight).
 
 ### Wave 9: macOS app UX
 
 Status: pending and unblocked.
 
 - `macos.md` M3-3 … M3-21: the diagnostics panel, the per-item "why
-  stuck" view, the decisions pane (conflicts and the options of a sync
-  root included), the trash pane, notifications, and the ignored-paths
+  stuck" view, the `trash` settings, notifications, and the ignored-paths
   view.
 - `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
   disable, and delete flows; profile-scoped settings (including the

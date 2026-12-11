@@ -10,15 +10,15 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::DAEMON_LABEL;
 
 use super::app::CLOSE_BUTTON;
+use super::decisions::{wait_question, wait_row};
 use super::keychain::{add_drive_profile, restore_keychain};
 use super::states::wait_run_state;
 use super::window::wait_switcher;
 use crate::scenario::{
     CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_BAR_ITEM,
     MENU_NOTICE, MENU_PAUSE, MENU_RESUME, MENU_SETTINGS, MENU_START_AT_LOGIN, MENU_STATE_ACTION,
-    MENU_STATUS, MENU_SYNC_NOW, NOTICE_DECISIONS, NOTICE_SIGN_IN_BUTTON, NOTICE_START_AT_LOGIN_OFF,
-    OVERVIEW_STATUS, OVERVIEW_SYNC_DETAIL, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH,
-    SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
+    MENU_STATUS, MENU_SYNC_NOW, NOTICE_SIGN_IN_BUTTON, NOTICE_START_AT_LOGIN_OFF, OVERVIEW_STATUS,
+    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
@@ -30,7 +30,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V47",
             name: "menu-folder-not-found",
-            proves: "a local folder that is gone shows in the menu as its own state, with the start of the daemon's question under it, and Show the question opens the window, which has the whole question",
+            proves: "a local folder that is gone shows in the menu as its own state, with the start of the daemon's question under it, and Show the question opens the window at that question in the Decisions pane",
             guest: GuestKind::Shared(Start::Profile),
             run: folder_not_found,
         },
@@ -259,14 +259,8 @@ fn folder_not_found(ctx: &mut Ctx) -> Result<(), Failure> {
     let title = ctx.copy.get("menubar_show_question")?.to_string();
     expect_item(ctx, MENU_STATE_ACTION, &title)?;
     ctx.click_menu_item(MENU_STATE_ACTION)?;
-    ctx.app().wait_for(NOTICE_DECISIONS, Some(MAIN_WINDOW))?;
-    ctx.app().wait(
-        OVERVIEW_SYNC_DETAIL,
-        Some(MAIN_WINDOW),
-        STATUS_TIMEOUT,
-        "the window to show the whole question",
-        |node| node.text() == question,
-    )?;
+    let asked = wait_question(ctx, "default", "root-missing")?;
+    wait_row(ctx, &asked)?;
     ctx.shot("the-question-in-the-window")
 }
 

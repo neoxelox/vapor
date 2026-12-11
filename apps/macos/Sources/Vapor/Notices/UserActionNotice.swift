@@ -3,8 +3,8 @@ import VaporCore
 import VaporShell
 
 /// The questions waiting on the user (conflicts included), as counted
-/// by the daemon's status. Empty when nothing is waiting. The count is
-/// the signal; the CLI is the place to answer until the app has a pane.
+/// by the daemon's status, and the way to them. Empty when nothing is
+/// waiting.
 struct UserActionNotice: View {
   @ObservedObject var viewModel: AppShellViewModel
 
@@ -20,9 +20,11 @@ struct UserActionNotice: View {
         .font(.caption)
         .foregroundStyle(Color.vaporPrimary)
         .accessibilityIdentifier(AccessibilityID.Notice.decisions)
-        Text(viewModel.localized("attention_cli_hint"))
-          .font(.caption2)
-          .foregroundStyle(.secondary)
+        Button(viewModel.localized("attention_show_decisions")) {
+          viewModel.showOpenQuestions()
+        }
+        .controlSize(.small)
+        .accessibilityIdentifier(AccessibilityID.Notice.showDecisions)
       }
     }
   }

@@ -14,6 +14,7 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   case syncNow
   case restart
   case signIn
+  case answerQuestion
   case restoreItem
   case emptyTrash
   case ignoreFiles
@@ -40,6 +41,8 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_restart_format"
     case .signIn:
       return "action_failed_sign_in_format"
+    case .answerQuestion:
+      return "action_failed_answer_format"
     case .restoreItem:
       return "action_failed_restore_item_format"
     case .emptyTrash:
@@ -66,11 +69,22 @@ public struct ActionFailure: Equatable, Codable, Sendable {
 
 extension VaporLocalizedCatalog {
   /// Why an action failed, for a person: the words of the CLI when it
-  /// gave any, and the app's own when it could not.
+  /// gave any, and the app's own when it could not, or when those of the
+  /// CLI name a command to run next.
   public func reason(for error: any Error) -> String {
     if error is DaemonStartPaused {
       return formatted(
         "failure_reason_crash_loop_paused_format", text("menubar_acknowledge_crash_loop_pause"))
+    }
+    if let refused = error as? AnswerRefused {
+      switch refused.code {
+      case VaporConstants.Decision.refusalVersionsChanged:
+        return text("failure_reason_question_changed")
+      case VaporConstants.Decision.refusalQuestionClosed:
+        return text("failure_reason_question_closed")
+      default:
+        return refused.message
+      }
     }
     if let refusal = error as? RestoreRefusal {
       return switch refusal {

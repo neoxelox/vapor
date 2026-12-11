@@ -1,0 +1,197 @@
+import Foundation
+
+/// What an answer takes away from the user, as the CLI says it of each
+/// option. An option that says nothing, or something that this build
+/// does not know, counts as `permanent`.
+public enum AnswerLoss: String, Sendable {
+  case nothing = "none"
+  /// A trash keeps what the answer removes.
+  case trash
+  /// What the answer removes or overwrites has no undo.
+  case permanent
+}
+
+/// One version of a file in conflict.
+public struct ConflictVersion: Equatable, Sendable {
+  public var url: URL
+  public var sizeBytes: Int64?
+  public var modifiedAt: Date?
+}
+
+extension OpenQuestion {
+  /// The versions of the file that a conflict is about, as its evidence
+  /// names them. They are all in the folder of the file.
+  public var versions: [ConflictVersion] {
+    guard kind == VaporConstants.Decision.conflict, let path,
+      case .array(let versions)? = evidence["versions"]
+    else {
+      return []
+    }
+    let folder = URL(filePath: path).deletingLastPathComponent()
+    return versions.compactMap { version in
+      guard case .string(let file)? = version["file"] else {
+        return nil
+      }
+      return ConflictVersion(
+        url: folder.appending(path: file, directoryHint: .notDirectory),
+        sizeBytes: version["sizeBytes"]?.number.flatMap { Int64(exactly: $0) },
+        modifiedAt: version["modifiedAtMs"]?.number.map {
+          Date(timeIntervalSince1970: $0 / 1000)
+        })
+    }
+  }
+
+  /// The version that an option of a conflict keeps: its key is the name
+  /// of the file.
+  public func version(keptBy option: Option) -> ConflictVersion? {
+    versions.first { $0.url.lastPathComponent == option.key }
+  }
+}
+
+extension JSONValue {
+  fileprivate subscript(key: String) -> JSONValue? {
+    if case .object(let fields) = self { fields[key] } else { nil }
+  }
+
+  fileprivate var number: Double? {
+    if case .number(let number) = self { number } else { nil }
+  }
+}
+
+/// What the Decisions pane knows: the questions of the last read, the
+/// answers that run, and the one that waits for a confirmation.
+public struct DecisionsPane: Equatable, Sendable {
+  /// What the last read of the list gave.
+  public enum Listing: Equatable, Sendable {
+    /// No read has ended since the pane came on the screen.
+    case reading
+    case read(OpenQuestionList)
+    case failed(reason: String)
+  }
+
+  /// What the pane shows for the selected profile.
+  public enum Content: Equatable, Sendable {
+    case noProfile
+    /// The CLI lists no question of a profile that is switched off.
+    case profileIsOff
+    case reading
+    /// With no reason, only this profile could not be read.
+    case unreadable(reason: String?)
+    case questions([OpenQuestion])
+  }
+
+  /// An answer that the user started.
+  public struct Answer: Equatable, Sendable {
+    public var question: OpenQuestion
+    public var option: OpenQuestion.Option
+
+    public init(question: OpenQuestion, option: OpenQuestion.Option) {
+      self.question = question
+      self.option = option
+    }
+  }
+
+  /// An answer that did not work, and why. It stays at its question
+  /// until the next answer to it.
+  public struct Refused: Equatable, Identifiable, Sendable {
+    public var question: OpenQuestion.ID
+    public var failure: ActionFailure
+    /// The refusal left its question open.
+    fileprivate var wasListed = false
+
+    public var id: OpenQuestion.ID { question }
+
+    public init(question: OpenQuestion.ID, failure: ActionFailure) {
+      self.question = question
+      self.failure = failure
+    }
+  }
+
+  /// A read starts only while this holds.
+  public var isOnScreen = false {
+    didSet {
+      // What was read before can be hours old when the pane comes back.
+      if !isOnScreen {
+        listing = .reading
+      }
+    }
+  }
+  public var listing: Listing = .reading
+  /// A process that lists the questions runs.
+  public var isReading = false
+  /// Something changed while it ran, so its list is old already.
+  public var readsAgain = false
+  /// The questions whose answer runs.
+  public var answering: Set<OpenQuestion.ID> = []
+  /// The answer that runs only after the user confirms it.
+  public var unconfirmed: Answer?
+  public var refused: [Refused] = []
+  /// How many questions each profile has, as the daemon or the list said
+  /// last.
+  private var counts: [String: Int] = [:]
+
+  public init() {}
+
+  public func content(for selection: ProfileSelection) -> Content {
+    guard selection.profiles != nil else {
+      return .reading
+    }
+    guard let profile = selection.selected else {
+      return .noProfile
+    }
+    guard profile.isEnabled else {
+      return .profileIsOff
+    }
+    switch listing {
+    case .reading:
+      return .reading
+    case .failed(let reason):
+      return .unreadable(reason: reason)
+    case .read(let list):
+      return list.questions(of: profile.id).map(Content.questions) ?? .unreadable(reason: nil)
+    }
+  }
+
+  /// The questions of a profile. The list on the screen says it first:
+  /// the daemon counts an answered question until its next tick.
+  public func count(of profile: String) -> Int {
+    if case .read(let list) = listing, let questions = list.questions(of: profile) {
+      return questions.count
+    }
+    return counts[profile] ?? 0
+  }
+
+  public mutating func count(from profiles: [ProfileStatusSnapshot]) {
+    counts = Dictionary(
+      profiles.map { ($0.id, Int(clamping: $0.decisions)) }, uniquingKeysWith: { first, _ in first }
+    )
+  }
+
+  public mutating func show(_ list: OpenQuestionList) {
+    listing = .read(list)
+    refused = refused.compactMap { refusal in
+      guard let open = list.questions(of: refusal.question.profileId) else {
+        return refusal
+      }
+      var refusal = refusal
+      let isListed = open.contains { $0.id == refusal.question }
+      if refusal.wasListed, !isListed {
+        // Its question closed later, so the refusal is about nothing now.
+        return nil
+      }
+      refusal.wasListed = isListed
+      return refusal
+    }
+    for profile in Set(counts.keys).union(list.questions.map(\.profileId)) {
+      counts[profile] = list.questions(of: profile)?.count ?? counts[profile]
+    }
+  }
+
+  /// The CLI took the answer, so the question is not open any more.
+  public mutating func close(_ question: OpenQuestion.ID) {
+    if case .read(var list) = listing {
+      list.questions.removeAll { $0.id == question }
+      show(list)
+    }
+  }
+}
