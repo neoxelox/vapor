@@ -4,23 +4,32 @@
 # A test calls this before its first step. From there on, a command that
 # ends the shell is named in the output, with its status and the calls
 # that led to it. The command itself can write nothing: a process that
-# Windows fails to start ends with status 127 and no text.
+# Windows fails to start can end with status 127 and no text.
 #
 # The text goes to a descriptor of its own, so that a `2>/dev/null`
 # around a helper does not hide it. The bash of macOS (3.2) gives the
 # line where the function starts in place of the line of the command.
+#
+# The last text is the one that counts. The bash of macOS also names a
+# command that fails as expected in a command substitution of a
+# condition. Put a command that fails on purpose in a condition, not
+# after `set +e`, where it would use up the trap of the shell.
 explain_failures() {
   exec 3>&2
   set -E
-  trap 'print_failed_command "$?" "$BASH_COMMAND"' ERR
+  trap 'print_failed_command "$?" "$BASH_COMMAND" "${PIPESTATUS[@]}"' ERR
 }
 
 # Once for each shell: a command that fails a function fails the call of
-# that function too, and the second text says nothing new.
+# that function too, and the second text says nothing new. Bash names
+# the last command of a pipeline only, so a pipeline gets the status of
+# each of its commands.
 print_failed_command() {
   trap - ERR
+  local pipeline=""
+  [[ $# -le 3 ]] || pipeline=" (statuses of the pipeline: ${*:3})"
   {
-    printf 'status %s from: %s\n' "$1" "$2"
+    printf 'status %s from: %s%s\n' "$1" "$2" "$pipeline"
     print_calls
   } >&3
 }
