@@ -4,14 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/tests/cases.sh
 source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
 
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
-
-fail() {
-  echo "[rollback-test] FAIL: $1"
-  exit 1
-}
 
 # A `gh` that answers from files: `releases.json` is the list, and
 # `asset-<id>` is the content of an asset. It refuses everything but a

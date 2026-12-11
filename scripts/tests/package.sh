@@ -7,17 +7,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/tests/cases.sh
 source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
 SCRIPTS="$ROOT_DIR/apps/macos/scripts"
 EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
 ENTITLEMENT="com.apple.security.cs.disable-library-validation"
 
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
-
-fail() {
-  echo "[package-test] FAIL: $1"
-  exit 1
-}
 
 # Runs a command. Sets `said` and `status`.
 check() {
@@ -47,7 +43,7 @@ make_app() {
 PLIST
   for executable in "${EXECUTABLES[@]}"; do
     cp /usr/bin/true "$app/$executable"
-    codesign --force --sign - "$app/$executable" 2>/dev/null
+    codesign --force --sign - "$app/$executable"
   done
 }
 
@@ -59,7 +55,7 @@ no_entitlement_passes() {
   check "$SCRIPTS/verify-entitlements.sh" "$app"
   expect 0 "3 executables"
 
-  codesign --force --options runtime --sign - "$app/Contents/MacOS/vapord" 2>/dev/null
+  codesign --force --options runtime --sign - "$app/Contents/MacOS/vapord"
   check "$SCRIPTS/verify-entitlements.sh" "$app"
   expect 0 "3 executables"
 }
@@ -72,13 +68,13 @@ an_entitlement_fails() {
   plutil -insert "${ENTITLEMENT//./\\.}" -bool true "$plist"
   mkdir -p "$app/Contents/PlugIns"
   cp /usr/bin/true "$app/Contents/PlugIns/another"
-  codesign --force --sign - "$app/Contents/PlugIns/another" 2>/dev/null
+  codesign --force --sign - "$app/Contents/PlugIns/another"
   for executable in "${EXECUTABLES[@]}" Contents/PlugIns/another; do
-    codesign --force --options runtime --entitlements "$plist" --sign - "$app/$executable" 2>/dev/null
+    codesign --force --options runtime --entitlements "$plist" --sign - "$app/$executable"
     check "$SCRIPTS/verify-entitlements.sh" "$app"
     expect 1 "$executable is signed with entitlements"
     expect 1 "$ENTITLEMENT"
-    codesign --force --sign - "$app/$executable" 2>/dev/null
+    codesign --force --sign - "$app/$executable"
   done
   check "$SCRIPTS/verify-entitlements.sh" "$app"
   expect 0 "4 executables"
