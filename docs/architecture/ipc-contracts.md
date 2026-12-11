@@ -202,6 +202,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   (`sync-modes.md`). It counts as open, its `options` list in `vapor
   decisions list --json` is empty, and it closes by itself when the
   folder is back or the profile gets another folder or another mode.
+  The shape of an option there, with the `loss` that a surface reads
+  before it asks for a confirmation: `data-flow.md` §Decisions.
 - `blocked` counts the files that cannot be synced for now: a queued
   item that failed `BLOCKED_AFTER_ATTEMPTS` (5) times in a row, with the
   tries minutes apart (a file that cannot be read, a target that is

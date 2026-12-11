@@ -119,8 +119,8 @@ In flight and coming next:
 | `vapor profiles set <id>` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, one flag for each limit (`--resource-limits-cpu-percent <percent>`, `--idle-boost-enabled <on\|off>`, and the rest under [Configuration](#configuration)), `--json` | Changes the folders, the cloud, the direction, or the limits of one profile. What you leave out stays. A running daemon starts that profile again within seconds for new folders, another cloud, or another direction, and applies new limits while the profile runs. No restart. |
 | `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay. Needs the daemon stopped. |
 | `vapor ignored` | `--profile <id>`, `--json` | Lists what does not sync: each path that the ignore rules keep out, with its rule, and each folder on another disk inside a sync folder. |
-| `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
-| `vapor decisions show <id>` | `--profile <id>`, `--json` | Shows one question with its options and evidence. |
+| `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you, with what each answer loses: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
+| `vapor decisions show <id>` | `--profile <id>`, `--json` | Shows one question with its options, what each option loses, and the evidence. |
 | `vapor decisions resolve <id>` | `--choose <option>`, `--profile <id>`, `--json` | Answers a question. For a conflict, the option is the file name of the version to keep. |
 | `vapor trash list` | `--location <device\|cloud>`, `--json` | Lists what Vapor removed, newest first: on this device, and in each cloud folder on a disk. |
 | `vapor trash restore <id>` | `--profile <id>`, `--location <device\|cloud>`, `--json` | Puts an item back where it was, or next to it when that path is taken. |

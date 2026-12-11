@@ -1241,12 +1241,12 @@ fn change_profile(
 
 fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
     let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
-    if let Some(issue) = loaded.load_issue {
+    if let Some(issue) = &loaded.load_issue {
         eprintln!("vapor: warning: {issue}");
     }
     match action {
         DecisionsAction::List { json, all } => {
-            let report = decisions_cmd::list_decisions(&loaded.config, all);
+            let report = decisions_cmd::list_decisions(&loaded, all);
             if json {
                 println!(
                     "{}",
@@ -1258,7 +1258,7 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         DecisionsAction::Show { id, profile, json } => {
-            let decision = decisions_cmd::show_decision(&loaded.config, id, profile.as_deref())?;
+            let decision = decisions_cmd::show_decision(&loaded, id, profile.as_deref())?;
             if json {
                 println!(
                     "{}",
@@ -1276,7 +1276,7 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
             json,
         } => {
             let decision =
-                decisions_cmd::resolve_decision(&loaded.config, id, &choose, profile.as_deref())?;
+                decisions_cmd::resolve_decision(&loaded, id, &choose, profile.as_deref())?;
             if json {
                 println!(
                     "{}",

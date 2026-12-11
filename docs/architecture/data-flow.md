@@ -2000,6 +2000,60 @@ say which reading is right. The rules:
   never silently consumed. An answer whose apply fails (the cloud is
   away, a file is locked) is tried again after 5 seconds, 60 seconds,
   and then each 10 minutes, with one warning for each reason.
+- **What an option loses.** Each option in `vapor decisions
+  list|show|resolve --json` has a `key`, a `label`, and a `loss`:
+  `none` (the answer removes and overwrites nothing), `trash` (what it
+  removes goes to a trash, so an undo exists), or `permanent` (what it
+  removes or overwrites is gone for good). A surface asks for a
+  confirmation before an option with `permanent`, and judges nothing by
+  the kind or by the words of a label. Where an answer loses one part to
+  a trash and another part for good, the worse value wins. A kind or an
+  option that the build has no rule for reads `permanent`. `vapor
+  decisions list|show` print the same in words under each option of an
+  open question.
+
+  The core computes the value when the command reads the question
+  (`core/daemon/src/decision_loss.rs`), from the `trash` setting and the
+  provider of the profile at that moment. The state DB does not store
+  it, so a question that was asked before the trash was turned off says
+  `permanent` after that. For a question that was answered, the value is
+  the one of now too, and says nothing about the answer that was given.
+  What `vapor.json` does not say counts as no trash, because the daemon
+  then keeps the setting that it read before: a `trash` group with a
+  value of the wrong shape, and a file that does not parse or does not
+  name the profile. So does `trash.retentionDays` 0: the next purge
+  takes the file.
+
+  The daemon applies an answer under a setting that is at least as new
+  as the answer. Before an answer acts, the tick looks whether
+  `vapor.json` is still the version that the daemon read (one `stat`).
+  When it is not, the answer waits until a poll of the configuration
+  (one each second, `engine::CONFIG_RELOAD_POLL_MILLIS`) has read the new
+  one. A `conflict` answer needs no such wait: the command applies it,
+  under the file that it just read.
+
+  | Question | Option | `loss` |
+  |---|---|---|
+  | `root-missing` | `recreate` | `none` |
+  | `root-replaced` | `reattach` | `none` |
+  | `unsyncable-name` | `skip` | `none` |
+  | `type-mismatch` | `keep-both` | `none` |
+  | `type-mismatch` | `prefer-local` | `trash`; `permanent` for a cloud folder on a disk with the trash off |
+  | `type-mismatch` | `prefer-cloud` | `trash`; `permanent` with the trash off |
+  | `cloud-only-files` | `keep` | `none` |
+  | `cloud-only-files` | `remove` | `trash`; `permanent` for a cloud folder on a disk with the trash off |
+  | `conflict` | a version | `trash`; `permanent` with the trash off; `none` when it is the only version left |
+  | `one-way-mode` | `enable` | `permanent`: an overwrite has no undo |
+
+  The value is what the answer itself loses, not what a mirror does
+  later: the confirmation of the mirror (`one-way-mode`) says that. So
+  `recreate` and `reattach` read `none` in a mirror too: both end its
+  confirmation, and the profile asks again before the mirror overwrites
+  or removes anything. A version that a `conflict` answer keeps in a
+  mirror is an edit like any other there (`conflict-resolution.md`,
+  the one-way caveat). The undo of `cloud-only-files` `remove` on a disk
+  is by hand: `vapor trash` does not list such an object
+  (`sync-modes.md` §Safety).
 - **A question with no option.** Some questions offer nothing to
   choose: a `root-missing` question in a mode that makes no folder on
   that side (Root identity below). It is open, it counts in
@@ -2157,7 +2211,9 @@ say which reading is right. The rules:
   name, that folder, that kind, that size, and that time
   (`Provider::remove_unlisted`, on a worker). With the trash of a
   cloud folder on a disk turned off, the object is removed for good,
-  as a compared file is. An object that a listing shows by then is
+  as a compared file is. The question and its options name no trash,
+  because the user can turn it off while the question is open: the
+  `loss` of the option says it. An object that a listing shows by then is
   left to sync. An object that the backend refuses (Drive denies the
   account; on a disk, a disk is mounted in the object, or the volume
   does not allow the move) stays, the summary of the
@@ -2379,6 +2435,10 @@ An answer to the first one then changes nothing and names the new
 one. A mirror asks nothing: `push-only` removes the cloud folder
 with what it holds and uploads the file, and `pull-only` sends the file
 to the trash, then walks the cloud folder and brings it down.
+
+When a `two-way` profile becomes a mirror, its open `type-mismatch`
+questions and the answers that were not applied yet are withdrawn: the
+source of truth of the mirror decides.
 
 A `type-mismatch` question closes with no answer at the next walk of
 its folder that finds the name no longer a file against a folder: one

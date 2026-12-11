@@ -788,6 +788,134 @@ fn decisions_and_trash_are_empty_and_well_formed_on_a_fresh_home() {
     assert!(stderr(&missing).contains("nope"), "{}", stderr(&missing));
 }
 
+/// Each option says what it loses, by the settings of the moment when
+/// the command runs: the question was stored before the trash went off.
+#[test]
+fn each_option_of_a_decision_says_what_it_loses_now() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use vapor_daemon::state_db::{DecisionOption, DecisionScope, DurableStateDb};
+    let home = TempDir::new().expect("home");
+    std::fs::write(
+        home.path().join("vapor.json"),
+        serde_json::json!({
+            "profiles": [{
+                "id": "photos",
+                "localRoot": home.path().join("Photos"),
+                "cloudRoot": home.path().join("Cloud"),
+            }],
+        })
+        .to_string(),
+    )
+    .expect("config");
+    let database =
+        vapor_shared::runtime_paths::profile_database_path_in(&home.path().join("state"), "photos");
+    std::fs::create_dir_all(database.parent().expect("a parent")).expect("state directory");
+    let asked = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let option = |key: &str| DecisionOption {
+        key: key.to_string(),
+        label: format!("Label of {key}"),
+    };
+    let mut db = DurableStateDb::open(&database).expect("state database");
+    let mut ask = |kind: &str, options: &[DecisionOption]| {
+        db.create_decision(
+            kind,
+            DecisionScope::Profile,
+            None,
+            "Which one?",
+            options,
+            &serde_json::json!({ "side": "local" }),
+            asked,
+        )
+        .expect("question")
+    };
+    let known = ask(
+        "type-mismatch",
+        &["keep-both", "prefer-local", "prefer-cloud"].map(option),
+    );
+    // A question of another build: one kind and one option that this
+    // build has no rule for.
+    let unknown = ask("new-kind", &["keep-both"].map(option));
+    let half_known = ask("type-mismatch", &["new-option"].map(option));
+    drop(db);
+
+    let shown = |id: i64| {
+        let output = vapor(
+            home.path(),
+            &["decisions", "show", &id.to_string(), "--json"],
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        json(&output)
+    };
+    let expected = |loss: &str| {
+        serde_json::json!({
+            "profileId": "photos",
+            "id": known,
+            "kind": "type-mismatch",
+            "scope": "profile",
+            "path": null,
+            "question": "Which one?",
+            "options": [
+                { "key": "keep-both", "label": "Label of keep-both", "loss": "none" },
+                { "key": "prefer-local", "label": "Label of prefer-local", "loss": loss },
+                { "key": "prefer-cloud", "label": "Label of prefer-cloud", "loss": loss },
+            ],
+            "evidence": { "side": "local" },
+            "createdAtMs": 1_700_000_000_000_u64,
+            "resolvedAtMs": null,
+            "choice": null,
+            "appliedAtMs": null,
+        })
+    };
+    for (trash, loss) in [("true", "trash"), ("false", "permanent")] {
+        let set = vapor(home.path(), &["config", "set", "trash.enabled", trash]);
+        assert!(set.status.success(), "{}", stderr(&set));
+        assert_eq!(shown(known), expected(loss));
+        let listed = json(&vapor(home.path(), &["decisions", "list", "--json"]));
+        let of = |id: i64| {
+            listed["decisions"]
+                .as_array()
+                .expect("decisions")
+                .iter()
+                .find(|decision| decision["id"] == id)
+                .unwrap_or_else(|| panic!("no decision {id}: {listed}"))
+        };
+        assert_eq!(*of(known), expected(loss));
+        for id in [unknown, half_known] {
+            assert_eq!(of(id)["options"][0]["loss"], "permanent", "{listed}");
+            assert_eq!(shown(id)["options"][0]["loss"], "permanent");
+        }
+    }
+
+    let words = stdout(&vapor(
+        home.path(),
+        &["decisions", "show", &known.to_string()],
+    ));
+    assert!(words.contains("Loses nothing."), "{words}");
+    assert!(
+        words.contains("What it removes or overwrites is gone for good."),
+        "{words}"
+    );
+
+    let answered = vapor(
+        home.path(),
+        &[
+            "decisions",
+            "resolve",
+            &known.to_string(),
+            "--choose",
+            "keep-both",
+            "--json",
+        ],
+    );
+    assert!(answered.status.success(), "{}", stderr(&answered));
+    let answered = json(&answered);
+    let mut wanted = expected("permanent");
+    wanted["choice"] = "keep-both".into();
+    wanted["resolvedAtMs"] = answered["resolvedAtMs"].clone();
+    assert!(answered["resolvedAtMs"].is_u64(), "{answered}");
+    assert_eq!(answered, wanted);
+}
+
 #[test]
 fn doctor_json_is_a_check_list_with_a_worst_status() {
     let home = TempDir::new().expect("home");

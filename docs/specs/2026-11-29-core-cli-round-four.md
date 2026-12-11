@@ -255,6 +255,16 @@ followed it as an address that the user set.
 |---|---|
 | D50 | D50 replaces the last sentence of D42. On macOS the system can name a script address that automatic discovery gave, and Vapor follows it. The address is a discovered one when the system reports discovery as on: it does so only with no script that the user set. A discovered address that cannot be read, or that gives a page that is no script, gives direct requests, no WARNING, and one INFO line for each change of that state. A request waits at most 1 second for the first read after a start or a change of the setting. The read goes on, and a script that arrives late is used from the next request on. No request waits for a later read. A script that the user set keeps its warning and its wait (coordinator, 2026-12-11). |
 
+### Round 13, 2026-12-11
+
+The Mac app gets a pane for the decisions, and it must ask for a
+confirmation before an answer that has no undo. The payload gave a key
+and a label only, so the app would have had to guess the danger.
+
+| # | Decision |
+|---|---|
+| D54 | Each option of a question says what it loses: `none`, `trash` (an undo exists), or `permanent`. The core computes the value when the question is read, from the settings of that moment, and stores none. A surface asks for a confirmation before an option that loses data for good (coordinator, 2026-12-11). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

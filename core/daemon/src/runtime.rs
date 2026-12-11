@@ -720,8 +720,8 @@ impl FsEventRecording for NotifyingRecorder {
 
 /// Where a `remove` answer about files that do not sync is.
 enum CloudOnlyRemoval {
-    /// A worker moves the files that the question names to the trash of
-    /// the cloud.
+    /// A worker removes the files that the question names from the
+    /// cloud.
     Moving(RemovalWorker),
     /// The files went; the folder is next. `removed` counts them.
     FolderNext { removed: usize },
@@ -1291,6 +1291,9 @@ pub struct DaemonRuntime {
     /// The room on this device for downloads, shared by every profile of
     /// the daemon. `None` in a runtime with no reader of the room.
     device_room: Option<Arc<crate::device_room::DeviceRoom>>,
+    /// The version of `vapor.json` that the daemon read last. `None` in
+    /// a runtime with no such file.
+    configuration: Option<Arc<crate::config_reload::ReadVersion>>,
     /// The read of the room while downloads wait, and when the last
     /// look at the wait was.
     device_room_call: Option<crate::provider_jobs::ProviderCall<std::io::Result<bool>>>,
@@ -3286,6 +3289,7 @@ impl DaemonRuntime {
             cloud_full: None,
             device_full: None,
             device_room: None,
+            configuration: None,
             device_room_call: None,
             last_device_room_look_inst: None,
             user_paused: false,
@@ -5060,23 +5064,27 @@ impl DaemonRuntime {
     ) -> Result<(), DaemonRuntimeError> {
         use crate::one_way;
         let mode = self.sync_scope.sync_mode;
-        // A question about files that do not sync is one of two-way. A
-        // mirror removes such files with their folder, and its source of
-        // truth decides: an answer given before the change would act
-        // against it.
+        // These questions are of two-way. A mirror asks neither: its
+        // source of truth decides about files that do not sync, and about
+        // a file against a folder. An answer given before the change
+        // would act against it.
         if mode != vapor_shared::SyncMode::TwoWay {
-            let went = self
-                .state_db
-                .withdraw_questions_of_kind(crate::cloud_only_files::DECISION_KIND, now)?;
-            if went > 0 {
-                self.decision_changes += went as u64;
-                logging::info(
-                    "Withdrew the questions about files that do not sync: the profile is not two-way now",
-                    &[
-                        ("sync_mode", mode.as_config_value().to_string()),
-                        ("questions", went.to_string()),
-                    ],
-                );
+            for kind in [
+                crate::cloud_only_files::DECISION_KIND,
+                crate::type_mismatch::DECISION_KIND,
+            ] {
+                let went = self.state_db.withdraw_questions_of_kind(kind, now)?;
+                if went > 0 {
+                    self.decision_changes += went as u64;
+                    logging::info(
+                        "Withdrew the questions that a mirror does not ask: the profile is not two-way now",
+                        &[
+                            ("kind", kind.to_string()),
+                            ("sync_mode", mode.as_config_value().to_string()),
+                            ("questions", went.to_string()),
+                        ],
+                    );
+                }
             }
         }
         let Some(local_root) = self.sync_scope.local_root.clone() else {
@@ -6298,6 +6306,11 @@ impl DaemonRuntime {
     /// Room on this device for the downloads of every profile.
     pub fn attach_device_room(&mut self, room: Arc<crate::device_room::DeviceRoom>) {
         self.device_room = Some(room);
+    }
+
+    /// What says whether `vapor.json` changed since the daemon read it.
+    pub fn attach_configuration(&mut self, read: Arc<crate::config_reload::ReadVersion>) {
+        self.configuration = Some(read);
     }
 
     /// A download found no room on this device; `size` is its payload,
@@ -7562,9 +7575,9 @@ impl DaemonRuntime {
     }
 
     /// Applies a `remove` answer about files that do not sync. A worker
-    /// moves the files that the question names to the trash of the
-    /// cloud; each one goes only while it is what the question names,
-    /// and one that changed gets a new question. When every file went
+    /// removes the files that the question names from the cloud; each
+    /// one goes only while it is what the question names, and one that
+    /// changed gets a new question. When every file went
     /// and the folder on this device holds nothing of the user, the
     /// folder goes here, and its deletion compares the cloud folder as
     /// any deletion does: it goes when it holds nothing, and what came
@@ -7618,10 +7631,10 @@ impl DaemonRuntime {
                             !stopped.load(std::sync::atomic::Ordering::SeqCst)
                         };
                         let removal = provider.remove_unlisted(&named, &objects, &go_on)?;
-                        // The worker logs what it moved: the runtime can
+                        // The worker logs what it removed: the runtime can
                         // drop its answer, after a withdraw or a stop.
                         logging::info(
-                            "Moved files that do not sync to the trash of the cloud, as the user answered",
+                            "Removed from the cloud the files that do not sync, as the user answered",
                             &[
                                 ("remote_path", named.as_str().to_string()),
                                 ("removed", removal.removed.len().to_string()),
@@ -7663,7 +7676,7 @@ impl DaemonRuntime {
                 if !crate::executor::holds_nothing_of_the_user(&path) {
                     return Ok(Some(format!(
                         "{}; the folder stays: it holds something on this device",
-                        crate::cloud_only_files::moved_to_the_trash(removed)
+                        crate::cloud_only_files::removed_from_the_cloud(removed)
                     )));
                 }
                 (true, false)
@@ -7672,7 +7685,7 @@ impl DaemonRuntime {
             Ok(_) => {
                 return Ok(Some(format!(
                     "{}; the folder stays: a link or a special file has its name on this device",
-                    crate::cloud_only_files::moved_to_the_trash(removed)
+                    crate::cloud_only_files::removed_from_the_cloud(removed)
                 )));
             }
             Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
@@ -7705,7 +7718,7 @@ impl DaemonRuntime {
         };
         Ok(Some(format!(
             "{}; the folder goes when the cloud folder holds nothing more{file_here}",
-            crate::cloud_only_files::moved_to_the_trash(removed)
+            crate::cloud_only_files::removed_from_the_cloud(removed)
         )))
     }
 
@@ -7740,7 +7753,7 @@ impl DaemonRuntime {
         ))
     }
 
-    /// Takes the answer of the worker that moves the files of a
+    /// Takes the answer of the worker that removes the files of a
     /// `remove` answer: `None` while it runs. A file that changed gets
     /// a question of its own, and a file that the backend refuses
     /// stays; either way the folder stays.
@@ -7759,7 +7772,7 @@ impl DaemonRuntime {
         };
         let (removal, root_identity) = done?.map_err(|error| {
             format!(
-                "cannot move the files of {folder} to the trash of the cloud: {}",
+                "cannot remove the files of {folder} from the cloud: {}",
                 error.message
             )
         })?;
@@ -7779,7 +7792,7 @@ impl DaemonRuntime {
         // answer to give: the answer is applied again from the start.
         if !removal.not_reached.is_empty() {
             return Err(format!(
-                "the move of the files of {folder} stopped before {} of them",
+                "the removal of the files of {folder} stopped before {} of them",
                 removal.not_reached.len()
             ));
         }
@@ -7797,7 +7810,7 @@ impl DaemonRuntime {
             (changed, refused_none) => {
                 let mut summary = format!(
                     "{}; the folder stays",
-                    crate::cloud_only_files::moved_to_the_trash(removal.removed.len())
+                    crate::cloud_only_files::removed_from_the_cloud(removal.removed.len())
                 );
                 if changed > 0 {
                     let stay = if changed == 1 { "stays" } else { "stay" };
@@ -7908,6 +7921,16 @@ impl DaemonRuntime {
                     self.local_look_asked_for = Some(stamp);
                     self.last_root_check_inst = None;
                 }
+                continue;
+            }
+            // The user answered under the settings of `vapor.json`: the
+            // trash, the mode. A file that changed since the daemon read
+            // it is read on a later tick, and the answer waits for that.
+            // The look comes after the read of the answers, so it sees
+            // every change that came before one of them.
+            if let Some(read) = &self.configuration
+                && !read.is_current()
+            {
                 continue;
             }
             let choice = decision.choice.clone().unwrap_or_default();
@@ -8344,7 +8367,7 @@ impl DaemonRuntime {
                 }
                 self.local_echoes
                     .record_delete(crate::executor::path_key(&path), now);
-                "preferred the cloud side: the local side is in the trash; the cloud side comes down"
+                "preferred the cloud side: the local side is removed; the cloud side comes down"
                     .to_string()
             }
             OPTION_PREFER_LOCAL => {

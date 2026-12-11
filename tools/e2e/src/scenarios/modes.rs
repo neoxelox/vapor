@@ -238,6 +238,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: cloud_only_files_decision,
         },
         Scenario {
+            id: "S199",
+            name: "options-say-what-they-lose",
+            proves: "each option in vapor decisions list and show says what it loses, by the settings of that moment: for a folder here against a cloud file, keep-both loses nothing, and an answer that removes a side says trash, permanent as soon as the trash is off, and trash again when it is back on, for questions that were asked before; an answer that comes right after a change of the trash runs under the new setting: the cloud file is in no trash after the one, and in the trash of the cloud folder after the other; the confirmation of a mirror says permanent with the trash on",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: options_say_what_they_lose,
+        },
+        Scenario {
             id: "S42",
             name: "trash-keeps-cloud-deletions",
             proves: "a file removed on this device because the cloud deleted it lands in the trash; vapor trash list shows it and vapor trash restore brings it back and re-uploads it",
@@ -2151,6 +2159,139 @@ fn type_mismatch_decision(ctx: &mut Ctx) -> Result<(), Failure> {
         "the cloud folder came down under the original name"
     );
     ctx.allow_warning("type mismatch");
+    Ok(())
+}
+
+/// The key and the loss of each option of `decision`.
+fn losses(decision: &serde_json::Value) -> Vec<(&str, &str)> {
+    decision["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|option| {
+            (
+                option["key"].as_str().unwrap_or_default(),
+                option["loss"].as_str().unwrap_or("no loss in the payload"),
+            )
+        })
+        .collect()
+}
+
+fn options_say_what_they_lose(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    // The walk reads the cloud file at the name of a folder here, and
+    // the question shows it. It lists no cloud folder at the name of a
+    // file here: `prefer-local` would ask again and remove nothing.
+    for name in ["first", "second"] {
+        write_file(
+            &home.local.join(name).join("inner.txt"),
+            format!("inside the local folder {name}\n"),
+        )?;
+        write_file(&home.cloud.join(name), format!("the cloud file {name}\n"))?;
+    }
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    let of_kind = |kind: &str| -> Result<Vec<serde_json::Value>, Failure> {
+        let mut open = open_decisions(&cli)?;
+        open.retain(|decision| decision["kind"] == kind);
+        Ok(open)
+    };
+    let question = |name: &str| -> Result<serde_json::Value, Failure> {
+        let path = serde_json::json!(home.local.join(name));
+        of_kind("type-mismatch")?
+            .into_iter()
+            .find(|decision| decision["path"] == path)
+            .ok_or_else(|| Failure::new(format!("no open question about {name}")))
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "a question for each name", || {
+        question("first").is_ok() && question("second").is_ok()
+    })?;
+    // `list` and `show` give the same options, for the same question.
+    let says = |name: &str, loss: &str| -> Result<String, Failure> {
+        let listed = question(name)?;
+        let id = listed["id"].to_string();
+        let shown = cli.json(&["decisions", "show", &id, "--json"])?;
+        let wanted = [
+            ("keep-both", "none"),
+            ("prefer-local", loss),
+            ("prefer-cloud", loss),
+        ];
+        ensure!(
+            losses(&listed) == wanted && losses(&shown) == wanted,
+            "an answer that removes a side of {name} must say {loss}: {listed} {shown}"
+        );
+        Ok(id)
+    };
+    let answer = |id: &str, name: &str| -> Result<(), Failure> {
+        cli.ok(&["decisions", "resolve", id, "--choose", "prefer-local"])?;
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            "the local folder to take the name in the cloud",
+            || {
+                read_string(&home.cloud.join(name).join("inner.txt"))
+                    .is_ok_and(|text| text == format!("inside the local folder {name}\n"))
+            },
+        )
+    };
+    let first = says("first", "trash")?;
+    let second = says("second", "trash")?;
+
+    // The question stays as it was asked, and what it says follows the
+    // setting. Each answer comes right after the change of the setting,
+    // and the daemon applies it under the new one.
+    cli.config_set("trash.enabled", "false")?;
+    ensure!(
+        says("first", "permanent")? == first && says("second", "permanent")? == second,
+        "the questions are the same ones"
+    );
+    let words = cli.ok(&["decisions", "show", &first])?;
+    ensure!(
+        words.contains("Loses nothing.")
+            && words.contains("What it removes or overwrites is gone for good."),
+        "show says the same in words: {words}"
+    );
+    answer(&first, "first")?;
+    ensure!(
+        !tree_contains_content(&home.cloud, b"the cloud file first\n"),
+        "the answer said permanent, and the cloud file is in no trash"
+    );
+
+    cli.config_set("trash.enabled", "true")?;
+    answer(&says("second", "trash")?, "second")?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the cloud file of an answer that said trash, in the trash of the cloud folder",
+        || {
+            let trash = vapor_providers::filesystem::cloud_trash_root(&home.cloud);
+            fs::read_dir(&trash).is_ok_and(|days| {
+                days.flatten().any(|day| {
+                    read_string(&day.path().join("second"))
+                        .is_ok_and(|text| text == "the cloud file second\n")
+                })
+            })
+        },
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A mirror overwrites, and an overwrite has no undo.
+    cli.config_set("syncMode", "push-only")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the confirmation of the mirror", || {
+        of_kind("one-way-mode").is_ok_and(|open| open.len() == 1)
+    })?;
+    let mirror = of_kind("one-way-mode")?;
+    ensure!(
+        losses(&mirror[0]) == [("enable", "permanent")],
+        "the confirmation of a mirror says permanent with the trash on: {mirror:?}"
+    );
+    cli.config_set("syncMode", "two-way")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question to go", || {
+        of_kind("one-way-mode").is_ok_and(|open| open.is_empty())
+    })?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("type mismatch");
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
     Ok(())
 }
 
