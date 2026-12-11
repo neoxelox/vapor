@@ -18,7 +18,7 @@ use vapor_cli::commands::service as service_cmd;
 use vapor_cli::{
     commands::{
         auth as auth_cmd, config as config_cmd, decisions as decisions_cmd, doctor as doctor_cmd,
-        init as init_cmd, ipc as ipc_cmd, profiles as profiles_cmd, run as run_cmd,
+        init as init_cmd, ipc as ipc_cmd, profiles as profiles_cmd, refusal, run as run_cmd,
         trash as trash_cmd,
     },
     resolve_configuration_path,
@@ -249,6 +249,10 @@ enum DecisionsAction {
         /// profiles have a decision with this id.
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
+        /// Answer only while the question is the one that `decisions
+        /// list --json` or `decisions show --json` gave this mark.
+        #[arg(long, value_name = "MARK")]
+        mark: Option<String>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -787,6 +791,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Ignored { profile, json } => {
             use vapor_cli::commands::ignored;
             let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
+            if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
+                return refuse(refusal, json);
+            }
             if let Some(issue) = loaded.load_issue {
                 eprintln!("vapor: warning: {issue}");
             }
@@ -1246,6 +1253,14 @@ fn change_profile(
 
 fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
     let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
+    // The questions are those of the profiles: with no file that names
+    // them, "no question" is not known.
+    if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
+        let (DecisionsAction::List { json, .. }
+        | DecisionsAction::Show { json, .. }
+        | DecisionsAction::Resolve { json, .. }) = action;
+        return refuse(refusal, json);
+    }
     if let Some(issue) = &loaded.load_issue {
         eprintln!("vapor: warning: {issue}");
     }
@@ -1278,10 +1293,19 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
             id,
             choose,
             profile,
+            mark,
             json,
         } => {
-            let decision =
-                decisions_cmd::resolve_decision(&loaded, id, &choose, profile.as_deref())?;
+            let decision = match decisions_cmd::resolve_decision(
+                &loaded,
+                id,
+                &choose,
+                profile.as_deref(),
+                mark.as_deref(),
+            ) {
+                Ok(decision) => decision,
+                Err(refusal) => return refuse(refusal, json),
+            };
             if json {
                 println!(
                     "{}",
@@ -1299,10 +1323,10 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
     }
 }
 
-/// The end of a trash command that was refused. With `--json` the
-/// refusal is an answer, as the one of `pause --json` is: it goes to
-/// stdout, and stderr stays empty. The exit code is 1 in both forms.
-fn refuse(refusal: trash_cmd::Refusal, json: bool) -> Result<ExitCode, String> {
+/// The end of a command that was refused. With `--json` the refusal is
+/// an answer, as the one of `pause --json` is: it goes to stdout, and
+/// stderr stays empty. The exit code is 1 in both forms.
+fn refuse(refusal: refusal::Refusal, json: bool) -> Result<ExitCode, String> {
     if !json {
         return Err(refusal.message);
     }
@@ -1316,7 +1340,11 @@ fn refuse(refusal: trash_cmd::Refusal, json: bool) -> Result<ExitCode, String> {
 fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
     let config_path = resolve_configuration_path();
     let loaded = vapor_shared::config::load_from(&config_path);
-    if let Some(issue) = loaded.load_issue {
+    let problems = refusal::configuration_problems(&loaded);
+    // The list names its problems itself.
+    if let Some(issue) = &loaded.load_issue
+        && (problems.is_empty() || !matches!(action, TrashAction::List { .. }))
+    {
         eprintln!("vapor: warning: {issue}");
     }
     // Names the folder of this install in the trash of a volume. With
@@ -1326,13 +1354,14 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
     let state_directory = vapor_shared::runtime_paths::state_directory();
     match action {
         TrashAction::List { location, json } => {
-            let report = trash_cmd::list_trash(
+            let mut report = trash_cmd::list_trash(
                 &loaded.config,
                 &trash_root,
                 &device_id,
                 &state_directory,
                 location,
             );
+            report.problems = problems;
             if json {
                 println!(
                     "{}",
@@ -1645,6 +1674,11 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
         return serve_expired_sign_in_page(port);
     }
     let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
+    if let AuthAction::Status { json, .. } = &action
+        && let Some(refusal) = refusal::unreadable_configuration(&loaded)
+    {
+        return refuse(refusal, *json);
+    }
     if let Some(issue) = loaded.load_issue {
         eprintln!("vapor: warning: {issue}");
     }

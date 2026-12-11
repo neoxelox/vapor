@@ -2116,6 +2116,26 @@ say which reading is right. The rules:
   never silently consumed. An answer whose apply fails (the cloud is
   away, a file is locked) is tried again after 5 seconds, 60 seconds,
   and then each 10 minutes, with one warning for each reason.
+- **An answer is for the question that was read.** The daemon can
+  rewrite an open question under its number, when a version of a
+  conflict changed for example. So each question has a `mark` in
+  `vapor decisions list|show|resolve --json`
+  (`core/daemon/src/decision_mark.rs`): a hash of its kind, scope,
+  path, text, options, evidence, and of what each option loses. It
+  holds no time, so the mark stays while the question does. `vapor
+  decisions resolve --mark <mark>` refuses an answer to a question that
+  has another mark now. The command writes an answer in one
+  transaction with the check that the question is still the one it
+  read, with a mark and without one.
+
+  An answer can wait for the daemon (a pause, a daemon that is
+  stopped), and the settings can change in that time. The answer with a
+  mark keeps the `loss` that the user saw, in the state DB. When the
+  answer would lose more at the moment when the daemon applies it, the
+  daemon does nothing and opens the same question again, with its new
+  `loss` and under its number, and a `decision` timeline entry says
+  why. The earlier answer is not applied later. An answer whose work
+  began is not checked again.
 - **What an option loses.** Each option in `vapor decisions
   list|show|resolve --json` has a `key`, a `label`, and a `loss`:
   `none` (the answer removes and overwrites nothing), `trash` (what it

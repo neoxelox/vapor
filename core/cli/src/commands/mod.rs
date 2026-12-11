@@ -15,6 +15,7 @@ pub mod init;
 pub mod ipc;
 pub mod profiles;
 pub mod redact;
+pub mod refusal;
 pub mod report;
 pub mod run;
 pub mod service;

@@ -6,6 +6,7 @@
 //! stores it: the user can turn the trash off after the question was
 //! asked. Design: `docs/architecture/data-flow.md` §Decisions.
 
+use crate::trash::TrashSettings;
 use serde_json::Value;
 use vapor_shared::config::VaporConfigLoadResult;
 use vapor_shared::constants::config::KEY_TRASH;
@@ -16,9 +17,10 @@ use vapor_shared::constants::decision::{
     OPTION_RECREATE, OPTION_REMOVE, OPTION_SKIP,
 };
 
-/// What an option loses. Where one part of an answer goes to a trash
-/// and another part is gone for good, the option is [`Self::Permanent`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What an option loses, the least first. Where one part of an answer
+/// goes to a trash and another part is gone for good, the option is
+/// [`Self::Permanent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Loss {
     /// The answer removes and overwrites nothing.
     None,
@@ -36,6 +38,13 @@ impl Loss {
             Self::Trash => LOSS_TRASH,
             Self::Permanent => LOSS_PERMANENT,
         }
+    }
+
+    /// The loss that [`Self::as_str`] wrote.
+    pub fn from_value(value: &str) -> Option<Self> {
+        [Self::None, Self::Trash, Self::Permanent]
+            .into_iter()
+            .find(|loss| loss.as_str() == value)
     }
 
     fn of_a_removal(kept_in_a_trash: bool) -> Self {
@@ -59,12 +68,9 @@ impl Trashes {
     /// say counts as no trash: a profile that it does not name (a file
     /// that does not parse names none), and a `trash` of the wrong
     /// shape, for which the daemon keeps the value that it read before.
-    /// With a retention of zero the next purge takes the file, so that
-    /// is no trash either.
     pub fn of_profile(load: &VaporConfigLoadResult, profile_id: &str) -> Self {
-        let trash = crate::trash::TrashSettings::resolve(&load.config);
-        let enabled =
-            trash.enabled && !trash.retention.is_zero() && !load.invalid_keys.contains(&KEY_TRASH);
+        let mut trash = TrashSettings::resolve(&load.config);
+        trash.enabled &= !load.invalid_keys.contains(&KEY_TRASH);
         crate::profiles::resolve_profiles(&load.config)
             .iter()
             .find(|profile| profile.id == profile_id)
@@ -73,11 +79,19 @@ impl Trashes {
                     device: false,
                     cloud: false,
                 },
-                |profile| Self {
-                    device: enabled,
-                    cloud: vapor_providers::keeps_removed_files(&profile.provider_kind, enabled),
-                },
+                |profile| Self::under(&trash, &profile.provider_kind),
             )
+    }
+
+    /// The two sides of a profile at the provider `provider_kind`, under
+    /// these settings. With a retention of zero the next purge takes the
+    /// file, so that is no trash.
+    pub fn under(settings: &TrashSettings, provider_kind: &str) -> Self {
+        let enabled = settings.enabled && !settings.retention.is_zero();
+        Self {
+            device: enabled,
+            cloud: vapor_providers::keeps_removed_files(provider_kind, enabled),
+        }
     }
 }
 

@@ -16,12 +16,17 @@ use std::time::SystemTime;
 use serde::Serialize;
 use vapor_daemon::conflict::{self, Conflict};
 use vapor_daemon::decision_loss::{self, Trashes};
+use vapor_daemon::decision_mark;
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::root_identity::{AdoptedLocalRoot, LOCAL_ROOT_NOT_ADOPTED};
-use vapor_daemon::state_db::{DecisionRecord, DurableStateDb};
+use vapor_daemon::state_db::{DecisionOption, DecisionRecord, DurableStateDb, StateDbError};
 use vapor_daemon::trash::{LocalTrash, TrashSettings};
 use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants;
+use vapor_shared::constants::decision as codes;
+use vapor_shared::paths::stored_name;
+
+use super::refusal::Refusal;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +43,9 @@ pub struct DecisionOptionJson {
 pub struct DecisionJson {
     pub profile_id: String,
     pub id: i64,
+    /// Changes when the question changes, and what its options lose is
+    /// a part of it. `resolve --mark` takes it.
+    pub mark: String,
     pub kind: String,
     pub scope: String,
     pub path: Option<PathBuf>,
@@ -72,6 +80,7 @@ fn to_json(profile_id: &str, trashes: Trashes, record: DecisionRecord) -> Decisi
     DecisionJson {
         profile_id: profile_id.to_string(),
         id: record.id,
+        mark: decision_mark::of_question(&record, trashes),
         scope: record.scope.label().to_string(),
         path: record.path,
         question: record.question,
@@ -174,36 +183,76 @@ pub fn show_decision(
 /// daemon stopped, at its next start. A `conflict` answer is plain file
 /// operations, so it is applied here and now: the daemon syncs the
 /// result like any edit, and it works with the daemon stopped.
+///
+/// With `mark`, the answer is for the question that had this mark in a
+/// list. The question is read once, and recording the answer fails when
+/// it changed after that read, so no other question gets the answer.
+/// What the answer loses by that mark goes with it to the daemon, which
+/// asks again when it loses more by the time it is applied.
 pub fn resolve_decision(
     load: &VaporConfigLoadResult,
     id: i64,
     choice: &str,
     profile: Option<&str>,
-) -> Result<DecisionJson, String> {
-    let profile_id = pick_profile(&load.config, id, profile)?;
-    let mut db = open_profile_db(&profile_id)?;
+    mark: Option<&str>,
+) -> Result<DecisionJson, Refusal> {
+    let profile_id = pick_profile(&load.config, id, profile).map_err(failed)?;
+    let mut db = open_profile_db(&profile_id).map_err(failed)?;
     let trashes = Trashes::of_profile(load, &profile_id);
     let now = SystemTime::now();
-    let current = db
-        .decision(id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("no decision {id} in profile {profile_id}"))?;
-    if current.is_open() && current.options.is_empty() {
-        let shown = to_json(&profile_id, trashes, current);
-        return Err(no_answer_lines(&shown).join("\n"));
+    let current = db.decision(id).map_err(refused)?.ok_or_else(|| Refusal {
+        code: codes::REFUSAL_QUESTION_CLOSED,
+        message: format!("no decision {id} in profile {profile_id}"),
+    })?;
+    if current.is_open() {
+        if mark.is_some_and(|mark| mark != decision_mark::of_question(&current, trashes)) {
+            return Err(refused(StateDbError::QuestionChanged(id)));
+        }
+        if current.options.is_empty() {
+            let shown = to_json(&profile_id, trashes, current);
+            return Err(failed(no_answer_lines(&shown).join("\n")));
+        }
     }
-    if current.kind == constants::decision::KIND_CONFLICT && current.is_open() {
+    let choice = option_named(&current.options, choice).map_err(failed)?;
+    let record = if current.kind == codes::KIND_CONFLICT && current.is_open() {
         resolve_conflict(&load.config, &profile_id, &mut db, &current, choice, now)?;
-        let record = db
-            .decision(id)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("decision {id} vanished"))?;
-        return Ok(to_json(&profile_id, trashes, record));
-    }
-    let record = db
-        .resolve_decision(id, choice, now)
-        .map_err(|error| error.to_string())?;
+        db.decision(id)
+            .map_err(refused)?
+            .ok_or_else(|| failed(format!("decision {id} vanished")))?
+    } else {
+        let accepted = mark
+            .map(|_| decision_loss::of_option(&current.kind, choice, &current.evidence, trashes));
+        db.answer_question(&current, choice, accepted, now)
+            .map_err(refused)?
+    };
     Ok(to_json(&profile_id, trashes, record))
+}
+
+fn failed(message: String) -> Refusal {
+    Refusal {
+        code: codes::REFUSAL_ANSWER_FAILED,
+        message,
+    }
+}
+
+fn refused(error: StateDbError) -> Refusal {
+    Refusal {
+        code: match error {
+            StateDbError::QuestionClosed(_) => codes::REFUSAL_QUESTION_CLOSED,
+            StateDbError::QuestionChanged(_) => codes::REFUSAL_VERSIONS_CHANGED,
+            _ => codes::REFUSAL_ANSWER_FAILED,
+        },
+        message: error.to_string(),
+    }
+}
+
+/// The key of the option that `choice` names. The options of a conflict
+/// are file names. A `choice` that names none is left as it is, for the
+/// answer to refuse.
+fn option_named<'a>(options: &'a [DecisionOption], choice: &'a str) -> Result<&'a str, String> {
+    stored_name(choice, options.iter().map(|option| option.key.as_str()))
+        .map(|named| named.unwrap_or(choice))
+        .map_err(|two| format!("the options {two}; nothing was done, keep one of them by hand"))
 }
 
 /// Applies a conflict answer with the profile's trash and this device's
@@ -215,7 +264,7 @@ fn resolve_conflict(
     current: &DecisionRecord,
     choice: &str,
     now: SystemTime,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let config_path = vapor_shared::runtime_paths::vapor_directory()
         .join(constants::runtime::CONFIGURATION_FILE_NAME);
     let device_id = vapor_shared::device_id::persisted(&config_path).unwrap_or_default();
@@ -224,15 +273,15 @@ fn resolve_conflict(
         .find(|profile| profile.id == profile_id)
         .and_then(|profile| profile.scope.local_root);
     let adopted = match sync_root.as_deref() {
-        Some(root) => AdoptedLocalRoot::recorded(db, root).map_err(|error| error.to_string())?,
+        Some(root) => AdoptedLocalRoot::recorded(db, root).map_err(refused)?,
         None => None,
     };
     // A marker that cannot be read is no folder of another profile:
     // the user reads what stops the answer.
     if let Some(reason) = adopted.as_ref().and_then(AdoptedLocalRoot::unreadable) {
-        return Err(format!(
+        return Err(failed(format!(
             "{reason}; nothing moved, and the question stays open"
-        ));
+        )));
     }
     let root_is_there = || adopted.as_ref().is_none_or(AdoptedLocalRoot::is_there);
     let trash = LocalTrash::new(
@@ -266,31 +315,34 @@ pub(crate) fn answer_conflict(
     trash: &LocalTrash,
     root_is_there: &dyn Fn() -> bool,
     now: SystemTime,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let id = current.id;
     let original = current.path.clone().unwrap_or_default();
     if !root_is_there() {
-        return Err(format!(
+        return Err(failed(format!(
             "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
-        ));
+        )));
     }
     let found = Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
-        format!(
+        failed(format!(
             "cannot list the folder of {}: {error}; the question stays open",
             original.display()
-        )
+        ))
     })?;
     let Some(found) = found else {
-        db.withdraw_decision(id, now)
-            .map_err(|error| error.to_string())?;
-        return Err(format!(
-            "no conflict copy of {} is left, so there is nothing to decide; the question is closed",
-            original.display()
-        ));
+        db.withdraw_decision(id, now).map_err(refused)?;
+        return Err(Refusal {
+            code: codes::REFUSAL_QUESTION_CLOSED,
+            message: format!(
+                "no conflict copy of {} is left, so there is nothing to decide; the question is \
+                 closed",
+                original.display()
+            ),
+        });
     };
     let enabled = trash.settings().enabled;
     let fresh = conflict::question(&found, device_id, enabled);
-    let keys = |options: &[vapor_daemon::state_db::DecisionOption]| {
+    let keys = |options: &[DecisionOption]| {
         options
             .iter()
             .map(|option| option.key.clone())
@@ -298,15 +350,18 @@ pub(crate) fn answer_conflict(
     };
     if keys(&fresh.options) != keys(&current.options) || fresh.evidence != current.evidence {
         db.update_open_decision(id, &fresh.question, &fresh.options, &fresh.evidence)
-            .map_err(|error| error.to_string())?;
-        return Err(format!(
-            "the versions of {} changed since the question was asked; see them with \
-             `vapor decisions show {id}` and answer again",
-            original.display()
-        ));
+            .map_err(refused)?;
+        return Err(Refusal {
+            code: codes::REFUSAL_VERSIONS_CHANGED,
+            message: format!(
+                "the versions of {} changed since the question was asked; see them with \
+                 `vapor decisions show {id}` and answer again",
+                original.display()
+            ),
+        });
     }
-    db.resolve_decision(id, choice, now)
-        .map_err(|error| error.to_string())?;
+    db.answer_question(current, choice, None, now)
+        .map_err(refused)?;
     let kept = conflict::keep(&found, choice, |path, recorded| {
         trash
             .discard_recorded_as(
@@ -319,18 +374,17 @@ pub(crate) fn answer_conflict(
             .map(|_| ())
     });
     if let Err(error) = kept {
-        db.reopen_decision(id).map_err(|error| error.to_string())?;
+        db.reopen_decision(id).map_err(refused)?;
         if let Ok(Some(now_found)) = Conflict::find_in(trash.sync_root(), &original) {
             let asked = conflict::question(&now_found, device_id, enabled);
             db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence)
-                .map_err(|error| error.to_string())?;
+                .map_err(refused)?;
         }
-        return Err(format!(
+        return Err(failed(format!(
             "{error}; the question is open again with the versions there are now"
-        ));
+        )));
     }
-    db.mark_decision_applied(id, now)
-        .map_err(|error| error.to_string())
+    db.mark_decision_applied(id, now).map_err(refused)
 }
 
 fn pick_profile(config: &VaporConfig, id: i64, profile: Option<&str>) -> Result<String, String> {
@@ -552,7 +606,7 @@ mod tests {
                 .expect("decision")
         }
 
-        fn answer(setup: &mut Setup, choice: &str) -> Result<(), String> {
+        fn answer(setup: &mut Setup, choice: &str) -> Result<(), Refusal> {
             let current = record(setup);
             answer_conflict(
                 &mut setup.db,
@@ -579,7 +633,10 @@ mod tests {
                 SystemTime::now(),
             )
             .expect_err("another folder is at the path");
-            assert!(error.contains("the question stays open"), "{error}");
+            assert!(
+                error.message.contains("the question stays open"),
+                "{error:?}"
+            );
             assert_eq!(
                 fs::read(&setup.original).expect("read"),
                 b"the cloud's version"
@@ -611,7 +668,7 @@ mod tests {
             let mut setup = setup();
             fs::write(&setup.original, b"a newer download, longer than before").expect("changes");
             let error = answer(&mut setup, THEIRS).expect_err("refused");
-            assert!(error.contains("changed since"), "{error}");
+            assert_eq!(error.code, codes::REFUSAL_VERSIONS_CHANGED);
             assert!(record(&setup).is_open());
             assert!(setup.original.with_file_name(THEIRS).exists());
             // The question now shows what is there, so the next answer
@@ -624,7 +681,8 @@ mod tests {
             let mut setup = setup();
             fs::remove_file(setup.original.with_file_name(THEIRS)).expect("by hand");
             let error = answer(&mut setup, "report.md").expect_err("nothing to decide");
-            assert!(error.contains("nothing to decide"), "{error}");
+            assert_eq!(error.code, codes::REFUSAL_QUESTION_CLOSED);
+            assert!(error.message.contains("nothing to decide"), "{error:?}");
             assert_eq!(record(&setup).choice.as_deref(), Some("withdrawn"));
         }
 
@@ -646,10 +704,7 @@ mod tests {
                 SystemTime::now(),
             )
             .expect_err("lost the claim");
-            assert!(
-                error.contains("already resolved") || error.contains("meanwhile"),
-                "{error}"
-            );
+            assert_eq!(error.code, codes::REFUSAL_QUESTION_CLOSED, "{error:?}");
             assert!(setup.original.exists() && setup.original.with_file_name(THEIRS).exists());
         }
 
@@ -669,7 +724,8 @@ mod tests {
                 return;
             }
             let error = result.expect_err("cannot trash");
-            assert!(error.contains("open again"), "{error}");
+            assert_eq!(error.code, codes::REFUSAL_ANSWER_FAILED);
+            assert!(error.message.contains("open again"), "{error:?}");
             let reopened = record(&setup);
             assert!(reopened.is_open() && reopened.choice.is_none());
             assert_eq!(
@@ -686,6 +742,7 @@ mod tests {
             decisions: vec![DecisionJson {
                 profile_id: "default".into(),
                 id: 7,
+                mark: "9f2c4be07a1d3358".into(),
                 kind: "root-missing".into(),
                 scope: "profile".into(),
                 path: None,
@@ -711,6 +768,7 @@ mod tests {
     {
       "profileId": "default",
       "id": 7,
+      "mark": "9f2c4be07a1d3358",
       "kind": "root-missing",
       "scope": "profile",
       "path": null,
@@ -741,6 +799,7 @@ mod tests {
         let mut decision = DecisionJson {
             profile_id: "default".into(),
             id: 1,
+            mark: String::new(),
             kind: "type-mismatch".into(),
             scope: "path".into(),
             path: Some(PathBuf::from("/r/x")),
@@ -766,6 +825,7 @@ mod tests {
             resolved_at_ms: Some(2),
             profile_id: "default".into(),
             id: 1,
+            mark: String::new(),
             kind: "type-mismatch".into(),
             scope: "path".into(),
             path: Some(PathBuf::from("/r/x")),
@@ -793,6 +853,7 @@ mod tests {
         let decision = |choice: Option<&str>| DecisionJson {
             profile_id: "default".into(),
             id: 1,
+            mark: String::new(),
             kind: "type-mismatch".into(),
             scope: "path".into(),
             path: None,
@@ -840,6 +901,7 @@ Status: open"
         let decision = |side: &str| DecisionJson {
             profile_id: "work".into(),
             id: 3,
+            mark: String::new(),
             kind: constants::decision::KIND_ROOT_MISSING.into(),
             scope: "profile".into(),
             path: None,

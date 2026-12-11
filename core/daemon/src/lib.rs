@@ -33,6 +33,7 @@ pub mod config_reload;
 pub mod conflict;
 pub mod debounce;
 pub mod decision_loss;
+pub mod decision_mark;
 pub mod device_room;
 pub mod event_intents;
 pub mod executor;

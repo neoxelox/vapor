@@ -259,6 +259,40 @@ pub fn fold_name(name: &str) -> String {
     name.nfc().flat_map(char::to_lowercase).collect()
 }
 
+/// Two stored names are the text that was asked for, each in a Unicode
+/// form of its own. They look the same, so the message writes the
+/// letters that differ as code points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwoNames<'a>(pub &'a str, pub &'a str);
+
+impl std::fmt::Display for TwoNames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` and `{}` have names that differ only in their Unicode form",
+            self.0.escape_default(),
+            self.1.escape_default()
+        )
+    }
+}
+
+/// The name in `stored` that is the text `given`, in any Unicode form.
+/// An argument can arrive in another form than the one it was read in:
+/// on macOS an app decomposes the accents of each argument that it
+/// gives to a process. So with two such names the one that is equal
+/// byte for byte can be the wrong one, and neither is taken.
+pub fn stored_name<'a>(
+    given: &str,
+    stored: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<&'a str>, TwoNames<'a>> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut same = stored.into_iter().filter(|name| name.nfc().eq(given.nfc()));
+    match (same.next(), same.next()) {
+        (Some(first), Some(second)) => Err(TwoNames(first, second)),
+        (first, _) => Ok(first),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +370,45 @@ mod tests {
             .expect("the file is on the way");
         assert_eq!(first, root.join("file.txt"));
         assert!(metadata.is_file());
+    }
+
+    #[test]
+    fn a_stored_name_is_found_in_each_unicode_form_and_two_of_one_text_are_refused() {
+        const COMPOSED: &str = "caf\u{e9}.txt";
+        const DECOMPOSED: &str = "cafe\u{301}.txt";
+        // A letter with two marks, in the two orders.
+        const MARKS: [&str; 2] = ["q\u{307}\u{323}", "q\u{323}\u{307}"];
+        for (given, stored, found) in [
+            (COMPOSED, &["a.txt", COMPOSED][..], Ok(Some(COMPOSED))),
+            (DECOMPOSED, &["a.txt", COMPOSED], Ok(Some(COMPOSED))),
+            (COMPOSED, &[DECOMPOSED], Ok(Some(DECOMPOSED))),
+            (MARKS[0], &[MARKS[1]], Ok(Some(MARKS[1]))),
+            // The case of a letter is a part of the name.
+            ("Caf\u{e9}.txt", &[COMPOSED], Ok(None)),
+            ("cafe.txt", &[COMPOSED, DECOMPOSED], Ok(None)),
+            (COMPOSED, &[], Ok(None)),
+            (
+                COMPOSED,
+                &[COMPOSED, DECOMPOSED],
+                Err(TwoNames(COMPOSED, DECOMPOSED)),
+            ),
+            (
+                DECOMPOSED,
+                &[COMPOSED, "a.txt", DECOMPOSED],
+                Err(TwoNames(COMPOSED, DECOMPOSED)),
+            ),
+        ] {
+            assert_eq!(
+                stored_name(given, stored.iter().copied()),
+                found,
+                "{given:?} in {stored:?}"
+            );
+        }
+        assert_eq!(
+            TwoNames(COMPOSED, DECOMPOSED).to_string(),
+            "`caf\\u{e9}.txt` and `cafe\\u{301}.txt` have names that differ only in their Unicode \
+             form"
+        );
     }
 
     /// What does not sync has no spelling that a synced name differs

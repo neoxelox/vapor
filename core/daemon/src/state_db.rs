@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use vapor_shared::{constants, logging::sanitize_diagnostic_text, runtime_paths};
 
+use crate::decision_loss::Loss;
 use crate::event_intents::PendingIntentKind;
 use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
@@ -68,12 +69,19 @@ const UNRESOLVED_CONFLICT_COPY_QUERY: &str =
 pub enum StateDbError {
     Io(std::io::Error),
     Sql(rusqlite::Error),
-    SchemaVersionMismatch { found: i64, expected: i64 },
+    SchemaVersionMismatch {
+        found: i64,
+        expected: i64,
+    },
     MissingSchemaVersion,
     InvalidSchemaVersion(i64),
     InvalidTimestampMillis(i64),
     InvalidAttemptCount(i64),
     InvalidStateValue(String),
+    /// No open question has the number that an answer names.
+    QuestionClosed(String),
+    /// The question of this number is not the one that was answered.
+    QuestionChanged(i64),
     InvalidIntentKind(String),
     InvalidIntentState(String),
     TimeBeforeUnixEpoch,
@@ -98,6 +106,12 @@ impl fmt::Display for StateDbError {
             }
             Self::InvalidAttemptCount(value) => write!(f, "invalid attempt count value {value}"),
             Self::InvalidStateValue(message) => write!(f, "invalid state value: {message}"),
+            Self::QuestionClosed(message) => write!(f, "{message}"),
+            Self::QuestionChanged(id) => write!(
+                f,
+                "decision {id} changed since it was read; nothing was done, read it with `vapor \
+                 decisions show {id}` and answer again"
+            ),
             Self::InvalidIntentKind(kind) => write!(f, "invalid intent kind '{kind}'"),
             Self::InvalidIntentState(state) => write!(f, "invalid intent state '{state}'"),
             Self::TimeBeforeUnixEpoch => write!(f, "time before UNIX epoch is unsupported"),
@@ -3906,6 +3920,13 @@ impl DecisionRecord {
         self.resolved_at.is_none()
     }
 
+    /// Whether the two ask the same question, of what can change in an
+    /// open one.
+    fn asks_what(&self, other: &Self) -> bool {
+        (&self.question, &self.options, &self.evidence)
+            == (&other.question, &other.options, &other.evidence)
+    }
+
     /// Answered, and not applied, closed, or withdrawn yet.
     pub fn waits_to_be_applied(&self) -> bool {
         self.resolved_at.is_some() && self.applied_at.is_none()
@@ -4282,7 +4303,7 @@ impl DurableStateDb {
         now: SystemTime,
     ) -> Result<DecisionRecord, StateDbError> {
         let Some(record) = self.decision(id)? else {
-            return Err(StateDbError::InvalidStateValue(format!(
+            return Err(StateDbError::QuestionClosed(format!(
                 "decision {id} does not exist"
             )));
         };
@@ -4295,13 +4316,13 @@ impl DurableStateDb {
                     .open_decision(&record.kind, record.path.as_deref())?
                     .filter(|open| open.id > id)
             {
-                return Err(StateDbError::InvalidStateValue(format!(
+                return Err(StateDbError::QuestionClosed(format!(
                     "decision {id} changed after it was asked, and decision {} asks it now; \
                      nothing was applied, read decision {} and answer it",
                     newer.id, newer.id
                 )));
             }
-            return Err(StateDbError::InvalidStateValue(format!(
+            return Err(StateDbError::QuestionClosed(format!(
                 "decision {id} was already resolved as {:?}",
                 record.choice.as_deref().unwrap_or("")
             )));
@@ -4325,12 +4346,44 @@ impl DurableStateDb {
             params![system_time_to_millis(now)?, choice, id],
         )?;
         if claimed == 0 {
-            return Err(StateDbError::InvalidStateValue(format!(
+            return Err(StateDbError::QuestionClosed(format!(
                 "decision {id} was answered or closed meanwhile"
             )));
         }
         self.decision(id)?
             .ok_or_else(|| StateDbError::InvalidStateValue(format!("decision {id} vanished")))
+    }
+
+    /// Records the answer to the question `seen`, as the caller read it.
+    /// The daemon rewrites an open question in place: when that came
+    /// between the read and the answer, the answer is refused.
+    /// `accepted` is what the user saw that the answer loses. When it
+    /// would lose more by the time it is applied, the daemon asks again.
+    pub fn answer_question(
+        &mut self,
+        seen: &DecisionRecord,
+        choice: &str,
+        accepted: Option<Loss>,
+        now: SystemTime,
+    ) -> Result<DecisionRecord, StateDbError> {
+        self.in_one_write(|db| {
+            let asked = db.decision(seen.id)?;
+            if asked.is_some_and(|asked| asked.is_open() && !asked.asks_what(seen)) {
+                return Err(StateDbError::QuestionChanged(seen.id));
+            }
+            let answered = db.resolve_decision(seen.id, choice, now)?;
+            if let Some(accepted) = accepted {
+                db.set_state(&accepted_loss_key(seen.id), accepted.as_str(), now)?;
+            }
+            Ok(answered)
+        })
+    }
+
+    /// What the user accepted to lose with the answer to the question
+    /// `id`, when that is known.
+    pub fn accepted_loss(&self, id: i64) -> Result<Option<Loss>, StateDbError> {
+        let record = self.state(&accepted_loss_key(id))?;
+        Ok(record.and_then(|record| Loss::from_value(&record.value)))
     }
 
     /// Puts an answered but unapplied decision back to open, so it can
@@ -4341,7 +4394,7 @@ impl DurableStateDb {
              WHERE id = ? AND applied_at_ms IS NULL",
             params![id],
         )?;
-        Ok(())
+        self.delete_state(&accepted_loss_key(id)).map(|_| ())
     }
 
     /// Whether a decision of `kind` for `path` was applied after `since`:
@@ -4457,7 +4510,7 @@ impl DurableStateDb {
             "UPDATE pending_decisions SET applied_at_ms = ? WHERE id = ?",
             params![system_time_to_millis(now)?, id],
         )?;
-        Ok(())
+        self.delete_state(&accepted_loss_key(id)).map(|_| ())
     }
 
     /// Number of paths the sync index knows.
@@ -5534,6 +5587,12 @@ fn move_upload_records(
         )?;
     }
     Ok(())
+}
+
+/// The state entry with what the user accepted to lose with the answer
+/// to the question `id`.
+fn accepted_loss_key(id: i64) -> String {
+    format!("{}{id}", constants::state::ACCEPTED_LOSS_KEY_PREFIX)
 }
 
 fn validate_state_key(key: &str) -> Result<(), StateDbError> {
@@ -8696,6 +8755,61 @@ mod tests {
                 .expect("unapplied")
                 .is_empty()
         );
+    }
+
+    /// The daemon rewrites an open question in place, under its number.
+    #[test]
+    fn an_answer_to_a_question_that_was_rewritten_after_the_read_is_refused() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+        let options = ["a.txt", "b.txt"].map(|key| DecisionOption {
+            key: key.to_string(),
+            label: format!("Keep {key}"),
+        });
+        let versions = |size: u64| serde_json::json!({ "versions": [{ "sizeBytes": size }] });
+        let id = db
+            .create_decision(
+                "conflict",
+                DecisionScope::Path,
+                Some(Path::new("/r/a.txt")),
+                "Which one stays?",
+                &options,
+                &versions(1),
+                timestamp_ms(1),
+            )
+            .expect("question");
+        let seen = db.decision(id).expect("read").expect("question");
+        for (question, options, evidence) in [
+            ("Which one stays?", &options[..], versions(2)),
+            ("Which one stays?", &options[..1], versions(1)),
+            ("Which one?", &options[..], versions(1)),
+        ] {
+            db.update_open_decision(id, question, options, &evidence)
+                .expect("rewrite");
+            assert!(matches!(
+                db.answer_question(&seen, "a.txt", None, timestamp_ms(2)),
+                Err(StateDbError::QuestionChanged(changed)) if changed == id
+            ));
+            assert!(db.decision(id).expect("read").expect("question").is_open());
+        }
+
+        let seen = db.decision(id).expect("read").expect("question");
+        let answered = db.answer_question(&seen, "b.txt", Some(Loss::Trash), timestamp_ms(3));
+        assert_eq!(answered.expect("answer").choice.as_deref(), Some("b.txt"));
+        assert!(matches!(
+            db.answer_question(&seen, "a.txt", Some(Loss::None), timestamp_ms(4)),
+            Err(StateDbError::QuestionClosed(_))
+        ));
+
+        // What the user accepted goes with the answer.
+        assert_eq!(db.accepted_loss(id).expect("read"), Some(Loss::Trash));
+        db.reopen_decision(id).expect("reopen");
+        assert_eq!(db.accepted_loss(id).expect("read"), None);
+        db.answer_question(&seen, "b.txt", Some(Loss::None), timestamp_ms(5))
+            .expect("answer");
+        db.mark_decision_applied(id, timestamp_ms(6))
+            .expect("applied");
+        assert_eq!(db.accepted_loss(id).expect("read"), None);
     }
 
     #[test]
