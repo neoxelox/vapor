@@ -701,7 +701,7 @@ impl MultiProfileRuntime {
                     move || {
                         crate::root_identity::look_at_local_root(
                             &made,
-                            crate::root_identity::LocalRootTask::Answer { recreate: true },
+                            crate::root_identity::LocalRootTask::Recreate,
                             Some(&root_id),
                             &device_id,
                             now,
@@ -782,7 +782,9 @@ impl MultiProfileRuntime {
                 }
                 // Another folder came in the meantime: the profile's first
                 // look at it asks.
-                LocalRootLook::Present(Ok(_)) | LocalRootLook::Elsewhere(_) => {
+                LocalRootLook::Present(Ok(_))
+                | LocalRootLook::Unmarked(_)
+                | LocalRootLook::Elsewhere(_) => {
                     self.compose_parked_again(slot_index, &recreate.root, false, now);
                     continue;
                 }
@@ -4428,7 +4430,7 @@ mod tests {
             move || {
                 crate::root_identity::look_at_local_root(
                     &made,
-                    crate::root_identity::LocalRootTask::Answer { recreate: true },
+                    crate::root_identity::LocalRootTask::Recreate,
                     None,
                     "dev",
                     SystemTime::now(),
@@ -4501,7 +4503,7 @@ mod tests {
         assert!(matches!(
             crate::root_identity::look_at_local_root(
                 &local_root,
-                crate::root_identity::LocalRootTask::Answer { recreate: true },
+                crate::root_identity::LocalRootTask::Recreate,
                 Some(&creation.root_id),
                 "testdev",
                 clock.now_system(),
@@ -4833,6 +4835,89 @@ mod tests {
             std::fs::read(fixture.cloud_roots["backup"].join("shared.txt")).expect("backup"),
             b"fan out"
         );
+    }
+
+    #[test]
+    fn two_profiles_on_one_folder_each_take_the_answer_about_it() {
+        // Another folder takes the place of the shared one. The first
+        // answer gives it a marker, and it is the same folder for the
+        // other profile: the question of that one stays as it is, and
+        // its answer counts, whether it came before or after.
+        const PROFILES: [&str; 2] = ["primary", "backup"];
+        for answers_at_once in [true, false] {
+            let mut fixture = MultiFixture::new(&[
+                (PROFILES[0], SyncMode::TwoWay, true),
+                (PROFILES[1], SyncMode::TwoWay, true),
+            ]);
+            fixture.converge(8);
+            let local = fixture.local_roots[PROFILES[0]].clone();
+            std::fs::rename(&local, fixture._temp.path().join("aside")).expect("the folder goes");
+            crate::root_identity::another_folder_at(&local);
+            std::fs::write(local.join("other.txt"), b"other").expect("its file");
+
+            let questions = |fixture: &mut MultiFixture| {
+                PROFILES.map(|id| {
+                    let runtime = fixture.multi.runtime_for(id).expect("runtime");
+                    runtime.state_db().decisions(true).expect("decisions")
+                })
+            };
+            let answer = |fixture: &mut MultiFixture, id: &str, question: i64| {
+                let now = timestamp_ms(fixture.now_ms);
+                let runtime = fixture.multi.runtime_for(id).expect("runtime");
+                runtime
+                    .state_db_mut()
+                    .resolve_decision(question, "reattach", now)
+                    .expect("resolve");
+            };
+            for _ in 0..10 {
+                fixture.tick(6_000);
+            }
+            let asked = questions(&mut fixture);
+            let [first, second] = &asked;
+            assert!(first.len() == 1 && second.len() == 1, "{asked:?}");
+
+            answer(&mut fixture, PROFILES[0], first[0].id);
+            if answers_at_once {
+                answer(&mut fixture, PROFILES[1], second[0].id);
+            }
+            for _ in 0..10 {
+                fixture.tick(6_000);
+            }
+            if !answers_at_once {
+                assert!(
+                    fixture.cloud_roots[PROFILES[0]].join("other.txt").is_file(),
+                    "the answer of the first profile counts for it alone"
+                );
+                assert!(!fixture.cloud_roots[PROFILES[1]].join("other.txt").exists());
+                assert_eq!(&questions(&mut fixture)[1], second);
+                answer(&mut fixture, PROFILES[1], second[0].id);
+                for _ in 0..10 {
+                    fixture.tick(6_000);
+                }
+            }
+            for id in PROFILES {
+                assert!(fixture.cloud_roots[id].join("other.txt").is_file(), "{id}");
+            }
+            let after = questions(&mut fixture);
+            for (id, asked) in PROFILES.iter().zip(&after) {
+                assert!(
+                    matches!(asked.as_slice(), [one] if one.applied_at.is_some()),
+                    "{id}, at once: {answers_at_once}: {asked:?}"
+                );
+            }
+            let identities = PROFILES.map(|id| {
+                let runtime = fixture.multi.runtime_for(id).expect("runtime");
+                crate::root_identity::recorded_identity(
+                    runtime.state_db(),
+                    crate::root_identity::RootSide::Local,
+                )
+                .expect("read")
+            });
+            assert!(
+                identities[0].is_some() && identities[0] == identities[1],
+                "{identities:?}"
+            );
+        }
     }
 
     #[test]
@@ -8370,6 +8455,29 @@ mod tests {
         assert!(profile.path("home/first.txt").is_file());
         assert!(profile.path("cloud-a/first.txt").is_file());
 
+        // Another path, with a sync folder of another profile: the
+        // question about the path before goes, and a new one asks.
+        let before = profile.database().decisions(false).expect("decisions");
+        std::fs::create_dir_all(profile.path("cloud-d")).expect("a folder that exists");
+        vapor_providers::root_marker::write_marker(
+            &profile.path("cloud-d"),
+            "another-device",
+            SystemTime::now(),
+        )
+        .expect("its marker");
+        profile.set_folders("home", "cloud-d");
+        assert!(profile.tick_until(|profile| {
+            profile.asks("root-replaced (cloud)")
+                && profile.database().decisions(false).expect("decisions")[0].id != before[0].id
+        }));
+        let withdrawn = profile
+            .database()
+            .decision(before[0].id)
+            .expect("read")
+            .expect("the question before");
+        assert!(!withdrawn.is_open());
+        assert_eq!(withdrawn.evidence, before[0].evidence);
+
         // The path taken back: the question goes, and the profile runs
         // on what it had.
         let row = profile
@@ -8921,6 +9029,13 @@ mod tests {
         database.fail_the_commit_of_the_open_batch();
         profile.tick();
         assert_eq!(profile.multi.failed_profile_count(), 1);
+        assert!(
+            profile
+                .path("moved")
+                .join(constants::provider::ROOT_MARKER_FILE_NAME)
+                .is_file(),
+            "the answer gave the folder its marker before the stop"
+        );
         // None of the writes of the answer landed: the index and the
         // queue of the folder before are whole, and the answer waits.
         let database = profile.database();
@@ -8949,10 +9064,10 @@ mod tests {
             profile.open_questions()
         );
         assert!(profile.tick_until(|profile| profile.runs()));
-        assert!(
-            profile.open_questions().is_empty(),
-            "{:?}",
-            profile.open_questions()
+        assert_eq!(
+            profile.database().decisions(true).expect("decisions").len(),
+            1,
+            "the profile asks once about the folder"
         );
         profile.holds_nothing_of("home");
         assert!(profile.path("home/first.txt").is_file());

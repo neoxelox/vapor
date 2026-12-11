@@ -2854,6 +2854,37 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   watcher gives for the local root itself, of any kind, starts a check
   of the root at once and is never a transfer: a root that went away
   can be reported as made or changed.
+- **The question names the folder that is there.** A third folder can
+  take the place of the one that a `root-replaced` question is about.
+  The evidence of the question names the folder: `found_identity` is
+  the id of its marker, or the folder id of Google Drive, and
+  `found_folder` is the number of a local folder on its volume and the
+  time when it was made, from the metadata that the worker of the check
+  reads. The number alone tells nothing: the top folder of each volume
+  has the same one. The number of the volume is no part of it, because
+  a disk can get another one each time that it is connected. A folder
+  with a marker is known by its marker. A folder that had none stays the
+  same folder with a marker in it: an answer that a stop cut short, or
+  another profile on that folder, gave it one. When a check finds
+  another folder than the one that the question names, it writes the
+  question again under its number. Its mark changes with it
+  (§Decisions), so `vapor decisions resolve --mark` refuses an answer
+  to what the user read before.
+
+  A folder that the system does not show, or whose marker cannot be
+  read, says nothing about which folder it is. The question stays as it
+  is, and an answer waits until a check reads the folder again.
+
+  Two kinds of folder with no marker cannot be told from another one,
+  and the question stays as it is. One is a cloud folder on a disk: the
+  provider gives no identity for it. The other is a local root on a
+  volume that keeps no creation time for it, as FAT and exFAT keep none
+  for their top folder; there, an answer that a stop cut short after the
+  marker asks a second time. Google Drive gives each folder its id.
+
+  A tool that gives a folder an older modification time can move its
+  creation time too (on a Mac, the end of `cp -Rp`). Such a folder reads
+  as another one, and the question is written again once.
 - **Two cloud roots of one path.** On Google Drive two devices that
   make one new cloud root at the same moment make two folders of that
   path (§The check after a Google Drive create, "The cloud root"). A
@@ -3059,13 +3090,21 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   profile is carried out by a worker, which makes the folder and its
   marker; the profile is then composed on it. A folder that came back
   before the worker ran is the adopted one, and it keeps its index.
-- **Answers.** `reattach` adopts the folder now at the root (a fresh
-  marker where there was none) and `recreate` creates the folder empty
-  and adopts it. Both set `reconcile.merge_without_deletions` so the
-  reconcile that follows merges the two sides and propagates no
-  deletion in either direction, then lift the hold. In a one-way mode
-  the profile then holds for the confirmation of the mode (below). For the local root
-  a worker reads and writes the marker of the answer, and the tick
+- **Answers.** `reattach` adopts the folder that its question names (a
+  fresh marker where there was none) and `recreate` creates the folder
+  empty and adopts it. The worker that carries `reattach` out compares
+  the folder at the root with that one, also for an answer that was
+  given with no mark or that waited for a start. It adopts no other
+  folder. The answer is then closed with no action, nothing syncs, the
+  profile asks about the folder that is there, and the timeline says
+  so. An answer closes the same way when a running profile finds the
+  root missing by then, and when the adopted folder is back. With the
+  local root missing at a start, the profile is parked and the answer
+  waits for a folder. Both answers set
+  `reconcile.merge_without_deletions` so the reconcile that follows
+  merges the two sides and propagates no deletion in either direction,
+  then lift the hold. In a one-way mode the profile then holds for the
+  confirmation of the mode (below). For the local root a worker reads and writes the marker of the answer, and the tick
   applies what it found. A marker that the worker writes is published
   as at a first contact, so two profiles that answer for one folder at
   the same moment adopt one identity. A marker that is another one
@@ -3150,8 +3189,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   in the state database is the record of the answer, written by
   `vapor decisions resolve` as for any question. While the profile
   holds for the cloud root, the next probe of the root carries the
-  answer out on the worker: for `reattach` it reads the folder at the path, adopts
-  it, and has the provider take it; for `recreate` it makes the
+  answer out on the worker: for `reattach` it reads the folder at the
+  path, adopts it when it is the one that the question names, and has
+  the provider take it; for `recreate` it makes the
   folder, adopts it, and has the provider take it. An adoption takes
   only the folder that the probe read: when another folder took its
   place before the adoption, the try fails and the next one looks
@@ -3162,8 +3202,11 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   with the result of the same probe, and no provider call is made
   twice. A daemon that stops before the probe finds the answered
   question at its next start, holds for it without a second question,
-  and carries it out. Before the probe of a `recreate` starts, the
-  tick records that the profile makes the folder at that place
+  and carries it out. A cloud folder on a disk that had no marker asks
+  a second time when it has one and the answer did not land: after a
+  stop or a failed try between the two, or when another profile or
+  another device gave it the marker. The folder then reads as another
+  one. Before the probe of a `recreate` starts, the tick records that the profile makes the folder at that place
   (`root_identity.cloud_pending`), as for a new cloud folder path, and
   no probe starts before that record is written. The record is written
   once for each try, after a probe of this run saw no folder at the
