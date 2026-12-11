@@ -173,8 +173,10 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
 - `run.state` is one of `starting`, `running`, `paused`, `error`, and
   `unconfigured`. `unconfigured` means the daemon is up and has no
-  usable profile: it syncs nothing, creates no folder, and `run.reason`
-  says what to fix. `starting` covers a profile's first check of its
+  profile to run: none is set, or every one is disabled. It syncs
+  nothing, creates no folder, and `run.reason` names the command that
+  helps. A `vapor.json` that does not parse, or whose profiles have no
+  valid id, is `error`, with the problem as the reason. `starting` covers a profile's first check of its
   cloud folder, which runs on a worker so the socket answers at once,
   and the wait while the cloud cannot be reached for now (no route, a
   rate limit, a server error): the reason names the cause, and the

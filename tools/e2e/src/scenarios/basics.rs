@@ -87,7 +87,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S63",
             name: "profiles-command-sets-an-install-up",
-            proves: "vapor profiles add sets a fresh install up with one command and no restart, and refuses when no terminal can ask and a folder is left out; it refuses a cloud folder inside the local folder, a local folder inside the one of another profile, and a pull-only profile on the folder of another profile; remove refuses while the daemon runs, then forgets the sync state and leaves the files on both sides",
+            proves: "vapor profiles add sets a fresh install up with one command and no restart, under the name it is given, and refuses when no terminal can ask and a folder is left out; it refuses a cloud folder inside the local folder, a local folder inside the one of another profile, and a pull-only profile on the folder of another profile; remove refuses while the daemon runs, then forgets the sync state and leaves the files on both sides",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: profiles_command_sets_an_install_up,
@@ -399,6 +399,8 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     let added = cli.json(&[
         "profiles",
         "add",
+        "--name",
+        "Work files",
         "--provider",
         "filesystem",
         "--local",
@@ -419,6 +421,11 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
         status.restart_required.is_none(),
         "the first profile must not ask for a restart: {:?}",
         status.restart_required
+    );
+    let row = cli.json(&["status", "--json"])?["profiles"][0].clone();
+    ensure!(
+        row["id"] == "default" && row["name"] == "Work files",
+        "the running daemon shows the name that add was given: {row}"
     );
     let mark = ctx.mark();
     write_file(&home.local.join("first.txt"), "the first file\n")?;

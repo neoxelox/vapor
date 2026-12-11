@@ -228,7 +228,8 @@ built from the top-level keys, which exists once both roots are set.
 running daemon takes an `add`, an `enable`, a `disable`, and a
 `rename` within a few seconds, with no restart, and `vapor init` runs
 the first `add` for a fresh install, with the sign-in and the
-background service. `disable` stops a profile and keeps its sync
+background service. A first `add` with a `--name` writes an entry of
+the list, because the top-level keys hold no name. `disable` stops a profile and keeps its sync
 state, its sign-in, and its trash; `enable` starts it again where it
 stopped. `rename` sets the name the surfaces show, and the `id` never
 changes: it names the profile's state and sign-in. With every profile

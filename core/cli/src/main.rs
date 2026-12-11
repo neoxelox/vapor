@@ -67,7 +67,8 @@ enum Command {
         token: Option<String>,
         /// Whether Vapor starts at login and runs in the background
         /// (`on` when left out with no terminal). `off` records the
-        /// answer and leaves the service as it is.
+        /// answer, removes the service when one is registered, and
+        /// stops its daemon.
         #[arg(long, value_name = "on|off")]
         auto_launch: Option<Switch>,
         /// Lingering keeps the daemon running after the last logout.

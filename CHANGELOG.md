@@ -74,6 +74,7 @@ in its pull request and in the documents under `docs/`.
 - A file that takes the name of a synced folder no longer keeps the sync busy when another device put something new in the cloud folder. Vapor asks which one stays, names that item, and removes nothing until you answer. The question closes by itself when the file or the cloud folder goes. A `pull-only` profile now replaces such a file with the cloud folder, where before it waited.
 - A folder that you remove always leaves the cloud. Before, when a subfolder left at the moment Vapor listed the folder, the empty folder could stay in the cloud, and a file that took its name got a question.
 - After a conflict with a slow download, the version that won is no longer deleted from the cloud.
+- `vapor profiles add --name` keeps the name of a first profile. When the system refuses to make a new sync folder, `vapor status` gives the cause, and sync starts by itself when the folder can be made (`push-only` asks for its confirmation again). The one-way warnings cover a trash turned off.
 - Two devices that send the same new file or folder to Google Drive in the same moment no longer leave it there twice: one stays, and no question opens. Of two objects with one name that are in Drive already, the older one has the name now, not the one with the lower id.
 - A file removed and put back within seconds stays in the cloud, and a file put back with an old date is not deleted again.
 - A file that you remove on this device no longer comes back when a late change for it arrives from the cloud.

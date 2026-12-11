@@ -486,8 +486,7 @@ pub mod provider {
     pub const MAX_HTTP_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
     /// How long `vapor auth login` waits for the browser consent before
     /// giving up: long enough for a person who was called away from
-    /// the consent page. The app's Sign in button waits a little longer
-    /// than this for the CLI to answer.
+    /// the consent page.
     pub const BROWSER_SIGN_IN_TIMEOUT_SECONDS: u64 = 30 * 60;
     /// How long the address of a sign-in that timed out still answers
     /// the browser, with a page that says to sign in again. The consent
