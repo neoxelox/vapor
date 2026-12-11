@@ -78,6 +78,13 @@ pub enum ScriptSource {
     Text(String),
 }
 
+impl ScriptSource {
+    /// Whether automatic proxy discovery gave it, not the user.
+    pub fn is_discovered(&self) -> bool {
+        matches!(self, Self::Discovered(_))
+    }
+}
+
 /// What a script answered for one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptAnswer {

@@ -315,8 +315,6 @@ struct Agents {
     state: Mutex<State>,
     /// Wakes the requests that wait while a script is read or run.
     script_ended: Condvar,
-    /// A read of the script is on its way, on a thread of its own.
-    reading: Arc<AtomicBool>,
 }
 
 struct State {
@@ -344,9 +342,13 @@ struct ScriptState {
     running: bool,
     /// The requests that wait for that run.
     waiting: usize,
-    /// Moves on with each setting, so a run that a change overtook
-    /// records no answer.
+    /// Moves on with each setting and with each change of a discovered
+    /// script, so a run that a change overtook records no answer.
     generation: u64,
+    /// A read of the script is on its way, on a thread of its own. Each
+    /// setting has its own mark: a read of the last one, which can hang
+    /// for its whole time, does not hold up the next.
+    reading: Arc<AtomicBool>,
     /// The text that was read, and when it is read again.
     text: Option<(Arc<str>, Instant)>,
     /// The route of each host, and when the script runs for it again.
@@ -404,7 +406,6 @@ impl Agents {
                 untrusted: HashSet::new(),
             }),
             script_ended: Condvar::new(),
-            reading: Arc::new(AtomicBool::new(false)),
             host,
         }
     }
@@ -435,16 +436,17 @@ impl Agents {
     /// the read of the script, at most
     /// [`constants::provider::HTTP_CONNECT_TIMEOUT_SECONDS`] with the
     /// lookup of its host, and for its run, at most
-    /// [`constants::provider::HTTP_PROXY_SCRIPT_TIMEOUT_SECONDS`]. For an
-    /// address that automatic discovery gave it waits at most
-    /// [`constants::provider::HTTP_PROXY_DISCOVERY_WAIT_SECONDS`] for the
-    /// first read. Each later read of it holds no request: requests
-    /// follow the last text, or go directly, until it ends. A run
+    /// [`constants::provider::HTTP_PROXY_SCRIPT_TIMEOUT_SECONDS`]. A run
     /// with no answer by then stays open, and requests go directly until
     /// it answers or the pause ends. No run starts while one is open, and
     /// a run ends within
     /// [`constants::provider::HTTP_PROXY_SCRIPT_RUN_LIMIT_SECONDS`], so
     /// one run thread at most exists.
+    ///
+    /// For an address that automatic discovery gave, a request waits at
+    /// most [`constants::provider::HTTP_PROXY_DISCOVERY_WAIT_SECONDS`]
+    /// for the first read. A later read of it holds no request: requests
+    /// follow the last text, or go directly, until it ends.
     fn route_for(&self, target: &str) -> Option<ProxyRoute> {
         let mut state = self.lock();
         loop {
@@ -489,8 +491,11 @@ impl Agents {
                 || state.script.idle_until.is_some_and(|until| now < until)
             {
                 // The failure that began the pause can be one of a
-                // script that another setting has replaced.
-                if !state.script.failing && state.script.discovery.found != Some(false) {
+                // script that another setting has replaced. A discovered
+                // address with no script known at it has none to run.
+                let a_script_waits =
+                    !source.is_discovered() || state.script.discovery.found == Some(true);
+                if a_script_waits && !state.script.failing {
                     state.script.fail(
                         "No proxy auto-configuration script runs yet, after one that gave no answer; requests go directly",
                         &[],
@@ -513,6 +518,7 @@ impl Agents {
                 generation: state.script.generation,
                 text,
                 direct: state.direct.clone(),
+                reading: state.script.reading.clone(),
                 silent: state.script.silent.clone(),
             };
             drop(state);
@@ -535,9 +541,7 @@ impl Agents {
         };
         let outcome = match run.text {
             Some(text) => Ok((text, false)),
-            None => self
-                .read_in_time(&run.direct, source)
-                .map(|text| (text, true)),
+            None => self.read_in_time(&run, source).map(|text| (text, true)),
         }
         .map(|(text, read)| {
             let print: [u8; 32] = Sha256::digest(text.as_bytes()).into();
@@ -566,7 +570,7 @@ impl Agents {
         let script = &mut state.script;
         match outcome {
             Err(Unread { reason, late }) => {
-                if current && matches!(source, ScriptSource::Discovered(_)) {
+                if current && source.is_discovered() {
                     script.discovery.due = Some(recheck);
                     script.discovery.read = late;
                     script.nothing_discovered(source, reason);
@@ -583,7 +587,7 @@ impl Agents {
             Ok((text, read, print, ran)) => {
                 if current && read {
                     script.text = Some((text, recheck));
-                    if matches!(source, ScriptSource::Discovered(_)) {
+                    if source.is_discovered() {
                         script.discovery.due = Some(recheck);
                         script.discovers(source);
                     }
@@ -661,23 +665,19 @@ impl Agents {
     /// ends later counts as one that failed, except for an address that
     /// automatic discovery gave: that read goes on, and its text is used
     /// when it arrives.
-    fn read_in_time(
-        &self,
-        direct: &ureq::Agent,
-        source: &ScriptSource,
-    ) -> Result<Arc<str>, Unread> {
-        let (limit, discovered) = match source {
+    fn read_in_time(&self, run: &ScriptRun, source: &ScriptSource) -> Result<Arc<str>, Unread> {
+        let limit = match source {
             ScriptSource::Text(text) => return Ok(text.as_str().into()),
-            ScriptSource::Url(_) => (self.host.script_read_timeout, false),
-            ScriptSource::Discovered(_) => (self.host.discovery_wait, true),
+            ScriptSource::Url(_) => self.host.script_read_timeout,
+            ScriptSource::Discovered(_) => self.host.discovery_wait,
         };
         let unread = |reason| Unread { reason, late: None };
-        let read = self.start_read(direct, source).map_err(unread)?;
+        let read = start_read(&run.direct, source, &run.reading).map_err(unread)?;
         match read.recv_timeout(limit) {
             Ok(text) => text.map_err(unread),
             Err(_) => Err(Unread {
                 reason: format!("the script was not read within {} s", limit.as_secs()),
-                late: discovered.then_some(read),
+                late: source.is_discovered().then_some(read),
             }),
         }
     }
@@ -689,39 +689,15 @@ impl Agents {
         if discovery.read.is_some() || discovery.due.is_some_and(|due| now < due) {
             return;
         }
-        discovery.due =
-            Some(now + Duration::from_secs(constants::provider::HTTP_PROXY_RECHECK_SECONDS));
-        match self.start_read(&state.direct, source) {
-            Ok(read) => discovery.read = Some(read),
+        match start_read(&state.direct, source, &state.script.reading) {
+            Ok(read) => {
+                discovery.due = Some(
+                    now + Duration::from_secs(constants::provider::HTTP_PROXY_RECHECK_SECONDS),
+                );
+                discovery.read = Some(read);
+            }
             Err(reason) => state.script.nothing_discovered(source, reason),
         }
-    }
-
-    /// Reads the script at an address on a thread of its own. No read
-    /// starts while the last one is still on its way, so one read thread
-    /// at most exists.
-    fn start_read(
-        &self,
-        direct: &ureq::Agent,
-        source: &ScriptSource,
-    ) -> Result<Receiver<ScriptText>, String> {
-        if self.reading.swap(true, Ordering::SeqCst) {
-            return Err("the last read of the script has not ended".to_string());
-        }
-        let (read, text) = mpsc::channel();
-        let (direct, source, reading) = (direct.clone(), source.clone(), self.reading.clone());
-        let started = std::thread::Builder::new()
-            .name("vapor-proxy-script-read".to_string())
-            .spawn(move || {
-                let result = read_script(&direct, &source);
-                reading.store(false, Ordering::SeqCst);
-                let _ = read.send(result);
-            });
-        if let Err(error) = started {
-            self.reading.store(false, Ordering::SeqCst);
-            return Err(format!("no thread for the read: {error}"));
-        }
-        Ok(text)
     }
 
     /// After a certificate of an unknown issuer: reads the authorities
@@ -805,6 +781,7 @@ struct ScriptRun {
     /// The text, when it was read in the last interval.
     text: Option<Arc<str>>,
     direct: ureq::Agent,
+    reading: Arc<AtomicBool>,
     silent: HashSet<[u8; 32]>,
 }
 
@@ -828,15 +805,21 @@ impl State {
     fn change_to(&mut self, setting: Setting) {
         self.proxied.clear();
         let script = &mut self.script;
-        script.generation += 1;
+        script.forget_answers();
         script.text = None;
-        script.answers.clear();
+        script.reading = Arc::default();
         script.warned_of_kinds = false;
-        let nothing_discovered = std::mem::take(&mut script.discovery).found == Some(false);
+        let found = std::mem::take(&mut script.discovery).found;
         match &setting {
             Setting::Direct => {
                 script.failing = false;
-                if !nothing_discovered {
+                // No request followed a discovered address that gave no
+                // script.
+                let followed = match &self.setting {
+                    Setting::Script(last) if last.source.is_discovered() => found == Some(true),
+                    _ => true,
+                };
+                if followed {
                     logging::info("Requests no longer go through a proxy", &[]);
                 }
             }
@@ -845,10 +828,7 @@ impl State {
                 let _ = self.proxied_agent(route);
             }
             // The first read tells whether the network has a script.
-            Setting::Script(ProxyScript {
-                source: ScriptSource::Discovered(_),
-                ..
-            }) => {}
+            Setting::Script(script_setting) if script_setting.source.is_discovered() => {}
             Setting::Script(script_setting) => {
                 logging::info(
                     "Requests follow a proxy auto-configuration script",
@@ -914,6 +894,13 @@ impl ScriptState {
         }
     }
 
+    /// Ends the answers of a script that another one replaces, also the
+    /// one of a run that is still open.
+    fn forget_answers(&mut self) {
+        self.answers.clear();
+        self.generation += 1;
+    }
+
     /// Takes the text of the read that no request waits for, when it has
     /// arrived. Another text ends the answers of the last one.
     fn settle_read(&mut self, source: &ScriptSource, now: Instant) {
@@ -930,7 +917,7 @@ impl ScriptState {
         match text {
             Ok(text) => {
                 if self.text.as_ref().is_none_or(|(last, _)| *last != text) {
-                    self.answers.clear();
+                    self.forget_answers();
                 }
                 self.text = Some((text, self.discovery.due.unwrap_or(now)));
                 self.discovers(source);
@@ -944,7 +931,7 @@ impl ScriptState {
     /// was there before.
     fn nothing_discovered(&mut self, source: &ScriptSource, reason: String) {
         if self.text.take().is_some() {
-            self.answers.clear();
+            self.forget_answers();
         }
         self.failing = false;
         let message = "Automatic proxy discovery finds no script; requests go directly";
@@ -1068,6 +1055,35 @@ fn shown_source(source: &ScriptSource) -> String {
     }
 }
 
+/// Reads the script at an address on a thread of its own, which marks
+/// `reading` until it ends. No read starts while the last one of the
+/// setting is still on its way, so a setting has one read thread at most.
+fn start_read(
+    direct: &ureq::Agent,
+    source: &ScriptSource,
+    reading: &Arc<AtomicBool>,
+) -> Result<Receiver<ScriptText>, String> {
+    if reading.swap(true, Ordering::SeqCst) {
+        return Err("the last read of the script has not ended".to_string());
+    }
+    let (read, text) = mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("vapor-proxy-script-read".to_string())
+        .spawn({
+            let (direct, source, reading) = (direct.clone(), source.clone(), reading.clone());
+            move || {
+                let result = read_script(&direct, &source);
+                reading.store(false, Ordering::SeqCst);
+                let _ = read.send(result);
+            }
+        });
+    if let Err(error) = started {
+        reading.store(false, Ordering::SeqCst);
+        return Err(format!("no thread for the read: {error}"));
+    }
+    Ok(text)
+}
+
 /// The text of the script that `source` names. An address is read
 /// directly, never through a proxy, with the cap of
 /// [`constants::provider::HTTP_PROXY_SCRIPT_MAX_BYTES`]; over HTTP it
@@ -1101,7 +1117,7 @@ fn read_script(direct: &ureq::Agent, source: &ScriptSource) -> ScriptText {
     // Some networks answer every name with a page of their own, also the
     // name that automatic discovery looks for. Every script defines this
     // function.
-    if matches!(source, ScriptSource::Discovered(_)) && !text.contains("FindProxyForURL") {
+    if source.is_discovered() && !text.contains("FindProxyForURL") {
         return Err("the address gives a page that is no script".to_string());
     }
     Ok(text.into())
@@ -2327,13 +2343,15 @@ mod tests {
         let started = Instant::now();
         assert_eq!(agents.route_for("www.googleapis.com"), None);
         assert!(started.elapsed() >= limit, "the first read gets the limit");
-        // From here a request that waits for a read would not return.
         agents.host.discovery_wait = Duration::MAX;
-        agents.host.script_read_timeout = Duration::MAX;
         for _ in 0..3 {
             assert_eq!(agents.route_for("www.googleapis.com"), None);
             clock.advance(RECHECK);
         }
+        assert!(
+            agents.lock().script.reading.load(Ordering::SeqCst),
+            "no request waited for the end of the read"
+        );
         assert_eq!(told(), [NOTHING_DISCOVERED]);
         assert_eq!(warned(), Vec::<String>::new());
         drop(stop);
@@ -2356,6 +2374,86 @@ mod tests {
             Some(route("proxy.example:3128", &[]))
         );
         assert_eq!(told(), [DISCOVERED]);
+        assert_eq!(warned(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_silent_server_of_discovery_does_not_hold_up_the_next_setting() {
+        let (silent, _connection, stop, silent_server) = serve_when_told(Vec::new());
+        let (address, server) = serve_answers(vec![answer("200 OK", PROXY_SCRIPT.as_bytes())]);
+        let clock = TestClock::new();
+        let (mut agents, system) = following(discovered_at(silent), &clock);
+        agents.host.discovery_wait = Duration::ZERO;
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        // The read of the silent server is still on its way.
+        system.set(script(
+            ScriptSource::Url(format!("http://{address}/proxy.pac")),
+            &[],
+        ));
+        clock.advance(RECHECK);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            Some(route("proxy.example:3128", &[]))
+        );
+        assert_eq!(warned(), Vec::<String>::new());
+        server.join().expect("server");
+        drop(stop);
+        silent_server.join().expect("the silent server");
+    }
+
+    #[test]
+    fn a_late_answer_of_a_discovered_script_that_is_gone_is_not_used() {
+        let (address, server) = serve_answers(vec![
+            answer("200 OK", PROXY_SCRIPT.as_bytes()),
+            answer("404 Not Found", b""),
+        ]);
+        let clock = TestClock::new();
+        let runs = Runs::default();
+        let system = Arc::new(
+            FixedProxySettings::new(script(discovered_at(address), &[])).with_runner({
+                let runs = runs.clone();
+                move |_, host| {
+                    runs.record(host);
+                    (runs.hosts().len() == 1).then(|| through("proxy.example", 3128))
+                }
+            }),
+        );
+        let agents = Agents::new(host_with(&system, &clock));
+        assert!(agents.route_for("www.googleapis.com").is_some());
+        clock.advance(RECHECK);
+        // This request starts the read that finds nothing, and its run
+        // of the last text stays open.
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        settle(&agents);
+        server.join().expect("server");
+        system.answer_held(&through("proxy.example", 3128));
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        assert_eq!(runs.hosts().len(), 2);
+    }
+
+    #[test]
+    fn a_pause_of_another_script_says_nothing_of_a_discovered_address() {
+        let clock = TestClock::new();
+        // The run of this script never answers, so no script is read or
+        // run for an hour.
+        let system = Arc::new(
+            FixedProxySettings::new(script(ScriptSource::Text(PROXY_SCRIPT.to_string()), &[]))
+                .with_runner(|_, _| None),
+        );
+        let agents = Agents::new(host_with(&system, &clock));
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        assert_eq!(warned().len(), 1);
+        let join = |setting| {
+            system.set(setting);
+            clock.advance(RECHECK);
+            assert_eq!(agents.route_for("www.googleapis.com"), None);
+            told()
+        };
+        join(HttpsProxy::None);
+        // Nothing reads this address.
+        let discovered = ScriptSource::Discovered("http://wpad.example/wpad.dat".to_string());
+        assert_eq!(join(script(discovered, &[])), Vec::<String>::new());
+        assert_eq!(join(HttpsProxy::None), Vec::<String>::new());
         assert_eq!(warned(), Vec::<String>::new());
     }
 
