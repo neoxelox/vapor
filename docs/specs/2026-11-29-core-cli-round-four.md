@@ -307,6 +307,22 @@ and the command succeeded.
 | D57 | A command compares a name that it takes with the stored names in one Unicode form: the option of a question, and the id of an item in the trash of a cloud folder. Two stored names with the same text are refused, also when one of them is the given name byte for byte, because an app on macOS cannot say which one it means. The message names both and says that they differ only in the Unicode form (coordinator, 2026-12-11). |
 | D58 | A command fails when it can give nothing, and it names the problems when it can give a part. With a `vapor.json` that cannot be read or that is empty, `vapor decisions`, `vapor ignored`, and `vapor auth status` fail with a code and the reason, and `vapor trash list` and `vapor profiles list` succeed and name the reason. `vapor profiles add` still repairs an empty file (coordinator, 2026-12-11). |
 
+### Round 16, 2026-12-11
+
+The owner decided the onboarding of the Mac app: "In the onboarding the
+sign-in comes before the profile, in the app and in `vapor init`. The
+CLI can sign in for a profile that does not exist yet. A sign-in stays
+when the user stops, and the next start of the onboarding goes on at
+the folders. Nothing exists on the device before Start." (owner,
+2026-12-11; D21 in the spec of the Mac app.) `vapor init` signed in
+first already. But it wrote the profile before its last question, and
+a running daemon then made the folders. Its question about a one-way
+mode came before the start, and no command signed in with no profile.
+
+| # | Decision |
+|---|---|
+| D61 | A sign-in with no profile is stored under the id that the first profile gets. `vapor auth login --provider` makes it, `vapor auth status` lists it as `pending`, and the first profile takes it. `vapor init` asks for the provider, the sign-in, the two folders, the mode, and the start at login, shows a summary, and asks `Start now`. Before that yes it writes the sign-in and nothing else. The question of a one-way mode comes right after the start, also in a terminal: "Enable <mode>", and after a no the profile syncs nothing and `init` offers `two-way`. `init` finds the question of the daemon or opens it, in one write, so there is one question. `init` never writes the acknowledgement: a yes on the terminal is the answer of `vapor decisions resolve --mark`, and with `--json` the question is in the report (coordinator, 2026-12-11). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

@@ -14,7 +14,9 @@ use std::time::SystemTime;
 
 use vapor_shared::{SyncMode, constants};
 
-use crate::state_db::{DecisionOption, DurableStateDb, StateDbError};
+use crate::state_db::{
+    DecisionOption, DecisionRecord, DecisionScope, DurableStateDb, StateDbError,
+};
 
 pub const DECISION_KIND: &str = constants::decision::KIND_ONE_WAY_MODE;
 pub const OPTION_ENABLE: &str = constants::decision::OPTION_ENABLE;
@@ -42,6 +44,90 @@ pub fn acknowledged(
     Ok(state_db
         .state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?
         .is_some_and(|entry| entry.value == wanted))
+}
+
+/// The question about this mirror that waits: for the user, or for the
+/// daemon to apply the answer.
+fn waiting_question(
+    state_db: &DurableStateDb,
+    fingerprint: &str,
+) -> Result<Option<DecisionRecord>, StateDbError> {
+    Ok(state_db
+        .decisions(false)?
+        .into_iter()
+        .chain(state_db.resolved_unapplied_decisions()?)
+        .find(|asked| {
+            asked.kind == DECISION_KIND
+                && asked.evidence["fingerprint"].as_str() == Some(fingerprint)
+        }))
+}
+
+/// Whether the user said yes to this mirror: the acknowledgement is
+/// there, or the answer waits for the daemon to apply it.
+pub fn confirmed(
+    state_db: &DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    cloud_root: &str,
+) -> Result<bool, StateDbError> {
+    let wanted = fingerprint(mode, local_root, cloud_root);
+    Ok(acknowledged(state_db, mode, local_root, cloud_root)?
+        || waiting_question(state_db, &wanted)?.is_some_and(|asked| !asked.is_open()))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub question: DecisionRecord,
+    /// This call opened it.
+    pub opened: bool,
+}
+
+/// Finds the question about this mirror, or opens it. `None` when the
+/// user acknowledged the mirror. The daemon and a setup command both
+/// ask, and can do it at the same moment for a profile that was just
+/// written: the look and the write are one, so the user reads one
+/// question. An answer that the daemon did not apply yet is an answer,
+/// and opens no other question.
+pub fn ask(
+    state_db: &mut DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    cloud_root: &str,
+    now: SystemTime,
+) -> Result<Option<Asked>, StateDbError> {
+    let wanted = fingerprint(mode, local_root, cloud_root);
+    state_db.in_one_write(|state_db| {
+        if acknowledged(state_db, mode, local_root, cloud_root)? {
+            return Ok(None);
+        }
+        if let Some(question) = waiting_question(state_db, &wanted)? {
+            return Ok(Some(Asked {
+                question,
+                opened: false,
+            }));
+        }
+        let id = state_db.create_decision(
+            DECISION_KIND,
+            DecisionScope::Profile,
+            Some(local_root),
+            &question(mode, local_root, cloud_root),
+            &options(mode),
+            &serde_json::json!({
+                "mode": mode.as_config_value(),
+                "localRoot": local_root.display().to_string(),
+                "cloudRoot": cloud_root,
+                "fingerprint": wanted,
+            }),
+            now,
+        )?;
+        let question = state_db
+            .decision(id)?
+            .ok_or_else(|| StateDbError::InvalidStateValue(format!("decision {id} vanished")))?;
+        Ok(Some(Asked {
+            question,
+            opened: true,
+        }))
+    })
 }
 
 /// Records the acknowledgement. The daemon calls it when the decision
@@ -144,6 +230,68 @@ mod tests {
             .expect("read")
         );
         assert!(!acknowledged(&state_db, SyncMode::PullOnly, local, "/Archive").expect("read"));
+    }
+
+    #[test]
+    fn a_mirror_is_asked_about_once_whoever_asks() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let database = temp.path().join("vapor.sqlite");
+        let local = Path::new("/home/sam/Photos");
+        let mirror = (SyncMode::PullOnly, local, "/Photos");
+        let ask_at = |state_db: &mut DurableStateDb, seconds| {
+            ask(state_db, mirror.0, mirror.1, mirror.2, at(seconds)).expect("ask")
+        };
+        drop(DurableStateDb::open(&database).expect("make"));
+
+        // The daemon and a setup command, each with a connection of its
+        // own, ask in the same moment.
+        let together = std::sync::Barrier::new(2);
+        let asked: Vec<Asked> = std::thread::scope(|scope| {
+            let askers: Vec<_> = [1, 2]
+                .map(|seconds| {
+                    let (database, together) = (&database, &together);
+                    scope.spawn(move || {
+                        let mut state_db = DurableStateDb::open(database).expect("open");
+                        together.wait();
+                        ask_at(&mut state_db, seconds).expect("not acknowledged")
+                    })
+                })
+                .into_iter()
+                .collect();
+            askers
+                .into_iter()
+                .map(|asker| asker.join().expect("asker"))
+                .collect()
+        });
+        assert_eq!(asked[0].question, asked[1].question);
+        assert!(asked[0].opened != asked[1].opened, "{asked:?}");
+        let mut state_db = DurableStateDb::open(&database).expect("open");
+        assert_eq!(state_db.decisions(true).expect("all").len(), 1);
+
+        // Another mode is another question.
+        let other = ask(&mut state_db, SyncMode::PushOnly, local, "/Photos", at(3))
+            .expect("ask")
+            .expect("not acknowledged");
+        assert!(other.opened && other.question.id != asked[0].question.id);
+
+        // An answer that waits for the daemon is an answer.
+        let confirmed =
+            |state_db: &DurableStateDb| confirmed(state_db, mirror.0, mirror.1, mirror.2);
+        assert!(!confirmed(&state_db).expect("read"));
+        state_db
+            .answer_question(&asked[0].question, OPTION_ENABLE, None, at(4))
+            .expect("answer");
+        let answered = ask_at(&mut state_db, 5).expect("not applied");
+        assert_eq!(
+            (answered.question.id, answered.opened),
+            (asked[0].question.id, false)
+        );
+        assert!(confirmed(&state_db).expect("read"));
+        assert!(!acknowledged(&state_db, SyncMode::PullOnly, local, "/Photos").expect("read"));
+
+        acknowledge(&mut state_db, SyncMode::PullOnly, local, "/Photos", at(6))
+            .expect("acknowledge");
+        assert_eq!(ask_at(&mut state_db, 7), None);
     }
 
     #[test]

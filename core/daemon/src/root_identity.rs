@@ -654,18 +654,7 @@ fn marker_content_io<T>(io: impl FnOnce() -> T) -> T {
 /// what the stamp describes.
 fn read_marker_seen(root: &Path) -> Result<Option<MarkerSeen>, String> {
     let path = root_marker::marker_path(root);
-    // A permission is what the user can change: the reason says where.
-    let cannot_read = |error: std::io::Error| {
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            format!(
-                "cannot read {}: permission denied; {}",
-                root.display(),
-                constants::FOLDER_ACCESS_HINT
-            )
-        } else {
-            format!("cannot read {}: {error}", path.display())
-        }
-    };
+    let cannot_read = |error: std::io::Error| cannot_read_reason(root, &path, &error);
     let stamp = || match std::fs::metadata(&path) {
         Ok(metadata) => Ok(Some(file_stamp(&metadata))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -688,6 +677,46 @@ fn read_marker_seen(root: &Path) -> Result<Option<MarkerSeen>, String> {
     }
 }
 
+/// Why `path`, which is the folder `root` or a file in it, cannot be
+/// read. A permission is what the user can change: the reason says
+/// where.
+fn cannot_read_reason(root: &Path, path: &Path, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "cannot read {}: permission denied; {}",
+            root.display(),
+            constants::FOLDER_ACCESS_HINT
+        )
+    } else {
+        format!("cannot read {}: {error}", path.display())
+    }
+}
+
+/// What the system says about the folder at the path of a local root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalRootFolder {
+    There,
+    /// The path names no folder.
+    Gone,
+    /// The system did not answer (a permission of a folder above it, a
+    /// privacy rule, an I/O error), and why. The folder can be there.
+    Refused(String),
+}
+
+/// Looks at the folder itself, through a symbolic link: a root that is
+/// a link to a folder is that folder. Reads no file.
+pub fn local_root_folder(root: &Path) -> LocalRootFolder {
+    use std::io::ErrorKind;
+    match std::fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => LocalRootFolder::There,
+        Ok(_) => LocalRootFolder::Gone,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            LocalRootFolder::Gone
+        }
+        Err(error) => LocalRootFolder::Refused(cannot_read_reason(root, root, &error)),
+    }
+}
+
 /// What a worker does with the local root.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalRootTask {
@@ -706,6 +735,8 @@ pub enum LocalRootTask {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalRootLook {
     Missing,
+    /// The system did not let Vapor look at the folder, and why.
+    Refused(String),
     /// The folder is there, with this marker, with none, or with one
     /// that cannot be read.
     Present(Result<Option<MarkerSeen>, String>),
@@ -789,7 +820,7 @@ pub fn look_at_the_configured_local_root(
 /// folder that is there stays as it is. The error is the cause, in
 /// words for the user.
 pub fn make_local_root(root: &Path) -> Result<(), String> {
-    if std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+    if local_root_folder(root) == LocalRootFolder::There {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(|error| {
@@ -849,9 +880,6 @@ pub fn look_at_local_root(
     device_id: &str,
     now: SystemTime,
 ) -> LocalRootLook {
-    // Through a symbolic link: a root that is a link to a folder is
-    // that folder.
-    let present = || std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
     let make = || make_local_root(root).map_err(LocalRootLook::CannotMake);
     // Adopts the folder with the marker that it carries, or a fresh one
     // that the first of two adopters publishes. Only a marker that
@@ -884,33 +912,25 @@ pub fn look_at_local_root(
             found => LocalRootLook::Present(found),
         }
     };
-    match task {
-        LocalRootTask::Check {
-            first_contact: false,
-        } if !present() => LocalRootLook::Missing,
-        LocalRootTask::Check {
-            first_contact: false,
-        } => LocalRootLook::Present(read_marker_seen(root)),
-        LocalRootTask::Check {
-            first_contact: true,
-        } => {
-            if !present()
-                && let Err(cannot) = make()
-            {
-                return cannot;
-            }
-            adopt()
+    match (task, local_root_folder(root)) {
+        // The folder that is made here is the one of the profile. A
+        // folder that is there stays as it is.
+        (
+            LocalRootTask::Check {
+                first_contact: true,
+            },
+            _,
+        )
+        | (LocalRootTask::Answer { recreate: true }, LocalRootFolder::Gone) => match make() {
+            Ok(()) => adopt(),
+            Err(cannot) => cannot,
+        },
+        (_, LocalRootFolder::Gone) => LocalRootLook::Missing,
+        (_, LocalRootFolder::Refused(reason)) => LocalRootLook::Refused(reason),
+        (LocalRootTask::Check { .. }, LocalRootFolder::There) => {
+            LocalRootLook::Present(read_marker_seen(root))
         }
-        LocalRootTask::Answer { recreate } => {
-            if !present() {
-                if !recreate {
-                    return LocalRootLook::Missing;
-                }
-                if let Err(cannot) = make() {
-                    return cannot;
-                }
-                return adopt();
-            }
+        (LocalRootTask::Answer { recreate }, LocalRootFolder::There) => {
             match read_marker_seen(root) {
                 // The folder that this answer made, when a full drive or
                 // a stop came before its marker: it holds nothing, or
@@ -1029,6 +1049,7 @@ pub fn settle_local_look(
             Ok(RootStatus::Missing)
         }
         (_, LocalRootLook::Missing) => Ok(RootStatus::Missing),
+        (_, LocalRootLook::Refused(reason)) => Ok(RootStatus::Unreachable(reason)),
         // The runtime composes the profile again on that path; until
         // then the folder it watches is in doubt.
         (_, LocalRootLook::Elsewhere(path)) => Ok(RootStatus::Unreachable(format!(
@@ -1082,29 +1103,30 @@ pub fn settle_local_look(
 /// tick can tell without reading a file. `Ready`: the marker file still
 /// has the size and the modification time that a worker read it with.
 /// The reading is in the state database, so it outlives a restart.
-/// `Missing`: the adopted folder is not there. `None`: a worker reads
-/// the root first. A first contact makes the folder here, so that a
-/// watcher can start on it, and the worker adopts it.
+/// `Missing`: the adopted folder is not there. `Unreachable`: the
+/// system does not show it. `None`: a worker reads the root first. A
+/// first contact makes the folder here, so that a watcher can start on
+/// it, and the worker adopts it.
 pub fn local_root_at_start(
     state_db: &DurableStateDb,
     root: &Path,
 ) -> Result<Option<RootStatus>, StateDbError> {
-    let present = std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
-    match recorded_identity(state_db, RootSide::Local)? {
-        None => {
-            if let Err(error) = make_local_root(root) {
-                crate::logging::error(
-                    "Failed to create missing local root",
-                    &[("path", root.display().to_string()), ("error", error)],
-                );
-                return Ok(Some(RootStatus::Missing));
-            }
-            Ok(None)
+    if recorded_identity(state_db, RootSide::Local)?.is_none() {
+        if let Err(error) = make_local_root(root) {
+            crate::logging::error(
+                "Failed to create missing local root",
+                &[("path", root.display().to_string()), ("error", error)],
+            );
+            return Ok(Some(RootStatus::Missing));
         }
-        Some(_) if !present => Ok(Some(RootStatus::Missing)),
-        Some(_) if local_root_is_adopted(state_db, root) => Ok(Some(RootStatus::Ready)),
-        Some(_) => Ok(None),
+        return Ok(None);
     }
+    Ok(match local_root_folder(root) {
+        LocalRootFolder::Gone => Some(RootStatus::Missing),
+        LocalRootFolder::Refused(reason) => Some(RootStatus::Unreachable(reason)),
+        LocalRootFolder::There if local_root_is_adopted(state_db, root) => Some(RootStatus::Ready),
+        LocalRootFolder::There => None,
+    })
 }
 
 /// Whether two spellings of a local root name one folder, also when
@@ -1154,13 +1176,15 @@ pub fn check_local_root(
 /// is kept in the state database, so a reading from a run before this
 /// one counts the same way while the file is unchanged. Any other
 /// answer (no reading yet, no file, another size or time) vouches for
-/// nothing, and the caller holds and asks for a new read. A profile that
-/// has adopted no root, or adopted one that could hold no marker, has
-/// nothing to compare.
+/// nothing, and the caller holds and asks for a new read. A root that
+/// could hold no marker has nothing to compare, and only has to be
+/// there. A profile that has adopted no root has nothing to lose.
 pub fn local_root_is_adopted(state_db: &DurableStateDb, root: &Path) -> bool {
     match recorded_identity(state_db, RootSide::Local) {
         Ok(None) => true,
-        Ok(Some(expected)) if expected.is_empty() => true,
+        Ok(Some(expected)) if expected.is_empty() => {
+            local_root_folder(root) == LocalRootFolder::There
+        }
         Ok(Some(_)) => {
             let Ok(Some(reading)) = state_db.state(constants::state::LOCAL_ROOT_MARKER_KEY) else {
                 return false;
@@ -1894,6 +1918,64 @@ mod tests {
             matches!(status, RootStatus::Unreachable(ref reason) if reason.contains("cannot read")),
             "{status:?}"
         );
+    }
+
+    /// A refusal says nothing about the folder: no check, no start, and
+    /// no answer takes it for a folder that is gone, and no answer
+    /// makes a folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_the_system_does_not_show_is_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        // A root with a marker, and one that could hold none.
+        for identity in [None, Some("")] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            let home = temp.path().join("home");
+            let root = home.join("Vapor");
+            check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt");
+            if let Some(identity) = identity {
+                record_identity(&mut state_db, RootSide::Local, identity, at(1)).expect("record");
+            }
+            let mode = std::fs::Permissions::from_mode;
+            std::fs::set_permissions(&home, mode(0o000)).expect("lock");
+            if std::fs::metadata(&root).is_ok() {
+                // Running as a user that permissions do not stop.
+                std::fs::set_permissions(&home, mode(0o755)).expect("unlock");
+                return;
+            }
+            let status = check_local_root(&mut state_db, &root, "dev", at(2)).expect("check");
+            let at_start = local_root_at_start(&state_db, &root).expect("start");
+            let adopted = local_root_is_adopted(&state_db, &root);
+            let answers = [true, false].map(|recreate| {
+                look_at_local_root(
+                    &root,
+                    LocalRootTask::Answer { recreate },
+                    None,
+                    "dev",
+                    at(3),
+                )
+            });
+            std::fs::set_permissions(&home, mode(0o755)).expect("unlock");
+
+            let says_why = |reason: &str| {
+                reason.contains(&format!("cannot read {}", root.display()))
+                    && reason.contains("permission denied")
+            };
+            for status in [Some(status), at_start] {
+                assert!(
+                    matches!(&status, Some(RootStatus::Unreachable(reason)) if says_why(reason)),
+                    "{identity:?}: {status:?}"
+                );
+            }
+            assert!(!adopted, "{identity:?}: nothing vouches for the folder");
+            for answer in answers {
+                assert!(
+                    matches!(&answer, LocalRootLook::Refused(reason) if says_why(reason)),
+                    "{identity:?}: {answer:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -18,8 +18,8 @@ use vapor_cli::commands::service as service_cmd;
 use vapor_cli::{
     commands::{
         auth as auth_cmd, config as config_cmd, decisions as decisions_cmd, doctor as doctor_cmd,
-        init as init_cmd, ipc as ipc_cmd, profiles as profiles_cmd, refusal, run as run_cmd,
-        trash as trash_cmd,
+        init as init_cmd, ipc as ipc_cmd, profiles as profiles_cmd, providers as providers_cmd,
+        refusal, run as run_cmd, trash as trash_cmd,
     },
     resolve_configuration_path,
 };
@@ -39,11 +39,14 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Set Vapor up on this device: the folders to sync, the sign-in,
-    /// and the background service. A terminal asks for each answer;
-    /// with no terminal every answer is an option. Run it again at any
-    /// time: it does only what is left.
+    /// Set Vapor up on this device: the sign-in, the folders to sync,
+    /// and the background service. A terminal asks for each answer and
+    /// then whether to start; with no terminal every answer is an
+    /// option. Run it again at any time: it does only what is left.
     Init {
+        /// The name to show (default: the id of the profile).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         /// The cloud provider: `filesystem` or `gdrive`.
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
@@ -157,6 +160,12 @@ enum Command {
     Auth {
         #[command(subcommand)]
         action: AuthAction,
+    },
+    /// List the cloud providers, and whether this build can use each.
+    Providers {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Install, start, stop, and supervise the background daemon, as a
     /// service of this user.
@@ -528,11 +537,18 @@ enum ConfigAction {
 #[derive(Subcommand, Debug)]
 enum AuthAction {
     /// Sign a profile in to its provider. Google Drive opens the
-    /// browser; on a host without one, pipe a token on stdin.
+    /// browser; on a host without one, pipe a token on stdin. With
+    /// `--provider` the profile need not exist yet.
     Login {
-        /// The profile to sign in (default: the only profile).
+        /// The profile to sign in (default: the only profile). For a
+        /// profile that does not exist yet, the id that it will have
+        /// (default: the id of the first profile).
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
+        /// The provider to sign in to, for a profile that does not
+        /// exist yet: `gdrive`. A profile that exists has its own.
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
         /// Read a token from stdin instead of signing in: `--token -`.
         /// A token is never taken from the command line, where the
         /// process list and the shell history would show it.
@@ -543,9 +559,12 @@ enum AuthAction {
         /// reads the token from stdin.
         #[arg(long, conflicts_with = "token")]
         browser: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Remove a profile's stored credentials. With no profile yet, it
-    /// removes the sign-in that `vapor init` made before it wrote one.
+    /// Remove a profile's stored credentials. A sign-in for a profile
+    /// that does not exist yet is removed too.
     Logout {
         /// The profile to sign out (default: the only profile).
         #[arg(long, value_name = "ID")]
@@ -740,6 +759,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Command::Init {
+            name,
             provider,
             local,
             cloud,
@@ -754,6 +774,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let linger: Option<Switch> = None;
             dispatch_init(
                 init_cmd::InitRequest {
+                    name,
                     provider,
                     local,
                     cloud,
@@ -780,6 +801,18 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Diagnostics { json } => dispatch_diagnostics(json),
         Command::Logs { tail } => dispatch_logs(tail),
         Command::Auth { action } => dispatch_auth(action),
+        Command::Providers { json } => {
+            let report = providers_cmd::list();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", report.render_text());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Report {
             output,
             keep_paths,
@@ -836,14 +869,17 @@ struct NativeInitHost {
 }
 
 impl init_cmd::InitHost for NativeInitHost {
-    fn sign_in(&mut self, provider: &str) -> Option<Result<auth_cmd::NewSignIn, String>> {
+    fn can_sign_in(&self, provider: &str) -> bool {
+        self.token_on_stdin
+            || (self.interactive && provider == vapor_shared::constants::provider::GDRIVE)
+    }
+
+    fn sign_in(&mut self, _: &str) -> Result<auth_cmd::NewSignIn, refusal::Refusal> {
         if self.token_on_stdin {
-            return Some(resolve_auth_token(Some("-".to_string())).map(auth_cmd::NewSignIn::from));
+            read_auth_token().map(auth_cmd::NewSignIn::from)
+        } else {
+            auth_cmd::run_gdrive_pkce_flow()
         }
-        if self.interactive && provider == vapor_shared::constants::provider::GDRIVE {
-            return Some(auth_cmd::run_gdrive_pkce_flow());
-        }
-        None
     }
 
     fn cloud_folder(
@@ -1002,15 +1038,17 @@ fn dispatch_init(
     json: bool,
 ) -> Result<ExitCode, String> {
     use std::io::IsTerminal;
-    if token.as_deref().is_some_and(|value| value != "-") {
-        return Err(
-            "a token on the command line is visible in the process list and the shell \
-             history; pipe it on stdin instead: `<command that prints the token> | vapor init \
-             --token -`"
-                .to_string(),
-        );
+    if let Err(refusal) = refuse_a_token_argument("vapor init", token.as_deref()) {
+        return refuse(refusal, json);
     }
     let path = resolve_configuration_path();
+    // In text the refusal of the run says what to do next.
+    if json
+        && let Some(refusal) =
+            refusal::unreadable_configuration(&vapor_shared::config::load_from(&path))
+    {
+        return refuse(refusal, json);
+    }
     // A person at a terminal is asked; a script and `--json` never are.
     let interactive = !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let (store, fallback_reason) = auth_cmd::build_native_store();
@@ -1682,30 +1720,60 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
         return serve_expired_sign_in_page(port);
     }
     let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
-    if let AuthAction::Status { json, .. } = &action
-        && let Some(refusal) = refusal::unreadable_configuration(&loaded)
-    {
-        return refuse(refusal, *json);
+    let json = match &action {
+        AuthAction::Login { json, .. } | AuthAction::Status { json, .. } => *json,
+        AuthAction::Logout { .. } | AuthAction::Expired { .. } => false,
+    };
+    // With no file that names the profiles, each sign-in would read as
+    // one that is for no profile.
+    if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
+        return refuse(refusal, json);
     }
-    if let Some(issue) = loaded.load_issue {
+    if let Some(issue) = &loaded.load_issue
+        && !json
+    {
         eprintln!("vapor: warning: {issue}");
     }
-    let config = loaded.config;
-    let (store, fallback_reason) = auth_cmd::build_native_store();
-    let persistent = store.is_persistent();
-    let fallback_reason = fallback_reason.unwrap_or_default();
+    match run_auth(action, &loaded.config) {
+        Ok(said) => {
+            println!("{said}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(refusal) => refuse(refusal, json),
+    }
+}
+
+/// Runs a command of `vapor auth` and gives what it says on stdout.
+fn run_auth(
+    action: AuthAction,
+    config: &vapor_shared::config::VaporConfig,
+) -> Result<String, refusal::Refusal> {
+    let print_json = |value: serde_json::Result<String>| {
+        value.map_err(|error| refusal::Refusal {
+            code: vapor_shared::constants::auth::REFUSAL_SIGN_IN_FAILED,
+            message: error.to_string(),
+        })
+    };
+    let (store, no_store) = auth_cmd::build_native_store();
     match action {
         AuthAction::Login {
             profile,
+            provider,
             token,
             browser,
+            json,
         } => {
-            let profile =
-                auth_cmd::select_profile(&config, profile.as_deref()).map_err(|e| e.to_string())?;
-            auth_cmd::require_sign_in(&profile).map_err(|e| e.to_string())?;
+            let account = auth_cmd::login_target(config, profile.as_deref(), provider.as_deref())?;
             // A token on the command line is refused before the store is
             // asked.
-            refuse_a_token_argument(token.as_deref())?;
+            refuse_a_token_argument("vapor auth login", token.as_deref())?;
+            // A sign-in that is gone when this command ends is none.
+            if let Some(reason) = no_store {
+                return Err(refusal::Refusal {
+                    code: vapor_shared::constants::auth::REFUSAL_STORE_UNAVAILABLE,
+                    message: format!("this host keeps no sign-in: {reason}"),
+                });
+            }
             // Google Drive without `--token -` runs the full
             // OAuth-PKCE browser flow, but only interactively. When stdin
             // is not a TTY (`echo "$TOKEN" | vapor auth login`, CI,
@@ -1714,100 +1782,93 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
             // redirect that will never come. `--browser` is the caller
             // saying a person is at the browser (the app's Sign in button).
             use std::io::IsTerminal;
-            let interactive_gdrive = profile.provider_kind
-                == vapor_shared::constants::provider::GDRIVE
+            let interactive_gdrive = account.provider == vapor_shared::constants::provider::GDRIVE
                 && token.is_none()
                 && (browser || std::io::stdin().is_terminal());
-            auth_cmd::login_with(store.as_ref(), &profile, || {
+            auth_cmd::login_with(store.as_ref(), &account, || {
                 if interactive_gdrive {
                     auth_cmd::run_gdrive_pkce_flow()
                 } else {
-                    resolve_auth_token(token).map(auth_cmd::NewSignIn::from)
+                    if token.is_none() && !json {
+                        eprintln!("vapor: reading token from stdin (end with newline / EOF)");
+                    }
+                    read_auth_token().map(auth_cmd::NewSignIn::from)
                 }
             })?;
-            if persistent {
-                println!(
+            let signed_in = auth_cmd::AuthStatusEntry {
+                profile_id: account.profile_id,
+                provider: account.provider,
+                state: vapor_shared::constants::auth::STATE_SIGNED_IN,
+            };
+            if json {
+                print_json(serde_json::to_string_pretty(&signed_in))
+            } else {
+                Ok(format!(
                     "Signed profile {} in to {}.",
-                    profile.id, profile.provider_kind
-                );
-            } else {
-                eprintln!(
-                    "vapor: warning: {fallback_reason}; the token was kept in process memory \
-                     only and will not survive restart."
-                );
-                println!(
-                    "Signed profile {} in to {} (in this process only).",
-                    profile.id, profile.provider_kind
-                );
+                    signed_in.profile_id, signed_in.provider
+                ))
             }
-            Ok(ExitCode::SUCCESS)
         }
-        AuthAction::Expired { port } => serve_expired_sign_in_page(port),
         AuthAction::Logout { profile } => {
-            let profile =
-                auth_cmd::logout_target(&config, profile.as_deref()).map_err(|e| e.to_string())?;
-            let removed =
-                auth_cmd::logout_from(store.as_ref(), &profile).map_err(|e| e.to_string())?;
-            if removed {
-                println!("Signed profile {profile} out.");
+            let profile = auth_cmd::logout_target(store.as_ref(), config, profile.as_deref())?;
+            Ok(if auth_cmd::logout_from(store.as_ref(), &profile)? {
+                format!("Signed profile {profile} out.")
             } else {
-                println!("Profile {profile} was not signed in.");
-            }
-            Ok(ExitCode::SUCCESS)
+                format!("Profile {profile} was not signed in.")
+            })
         }
         AuthAction::Status { profile, json } => {
-            let report = auth_cmd::status_from(store.as_ref(), &config, profile.as_deref())
-                .map_err(|e| e.to_string())?;
-            if !persistent {
-                eprintln!(
-                    "vapor: note: {fallback_reason}; the states below reflect this process only."
-                );
+            let report = auth_cmd::status_from(store.as_ref(), config, profile.as_deref())?;
+            if let Some(reason) = no_store
+                && !json
+            {
+                eprintln!("vapor: note: {reason}; this host keeps no sign-in.");
             }
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
+                print_json(serde_json::to_string_pretty(&report))
             } else {
-                println!("{}", auth_cmd::render_status(&report));
+                Ok(auth_cmd::render_status(&report))
             }
-            Ok(ExitCode::SUCCESS)
         }
+        // Answered before the configuration and the store are opened.
+        AuthAction::Expired { .. } => Ok(String::new()),
     }
 }
 
-/// Reads the login token from stdin: one line, with `--token -` or with
-/// no flag when stdin is not a terminal. A value given to `--token` is
-/// refused and never stored: an argument is visible in the process list
-/// and stays in the shell history.
-fn resolve_auth_token(token: Option<String>) -> Result<String, String> {
-    refuse_a_token_argument(token.as_deref())?;
+/// Reads the login token from stdin: one line.
+fn read_auth_token() -> Result<String, refusal::Refusal> {
     use std::io::BufRead;
-    if token.is_none() {
-        eprintln!("vapor: reading token from stdin (end with newline / EOF)");
-    }
     let mut line = String::new();
     std::io::stdin()
         .lock()
         .read_line(&mut line)
-        .map_err(|error| format!("failed to read token from stdin: {error}"))?;
+        .map_err(|error| refusal::Refusal {
+            code: vapor_shared::constants::auth::REFUSAL_SIGN_IN_FAILED,
+            message: format!("failed to read token from stdin: {error}"),
+        })?;
     let token = line.trim();
     if token.is_empty() {
-        return Err("no token provided on stdin".to_string());
+        return Err(refusal::Refusal {
+            code: vapor_shared::constants::auth::REFUSAL_INVALID_REQUEST,
+            message: "no token provided on stdin".to_string(),
+        });
     }
     Ok(token.to_string())
 }
 
 /// Refuses a token given to `--token` as a value. Only `-`, a read of
-/// stdin, is taken.
-fn refuse_a_token_argument(token: Option<&str>) -> Result<(), String> {
+/// stdin, is taken: an argument is visible in the process list and
+/// stays in the shell history.
+fn refuse_a_token_argument(command: &str, token: Option<&str>) -> Result<(), refusal::Refusal> {
     if token.is_some_and(|value| value != "-") {
-        return Err(
-            "a token on the command line is visible in the process list and the shell \
-             history; pipe it on stdin instead: `<command that prints the token> | vapor auth \
-             login --token -`"
-                .to_string(),
-        );
+        return Err(refusal::Refusal {
+            code: vapor_shared::constants::auth::REFUSAL_INVALID_REQUEST,
+            message: format!(
+                "a token on the command line is visible in the process list and the shell \
+                 history; pipe it on stdin instead: `<command that prints the token> | {command} \
+                 --token -`"
+            ),
+        });
     }
     Ok(())
 }

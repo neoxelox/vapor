@@ -128,18 +128,28 @@ Vapor syncs nothing, and creates no folder, until you say what to
 sync. `vapor init` is the one command for it. On a terminal it asks,
 in this order:
 
-1. Which cloud (`filesystem`, `gdrive`).
+1. Which cloud (`filesystem`, `gdrive`). `--name <name>` names the
+   profile; with none it is `default`.
 2. The sign-in, when the cloud has an account: Google Drive opens the
    browser.
 3. The folder on this device (suggestion: `~/Vapor`).
 4. The folder in the cloud (suggestion: `/Vapor`). Vapor looks in the
    account and says whether the folder exists or is new.
-5. The sync mode (`two-way` by default). A one-way mode asks its
-   data-loss question here.
+5. The sync mode (`two-way` by default).
 6. Whether Vapor starts at login and keeps running in the background
    (yes by default).
+7. `Start now`, under a summary of your answers.
 
-Then it prints a summary with the state of the daemon. The app's own
+Until you say yes to the last one, the sign-in is the only thing that
+Vapor keeps: no profile, no folder, and no background service. Stop
+where you like, and the next run goes on at the folders.
+
+A one-way mode overwrites and removes files, so it asks for one more
+yes right after the start, with what it would overwrite and remove.
+After a no the profile syncs nothing, and `vapor init` offers
+`two-way` in its place.
+
+Then it prints the steps with the state of the daemon. The app's own
 setup screen, with the same steps, is on the way.
 
 `vapor init` is safe to run again. Each step looks at what is true on
@@ -166,7 +176,8 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
   removes the service when one is registered. The daemon then runs by
   hand, with `vapor run`, which is what a container does.
 - No flag answers the question of a one-way mode. The profile waits
-  until `vapor decisions resolve` answers it.
+  until `vapor decisions resolve` answers it, and `--json` prints the
+  question.
 - The exit code is 0 when Vapor is initialized, and 1 when a step
   failed or waits for a person. `--json` prints each step with its
   state.
@@ -200,5 +211,5 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
   because macOS identifies an unsigned build by its content
   (`docs/operations/provider-auth-operations.md`).
 - A sign-in made by `vapor init` stays when you stop before the
-  folders, so the next run continues there. `vapor auth logout`
+  start, so the next run goes on at the folders. `vapor auth logout`
   removes it.

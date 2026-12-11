@@ -57,7 +57,7 @@ Available now:
 - 🔂 **Loop prevention.** Vapor's own writes never bounce back as new changes.
 - ⏮️ **Offline catch-up.** Edits, renames, and deletions made while Vapor was off sync at the next start.
 - 🔀 **Sync modes.** Two-way, or a one-way mirror for backups, which runs only after you confirm it.
-- 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. Run it again and it does only what is left.
+- 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. It writes and creates nothing until you say start, and run again it does only what is left.
 - 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (`vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
 - 💽 **Room-aware downloads.** A download that your disk has no room for waits, the rest go on, and it lands by itself once you free space. Finder can show more free space than Vapor counts, because it includes space that macOS frees later.
@@ -106,7 +106,7 @@ In flight and coming next:
 
 | Command | Flags | What it does |
 | --- | --- | --- |
-| `vapor init` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--token -`, `--auto-launch <on\|off>`, `--linger <on\|off>` (Linux), `--json` | Sets Vapor up: the cloud, the sign-in, the two folders, and the background service. A terminal asks for each answer; a script gives them as flags and has to give `--local` and `--cloud`. A later run does only what is left. Exits with 1 while a step waits for you. |
+| `vapor init` | `--name <name>`, `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--token -`, `--auto-launch <on\|off>`, `--linger <on\|off>` (Linux), `--json` | Sets Vapor up: the cloud, the sign-in, the two folders, and the background service. A terminal asks for each answer, and nothing but the sign-in is written before your yes to the start; a script gives the answers as flags and has to give `--local` and `--cloud`. A later run does only what is left. Exits with 1 while a step waits for you. |
 | `vapor status` | `--json` | Shows what sync is doing and why: run state, throttle, queue, open questions, the files that cannot sync, the files still being written, and the folders on another disk. |
 | `vapor pause` | `--profile <id>`, `--json` | Pauses sync, for every profile or for one. Changes are still recorded and sync on resume. |
 | `vapor resume` | `--profile <id>`, `--json` | Resumes sync, for every profile or for one. |
@@ -127,9 +127,10 @@ In flight and coming next:
 | `vapor trash empty` | `--profile <id>`, `--location <device\|cloud>`, `--yes`, `--mark <mark>`, `--json` | Deletes everything in the trash, for good. Asks first on a terminal, once for each place; `--yes` skips the questions. `--mark` takes a mark of `vapor trash list --json`, and deletes nothing when the items changed since. |
 | `vapor config get <key>` | | Prints a setting, or its default when unset. |
 | `vapor config set <key> <value>` | | Changes one setting and says when it takes effect. |
-| `vapor auth login` | `--profile <id>`, `--browser`, `--token -` | Signs a profile in to its cloud. `--token -` reads a token from stdin; a token is never taken as an argument. |
-| `vapor auth logout` | `--profile <id>` | Removes a profile's stored sign-in. With no profile yet, it removes the sign-in that `vapor init` kept. |
-| `vapor auth status` | `--profile <id>`, `--json` | Shows which profiles are signed in. |
+| `vapor providers` | `--json` | Lists the clouds that this build can sync with, and which of them need a sign-in. |
+| `vapor auth login` | `--profile <id>`, `--provider <provider>`, `--browser`, `--token -`, `--json` | Signs a profile in to its cloud. With `--provider` it works before the profile exists, and the first profile takes the sign-in. `--token -` reads a token from stdin; a token is never taken as an argument. |
+| `vapor auth logout` | `--profile <id>` | Removes a profile's stored sign-in. With no profile yet, it removes the sign-in that waits for the first one. |
+| `vapor auth status` | `--profile <id>`, `--json` | Shows which profiles are signed in, and a sign-in that waits for its profile. |
 | `vapor service install` | `--linger <on\|off>` (Linux), `--json` | Starts Vapor at login and starts it now, with the supervisor that restarts a crashed daemon. On a Linux host with no desktop it turns lingering on, so Vapor keeps running after you log out; `--linger off` leaves that alone. |
 | `vapor service uninstall` | `--keep-running`, `--json` | Stops starting Vapor at login, and stops it unless `--keep-running`. |
 | `vapor service start`, `stop`, `restart` | `--json` | Starts, stops, or restarts the daemon. A restart applies the settings that need one. |

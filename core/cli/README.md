@@ -12,7 +12,7 @@ Tasks: `docs/tasks/cli.md`.
 `init`, `status`, `pause`, `resume`, `reconcile`,
 `profiles list|add|enable|disable|rename|set|remove`, `decisions list|show|resolve`, `ignored`,
 `trash list|restore|empty`, `config get|set`,
-`auth login|logout|status`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
+`providers`, `auth login|logout|status`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
 `timeline`, `diagnostics`, `logs`, `doctor`, `report`, `run`, `version`.
 `run` becomes the `vapord` next to the CLI (its sibling in a build
 directory, `Contents/MacOS/vapord` in the app), so one binary is the
@@ -32,6 +32,39 @@ and `--idle-boost-ramp-down-seconds`. The value `null` takes a field
 away, so the profile follows the top-level value. All flags of one
 call go into one write. The ranges are in
 `docs/product/configuration.md`.
+`providers --json` is what an onboarding needs before anything is set
+up. Each row of `providers` has `id`, `name`, `signIn` (the provider
+has an account, so `auth login` comes first), `available`, a `reason`
+when this build cannot sync with it, and the `cloudRoot` to suggest.
+`default` is the `id` to select at the start.
+`auth login --provider <provider> --json` signs in before any profile
+exists. The sign-in is stored under the id that the first profile gets
+(`default`, or the `--profile` that is given) and stays until `auth
+logout`. It takes `--browser` or `--token -` as before, and answers
+`{"profileId", "provider", "state": "signed-in"}` once the sign-in is
+stored. `auth status --json` has the sign-ins of the profiles in
+`profiles` (`profileId`, `provider`, `state`) and the ones that wait
+for their profile in `pending` (`profileId`, `provider`). A refusal of
+the two is `{"code", "message"}` with `--json`:
+
+| `code` | Meaning |
+|---|---|
+| `invalid-request` | The provider, the profile, or the token does not fit: an unknown name, a provider other than the one of the profile, a provider with no account, or a token given as an argument. |
+| `provider-unavailable` | This build cannot sign in to the provider; `providers` gives the same reason. |
+| `store-unavailable` | The secret store cannot be used now: there is none on this host, or it is locked. Nobody was asked to sign in. |
+| `store-failed` | The secret store refused the read or the write. |
+| `sign-in-denied` | The user said no in the browser. |
+| `sign-in-timed-out` | No answer came from the browser in 30 minutes. |
+| `sign-in-failed` | Any other cause; the `message` has it. |
+| `configuration-unreadable` | `vapor.json` cannot be read; the `message` has the reason. |
+
+`init --json` gives `initialized`, the `steps` (`step`, `state`, and a
+`detail`), the `profiles`, and the `daemon` when one answers. With a
+one-way mode that has no confirmation it also has the `question`, in
+the shape of `decisions list --json`. The profile syncs nothing until
+`decisions resolve <id> --profile <profile> --choose enable --mark
+<mark>` answers it. `init` opens the question or finds the one that
+the daemon opened, so there is one, and it never answers by itself.
 `trash list --json` gives four lists. `entries` has the items, newest
 first. `places` has one row for each profile and place (`device` or
 `cloud`) that holds an item: `count`, `sizeBytes`, and a `mark`, which
@@ -71,7 +104,7 @@ too:
 
 A command fails when it can give nothing, and it names the problems
 when it can give a part. With a `vapor.json` that cannot be read or
-that is empty, `decisions`, `ignored`, and `auth status` fail with
+that is empty, `decisions`, `ignored`, `auth`, and `init` fail with
 `configuration-unreadable`, and `trash list` and `profiles list` give
 the reason in `problems`.
 
@@ -95,7 +128,7 @@ code first and the output second.
 | Code | Meaning | Output |
 |---|---|---|
 | `0` | The command did what it was asked. "Nothing to do" counts: an empty list, a profile that is enabled already. | The result on stdout. |
-| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, or `trash empty`, and a list that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
+| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, `trash empty`, or `auth login`, and a command that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
 | `2` | The command line is wrong: an unknown command, an unknown option, a missing value. | The usage message on stderr. |
 
 A command that needs the daemon exits with `1` within seconds when no

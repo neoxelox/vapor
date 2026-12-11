@@ -724,6 +724,41 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
         "doctor shows an argument of the command"
     );
 
+    let token = r#"{"accessToken":"ya29.test","refreshToken":"1//test","expiresAtMs":1}"#;
+
+    // An app signs in before any profile exists. The sign-in waits for
+    // the first one, and a logout takes it away.
+    let early = run(
+        &[
+            "auth",
+            "login",
+            "--provider",
+            "gdrive",
+            "--token",
+            "-",
+            "--json",
+        ],
+        Some(&format!("{token}\n")),
+    );
+    assert!(early.status.success(), "{}", stderr(&early));
+    assert_eq!(
+        json(&early),
+        serde_json::json!({
+            "profileId": "default", "provider": "gdrive", "state": "signed-in"
+        })
+    );
+    assert!(!home.path().join("vapor.json").exists());
+    let status = json(&run(&["auth", "status", "--json"], None));
+    assert_eq!(
+        status,
+        serde_json::json!({
+            "profiles": [], "pending": [{ "profileId": "default", "provider": "gdrive" }]
+        })
+    );
+    let logout = run(&["auth", "logout"], None);
+    assert!(logout.status.success(), "{}", stderr(&logout));
+    assert!(kept_files().is_empty());
+
     let added = run(
         &[
             "profiles",
@@ -739,7 +774,6 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     );
     assert!(added.status.success(), "{}", stderr(&added));
 
-    let token = r#"{"accessToken":"ya29.test","refreshToken":"1//test","expiresAtMs":1}"#;
     let login = run(
         &["auth", "login", "--token", "-"],
         Some(&format!("{token}\n")),
@@ -749,10 +783,6 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert!(
         said.contains("Signed profile default in to gdrive."),
         "{said}"
-    );
-    assert!(
-        !said.contains("in this process only"),
-        "the token did not go to the command: {said}"
     );
     let files = kept_files();
     assert_eq!(files.len(), 1, "{files:?}");
@@ -805,6 +835,39 @@ fn a_token_on_the_command_line_is_refused_and_never_stored() {
         "the refusal must not repeat the token: {reason}"
     );
     assert!(stdout(&login).is_empty());
+
+    for command in [&["auth", "login"][..], &["init"]] {
+        let refused = vapor(
+            home.path(),
+            &[command, &["--token", "ya29.test", "--json"]].concat(),
+        );
+        assert_eq!(refused.status.code(), Some(1), "{command:?}");
+        assert_eq!(stderr(&refused), "", "{command:?}");
+        assert_eq!(json(&refused)["code"], "invalid-request", "{command:?}");
+        assert!(!stdout(&refused).contains("ya29"), "{command:?}");
+    }
+}
+
+#[test]
+fn the_providers_are_listed_before_anything_is_set_up() {
+    let home = TempDir::new().expect("home");
+    let listed = vapor(home.path(), &["providers", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let report = json(&listed);
+    let providers: Vec<_> = report["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .map(|provider| (provider["id"].as_str(), provider["signIn"].as_bool()))
+        .collect();
+    assert_eq!(
+        providers,
+        [
+            (Some("filesystem"), Some(false)),
+            (Some("gdrive"), Some(true))
+        ]
+    );
+    assert_eq!(std::fs::read_dir(home.path()).expect("home").count(), 0);
 }
 
 #[test]
@@ -1273,6 +1336,7 @@ fn a_list_says_that_the_configuration_cannot_be_read() {
             &["decisions", "resolve", "1", "--choose", "keep"],
             &["ignored"],
             &["auth", "status"],
+            &["auth", "login"],
         ] {
             let output = vapor(home.path(), &[args, &["--json"]].concat());
             assert_eq!(output.status.code(), Some(1), "{args:?}");
@@ -1287,6 +1351,16 @@ fn a_list_says_that_the_configuration_cannot_be_read() {
             assert_eq!(stdout(&in_text), "", "{args:?}");
             assert_eq!(stderr(&in_text).trim_end(), format!("vapor: {problem}"));
         }
+
+        let init = vapor(home.path(), &["init", "--json"]);
+        assert_eq!(
+            (init.status.code(), stderr(&init)),
+            (Some(1), String::new())
+        );
+        assert_eq!(
+            json(&init),
+            serde_json::json!({ "code": "configuration-unreadable", "message": problem })
+        );
 
         let trash = vapor(home.path(), &["trash", "list", "--json"]);
         assert!(trash.status.success(), "{}", stderr(&trash));

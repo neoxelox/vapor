@@ -104,6 +104,12 @@ pub enum DaemonRuntimeError {
     /// The local root the profile adopted is not there. Waited for by
     /// the caller; never re-created.
     LocalRootMissing(PathBuf),
+    /// The system does not show the local root that the profile adopted,
+    /// and why. It can be there, so nothing is asked about it.
+    LocalRootRefused {
+        root: PathBuf,
+        reason: String,
+    },
     /// The state database did not take the writes of a tick (a full
     /// drive, an I/O error at the commit). What the runtime holds in
     /// memory is ahead of the database from here on, so the caller
@@ -2996,6 +3002,12 @@ impl DaemonRuntime {
                 )?,
                 Startup::DaemonProfile => {
                     match crate::root_identity::local_root_at_start(&state_db, local_root)? {
+                        Some(crate::root_identity::RootStatus::Unreachable(reason)) => {
+                            return Err(DaemonRuntimeError::LocalRootRefused {
+                                root: local_root.to_path_buf(),
+                                reason,
+                            });
+                        }
                         Some(status) => status,
                         None => {
                             first_local_check_pending = true;
@@ -5186,41 +5198,25 @@ impl DaemonRuntime {
                 .delete_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?;
             return Ok(());
         }
-        if one_way::acknowledged(&self.state_db, mode, &local_root, &cloud_root)? {
+        let Some(asked) = one_way::ask(&mut self.state_db, mode, &local_root, &cloud_root, now)?
+        else {
             // Confirmed on another surface while this question was open.
             if let Some(answered) = open.filter(asks_for_this_mirror) {
                 self.withdraw_decision(answered.id, now)?;
             }
             return Ok(());
-        }
-        let decision_id = match open.filter(asks_for_this_mirror) {
-            Some(decision) => decision.id,
-            None => {
-                let id = self.state_db.create_decision(
-                    one_way::DECISION_KIND,
-                    crate::state_db::DecisionScope::Profile,
-                    Some(&local_root),
-                    &one_way::question(mode, &local_root, &cloud_root),
-                    &one_way::options(mode),
-                    &serde_json::json!({
-                        "mode": mode.as_config_value(),
-                        "localRoot": local_root.display().to_string(),
-                        "cloudRoot": cloud_root,
-                        "fingerprint": wanted,
-                    }),
-                    now,
-                )?;
-                logging::warning(
-                    "A one-way mode needs the user's confirmation; holding the profile behind a decision",
-                    &[
-                        ("sync_mode", mode.as_config_value().to_string()),
-                        ("decision_id", id.to_string()),
-                    ],
-                );
-                self.announce_decisions(&[id], now);
-                id
-            }
         };
+        let decision_id = asked.question.id;
+        if asked.opened {
+            logging::warning(
+                "A one-way mode needs the user's confirmation; holding the profile behind a decision",
+                &[
+                    ("sync_mode", mode.as_config_value().to_string()),
+                    ("decision_id", decision_id.to_string()),
+                ],
+            );
+            self.announce_decisions(&[decision_id], now);
+        }
         let reason = format!(
             "{} needs your confirmation before it runs: it overwrites and removes files; \
              answer decision #{decision_id} (vapor decisions list)",
@@ -9097,6 +9093,10 @@ impl DaemonRuntime {
                             crate::root_identity::cannot_take_reason(&root, &error),
                         );
                         return Err(error);
+                    }
+                    LocalRootLook::Refused(reason) => {
+                        self.say_why_a_root_answer_waits(side, reason.clone());
+                        return Err(reason);
                     }
                     LocalRootLook::Elsewhere(path) => {
                         logging::info(

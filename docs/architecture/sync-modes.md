@@ -209,7 +209,12 @@ that command names each file by its sync path. The rules:
   path as the daemon holds it; a daemon that composed the profile
   before the record landed withdraws its question when it finds the
   record. With `--json` the command asks nothing and leaves the
-  question to the daemon. A `vapor resume` does not lift the hold.
+  question to the daemon. `vapor init` asks after the start, when the
+  profile is written. It opens the decision, or finds the one that the
+  daemon opened: the look and the write are one transaction, so there
+  is one question whoever asks first. A yes on the terminal answers it
+  as `vapor decisions resolve --mark` does, and the daemon applies the
+  answer. With `--json` the question goes out in the report. A `vapor resume` does not lift the hold.
 - **A new cloud folder path is no empty source of truth.** In
   `two-way` and `push-only`, a cloud folder path that the user gives a
   profile, and that names no folder, is made and filled from the

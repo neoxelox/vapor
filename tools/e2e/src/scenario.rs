@@ -286,13 +286,6 @@ impl Ctx {
             finished.status,
             said.trim()
         );
-        // The command says so when the store keeps nothing past the
-        // process: the daemon would then find no sign-in.
-        ensure!(
-            !said.contains("in this process only"),
-            "the sandbox has no secret store that keeps the sign-in: {}",
-            said.trim()
-        );
         // The sign-in is in the store of this sandbox and in no other
         // place: the product named the store that the harness gave it.
         // The only profile of a home can sign in again, in place of

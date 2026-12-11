@@ -94,12 +94,11 @@ struct ProfileSlot {
     /// The local root this profile waits for. The slot is a placeholder
     /// composed again when the folder returns or is re-created.
     missing_root: Option<PathBuf>,
-    /// [`Self::missing_root`] is the folder of a first contact, and the
-    /// system refused it. Making that folder is the work of Vapor and
-    /// no question for the user: each root check tries again.
-    makes_missing_root: bool,
-    /// The worker of such a try. The system can hold it for as long as
-    /// a dialog asks the user for access to a disk.
+    /// What keeps the profile from [`Self::missing_root`].
+    root_wait: RootWait,
+    /// The worker that makes the folder of a first contact. The system
+    /// can hold it for as long as a dialog asks the user for access to a
+    /// disk.
     root_maker: Option<crate::provider_jobs::ProviderCall<Result<(), String>>>,
     /// Set when the runtime suspended the profile: when to compose it
     /// again, and how many times that was tried.
@@ -613,6 +612,7 @@ impl MultiProfileRuntime {
     /// the first contact. On the root-check cadence; what a worker made
     /// lands on any tick.
     fn retry_missing_roots_if_due(&mut self, now: SystemTime) {
+        use crate::root_identity::LocalRootFolder;
         self.harvest_parked_recreates(now);
         self.harvest_root_makers(now);
         if !self.slots.iter().any(|slot| slot.missing_root.is_some()) {
@@ -632,7 +632,7 @@ impl MultiProfileRuntime {
             let Some(root) = self.slots[index].missing_root.clone() else {
                 continue;
             };
-            if self.slots[index].makes_missing_root {
+            if self.slots[index].root_wait == RootWait::Make {
                 if self.slots[index].root_maker.is_none() {
                     self.slots[index].root_maker = Some(crate::provider_jobs::ProviderCall::start(
                         &self.provider_call_mode(),
@@ -664,12 +664,28 @@ impl MultiProfileRuntime {
                     continue;
                 }
             };
-            // A folder that is there now was not made by the answer: the
-            // profile is composed, and its first look at the folder
-            // settles the answer.
-            if root.is_dir() {
-                self.compose_parked_again(index, &root, false, now);
-                continue;
+            match crate::root_identity::local_root_folder(&root) {
+                // A folder that is there now was not made by the answer:
+                // the profile is composed, and its first look at the
+                // folder settles the answer.
+                LocalRootFolder::There => {
+                    self.compose_parked_again(index, &root, false, now);
+                    continue;
+                }
+                // The folder that the system did not show is gone: the
+                // profile asks about it, as at a start.
+                LocalRootFolder::Gone if self.slots[index].root_wait == RootWait::Read => {
+                    self.compose_parked_again(index, &root, false, now);
+                    continue;
+                }
+                LocalRootFolder::Gone => {}
+                // A question that is open stays: the folder was gone
+                // when it opened.
+                LocalRootFolder::Refused(cause) => {
+                    self.slots[index].root_wait = RootWait::Read;
+                    self.note_root_hold(index, &root, RootHold::Read, &cause);
+                    continue;
+                }
             }
             // `recreate` answered: a worker makes the folder and gives it
             // a fresh marker, and the tick that harvests it records the
@@ -718,7 +734,7 @@ impl MultiProfileRuntime {
             };
             match result.and_then(|made| made) {
                 Ok(()) => self.compose_parked_again(index, &root, false, now),
-                Err(cause) => self.note_root_hold(index, &root, RootHold::CannotMake, &cause),
+                Err(cause) => self.note_root_hold(index, &root, RootHold::Make, &cause),
             }
         }
     }
@@ -761,7 +777,7 @@ impl MultiProfileRuntime {
                             self.compose_parked_again(slot_index, &recreate.root, true, now);
                             continue;
                         }
-                        Err(error) => (RootHold::CannotTake, error),
+                        Err(error) => (RootHold::Take, error),
                     }
                 }
                 // Another folder came in the meantime: the profile's first
@@ -770,19 +786,18 @@ impl MultiProfileRuntime {
                     self.compose_parked_again(slot_index, &recreate.root, false, now);
                     continue;
                 }
-                LocalRootLook::Present(Err(error)) => (RootHold::CannotTake, error),
-                LocalRootLook::CannotMake(error) => (RootHold::CannotMake, error),
-                LocalRootLook::Missing => {
-                    (RootHold::CannotMake, "the folder is not there".to_string())
-                }
+                LocalRootLook::Present(Err(error)) => (RootHold::Take, error),
+                LocalRootLook::Refused(cause) => (RootHold::Read, cause),
+                LocalRootLook::CannotMake(error) => (RootHold::Make, error),
+                LocalRootLook::Missing => (RootHold::Make, "the folder is not there".to_string()),
             };
             self.note_root_hold(slot_index, &recreate.root, hold, &cause);
         }
     }
 
-    /// Puts the cause in the status of a profile that waits for a local
-    /// root that Vapor makes. The tries go on at each root check, and
-    /// only a new cause gets a line in the log.
+    /// Puts the cause in the status of a profile that waits for its local
+    /// root. The tries go on at each root check, and only a new cause
+    /// gets a line in the log.
     fn note_root_hold(&mut self, index: usize, root: &Path, hold: RootHold, cause: &str) {
         let reason = hold.reason(root, cause);
         let slot = &mut self.slots[index];
@@ -795,7 +810,7 @@ impl MultiProfileRuntime {
         self.last_published_slot_states.clear();
     }
 
-    /// Composes a parked profile again: its local root is there.
+    /// Composes a parked profile again: what it waits for changed.
     fn compose_parked_again(
         &mut self,
         index: usize,
@@ -807,7 +822,7 @@ impl MultiProfileRuntime {
         self.composer
             .keep_polls_in_flight(&profile.id, &mut self.slots[index].runtime);
         logging::info(
-            "Local root is there; composing the profile again",
+            "The local root of a waiting profile changed; composing the profile again",
             &[
                 ("profile_id", profile.id.clone()),
                 ("path", root.display().to_string()),
@@ -2937,7 +2952,7 @@ fn compose_slot(
             .is_ok_and(|identity| identity.is_none())
         && let Err(cause) = crate::root_identity::make_local_root(&local_root)
     {
-        RootHold::CannotMake.log(&profile.id, &local_root, &cause);
+        RootHold::Make.log(&profile.id, &local_root, &cause);
         // Vapor makes the folder later, and empty. Where this device is
         // the source of the mirror, that would remove every file in the
         // cloud, long after the user confirmed the mode for a folder
@@ -2950,10 +2965,10 @@ fn compose_slot(
             let reason = format!("the state database cannot be written: {error}");
             return retried_placeholder(composer, profile, reason);
         }
-        let reason = RootHold::CannotMake.reason(&local_root, &cause);
+        let reason = RootHold::Make.reason(&local_root, &cause);
         let mut slot = suspended_placeholder(composer, profile, reason);
         slot.missing_root = Some(local_root);
-        slot.makes_missing_root = true;
+        slot.root_wait = RootWait::Make;
         return slot;
     }
     let app = DaemonApp::new_with_shared_workgate(
@@ -2984,6 +2999,10 @@ fn compose_slot(
                 ],
             );
             return missing_root_placeholder(composer, profile, root, now);
+        }
+        Err(DaemonRuntimeError::LocalRootRefused { root, reason }) => {
+            RootHold::Read.log(&profile.id, &root, &reason);
+            return waiting_slot(composer, profile, root, RootWait::Read, reason);
         }
         Err(error) => {
             logging::error(
@@ -3066,7 +3085,7 @@ fn compose_slot(
         failed_at_composition: false,
         failed,
         missing_root: None,
-        makes_missing_root: false,
+        root_wait: RootWait::Return,
         root_maker: None,
         runtime_retry,
         relapse: None,
@@ -3121,7 +3140,7 @@ fn suspended_placeholder(
         failed_at_composition: true,
         failed: Some(reason),
         missing_root: None,
-        makes_missing_root: false,
+        root_wait: RootWait::Return,
         root_maker: None,
         runtime_retry: None,
         relapse: None,
@@ -3154,31 +3173,53 @@ fn inert_runtime(composer: &SlotComposer, profile: &ResolvedProfile) -> DaemonRu
     .expect("an inert runtime with no roots always builds")
 }
 
-/// What keeps a profile from a local root that Vapor makes.
+/// What a parked profile waits for at the path of its local root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RootWait {
+    /// The adopted folder went. The profile waits until it returns, or
+    /// until the user asks for a new one.
+    Return,
+    /// The folder of a first contact, which the system refused. Making
+    /// it is the work of Vapor and no question for the user: each root
+    /// check tries again.
+    Make,
+    /// The system does not show the adopted folder. It can be there, so
+    /// nothing is asked about it.
+    Read,
+}
+
+/// What failed at the local root of a parked profile, for the status
+/// and the log.
 #[derive(Clone, Copy)]
 enum RootHold {
-    /// The system refused the folder.
-    CannotMake,
+    /// The system refused to make the folder.
+    Make,
     /// The folder is there, and its marker or the state database could
     /// not be read or written.
-    CannotTake,
+    Take,
+    /// The system does not show the folder.
+    Read,
 }
 
 impl RootHold {
     fn reason(self, root: &Path, cause: &str) -> String {
         match self {
-            Self::CannotMake => crate::root_identity::cannot_make_reason(root, cause),
-            Self::CannotTake => crate::root_identity::cannot_take_reason(root, cause),
+            Self::Make => crate::root_identity::cannot_make_reason(root, cause),
+            Self::Take => crate::root_identity::cannot_take_reason(root, cause),
+            Self::Read => cause.to_string(),
         }
     }
 
     fn log(self, profile_id: &str, root: &Path, cause: &str) {
         logging::warning(
             match self {
-                Self::CannotMake => {
+                Self::Make => {
                     "Cannot make the local root; holding the profile until the folder is there"
                 }
-                Self::CannotTake => "Cannot use the local root that was made; trying again later",
+                Self::Take => "Cannot use the local root that was made; trying again later",
+                Self::Read => {
+                    "Cannot read the local root; holding the profile until it can be read"
+                }
             },
             &[
                 ("profile_id", profile_id.to_string()),
@@ -3296,7 +3337,20 @@ fn missing_root_placeholder(
             }
         }
     }
-    let state_db = DurableStateDb::open(&database_path).ok();
+    waiting_slot(composer, profile, root, RootWait::Return, reason)
+}
+
+/// A slot that waits for its local root with `reason` in its status, on
+/// an inert runtime with the state database of the profile: its queue
+/// and its questions stay in sight.
+fn waiting_slot(
+    composer: &mut SlotComposer,
+    profile: ResolvedProfile,
+    root: PathBuf,
+    wait: RootWait,
+    reason: String,
+) -> ProfileSlot {
+    let state_db = DurableStateDb::open(composer.database_path(&profile.id)).ok();
     let scope = SyncScope {
         local_root: None,
         ..profile.scope.clone()
@@ -3337,7 +3391,7 @@ fn missing_root_placeholder(
         failed_at_composition: true,
         failed: Some(reason),
         missing_root: Some(root),
-        makes_missing_root: false,
+        root_wait: wait,
         root_maker: None,
         runtime_retry: None,
         relapse: None,
@@ -3678,47 +3732,50 @@ mod tests {
         parked_profile_in(SyncMode::TwoWay)
     }
 
-    /// A profile in `sync_mode` that synced one file, and whose local
-    /// root is not there when the daemon starts again.
-    fn parked_profile_in(
+    /// Starts the daemon for one profile in `sync_mode`, with the
+    /// folders `home/local` and `cloud` of `temp`.
+    fn start_one_profile(
+        temp: &TempDir,
+        clock: &Arc<ManualClock>,
         sync_mode: SyncMode,
-    ) -> (TempDir, Arc<ManualClock>, MultiProfileRuntime, PathBuf) {
+    ) -> MultiProfileRuntime {
+        MultiProfileRuntime::start_with_state_root(
+            vec![ResolvedProfile {
+                id: "default".to_string(),
+                name: "default".to_string(),
+                provider_kind: "filesystem".to_string(),
+                scope: SyncScope {
+                    local_root: Some(temp.path().join("home/local")),
+                    cloud_root: temp.path().join("cloud").to_string_lossy().into_owned(),
+                    sync_mode,
+                },
+                enabled: true,
+                invalid: None,
+            }],
+            EventPathFilterOptions::default(),
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            DeviceId::stored("testdev"),
+            false,
+            Some(temp.path().join("state")),
+            crate::resource_budget::EffectiveBudgetConfig::resolve(
+                &vapor_shared::config::VaporConfig::default(),
+            ),
+        )
+        .expect("multi runtime")
+    }
+
+    /// A profile in `sync_mode` that adopted its roots and synced
+    /// `kept.txt`, and whose daemon stopped.
+    fn synced_profile_in(sync_mode: SyncMode) -> (TempDir, Arc<ManualClock>, PathBuf) {
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
-        let local_root = temp.path().join("local");
+        let local_root = temp.path().join("home/local");
         std::fs::create_dir_all(&local_root).expect("local root");
         let cloud_root = temp.path().join("cloud");
         std::fs::create_dir_all(&cloud_root).expect("cloud root");
-        let profile = || ResolvedProfile {
-            id: "default".to_string(),
-            name: "default".to_string(),
-            provider_kind: "filesystem".to_string(),
-            scope: SyncScope {
-                local_root: Some(local_root.clone()),
-                cloud_root: cloud_root.to_string_lossy().into_owned(),
-                sync_mode,
-            },
-            enabled: true,
-            invalid: None,
-        };
-        let start = |clock: Arc<ManualClock>| {
-            MultiProfileRuntime::start_with_state_root(
-                vec![profile()],
-                EventPathFilterOptions::default(),
-                Arc::new(StaticMetricsSampler::default()),
-                clock,
-                DeviceId::stored("testdev"),
-                false,
-                Some(temp.path().join("state")),
-                crate::resource_budget::EffectiveBudgetConfig::resolve(
-                    &vapor_shared::config::VaporConfig::default(),
-                ),
-            )
-            .expect("multi runtime")
-        };
-        // First start adopts the root and syncs one file.
         {
-            let mut multi = start(clock.clone());
+            let mut multi = start_one_profile(&temp, &clock, sync_mode);
             if sync_mode != SyncMode::TwoWay {
                 multi
                     .runtime_for("default")
@@ -3741,9 +3798,18 @@ mod tests {
             }
             assert!(to.join("kept.txt").exists(), "baseline sync");
         }
+        (temp, clock, local_root)
+    }
+
+    /// A profile in `sync_mode` that synced one file, and whose local
+    /// root is not there when the daemon starts again.
+    fn parked_profile_in(
+        sync_mode: SyncMode,
+    ) -> (TempDir, Arc<ManualClock>, MultiProfileRuntime, PathBuf) {
+        let (temp, clock, local_root) = synced_profile_in(sync_mode);
         // The volume is unplugged before the next start.
         std::fs::rename(&local_root, temp.path().join("parked")).expect("unplug");
-        let multi = start(clock.clone());
+        let multi = start_one_profile(&temp, &clock, sync_mode);
         assert_eq!(multi.failed_profile_count(), 1);
         let summary = &multi.profile_summaries()[0];
         assert!(
@@ -3869,6 +3935,128 @@ mod tests {
             b"kept"
         );
         assert!(temp.path().join("cloud/kept.txt").exists());
+    }
+
+    /// Takes away each look at what is in `folder`. `false` when this
+    /// user is one that permissions do not stop.
+    #[cfg(unix)]
+    fn refuse_looks_in(folder: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::metadata(folder.join("local")).is_err() {
+            return true;
+        }
+        permit_new_folders_in(folder);
+        false
+    }
+
+    #[cfg(unix)]
+    fn run_status(multi: &mut MultiProfileRuntime) -> vapor_shared::StatusSnapshot {
+        let runtime = multi.runtime_for("default").expect("runtime");
+        runtime.app().snapshot().clone()
+    }
+
+    /// The system can refuse a look at the local root: a permission of
+    /// a folder above it, the privacy rules of macOS. That does not say
+    /// that the folder is gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_adopted_local_root_that_the_system_refuses_holds_with_its_cause_and_no_question() {
+        for sync_mode in [SyncMode::TwoWay, SyncMode::PushOnly, SyncMode::PullOnly] {
+            for refused_at_start in [true, false] {
+                let case = format!("{sync_mode:?}, refused at start: {refused_at_start}");
+                let (temp, clock, local_root) = synced_profile_in(sync_mode);
+                let home = temp.path().join("home");
+                let cloud_file = temp.path().join("cloud/kept.txt");
+                let questions = || {
+                    DurableStateDb::open(temp.path().join("state/profiles/default/vapor.sqlite"))
+                        .expect("open")
+                        .decisions(false)
+                        .expect("decisions")
+                };
+                let check = |multi: &mut MultiProfileRuntime| {
+                    for _ in 0..4 {
+                        clock.advance(Duration::from_secs(16));
+                        clock.advance_system(Duration::from_secs(16));
+                        multi.tick_all(clock.now_system());
+                    }
+                };
+                let mut multi = if refused_at_start {
+                    if !refuse_looks_in(&home) {
+                        return;
+                    }
+                    start_one_profile(&temp, &clock, sync_mode)
+                } else {
+                    let mut multi = start_one_profile(&temp, &clock, sync_mode);
+                    check(&mut multi);
+                    assert_eq!(
+                        multi.profile_summaries()[0].run_state,
+                        RunState::Running,
+                        "{case}"
+                    );
+                    if !refuse_looks_in(&home) {
+                        return;
+                    }
+                    multi
+                };
+                check(&mut multi);
+
+                let status = run_status(&mut multi);
+                let asked = questions();
+                permit_new_folders_in(&home);
+                assert_eq!(status.run_state, RunState::Error, "{case}");
+                assert!(
+                    status.reason.contains("cannot read")
+                        && status.reason.contains(&local_root.display().to_string())
+                        && status.reason.contains("permission denied"),
+                    "{case}: the reason names the folder and the cause: {:?}",
+                    status.reason
+                );
+                assert_eq!(
+                    asked,
+                    vec![],
+                    "{case}: the folder is not known to be missing"
+                );
+
+                // It can be read again: the profile syncs, and nothing
+                // was taken for a deletion.
+                check(&mut multi);
+                let status = run_status(&mut multi);
+                assert_eq!(status.run_state, RunState::Running, "{case}: {status:?}");
+                assert_eq!(multi.failed_profile_count(), 0, "{case}");
+                assert_eq!(questions(), vec![], "{case}");
+                assert!(local_root.join("kept.txt").exists(), "{case}");
+                assert!(cloud_file.exists(), "{case}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_root_that_goes_while_the_system_refuses_it_asks_once_that_shows() {
+        let (temp, clock, local_root) = synced_profile_in(SyncMode::TwoWay);
+        let home = temp.path().join("home");
+        if !refuse_looks_in(&home) {
+            return;
+        }
+        let mut multi = start_one_profile(&temp, &clock, SyncMode::TwoWay);
+        permit_new_folders_in(&home);
+        std::fs::rename(&local_root, temp.path().join("parked")).expect("unplug");
+        clock.advance(Duration::from_secs(16));
+        clock.advance_system(Duration::from_secs(16));
+        multi.tick_all(clock.now_system());
+
+        let status = run_status(&mut multi);
+        assert!(status.reason.contains("is missing"), "{status:?}");
+        let asked = DurableStateDb::open(temp.path().join("state/profiles/default/vapor.sqlite"))
+            .expect("open")
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query");
+        assert!(asked.is_some());
+        assert!(!local_root.exists(), "never re-created silently");
     }
 
     /// Takes the write permission of `folder` away. `false` when this
@@ -4016,7 +4204,8 @@ mod tests {
         )
         .expect("resolve");
         drop(db);
-        if !refuse_new_folders_in(temp.path()) {
+        let home = local_root.parent().expect("parent");
+        if !refuse_new_folders_in(home) {
             return;
         }
         let check = |multi: &mut MultiProfileRuntime| {
@@ -4032,7 +4221,7 @@ mod tests {
             .expect("open")
             .decisions(false)
             .expect("decisions");
-        permit_new_folders_in(temp.path());
+        permit_new_folders_in(home);
         let reason = summary.failed_reason.unwrap_or_default();
         assert!(
             reason.contains(&local_root.display().to_string())
@@ -4079,7 +4268,8 @@ mod tests {
         // `/private/tmp` on macOS.
         let (temp, clock, mut multi, local_root) = parked_profile();
         let alias = temp.path().join("alias");
-        std::os::unix::fs::symlink(temp.path(), &alias).expect("alias");
+        let home = local_root.parent().expect("parent");
+        std::os::unix::fs::symlink(home, &alias).expect("alias");
         let spelled = alias.join(local_root.file_name().expect("name"));
         let mut db = DurableStateDb::open(temp.path().join("state/profiles/default/vapor.sqlite"))
             .expect("open");

@@ -4,6 +4,8 @@
 use std::fs;
 use std::time::Duration;
 
+use vapor_shared::constants;
+
 use crate::daemon::DaemonKind;
 use crate::host::Need;
 use crate::logs;
@@ -99,6 +101,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: init_sets_an_install_up,
+        },
+        Scenario {
+            id: "S208",
+            name: "an-onboarding-signs-in-before-the-profile",
+            proves: "with no profile, vapor auth login --provider stores the sign-in under the id that the first profile gets and writes nothing else; vapor auth status --json lists it as pending, vapor auth logout removes one that is for no profile, and a refused login --json gives a code on stdout alone; vapor init takes the stored sign-in; the question of a one-way mode comes with the report of vapor init, the daemon that takes the profile in the same moment asks no second one, and the answer with its mark starts the mirror",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: an_onboarding_signs_in_before_the_profile,
         },
         Scenario {
             id: "S09",
@@ -364,6 +374,176 @@ fn init_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     Ok(())
 }
+
+fn an_onboarding_signs_in_before_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
+    let mut home = ctx.primary.clone();
+    // The sign-in is invented. With no client of Google in the
+    // environment, nothing can take it to the network.
+    home.removed_env
+        .push(constants::env::VAPOR_GDRIVE_CLIENT_ID.to_string());
+    let cli = ctx.cli_for(&home);
+    crate::secret_agent::ensure_in_use(&cli)?;
+    let providers = cli.json(&["providers", "--json"])?;
+    let gdrive = &providers["providers"][1];
+    ensure!(
+        gdrive["id"] == constants::provider::GDRIVE && gdrive["signIn"] == true,
+        "vapor providers does not say that Google Drive needs a sign-in: {providers}"
+    );
+    ensure!(
+        gdrive["available"] == false,
+        "this build has a client of Google, so the scenario would reach the network: {providers}"
+    );
+
+    let login = |args: &[&str]| -> Result<(bool, serde_json::Value), Failure> {
+        let mut command = std::process::Command::new(&cli.bin);
+        command
+            .args(["auth", "login", "--token", "-", "--json"])
+            .args(args);
+        home.apply_env(&mut command);
+        let finished = crate::process::run_bounded(
+            command,
+            Some(INVENTED_SIGN_IN.as_bytes()),
+            crate::scenario::SIGN_IN_LIMIT,
+            "vapor auth login --token - --json",
+        )?;
+        let said = serde_json::from_str(&finished.stdout).map_err(|error| {
+            Failure::new(format!(
+                "vapor auth login --json did not print JSON ({error}): {}{}",
+                finished.stdout, finished.stderr
+            ))
+        })?;
+        Ok((finished.status.success(), said))
+    };
+    let (signed_in, said) = login(&["--provider", "gdrive"])?;
+    ensure!(
+        signed_in
+            && said
+                == serde_json::json!({
+                    "profileId": "default", "provider": "gdrive", "state": "signed-in"
+                }),
+        "a login with no profile must store the sign-in for the first one: {said}"
+    );
+    for written in [
+        home.config_path(),
+        home.dir.join(constants::runtime::STATE_DIRECTORY_NAME),
+        home.local.clone(),
+    ] {
+        ensure!(
+            !written.exists(),
+            "a sign-in wrote {} before the user started anything",
+            written.display()
+        );
+    }
+
+    // A second one, next to it, and what removes it.
+    let (signed_in, said) = login(&["--provider", "gdrive", "--profile", "photos"])?;
+    ensure!(signed_in, "a login for a second id: {said}");
+    let pending = |ids: &[&str]| -> Result<(), Failure> {
+        let wanted: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"profileId": id, "provider": "gdrive"}))
+            .collect();
+        let status = cli.json(&["auth", "status", "--json"])?;
+        ensure!(
+            status == serde_json::json!({"profiles": [], "pending": wanted}),
+            "auth status must list the sign-ins for no profile {ids:?}: {status}"
+        );
+        Ok(())
+    };
+    pending(&["default", "photos"])?;
+    cli.ok(&["auth", "logout", "--profile", "photos"])?;
+    pending(&["default"])?;
+    let refused = cli.run(&["auth", "login", "--provider", "dropbox", "--json"])?;
+    ensure!(
+        !refused.success()
+            && refused.stderr.is_empty()
+            && refused
+                .stdout
+                .contains(constants::auth::REFUSAL_INVALID_REQUEST),
+        "a refused login --json gives its code on stdout alone: {refused:?}"
+    );
+
+    // The start finds the sign-in. `--auto-launch off` in every call: a
+    // sandbox never registers a service with the host.
+    let local = home.local.to_string_lossy().into_owned();
+    let init = |args: &[&str]| -> Result<serde_json::Value, Failure> {
+        let mut all = vec!["init", "--local", &local, "--auto-launch", "off", "--json"];
+        all.extend(args);
+        let said = cli.run(&all)?;
+        serde_json::from_str(&said.stdout).map_err(|error| {
+            Failure::new(format!(
+                "vapor init --json did not print JSON ({error}): {}",
+                said.combined()
+            ))
+        })
+    };
+    let started = init(&["--provider", "gdrive", "--cloud", "/Vapor"])?;
+    ensure!(
+        started["steps"][0]["state"] == "done"
+            && started["steps"][1] == serde_json::json!({"step": "sign-in", "state": "done"}),
+        "init takes the sign-in that was made before it: {started}"
+    );
+    let status = cli.json(&["auth", "status", "--json"])?;
+    ensure!(
+        status["profiles"][0]["state"] == "signed-in" && status["pending"] == serde_json::json!([]),
+        "the sign-in belongs to the profile now: {status}"
+    );
+    cli.ok(&["profiles", "remove", "default", "--yes"])?;
+    pending(&[])?;
+
+    // A one-way mode syncs nothing until its question has an answer.
+    // The start gives the question, so an app can ask it at once.
+    write_file(&home.local.join("kept.txt"), "from this device\n")?;
+    write_file(&home.cloud.join("extra.txt"), "only in the cloud\n")?;
+    // The daemon runs, takes the new profile in the same moment, and
+    // asks too.
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, false)?;
+    cli.wait_run_state(
+        constants::run_state::UNCONFIGURED,
+        crate::scenario::STARTUP_TIMEOUT,
+    )?;
+    let cloud = home.cloud.to_string_lossy().into_owned();
+    let started = init(&["--cloud", &cloud, "--mode", "push-only"])?;
+    let question = &started["question"];
+    ensure!(
+        started["initialized"] == false
+            && started["steps"][0]["state"] == "waits"
+            && question["kind"] == constants::decision::KIND_ONE_WAY_MODE,
+        "init must give the question of the one-way mode: {started}"
+    );
+    cli.wait_run_state(
+        constants::run_state::ERROR,
+        crate::scenario::STARTUP_TIMEOUT,
+    )?;
+    let asked = cli.json(&["decisions", "list", "--all", "--json"])?;
+    ensure!(
+        asked["decisions"] == serde_json::json!([question]),
+        "init and the daemon must ask one question with one mark: {asked} next to {started}"
+    );
+    ensure!(
+        home.cloud.join("extra.txt").exists() && !home.cloud.join("kept.txt").exists(),
+        "a one-way profile synced before its question had an answer"
+    );
+    cli.ok(&[
+        "decisions",
+        "resolve",
+        &question["id"].to_string(),
+        "--profile",
+        question["profileId"].as_str().unwrap_or_default(),
+        "--choose",
+        constants::decision::OPTION_ENABLE,
+        "--mark",
+        question["mark"].as_str().unwrap_or_default(),
+    ])?;
+    cli.wait_run_state(constants::run_state::RUNNING, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.cloud.join("extra.txt"), CONVERGE_TIMEOUT)
+}
+
+/// A sign-in that no account gave. It ended long ago.
+const INVENTED_SIGN_IN: &str =
+    "{\"accessToken\":\"ya29.test\",\"refreshToken\":\"1//test\",\"expiresAtMs\":1}\n";
 
 fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();

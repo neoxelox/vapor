@@ -76,7 +76,7 @@ fn millis(time: SystemTime) -> u64 {
 /// `trashes` says what each side of the profile keeps now: what an
 /// option loses follows the settings of this moment, not those of the
 /// moment when the daemon asked.
-fn to_json(profile_id: &str, trashes: Trashes, record: DecisionRecord) -> DecisionJson {
+pub(super) fn to_json(profile_id: &str, trashes: Trashes, record: DecisionRecord) -> DecisionJson {
     DecisionJson {
         profile_id: profile_id.to_string(),
         id: record.id,
@@ -198,8 +198,28 @@ pub fn resolve_decision(
 ) -> Result<DecisionJson, Refusal> {
     let profile_id = pick_profile(&load.config, id, profile)?;
     let mut db = open_profile_db(&profile_id).map_err(failed)?;
-    let trashes = Trashes::of_profile(load, &profile_id);
-    let now = SystemTime::now();
+    resolve_in(
+        &mut db,
+        load,
+        &profile_id,
+        id,
+        choice,
+        mark,
+        SystemTime::now(),
+    )
+}
+
+/// [`resolve_decision`] in the state database of the profile.
+pub(super) fn resolve_in(
+    db: &mut DurableStateDb,
+    load: &VaporConfigLoadResult,
+    profile_id: &str,
+    id: i64,
+    choice: &str,
+    mark: Option<&str>,
+    now: SystemTime,
+) -> Result<DecisionJson, Refusal> {
+    let trashes = Trashes::of_profile(load, profile_id);
     let current = db.decision(id).map_err(refused)?.ok_or_else(|| Refusal {
         code: codes::REFUSAL_QUESTION_CLOSED,
         message: format!("no decision {id} in profile {profile_id}"),
@@ -209,13 +229,13 @@ pub fn resolve_decision(
             return Err(refused(StateDbError::QuestionChanged(id)));
         }
         if current.options.is_empty() {
-            let shown = to_json(&profile_id, trashes, current);
+            let shown = to_json(profile_id, trashes, current);
             return Err(failed(no_answer_lines(&shown).join("\n")));
         }
     }
     let choice = option_named(&current.options, choice).map_err(failed)?;
     let record = if current.kind == codes::KIND_CONFLICT && current.is_open() {
-        resolve_conflict(&load.config, &profile_id, &mut db, &current, choice, now)?;
+        resolve_conflict(&load.config, profile_id, db, &current, choice, now)?;
         db.decision(id)
             .map_err(refused)?
             .ok_or_else(|| failed(format!("decision {id} vanished")))?
@@ -225,7 +245,7 @@ pub fn resolve_decision(
         db.answer_question(&current, choice, accepted, now)
             .map_err(refused)?
     };
-    Ok(to_json(&profile_id, trashes, record))
+    Ok(to_json(profile_id, trashes, record))
 }
 
 fn failed(message: String) -> Refusal {
@@ -235,7 +255,7 @@ fn failed(message: String) -> Refusal {
     }
 }
 
-fn refused(error: StateDbError) -> Refusal {
+pub(super) fn refused(error: StateDbError) -> Refusal {
     Refusal {
         code: match error {
             StateDbError::QuestionClosed(_) => codes::REFUSAL_QUESTION_CLOSED,
