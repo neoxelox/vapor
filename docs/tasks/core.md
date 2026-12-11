@@ -142,6 +142,16 @@ a task costs a user.
         on the Linux CI job, as the macOS test does, and
         `docs/architecture/platform-abstractions.md` no longer says
         "with no interface speed".
+- [ ] P-73 `AppInstall` on Linux and on Windows
+      (`core/platform/src/app_install`), so `vapor uninstall` removes a
+      whole install there. Both answer `unsupported` today, because
+      Vapor has no package on either, and the command removes one
+      runtime directory that is not the default one. It is work of the
+      packages (C7-10, C6-11), and it opens with a question: those
+      systems remove a package with a tool of their own (`apt`, `dnf`,
+      Installed apps), which leaves the jobs, the sign-ins, and
+      `~/.vapor` of each account. Done when the native one keeps the
+      contract of the trait on each system that ships a package.
 
 ### Windows (deferred, optional)
 

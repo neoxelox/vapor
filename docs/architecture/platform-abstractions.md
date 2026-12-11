@@ -151,9 +151,9 @@ gets it: launchd by its boot-out and boot-in, systemd by `restart`. The
 unit doubles every `%` (and every `$` of the command line), so systemd
 reads a value as it was written and never as a specifier.
 
-The contract body, `core/platform/src/service/contract.rs`, is the one
-of this crate outside `cfg(test)`. The tests of the crate run it
-against the fake, and the Tier VM program `vapor-service-contract`
+The contract body, `core/platform/src/service/contract.rs`, is outside
+`cfg(test)`, as the one of `AppInstall` is. The tests of the crate run
+it against the fake, and the Tier VM program `vapor-service-contract`
 runs it against the native installer and the real launchd of a guest
 (scenario `V28`): the native installer registers real jobs, which no
 test may do on a contributor's Mac. So the module is public and always
@@ -458,6 +458,40 @@ that is part of the volume, the volume of a file the same as the one
 of its folder, and no reading for a missing path. Tier E2E proves the
 native one against a real disk image.
 
+### `AppInstall`
+
+What the install package of Vapor puts on a device outside the runtime
+directory, for `vapor uninstall`. The command decides what goes and in
+which order (`core/cli/src/commands/uninstall.rs`); the trait knows
+where the things are and how the OS removes them.
+
+| OS | Mechanism |
+|---|---|
+| macOS | `/Applications/Vapor.app`, the link `/usr/local/bin/vapor`, the record `sh.arn.vapor.pkg` (`pkgutil`), the preferences `sh.arn.vapor` (`defaults`) |
+| Linux, Windows | `Unsupported`: Vapor has no package there yet |
+
+- `look` reads what is there, and whether the app runs: for this
+  account, for another one, or as the program that started this
+  process. A link of another program at the place of the command is
+  not Vapor's.
+- `end_app` ends the app of this account, never the one that started
+  the process.
+- `authorize` asks for administrator rights, in the terminal or in a
+  dialog, and changes nothing. It returns one `AuthorizedRemoval`,
+  which removes the record, the link, and the app. A value that is
+  dropped, or whose process dies, removes nothing. So the password
+  comes before the first change, and one time. How the helper runs, and
+  why the dialog uses a deprecated function:
+  `docs/operations/macos/distribution-trust-chain.md` ("Removal").
+
+As with `ServiceInstaller`, `for_current_user` answers `NotReached`
+when `HOME` is not the home of the account, so a sandbox never reaches
+the app of the real install. The contract body
+(`core/platform/src/app_install/contract.rs`) runs against the fake in
+the tests of the crate, and against the native one in a Tier VM guest
+(scenario `V97`), because the native one removes the app of the Mac
+that it runs on.
+
 ## Parity matrix
 
 Every trait must deliver the same contract on an OS before that OS
@@ -476,6 +510,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 | `ProxySettings` | shipped (System Configuration, scripts in CFNetwork) | none to read; the environment carries it | reports none |
 | `MountTable` | shipped (`getfsstat`) | shipped (`/proc/self/mountinfo`) | reports none |
 | `VolumeSpace` | shipped (`statfs`) | shipped (`statvfs`) | stub |
+| `AppInstall` | shipped (`.pkg` install) | refuses: no package yet | refuses: no package yet |
 
 macOS is the one shipping OS today. Linux has its native
 implementations and no app or release lane yet. The stubs compile, so

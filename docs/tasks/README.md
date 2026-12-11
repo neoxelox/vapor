@@ -149,7 +149,7 @@ still hold their installers.
 - `macos.md` M5-1, M5-3, and M5-5: signed + notarized end-to-end
   verification of the app and the installer on a clean macOS host every
   release cycle, LaunchAgent/login-item stability across upgrades
-  (N-1 → N), and what a removal leaves behind.
+  (N-1 → N), and the removal from Settings.
 
 ### Wave 11: Headless and server use
 

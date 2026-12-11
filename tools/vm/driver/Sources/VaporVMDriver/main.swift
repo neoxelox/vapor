@@ -15,6 +15,7 @@
 //   vapor-vm-driver click <app> <selector> [--within <selector>] [--hold <ms>]
 //                         [--until <selector>]
 //   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
+//   vapor-vm-driver type <text>
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
 //   vapor-vm-driver allow-screen-capture
@@ -412,6 +413,31 @@ case "click":
   node["pressMs"] = pressed
   node["clicked"] = [Int(point.x), Int(point.y)]
   printJSON(node)
+
+case "type":
+  // Goes to the control that has the focus, of any app: the password
+  // field of a dialog of macOS is in no app that a test starts. The
+  // codes are the ones of a US keyboard, which is the one of a guest.
+  let codes: [Character: CGKeyCode] = [
+    "a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3, "g": 5, "h": 4, "i": 34, "j": 38, "k": 40,
+    "l": 37, "m": 46, "n": 45, "o": 31, "p": 35, "q": 12, "r": 15, "s": 1, "t": 17, "u": 32,
+    "v": 9, "w": 13, "x": 7, "y": 16, "z": 6,
+  ]
+  guard let typed = rest.first, !typed.isEmpty, typed.allSatisfy({ codes[$0] != nil }) else {
+    fail(.usage, "type expects a text of lowercase letters")
+  }
+  for character in typed {
+    for down in [true, false] {
+      guard let code = codes[character],
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+      else {
+        fail(.actionFailed, "could not make the key events")
+      }
+      event.post(tap: .cghidEventTap)
+      usleep(20_000)
+    }
+  }
+  printJSON(["typed": typed.count])
 
 case "notifications":
   printJSON(
