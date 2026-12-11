@@ -170,6 +170,7 @@ in its pull request and in the documents under `docs/`.
 - A coordinated build keeps each stage short: a pull request opens when the local checks pass, the long runs go next to CI and the review, nothing runs again after a rebase with no conflict, and a pull request gets one reviewer. Every push names its branch.
 - The contributor rules forbid an agent to change a setting of the contributor's machine, and a Gemini Neon reviewer runs at the thinking level `high`. A coordinated pull request adds its changelog line after a line that the coordinator gives.
 - The JSON library `serde_json` is 1.0.157, so the dependency check passes again. Its two new advisories (RUSTSEC-2026-0649, and a stack overflow on a crafted document) need its `raw_value` feature, which Vapor does not build.
+- A Google Drive soak reports the quota units and rate-limited answers of each minute, and fails when its own driver uses over a quarter of Google's limit for one user. The release gate holds the Google Drive cases of the latency suite to budgets measured on the maintainer's Mac.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

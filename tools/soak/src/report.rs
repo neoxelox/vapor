@@ -47,6 +47,10 @@ pub struct PhaseRecord {
     /// On Google Drive, the requests that the phase sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_requests: Option<PhaseRequests>,
+    /// On Google Drive, the quota units and the rate-limited answers of
+    /// each minute of the phase.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drive_minutes: Vec<crate::request_minutes::RequestMinute>,
 }
 
 /// The requests of one phase on Google Drive.

@@ -32,6 +32,7 @@ use crate::report::{
     Attempts, DriveRecord, FaultRecord, NetworkCutRecord, PhaseRecord, PhaseRequests, Report,
     RunState, SloChecks, Status, StormRecord, StormSummary, unix_now, write_text,
 };
+use crate::request_minutes::{self, Read, RequestMinute, RequestMinutes};
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
 use crate::workload::{
@@ -260,6 +261,13 @@ pub struct Driver {
     /// Each cut of the route; the last one is in effect while it has no
     /// end.
     cuts: Vec<Cut>,
+    /// On Google Drive, the requests of the phase minute by minute.
+    request_minutes: RequestMinutes,
+    /// When the last read of the requests ran, in Unix milliseconds.
+    request_read_ms: u64,
+    /// The daemon is stopped by a signal: a read of its status would
+    /// wait for the timeout of the command.
+    daemon_frozen: bool,
 }
 
 /// How the daemon's run reason starts while uploads wait for room in
@@ -456,6 +464,9 @@ impl Driver {
             busy_pauses: 0,
             proxy,
             cuts: Vec::new(),
+            request_minutes: RequestMinutes::default(),
+            request_read_ms: 0,
+            daemon_frozen: false,
         };
         driver.start_daemon()?;
         driver.state = RunState::Running;
@@ -663,6 +674,11 @@ impl Driver {
                 self.health.sample(pid, with_files);
             }
             self.last_health_sample = Instant::now();
+        }
+        if self.request_minutes.due(Instant::now())
+            && let Some(read) = self.request_read()?
+        {
+            self.request_minutes.read(read);
         }
         let path = self.status_path.clone();
         let status = self.status();
@@ -1065,6 +1081,9 @@ impl Driver {
         let ops = self.ops_for(kind);
         let ops_done_before = self.ops_done;
         let requests_before = self.requests_so_far()?;
+        if let Some(read) = self.request_read()? {
+            self.request_minutes.begin_phase(read);
+        }
         match kind {
             PhaseKind::Seed => {
                 let seeding = self.cfg.load.seeding();
@@ -1196,6 +1215,12 @@ impl Driver {
             }
         }
         violations.extend(self.judge_cuts()?);
+        let drive_minutes = match self.request_read()? {
+            Some(read) => self.request_minutes.end_phase(read),
+            None => Vec::new(),
+        };
+        violations.extend(request_minutes::violations(&drive_minutes));
+        self.note_busiest_minutes(&drive_minutes);
 
         for entry in &came_back {
             self.log_event(serde_json::json!({
@@ -1243,6 +1268,7 @@ impl Driver {
             seconds,
             converge_seconds,
             drive_requests,
+            drive_minutes,
             violations: violations.clone(),
             came_back,
             faults: faults_this_phase,
@@ -1516,6 +1542,37 @@ impl Driver {
         };
         let (daemon, _) = crate::drive::daemon_requests(&self.home.daemon_log())?;
         Ok(Some((drive.requests(), daemon)))
+    }
+
+    /// On Google Drive, a read of the requests of the daemon, by kind,
+    /// from its status, and of the driver.
+    fn request_read(&mut self) -> Result<Option<Read>, Failure> {
+        if self.drive.is_none() {
+            return Ok(None);
+        }
+        let daemon = match self.daemon_pid() {
+            Some(pid) if !self.daemon_frozen => match self.cli.status() {
+                Some(status) => Some((pid, request_minutes::daemon_counts(&status)?)),
+                None => None,
+            },
+            _ => None,
+        };
+        let previous_ms = std::mem::replace(&mut self.request_read_ms, unix_ms());
+        let network_cut = self
+            .cuts
+            .iter()
+            .any(|cut| cut.ended_ms.is_none_or(|ended| ended >= previous_ms));
+        let driver = self
+            .drive
+            .as_ref()
+            .map(DriveCloud::request_counts)
+            .unwrap_or_default();
+        Ok(Some(Read {
+            at: Instant::now(),
+            daemon,
+            driver,
+            network_cut,
+        }))
     }
 
     /// Removes every file under `roots` that holds a secret of the
@@ -2175,6 +2232,7 @@ impl Driver {
                 if let Some(daemon) = self.daemon.as_mut() {
                     daemon.signal(Signal::Stop)?;
                 }
+                self.daemon_frozen = true;
                 self.note(format!("freeze: SIGSTOP for {seconds}s"));
                 let until = Instant::now() + Duration::from_secs(seconds);
                 while Instant::now() < until {
@@ -2184,6 +2242,7 @@ impl Driver {
                 if let Some(daemon) = self.daemon.as_mut() {
                     daemon.signal(Signal::Cont)?;
                 }
+                self.daemon_frozen = false;
                 self.record_fault_event("freeze", format!("{seconds}s"));
                 faults.push("freeze".to_string());
             }
@@ -2334,6 +2393,36 @@ impl Driver {
         let left = self.cfg.duration.saturating_sub(self.started.elapsed());
         let last_judged = self.cuts.last().map(|cut| cut.record.recovered.is_some());
         a_cut_fires(kind, left, last_judged, || self.rng.chance(35))
+    }
+
+    /// On Google Drive, names the busiest minute of the daemon and of the
+    /// driver in the phase.
+    fn note_busiest_minutes(&mut self, minutes: &[RequestMinute]) {
+        let (Some(daemon), Some(driver)) = (
+            request_minutes::busiest(minutes, |minute| &minute.daemon),
+            request_minutes::busiest(minutes, |minute| &minute.driver),
+        ) else {
+            return;
+        };
+        let mut daemon_notes = String::new();
+        if daemon.daemon_lower_bound {
+            daemon_notes.push_str(", a lower bound");
+        }
+        if daemon.network_cut {
+            daemon_notes.push_str(", the route was cut");
+        }
+        self.note(format!(
+            "Google Drive, the busiest minute: the daemon {} quota units and {} rate-limited \
+             answers (minute {}{daemon_notes}), the driver {} units and {} rate-limited answers \
+             (minute {}; its limit is {} units)",
+            daemon.daemon.units,
+            daemon.daemon.rate_limited,
+            daemon.minute,
+            driver.driver.units,
+            driver.driver.rate_limited,
+            driver.minute,
+            request_minutes::DRIVER_UNITS_PER_MINUTE,
+        ));
     }
 
     /// Reads the attempts of the daemon around each cut whose time has

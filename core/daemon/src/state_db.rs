@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use vapor_shared::{constants, logging::sanitize_diagnostic_text, runtime_paths};
@@ -4322,14 +4322,11 @@ fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError>
     // (the daemon and a command at a first start) both read it first.
     // SQLite refuses the second one at once instead of waiting, since it
     // waits on a lock that the first one can never get. It tries again.
-    let mut tries = 0;
-    while let Err(error) = connection.execute_batch("PRAGMA journal_mode = WAL;") {
-        let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
-        if !busy || !wait_for_the_lock(tries) {
-            return Err(error.into());
-        }
-        tries += 1;
-    }
+    ask_until_not_busy(
+        || connection.execute_batch("PRAGMA journal_mode = WAL;"),
+        Instant::now,
+        || std::thread::sleep(LOCK_PAUSE),
+    )?;
     // `synchronous = NORMAL` is the documented durability point for WAL
     // mode: the database can never corrupt, and at most the final
     // transaction(s) before an OS crash / power loss are rolled back.
@@ -4343,23 +4340,72 @@ fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError>
     Ok(())
 }
 
-/// How many times a connection asks again for a lock that another
-/// connection holds, one millisecond apart: about five seconds.
-const LOCK_TRIES: i32 = 5_000;
+/// How long a connection asks again for a lock that another connection
+/// holds. A deadline, not a count of tries: a sleep of one millisecond
+/// lasts up to about 16 ms on Windows.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The pause between two tries for a lock.
+const LOCK_PAUSE: Duration = Duration::from_millis(1);
+
+thread_local! {
+    /// When the wait for a lock on this thread began. SQLite calls the
+    /// busy handler on the thread that runs the statement, with a count
+    /// of tries that starts at 0 for each wait.
+    static LOCK_WAIT_BEGAN: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// The wait for a lock that another connection holds. SQLite's own
 /// wait grows to a tenth of a second between two tries. A daemon in a
 /// burst holds the write lock for the length of each tick and frees it
-/// for an instant between two ticks, so a command that asked ten times
-/// a second waited up to three seconds for its turn (measured, with a
-/// burst of 12 000 files). At one try each millisecond the longest
-/// wait was a third of a second.
+/// for an instant between two ticks, so a command that asks ten times
+/// a second waits up to three seconds for its turn (measured with a
+/// burst of 12 000 files). At one try each millisecond, the longest
+/// wait is a third of a second.
 fn wait_for_the_lock(tries: i32) -> bool {
-    if tries >= LOCK_TRIES {
+    if !lock_wait_goes_on(tries, Instant::now()) {
         return false;
     }
-    std::thread::sleep(Duration::from_millis(1));
+    std::thread::sleep(LOCK_PAUSE);
     true
+}
+
+/// Runs a statement that SQLite can refuse as busy at once, again and
+/// again, until it is not busy or [`LOCK_WAIT`] has passed. The start is
+/// the one of this loop: a try can wait in the busy handler too, and
+/// each such wait has a start of its own.
+fn ask_until_not_busy(
+    mut statement: impl FnMut() -> rusqlite::Result<()>,
+    now: impl Fn() -> Instant,
+    pause: impl Fn(),
+) -> rusqlite::Result<()> {
+    let start = now();
+    loop {
+        match statement() {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && now().saturating_duration_since(start) < LOCK_WAIT =>
+            {
+                pause();
+            }
+            ended => return ended,
+        }
+    }
+}
+
+/// Whether the wait for a lock goes on at `now`. Try 0 starts a wait.
+fn lock_wait_goes_on(tries: i32, now: Instant) -> bool {
+    LOCK_WAIT_BEGAN.with(|began| {
+        let start = match began.get() {
+            Some(start) if tries > 0 => start,
+            _ => {
+                began.set(Some(now));
+                now
+            }
+        };
+        now.saturating_duration_since(start) < LOCK_WAIT
+    })
 }
 
 fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
@@ -6849,6 +6895,64 @@ mod tests {
             .expect("writer thread")
             .expect("the write waited for the lock and landed");
         assert_eq!(daemon.pending_depth().expect("count"), 1);
+    }
+
+    #[test]
+    fn the_wait_for_a_lock_ends_at_its_deadline_whatever_the_count_of_tries() {
+        use crate::clock::{Clock, ManualClock};
+        let clock = ManualClock::at_now();
+        assert!(lock_wait_goes_on(0, clock.now()));
+        // Each try of a slow host sleeps longer than it asked: the
+        // count of tries says nothing of the time.
+        clock.advance(LOCK_WAIT - Duration::from_millis(1));
+        assert!(lock_wait_goes_on(100_000, clock.now()));
+        clock.advance(Duration::from_millis(1));
+        assert!(!lock_wait_goes_on(100_001, clock.now()));
+        // The next wait has a deadline of its own.
+        assert!(lock_wait_goes_on(0, clock.now()));
+        clock.advance(LOCK_WAIT - Duration::from_millis(1));
+        assert!(lock_wait_goes_on(1, clock.now()));
+    }
+
+    #[test]
+    fn the_tries_of_a_busy_statement_end_at_their_own_deadline() {
+        use crate::clock::{Clock, ManualClock};
+        let busy = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )
+        };
+        let clock = ManualClock::at_now();
+        let tries = std::cell::Cell::new(0);
+        let ended = ask_until_not_busy(
+            || {
+                tries.set(tries.get() + 1);
+                assert!(tries.get() < 100, "the tries go on past the deadline");
+                // Each try waits in the busy handler first, which starts
+                // a wait of its own.
+                assert!(lock_wait_goes_on(0, clock.now()));
+                Err(busy())
+            },
+            || clock.now(),
+            || clock.advance(LOCK_WAIT / 5),
+        );
+        assert_eq!(
+            ended.expect_err("still busy").sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(tries.get(), 6, "at 0, 1, 2, 3, 4, and 5 seconds");
+        // A statement that is free again ends the tries with its answer.
+        tries.set(0);
+        ask_until_not_busy(
+            || {
+                tries.set(tries.get() + 1);
+                if tries.get() < 3 { Err(busy()) } else { Ok(()) }
+            },
+            || clock.now(),
+            || clock.advance(LOCK_PAUSE),
+        )
+        .expect("free at the third try");
     }
 
     #[test]

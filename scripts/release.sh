@@ -61,11 +61,11 @@ step "soak --provider gdrive (30 minutes)"
   --mode two-way --load steady --throttle walk --no-skip \
   --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut
 
-# What a user waits for with a cloud folder in Google Drive. The figures
-# gate nothing until three rounds have given them budgets; a case that
-# fails fails the gate.
+# What a user waits for with a cloud folder in Google Drive, gated by
+# the budgets that rounds on the maintainer's Mac measured. A figure
+# over its budget names the rate-limited answers of its run.
 step "perf --provider gdrive (the Google Drive cases)"
-"$ROOT_DIR/scripts/perf.sh" --provider gdrive --no-skip
+"$ROOT_DIR/scripts/perf.sh" --provider gdrive --budgets maintainer-mac-gdrive --no-skip
 
 step "vm (Tier VM)"
 "$ROOT_DIR/scripts/vm.sh"

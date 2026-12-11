@@ -29,7 +29,7 @@ pub mod tags;
 
 pub use bandwidth::BandwidthShaper;
 pub use paths::{RemotePath, RemotePathError};
-pub use requests::{RequestCount, RequestKind};
+pub use requests::{RequestCount, RequestCounter, RequestKind};
 
 /// Typed provider failure carrying the provider-neutral taxonomy from
 /// `core/shared`. The engine maps `kind.retry_classification`

@@ -422,18 +422,15 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
-- [ ] TR-8 The rest of the Google Drive leg of the soak and of the
-      perf gate. First, the cost of a Drive soak: for each minute of a
-      phase, the report gives the quota units and the rate-limited
-      answers of the daemon (from its request counts by kind in
-      `vapor status --json`) and of the driver. A minute in which the
-      driver alone uses more than a quarter of the limit of Google for
-      each user is a violation; the daemon has no cap. Second, budgets
-      for the Drive cases of the latency suite: three rounds on the
-      maintainer's Mac with no other build or test on it, adopted as
-      the class `maintainer-mac-gdrive`, which `release.sh` passes to
-      the Drive leg. A red figure of that class names the rate-limited
-      answers of its run.
+- [ ] TR-8 Adopt the Drive budgets from three rounds on the daemon of
+      the release. The budgets of the class `maintainer-mac-gdrive`
+      came from a daemon before small files moved through Google Drive
+      with fewer requests and before a rename in Google Drive came down
+      as one rename, so they hold figures but not those of the release.
+      The three rounds run again on `main` once the core and CLI work
+      before the release is merged, on the maintainer's Mac with no
+      other build or test on it, and `vapor-soak perf-adopt` replaces
+      the class with them.
 - [ ] TR-10 The rest of the Linux soak: a `tmpfs`-backed cloud volume
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for

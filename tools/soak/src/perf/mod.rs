@@ -87,6 +87,20 @@ pub struct Round {
     pub load_at_start: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_at_end: Option<[f64; 3]>,
+    /// On Google Drive, the requests of the round that Drive refused
+    /// for its rate limit or its quota. A rate limit makes a figure of
+    /// Drive slower with no slower build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_rate_limited: Option<RateLimited>,
+}
+
+/// Requests that Google Drive refused for its rate limit or its quota.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RateLimited {
+    /// Of the daemons under test.
+    pub daemon: u64,
+    /// Of the harness: the other device and its looks at the folder.
+    pub harness: u64,
 }
 
 /// A sample this many times worse than the median of its case gets a
@@ -526,6 +540,9 @@ fn run_group(
             Group::Adapter | Group::SoakCell | Group::Host => Ok(()),
         };
         let finished = bench.finish().map(|host| controls.merge(host));
+        if let Some(counts) = bench.rate_limited() {
+            round.drive_rate_limited = Some(counts);
+        }
         // A folder in Google Drive stays with a sandbox that stays.
         let ended = bench.end_drive(keep || outcome.is_err() || finished.is_err());
         outcome.and(finished).and(ended)
@@ -757,6 +774,26 @@ fn print_rounds(report: &PerfReport, file: &BudgetFile) {
     }
 }
 
+/// For a figure of Google Drive over its budget, the requests of the run
+/// that Drive refused for its rate limit: such answers make the figure
+/// slower with no slower build.
+fn rate_limits_of_a_red_drive_figure(report: &PerfReport) -> Option<String> {
+    let red = report
+        .over_budget
+        .iter()
+        .any(|id| spec(id).is_some_and(|spec| spec.group == Group::DriveChanges));
+    let counts = report.rounds.first()?.drive_rate_limited?;
+    red.then(|| {
+        format!(
+            "Google Drive refused {} requests of this run for its rate limit: {} of the daemon, \
+             {} of the harness",
+            counts.daemon + counts.harness,
+            counts.daemon,
+            counts.harness
+        )
+    })
+}
+
 fn print_verdict(report: &PerfReport, file: &BudgetFile, limits: &BTreeMap<&'static str, Limit>) {
     let named = |ids: &[String]| -> String {
         let round = report.rounds.first();
@@ -813,6 +850,9 @@ fn print_verdict(report: &PerfReport, file: &BudgetFile, limits: &BTreeMap<&'sta
                 .collect::<Vec<_>>()
                 .join("; ")
         ),
+    }
+    if let Some(line) = rate_limits_of_a_red_drive_figure(report) {
+        println!("[perf] {line}");
     }
     if report.verdict == Verdict::Pass || report.verdict == Verdict::SlowBuild {
         let unbudgeted: Vec<&str> = report
@@ -897,6 +937,24 @@ mod tests {
         let mut report = report_with(figures, budgets);
         judge(&mut report, &limits());
         report
+    }
+
+    #[test]
+    fn only_a_red_figure_of_google_drive_names_the_rate_limits_of_its_run() {
+        let mut report = report_with(&[("drive-edit-up", 9.0), ("new-file-up", 9.0)], None);
+        report.rounds[0].drive_rate_limited = Some(RateLimited {
+            daemon: 4,
+            harness: 1,
+        });
+        report.over_budget = vec!["new-file-up".to_string()];
+        assert_eq!(rate_limits_of_a_red_drive_figure(&report), None);
+
+        report.over_budget.push("drive-edit-up".to_string());
+        let line = rate_limits_of_a_red_drive_figure(&report).expect("a line");
+        assert!(
+            line.contains("refused 5 requests") && line.contains("4 of the daemon"),
+            "{line}"
+        );
     }
 
     #[test]

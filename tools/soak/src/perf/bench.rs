@@ -27,6 +27,7 @@ use vapor_shared::constants;
 use crate::Failure;
 use crate::drive::DriveCloud;
 use crate::health::{ProcessUsage, process_usage};
+use crate::perf::RateLimited;
 use crate::reaper::Reaped;
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
@@ -174,6 +175,10 @@ pub struct Bench {
     /// has one, and the store of the sandbox that holds the sign-in.
     pub drive: Option<DriveCloud>,
     secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
+    /// On Google Drive, the requests of the daemons of this bench that
+    /// Drive refused for its rate limit or its quota, read before each
+    /// daemon stopped: a new daemon counts from zero.
+    daemon_rate_limited: u64,
 }
 
 /// Where the cloud root of a bench is in the Google Drive test account.
@@ -298,6 +303,7 @@ impl Bench {
             host: HostControls::default(),
             drive,
             secrets,
+            daemon_rate_limited: 0,
         })
     }
 
@@ -409,6 +415,7 @@ impl Bench {
     }
 
     pub fn stop(&mut self) -> Result<(), Failure> {
+        self.read_rate_limited();
         if let Some(mut daemon) = self.daemon.take() {
             daemon.terminate(SHUTDOWN_GRACE)?;
         }
@@ -416,10 +423,43 @@ impl Bench {
     }
 
     pub fn kill(&mut self) -> Result<(), Failure> {
+        self.read_rate_limited();
         if let Some(mut daemon) = self.daemon.take() {
             daemon.kill()?;
         }
         Ok(())
+    }
+
+    /// On Google Drive, adds the rate-limited answers of the daemon that
+    /// runs, from its status, before it stops. It reads nothing while a
+    /// case holds `drive`: a case that restarts the daemon must read the
+    /// count before the restart.
+    fn read_rate_limited(&mut self) {
+        if self.drive.is_none() || self.pid().is_none() {
+            return;
+        }
+        if let Some(status) = self.cli.status() {
+            self.daemon_rate_limited += status
+                .profiles
+                .iter()
+                .flat_map(|profile| &profile.requests)
+                .map(|count| count.rate_limited)
+                .sum::<u64>();
+        }
+    }
+
+    /// On Google Drive, the rate-limited answers of the daemons of this
+    /// bench and of the harness so far.
+    pub fn rate_limited(&self) -> Option<RateLimited> {
+        let drive = self.drive.as_ref()?;
+        Some(RateLimited {
+            daemon: self.daemon_rate_limited,
+            harness: drive
+                .request_counts()
+                .iter()
+                .map(|count| count.rate_limited)
+                .sum(),
+        })
     }
 
     pub fn pid(&mut self) -> Option<u32> {
