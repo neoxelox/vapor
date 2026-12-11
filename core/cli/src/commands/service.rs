@@ -308,6 +308,25 @@ pub fn dispatch(
     }
 }
 
+/// What a command that leaves the start to the supervisor adds while
+/// auto-launch is off: the supervisor starts nothing then.
+pub fn start_that_does_not_follow(
+    outcome: &ServiceCommandOutcome,
+    manager: &DaemonLifecycleManager,
+) -> Option<&'static str> {
+    let left_to_the_supervisor = match outcome {
+        ServiceCommandOutcome::Acknowledged => true,
+        ServiceCommandOutcome::Action(DaemonLifecycleActionResult::RelaunchDeferred(delay)) => {
+            *delay != Duration::MAX
+        }
+        _ => false,
+    };
+    (left_to_the_supervisor && manager.auto_launch_is_off()).then_some(
+        "autoLaunch is false, so the supervisor does not start the daemon; \
+         `vapor config set autoLaunch true` does",
+    )
+}
+
 fn seconds(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 10.0).round() / 10.0
 }
@@ -3167,6 +3186,60 @@ mod tests {
             .expect("acknowledge"),
             ServiceCommandOutcome::Acknowledged
         );
+    }
+
+    #[test]
+    fn a_start_left_to_the_supervisor_says_that_it_does_not_follow_while_the_key_is_off() {
+        let notes = |key| {
+            let doors = doors(Some(key));
+            let manager = &doors.service.manager;
+            let deferred = |delay| {
+                ServiceCommandOutcome::Action(DaemonLifecycleActionResult::RelaunchDeferred(delay))
+            };
+            [
+                ServiceCommandOutcome::Acknowledged,
+                deferred(Duration::from_secs(2)),
+                // In the pause the answer names the acknowledgement.
+                deferred(Duration::MAX),
+                ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Started),
+            ]
+            .map(|outcome| start_that_does_not_follow(&outcome, manager))
+        };
+        assert_eq!(notes(true), [None; 4]);
+        let off = notes(false);
+        assert_eq!(off.map(|note| note.is_some()), [true, true, false, false]);
+        let words = off[0].expect("a note");
+        assert!(
+            words.contains("autoLaunch is false")
+                && words.contains("`vapor config set autoLaunch true`"),
+            "{words}"
+        );
+    }
+
+    /// The key edited by hand, with both jobs registered.
+    #[test]
+    fn the_status_names_a_key_that_is_off_over_registered_jobs() {
+        let doors = doors(Some(false));
+        for job in [&doors.daemon, &doors.supervisor] {
+            job.install_and_enable().expect("install");
+        }
+        let Ok(jobs) = &doors.service.jobs else {
+            unreachable!()
+        };
+        let mut outcome = dispatch(
+            ServiceCommand::Status,
+            &doors.service.manager,
+            jobs.daemon.as_ref(),
+            Instant::now(),
+        )
+        .expect("status");
+        let ServiceCommandOutcome::Status(report) = &mut outcome else {
+            panic!("a status");
+        };
+        complete_status(report, jobs).expect("complete");
+        assert_eq!(render_json(&outcome)["autoLaunchAgrees"], false);
+        let text = render_text(&outcome);
+        assert!(text.contains(disagreement(false)), "{text}");
     }
 
     // --- JSON contract (the macOS app shim parses these shapes) ---

@@ -88,9 +88,10 @@
   invokes `vapor service acknowledge` and then `vapor service
   bootstrap`, the start that the pause held back. The supervisor would
   do that start as well, at its next check, and the user waits for it
-  now. The pause outlives Quit Vapor: an app that starts again shows
-  it. Pause and crash counters are reported by `vapor service status
-  [--json]`. See `docs/operations/macos/launchagent-policy.md` for the
+  now. With `autoLaunch` off neither of them starts anything: the pause
+  ends, and the state is Stopped. The pause outlives Quit Vapor: an app
+  that starts again shows it. Pause and crash counters are reported by
+  `vapor service status [--json]`. See `docs/operations/macos/launchagent-policy.md` for the
   full backoff schedule, plist policy, and validation scenarios.
 
 ## The profile that the window shows

@@ -288,6 +288,12 @@ impl DaemonLifecycleManager {
         Ok(true)
     }
 
+    /// Whether the settings say that auto-launch is off. A key that is
+    /// missing or cannot be read is not off, and nothing is written.
+    pub fn auto_launch_is_off(&self) -> bool {
+        matches!(self.settings.read(), Ok(Some(false)))
+    }
+
     /// What an app surface runs at its start: installs and starts the
     /// service when auto-launch is on.
     pub fn bootstrap_if_needed(
@@ -418,7 +424,7 @@ impl DaemonLifecycleManager {
 
     /// Clears the pause and the
     /// crash history; the next `check` / `start` may launch the daemon
-    /// again.
+    /// again. A check does not while auto-launch is off.
     pub fn acknowledge_crash_loop_pause(&self, now: Instant) -> Result<(), DaemonLifecycleError> {
         self.with_inner(|inner| {
             inner.crash_loop_guard.acknowledge_and_resume();
@@ -505,6 +511,9 @@ impl DaemonLifecycleManager {
     /// - running → healthy (clears any pending-restart bookkeeping);
     /// - not installed → nothing to supervise;
     /// - stopped while expected stopped → fine;
+    /// - stopped while auto-launch is off → stays stopped. Only an edit of
+    ///   the file leaves the jobs with the key off. Nothing is counted or
+    ///   written, so the first check with the key on again goes on here;
     /// - stopped by a restart that has not started the new one yet → left
     ///   to that restart for `RESTART_LIMIT_SECONDS`;
     /// - stopped while expected running → an unexpected exit. The first
@@ -553,6 +562,8 @@ impl DaemonLifecycleManager {
                         DaemonHealthCheckOutcome::StoppedExpected
                     } else if inner.crash_loop_guard.is_paused_indefinitely() {
                         DaemonHealthCheckOutcome::CrashLoopPaused
+                    } else if self.auto_launch_is_off() {
+                        DaemonHealthCheckOutcome::StoppedExpected
                     } else {
                         // An exit the supervisor has not seen yet, or one
                         // whose backoff runs. The restart is its to do.
@@ -597,6 +608,10 @@ impl DaemonLifecycleManager {
                     if inner.stop_requested_at_ms.take().is_some() {
                         self.persist_locked(inner, now)?;
                     }
+                    return Ok(DaemonHealthCheckOutcome::StoppedExpected);
+                }
+
+                if !inner.crash_loop_guard.is_paused_indefinitely() && self.auto_launch_is_off() {
                     return Ok(DaemonHealthCheckOutcome::StoppedExpected);
                 }
 
@@ -1322,6 +1337,138 @@ mod tests {
         installer.set_status_for_testing(ServiceStatus::NotInstalled);
         let outcome = manager.check_daemon_health(Instant::now()).expect("check");
         assert_eq!(outcome, DaemonHealthCheckOutcome::NotInstalled);
+    }
+
+    /// Start at login turned off in `vapor.json` by hand leaves both
+    /// jobs, so the supervisor goes on with its checks.
+    #[test]
+    fn an_acknowledged_pause_starts_nothing_while_start_at_login_is_off() {
+        let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
+        let manager = DaemonLifecycleManager::with_crash_loop_policy(
+            installer.clone(),
+            settings.clone(),
+            check_policy(),
+        );
+        let t0 = Instant::now();
+        let at = |seconds| t0 + Duration::from_secs(seconds);
+        manager.bootstrap_if_needed(t0).expect("bootstrap");
+        for second in 1..=60 {
+            installer.set_status_for_testing(ServiceStatus::Stopped);
+            manager.check_daemon_health(at(second)).expect("check");
+        }
+        assert!(manager.is_in_crash_loop_pause());
+        let starts = || {
+            let operations = installer.operations();
+            operations.iter().filter(|name| **name == "start").count()
+        };
+        let before = starts();
+
+        settings.write(false).expect("key");
+        manager
+            .acknowledge_crash_loop_pause(at(61))
+            .expect("acknowledge");
+        assert!(!manager.is_in_crash_loop_pause());
+        assert_eq!(
+            manager.check_daemon_health(at(62)).expect("check"),
+            DaemonHealthCheckOutcome::StoppedExpected
+        );
+        assert_eq!(
+            manager.observe_daemon_health(at(62)).expect("observe"),
+            DaemonHealthCheckOutcome::StoppedExpected
+        );
+        assert_eq!(starts(), before);
+
+        // The setting is on again, and the next check does the start.
+        settings.write(true).expect("key");
+        assert_eq!(
+            manager.check_daemon_health(at(63)).expect("check"),
+            DaemonHealthCheckOutcome::RestartedAfterCrash
+        );
+        assert_eq!(starts(), before + 1);
+    }
+
+    #[test]
+    fn a_crash_while_start_at_login_is_off_starts_nothing_and_is_not_lost() {
+        let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
+        let store = Arc::new(InMemoryLifecycleStateStore::new());
+        let manager = DaemonLifecycleManager::with_durable_state(
+            installer.clone(),
+            settings.clone(),
+            check_policy(),
+            store.clone(),
+            Arc::new(FixedWallClock::at(0)),
+        )
+        .expect("durable manager");
+        let t0 = Instant::now();
+        manager.bootstrap_if_needed(t0).expect("bootstrap");
+        settings.write(false).expect("key");
+        assert_eq!(
+            manager.check_daemon_health(t0).expect("check"),
+            DaemonHealthCheckOutcome::Running
+        );
+
+        installer.set_status_for_testing(ServiceStatus::Stopped);
+        for second in 1..=3 {
+            let now = t0 + Duration::from_secs(second);
+            for outcome in [
+                manager.check_daemon_health(now),
+                manager.observe_daemon_health(now),
+            ] {
+                assert_eq!(
+                    outcome.expect("outcome"),
+                    DaemonHealthCheckOutcome::StoppedExpected
+                );
+            }
+        }
+        assert_eq!(installer.status().expect("status"), ServiceStatus::Stopped);
+        assert_eq!(store.current().expect("state").consecutive_crashes, 0);
+
+        settings.write(true).expect("key");
+        assert_eq!(
+            manager
+                .check_daemon_health(t0 + Duration::from_secs(4))
+                .expect("check"),
+            DaemonHealthCheckOutcome::RestartedAfterCrash
+        );
+        assert_eq!(store.current().expect("state").consecutive_crashes, 1);
+    }
+
+    /// A `vapor.json` that is damaged while the daemon is down must not
+    /// keep it down.
+    #[test]
+    fn a_key_that_says_nothing_lets_the_check_restart_and_is_not_written() {
+        struct Unreadable;
+        impl AutoLaunchSettingStore for Unreadable {
+            fn read(&self) -> Result<Option<bool>, JsonFileError> {
+                Err(JsonFileError::Io(std::io::Error::other("damaged")))
+            }
+            fn write(&self, _: bool) -> Result<(), JsonFileError> {
+                panic!("a check writes no setting");
+            }
+        }
+        let missing = Arc::new(InMemoryAutoLaunchSettingStore::seeded(None));
+        let settings: [Arc<dyn AutoLaunchSettingStore>; 2] =
+            [missing.clone(), Arc::new(Unreadable)];
+        for settings in settings {
+            let installer = installed_installer();
+            let manager = DaemonLifecycleManager::with_crash_loop_policy(
+                installer.clone(),
+                settings,
+                check_policy(),
+            );
+            let t0 = Instant::now();
+            manager.start_daemon_if_allowed(t0).expect("start");
+            installer.set_status_for_testing(ServiceStatus::Stopped);
+            assert_eq!(
+                manager
+                    .check_daemon_health(t0 + Duration::from_secs(1))
+                    .expect("check"),
+                DaemonHealthCheckOutcome::RestartedAfterCrash
+            );
+        }
+        assert_eq!(missing.read().expect("key"), None);
     }
 
     #[test]

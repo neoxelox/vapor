@@ -140,7 +140,9 @@ profile without it.
   not have; the text form names the command that registers one. When
   the crash-loop guard holds the start, they answer
   `relaunch-deferred` or `crash-loop-paused`, and the supervisor
-  starts the daemon once the guard allows it. A `restart` answers
+  starts the daemon once the guard allows it. While `autoLaunch` is
+  `false` in an edited file, it does not, and the command says so on
+  stderr. A `restart` answers
   `stopped` when a `service stop` came while it waited for the old
   daemon.
 - `service bootstrap` / `check` / `acknowledge`: the shared lifecycle

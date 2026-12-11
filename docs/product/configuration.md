@@ -90,6 +90,11 @@ command again finishes the work.
 
 - A hand edit of the file changes no job. `vapor service status` and
   `vapor doctor` say when the key and the service disagree.
+- After a hand edit to `false`, the daemon that runs goes on, and the
+  login job starts it at the next login. The supervisor starts nothing:
+  a daemon that crashed stays down, also after `vapor service
+  acknowledge`. `vapor service start` and `restart` still work. `vapor
+  config set autoLaunch false` removes the jobs and stops the daemon.
 - On a Mac, the login item of the app is the app's own. After `false`
   from a terminal, the app opens one more time at the next login,
   removes its login item, and starts no daemon. After `true`, the app
