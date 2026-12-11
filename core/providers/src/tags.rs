@@ -31,6 +31,11 @@ struct SideFilePayload {
     op_id: String,
 }
 
+/// The content of the side-file that [`OpIdTagStore::write_side_file`]
+/// wrote over, when there was one.
+#[derive(Debug)]
+pub struct ReplacedSideFile(Option<String>);
+
 #[derive(Clone)]
 pub struct OpIdTagStore {
     caps: Arc<dyn FilesystemCapabilities>,
@@ -86,14 +91,7 @@ impl OpIdTagStore {
         {
             return Some(value);
         }
-        let side_file = Self::side_file_path(path);
-        let contents = fs::read_to_string(side_file).ok()?;
-        let payload: SideFilePayload = serde_json::from_str(&contents).ok()?;
-        if payload.op_id.is_empty() {
-            None
-        } else {
-            Some(payload.op_id)
-        }
+        Self::op_id_in(&Self::side_file_path(path)).filter(|op_id| !op_id.is_empty())
     }
 
     /// Removes both tag locations. Best-effort: absent tags are fine,
@@ -140,26 +138,32 @@ impl OpIdTagStore {
         fs::rename(source, destination)
     }
 
-    /// Removes the side-file tag for `path` and nothing else: the xattr
-    /// of whatever stands at `path` is left alone, so a failed commit
-    /// can undo its own bookkeeping without touching another writer's
-    /// object.
-    pub fn remove_side_file(&self, path: &Path) -> io::Result<()> {
+    /// Undoes [`Self::write_side_file`] of `op_id` for an object that did
+    /// not land: what the side-file held before stands there again.
+    /// Another device can write the tag of its own object there in the
+    /// meantime, so a side-file that does not hold `op_id` stays as it
+    /// is. The xattr of whatever stands at `path` is left alone.
+    pub fn undo_side_file(
+        &self,
+        path: &Path,
+        op_id: &str,
+        replaced: ReplacedSideFile,
+    ) -> io::Result<()> {
         let side_file = Self::side_file_path(path);
-        if !Self::is_owned_side_file(&side_file) {
+        if Self::op_id_in(&side_file).as_deref() != Some(op_id) {
             return Ok(());
         }
-        match fs::remove_file(&side_file) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+        match replaced.0 {
+            Some(before) => put_side_file(&side_file, op_id, &before),
+            None => fs::remove_file(&side_file),
         }
     }
 
     /// Writes the side-file tag directly, for a payload that has not
     /// landed at `path` yet (the xattr needs the object; the side-file
-    /// only needs its name).
-    pub fn write_side_file(&self, path: &Path, op_id: &str) -> io::Result<()> {
+    /// only needs its name). Gives what it wrote over, for
+    /// [`Self::undo_side_file`].
+    pub fn write_side_file(&self, path: &Path, op_id: &str) -> io::Result<ReplacedSideFile> {
         let side_file = Self::side_file_path(path);
         // The atomic rename below would overwrite whatever sits here; a
         // user file that merely shares the reserved suffix must not be
@@ -177,32 +181,23 @@ impl OpIdTagStore {
             op_id: op_id.to_string(),
         })
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        // Stage inside the reserved internal namespace (TEMP_FILE_PREFIX) so
-        // a crash between write and rename leaves an orphan that stays
-        // hidden from sync by the filter's unconditional internal-artifact
-        // check, not a `*.tmp` name that relies on a user-editable rule.
-        let staged_name = side_file
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| format!("{}{name}", constants::provider::TEMP_FILE_PREFIX))
-            .unwrap_or_else(|| {
-                format!(
-                    "{}side.vapor-meta.json",
-                    constants::provider::TEMP_FILE_PREFIX
-                )
-            });
-        let temp = side_file.with_file_name(staged_name);
-        fs::write(&temp, payload)?;
-        fs::rename(&temp, &side_file)
+        let replaced = ReplacedSideFile(fs::read_to_string(&side_file).ok());
+        put_side_file(&side_file, op_id, &payload)?;
+        Ok(replaced)
+    }
+
+    /// The op-id in the side-file at `path`. `None` when no file is
+    /// there, and when it is none of ours.
+    fn op_id_in(path: &Path) -> Option<String> {
+        let contents = fs::read_to_string(path).ok()?;
+        let payload: SideFilePayload = serde_json::from_str(&contents).ok()?;
+        Some(payload.op_id)
     }
 
     /// Whether `path` exists and parses as one of our side-file payloads
     /// (so it is safe to overwrite/delete as our own tag).
     fn is_owned_side_file(path: &Path) -> bool {
-        match fs::read_to_string(path) {
-            Ok(contents) => serde_json::from_str::<SideFilePayload>(&contents).is_ok(),
-            Err(_) => false,
-        }
+        Self::op_id_in(path).is_some()
     }
 
     /// Whether a real, non-metadata file occupies `path`, i.e. it exists
@@ -210,6 +205,25 @@ impl OpIdTagStore {
     fn collides_with_user_file(path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok() && !Self::is_owned_side_file(path)
     }
+}
+
+/// Puts `payload` at `side_file` in one step, through a staged file of
+/// the operation `op_id`. A failure leaves no staged file.
+fn put_side_file(side_file: &Path, op_id: &str, payload: &str) -> io::Result<()> {
+    // The staged file has a name of the reserved internal namespace
+    // (TEMP_FILE_PREFIX): the filter hides the one that a crash leaves
+    // with no rule of the user. The op-id in the name keeps two devices
+    // that tag one path at the same time from writing one staged file.
+    let staged = side_file.with_file_name(format!(
+        "{}{}",
+        crate::filesystem::temp_file_name(op_id),
+        constants::provider::OP_ID_SIDE_FILE_SUFFIX
+    ));
+    let put = fs::write(&staged, payload).and_then(|()| fs::rename(&staged, side_file));
+    if put.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    put
 }
 
 /// Errors that route a tag write onto the side-file fallback
@@ -298,6 +312,53 @@ mod tests {
 
         store.remove(&file).expect("remove");
         assert_eq!(store.read_op_id(&file), None);
+    }
+
+    #[test]
+    fn a_side_file_that_cannot_be_put_in_place_leaves_no_staged_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        // No file takes the name of a folder: the write of the staged
+        // file works, and the rename fails.
+        let side_file = dir.path().join("a.txt.vapor-meta.json");
+        std::fs::create_dir(&side_file).expect("a folder at the name");
+
+        put_side_file(&side_file, "op-1", "payload").expect_err("the name is a folder");
+
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("the folder")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(left, [side_file]);
+    }
+
+    #[test]
+    fn an_undone_side_file_is_the_one_from_before() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("a.txt");
+        let store = store_with_xattr(false);
+
+        let nothing = store.write_side_file(&file, "op-1").expect("first write");
+        let first = store.write_side_file(&file, "op-2").expect("second write");
+        store.undo_side_file(&file, "op-2", first).expect("undo");
+        assert_eq!(store.read_op_id(&file), Some("op-1".to_string()));
+        store.undo_side_file(&file, "op-1", nothing).expect("undo");
+        assert!(!OpIdTagStore::side_file_path(&file).exists());
+    }
+
+    #[test]
+    fn an_undo_leaves_the_side_file_that_another_device_wrote_since() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("a.txt");
+        let store = store_with_xattr(false);
+
+        let replaced = store.write_side_file(&file, "op-ours").expect("our write");
+        store
+            .write_side_file(&file, "op-theirs")
+            .expect("their write");
+        store
+            .undo_side_file(&file, "op-ours", replaced)
+            .expect("undo");
+        assert_eq!(store.read_op_id(&file), Some("op-theirs".to_string()));
     }
 
     #[test]

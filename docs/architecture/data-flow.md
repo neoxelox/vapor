@@ -1246,9 +1246,10 @@ never left to tell the two apart from a name that is missing.
   is written on the disk. The staged file and the folders made for it
   go through the open folders, under the disk, so nothing of the
   upload is there when the disk leaves. An upload that ends before
-  its commit for another reason takes them back the same way, also
-  when their folder has another name in the cloud by then; a
-  folder that holds anything else stays. The trash of a
+  its commit for another reason takes them back the same way. The
+  staged file goes also when its folder has another name in the cloud
+  by then. A folder made for the upload stays when it holds anything
+  else, or when it has another name itself. The trash of a
   cloud folder takes a file by a rename only: a file on another volume
   is never copied into it.
 
@@ -2805,7 +2806,7 @@ Bidirectional sync must prevent the daemon from re-uploading changes it just app
 - **A record names its path by one spelling.** A write records its echo, and its index row, under the spelling that it was planned with. The check has no rule that folds names: a record for `docs/a.txt` says nothing about an event for `Docs/a.txt`, so a write of another device under another spelling is never taken for an echo. The order of the work keeps the two in step: a change of spelling waits for the work that runs under the old one (§Directory and symlink semantics), so no write ends under a spelling that the index left while it ran.
 - **Local watcher echoes verify the current file, never the tag alone.** The local-side twin of the cache (suppressing watcher echoes of download-applies) requires the file's *current* size and modification time to match what the daemon wrote, with no hash on the tick thread: the op-id tag survives later writes, so a tag-only match would keep suppressing genuine user edits for the record's whole TTL after a download. The record of a deletion matches by the state of the path: it suppresses the echo while the path is gone and is dropped when the path is seen again.
 - **Eviction and bounds.** TTL and max-entries are defined in `core/shared/src/constants.rs`, module `self_write_cache`, with `DEFAULT_TTL_MILLIS: u64 = 30_000`, `MIN_TTL_MILLIS: u64 = 5_000`, `MAX_ENTRIES: usize = 10_000`, `MIN_ENTRIES: usize = 1_000`. Eviction policy is LRU-on-insert; TTL expiry runs on the same 1s tick as throttle sampling. Memory-pressure floor: under memory pressure the cache may shorten TTL toward `MIN_TTL_MILLIS` and trim toward `MIN_ENTRIES`, but never below those floors (loop-prevention is a safety guarantee, not an opportunistic feature).
-- **xattr vs side-file precedence.** Writes attempt xattr first; on `ENOTSUP`/`EACCES`/`EROFS` the fallback side-file is written atomically alongside the payload. The filesystem provider writes both before the payload is renamed into place: nothing that can fail (a full disk) runs after the commit, so an object never lands untagged. Reads check xattr first, then the side-file; if both are present the xattr wins. The filesystem provider is responsible for hiding side-files from enumeration so they do not surface as independent intents.
+- **xattr vs side-file precedence.** Writes attempt xattr first; on `ENOTSUP`/`EACCES`/`EROFS` the fallback side-file is written atomically alongside the payload. The filesystem provider writes both before the payload is renamed into place: nothing that can fail (a full disk) runs after the commit, so an object never lands untagged. An upload whose commit fails puts back the side-file that it wrote over, and only while the side-file still holds its own op-id: another device can have tagged its object there in the meantime. Reads check xattr first, then the side-file; if both are present the xattr wins. The filesystem provider is responsible for hiding side-files from enumeration so they do not surface as independent intents.
 - **Crash safety.** The cache is purely in-memory. A daemon crash followed by restart forces a conservative whole-scope reconcile (already present in the runtime loop) which re-establishes baseline state without needing the cache to persist across restarts; cached entries for in-flight writes are re-derived from durable queue recovery.
 
 ## Multi-profile watch coordination

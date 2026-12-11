@@ -2690,7 +2690,7 @@ fn reap_internal_files(directory: &Path) {
     }
 }
 
-fn temp_file_name(op_id: &str) -> String {
+pub(crate) fn temp_file_name(op_id: &str) -> String {
     let sanitized: String = op_id
         .chars()
         .map(|c| {
@@ -3237,17 +3237,25 @@ impl FilesystemUploadSession {
         // can fail on a full disk, and the retry then finds the bytes
         // already there, so the untagged object comes back through the
         // changes feed as another writer's edit.
-        if needs_side_file && let Err(error) = self.tags.write_side_file(&self.target, &self.op_id)
-        {
-            self.remove_staged_file();
-            return Err(ProviderError::transient(format!(
-                "cannot record the op-id tag for {}: {error}",
-                self.remote_path
-            )));
-        }
+        let replaced_tag = if needs_side_file {
+            match self.tags.write_side_file(&self.target, &self.op_id) {
+                Ok(replaced) => Some(replaced),
+                Err(error) => {
+                    self.remove_staged_file();
+                    return Err(ProviderError::transient(format!(
+                        "cannot record the op-id tag for {}: {error}",
+                        self.remote_path
+                    )));
+                }
+            }
+        } else {
+            None
+        };
         if let Err(error) = self.commit() {
-            if needs_side_file {
-                let _ = self.tags.remove_side_file(&self.target);
+            if let Some(replaced) = replaced_tag {
+                let _ = self
+                    .tags
+                    .undo_side_file(&self.target, &self.op_id, replaced);
             }
             return Err(error);
         }
@@ -4040,6 +4048,54 @@ mod tests {
             "a failed commit leaves no side-file"
         );
         assert!(provider.tag_store().read_op_id(&taken).is_none());
+    }
+
+    #[test]
+    fn a_failed_commit_leaves_the_side_file_tag_of_another_device() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let caps = Arc::new(InMemoryFilesystemCapabilities::new(
+            false,
+            CaseSensitivity::Sensitive,
+        ));
+        let (provider, _feed) =
+            FilesystemProvider::with_manual_feed(&cloud, caps).expect("provider");
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"ours").expect("seed source");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
+                local_source: source.clone(),
+                remote_path: RemotePath::new("taken.txt").expect("remote path"),
+                op_id: "op-ours".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("session");
+
+        // The other device lands the same new name, with its tag.
+        let taken = cloud.join("taken.txt");
+        fs::write(&taken, b"theirs").expect("other device");
+        provider
+            .tag_store()
+            .write_op_id(&taken, "op-theirs")
+            .expect("tag of the other device");
+
+        let error = loop {
+            match session.step(8 * 1024) {
+                Ok(TransferStep::Progressed { .. }) => continue,
+                Ok(TransferStep::Completed(_)) => panic!("the name is taken"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::PreconditionFailed
+        );
+        assert_eq!(
+            provider.tag_store().read_op_id(&taken),
+            Some("op-theirs".to_string())
+        );
     }
 
     #[test]
