@@ -26,5 +26,5 @@ macOS-specific signing, notarization, and `launchd` policy are recorded.
   with the Rust-backed `CrashLoopGuard`, and the validation scenarios.
 - `distribution-trust-chain.md`: required controls for macOS release
   artifacts: code signing (Developer ID), hardened runtime,
-  notarization, entitlement review; `release-macos` GitHub Environment
-  secret policy.
+  notarization, the entitlements check, the macOS part of a rollback;
+  `release-macos` GitHub Environment secret policy.

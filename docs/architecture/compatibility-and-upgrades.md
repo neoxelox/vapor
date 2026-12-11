@@ -38,7 +38,10 @@ Compatibility rules for app, daemon, shared contracts, and persisted schema acro
 
 ## Rollback expectations
 
-- Keep rollback-safe artifacts for app and daemon.
+- A rollback is the install of an older installer, which holds the app,
+  the CLI, and the daemon of one version. Each published release keeps
+  its installer (`docs/operations/release-process.md`, "Rollback and
+  corrective release policy").
 - From GA on, define whether schema rollback is supported per migration.
   Before GA a rollback sets the newer database aside like any other
   version.

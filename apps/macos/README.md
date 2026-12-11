@@ -119,10 +119,9 @@ judged by the project owner.
 - Two identities, set together or not at all: `VAPOR_SIGN_IDENTITY="Developer ID Application: ..."` signs the app, and `VAPOR_INSTALLER_SIGN_IDENTITY="Developer ID Installer: ..."` signs the installer.
 - Package: `VAPOR_SIGN_IDENTITY="Developer ID Application: ..." VAPOR_INSTALLER_SIGN_IDENTITY="Developer ID Installer: ..." apps/macos/scripts/package.sh`
 
-Optional entitlements (the repository ships no entitlements file: the
-app needs none today):
-
-- `VAPOR_ENTITLEMENTS=<path to a plist>`
+No executable has an entitlement, and a package build with one fails
+(`apps/macos/scripts/verify-entitlements.sh`;
+`docs/operations/macos/distribution-trust-chain.md`).
 
 ## Notarized distribution
 

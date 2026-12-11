@@ -65,6 +65,19 @@ with the new one. Quit and open the app again to get the new app
 window. Vapor has no update check yet: a new release is on the
 [releases page](https://github.com/neoxelox/vapor/releases).
 
+## Go back to an earlier version
+
+When a new version is bad for you, install the older file over it, the
+same way as an update. Each release on the
+[releases page](https://github.com/neoxelox/vapor/releases) keeps its
+file. That puts back the app, the CLI, and the daemon of that version
+together.
+
+The install does not touch your settings or your synced folders. When
+the older version cannot read the sync state of the newer one, it sets
+that state aside and compares both sides again, and it deletes nothing
+on either side for it.
+
 ## Remove
 
 The installer has no uninstaller, so a removal is by hand. Quit Vapor

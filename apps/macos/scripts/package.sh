@@ -19,7 +19,6 @@ ACCENT_COLOR_NAME="${ACCENT_COLOR_NAME:-AccentColor}"
 DIST_DIR="${DIST_DIR:-dist}"
 VAPOR_SIGN_IDENTITY="${VAPOR_SIGN_IDENTITY:-}"
 VAPOR_INSTALLER_SIGN_IDENTITY="${VAPOR_INSTALLER_SIGN_IDENTITY:-}"
-VAPOR_ENTITLEMENTS="${VAPOR_ENTITLEMENTS:-}"
 VAPOR_NOTARY_PROFILE="${VAPOR_NOTARY_PROFILE:-}"
 VAPOR_NOTARY_KEYCHAIN="${VAPOR_NOTARY_KEYCHAIN:-}"
 export VAPOR_ENV="${VAPOR_ENV:-prod}"
@@ -58,10 +57,6 @@ fi
 
 if [[ "$DIST_DIR" != /* ]]; then
   DIST_DIR="$ROOT_DIR/$DIST_DIR"
-fi
-
-if [[ -n "$VAPOR_ENTITLEMENTS" && "$VAPOR_ENTITLEMENTS" != /* ]]; then
-  VAPOR_ENTITLEMENTS="$ROOT_DIR/$VAPOR_ENTITLEMENTS"
 fi
 
 assert_bundle_executable() {
@@ -310,36 +305,24 @@ rm -rf "$icon_compile_dir"
 
 iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
 
-# Inside-out signing: the nested daemon binary is signed first with its
-# own invocation, then the app bundle (whose seal covers the already-signed
-# vapord). Apple documents `--deep` as unsuitable for production signing:
-# it forces one entitlements file onto every nested binary, and the app vs
-# daemon entitlement sets will diverge.
-sign_args_base=(--force)
+# Inside-out signing: the daemon and the CLI are signed first, each with
+# its own invocation, then the app bundle, whose seal covers both. Apple
+# documents `--deep` as unsuitable for production signing.
+sign_args=(--force)
 if [[ -n "$VAPOR_SIGN_IDENTITY" ]]; then
-  sign_args_base+=(--options runtime --timestamp --sign "$VAPOR_SIGN_IDENTITY")
+  sign_args+=(--options runtime --timestamp --sign "$VAPOR_SIGN_IDENTITY")
 else
-  sign_args_base+=(--sign -)
+  sign_args+=(--sign -)
 fi
 
-if [[ -n "$VAPOR_ENTITLEMENTS" && ! -f "$VAPOR_ENTITLEMENTS" ]]; then
-  echo "[package] Entitlements file not found: $VAPOR_ENTITLEMENTS"
-  exit 1
-fi
-
-# 1. The bundled daemon + CLI (no app entitlements; hardened runtime only).
-codesign "${sign_args_base[@]}" "$macos_dir/vapord"
-codesign "${sign_args_base[@]}" "$helpers_dir/vapor"
-
-# 2. The app bundle, with the app entitlements when provided.
-app_sign_args=("${sign_args_base[@]}")
-if [[ -n "$VAPOR_ENTITLEMENTS" ]]; then
-  app_sign_args+=(--entitlements "$VAPOR_ENTITLEMENTS")
-fi
-codesign "${app_sign_args[@]}" "$app_bundle"
+codesign "${sign_args[@]}" "$macos_dir/vapord"
+codesign "${sign_args[@]}" "$helpers_dir/vapor"
+codesign "${sign_args[@]}" "$app_bundle"
 
 plutil -lint "$info_plist"
 codesign --verify --deep --verbose=4 "$app_bundle"
+# Before Apple or the installer gets the app.
+"$ROOT_DIR/apps/macos/scripts/verify-entitlements.sh" "$app_bundle"
 
 mkdir -p "$DIST_DIR"
 

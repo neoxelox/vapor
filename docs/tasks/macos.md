@@ -195,15 +195,13 @@ Exit gate:
       `.p12`, Developer ID Application and Developer ID Installer
       (`docs/operations/release-process.md`). The unsigned installer is
       built and installed on a runner on every pull request.
-- [ ] M5-2 Verify entitlements drift check runs on every release build.
 - [ ] M5-3 Verify LaunchAgent/login-item behavior stability across upgrades
       (upgrade from N-1 → N does not leave orphaned plists or duplicate
       login items). Tier VM (`docs/development/vm-verification.md`)
       gives the clean Mac for this: a scenario that installs the
-      installer of release N-1 in a fresh guest, then the one of N.
+      installer of release N-1 in a fresh guest, then the one of N,
+      then the one of N-1 again, which is a rollback.
       It needs the older installer as an input of the run.
-- [ ] M5-4 Preserve rollback artifacts per `docs/operations/release-
-      process.md`.
 - [ ] M5-5 What a removal leaves behind. An installer has no
       uninstaller: after the user moves `Vapor.app` to the Trash, the
       link at `/usr/local/bin/vapor` points at nothing, and the two

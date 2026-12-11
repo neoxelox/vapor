@@ -18,13 +18,14 @@ the daemon, and the CLI that it holds.
   certificate.
 - Hardened runtime enabled for distributable binaries.
 - Notarization for the app and for the installer.
-- Entitlement review for least-privilege access.
+- No entitlement on any executable (see "Entitlements").
 
 ## Release pipeline policy
 
 1. Build signed artifacts for app (`Vapor`), daemon (`vapord`), and
    CLI (`vapor`).
-2. Validate signatures and entitlements.
+2. Validate the signatures, then the entitlements. `package.sh` does
+   both before Apple or the installer gets the app.
 3. Submit for notarization and read Apple's answer. `notarytool submit
    --wait` exits 0 for a refused submission, so `package.sh` reads the
    status, and on anything but `Accepted` it prints the notarization
@@ -45,7 +46,41 @@ run yet: no signing material exists (`docs/tasks/macos.md`).
 
 The app is built for Apple silicon. There is no Intel Mac build.
 
-Implementation requirements:
+## Entitlements
+
+An entitlement lets a process do what macOS refuses it by default.
+Vapor needs none, so the app, `vapord`, and the CLI are signed with
+none.
+
+`apps/macos/scripts/verify-entitlements.sh` reads the signature of
+every executable in the bundle. `package.sh` runs it in every package
+build: the unsigned one of a pull request, the one of a release, and a
+local one. The build fails when an executable has an entitlement, and
+when its signature cannot be read. No variable and no setting outside
+the repository can add one. A change that needs an entitlement passes
+the file to `codesign` in `package.sh` and changes the rule in the
+check, so its review sees both.
+
+Tier 1 runs the check on ad hoc signatures, with the hardened runtime
+and without it (`scripts/tests/package.sh`). It has not read a
+Developer ID signature yet, because no signing material exists.
+
+## Rollback
+
+A user goes back to an earlier version by the install of its older
+installer over the app. The policy, and the check that each published
+release still holds that file, are in `../release-process.md`
+("Rollback and corrective release policy").
+
+The macOS part is the installer. With a version check on the app
+bundle, Installer does not replace a newer app with an older one.
+`package.sh` turns the version check off, and
+`apps/macos/scripts/verify-package.sh` fails when an installer has it.
+The `build` and `release` workflows run it on every installer they
+make. It reads the installer. It does not install an older version over
+a newer one.
+
+## Implementation requirements
 
 - App packaging pipeline is script-first (`apps/macos/scripts/package.sh`)
   and CI-runnable.
@@ -101,8 +136,13 @@ to the Google Drive OAuth client (`VAPOR_GDRIVE_CLIENT_ID`,
   --install`, which the `build` and `release` workflows run on their
   runners).
 - LaunchAgent/login item behavior is stable across install/upgrade.
-- Entitlements are reviewed for drift each release.
-- Rollback artifacts are preserved and verifiable.
+- No executable has an entitlement
+  (`apps/macos/scripts/verify-entitlements.sh`, in every package
+  build).
+- The installer replaces a newer app
+  (`apps/macos/scripts/verify-package.sh`), and each published release
+  still holds its installer (`scripts/rollback.sh`, in release
+  preflight).
 
 ## Ownership and updates
 

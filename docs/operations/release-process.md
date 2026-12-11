@@ -80,8 +80,6 @@ Release invariants:
 - For stable releases on Linux (when `apps/linux` ships): the GPG signing
   key material named by the Linux trust chain doc, in the `release-linux`
   environment secrets.
-- Optional:
-  - `VAPOR_ENTITLEMENTS` path override when needed.
 
 ## GitHub release environment setup
 
@@ -339,7 +337,7 @@ tests is the tree that merges, and the tag step checks it.
 6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
      - Calls reusable `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` in parallel; the soak matrix takes about an hour.
-     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), and `CHANGELOG.md` holds the tag's section.
+     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, lint, test, perf, soak]`, so packaging does not begin unless ref validation and all four gates pass.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
      - Every entry runs `./scripts/build.sh package`, validates its own artifact structure, and uploads its assets as the `release-<platform>` workflow artifact. The macOS entry runs `apps/macos/scripts/verify-package.sh --install`: it checks what the installer holds, installs it on the runner, and checks that `vapor` is on the `PATH` and finds the daemon inside the app.
@@ -426,6 +424,30 @@ are in, since a prerelease signs when the material is present.
 
 ## Rollback and corrective release policy
 
+A rollback is what a user does when a release is bad: download the
+installer of an earlier release and install it over the app
+(`docs/product/install.md`, "Go back to an earlier version"). The
+published GitHub release is the one place that keeps that file. A draft
+is not for users, and the artifacts of a workflow run expire.
+
+Two checks stand behind this:
+
+- **The installer.** `apps/macos/scripts/verify-package.sh` runs on
+  every installer that CI builds, on a pull request and in a release.
+  It proves that the installer has no version check. With one, macOS
+  keeps a newer app and does not install the older one.
+- **The published releases.** `./scripts/rollback.sh` runs in release
+  preflight, before the gates, and by hand with `gh`. For each
+  published release it proves that `Checksums.txt` names at least one
+  installer, that every asset it names is there, that no other asset
+  is, and that the SHA-256 GitHub computed for each one is the one in
+  the file. It reads, and changes nothing. With no published release it
+  passes and says so.
+
+Neither check installs an older version over a newer one, and the
+second cannot see a release that a person deleted. So the rules are:
+
+- Do not delete a published release, and do not replace its assets.
 - Do not move or rewrite release tags.
 - If a release is broken:
   - Keep the failing draft for audit context.

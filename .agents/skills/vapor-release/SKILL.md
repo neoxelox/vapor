@@ -109,7 +109,8 @@ this flow: the release branch and the tag. Nothing else.
 
 The tag triggers `release.yml`: preflight (tag format, `VERSION`
 match, ancestry on `main`, the subject of the release commit, the
-changelog section), then `lint`, `test`, `perf`, and `soak` as
+changelog section, and `./scripts/rollback.sh`: every published release
+still holds its installers), then `lint`, `test`, `perf`, and `soak` as
 reusable workflows, then one `package (<platform>)` job per shipping
 platform, each of which pauses for its environment's required
 reviewer before the signing certificate is imported, then `publish`,
@@ -132,6 +133,9 @@ recipe in `docs/operations/release-process.md`.
   `/usr/local/bin/vapor`
   (`apps/macos/scripts/verify-package.sh <file>` checks it; the package
   job also installs it on its runner).
+- After the publish, `./scripts/rollback.sh` passes and names the
+  release. Never delete a published release or replace its assets: it
+  is what a user goes back to.
 - Release notes match the `CHANGELOG.md` section for the tag.
 - Never open the packaged app on the host. Tier VM starts it in a
   guest, and the owner judges the look.

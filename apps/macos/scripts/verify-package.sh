@@ -48,6 +48,11 @@ if ! grep -q 'relocatable="false"' "$work/expanded/Vapor.pkg/PackageInfo" \
   || grep -q "<relocate>" "$work/expanded/Vapor.pkg/PackageInfo"; then
   fail "the app bundle is relocatable"
 fi
+# A rollback is the install of an older installer. With a version check
+# on the app bundle, Installer leaves the newer app where it is.
+if grep -q "<bundle-version>" "$work/expanded/Vapor.pkg/PackageInfo"; then
+  fail "the app bundle has a version check, so an older installer does not replace a newer app"
+fi
 
 # An unsigned installer is what a prerelease ships; the line says which
 # one this is.

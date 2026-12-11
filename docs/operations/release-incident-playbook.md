@@ -124,6 +124,24 @@ Recovery verification:
 
 - The new run passes preflight.
 
+## 8) A published release lost its installer
+
+Detection:
+
+- Release preflight fails in `./scripts/rollback.sh`. Each line names the release and the asset: it is missing, it does not match `Checksums.txt`, or `Checksums.txt` does not name it.
+- "cannot read ... from GitHub" is another failure: GitHub did not answer. Rerun the workflow.
+
+Mitigation:
+
+- Find out who changed the release, and why. The release workflow never changes a published one.
+- When a copy of the original file exists, compare its SHA-256 with the line in `Checksums.txt`. If they are the same, the incident owner uploads it to the release again.
+- When no copy exists, users cannot go back to that release. With the incident owner's approval, make it a draft (`gh release edit v<version> --draft`). The check does not read drafts.
+- An asset that `Checksums.txt` does not name did not come from the release workflow. The incident owner removes it.
+
+Recovery verification:
+
+- `./scripts/rollback.sh` passes, and the rerun of the release workflow passes preflight.
+
 ## Incident command checklist
 
 - [ ] Assign incident owner.
