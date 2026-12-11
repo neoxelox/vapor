@@ -3397,14 +3397,14 @@ impl DurableStateDb {
     /// that nothing of it was applied. For a folder that the profile no
     /// longer syncs. Returns how many.
     pub fn withdraw_path_questions(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
-        Ok(self.connection.execute(
+        self.write_decisions(
             "UPDATE pending_decisions
              SET applied_at_ms = ?1,
                  choice = 'withdrawn',
                  resolved_at_ms = COALESCE(resolved_at_ms, ?1)
              WHERE scope = ?2 AND applied_at_ms IS NULL",
             params![system_time_to_millis(now)?, constants::decision::SCOPE_PATH],
-        )?)
+        )
     }
 
     /// The same for every question of `kind`, and every answer to one
@@ -3414,14 +3414,14 @@ impl DurableStateDb {
         kind: &str,
         now: SystemTime,
     ) -> Result<usize, StateDbError> {
-        Ok(self.connection.execute(
+        self.write_decisions(
             "UPDATE pending_decisions
              SET applied_at_ms = ?1,
                  choice = 'withdrawn',
                  resolved_at_ms = COALESCE(resolved_at_ms, ?1)
              WHERE kind = ?2 AND applied_at_ms IS NULL",
             params![system_time_to_millis(now)?, kind],
-        )?)
+        )
     }
 
     /// Every id that the index holds, as (synced path, id, is a
@@ -4389,12 +4389,12 @@ impl DurableStateDb {
     /// Puts an answered but unapplied decision back to open, so it can
     /// be asked again (an answer whose application failed half way).
     pub fn reopen_decision(&mut self, id: i64) -> Result<(), StateDbError> {
-        self.connection.execute(
+        self.write_decisions(
             "UPDATE pending_decisions SET resolved_at_ms = NULL, choice = NULL
              WHERE id = ? AND applied_at_ms IS NULL",
             params![id],
-        )?;
-        self.delete_state(&accepted_loss_key(id)).map(|_| ())
+        )
+        .map(|_| ())
     }
 
     /// Whether a decision of `kind` for `path` was applied after `since`:
@@ -4506,11 +4506,35 @@ impl DurableStateDb {
     }
 
     pub fn mark_decision_applied(&mut self, id: i64, now: SystemTime) -> Result<(), StateDbError> {
-        self.connection.execute(
+        self.write_decisions(
             "UPDATE pending_decisions SET applied_at_ms = ? WHERE id = ?",
             params![system_time_to_millis(now)?, id],
-        )?;
-        self.delete_state(&accepted_loss_key(id)).map(|_| ())
+        )
+        .map(|_| ())
+    }
+
+    /// Runs `update`, which opens questions again or ends them. What the
+    /// user accepted to lose goes in the same write, for each answer
+    /// that does not wait to be applied any more. Returns how many
+    /// questions changed.
+    fn write_decisions(
+        &mut self,
+        update: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<usize, StateDbError> {
+        self.in_one_write(|db| {
+            let changed = db.connection.execute(update, params)?;
+            db.connection.execute(
+                "DELETE FROM state_entries
+                 WHERE key GLOB ?1 || '*'
+                   AND key NOT IN (
+                     SELECT ?1 || id FROM pending_decisions
+                     WHERE resolved_at_ms IS NOT NULL AND applied_at_ms IS NULL
+                   )",
+                params![constants::state::ACCEPTED_LOSS_KEY_PREFIX],
+            )?;
+            Ok(changed)
+        })
     }
 
     /// Number of paths the sync index knows.
@@ -8810,6 +8834,44 @@ mod tests {
         db.mark_decision_applied(id, timestamp_ms(6))
             .expect("applied");
         assert_eq!(db.accepted_loss(id).expect("read"), None);
+    }
+
+    #[test]
+    fn what_an_answer_may_lose_goes_when_its_question_is_withdrawn() {
+        type Withdraw = fn(&mut DurableStateDb) -> Result<usize, StateDbError>;
+        let withdrawals: [Withdraw; 2] = [
+            |db| db.withdraw_path_questions(timestamp_ms(3)),
+            |db| db.withdraw_questions_of_kind("type-mismatch", timestamp_ms(3)),
+        ];
+        for withdraw in withdrawals {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+            let option = DecisionOption {
+                key: "remove".to_string(),
+                label: "Remove it".to_string(),
+            };
+            // The second one is not withdrawn, and its answer waits on.
+            let [gone, waits] = [
+                ("type-mismatch", DecisionScope::Path),
+                ("root-replaced", DecisionScope::Profile),
+            ]
+            .map(|(kind, scope)| {
+                let path = Path::new("/r").join(kind);
+                let evidence = serde_json::Value::Null;
+                let options = std::slice::from_ref(&option);
+                let asked_at = timestamp_ms(1);
+                let id = db
+                    .create_decision(kind, scope, Some(&path), "?", options, &evidence, asked_at)
+                    .expect("question");
+                let seen = db.decision(id).expect("read").expect("question");
+                db.answer_question(&seen, "remove", Some(Loss::Trash), timestamp_ms(2))
+                    .expect("answer");
+                id
+            });
+            assert_eq!(withdraw(&mut db).expect("withdraw"), 1);
+            assert_eq!(db.accepted_loss(gone).expect("read"), None);
+            assert_eq!(db.accepted_loss(waits).expect("read"), Some(Loss::Trash));
+        }
     }
 
     #[test]
