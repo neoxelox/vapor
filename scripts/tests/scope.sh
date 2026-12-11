@@ -704,18 +704,30 @@ case_records_that_cannot_be_read() {
   [[ ! -s "$FAKE_GH_LOG" ]] || fail "a run again asked for a record"
 }
 
-# The bash of Git for Windows can end a function early with status 0 and
-# no text. A function that the script gets from its caller does the same
-# here: it takes the place of a command, and ends the shell that calls it.
-case_records_of_a_shell_that_ends_early() {
+# Runs `$2` and what follows with a script in which one function ends its
+# shell early, with status 0 and no text, as the bash of Git for Windows
+# can do. `$1` is the name of the function and the start of the text that
+# it prints there. The script gets this `echo` from its environment.
+ending_early() (
+  echo() {
+    [[ "${FUNCNAME[1]:-} $*" != "$ENDS_EARLY"* ]] || exit 0
+    builtin echo "$@"
+  }
+  export -f echo
+  export ENDS_EARLY="$1"
+  shift
+  "$@"
+)
+
+# No answer that is empty lets a job skip its work.
+case_a_shell_that_ends_early() {
   local out
-  records_repo records-early-end
-  out="$(
-    command() { exit 0; }
-    export -f command
-    with_runs test ""
-  )"
+  ending_early "decide [scope] changed files" expect full test linux "README.md"
+  ending_early "class_of core" expect full test linux $'README.md\ncore/daemon/src/lib.rs'
+  records_repo ends-early
+  out="$(ending_early "passed_before 101" with_runs test "$pass")"
   expect_full_with_record "a look for a pass that ended early" "$out"
+  # The hash of the code: here each `git` of the script ends early.
   out="$(
     git() { exit 0; }
     export -f git
@@ -777,7 +789,7 @@ CASES=(
   case_records_of_a_pass
   case_records_that_do_not_count
   case_records_that_cannot_be_read
-  case_records_of_a_shell_that_ends_early
+  case_a_shell_that_ends_early
   case_records_of_a_checkout_with_no_code
   case_records_of_lint_and_a_push
   case_core_files_of_the_runtime
