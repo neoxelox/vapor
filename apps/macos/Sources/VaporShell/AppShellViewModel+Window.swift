@@ -29,8 +29,15 @@ extension AppShellViewModel {
     lifecycleCoordinator?.handleMainWindowClosed()
   }
 
-  public func handleOpenFromMenuBar() {
+  /// Opens the main window, or brings the open one to the front. The one
+  /// way to it, for the menu and for everything else that leads there.
+  /// `profile` is the profile to look at, when the caller has one.
+  public func openMainWindow(onProfile profile: SyncProfile.ID? = nil) {
+    if let profile {
+      selectedProfileID = profile
+    }
     lifecycleCoordinator?.handleOpenFromMenuBar()
+    presentMainWindow()
   }
 
   public func handleQuitFromMenuBar() async {

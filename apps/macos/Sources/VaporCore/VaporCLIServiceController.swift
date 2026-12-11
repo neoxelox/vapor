@@ -18,14 +18,11 @@ public struct VaporCLIResult: Equatable, Sendable {
 public protocol VaporCLIRunning {
   func run(arguments: [String]) throws -> VaporCLIResult
   /// The same, for the one command that waits on a person (the browser
-  /// sign-in) and needs a longer bound than a lifecycle round trip.
-  func run(arguments: [String], timeoutSeconds: Int) throws -> VaporCLIResult
-}
-
-extension VaporCLIRunning {
-  public func run(arguments: [String], timeoutSeconds _: Int) throws -> VaporCLIResult {
-    try run(arguments: arguments)
-  }
+  /// sign-in): it needs a longer bound than a lifecycle round trip, and
+  /// the person can end it.
+  func run(
+    arguments: [String], timeoutSeconds: Int, cancellation: VaporCLICancellation
+  ) throws -> VaporCLIResult
 }
 
 public enum VaporCLIServiceError: Error, Equatable {
@@ -57,10 +54,14 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
   static let timeoutSeconds = 30
 
   public func run(arguments: [String]) throws -> VaporCLIResult {
-    try run(arguments: arguments, timeoutSeconds: Self.timeoutSeconds)
+    try run(
+      arguments: arguments, timeoutSeconds: Self.timeoutSeconds,
+      cancellation: VaporCLICancellation())
   }
 
-  public func run(arguments: [String], timeoutSeconds: Int) throws -> VaporCLIResult {
+  public func run(
+    arguments: [String], timeoutSeconds: Int, cancellation: VaporCLICancellation
+  ) throws -> VaporCLIResult {
     guard fileManager.isExecutableFile(atPath: cliExecutableURL.path) else {
       throw VaporCLIServiceError.cliExecutableMissing(path: cliExecutableURL.path)
     }
@@ -101,6 +102,7 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
       drains.wait()
       throw error
     }
+    cancellation.onCancel { process.terminate() }
 
     // Bounded wait; kill a wedged CLI so a hung invocation cannot hang the
     // lifecycle queue (and, transitively, Quit Vapor) forever.
@@ -115,6 +117,11 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
 
     if timedOut {
       throw VaporCLIServiceError.timedOut(arguments: arguments, seconds: timeoutSeconds)
+    }
+    // A command that did its work before the cancellation reached it
+    // keeps its result.
+    if cancellation.isCancelled, process.terminationStatus != 0 {
+      throw CancellationError()
     }
 
     return VaporCLIResult(
@@ -243,14 +250,36 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     )
   }
 
-  /// Runs the browser sign-in, and ends it after
-  /// `browserSignInTimeoutSeconds` and a margin when the consent has
-  /// not come: the CLI itself would wait much longer.
-  public func signIn(profile: String) throws {
+  public func profiles() throws -> [SyncProfile] {
+    let arguments = ["profiles", "list", "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: ProfilesListResponse = try decode(data: data, arguments: arguments)
+    return response.profiles.map {
+      SyncProfile(
+        id: $0.id, name: $0.name, providerKind: $0.provider, localRoot: $0.localRoot,
+        cloudRoot: $0.cloudRoot, isEnabled: $0.enabled)
+    }
+  }
+
+  /// How much longer than the CLI waits for the consent the app waits
+  /// for the CLI. A consent of the last second still has its code
+  /// exchanged with the provider and its sign-in stored, so only a
+  /// command that hangs meets this bound.
+  static let signInMarginSeconds = 180
+
+  /// Runs the browser sign-in until the CLI ends it or `cancellation`
+  /// does.
+  public func signIn(profile: String, cancellation: VaporCLICancellation) throws {
     let arguments = ["auth", "login", "--profile", profile, "--browser"]
-    _ = try runExpectingSuccess(
-      arguments: arguments,
-      timeoutSeconds: VaporConstants.Provider.browserSignInTimeoutSeconds + 30
+    logRun(arguments)
+    _ = try output(
+      of: runner.run(
+        arguments: arguments,
+        timeoutSeconds: VaporConstants.Provider.browserSignInTimeoutSeconds
+          + Self.signInMarginSeconds,
+        cancellation: cancellation
+      ),
+      arguments: arguments
     )
   }
 
@@ -327,6 +356,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
     struct ProfileResponse: Decodable {
       let id: String?
+      let name: String?
       let provider: String?
       let signInRequired: Bool?
       let otherVolumeFolderCount: UInt64?
@@ -368,15 +398,32 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
     /// The profiles whose provider refused the sign-in.
     var signInRequired: [SignInRequest] {
-      (profiles ?? []).compactMap { profile in
+      let profiles = profiles ?? []
+      return profiles.compactMap { profile in
         guard profile.signInRequired == true, let id = profile.id,
           let provider = profile.provider
         else {
           return nil
         }
-        return SignInRequest(providerKind: provider, profileId: id)
+        let name = profile.name.flatMap { $0.isEmpty ? nil : $0 } ?? id
+        return SignInRequest(
+          providerKind: provider, profileId: id, profileName: profiles.count > 1 ? name : nil)
       }
     }
+  }
+
+  /// Mirrors `core/cli/src/commands/profiles.rs::ProfilesListReport`.
+  private struct ProfilesListResponse: Decodable {
+    struct Profile: Decodable {
+      let id: String
+      let name: String
+      let provider: String
+      let localRoot: String?
+      let cloudRoot: String?
+      let enabled: Bool
+    }
+
+    let profiles: [Profile]
   }
 
   private func actionCommand(_ action: String) throws -> DaemonLifecycleActionResult {
@@ -418,17 +465,20 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
   }
 
-  private func runExpectingSuccess(arguments: [String], timeoutSeconds: Int? = nil) throws -> Data {
+  private func runExpectingSuccess(arguments: [String]) throws -> Data {
+    logRun(arguments)
+    return try output(of: runner.run(arguments: arguments), arguments: arguments)
+  }
+
+  private func logRun(_ arguments: [String]) {
     logger.debug(
       "Running vapor CLI command",
       metadata: ["arguments": arguments.joined(separator: " ")]
     )
-    let result =
-      if let timeoutSeconds {
-        try runner.run(arguments: arguments, timeoutSeconds: timeoutSeconds)
-      } else {
-        try runner.run(arguments: arguments)
-      }
+  }
+
+  /// What a command that ended well wrote to its standard output.
+  private func output(of result: VaporCLIResult, arguments: [String]) throws -> Data {
     // Not logged here: the error holds all of it, and each caller logs
     // it with what it means there.
     guard result.exitCode == 0 else {

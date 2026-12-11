@@ -18,10 +18,9 @@ are provider-neutral unless a section says otherwise.
   auth expired`, hidden): a sign-in that comes late gets a page that
   says to sign in again, where the browser showed a refused connection
   before. The process holds no secret and answers every request with
-  that one page. The Mac app ends the command after 5 minutes, because
-  its Sign In button is off while the command runs. It runs the browser flow
-  only from a terminal; `--browser` runs it without one (the app's
-  Sign In button). A token made elsewhere goes in on stdin (`<command
+  that one page. The command runs the browser flow only from a
+  terminal; `--browser` runs it without one (the app's Sign In
+  button). A token made elsewhere goes in on stdin (`<command
   that prints the token> | vapor auth login --token -`); a token given
   as an argument is refused and not stored, because an argument shows
   in the process list and stays in the shell history.
@@ -357,10 +356,22 @@ file, so it holds the profile instead of failing work
   show a hold of a sync folder, a one-way hold, or a cloud folder
   not reached yet, and after it the ask for a sign-in; sync stays
   paused (`docs/tasks/core.md`). In the macOS app the menu bar mark turns orange, and
-  the Dashboard and the menu show the notice with a Sign In button,
-  which runs `vapor auth login --profile <id> --browser` from
-  the bundled CLI. When that command fails, its reason shows under the
-  button and in the menu, such as a login keychain that is locked.
+  the Dashboard and the menu show the notice with a Sign In button for
+  each profile on hold, which runs `vapor auth login --profile <id>
+  --browser` from the bundled CLI. When that command fails, its reason
+  shows under the button and in the menu, such as a login keychain
+  that is locked.
+- **Sign In again.** The button stays active while the browser has the
+  consent page. A press ends the command that waits and starts a new
+  one, with a new page. The page of the ended command then leads to a
+  refused connection, and only the newest page signs in. Each command
+  listens on a port of its own, so the sign-ins of two profiles can
+  wait at one time. The app sets no shorter limit: the command ends by
+  itself after 30 minutes, and its reason shows under the button. The
+  end of the app ends every command that waits.
+- **After the consent.** The app opens its main window in front of the
+  browser and says that the sign-in is stored, until the daemon has
+  read it (below).
 - **Recovery.** `vapor auth login` replaces the stored token set. The
   provider dropped its cached tokens when Google refused them, so the
   daemon's next root check (every 15 seconds) reads the secret store

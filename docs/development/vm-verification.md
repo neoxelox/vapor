@@ -439,6 +439,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V39 `no-keychain-sign-in` | shared | With no login keychain in its home directory, a write of the secret store ends at once with the reason, `vapor auth login` gives the reason before it reads a token or opens the browser, `vapor auth status` says signed-out, and no keychain dialog opens. |
 | V40 `keychain-sign-in` | shared | With the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names only the daemon and the CLI of the app. Another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again. Over an item that another program made, a sign-in fails with what to do in Keychain Access, never says that it signed in, and keeps the item. On a locked keychain a sign-in says how to unlock it before it reads a token or opens the browser, and removes nothing; a daemon that starts then waits with that reason, which the app shows under its status, asks for no sign-in, and reads the sign-in once the keychain is unlocked. |
 | V44 `failed-sign-in-says-why` | shared | A Sign In of the app that fails shows the reason of the CLI under its button and in the menu, and a sign-in that works takes the notice and the reason away. |
+| V67 `sign-in-again-while-one-waits` | shared | While a sign-in waits for the browser the button stays active. A press ends the command that waits and starts a new one, so one command runs and no other. |
+| V68 `sign-in-brings-the-app-back` | shared | With the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed. The notice of that profile then goes once the daemon read the sign-in. The page of Google is a stand-in inside the guest (`tools/vm/src/scenarios/google.py`): the guest has no Internet, and a real consent needs a person. |
+| V69 `sign-ins-of-two-profiles` | shared | With two profiles that need a sign-in, each has its own button and both can wait at one time. A sign-in that fails says why under the button of its profile while the other still waits. |
+| V70 `quit-ends-a-sign-in` | shared | Quit Vapor ends the sign-in that waits for the browser, so no command of it stays. |
 | V41 `finder-puts-back-a-trashed-file` | shared | With `trash.useSystem` on (the default trash is Vapor's own folder), a file that a deletion in the cloud folder sends to the trash of macOS has Put Back in Finder, and the file that Put Back returns reaches the cloud folder again, with nothing else changed. |
 | V71 `menu-on-a-slow-mac` | shared | The steps of the harness reach the app also when every click is a press of 900 ms, as on a Mac that stands still in the middle of a click: the menu opens, its item acts, a control of the window acts, and the menu closes. |
 
@@ -631,8 +635,8 @@ pace that the daemon reports.
   says. Whether the screen looks right is the owner's judgement, from
   the screenshots.
 - **The Google sign-in in a scenario.** No scenario of the suite asks
-  for the Internet yet, so none signs in. A manual guest with
-  `--internet` can.
+  for the Internet yet, so none signs in to Google, and `V68` uses a
+  stand-in. A manual guest with `--internet` can.
 - **Gatekeeper and notarization.** The image has Gatekeeper and System
   Integrity Protection off, and a local build is signed ad hoc.
 - **An upgrade** from an older release, and what a removal leaves.

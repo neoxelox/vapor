@@ -18,6 +18,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var healths: [ServiceHealthOutcome] = [.running]
     var statuses: [DaemonStatusSnapshot?] = [.sample()]
     var autoLaunchEnabled = true
+    var profiles: [SyncProfile] = []
+    var profileLists = 0
   }
 
   private let lock = NSLock()
@@ -26,6 +28,10 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var bootstrapResult: DaemonLifecycleActionResult = .started
   public var restartResult: DaemonLifecycleActionResult = .started
   public var uninstallResult: DaemonLifecycleActionResult = .unchanged
+  /// Whether a sign-in waits for its browser, or ends at once.
+  public var signInsWait = false
+  private var browsers: [String: [DispatchSemaphore]] = [:]
+  private let signInStarted = DispatchSemaphore(value: 0)
   /// Hears each operation as it happens.
   public var onOperation: (String) -> Void = { _ in }
 
@@ -66,6 +72,18 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var autoLaunchEnabled: Bool {
     get { lock.withLock { answers.autoLaunchEnabled } }
     set { lock.withLock { answers.autoLaunchEnabled = newValue } }
+  }
+
+  /// What `vapor profiles list` names.
+  public var profileList: [SyncProfile] {
+    get { lock.withLock { answers.profiles } }
+    set { lock.withLock { answers.profiles = newValue } }
+  }
+
+  /// How many times the profiles were listed. Not one of `operations`:
+  /// a list is no action, and no part of each read.
+  public var profileLists: Int {
+    lock.withLock { answers.profileLists }
   }
 
   private func record(_ operation: String) throws {
@@ -129,12 +147,52 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return status
   }
 
+  public func profiles() throws -> [SyncProfile] {
+    try lock.withLock {
+      answers.profileLists += 1
+      if let failure = answers.failures["profiles"] {
+        throw failure
+      }
+      return answers.profiles
+    }
+  }
+
   public func reconcile() throws {
     try record("reconcile")
   }
 
-  public func signIn(profile: String) throws {
-    try record("sign-in(\(profile))")
+  /// Waits for its browser while `signInsWait` is on, as the real one
+  /// does: until the app ends it, or the test with `finishSignIn`.
+  public func signIn(profile: String, cancellation: VaporCLICancellation) throws {
+    let operation = "sign-in(\(profile))"
+    guard signInsWait else {
+      return try record(operation)
+    }
+    let ended = DispatchSemaphore(value: 0)
+    cancellation.onCancel { ended.signal() }
+    lock.withLock {
+      answers.operations.append(operation)
+      browsers[profile, default: []].append(ended)
+    }
+    signInStarted.signal()
+    ended.wait()
+    if cancellation.isCancelled {
+      lock.withLock { answers.operations.append("sign-in-ended(\(profile))") }
+      throw CancellationError()
+    }
+    if let failure = failures[operation] {
+      throw failure
+    }
+  }
+
+  /// Returns when one more sign-in waits for its browser.
+  public func waitForSignIn() {
+    signInStarted.wait()
+  }
+
+  /// The browser of the last sign-in of `profile` answers.
+  public func finishSignIn(of profile: String) {
+    _ = lock.withLock { browsers[profile]?.last }?.signal()
   }
 }
 

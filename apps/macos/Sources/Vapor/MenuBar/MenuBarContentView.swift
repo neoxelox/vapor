@@ -3,9 +3,7 @@ import VaporCore
 import VaporShell
 
 struct MenuBarContentView: View {
-  @Environment(\.openWindow) private var openWindow
   @ObservedObject var viewModel: AppShellViewModel
-  let mainWindowID: String
   let openVaporAction: () -> Void
   let quitVaporAction: () -> Void
 
@@ -29,7 +27,6 @@ struct MenuBarContentView: View {
       Divider()
       Button(viewModel.localized("menubar_open_vapor")) {
         openVaporAction()
-        openWindow(id: mainWindowID)
       }
       if viewModel.state.crashLoopPaused {
         Button(viewModel.localized("menubar_acknowledge_crash_loop_pause")) {

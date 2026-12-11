@@ -81,7 +81,7 @@ extension AppShellViewModel {
       return
     }
     state.decisions = status.decisions
-    state.signInRequired = status.signInRequired
+    applySignIns(status.signInRequired, isFollowedUp: reading.isFollowedUp)
     if !status.provider.isEmpty {
       state.providerName = VaporConstants.Provider.displayName(forKind: status.provider)
     }
@@ -105,9 +105,6 @@ extension AppShellViewModel {
     }
     if status.scanIsRunning {
       clearFailure(of: .syncNow)
-    }
-    if status.signInRequired.isEmpty {
-      clearFailure(of: .signIn)
     }
   }
 

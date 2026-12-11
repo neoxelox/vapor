@@ -83,9 +83,7 @@ func needsUserActionFollowsEveryStateOnlyTheUserCanClear() {
 
   state.signInRequired = [SignInRequest(providerKind: "gdrive", profileId: "default")]
   #expect(state.needsUserAction)
-  #expect(state.signInProviderName == "Google Drive")
   state.signInRequired = []
-  #expect(state.signInProviderName == nil)
 
   state.decisions = 1
   #expect(state.needsUserAction)

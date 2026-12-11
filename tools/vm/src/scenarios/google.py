@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""A stand-in for the two hosts of Google that a browser sign-in talks
+to: the page where the user accepts, and the address that gives the
+sign-in for the code. Every value is fake.
+
+  google.py start    this Mac takes 127.0.0.1 for the two hosts, and
+                     trusts an authority made here
+  google.py accept   the page of the sign-in that waits accepts
+  google.py stop     everything as it was
+
+It changes the hosts file and the trust of the system, so it runs in a
+Tier VM guest only: `main` ends it anywhere else before it does
+anything. The keys stay in a folder of the guest's home and go with
+`stop`.
+"""
+import http.server
+import json
+import os
+import pathlib
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+
+HOSTS = ("accounts.google.com", "oauth2.googleapis.com")
+AUTHORITY = "Vapor VM sign-in test authority"
+KEYCHAIN = "/Library/Keychains/System.keychain"
+RESULTS = "/Volumes/My Shared Files/results"
+FOLDER = pathlib.Path.home() / ".vapor-vm-google"
+ACCEPTED = FOLDER / "accepted"
+MARK = "# vapor-vm-google"
+
+# The page asks again on its own address until `accept`, which takes
+# the place of the person who accepts.
+PAGE = b"""<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="1">
+<title>Stand-in for Google</title>
+<body style="font: 24px -apple-system; margin: 4em">
+<p>Stand-in for the page of Google.</p><p>A person accepts here.</p>
+"""
+
+CONFIG = f"""[req]
+distinguished_name = name
+[name]
+[authority]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[host]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = {", ".join(f"DNS:{host}" for host in HOSTS)}
+authorityKeyIdentifier = keyid
+"""
+
+
+def run(*command, check=True):
+    return subprocess.run(command, cwd=FOLDER, check=check, capture_output=True, text=True)
+
+
+def sudo(*command, check=True):
+    return run("sudo", "-n", *command, check=check)
+
+
+class Google(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        address = urllib.parse.urlsplit(self.path)
+        query = dict(urllib.parse.parse_qsl(address.query))
+        if address.path != "/o/oauth2/v2/auth":
+            self.send_error(404)
+        elif ACCEPTED.exists() and ACCEPTED.read_text() == query.get("redirect_uri"):
+            ACCEPTED.unlink()
+            answer = urllib.parse.urlencode({"state": query["state"], "code": "4/vapor-vm-test"})
+            self.send_response(302)
+            self.send_header("Location", f"{query['redirect_uri']}/?{answer}")
+            self.end_headers()
+        else:
+            self.answer("text/html", PAGE)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        sign_in = {
+            "access_token": "ya29.test",
+            "refresh_token": "1//vapor-vm-test",
+            "expires_in": 3599,
+        }
+        self.answer("application/json", json.dumps(sign_in).encode())
+
+    def answer(self, kind, body):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def serve():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(FOLDER / "host.pem", FOLDER / "host.key")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 443), Google)
+    # The handshake runs in the thread of the request: a browser opens
+    # connections that send nothing, and one of them in the accept loop
+    # would hold every other.
+    server.socket = context.wrap_socket(
+        server.socket, server_side=True, do_handshake_on_connect=False)
+    server.serve_forever()
+
+
+def start():
+    stop()
+    FOLDER.mkdir(mode=0o700)
+    (FOLDER / "openssl.cnf").write_text(CONFIG)
+    for name in ("authority", "host"):
+        run("openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{name}.key")
+    run("openssl", "req", "-x509", "-new", "-sha256", "-key", "authority.key", "-days", "2",
+        "-config", "openssl.cnf", "-extensions", "authority", "-subj", f"/CN={AUTHORITY}",
+        "-out", "authority.pem")
+    run("openssl", "req", "-new", "-key", "host.key", "-config", "openssl.cnf",
+        "-subj", f"/CN={HOSTS[0]}", "-out", "host.csr")
+    run("openssl", "x509", "-req", "-sha256", "-in", "host.csr", "-CA", "authority.pem",
+        "-CAkey", "authority.key", "-CAcreateserial", "-days", "2",
+        "-extfile", "openssl.cnf", "-extensions", "host", "-out", "host.pem")
+    sudo("security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", KEYCHAIN, "authority.pem")
+    hosts = pathlib.Path("/etc/hosts").read_text().rstrip("\n")
+    write_hosts(f"{hosts}\n127.0.0.1 {' '.join(HOSTS)} {MARK}\n")
+    with open(FOLDER / "server.log", "w") as log:
+        # Port 443 of one address takes the superuser.
+        subprocess.Popen(
+            ["sudo", "-n", f"HOME={pathlib.Path.home()}", sys.executable, __file__, "serve"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    address = f"https://{HOSTS[0]}/o/oauth2/v2/auth"
+    run("curl", "-fsS", "--retry", "20", "--retry-connrefused", "--retry-delay", "1",
+        "--cacert", "authority.pem", "-o", "/dev/null", address)
+    # curl takes the hosts file by itself when mDNSResponder has no
+    # answer. nscurl has the resolver and the trust of Safari, and ends
+    # well whatever it gets.
+    page = run("nscurl", address).stdout.encode()
+    if PAGE not in page:
+        sys.exit(f"google.py: a browser does not get the page: {page[:500]}")
+
+
+def accept():
+    # Safari opens the pages of its last session again, and their
+    # sign-ins are over. A person accepts the page of the one that waits.
+    waiting = run("pgrep", "-f", "[v]apor auth login").stdout.split()
+    listens = run("lsof", "-nP", "-a", "-p", ",".join(waiting), "-iTCP", "-sTCP:LISTEN", "-Fn")
+    address = next(line[1:] for line in listens.stdout.splitlines() if line.startswith("n"))
+    ACCEPTED.write_text(f"http://{address}")
+    for _ in range(60):
+        if not ACCEPTED.exists():
+            return
+        time.sleep(0.5)
+    log = (FOLDER / "server.log").read_text()[-1000:]
+    sys.exit(f"google.py: the browser did not ask for the page again; the log ends with: {log}")
+
+
+def stop():
+    if not FOLDER.exists():
+        return
+    sudo("pkill", "-f", "[g]oogle.py serve", check=False)
+    hosts = pathlib.Path("/etc/hosts").read_text().splitlines(keepends=True)
+    write_hosts("".join(line for line in hosts if MARK not in line))
+    # The record of its trust stays: macOS asks for a password to remove
+    # one. It names a certificate whose key goes away here.
+    sudo("security", "delete-certificate", "-c", AUTHORITY, KEYCHAIN, check=False)
+    subprocess.run(["rm", "-rf", str(FOLDER)], check=True)
+
+
+def write_hosts(text):
+    (FOLDER / "hosts").write_text(text)
+    # Never a copy onto the file: that empties it first, and
+    # mDNSResponder, which reads it at each change, can read it empty
+    # and miss what comes after.
+    sudo("cp", "hosts", "/etc/hosts.new")
+    sudo("mv", "/etc/hosts.new", "/etc/hosts")
+    sudo("killall", "-HUP", "mDNSResponder")
+
+
+def main():
+    guest = subprocess.run(
+        ["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"], capture_output=True, text=True)
+    if guest.stdout.strip() != "1" or not os.path.isdir(RESULTS):
+        sys.exit("google.py: not a Tier VM guest; stop")
+    steps = {"start": start, "accept": accept, "stop": stop, "serve": serve}
+    try:
+        steps[sys.argv[1]]()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"google.py: {' '.join(error.cmd)}: {error.stderr.strip()}")
+
+
+if __name__ == "__main__":
+    main()

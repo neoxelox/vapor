@@ -69,12 +69,12 @@ const ITEM: &str = "auth.default.gdrive.token";
 
 /// The login keychain of the user of the guest, and the password of
 /// that user in the guest image.
-const LOGIN_KEYCHAIN: &str = "$HOME/Library/Keychains/login.keychain-db";
-const GUEST_PASSWORD: &str = "admin";
+pub(super) const LOGIN_KEYCHAIN: &str = "$HOME/Library/Keychains/login.keychain-db";
+pub(super) const GUEST_PASSWORD: &str = "admin";
 
 /// A Google Drive client with plainly fake values.
-const FAKE_CLIENT_ID: &str = "vapor-vm-test.apps.googleusercontent.com";
-const FAKE_CLIENT_SECRET: &str = "vapor-vm-test-secret";
+pub(super) const FAKE_CLIENT_ID: &str = "vapor-vm-test.apps.googleusercontent.com";
+pub(super) const FAKE_CLIENT_SECRET: &str = "vapor-vm-test-secret";
 
 /// What the browser sign-in prints before it opens the browser.
 const BROWSER_PROMPT: &str = "Open this URL in your browser";
@@ -252,7 +252,7 @@ fn keychain_sign_in(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 /// Leaves the shared guest as the sign-ins found it.
-fn restore_keychain(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn restore_keychain(ctx: &Ctx) -> Result<(), Failure> {
     // The guest is shared: no sign-in waits and no dialog stays, the
     // keychain is unlocked again, the sign-in is removed from it, the
     // copy from its disk, and the client from the environment of the
@@ -637,7 +637,7 @@ fn access_list(ctx: &Ctx) -> Result<Vec<String>, Failure> {
     Ok(readers)
 }
 
-fn restart_daemon(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn restart_daemon(ctx: &Ctx) -> Result<(), Failure> {
     ctx.guest.sh_ok(&format!(
         "launchctl kickstart -k gui/$(id -u)/{DAEMON_LABEL}"
     ))?;

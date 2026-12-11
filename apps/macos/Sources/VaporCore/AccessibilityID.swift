@@ -59,6 +59,12 @@ public enum AccessibilityID {
     public static let restart = "notice.restart"
     public static let signIn = "notice.sign-in"
     public static let signInButton = "notice.sign-in-button"
+    public static let signInProgress = "notice.sign-in-progress"
+    /// Holds the three above for one profile, because more than one can
+    /// wait for a sign-in.
+    public static func signInProfile(_ profileId: String) -> String {
+      "notice.sign-in-profile.\(profileId)"
+    }
     public static let decisions = "notice.decisions"
     public static let loginItemApproval = "notice.login-item-approval"
     public static let openLoginItemSettings = "notice.open-login-item-settings"

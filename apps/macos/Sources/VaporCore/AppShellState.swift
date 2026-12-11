@@ -133,8 +133,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// Profiles whose provider refused the sign-in (an expired or revoked
   /// token). Sync is on hold for each until the user signs in again.
   public var signInRequired: [SignInRequest]
-  /// A browser sign-in started from the app is waiting for the user.
-  public var signInInProgress: Bool
+  /// How far the sign-in of each profile is that the user started from
+  /// the app, by the id of the profile.
+  public var signIns: [String: SignInProgress]
   /// Folders inside the sync folders that are on another disk, so they
   /// do not sync.
   public var otherVolumeFolders: OtherVolumeFolders
@@ -167,7 +168,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
     scanIsWaiting: Bool = false,
     scanIsRunning: Bool = false,
     signInRequired: [SignInRequest] = [],
-    signInInProgress: Bool = false,
+    signIns: [String: SignInProgress] = [:],
     otherVolumeFolders: OtherVolumeFolders = .none,
     filesStillWritten: UInt64 = 0,
     actionFailure: ActionFailure? = nil
@@ -192,7 +193,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
     self.scanIsWaiting = scanIsWaiting
     self.scanIsRunning = scanIsRunning
     self.signInRequired = signInRequired
-    self.signInInProgress = signInInProgress
+    self.signIns = signIns
     self.otherVolumeFolders = otherVolumeFolders
     self.filesStillWritten = filesStillWritten
     self.actionFailure = actionFailure
@@ -243,12 +244,6 @@ public struct AppShellState: Equatable, Codable, Sendable {
     vaporDirectoryPath: VaporPaths.resolveVaporDirectoryURL().path,
     crashLoopPaused: false
   )
-
-  /// The provider to name in the sign-in notice, `nil` while no
-  /// profile waits on a sign-in.
-  public var signInProviderName: String? {
-    signInRequired.first.map { VaporConstants.Provider.displayName(forKind: $0.providerKind) }
-  }
 
   public var hasConfigurationIssue: Bool {
     configurationIssuePath != nil

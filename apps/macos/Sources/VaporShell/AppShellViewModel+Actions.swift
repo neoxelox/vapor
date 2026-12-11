@@ -6,13 +6,12 @@ import VaporCore
 /// the daemon when it ended, so the screen does not wait for the next
 /// health tick.
 extension AppShellViewModel {
-  /// Runs `operation` on `queue` (the lifecycle queue when there is
-  /// none), hands its result to `completion`, and reads the daemon.
-  /// `isSettled` says when the daemon shows the effect of an action that
-  /// worked; the reads until then are bounded.
+  /// Runs `operation` on the lifecycle queue, hands its result to
+  /// `completion`, and reads the daemon. `isSettled` says when the
+  /// daemon shows the effect of an action that worked; the reads until
+  /// then are bounded.
   func perform<Value: Sendable>(
     _ action: ShellAction,
-    on queue: DispatchQueue? = nil,
     until isSettled: @escaping DaemonHealthMonitor.Settled = { reading, _ in reading.isSettled },
     _ operation: @escaping @Sendable (DaemonLifecycleManager) throws -> Value,
     completion: @escaping @MainActor (Result<Value, any Error>) -> Void = { _ in }
@@ -20,7 +19,7 @@ extension AppShellViewModel {
     state.actionFailure = nil
     let daemonLifecycleManager = self.daemonLifecycleManager
 
-    (queue ?? lifecycleQueue).async { [weak self] in
+    lifecycleQueue.async { [weak self] in
       let result = Result { try operation(daemonLifecycleManager) }
       // The main queue keeps the results in their order, which a task
       // for each of them would not.
@@ -32,11 +31,11 @@ extension AppShellViewModel {
         case .success:
           self.clearFailure(of: action)
           completion(result)
-          self.healthMonitor.readNow(until: isSettled)
+          self.readDaemon(until: isSettled)
         case .failure(let error):
           self.report(error, of: action)
           completion(result)
-          self.healthMonitor.readNow()
+          self.readDaemon()
         }
       }
     }
