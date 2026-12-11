@@ -6,8 +6,8 @@
 //! `register_for_auto_launch` and `unregister_for_auto_launch` (the
 //! service steps, before the caller writes the key with
 //! `record_auto_launch`), `register_unexpected_daemon_exit`,
-//! `start_daemon_if_allowed`, `stop_daemon_for_termination`, and
-//! `acknowledge_crash_loop_pause`, over a durable-state and
+//! `start_daemon_if_allowed`, `stop_daemon_for_termination`,
+//! `replace_daemon`, and `acknowledge_crash_loop_pause`, over a durable-state and
 //! health-check layer:
 //!
 //! - With a [`LifecycleStateStore`] attached, crash-loop bookkeeping is
@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vapor_platform::{ServiceInstallError, ServiceInstaller, ServiceStatus};
+use vapor_shared::constants::service;
 
 use crate::auto_launch::{AutoLaunchSettingStore, JsonFileError};
 use crate::crash_loop::{CrashLoopDecision, CrashLoopGuard, CrashLoopPolicy};
@@ -107,7 +108,8 @@ pub enum DaemonHealthCheckOutcome {
     /// An unexpected exit was detected (or a pending backoff elapsed)
     /// and the daemon was restarted.
     RestartedAfterCrash,
-    /// An unexpected exit is registered; restart deferred by backoff.
+    /// The daemon is down and meant to run. Its start waits for the end
+    /// of a backoff, or for the restart that stopped it.
     RestartDeferred(Duration),
     /// Crash-loop pause engaged; awaiting user acknowledgement.
     CrashLoopPaused,
@@ -140,11 +142,13 @@ struct Inner {
     /// Wall-clock mirror of the guard's most recent crash, kept for
     /// persistence (the guard itself is `Instant`-based).
     last_crash_at_ms: Option<u64>,
-    /// True after any successful start; false after an expected stop /
-    /// uninstall. `check_daemon_health` only treats an absent daemon as
-    /// a crash while this is set.
+    /// True after a start, also one that the guard holds; false after
+    /// an expected stop / uninstall. `check_daemon_health` only treats an
+    /// absent daemon as a crash while this is set.
     daemon_should_be_running: bool,
-    /// A registered unexpected exit whose restart hasn't happened yet.
+    /// A start is due and has not happened yet: after a registered
+    /// crash, in a restart, or for a start that the guard holds. An exit
+    /// seen while this is set is not counted.
     awaiting_restart: bool,
     /// When a stop was last asked for (wall clock, milliseconds).
     stop_requested_at_ms: Option<u64>,
@@ -299,6 +303,10 @@ impl DaemonLifecycleManager {
         // the daemon is actually relaunched).
         let relaunch_delay = self.relaunch_delay(now);
         if relaunch_delay > Duration::ZERO {
+            // With no job there is nothing that a check could start.
+            if self.installer.status()? != ServiceStatus::NotInstalled {
+                self.with_inner(|inner| self.hold_start_locked(inner, now))?;
+            }
             return Ok(DaemonLifecycleActionResult::RelaunchDeferred(
                 relaunch_delay,
             ));
@@ -416,7 +424,8 @@ impl DaemonLifecycleManager {
     /// An explicit start needs a
     /// registered service definition; without one the answer is
     /// [`DaemonLifecycleActionResult::NotInstalled`], and the guard's
-    /// bookkeeping stays untouched.
+    /// bookkeeping stays untouched. A start that the guard holds is done
+    /// by a later check.
     pub fn start_daemon_if_allowed(
         &self,
         now: Instant,
@@ -445,13 +454,16 @@ impl DaemonLifecycleManager {
         Ok(())
     }
 
-    /// Stops the daemon so that the installed binary takes its place:
-    /// what an update needs. Unlike a stop the user asked for, the
+    /// Stops the daemon so that a new one takes its place: what a
+    /// restart and an update need. Unlike a stop the user asked for, the
     /// daemon is still meant to run, and that is written before the
     /// signal. So whatever the stop and the start then do (a daemon
-    /// slow to exit, a crash-loop backoff that holds the start), the
-    /// next check brings the daemon up, and the exit is not counted as
-    /// a crash.
+    /// slow to exit, a crash-loop backoff that holds the start), a later
+    /// check brings the daemon up, and the exit is not counted as a
+    /// crash. The time of the stop is written too, and it is cleared
+    /// once the old daemon is gone: in between, a check leaves these
+    /// marks alone and starts nothing. A daemon that the supervisor
+    /// started there would be taken for the old one, and ended.
     pub fn replace_daemon(
         &self,
         now: Instant,
@@ -459,13 +471,24 @@ impl DaemonLifecycleManager {
         self.with_inner(|inner| {
             inner.daemon_should_be_running = true;
             inner.awaiting_restart = true;
-            inner.stop_requested_at_ms = None;
+            inner.stop_requested_at_ms = Some(self.wall_clock.now_ms());
             self.persist_locked(inner, now)
         })?;
-        let stopped = self.installer.stop_daemon();
-        let started = self.start_daemon_if_allowed_inner(now)?;
-        stopped?;
-        Ok(started)
+        self.installer.stop_daemon()?;
+        let still_wanted = self.with_inner(|inner| {
+            // A stop takes seconds, and a stop that the user asked for
+            // from another process meanwhile is the last word.
+            self.reload_locked(inner, now)?;
+            if inner.daemon_should_be_running {
+                inner.stop_requested_at_ms = None;
+                self.persist_locked(inner, now)?;
+            }
+            Ok::<_, DaemonLifecycleError>(inner.daemon_should_be_running)
+        })?;
+        if !still_wanted {
+            return Ok(DaemonLifecycleActionResult::Stopped);
+        }
+        self.start_daemon_if_allowed_inner(now)
     }
 
     /// One supervision tick (the engine behind `vapor service check`).
@@ -476,6 +499,8 @@ impl DaemonLifecycleManager {
     /// - running → healthy (clears any pending-restart bookkeeping);
     /// - not installed → nothing to supervise;
     /// - stopped while expected stopped → fine;
+    /// - stopped by a restart that has not started the new one yet → left
+    ///   to that restart for `RESTART_LIMIT_SECONDS`;
     /// - stopped while expected running → an unexpected exit. The first
     ///   observation registers the crash with the guard; subsequent
     ///   observations of the same exit re-check the backoff instead of
@@ -542,11 +567,7 @@ impl DaemonLifecycleManager {
     ) -> Result<DaemonHealthCheckOutcome, DaemonLifecycleError> {
         match status {
             ServiceStatus::Running => {
-                let stopping = inner.stop_requested_at_ms.is_some_and(|at_ms| {
-                    self.wall_clock.now_ms().saturating_sub(at_ms)
-                        <= vapor_shared::constants::service::STOP_GRACE_SECONDS * 1_000
-                });
-                if stopping {
+                if self.stop_asked_within(inner, service::STOP_GRACE_SECONDS) {
                     // A stop was asked for moments ago and the daemon
                     // has not exited yet. It is on its way out.
                     return Ok(DaemonHealthCheckOutcome::Running);
@@ -607,12 +628,25 @@ impl DaemonLifecycleManager {
                 if remaining > Duration::ZERO {
                     return Ok(DaemonHealthCheckOutcome::RestartDeferred(remaining));
                 }
+                if self.stop_asked_within(inner, service::RESTART_LIMIT_SECONDS) {
+                    return Ok(DaemonHealthCheckOutcome::RestartDeferred(Duration::ZERO));
+                }
                 self.installer.start_daemon()?;
                 inner.awaiting_restart = false;
+                inner.stop_requested_at_ms = None;
                 self.persist_locked(inner, now)?;
                 Ok(DaemonHealthCheckOutcome::RestartedAfterCrash)
             }
         }
+    }
+
+    /// Whether a stop that nothing ended yet was asked for within the
+    /// last `seconds`. A clock that was set back does not make the stop
+    /// recent for longer.
+    fn stop_asked_within(&self, inner: &Inner, seconds: u64) -> bool {
+        inner
+            .stop_requested_at_ms
+            .is_some_and(|at_ms| self.wall_clock.now_ms().abs_diff(at_ms) <= seconds * 1_000)
     }
 
     fn start_daemon_if_allowed_inner(
@@ -627,6 +661,7 @@ impl DaemonLifecycleManager {
             };
 
             if remaining > Duration::ZERO {
+                self.hold_start_locked(inner, now)?;
                 return Ok(DaemonLifecycleActionResult::RelaunchDeferred(remaining));
             }
 
@@ -637,6 +672,28 @@ impl DaemonLifecycleManager {
             self.persist_locked(inner, now)?;
             Ok(DaemonLifecycleActionResult::Started)
         })
+    }
+
+    /// Records a start that the crash-loop guard holds. A daemon that
+    /// the user stopped is meant to run from here on, so the check after
+    /// the delay, or after the acknowledgement of a pause, starts it. The
+    /// time of the stop stays only while the old daemon is on its way
+    /// out. With a daemon that is meant to run already nothing changes,
+    /// so an exit that no check saw yet still counts as a crash.
+    fn hold_start_locked(
+        &self,
+        inner: &mut Inner,
+        now: Instant,
+    ) -> Result<(), DaemonLifecycleError> {
+        if inner.daemon_should_be_running {
+            return Ok(());
+        }
+        inner.daemon_should_be_running = true;
+        inner.awaiting_restart = true;
+        if self.installer.status()? != ServiceStatus::Running {
+            inner.stop_requested_at_ms = None;
+        }
+        self.persist_locked(inner, now)
     }
 
     /// Writes the current bookkeeping to the durable store, when one is
@@ -1360,6 +1417,238 @@ mod tests {
             .expect("check");
         assert_eq!(outcome, DaemonHealthCheckOutcome::RestartedAfterCrash);
         assert_eq!(store.current().expect("state").consecutive_crashes, crashes);
+    }
+
+    type Stop = Box<dyn Fn() -> Result<(), ServiceInstallError> + Send + Sync>;
+
+    /// The fake installer with a stop of the test's own: what another
+    /// process does while the stop runs, and how the stop ends.
+    struct StopsAs {
+        inner: Arc<InMemoryServiceInstaller>,
+        stop: Stop,
+    }
+
+    impl ServiceInstaller for StopsAs {
+        fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
+            self.inner.install_and_enable()
+        }
+        fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
+            self.inner.disable_and_uninstall()
+        }
+        fn start_daemon(&self) -> Result<(), ServiceInstallError> {
+            self.inner.start_daemon()
+        }
+        fn stop_daemon(&self) -> Result<(), ServiceInstallError> {
+            (self.stop)()
+        }
+        fn kill_daemon(&self) -> Result<(), ServiceInstallError> {
+            self.inner.kill_daemon()
+        }
+        fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
+            self.inner.status()
+        }
+        fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+            self.inner.installed_environment()
+        }
+        fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+            self.inner.held_without_definition()
+        }
+    }
+
+    fn manager_that_stops(
+        daemon: &Arc<InMemoryServiceInstaller>,
+        store: &Arc<InMemoryLifecycleStateStore>,
+        clock: &Arc<FixedWallClock>,
+        stop: impl Fn() -> Result<(), ServiceInstallError> + Send + Sync + 'static,
+    ) -> DaemonLifecycleManager {
+        DaemonLifecycleManager::with_durable_state(
+            Arc::new(StopsAs {
+                inner: daemon.clone(),
+                stop: Box::new(stop),
+            }),
+            Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true))),
+            check_policy(),
+            store.clone(),
+            clock.clone(),
+        )
+        .expect("manager")
+    }
+
+    #[test]
+    fn a_start_that_the_guard_holds_hides_no_crash_from_the_next_check() {
+        let installer = installed_installer();
+        let store = Arc::new(InMemoryLifecycleStateStore::new());
+        let clock = Arc::new(FixedWallClock::at(0));
+        let manager = durable_manager_with(installer.clone(), store.clone(), clock, check_policy());
+        let t0 = Instant::now();
+        manager.start_daemon_if_allowed(t0).expect("start");
+        for _ in 0..2 {
+            installer.set_status_for_testing(ServiceStatus::Running);
+            manager.check_daemon_health(t0).expect("running");
+            installer.set_status_for_testing(ServiceStatus::Stopped);
+            manager.check_daemon_health(t0).expect("crash");
+        }
+        // The daemon runs again before the backoff ends, and it exits
+        // once more. The start comes before the check that sees it.
+        installer.set_status_for_testing(ServiceStatus::Running);
+        manager.check_daemon_health(t0).expect("running");
+        installer.set_status_for_testing(ServiceStatus::Stopped);
+        let crashes = store.current().expect("state").consecutive_crashes;
+        assert!(matches!(
+            manager.start_daemon_if_allowed(t0).expect("start"),
+            DaemonLifecycleActionResult::RelaunchDeferred(_)
+        ));
+
+        manager.check_daemon_health(t0).expect("check");
+        assert_eq!(
+            store.current().expect("state").consecutive_crashes,
+            crashes + 1
+        );
+    }
+
+    #[test]
+    fn a_check_while_the_replaced_daemon_exits_makes_no_crash_of_the_exit() {
+        let daemon = Arc::new(InMemoryServiceInstaller::new(descriptor()));
+        let store = Arc::new(InMemoryLifecycleStateStore::new());
+        let clock = Arc::new(FixedWallClock::at(0));
+        let supervisor =
+            || durable_manager_with(daemon.clone(), store.clone(), clock.clone(), check_policy());
+        let t0 = Instant::now();
+        supervisor().bootstrap_if_needed(t0).expect("bootstrap");
+        // Two crashes put a backoff on the next start, and the daemon
+        // runs again before its end: something else started it.
+        for second in [1, 2] {
+            daemon.set_status_for_testing(ServiceStatus::Stopped);
+            supervisor()
+                .check_daemon_health(t0 + Duration::from_secs(second))
+                .expect("check");
+        }
+        daemon.set_status_for_testing(ServiceStatus::Running);
+        let replaced_at = t0 + Duration::from_secs(2);
+        supervisor()
+            .check_daemon_health(replaced_at)
+            .expect("check");
+        let crashes = store.current().expect("state").consecutive_crashes;
+
+        let (daemon_job, other) = (daemon.clone(), supervisor());
+        let manager = manager_that_stops(&daemon, &store, &clock, move || {
+            assert_eq!(
+                other.check_daemon_health(replaced_at).expect("check"),
+                DaemonHealthCheckOutcome::Running
+            );
+            daemon_job.stop_daemon()
+        });
+        assert!(matches!(
+            manager.replace_daemon(replaced_at).expect("replace"),
+            DaemonLifecycleActionResult::RelaunchDeferred(_)
+        ));
+
+        let after = t0 + Duration::from_secs(60);
+        assert_eq!(
+            supervisor().check_daemon_health(after).expect("check"),
+            DaemonHealthCheckOutcome::RestartedAfterCrash
+        );
+        let state = store.current().expect("state");
+        assert_eq!(state.consecutive_crashes, crashes);
+        assert_eq!(state.stop_requested_at_ms, None);
+    }
+
+    /// A daemon that runs, the state on disk, and its clock.
+    fn running_daemon(
+        now: Instant,
+    ) -> (
+        Arc<InMemoryServiceInstaller>,
+        Arc<InMemoryLifecycleStateStore>,
+        Arc<FixedWallClock>,
+    ) {
+        let daemon = Arc::new(InMemoryServiceInstaller::new(descriptor()));
+        let store = Arc::new(InMemoryLifecycleStateStore::new());
+        let clock = Arc::new(FixedWallClock::at(0));
+        durable_manager_with(daemon.clone(), store.clone(), clock.clone(), check_policy())
+            .bootstrap_if_needed(now)
+            .expect("bootstrap");
+        (daemon, store, clock)
+    }
+
+    #[test]
+    fn the_supervisor_leaves_the_start_of_a_restart_to_the_restart() {
+        let t0 = Instant::now();
+        let (daemon, store, clock) = running_daemon(t0);
+        let other =
+            durable_manager_with(daemon.clone(), store.clone(), clock.clone(), check_policy());
+        let daemon_job = daemon.clone();
+        let manager = manager_that_stops(&daemon, &store, &clock, move || {
+            // The old daemon is gone, and the stop has not seen it yet.
+            daemon_job.stop_daemon()?;
+            assert_eq!(
+                other.check_daemon_health(t0).expect("check"),
+                DaemonHealthCheckOutcome::RestartDeferred(Duration::ZERO)
+            );
+            assert_eq!(daemon_job.status()?, ServiceStatus::Stopped);
+            Ok(())
+        });
+
+        assert_eq!(
+            manager.replace_daemon(t0).expect("replace"),
+            DaemonLifecycleActionResult::Started
+        );
+        assert_eq!(daemon.operations(), ["install", "start", "stop", "start"]);
+    }
+
+    #[test]
+    fn the_supervisor_ends_a_restart_whose_stop_failed() {
+        let t0 = Instant::now();
+        let (daemon, store, clock) = running_daemon(t0);
+        let manager = manager_that_stops(&daemon, &store, &clock, || {
+            Err(ServiceInstallError::NotReached("no answer".to_string()))
+        });
+        manager.replace_daemon(t0).expect_err("the stop failed");
+        assert_eq!(daemon.operations(), ["install", "start"]);
+
+        // The old daemon exits late.
+        daemon.set_status_for_testing(ServiceStatus::Stopped);
+        let supervisor = durable_manager_with(daemon, store.clone(), clock.clone(), check_policy());
+        let limit = service::RESTART_LIMIT_SECONDS;
+        for (second, outcome) in [
+            (
+                limit,
+                DaemonHealthCheckOutcome::RestartDeferred(Duration::ZERO),
+            ),
+            (limit + 1, DaemonHealthCheckOutcome::RestartedAfterCrash),
+        ] {
+            clock.set(second * 1_000);
+            assert_eq!(
+                supervisor
+                    .check_daemon_health(t0 + Duration::from_secs(second))
+                    .expect("check"),
+                outcome
+            );
+        }
+        assert_eq!(store.current().expect("state").consecutive_crashes, 0);
+    }
+
+    #[test]
+    fn a_stop_that_the_user_asks_for_during_a_restart_wins() {
+        let t0 = Instant::now();
+        let (daemon, store, clock) = running_daemon(t0);
+        let other =
+            durable_manager_with(daemon.clone(), store.clone(), clock.clone(), check_policy());
+        let manager = manager_that_stops(&daemon, &store, &clock, move || {
+            other.stop_daemon_for_termination(t0).expect("stop");
+            Ok(())
+        });
+
+        assert_eq!(
+            manager.replace_daemon(t0).expect("replace"),
+            DaemonLifecycleActionResult::Stopped
+        );
+        assert_eq!(daemon.status().expect("status"), ServiceStatus::Stopped);
+        assert_eq!(
+            manager
+                .check_daemon_health(t0 + Duration::from_secs(60))
+                .expect("check"),
+            DaemonHealthCheckOutcome::StoppedExpected
+        );
     }
 
     #[test]

@@ -150,7 +150,12 @@ impl CrashLoopGuard {
         self.prune_failures(now);
         self.failure_moments.push(now);
 
-        if self.failure_moments.len() as u32 >= self.policy.max_consecutive_failures_before_pause {
+        // Only the user ends a pause, also when the crashes that led to
+        // it have left the window.
+        if self.paused_indefinitely
+            || self.failure_moments.len() as u32
+                >= self.policy.max_consecutive_failures_before_pause
+        {
             self.paused_indefinitely = true;
             self.paused_until = None;
             return CrashLoopDecision::Paused;
@@ -248,6 +253,28 @@ mod tests {
         assert_eq!(policy.max_delay, Duration::from_secs(120));
         assert_eq!(policy.delay_starts_after_failures, 1);
         assert_eq!(policy.max_consecutive_failures_before_pause, 5);
+    }
+
+    #[test]
+    fn a_crash_in_the_pause_keeps_the_pause_when_the_old_crashes_left_the_window() {
+        let policy = CrashLoopPolicy::new(
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            Duration::from_secs(32),
+            2,
+            3,
+        );
+        let mut guard = CrashLoopGuard::new(policy);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let _ = guard.register_crash(t0);
+        }
+        let later = t0 + Duration::from_secs(600);
+        assert_eq!(guard.consecutive_crashes(later), 0);
+        assert_eq!(guard.register_crash(later), CrashLoopDecision::Paused);
+
+        guard.acknowledge_and_resume();
+        assert_eq!(guard.register_crash(later), CrashLoopDecision::NoDelay);
     }
 
     #[test]

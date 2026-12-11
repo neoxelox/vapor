@@ -39,9 +39,9 @@ pub const LIFECYCLE_STATE_SCHEMA_VERSION: u32 = 1;
 #[serde(default, rename_all = "camelCase")]
 pub struct PersistedLifecycleState {
     pub schema_version: u32,
-    /// True after any successful daemon start; false after an expected
-    /// stop / uninstall. `check` only treats an absent daemon as a crash
-    /// while this is set.
+    /// True after a daemon start, also one that the crash-loop guard
+    /// holds; false after an expected stop / uninstall. `check` only
+    /// treats an absent daemon as a crash while this is set.
     pub daemon_should_be_running: bool,
     /// Crashes currently inside the failure window.
     pub consecutive_crashes: u32,
@@ -50,9 +50,10 @@ pub struct PersistedLifecycleState {
     pub last_crash_at_ms: Option<u64>,
     /// Crash-loop pause engaged; only user acknowledgement clears it.
     pub paused_indefinitely: bool,
-    /// An unexpected exit has been registered and its restart has not
-    /// happened yet (backoff pending or pause engaged). Prevents the
-    /// same exit from being counted as a fresh crash on every check.
+    /// A start is due and has not happened yet: after an unexpected exit
+    /// that was registered, in a restart, or for a start that the guard
+    /// holds. Prevents the same exit from being counted as a fresh crash
+    /// on every check.
     pub awaiting_restart: bool,
     /// When a surface last asked the daemon to stop, in milliseconds
     /// since the Unix epoch. A daemon that still runs shortly after is
