@@ -362,6 +362,23 @@ record_in() {
   printf '%s\n' "$record"
 }
 
+# Fails when `$2` is not a record of `test`. An empty text differs from
+# each record, so a case that wants another record looks at this first.
+expect_record() {
+  [[ "$2" =~ ^vapor-test-passed-linux-[0-9a-f]{40,64}$ ]] || fail "$1: want a record, got [$2]"
+}
+
+# Fails when `$2` is not a record of `test`, or is one of the records
+# after it.
+expect_another_code() {
+  local what="$1" got="$2" earlier
+  shift 2
+  expect_record "$what" "$got"
+  for earlier in "$@"; do
+    [[ "$got" != "$earlier" ]] || fail "$what kept the code"
+  done
+}
+
 # The start of each code case, in a repository of its own: `change`
 # changes a file of the code of `main` at `base_one`, and `first` is the
 # record of its merge into `base_one`. Then a document changes on
@@ -386,9 +403,9 @@ code_repo() {
 
   merge_into "$repo" "$base_one"
   first="$(record_in "$repo")"
+  expect_record "a pull request with code" "$first"
   if [[ "$check" == check ]]; then
     local out build
-    [[ "$first" =~ ^vapor-test-passed-linux-[0-9a-f]{40,64}$ ]] || fail "a pull request with code: want a record, got [$first]"
     build="$(record_in "$repo" build)"
     [[ "$build" == vapor-build-passed-linux-* ]] || fail "build names a record of its own"
     [[ "$build" != "${first/test/build}" ]] || fail "the records of test and build hash the same workflow file"
@@ -432,7 +449,7 @@ case_code_that_main_changes() {
   git_in "$repo" commit --quiet -am "main changes a file of the code"
   merge_into "$repo" "$(git_in "$repo" rev-parse main)"
   got="$(record_in "$repo")"
-  [[ "$got" != "$first" ]] || fail "main changed a file of the code, and the code is the same"
+  expect_another_code "a file of the code that main changed" "$got" "$first"
 }
 
 # The workflow file of a job changes on `main`: the code of that job
@@ -448,7 +465,7 @@ case_code_of_a_workflow_file() {
   git_in "$repo" commit --quiet -am "main changes the test job"
   merge_into "$repo" "$(git_in "$repo" rev-parse main-with-new-test-job)"
   got="$(record_in "$repo")"
-  [[ "$got" != "$first" ]] || fail "a new test job on main kept the code of test"
+  expect_another_code "a new test job on main" "$got" "$first"
   [[ "$(record_in "$repo" build)" == "$build_before" ]] || fail "a new test job on main changed the code of build"
 }
 
@@ -461,7 +478,7 @@ case_code_with_one_more_line_or_space() {
   git_in "$repo" commit --quiet -am "one more line"
   merge_into "$repo" "$base_two"
   got="$(record_in "$repo")"
-  [[ "$got" != "$first" ]] || fail "one more line of code kept the code"
+  expect_another_code "one more line of code" "$got" "$first"
   git_in "$repo" checkout --quiet change
   git_in "$repo" reset --quiet --hard HEAD~1
   sed 's/^two$/two /' "$repo/core/main.rs" >"$repo/core/main.rs.new"
@@ -469,7 +486,7 @@ case_code_with_one_more_line_or_space() {
   git_in "$repo" commit --quiet -am "one more space"
   merge_into "$repo" "$base_two"
   got="$(record_in "$repo")"
-  [[ "$got" != "$first" ]] || fail "one more space kept the code"
+  expect_another_code "one more space" "$got" "$first"
 }
 
 # A change of the mode of a file is a change of the code.
@@ -484,7 +501,7 @@ case_code_with_another_mode() {
   git_in "$repo" commit --quiet -m "the file runs"
   merge_into "$repo" "$base_two"
   got="$(record_in "$repo")"
-  [[ "$got" != "$first" ]] || fail "a new mode kept the code"
+  expect_another_code "a new mode" "$got" "$first"
 }
 
 # A file that goes and a file that moves: another code each. The base
@@ -497,14 +514,14 @@ case_code_with_a_file_that_goes_or_moves() {
   git_in "$repo" commit --quiet -m "a file goes"
   merge_into "$repo" "$base_one"
   deleted="$(record_in "$repo")"
-  [[ "$deleted" != "$first" ]] || fail "a deleted file kept the code"
+  expect_another_code "a deleted file" "$deleted" "$first"
   git_in "$repo" checkout --quiet change
   git_in "$repo" reset --quiet --hard HEAD~1
   git_in "$repo" mv core/lib.rs core/library.rs
   git_in "$repo" commit --quiet -m "a file moves"
   merge_into "$repo" "$base_one"
   moved="$(record_in "$repo")"
-  [[ "$moved" != "$first" && "$moved" != "$deleted" ]] || fail "a moved file kept the code"
+  expect_another_code "a moved file" "$moved" "$first" "$deleted"
 }
 
 # The link is written to the index, so that a system with no links
@@ -525,11 +542,12 @@ case_code_with_a_link_that_points_elsewhere() {
   link_to main.rs
   merge_into "$repo" "$base_two"
   to_main="$(record_in "$repo")"
+  expect_another_code "a new link" "$to_main" "$first"
   git_in "$repo" checkout --quiet change
   link_to lib.rs
   merge_into "$repo" "$base_two"
   to_lib="$(record_in "$repo")"
-  [[ "$to_lib" != "$to_main" ]] || fail "a link that points elsewhere kept the code"
+  expect_another_code "a link that points elsewhere" "$to_lib" "$first" "$to_main"
 }
 
 # A pull request of documents only has no code, and no record.
@@ -686,6 +704,26 @@ case_records_that_cannot_be_read() {
   [[ ! -s "$FAKE_GH_LOG" ]] || fail "a run again asked for a record"
 }
 
+# The bash of Git for Windows can end a function early with status 0 and
+# no text. A function that the script gets from its caller does the same
+# here: it takes the place of a command, and ends the shell that calls it.
+case_records_of_a_shell_that_ends_early() {
+  local out
+  records_repo records-early-end
+  out="$(
+    command() { exit 0; }
+    export -f command
+    with_runs test ""
+  )"
+  expect_full_with_record "a look for a pass that ended early" "$out"
+  out="$(
+    git() { exit 0; }
+    export -f git
+    with_runs test "$pass"
+  )"
+  [[ "$out" == $'mode=full\nrecord=' ]] || fail "a code that ended early: want mode=full and no record, got $out"
+}
+
 case_records_of_lint_and_a_push() {
   local out before ref
   records_repo records-lint-push
@@ -739,6 +777,7 @@ CASES=(
   case_records_of_a_pass
   case_records_that_do_not_count
   case_records_that_cannot_be_read
+  case_records_of_a_shell_that_ends_early
   case_records_of_a_checkout_with_no_code
   case_records_of_lint_and_a_push
   case_core_files_of_the_runtime

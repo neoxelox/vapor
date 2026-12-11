@@ -346,10 +346,13 @@ say() {
 
 MODE="$(decide)"
 RECORD=""
+# An answer with no text is no answer, whatever its status: the bash of
+# Git for Windows can end a `$( )` early with status 0, and a job skips
+# its work for a pass.
 if [[ "$MODE" == full ]] && reuses_a_pass; then
-  if CODE="$(code_of_change)"; then
+  if CODE="$(code_of_change)" && [[ -n "$CODE" ]]; then
     RECORD="vapor-$WORKFLOW-passed-$OS-$CODE"
-    if PASS="$(passed_before "$RECORD")"; then
+    if PASS="$(passed_before "$RECORD")" && [[ -n "$PASS" ]]; then
       MODE=passed
       RUN="${PASS%%"$TAB"*}"
       HEAD="${PASS#*"$TAB"}"
