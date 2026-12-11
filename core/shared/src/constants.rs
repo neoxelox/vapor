@@ -372,6 +372,16 @@ pub mod provider {
     /// need no credentials.
     pub const SIGN_IN_REQUIRED: &[&str] = &[GDRIVE];
 
+    /// The name of a provider kind as a user reads it. A kind that
+    /// Vapor does not have shows as it is written.
+    pub fn display_name(kind: &str) -> &str {
+        match kind {
+            FILESYSTEM => "Filesystem",
+            GDRIVE => "Google Drive",
+            other => other,
+        }
+    }
+
     /// Extended-attribute name carrying the daemon's operation id on
     /// files the daemon itself wrote (self-write loop prevention).
     /// Doubles as the NTFS ADS stream name once Windows support lands.
@@ -925,12 +935,30 @@ pub mod init {
         &[STATE_DONE, STATE_NOT_NEEDED, STATE_OFF, STATE_UNAVAILABLE];
 }
 
-/// A profile's sign-in state (`vapor auth status`).
+/// A profile's sign-in state (`vapor auth status`), and why a command
+/// of `vapor auth` refused.
 pub mod auth {
     pub const STATE_SIGNED_IN: &str = "signed-in";
     pub const STATE_SIGNED_OUT: &str = "signed-out";
     /// The profile's provider has nothing to sign in to.
     pub const STATE_NOT_NEEDED: &str = "not-needed";
+
+    /// Why `vapor auth` refused, as the `code` of its JSON names it.
+    /// The profile, the provider, or the token option is not one that
+    /// the command can use.
+    pub const REFUSAL_INVALID_REQUEST: &str = "invalid-request";
+    /// This build cannot sign in to the provider.
+    pub const REFUSAL_PROVIDER_UNAVAILABLE: &str = "provider-unavailable";
+    /// The secret store is locked, or the host has none.
+    pub const REFUSAL_STORE_UNAVAILABLE: &str = "store-unavailable";
+    /// The secret store answered, and refused.
+    pub const REFUSAL_STORE_FAILED: &str = "store-failed";
+    /// The user said no on the page of the provider.
+    pub const REFUSAL_DENIED: &str = "sign-in-denied";
+    /// Nobody answered the page of the provider in time.
+    pub const REFUSAL_TIMED_OUT: &str = "sign-in-timed-out";
+    /// Each other cause. The message names it.
+    pub const REFUSAL_SIGN_IN_FAILED: &str = "sign-in-failed";
 }
 
 /// `vapor doctor` check names and outcomes.

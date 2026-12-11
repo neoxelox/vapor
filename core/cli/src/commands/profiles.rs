@@ -27,6 +27,8 @@ use vapor_daemon::resource_budget::LimitsInEffect;
 use vapor_shared::config::{IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig};
 use vapor_shared::{SyncMode, constants};
 
+use super::mirror::Mirror;
+
 #[derive(Debug)]
 pub enum ProfilesError {
     Io(io::Error),
@@ -420,7 +422,14 @@ impl TerminalPrompter {
         write!(stderr, "{prompt}")?;
         stderr.flush()?;
         let mut answer = String::new();
-        io::stdin().lock().read_line(&mut answer)?;
+        // The end of the input is no answer, so it takes no suggestion:
+        // a question can ask whether to start.
+        if io::stdin().lock().read_line(&mut answer)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the input ended before an answer",
+            ));
+        }
         Ok(answer.trim().to_string())
     }
 }
@@ -508,6 +517,20 @@ pub fn ask_mode(prompter: &mut dyn Prompter) -> io::Result<String> {
     )
 }
 
+/// Asks a question that has to be answered: anything but a yes or a no
+/// asks it again.
+pub fn ask_yes_no(prompter: &mut dyn Prompter, question: &str, default: bool) -> io::Result<bool> {
+    let suggestion = if default { "yes" } else { "no" };
+    loop {
+        let answer = prompter.ask(&format!("{question} (yes, no)"), suggestion)?;
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "yes" | "y" => return Ok(true),
+            "no" | "n" => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
 /// Fills what the request leaves open by asking, with the default that
 /// a plain `add` would take as the suggestion. `taken` holds the ids of
 /// the profiles that exist: next to one of them the new profile needs
@@ -566,10 +589,13 @@ struct PlannedProfile {
 }
 
 impl PlannedProfile {
-    /// The local root as the daemon holds it: canonical. A one-way
-    /// question and its confirmation are about exactly that path.
-    fn local_as_the_daemon_holds_it(&self) -> PathBuf {
-        vapor_shared::paths::canonicalize_ahead(&self.local_resolved)
+    fn mirror(&self) -> Option<Mirror> {
+        Mirror::new(
+            &self.id,
+            self.mode,
+            &self.local_resolved,
+            &self.cloud_resolved,
+        )
     }
 }
 
@@ -707,36 +733,6 @@ fn checked_name(name: &str) -> Result<String, ProfilesError> {
     Ok(name.to_string())
 }
 
-/// Whether a one-way profile still waits for the answer to its
-/// data-loss question. The daemon holds such a profile, so a setup that
-/// called it done would report a sync that does not run. No state
-/// database means nobody was asked yet. A database that cannot be read
-/// says nothing, and `vapor status` stays the place that tells.
-pub fn one_way_waits(storage: &ProfileStorage, profile: &ResolvedProfile) -> bool {
-    let mode = profile.scope.sync_mode;
-    let Some(local_root) = profile.scope.local_root.as_deref() else {
-        return false;
-    };
-    if mode == SyncMode::TwoWay {
-        return false;
-    }
-    let database =
-        vapor_shared::runtime_paths::profile_database_path_in(&storage.state, &profile.id);
-    if !database.exists() {
-        return true;
-    }
-    vapor_daemon::state_db::DurableStateDb::open(&database)
-        .and_then(|state_db| {
-            vapor_daemon::one_way::acknowledged(
-                &state_db,
-                mode,
-                &vapor_shared::paths::canonicalize_ahead(local_root),
-                &profile.scope.cloud_root,
-            )
-        })
-        .is_ok_and(|acknowledged| !acknowledged)
-}
-
 /// `provider` trimmed, when it is a provider Vapor has.
 pub fn known_provider(provider: &str) -> Result<String, ProfilesError> {
     let provider = provider.trim();
@@ -751,12 +747,14 @@ pub fn known_provider(provider: &str) -> Result<String, ProfilesError> {
 }
 
 /// What a request would write, with nothing written: the id the
-/// profile gets and its cloud folder as the daemon resolves it.
+/// profile gets, its folders as the daemon resolves them, and its mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Preview {
     pub id: String,
     pub provider: String,
+    pub local_root: PathBuf,
     pub cloud_root: String,
+    pub mode: SyncMode,
 }
 
 /// Plans a request and writes nothing. It refuses what [`add`] refuses,
@@ -768,7 +766,9 @@ pub fn preview(config_path: &Path, request: &AddRequest) -> Result<Preview, Prof
     Ok(Preview {
         id: planned.id,
         provider: planned.provider,
+        local_root: planned.local_resolved,
         cloud_root: planned.cloud_resolved,
+        mode: planned.mode,
     })
 }
 
@@ -921,13 +921,8 @@ pub fn add(
     let mut confirmed = None;
     if let Some(prompter) = prompter {
         let planned = with_config_lock(config_path, || plan_on_disk(config_path, request))?.planned;
-        if planned.mode != SyncMode::TwoWay {
-            let question = vapor_daemon::one_way::question(
-                planned.mode,
-                &planned.local_as_the_daemon_holds_it(),
-                &planned.cloud_resolved,
-            );
-            if !prompter.confirm(&question)? {
+        if let Some(mirror) = planned.mirror() {
+            if !prompter.confirm(&mirror.question())? {
                 return Err(ProfilesError::Declined);
             }
             confirmed = Some(planned);
@@ -951,27 +946,14 @@ pub fn add(
         Ok(planned)
     })?;
 
-    let one_way = if planned.mode == SyncMode::TwoWay {
-        None
-    } else if confirmed.is_some() {
+    let one_way = planned.mirror().map(|mirror| {
         // The user said yes above: record it where the daemon looks.
-        let database =
-            vapor_shared::runtime_paths::profile_database_path_in(&storage.state, &planned.id);
-        match vapor_daemon::state_db::DurableStateDb::open(&database) {
-            Ok(mut state_db) => vapor_daemon::one_way::acknowledge(
-                &mut state_db,
-                planned.mode,
-                &planned.local_as_the_daemon_holds_it(),
-                &planned.cloud_resolved,
-                now,
-            )
-            .map(|()| Some("confirmed"))
-            .unwrap_or(Some("asks")),
-            Err(_) => Some("asks"),
+        if confirmed.is_some() && mirror.acknowledge(storage, now).is_ok() {
+            "confirmed"
+        } else {
+            "asks"
         }
-    } else {
-        Some("asks")
-    };
+    });
     let sign_in = constants::provider::SIGN_IN_REQUIRED
         .contains(&planned.provider.as_str())
         .then(|| format!("vapor auth login --profile {}", planned.id));

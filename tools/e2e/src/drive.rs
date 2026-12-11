@@ -1764,23 +1764,7 @@ fn browser_sign_in(cli_bin: &Path, root: &Path) -> Result<SignIn, Failure> {
         vapor_shared::constants::env::VAPOR_SECRETS_COMMAND.to_string(),
         secrets.command()?,
     );
-    // A sign-in belongs to a profile. This one never syncs: no daemon
-    // starts, and its folders are never made.
-    let cli = Cli::new(cli_bin, &home);
-    cli.config_set(
-        vapor_shared::constants::config::KEY_PROVIDER,
-        vapor_shared::constants::provider::GDRIVE,
-    )?;
-    cli.config_set(
-        vapor_shared::constants::config::KEY_LOCAL_ROOT,
-        &home.local.to_string_lossy(),
-    )?;
-    cli.config_set(
-        vapor_shared::constants::config::KEY_CLOUD_ROOT,
-        &format!("/{RUN_FOLDER_PREFIX}sign-in"),
-    )?;
-
-    crate::secret_agent::ensure_in_use(&cli)?;
+    crate::secret_agent::ensure_in_use(&Cli::new(cli_bin, &home))?;
 
     println!(
         "[e2e] Sign in with the dedicated test account, never your own. A browser opens the \
@@ -1788,7 +1772,13 @@ fn browser_sign_in(cli_bin: &Path, root: &Path) -> Result<SignIn, Failure> {
     );
     let mut command = std::process::Command::new(cli_bin);
     command
-        .args(["auth", "login", "--browser"])
+        .args([
+            "auth",
+            "login",
+            "--provider",
+            vapor_shared::constants::provider::GDRIVE,
+            "--browser",
+        ])
         .stdin(std::process::Stdio::null());
     home.apply_env(&mut command);
     // The command prints the address of the page and waits for the

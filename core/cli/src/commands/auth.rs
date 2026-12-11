@@ -4,15 +4,43 @@
 //! an OAuth-PKCE browser flow (or reads a token for a headless host), the
 //! filesystem provider needs no sign-in. Tokens live in the platform
 //! secret store under the profile's namespace, never in `vapor.json`.
+//!
+//! A sign-in can come before its profile: an onboarding signs in first,
+//! and `vapor.json` holds nothing until the user starts Vapor. The
+//! sign-in is stored under the id that the profile then gets, so
+//! nothing moves when the profile is written.
 
 use std::error::Error;
 use std::fmt::{self, Display};
 
 use serde::Serialize;
-use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
+use vapor_daemon::profiles::{
+    ResolvedProfile, profile_id_problem, resolve_profiles, secret_key_parts,
+};
 use vapor_platform::{InMemorySecretStore, SecretStore, SecretStoreError};
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants;
+use vapor_shared::constants::auth as codes;
+
+use super::refusal::Refusal;
+
+/// What a sign-in is for. The profile can be one that does not exist
+/// yet.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub profile_id: String,
+    pub provider: String,
+}
+
+impl Account {
+    pub fn of(profile: &ResolvedProfile) -> Self {
+        Self {
+            profile_id: profile.id.clone(),
+            provider: profile.provider_kind.clone(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum AuthError {
@@ -30,6 +58,15 @@ pub enum AuthError {
         profile: String,
         provider: String,
     },
+    /// The profile exists, with another provider than the one given.
+    OtherProvider {
+        profile: String,
+        provider: String,
+        requested: String,
+    },
+    /// No profile can have this id, or Vapor has no such provider; the
+    /// text says which.
+    Invalid(String),
     /// The store cannot take the sign-in of this profile now, and says
     /// why: a locked login keychain, or none.
     CannotStoreNow {
@@ -52,7 +89,11 @@ impl Display for AuthError {
                 "no profile '{requested}' (profiles: {})",
                 known.join(", ")
             ),
-            Self::NoProfile => write!(f, "no sync profile yet; set Vapor up with `vapor init`"),
+            Self::NoProfile => write!(
+                f,
+                "no sync profile yet; set Vapor up with `vapor init`, or name the provider to \
+                 sign in to before that: --provider <provider>"
+            ),
             Self::AmbiguousProfile(known) => write!(
                 f,
                 "several profiles exist; pass --profile <id> ({})",
@@ -62,6 +103,16 @@ impl Display for AuthError {
                 f,
                 "profile '{profile}' uses the {provider} provider, which needs no sign-in"
             ),
+            Self::OtherProvider {
+                profile,
+                provider,
+                requested,
+            } => write!(
+                f,
+                "profile '{profile}' uses the {provider} provider, not {requested}; to sign in \
+                 for a new profile, give the id that it will have: --profile <id>"
+            ),
+            Self::Invalid(reason) => write!(f, "{reason}"),
             Self::CannotStoreNow { profile, reason } => write!(
                 f,
                 "the sign-in of profile '{profile}' cannot be stored now: {reason}"
@@ -90,13 +141,46 @@ impl From<SecretStoreError> for AuthError {
     }
 }
 
+impl From<AuthError> for Refusal {
+    fn from(error: AuthError) -> Self {
+        let code = match &error {
+            AuthError::CannotStoreNow { .. }
+            | AuthError::Store(SecretStoreError::Unavailable(_)) => {
+                codes::REFUSAL_STORE_UNAVAILABLE
+            }
+            AuthError::CannotStore { .. } | AuthError::Store(_) => codes::REFUSAL_STORE_FAILED,
+            AuthError::UnknownProfile { .. }
+            | AuthError::AmbiguousProfile(_)
+            | AuthError::NoProfile
+            | AuthError::NoSignIn { .. }
+            | AuthError::OtherProvider { .. }
+            | AuthError::Invalid(_) => codes::REFUSAL_INVALID_REQUEST,
+        };
+        Self {
+            code,
+            message: error.to_string(),
+        }
+    }
+}
+
+/// A sign-in that did not come to an end, for a cause that no other
+/// code names.
+fn not_signed_in(message: impl Display) -> Refusal {
+    Refusal {
+        code: codes::REFUSAL_SIGN_IN_FAILED,
+        message: message.to_string(),
+    }
+}
+
 /// The name of the secret that holds the sign-in of a profile.
 pub fn token_name(profile_id: &str, provider: &str) -> String {
     key(profile_id, provider)
 }
 
+const TOKEN: &str = "token";
+
 fn key(profile_id: &str, provider: &str) -> String {
-    vapor_daemon::profiles::secret_key(profile_id, provider, "token")
+    vapor_daemon::profiles::secret_key(profile_id, provider, TOKEN)
 }
 
 fn needs_sign_in(provider: &str) -> bool {
@@ -130,38 +214,117 @@ pub fn select_profile(
     }
 }
 
+/// What a sign-in is for: the profile as [`select_profile`] finds it,
+/// or with `provider` a profile that does not exist yet. That one has
+/// the id given, or the id of the first profile while the install has
+/// none.
+pub fn login_target(
+    config: &VaporConfig,
+    requested: Option<&str>,
+    provider: Option<&str>,
+) -> Result<Account, AuthError> {
+    let provider = provider
+        .map(super::profiles::known_provider)
+        .transpose()
+        .map_err(|error| AuthError::Invalid(error.to_string()))?;
+    let account = match (select_profile(config, requested), provider) {
+        (Ok(profile), Some(provider)) if provider != profile.provider_kind => {
+            return Err(AuthError::OtherProvider {
+                profile: profile.id,
+                provider: profile.provider_kind,
+                requested: provider,
+            });
+        }
+        (Ok(profile), _) => Account::of(&profile),
+        (Err(AuthError::UnknownProfile { .. } | AuthError::NoProfile), Some(provider)) => {
+            let id = requested.unwrap_or(constants::profile::DEFAULT_PROFILE_ID);
+            if let Some(problem) = profile_id_problem(id) {
+                return Err(AuthError::Invalid(problem));
+            }
+            Account {
+                profile_id: id.to_string(),
+                provider,
+            }
+        }
+        (Err(error), _) => return Err(error),
+    };
+    require_sign_in(&account)?;
+    Ok(account)
+}
+
+/// The sign-ins in the store that are for no profile of `config`: an
+/// onboarding signed in, and did not write the profile yet.
+fn pending_sign_ins(stored: &[String], config: &VaporConfig) -> Vec<Account> {
+    let profiles = resolve_profiles(config);
+    stored
+        .iter()
+        .filter_map(|name| secret_key_parts(name))
+        .filter(|(profile_id, provider, item)| {
+            *item == TOKEN
+                && needs_sign_in(provider)
+                && !profiles.iter().any(|profile| profile.id == *profile_id)
+        })
+        .map(|(profile_id, provider, _)| Account {
+            profile_id: profile_id.to_string(),
+            provider: provider.to_string(),
+        })
+        .collect()
+}
+
+/// The provider that an onboarding signed in to for `profile_id`, when
+/// the profile does not exist yet.
+pub fn pending_provider(
+    store: &dyn SecretStore,
+    config: &VaporConfig,
+    profile_id: &str,
+) -> Result<Option<String>, AuthError> {
+    Ok(pending_sign_ins(&stored_names(store)?, config)
+        .into_iter()
+        .find(|account| account.profile_id == profile_id)
+        .map(|account| account.provider))
+}
+
 /// The profile id a sign-out acts on. It is [`select_profile`], with
-/// one more case: an install with no profile can hold the sign-in that
-/// `vapor init` made before it wrote one, under the id of the first
-/// profile, and a sign-out removes that.
-pub fn logout_target(config: &VaporConfig, requested: Option<&str>) -> Result<String, AuthError> {
-    match select_profile(config, requested) {
-        Ok(profile) => Ok(profile.id),
-        Err(AuthError::NoProfile) => Ok(constants::profile::DEFAULT_PROFILE_ID.to_string()),
-        Err(error) => Err(error),
+/// one more case: a sign-in that is for no profile yet goes too. Its id
+/// can be given, and an install with no profile needs none.
+pub fn logout_target(
+    store: &dyn SecretStore,
+    config: &VaporConfig,
+    requested: Option<&str>,
+) -> Result<String, AuthError> {
+    let error = match select_profile(config, requested) {
+        Ok(profile) => return Ok(profile.id),
+        Err(error @ (AuthError::UnknownProfile { .. } | AuthError::NoProfile)) => error,
+        Err(error) => return Err(error),
+    };
+    let pending = pending_sign_ins(&stored_names(store)?, config);
+    match requested {
+        Some(id) if pending.iter().any(|account| account.profile_id == id) => Ok(id.to_string()),
+        Some(_) => Err(error),
+        None => match pending.as_slice() {
+            [] => Ok(constants::profile::DEFAULT_PROFILE_ID.to_string()),
+            [only] => Ok(only.profile_id.clone()),
+            several => Err(AuthError::AmbiguousProfile(
+                several
+                    .iter()
+                    .map(|account| account.profile_id.clone())
+                    .collect(),
+            )),
+        },
     }
 }
 
-/// Whether the profile's provider needs a sign-in, for `login` to refuse
-/// early instead of storing a credential nothing reads.
-pub fn require_sign_in(profile: &ResolvedProfile) -> Result<(), AuthError> {
-    if needs_sign_in(&profile.provider_kind) {
+/// Whether the provider needs a sign-in, for `login` to refuse early
+/// instead of storing a credential nothing reads.
+fn require_sign_in(account: &Account) -> Result<(), AuthError> {
+    if needs_sign_in(&account.provider) {
         Ok(())
     } else {
         Err(AuthError::NoSignIn {
-            profile: profile.id.clone(),
-            provider: profile.provider_kind.clone(),
+            profile: account.profile_id.clone(),
+            provider: account.provider.clone(),
         })
     }
-}
-
-pub fn login_into(
-    store: &dyn SecretStore,
-    profile: &ResolvedProfile,
-    token: &str,
-) -> Result<(), AuthError> {
-    require_sign_in(profile)?;
-    store_sign_in(store, &profile.id, &profile.provider_kind, token)
 }
 
 /// A sign-in that is not stored yet: its token, and the browser that
@@ -195,29 +358,23 @@ impl From<String> for NewSignIn {
     }
 }
 
-/// Signs `profile` in with what `sign_in` gets: the browser sign-in, or
-/// a read of stdin. The store is asked first, so a store that cannot
-/// take the sign-in now says why before the browser opens or a token is
-/// read. The write refuses it all the same when the store changed in
-/// the meantime.
+/// Signs in for `account` with what `sign_in` gets: the browser
+/// sign-in, or a read of stdin. The store is asked first, so a store
+/// that cannot take the sign-in now says why before the browser opens
+/// or a token is read. The write refuses it all the same when the store
+/// changed in the meantime. The browser hears that it is signed in when
+/// the store holds the sign-in. Returns the token that was stored.
 pub fn login_with(
     store: &dyn SecretStore,
-    profile: &ResolvedProfile,
-    sign_in: impl FnOnce() -> Result<NewSignIn, String>,
-) -> Result<(), String> {
-    can_store(store, &profile.id).map_err(|error| error.to_string())?;
-    let sign_in = sign_in()?;
-    login_into(store, profile, sign_in.token()).map_err(|error| error.to_string())?;
-    sign_in.stored();
-    Ok(())
-}
-
-/// Whether the store can take a sign-in for `profile_id` now. A sign-in
-/// asks this before the browser opens or a token is read.
-pub fn can_store(store: &dyn SecretStore, profile_id: &str) -> Result<(), AuthError> {
+    account: &Account,
+    sign_in: impl FnOnce() -> Result<NewSignIn, Refusal>,
+) -> Result<String, Refusal> {
     store
         .ready_for_write()
-        .map_err(|error| refused(profile_id, error))
+        .map_err(|error| refused(&account.profile_id, error))?;
+    let sign_in = sign_in()?;
+    store_sign_in(store, account, sign_in.token())?;
+    Ok(sign_in.stored())
 }
 
 fn refused(profile_id: &str, error: SecretStoreError) -> AuthError {
@@ -234,50 +391,45 @@ fn refused(profile_id: &str, error: SecretStoreError) -> AuthError {
     }
 }
 
-/// Stores a sign-in under a profile id and a provider. `vapor init`
-/// signs in before the profile exists, under the id the profile gets,
-/// so the folder step can look into the account.
-pub fn store_sign_in(
-    store: &dyn SecretStore,
-    profile_id: &str,
-    provider: &str,
-    token: &str,
-) -> Result<(), AuthError> {
+fn store_sign_in(store: &dyn SecretStore, account: &Account, token: &str) -> Result<(), AuthError> {
     store
-        .set(&key(profile_id, provider), token)
-        .map_err(|error| refused(profile_id, error))
+        .set(&key(&account.profile_id, &account.provider), token)
+        .map_err(|error| refused(&account.profile_id, error))
 }
 
-/// Whether a sign-in is stored for this profile id and provider. The
-/// store is asked for names only; no secret is read.
-pub fn signed_in(
-    store: &dyn SecretStore,
-    profile_id: &str,
-    provider: &str,
-) -> Result<bool, AuthError> {
-    Ok(stored_names(store)?.contains(&key(profile_id, provider)))
+/// Whether a sign-in is stored for this account. The store is asked for
+/// names only; no secret is read.
+pub fn signed_in(store: &dyn SecretStore, account: &Account) -> Result<bool, AuthError> {
+    Ok(stored_names(store)?.contains(&key(&account.profile_id, &account.provider)))
 }
 
 /// Removes the sign-ins a profile id holds for every provider but
 /// `keep`: what a sign-in made before the profile existed leaves behind
-/// when the profile is then written for another provider.
+/// when the profile is then written for another provider. The profile is
+/// written by then, so a store that does not answer fails nothing: the
+/// caller gets the line to show.
 pub fn forget_other_providers(
     store: &dyn SecretStore,
     profile_id: &str,
     keep: &str,
-) -> Result<(), AuthError> {
-    let stored = stored_names(store)?;
-    for provider in constants::provider::ALL {
-        let name = key(profile_id, provider);
-        if *provider == keep || !stored.contains(&name) {
-            continue;
+) -> Option<String> {
+    let forget = || -> Result<(), SecretStoreError> {
+        let stored = store.list()?;
+        for provider in constants::provider::ALL {
+            let name = key(profile_id, provider);
+            if *provider == keep || !stored.contains(&name) {
+                continue;
+            }
+            match store.delete(&name) {
+                Ok(()) | Err(SecretStoreError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
-        match store.delete(&name) {
-            Ok(()) | Err(SecretStoreError::NotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
+        Ok(())
+    };
+    forget().err().map(|error| {
+        format!("A sign-in to another provider can be left in the secret store: {error}")
+    })
 }
 
 /// The names the store holds. The store answers this from the items'
@@ -320,6 +472,13 @@ pub struct AuthStatusEntry {
 #[serde(rename_all = "camelCase")]
 pub struct AuthStatusReport {
     pub profiles: Vec<AuthStatusEntry>,
+    /// The sign-ins that are for no profile yet. An onboarding that
+    /// stopped after its sign-in goes on from here.
+    pub pending: Vec<Account>,
+    /// Why this host keeps no sign-in, when it has no secret store. No
+    /// sign-in can be made here until that is fixed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// The sign-in state of `profile`, or of every profile when `None`.
@@ -328,19 +487,20 @@ pub fn status_from(
     config: &VaporConfig,
     profile: Option<&str>,
 ) -> Result<AuthStatusReport, AuthError> {
-    let profiles = match profile {
-        Some(id) => vec![select_profile(config, Some(id))?],
-        None => resolve_profiles(config),
-    };
     // Whether a credential is stored, and never the credential: the
     // store is asked for names only.
-    let stored = if profiles
-        .iter()
-        .any(|profile| needs_sign_in(&profile.provider_kind))
-    {
-        stored_names(store)?
-    } else {
-        Vec::new()
+    let stored = stored_names(store)?;
+    let mut pending = pending_sign_ins(&stored, config);
+    let profiles = match profile {
+        Some(id) => {
+            pending.retain(|account| account.profile_id == id);
+            match select_profile(config, Some(id)) {
+                Ok(profile) => vec![profile],
+                Err(AuthError::UnknownProfile { .. }) if !pending.is_empty() => Vec::new(),
+                Err(error) => return Err(error),
+            }
+        }
+        None => resolve_profiles(config),
     };
     let entries = profiles
         .into_iter()
@@ -359,16 +519,30 @@ pub fn status_from(
             }
         })
         .collect();
-    Ok(AuthStatusReport { profiles: entries })
+    Ok(AuthStatusReport {
+        profiles: entries,
+        pending,
+        problem: None,
+    })
 }
 
 pub fn render_status(report: &AuthStatusReport) -> String {
-    report
+    if report.profiles.is_empty() && report.pending.is_empty() {
+        return "No sync profile yet, and no sign-in. Set Vapor up with: vapor init".to_string();
+    }
+    let profiles = report
         .profiles
         .iter()
-        .map(|entry| format!("{} ({}): {}", entry.profile_id, entry.provider, entry.state))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|entry| format!("{} ({}): {}", entry.profile_id, entry.provider, entry.state));
+    let pending = report.pending.iter().map(|account| {
+        format!(
+            "{} ({}): {}, for a profile that does not exist yet",
+            account.profile_id,
+            account.provider,
+            constants::auth::STATE_SIGNED_IN
+        )
+    });
+    profiles.chain(pending).collect::<Vec<_>>().join("\n")
 }
 
 /// Production constructor for the native secret store (the login
@@ -390,25 +564,26 @@ pub fn build_native_store() -> (Box<dyn SecretStore>, Option<String>) {
 /// redirect listener plus the system browser. Blocking by design: the
 /// CLI waits for the consent hop. Returns the stored-token JSON that
 /// goes into the secret store, with the browser that waits for its page.
-pub fn run_gdrive_pkce_flow() -> Result<NewSignIn, String> {
+pub fn run_gdrive_pkce_flow() -> Result<NewSignIn, Refusal> {
     use vapor_providers::gdrive::oauth;
 
     let oauth::ClientCredentials {
         client_id,
         client_secret,
         ..
-    } = oauth::client_credentials().ok_or_else(|| {
-        format!(
-            "this build has no Google Drive OAuth client and {} is not set. Create an OAuth client (Desktop app) in the Google Cloud console and export it, or build with it set; see docs/operations/provider-auth-operations.md",
-            vapor_shared::constants::env::VAPOR_GDRIVE_CLIENT_ID
-        )
+    } = oauth::client_credentials().ok_or_else(|| Refusal {
+        code: codes::REFUSAL_PROVIDER_UNAVAILABLE,
+        message: no_google_client(),
     })?;
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|error| format!("cannot bind the loopback redirect listener: {error}"))?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| {
+        not_signed_in(format!(
+            "cannot bind the loopback redirect listener: {error}"
+        ))
+    })?;
     let port = listener
         .local_addr()
-        .map_err(|error| format!("cannot resolve listener address: {error}"))?
+        .map_err(|error| not_signed_in(format!("cannot resolve listener address: {error}")))?
         .port();
     let redirect_uri = format!("http://127.0.0.1:{port}");
 
@@ -447,9 +622,9 @@ pub fn run_gdrive_pkce_flow() -> Result<NewSignIn, String> {
             // that outlives this one.
             drop(listener);
             leave_expired_page(port);
-            return Err(RedirectError::TimedOut.to_string());
+            return Err(RedirectError::TimedOut.into());
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error.into()),
     };
 
     let now_ms = std::time::SystemTime::now()
@@ -465,11 +640,19 @@ pub fn run_gdrive_pkce_flow() -> Result<NewSignIn, String> {
         &redirect_uri,
         now_ms,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(not_signed_in)?;
     Ok(NewSignIn {
-        token: serde_json::to_string(&tokens).map_err(|error| error.to_string())?,
+        token: serde_json::to_string(&tokens).map_err(not_signed_in)?,
         browser,
     })
+}
+
+/// Why this build cannot sign in to Google Drive.
+pub fn no_google_client() -> String {
+    format!(
+        "this build has no Google Drive OAuth client and {} is not set. Create an OAuth client (Desktop app) in the Google Cloud console and export it, or build with it set; see docs/operations/provider-auth-operations.md",
+        constants::env::VAPOR_GDRIVE_CLIENT_ID
+    )
 }
 
 /// Why a wait for the redirect of the provider ended with no code.
@@ -489,6 +672,19 @@ impl fmt::Display for RedirectError {
             ),
             Self::Denied(error) => write!(f, "authorization was denied by the user: {error}"),
             Self::Listener(error) => write!(f, "redirect listener failed: {error}"),
+        }
+    }
+}
+
+impl From<RedirectError> for Refusal {
+    fn from(error: RedirectError) -> Self {
+        Self {
+            code: match &error {
+                RedirectError::TimedOut => codes::REFUSAL_TIMED_OUT,
+                RedirectError::Denied(_) => codes::REFUSAL_DENIED,
+                RedirectError::Listener(_) => codes::REFUSAL_SIGN_IN_FAILED,
+            },
+            message: error.to_string(),
         }
     }
 }
@@ -740,6 +936,18 @@ fn percent_decode(input: &str) -> String {
 pub(super) mod tests {
     use super::*;
 
+    pub fn account(profile_id: &str, provider: &str) -> Account {
+        Account {
+            profile_id: profile_id.to_string(),
+            provider: provider.to_string(),
+        }
+    }
+
+    /// Puts a sign-in into the store.
+    pub fn signed_in_as(store: &dyn SecretStore, account: &Account, token: &str) {
+        login_with(store, account, || Ok(token.to_string().into())).expect("login");
+    }
+
     /// A sign-in whose browser waits, and the page that it gets in the
     /// end.
     pub fn sign_in_of_a_browser(token: &str) -> (NewSignIn, std::thread::JoinHandle<String>) {
@@ -884,9 +1092,9 @@ pub(super) mod tests {
         drop(browser);
 
         let store = InMemorySecretStore::new();
-        let profile = select_profile(&config_with(&[("work", "gdrive")]), None).expect("work");
-        login_with(&store, &profile, || Ok(sign_in)).expect("login");
-        assert!(signed_in(&store, "work", "gdrive").expect("store"));
+        let work = account("work", "gdrive");
+        login_with(&store, &work, || Ok(sign_in)).expect("login");
+        assert!(signed_in(&store, &work).expect("store"));
     }
 
     #[test]
@@ -910,6 +1118,14 @@ pub(super) mod tests {
         let timed_out =
             wait_for_redirect(&listener, "ours", std::time::Instant::now()).map(|(code, _)| code);
         assert_eq!(timed_out, Err(RedirectError::TimedOut));
+        // A surface offers another try after one, and not after a no.
+        assert_eq!(
+            [
+                Refusal::from(RedirectError::Denied("access_denied".to_string())).code,
+                Refusal::from(RedirectError::TimedOut).code,
+            ],
+            ["sign-in-denied", "sign-in-timed-out"]
+        );
         assert!(
             RedirectError::TimedOut
                 .to_string()
@@ -981,31 +1197,131 @@ pub(super) mod tests {
         assert!(error.to_string().contains("vapor init"));
     }
 
+    /// What a sign-in for a profile that does not exist is stored
+    /// under, and what is refused, with the code that a surface reads.
     #[test]
-    fn a_sign_out_with_no_profile_removes_the_sign_in_made_before_one() {
+    fn a_sign_in_before_its_profile_names_the_provider() {
+        let target = |config: &VaporConfig, profile, provider| {
+            login_target(config, profile, provider).map_err(|error| {
+                let refusal = Refusal::from(error);
+                assert_eq!(refusal.code, codes::REFUSAL_INVALID_REQUEST);
+                refusal.message
+            })
+        };
+        let none = VaporConfig::default();
+        assert_eq!(
+            target(&none, None, Some("gdrive")),
+            Ok(account("default", "gdrive"))
+        );
+        assert_eq!(
+            target(&none, Some("photos"), Some("gdrive")),
+            Ok(account("photos", "gdrive"))
+        );
+
+        // Next to a profile, the new one is named.
+        let one = config_with(&[("work", "gdrive")]);
+        assert_eq!(target(&one, None, None), Ok(account("work", "gdrive")));
+        assert_eq!(
+            target(&one, Some("photos"), Some("gdrive")),
+            Ok(account("photos", "gdrive"))
+        );
+        let other = config_with(&[("work", "filesystem")]);
+
+        for (config, profile, provider, says) in [
+            (&none, None, None, "--provider"),
+            (&none, Some("photos"), None, "no profile 'photos'"),
+            (&none, None, Some("filesystem"), "needs no sign-in"),
+            (&none, None, Some("dropbox"), "unknown provider"),
+            (&none, Some("Not An Id"), Some("gdrive"), "not a profile id"),
+            (&other, None, Some("gdrive"), "--profile <id>"),
+            (&other, Some("work"), Some("gdrive"), "not gdrive"),
+        ] {
+            let refused = target(config, profile, provider).expect_err(says);
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_before_its_profile_shows_until_the_profile_exists() {
         let store = InMemorySecretStore::new();
-        store_sign_in(&store, "default", "gdrive", "ya29.test").expect("store");
-        assert!(signed_in(&store, "default", "gdrive").expect("signed in"));
+        signed_in_as(&store, &account("default", "gdrive"), "ya29.test");
+        store.set("device", "not a sign-in").expect("set");
 
-        let target = logout_target(&VaporConfig::default(), None).expect("target");
-        assert_eq!(target, constants::profile::DEFAULT_PROFILE_ID);
-        assert!(logout_from(&store, &target).expect("logout"));
-        assert!(!signed_in(&store, "default", "gdrive").expect("signed out"));
+        let none = VaporConfig::default();
+        let report = status_from(&store, &none, None).expect("status");
+        assert_eq!(
+            serde_json::to_string(&report).expect("json"),
+            r#"{"profiles":[],"pending":[{"profileId":"default","provider":"gdrive"}]}"#
+        );
+        assert!(
+            render_status(&report).contains("does not exist yet"),
+            "{}",
+            render_status(&report)
+        );
+        assert_eq!(
+            pending_provider(&store, &none, "default").expect("store"),
+            Some("gdrive".to_string())
+        );
+        assert_eq!(
+            pending_provider(&store, &none, "photos").expect("store"),
+            None
+        );
+        // One id alone can be asked for, with a profile or with none.
+        let one = status_from(&store, &none, Some("default")).expect("status");
+        assert_eq!(one.pending, report.pending);
+        assert!(status_from(&store, &none, Some("photos")).is_err());
 
-        // With a profile it is the profile that is signed out.
+        let written = config_with(&[("default", "gdrive")]);
+        let report = status_from(&store, &written, None).expect("status");
+        assert!(report.pending.is_empty(), "{report:?}");
+        assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_IN);
+    }
+
+    #[test]
+    fn a_sign_out_removes_a_sign_in_that_is_for_no_profile_yet() {
+        let store = InMemorySecretStore::new();
+        let (first, photos) = (account("default", "gdrive"), account("photos", "gdrive"));
+        let none = VaporConfig::default();
+        assert_eq!(
+            logout_target(&store, &none, None).expect("nothing is signed in"),
+            constants::profile::DEFAULT_PROFILE_ID
+        );
+        signed_in_as(&store, &photos, "ya29.test");
+        let target = logout_target(&store, &none, None).expect("the only one");
+        assert_eq!(target, "photos");
+
+        signed_in_as(&store, &first, "ya29.test");
+        assert!(matches!(
+            logout_target(&store, &none, None),
+            Err(AuthError::AmbiguousProfile(ref ids)) if ids.len() == 2
+        ));
+        // With a profile it is the profile that is signed out, and the
+        // other one has to be named.
         let config = config_with(&[("work", "gdrive")]);
-        assert_eq!(logout_target(&config, None).expect("target"), "work");
+        assert_eq!(logout_target(&store, &config, None).expect("work"), "work");
+        let target = logout_target(&store, &config, Some("photos")).expect("photos");
+        assert!(logout_from(&store, &target).expect("logout"));
+        assert!(!signed_in(&store, &photos).expect("signed out"));
+        assert!(signed_in(&store, &first).expect("kept"));
+        assert!(matches!(
+            logout_target(&store, &config, Some("photos")),
+            Err(AuthError::UnknownProfile { .. })
+        ));
     }
 
     #[test]
     fn a_profile_keeps_only_the_sign_in_of_its_provider() {
         let store = InMemorySecretStore::new();
         for provider in constants::provider::ALL {
-            store_sign_in(&store, "default", provider, "ya29.test").expect("store");
+            signed_in_as(&store, &account("default", provider), "ya29.test");
         }
-        forget_other_providers(&store, "default", constants::provider::GDRIVE).expect("forget");
-        assert!(signed_in(&store, "default", constants::provider::GDRIVE).expect("kept"));
-        assert!(!signed_in(&store, "default", constants::provider::FILESYSTEM).expect("gone"));
+        assert_eq!(
+            forget_other_providers(&store, "default", constants::provider::GDRIVE),
+            None
+        );
+        let kept = |provider| signed_in(&store, &account("default", provider)).expect("store");
+        assert!(kept(constants::provider::GDRIVE));
+        assert!(!kept(constants::provider::FILESYSTEM));
     }
 
     #[test]
@@ -1023,16 +1339,25 @@ pub(super) mod tests {
 
     #[test]
     fn status_json_shape_is_locked() {
-        let report = AuthStatusReport {
+        let mut report = AuthStatusReport {
             profiles: vec![AuthStatusEntry {
                 profile_id: "work".into(),
                 provider: "gdrive".into(),
                 state: constants::auth::STATE_SIGNED_IN,
             }],
+            pending: vec![account("photos", "gdrive")],
+            problem: None,
         };
+        let fields = concat!(
+            r#""profiles":[{"profileId":"work","provider":"gdrive","state":"signed-in"}],"#,
+            r#""pending":[{"profileId":"photos","provider":"gdrive"}]"#
+        );
+        let shape = |report: &AuthStatusReport| serde_json::to_string(report).expect("serialize");
+        assert_eq!(shape(&report), format!("{{{fields}}}"));
+        report.problem = Some("this host keeps no sign-in".into());
         assert_eq!(
-            serde_json::to_string(&report).expect("serialize"),
-            r#"{"profiles":[{"profileId":"work","provider":"gdrive","state":"signed-in"}]}"#
+            shape(&report),
+            format!(r#"{{{fields},"problem":"this host keeps no sign-in"}}"#)
         );
     }
 
@@ -1040,8 +1365,8 @@ pub(super) mod tests {
     fn login_uses_the_profile_provider_and_status_reports_it() {
         let store = InMemorySecretStore::new();
         let config = config_with(&[("work", "gdrive"), ("local", "filesystem")]);
-        let work = select_profile(&config, Some("work")).expect("work");
-        login_into(&store, &work, "ya29.work").expect("login");
+        let work = login_target(&config, Some("work"), None).expect("work");
+        signed_in_as(&store, &work, "ya29.work");
 
         let report = status_from(&store, &config, None).expect("status");
         let states: Vec<_> = report
@@ -1067,38 +1392,33 @@ pub(super) mod tests {
     #[test]
     fn a_store_that_cannot_take_the_sign_in_says_so_before_the_token() {
         let store = InMemorySecretStore::new();
-        let config = config_with(&[("work", "gdrive")]);
-        let profile = select_profile(&config, Some("work")).expect("work");
-        store
-            .set(&key(&profile.id, &profile.provider_kind), "ya29.before")
-            .expect("set");
+        let work = account("work", "gdrive");
+        signed_in_as(&store, &work, "ya29.before");
         store.refuse_writes(Some("the login keychain is locked"));
 
-        let refused = login_with(&store, &profile, || {
+        let refused = login_with(&store, &work, || {
             panic!("no browser opens and no token is read")
         })
         .expect_err("the store refuses");
+        assert_eq!(refused.code, codes::REFUSAL_STORE_UNAVAILABLE);
         assert_eq!(
-            refused,
+            refused.message,
             "the sign-in of profile 'work' cannot be stored now: the login keychain is locked"
         );
         assert_eq!(
-            store
-                .get(&key(&profile.id, &profile.provider_kind))
-                .expect("kept"),
+            store.get(&token_name("work", "gdrive")).expect("kept"),
             "ya29.before",
             "the sign-in that was stored stays"
         );
 
         store.refuse_writes(None);
         let (sign_in, page) = sign_in_of_a_browser("ya29.after");
-        login_with(&store, &profile, || Ok(sign_in)).expect("login");
+        let token = login_with(&store, &work, || Ok(sign_in)).expect("login");
+        assert_eq!(token, "ya29.after");
         let page = page.join().expect("browser");
         assert!(page.contains("Vapor is authorized"), "{page}");
         assert_eq!(
-            store
-                .get(&key(&profile.id, &profile.provider_kind))
-                .expect("stored"),
+            store.get(&token_name("work", "gdrive")).expect("stored"),
             "ya29.after"
         );
     }
@@ -1108,34 +1428,28 @@ pub(super) mod tests {
     #[test]
     fn a_refused_write_is_one_sentence_with_the_reason_of_the_store() {
         let store = Refusing(InMemorySecretStore::new());
-        let config = config_with(&[("work", "gdrive")]);
-        let profile = select_profile(&config, Some("work")).expect("work");
-        store
-            .0
-            .set(&key(&profile.id, &profile.provider_kind), "ya29.before")
-            .expect("set");
+        let work = account("work", "gdrive");
+        signed_in_as(&store.0, &work, "ya29.before");
 
         let (sign_in, page) = sign_in_of_a_browser("ya29.after");
-        let refused = login_with(&store, &profile, || Ok(sign_in)).expect_err("the store refuses");
+        let refused = login_with(&store, &work, || Ok(sign_in)).expect_err("the store refuses");
         let page = page.join().expect("browser");
         assert!(page.contains("did not complete"), "{page}");
+        assert_eq!(refused.code, codes::REFUSAL_STORE_FAILED);
         assert_eq!(
-            refused,
+            refused.message,
             "the sign-in of profile 'work' cannot be stored: remove the item first"
         );
         assert_eq!(
-            store
-                .get(&key(&profile.id, &profile.provider_kind))
-                .expect("kept"),
+            store.get(&token_name("work", "gdrive")).expect("kept"),
             "ya29.before"
         );
     }
 
     #[test]
-    fn a_provider_without_sign_in_refuses_login() {
-        let store = InMemorySecretStore::new();
-        let profile = select_profile(&configured_default(), None).expect("default");
-        let error = login_into(&store, &profile, "x").expect_err("filesystem needs no sign-in");
+    fn a_profile_of_a_provider_without_an_account_refuses_login() {
+        let error = login_target(&configured_default(), None, None)
+            .expect_err("filesystem needs no sign-in");
         assert!(matches!(error, AuthError::NoSignIn { .. }));
     }
 
@@ -1144,8 +1458,7 @@ pub(super) mod tests {
         let store = InMemorySecretStore::new();
         let config = config_with(&[("work", "gdrive"), ("home", "gdrive")]);
         for id in ["work", "home"] {
-            let profile = select_profile(&config, Some(id)).expect("profile");
-            login_into(&store, &profile, "token").expect("login");
+            signed_in_as(&store, &account(id, "gdrive"), "token");
         }
         assert!(logout_from(&store, "work").expect("logout"));
         assert!(!logout_from(&store, "work").expect("second logout"));
@@ -1188,12 +1501,11 @@ pub(super) mod tests {
     #[test]
     fn status_and_logout_never_read_a_secret_and_a_refused_logout_is_an_error() {
         let config = config_with(&[("work", "gdrive")]);
-        let work = select_profile(&config, Some("work")).expect("work");
         let mut store = Guarded {
             inner: InMemorySecretStore::new(),
             refuse_delete: true,
         };
-        login_into(&store, &work, "ya29.test").expect("login");
+        signed_in_as(&store, &account("work", "gdrive"), "ya29.test");
 
         let report = status_from(&store, &config, None).expect("status");
         assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_IN);
@@ -1212,8 +1524,7 @@ pub(super) mod tests {
     fn status_never_carries_the_token() {
         let store = InMemorySecretStore::new();
         let config = config_with(&[("work", "gdrive")]);
-        let work = select_profile(&config, Some("work")).expect("work");
-        login_into(&store, &work, "ya29.secret-value").expect("login");
+        signed_in_as(&store, &account("work", "gdrive"), "ya29.secret-value");
         let report = status_from(&store, &config, None).expect("status");
         let json = serde_json::to_string(&report).expect("serialize");
         assert!(!json.contains("ya29"), "{json}");

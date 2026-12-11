@@ -27,14 +27,18 @@ are provider-neutral unless a section says otherwise.
   that prints the token> | vapor auth login --token -`); a token given
   as an argument is refused and not stored, because an argument shows
   in the process list and stays in the shell history.
-- `vapor init` signs in before the profile exists, so its folder step
-  can look into the account. The look uses the sign-in of that run
-  from memory and reads no secret store: on a build with no Developer
-  ID the keychain gives the stored item to `vapord` only. The token is stored under the id that the
-  first profile gets (`default`) and the provider. It stays when the
-  user stops before the folders: the next `vapor init` uses it, and
-  `vapor auth logout` removes it. When the profile is then written for
-  another provider, the sign-in of the first one is removed.
+- An onboarding signs in before the profile exists, so its folder step
+  can look into the account: `vapor init` does, and `vapor auth login
+  --provider gdrive` is the same step for an app. The token is stored
+  under the id that the first profile gets (`default`) and the
+  provider. It stays when the user stops before the folders: the next
+  run goes on at the folders, `vapor auth status` lists it as waiting
+  for its profile, and `vapor auth logout` removes it. When `vapor init`
+  or `vapor profiles add` then writes the profile for another provider,
+  the sign-in of the first one is removed. The look of `vapor init` uses
+  the sign-in of that run from memory and reads no secret store: on a
+  build with no Developer ID the keychain gives the stored item to
+  `vapord` only.
 - No backend takes part. PKCE and the loopback redirect protect the
   code exchange, and the app talks to Google directly.
 - Requested scope is `https://www.googleapis.com/auth/drive` (full
@@ -218,10 +222,11 @@ is not visible in another: sign in again there.
   each secret is a Secret Service item with the attributes `service =
   sh.arn.vapor` and `name = <secret name>`, so Seahorse or any keyring
   UI lists every Vapor entry under one search.
-- With neither, `vapor auth login` warns with the variable to set and
-  keeps the token in process memory only; a token is never written to
-  a plaintext file. `vapor doctor` names the backend in use.
-- Windows has no native store yet; the CLI warns the same way.
+- With neither, `vapor auth login` fails with the variable to set
+  before anyone signs in: the sign-in would be gone when the command
+  ends, and a token is never written to a plaintext file. `vapor
+  doctor` names the backend in use.
+- Windows has no native store yet; the CLI refuses the same way.
 
 ## An external program as the store
 
@@ -391,7 +396,8 @@ file, so it holds the profile instead of failing work
 - `vapor auth logout --profile <id>` removes every credential the
   profile holds; `vapor auth status` reports each profile as
   `signed-in`, `signed-out`, or `not-needed` without ever revealing
-  token values. A daemon that runs follows within about 30 seconds:
+  token values, and a sign-in whose profile does not exist yet as
+  waiting (`pending`). A daemon that runs follows within about 30 seconds:
   the provider looks at the secret store that often. A store with no
   tokens at two looks, 2 seconds apart, is a sign-out: the provider
   stops using the tokens it holds in memory, and the profile holds for

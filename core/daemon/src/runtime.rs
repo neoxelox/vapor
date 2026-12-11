@@ -104,6 +104,12 @@ pub enum DaemonRuntimeError {
     /// The local root the profile adopted is not there. Waited for by
     /// the caller; never re-created.
     LocalRootMissing(PathBuf),
+    /// The system does not show the local root that the profile adopted,
+    /// and why. It can be there, so nothing is asked about it.
+    LocalRootRefused {
+        root: PathBuf,
+        reason: String,
+    },
     /// The state database did not take the writes of a tick (a full
     /// drive, an I/O error at the commit). What the runtime holds in
     /// memory is ahead of the database from here on, so the caller
@@ -1128,9 +1134,11 @@ pub struct DaemonRuntime {
     /// state carries it until a whole-scope walk reads the root again.
     local_root_unreadable: Option<String>,
     local_root_unreadable_this_walk: bool,
-    /// The last look at the local root could not read its marker: the
-    /// guards hold every lease on the root, and status says why.
-    local_marker_unreadable: Option<String>,
+    /// Why the local root is in doubt: the last look could not read its
+    /// marker, the system did not show the folder, or no watcher could
+    /// start on it. The guards hold every lease on the root, and status
+    /// says why, until a look finds the adopted folder.
+    local_root_in_doubt: Option<String>,
     running_reconcile_intent_id: Option<i64>,
     /// Set while a queued reconcile was refused a start because the
     /// throttle is not idle; cleared the moment one starts. Carries
@@ -2996,6 +3004,12 @@ impl DaemonRuntime {
                 )?,
                 Startup::DaemonProfile => {
                     match crate::root_identity::local_root_at_start(&state_db, local_root)? {
+                        Some(crate::root_identity::RootStatus::Unreachable(reason)) => {
+                            return Err(DaemonRuntimeError::LocalRootRefused {
+                                root: local_root.to_path_buf(),
+                                reason,
+                            });
+                        }
                         Some(status) => status,
                         None => {
                             first_local_check_pending = true;
@@ -3281,7 +3295,7 @@ impl DaemonRuntime {
             dirs_not_compared_by_walk: Vec::new(),
             local_root_unreadable: None,
             local_root_unreadable_this_walk: false,
-            local_marker_unreadable: None,
+            local_root_in_doubt: None,
             running_reconcile_intent_id: None,
             reconcile_wait_reason: None,
             startup_reconstruction_barrier: false,
@@ -3423,13 +3437,24 @@ impl DaemonRuntime {
         Ok(runtime)
     }
 
-    /// Whether the profile waits for a local root that is not there.
-    /// No watcher can start on such a folder, and the runtime says
-    /// when it is back ([`Self::take_local_root_changed`]).
+    /// Whether the profile waits for a local root that is not there, or
+    /// that the system does not show. No watcher can start on such a
+    /// folder, and the runtime says when it is back
+    /// ([`Self::take_local_root_changed`]).
     pub(crate) fn waits_for_its_local_root(&self) -> bool {
-        self.root_holds
-            .of(crate::root_identity::RootSide::Local)
-            .is_some_and(|hold| hold.missing)
+        self.local_root_in_doubt.is_some()
+            || self
+                .root_holds
+                .of(crate::root_identity::RootSide::Local)
+                .is_some_and(|hold| hold.missing)
+    }
+
+    /// No watcher could start on the local root, and no check has seen
+    /// why yet. The next check says what is true of the folder, and the
+    /// watchers start again once it is back.
+    pub(crate) fn doubt_the_local_root(&mut self, reason: String) {
+        self.local_root_in_doubt = Some(reason);
+        self.restore_run_state_after_root_recovery("local root not watched");
     }
 
     /// The folder that the configured path of the local root leads to
@@ -4978,7 +5003,7 @@ impl DaemonRuntime {
     fn local_root_error(&self) -> Option<String> {
         self.local_root_unreadable
             .clone()
-            .or_else(|| self.local_marker_unreadable.clone())
+            .or_else(|| self.local_root_in_doubt.clone())
     }
 
     /// What waits for room: uploads for a full cloud, downloads for a
@@ -5186,41 +5211,25 @@ impl DaemonRuntime {
                 .delete_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?;
             return Ok(());
         }
-        if one_way::acknowledged(&self.state_db, mode, &local_root, &cloud_root)? {
+        let Some(asked) = one_way::ask(&mut self.state_db, mode, &local_root, &cloud_root, now)?
+        else {
             // Confirmed on another surface while this question was open.
             if let Some(answered) = open.filter(asks_for_this_mirror) {
                 self.withdraw_decision(answered.id, now)?;
             }
             return Ok(());
-        }
-        let decision_id = match open.filter(asks_for_this_mirror) {
-            Some(decision) => decision.id,
-            None => {
-                let id = self.state_db.create_decision(
-                    one_way::DECISION_KIND,
-                    crate::state_db::DecisionScope::Profile,
-                    Some(&local_root),
-                    &one_way::question(mode, &local_root, &cloud_root),
-                    &one_way::options(mode),
-                    &serde_json::json!({
-                        "mode": mode.as_config_value(),
-                        "localRoot": local_root.display().to_string(),
-                        "cloudRoot": cloud_root,
-                        "fingerprint": wanted,
-                    }),
-                    now,
-                )?;
-                logging::warning(
-                    "A one-way mode needs the user's confirmation; holding the profile behind a decision",
-                    &[
-                        ("sync_mode", mode.as_config_value().to_string()),
-                        ("decision_id", id.to_string()),
-                    ],
-                );
-                self.announce_decisions(&[id], now);
-                id
-            }
         };
+        let decision_id = asked.question.id;
+        if asked.opened {
+            logging::warning(
+                "A one-way mode needs the user's confirmation; holding the profile behind a decision",
+                &[
+                    ("sync_mode", mode.as_config_value().to_string()),
+                    ("decision_id", decision_id.to_string()),
+                ],
+            );
+            self.announce_decisions(&[decision_id], now);
+        }
         let reason = format!(
             "{} needs your confirmation before it runs: it overwrites and removes files; \
              answer decision #{decision_id} (vapor decisions list)",
@@ -6174,9 +6183,9 @@ impl DaemonRuntime {
     ) -> Result<(), DaemonRuntimeError> {
         use crate::root_identity::{RootSide, RootStatus};
         let first_check = std::mem::take(&mut self.first_local_check_pending);
-        let marker_was_unreadable = match &status {
+        let was_in_doubt = match &status {
             RootStatus::Unreachable(_) => false,
-            _ => self.local_marker_unreadable.take().is_some(),
+            _ => self.local_root_in_doubt.take().is_some(),
         };
         match status {
             RootStatus::Ready => {
@@ -6187,13 +6196,21 @@ impl DaemonRuntime {
                     // before, and they go before anything reads them.
                     crate::root_identity::settle_local_path(&mut self.state_db, &local_root, now)?;
                 }
-                if self.root_holds.of(RootSide::Local).is_some() {
+                let was_held = self.root_holds.of(RootSide::Local).is_some();
+                if was_held {
                     self.release_root_hold(RootSide::Local, now);
+                }
+                // While the system did not show the folder, no event
+                // told what changed in it. The scan finds that, and new
+                // watchers follow the folder that is there now.
+                self.local_root_changed |= was_in_doubt;
+                let scan_is_owed = std::mem::take(&mut self.reconcile_after_root_check);
+                if was_held || was_in_doubt || scan_is_owed {
                     self.enqueue_startup_reconstruction_reconcile(now)?;
+                }
+                if was_held {
                     self.restore_run_state_after_root_recovery("local root is back");
-                } else if std::mem::take(&mut self.reconcile_after_root_check) {
-                    self.enqueue_startup_reconstruction_reconcile(now)?;
-                } else if (first_check || marker_was_unreadable)
+                } else if (first_check || was_in_doubt)
                     && (!self.first_cloud_probe_pending || self.cloud_root_ready)
                 {
                     // A first probe of the cloud root that has not
@@ -6213,11 +6230,20 @@ impl DaemonRuntime {
                 self.reconcile_after_root_check = false;
                 self.hold_for_replaced_root(RootSide::Local, found, now)?;
             }
-            // A marker that cannot be read says nothing about which
-            // folder this is. The guards hold every lease on the root
-            // until a read works, and status says why.
+            // A folder or a marker that cannot be read says nothing
+            // about which folder this is. The guards hold every lease on
+            // the root until a read works, and status says why.
             RootStatus::Unreachable(reason) => {
-                self.local_marker_unreadable = Some(reason);
+                if self.local_root_in_doubt.as_ref() != Some(&reason) {
+                    logging::warning(
+                        "Cannot read the local root; holding the profile until it can be read",
+                        &[
+                            ("profile_id", self.profile_id.clone()),
+                            ("error", reason.clone()),
+                        ],
+                    );
+                }
+                self.local_root_in_doubt = Some(reason);
                 if !self.first_cloud_probe_pending || self.cloud_root_ready {
                     self.restore_run_state_after_root_recovery("local root checked");
                 }
@@ -8989,7 +9015,7 @@ impl DaemonRuntime {
             }
             RootSide::Local => {
                 self.first_local_check_pending
-                    || (held.is_none() && self.local_marker_unreadable.is_some())
+                    || (held.is_none() && self.local_root_in_doubt.is_some())
                     || matches!(
                         self.local_root_call,
                         Some((LocalRootJob::Answer(id), _)) if id == decision.id
@@ -9097,6 +9123,10 @@ impl DaemonRuntime {
                             crate::root_identity::cannot_take_reason(&root, &error),
                         );
                         return Err(error);
+                    }
+                    LocalRootLook::Refused(reason) => {
+                        self.say_why_a_root_answer_waits(side, reason.clone());
+                        return Err(reason);
                     }
                     LocalRootLook::Elsewhere(path) => {
                         logging::info(

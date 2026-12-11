@@ -5,6 +5,11 @@
 //! service. It asks what the onboarding of an app asks, in the same
 //! order, and a change to one changes the other (`AGENTS.md` §2).
 //!
+//! On a terminal the last question is whether to start. Before that yes
+//! a run writes the sign-in and nothing else: no profile, no folder,
+//! and no service. A run that stops keeps the sign-in, and the next one
+//! goes on at the folders.
+//!
 //! Each step reads its state from what is true on the device. So a
 //! later run does only what is left, and a run on an install that is
 //! set up changes nothing and says so. With no terminal nothing is
@@ -17,14 +22,22 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use vapor_platform::SecretStore;
+use vapor_shared::config::VaporConfigLoadResult;
 use vapor_shared::constants::{self, init as names};
 
-use super::auth::{self, AuthError};
-use super::profiles::{self, AddRequest, ProfileRow, ProfileStorage, ProfilesError, Prompter};
+use super::auth::{self, Account, AuthError};
+use super::decisions::DecisionJson;
+use super::mirror::Mirror;
+use super::profiles::{
+    self, AddRequest, Change, Preview, ProfileRow, ProfileStorage, ProfilesError, Prompter,
+    Settings,
+};
+use super::refusal::Refusal;
 
 /// What `vapor init` was given on the command line.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InitRequest {
+    pub name: Option<String>,
     pub provider: Option<String>,
     pub local: Option<String>,
     pub cloud: Option<String>,
@@ -39,7 +52,8 @@ pub struct InitRequest {
 
 impl InitRequest {
     fn names_a_profile(&self) -> bool {
-        self.provider.is_some()
+        self.name.is_some()
+            || self.provider.is_some()
             || self.local.is_some()
             || self.cloud.is_some()
             || self.mode.is_some()
@@ -70,10 +84,11 @@ pub enum ServiceState {
 /// What `vapor init` does outside `vapor.json` and the secret store.
 /// The binary gives the real thing; the tests give a script.
 pub trait InitHost {
-    /// Signs in to `provider` and gives the sign-in to store. `None`
-    /// when nothing here can sign in: no terminal for the browser flow
-    /// and no token on stdin.
-    fn sign_in(&mut self, provider: &str) -> Option<Result<auth::NewSignIn, String>>;
+    /// Whether this run has a way to sign in to `provider`: a terminal
+    /// for the browser flow, or a token on stdin.
+    fn can_sign_in(&self, provider: &str) -> bool;
+    /// Signs in to `provider` and gives the sign-in to store.
+    fn sign_in(&mut self, provider: &str) -> Result<auth::NewSignIn, Refusal>;
     /// Looks for the cloud folder in the account of `profile_id`.
     /// `sign_in` is the token this run has just stored, when it made
     /// the sign-in itself: the look then needs no read of the secret
@@ -174,13 +189,19 @@ pub struct DaemonLine {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitReport {
     /// Every step is settled: `vapor init` has nothing left to do.
     pub initialized: bool,
     pub steps: Vec<InitStep>,
     pub profiles: Vec<ProfileRow>,
+    /// The data-loss question of the first profile in a one-way mode
+    /// that has no answer yet, as `vapor decisions list --json` gives
+    /// it. The profile syncs nothing until the answer. Left out when no
+    /// question waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<DecisionJson>,
     /// Left out when no daemon answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon: Option<DaemonLine>,
@@ -192,6 +213,7 @@ impl InitReport {
             initialized: steps.iter().all(InitStep::settled),
             steps,
             profiles,
+            question: None,
             daemon: None,
         }
     }
@@ -262,7 +284,7 @@ pub fn run(
         return Err(InitError::Config(listed.problems.join("; ")));
     }
 
-    let (mut steps, rows) = if listed.profiles.is_empty() {
+    let (sign_in, written) = if listed.profiles.is_empty() {
         let first = first_profile(
             config_path,
             storage,
@@ -273,37 +295,57 @@ pub fn run(
             now,
         )?;
         match first {
-            // A sign-in that failed ends the run before a folder is
-            // asked for. Nothing is written, and the next run starts
-            // at the sign-in again.
             FirstProfile::Stopped(steps) => return Ok(InitReport::of(steps, Vec::new())),
-            FirstProfile::Written(steps, row) => (steps, vec![*row]),
+            FirstProfile::Written(written) => {
+                (written.sign_in, Some((written.folder, written.service)))
+            }
         }
     } else {
         if request.names_a_profile() {
             host.note(
-                "A profile exists already, so the provider, folder, and mode options were not \
-                 used. `vapor profiles list` shows it; `vapor profiles add` adds another.",
+                "A profile exists already, so the name, provider, folder, and mode options were \
+                 not used. `vapor profiles list` shows it; `vapor profiles add` adds another.",
             );
         }
-        let steps = vec![
-            existing_profiles_step(config_path, storage, &listed.profiles),
-            sign_in_existing(config_path, secrets, host)?,
-        ];
-        (steps, listed.profiles)
+        (sign_in_existing(config_path, secrets, host)?, None)
     };
-
-    steps.push(service_step(request, prompter, host)?);
-    Ok(InitReport::of(steps, rows))
+    let waiting = confirm_mirrors(config_path, storage, prompter.as_deref_mut(), host, now)?;
+    let rows = profiles::list(config_path).profiles;
+    let (folder, service) = match written {
+        Some((folder, service)) => (Some(folder), service),
+        None => (None, plan_service(request, prompter, host)?),
+    };
+    let steps = vec![
+        profile_step(&rows, &waiting.profiles, folder),
+        sign_in,
+        service_step(service, request, host),
+    ];
+    Ok(InitReport {
+        question: waiting.question,
+        ..InitReport::of(steps, rows)
+    })
 }
 
 enum FirstProfile {
+    /// Nothing but a sign-in was written. A sign-in that failed ends
+    /// the run before a folder is asked for, and a no to the last
+    /// question ends it before the profile. The next run goes on from
+    /// what is there.
     Stopped(Vec<InitStep>),
-    Written(Vec<InitStep>, Box<ProfileRow>),
+    Written(Written),
+}
+
+/// What the user started.
+struct Written {
+    sign_in: InitStep,
+    /// What is true of the cloud folder.
+    folder: String,
+    service: ServicePlan,
 }
 
 /// The steps of an install with no profile, in the order of the
-/// onboarding: provider, sign-in, the two folders, the mode.
+/// onboarding: provider, sign-in, the two folders, the mode, start at
+/// login, and the start.
 fn first_profile(
     config_path: &Path,
     storage: &ProfileStorage,
@@ -313,27 +355,43 @@ fn first_profile(
     host: &mut dyn InitHost,
     now: SystemTime,
 ) -> Result<FirstProfile, InitError> {
-    let provider = match (&request.provider, prompter.as_deref_mut()) {
-        (Some(provider), _) => provider.clone(),
-        (None, Some(prompter)) => profiles::ask_provider(prompter)?,
-        (None, None) => constants::provider::DEFAULT.to_string(),
-    };
-    let provider = profiles::known_provider(&provider)?;
-
     // The sign-in comes before the folders, so the folder step can
     // look into the account. The profile does not exist yet: the
     // sign-in is stored under the id the first profile gets.
     let id = constants::profile::DEFAULT_PROFILE_ID;
+    let provider = match &request.provider {
+        Some(provider) => provider.clone(),
+        None => match (
+            signed_in_before(config_path, secrets, id),
+            prompter.as_deref_mut(),
+        ) {
+            (Some(provider), _) => {
+                host.note(&format!(
+                    "You are signed in to {}. Vapor goes on with the folders. For another \
+                     provider: vapor init --provider <provider>",
+                    constants::provider::display_name(&provider)
+                ));
+                provider
+            }
+            (None, Some(prompter)) => profiles::ask_provider(prompter)?,
+            (None, None) => constants::provider::DEFAULT.to_string(),
+        },
+    };
+    let account = Account {
+        profile_id: id.to_string(),
+        provider: profiles::known_provider(&provider)?,
+    };
     let SignIn {
         step: sign_in,
         made,
-    } = sign_in_step(secrets, host, &[(id.to_string(), provider.clone())])?;
+    } = sign_in_step(secrets, host, std::slice::from_ref(&account))?;
     if sign_in.state == names::STATE_FAILED {
         return Ok(FirstProfile::Stopped(vec![sign_in]));
     }
 
     let mut add = AddRequest {
-        provider: Some(provider.clone()),
+        name: request.name.clone(),
+        provider: Some(account.provider.clone()),
         local: request.local.clone(),
         cloud: request.cloud.clone(),
         mode: request.mode.clone(),
@@ -344,14 +402,14 @@ fn first_profile(
             add.local = Some(profiles::ask_local(prompter)?);
         }
         if add.cloud.is_none() {
-            add.cloud = Some(profiles::ask_cloud(prompter, &provider)?);
+            add.cloud = Some(profiles::ask_cloud(prompter, &account.provider)?);
         }
     }
     // Planned before the mode is asked for: a folder that cannot be a
     // sync root is refused here, and the cloud folder is looked up as
     // the daemon will resolve it.
     let preview = profiles::preview(config_path, &add)?;
-    let folder = if sign_in.state == names::STATE_WAITS {
+    let found = if sign_in.state == names::STATE_WAITS {
         CloudFolder::Unchecked("not signed in yet".to_string())
     } else {
         let token = made
@@ -360,7 +418,7 @@ fn first_profile(
             .map(|(_, token)| token.as_str());
         host.cloud_folder(&preview.provider, &preview.id, &preview.cloud_root, token)
     };
-    let folder_line = match &folder {
+    let folder = match &found {
         CloudFolder::Exists => format!(
             "{} exists in the cloud: Vapor syncs with what is in it",
             preview.cloud_root
@@ -371,9 +429,9 @@ fn first_profile(
         }
     };
     // On a terminal the answer comes right after the folder was typed.
-    // With no terminal the summary carries it.
+    // With no terminal the report carries it.
     if prompter.is_some() {
-        host.note(&folder_line);
+        host.note(&folder);
     }
 
     if let Some(prompter) = prompter.as_deref_mut()
@@ -381,42 +439,175 @@ fn first_profile(
     {
         add.mode = Some(profiles::ask_mode(prompter)?);
     }
-    let outcome = profiles::add(
-        config_path,
-        storage,
-        &add,
-        prompter.map(|prompter| -> &mut dyn Prompter { prompter }),
-        now,
-    )?;
-    auth::forget_other_providers(
+    let service = plan_service(request, prompter.as_deref_mut(), host)?;
+    if let Some(prompter) = prompter {
+        // Planned again with the mode, so that a yes is to something
+        // that can be written.
+        let choices = profiles::preview(config_path, &add)?;
+        host.note(&summary(&choices, &service));
+        if !profiles::ask_yes_no(prompter, "Start now", true)? {
+            let profile = InitStep::new(
+                names::STEP_PROFILE,
+                names::STATE_WAITS,
+                Some("nothing was started and no profile was written".to_string()),
+            );
+            return Ok(FirstProfile::Stopped(vec![profile, sign_in]));
+        }
+    }
+    let outcome = profiles::add(config_path, storage, &add, None, now)?;
+    if let Some(left) = auth::forget_other_providers(
         secrets.store,
         &outcome.profile.id,
         &outcome.profile.provider,
-    )?;
-
-    let profile = if outcome.one_way == Some("asks") {
-        InitStep::new(
-            names::STEP_PROFILE,
-            names::STATE_WAITS,
-            Some(
-                "the profile syncs nothing until you confirm the one-way mode: vapor decisions list"
-                    .to_string(),
-            ),
-        )
-    } else {
-        InitStep::new(names::STEP_PROFILE, names::STATE_DONE, Some(folder_line))
-    };
-    Ok(FirstProfile::Written(
-        vec![profile, sign_in],
-        Box::new(outcome.profile),
-    ))
+    ) {
+        host.note(&left);
+    }
+    Ok(FirstProfile::Written(Written {
+        sign_in,
+        folder,
+        service,
+    }))
 }
 
-fn existing_profiles_step(
+/// The provider that an earlier run signed in to, when that run wrote
+/// no profile. A store that gives no answer says nothing: the provider
+/// is asked for, and the sign-in step names the problem when it
+/// matters.
+fn signed_in_before(config_path: &Path, secrets: &Secrets<'_>, profile_id: &str) -> Option<String> {
+    let config = vapor_shared::config::load_from(config_path).config;
+    auth::pending_provider(secrets.store, &config, profile_id)
+        .ok()
+        .flatten()
+}
+
+/// What a yes to the last question starts.
+fn summary(choices: &Preview, service: &ServicePlan) -> String {
+    let start_at_login = match service {
+        ServicePlan::Settled(step) if step.state == names::STATE_UNAVAILABLE => "not here",
+        ServicePlan::Decline => "no",
+        ServicePlan::Settled(_) | ServicePlan::Install => "yes",
+    };
+    format!(
+        "Vapor is ready to start:\n  on this device: {}\n  in the cloud: {} ({})\n  \
+         sync mode: {}\n  start at login: {start_at_login}",
+        choices.local_root.display(),
+        choices.cloud_root,
+        constants::provider::display_name(&choices.provider),
+        choices.mode.as_config_value(),
+    )
+}
+
+/// The profiles that hold for the answer to the data-loss question of
+/// their one-way mode, and the question of the first one.
+#[derive(Default)]
+struct Waiting {
+    profiles: Vec<String>,
+    question: Option<DecisionJson>,
+}
+
+/// Asks for the confirmation of each one-way mode that has none, when
+/// there is a terminal. What gets no yes is left as an open question,
+/// for `vapor decisions` and for the surface that reads the report.
+fn confirm_mirrors(
     config_path: &Path,
     storage: &ProfileStorage,
-    rows: &[ProfileRow],
-) -> InitStep {
+    mut prompter: Option<&mut (dyn Prompter + '_)>,
+    host: &mut dyn InitHost,
+    now: SystemTime,
+) -> Result<Waiting, InitError> {
+    let load = vapor_shared::config::load_from(config_path);
+    let mut waiting = Waiting::default();
+    let mirrors = vapor_daemon::profiles::resolve_profiles(&load.config)
+        .into_iter()
+        .filter(|profile| profile.enabled && profile.invalid.is_none())
+        .filter_map(|profile| Mirror::of(&profile));
+    for mirror in mirrors {
+        if !mirror.waits(storage) {
+            continue;
+        }
+        let settled = match prompter.as_deref_mut() {
+            Some(prompter) => {
+                settle_mirror(config_path, &load, storage, &mirror, prompter, host, now)
+            }
+            None => Ok(false),
+        };
+        match settled {
+            Ok(true) => continue,
+            Ok(false) => {}
+            // The input ended. The profile is written, so the run goes
+            // on as one with no terminal does.
+            Err(InitError::Io(error)) => {
+                prompter = None;
+                host.note(&format!(
+                    "No answer came ({error}). The question stays open: vapor decisions list"
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        match mirror.ask(&load, storage, now) {
+            // Answered on another surface since the look.
+            Ok(None) => continue,
+            Ok(question) => waiting.question = waiting.question.or(question),
+            Err(refusal) => host.note(&format!(
+                "The question about profile {} cannot be written now, and the daemon asks it \
+                 when it starts: {}",
+                mirror.profile_id, refusal.message
+            )),
+        }
+        waiting.profiles.push(mirror.profile_id);
+    }
+    Ok(waiting)
+}
+
+/// Asks about one mirror, and after a no offers the mode that loses
+/// nothing. Returns whether the profile can sync now.
+fn settle_mirror(
+    config_path: &Path,
+    load: &VaporConfigLoadResult,
+    storage: &ProfileStorage,
+    mirror: &Mirror,
+    prompter: &mut dyn Prompter,
+    host: &mut dyn InitHost,
+    now: SystemTime,
+) -> Result<bool, InitError> {
+    host.note(&mirror.question());
+    let mode = mirror.mode.as_config_value();
+    if profiles::ask_yes_no(prompter, &format!("Enable {mode}"), false)? {
+        return match mirror.enable(load, storage, now) {
+            Ok(()) => Ok(true),
+            Err(refusal) => {
+                host.note(&format!(
+                    "The answer cannot be written: {}",
+                    refusal.message
+                ));
+                Ok(false)
+            }
+        };
+    }
+    let two_way = constants::sync_mode::TWO_WAY;
+    host.note(&format!(
+        "Profile {} syncs nothing in {mode}. In {two_way} each side gets the changes of the \
+         other, and a file that changed on both sides is kept in both versions.",
+        mirror.profile_id
+    ));
+    if !profiles::ask_yes_no(prompter, &format!("Use {two_way}"), false)? {
+        return Ok(false);
+    }
+    profiles::change(
+        config_path,
+        &mirror.profile_id,
+        &Change::Set(Settings {
+            mode: Some(two_way.to_string()),
+            ..Settings::default()
+        }),
+    )?;
+    Ok(true)
+}
+
+/// `waiting` names the profiles that hold for their one-way question,
+/// and `detail` is for a profile that this run wrote.
+fn profile_step(rows: &[ProfileRow], waiting: &[String], detail: Option<String>) -> InitStep {
+    let step = |state, detail| InitStep::new(names::STEP_PROFILE, state, detail);
     let problems: Vec<String> = rows
         .iter()
         .filter_map(|row| {
@@ -426,18 +617,13 @@ fn existing_profiles_step(
         })
         .collect();
     if !problems.is_empty() {
-        return InitStep::new(
-            names::STEP_PROFILE,
-            names::STATE_FAILED,
-            Some(problems.join("; ")),
-        );
+        return step(names::STATE_FAILED, Some(problems.join("; ")));
     }
     // Set up, and switched off: nothing here is left to do, and the
     // run must not read as "Vapor syncs now".
     if !rows.is_empty() && rows.iter().all(|row| !row.enabled) {
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-        return InitStep::new(
-            names::STEP_PROFILE,
+        return step(
             names::STATE_WAITS,
             Some(format!(
                 "every profile is disabled ({}); start one with: vapor profiles enable {}",
@@ -446,26 +632,16 @@ fn existing_profiles_step(
             )),
         );
     }
-    // A one-way profile syncs nothing until its question has an
-    // answer, however many runs ago the profile was written.
-    let config = vapor_shared::config::load_from(config_path).config;
-    let waiting: Vec<String> = vapor_daemon::profiles::resolve_profiles(&config)
-        .iter()
-        .filter(|profile| profiles::one_way_waits(storage, profile))
-        .map(|profile| profile.id.clone())
-        .collect();
-    if waiting.is_empty() {
-        InitStep::new(names::STEP_PROFILE, names::STATE_DONE, None)
-    } else {
-        InitStep::new(
-            names::STEP_PROFILE,
+    if !waiting.is_empty() {
+        return step(
             names::STATE_WAITS,
             Some(format!(
                 "{} syncs nothing until you confirm the one-way mode: vapor decisions list",
                 waiting.join(", ")
             )),
-        )
+        );
     }
+    step(names::STATE_DONE, detail)
 }
 
 /// The sign-in step of an install that has profiles: every profile
@@ -476,11 +652,9 @@ fn sign_in_existing(
     host: &mut dyn InitHost,
 ) -> Result<InitStep, InitError> {
     let config = vapor_shared::config::load_from(config_path).config;
-    let accounts: Vec<(String, String)> = auth::status_from(secrets.store, &config, None)?
-        .profiles
-        .into_iter()
-        .filter(|entry| entry.state != constants::auth::STATE_NOT_NEEDED)
-        .map(|entry| (entry.profile_id, entry.provider))
+    let accounts: Vec<Account> = vapor_daemon::profiles::resolve_profiles(&config)
+        .iter()
+        .map(Account::of)
         .collect();
     Ok(sign_in_step(secrets, host, &accounts)?.step)
 }
@@ -493,81 +667,67 @@ struct SignIn {
 }
 
 impl SignIn {
-    fn of(step: InitStep) -> Self {
+    fn of(state: &'static str, detail: Option<String>) -> Self {
         Self {
-            step,
+            step: InitStep::new(names::STEP_SIGN_IN, state, detail),
             made: Vec::new(),
         }
     }
 }
 
-/// Signs in each `(profile id, provider)` whose provider has an
-/// account and that holds no sign-in yet.
+/// Signs in each account whose provider needs it and that holds no
+/// sign-in yet.
 fn sign_in_step(
     secrets: &Secrets<'_>,
     host: &mut dyn InitHost,
-    accounts: &[(String, String)],
+    accounts: &[Account],
 ) -> Result<SignIn, InitError> {
     let store = secrets.store;
-    let accounts: Vec<&(String, String)> = accounts
+    let accounts: Vec<&Account> = accounts
         .iter()
-        .filter(|(_, provider)| constants::provider::SIGN_IN_REQUIRED.contains(&provider.as_str()))
+        .filter(|account| {
+            constants::provider::SIGN_IN_REQUIRED.contains(&account.provider.as_str())
+        })
         .collect();
     if accounts.is_empty() {
-        return Ok(SignIn::of(InitStep::new(
-            names::STEP_SIGN_IN,
-            names::STATE_NOT_NEEDED,
-            None,
-        )));
+        return Ok(SignIn::of(names::STATE_NOT_NEEDED, None));
     }
     let mut waiting = Vec::new();
     let mut made = Vec::new();
-    for (profile_id, provider) in accounts {
-        if auth::signed_in(store, profile_id, provider)? {
+    for account in accounts {
+        let provider = &account.provider;
+        if auth::signed_in(store, account)? {
             continue;
         }
         if let Some(problem) = secrets.problem {
             // Nothing here keeps a sign-in, so none is made: a browser
             // round whose token is gone when this command ends would
             // read as done and leave the daemon signed out.
-            return Ok(SignIn::of(InitStep::new(
-                names::STEP_SIGN_IN,
+            return Ok(SignIn::of(
                 names::STATE_FAILED,
                 Some(format!(
                     "{provider}: this host keeps no sign-in ({problem})"
                 )),
-            )));
+            ));
         }
-        // A store that cannot take the sign-in now says why before the
-        // browser opens or a token is read, in the words of `vapor auth
-        // login`.
-        if let Err(error) = auth::can_store(store, profile_id) {
-            return Ok(SignIn::of(InitStep::new(
-                names::STEP_SIGN_IN,
-                names::STATE_FAILED,
-                Some(format!("{provider}: {error}")),
-            )));
+        if !host.can_sign_in(provider) {
+            waiting.push(account.profile_id.clone());
+            continue;
         }
-        match host.sign_in(provider) {
-            Some(Ok(sign_in)) => {
-                auth::store_sign_in(store, profile_id, provider, sign_in.token())?;
-                made.push((profile_id.clone(), sign_in.stored()));
-            }
-            Some(Err(reason)) => {
-                return Ok(SignIn::of(InitStep::new(
-                    names::STEP_SIGN_IN,
+        match auth::login_with(store, account, || host.sign_in(provider)) {
+            Ok(token) => made.push((account.profile_id.clone(), token)),
+            Err(refusal) => {
+                return Ok(SignIn::of(
                     names::STATE_FAILED,
-                    Some(format!("{provider}: {reason}")),
-                )));
+                    Some(format!("{provider}: {}", refusal.message)),
+                ));
             }
-            None => waiting.push(profile_id.clone()),
         }
     }
-    let step = if waiting.is_empty() {
-        InitStep::new(names::STEP_SIGN_IN, names::STATE_DONE, None)
+    let ended = if waiting.is_empty() {
+        SignIn::of(names::STATE_DONE, None)
     } else {
-        InitStep::new(
-            names::STEP_SIGN_IN,
+        SignIn::of(
             names::STATE_WAITS,
             Some(format!(
                 "sign in on a terminal with `vapor init`, or pipe a token: \
@@ -576,63 +736,83 @@ fn sign_in_step(
             )),
         )
     };
-    Ok(SignIn { step, made })
+    Ok(SignIn { made, ..ended })
 }
 
-fn service_step(
+/// What the run does about the background service. It is decided with
+/// the other choices, and done after the start.
+enum ServicePlan {
+    /// Installed already, or the platform has none.
+    Settled(InitStep),
+    Install,
+    /// Auto-launch goes off: the key, and the jobs of this install that
+    /// are registered.
+    Decline,
+}
+
+fn service(state: &'static str, detail: Option<String>) -> InitStep {
+    InitStep::new(names::STEP_SERVICE, state, detail)
+}
+
+fn plan_service(
     request: &InitRequest,
     prompter: Option<&mut (dyn Prompter + '_)>,
     host: &mut dyn InitHost,
-) -> Result<InitStep, InitError> {
-    let step = |state, detail| InitStep::new(names::STEP_SERVICE, state, detail);
-    // A no turns auto-launch off: the key, and the jobs of this install
-    // that are registered.
-    let decline = |host: &mut dyn InitHost| match host.decline_service() {
-        Ok(note) => {
+) -> Result<ServicePlan, InitError> {
+    if request.auto_launch == Some(false) {
+        return Ok(ServicePlan::Decline);
+    }
+    let wanted = match host.service() {
+        ServiceState::Installed => {
+            return Ok(ServicePlan::Settled(service(names::STATE_DONE, None)));
+        }
+        ServiceState::Unavailable(reason) => {
+            return Ok(ServicePlan::Settled(service(
+                names::STATE_UNAVAILABLE,
+                Some(reason),
+            )));
+        }
+        // The user said no in an earlier run, and is not asked again.
+        // The service follows the key; only an explicit yes changes it.
+        ServiceState::Off => request.auto_launch == Some(true),
+        ServiceState::NotInstalled => match (request.auto_launch, prompter) {
+            (Some(answer), _) => answer,
+            (None, Some(prompter)) => profiles::ask_yes_no(
+                prompter,
+                "Start Vapor at login and keep it running in the background",
+                true,
+            )?,
+            (None, None) => true,
+        },
+    };
+    Ok(if wanted {
+        ServicePlan::Install
+    } else {
+        ServicePlan::Decline
+    })
+}
+
+fn service_step(plan: ServicePlan, request: &InitRequest, host: &mut dyn InitHost) -> InitStep {
+    let done = match plan {
+        ServicePlan::Settled(step) => return step,
+        ServicePlan::Install => host
+            .install_service(request.linger)
+            .map(|note| service(names::STATE_DONE, note)),
+        ServicePlan::Decline => host.decline_service().map(|note| {
             let mut detail = "auto-launch is off: `vapor run` runs the daemon by hand".to_string();
             if let Some(note) = note {
                 detail.push_str("; ");
                 detail.push_str(&note);
             }
-            step(names::STATE_OFF, Some(detail))
-        }
-        Err(reason) => step(names::STATE_FAILED, Some(reason)),
+            service(names::STATE_OFF, Some(detail))
+        }),
     };
-    if request.auto_launch == Some(false) {
-        return Ok(decline(host));
-    }
-    let wanted = match host.service() {
-        ServiceState::Installed => return Ok(step(names::STATE_DONE, None)),
-        ServiceState::Unavailable(reason) => {
-            return Ok(step(names::STATE_UNAVAILABLE, Some(reason)));
-        }
-        // The user said no in an earlier run, and is not asked again.
-        // The service follows the key; only an explicit yes changes it.
-        ServiceState::Off if request.auto_launch != Some(true) => return Ok(decline(host)),
-        ServiceState::Off => true,
-        ServiceState::NotInstalled => match (request.auto_launch, prompter) {
-            (Some(answer), _) => answer,
-            (None, Some(prompter)) => {
-                let answer = prompter.ask(
-                    "Start Vapor at login and keep it running in the background (yes, no)",
-                    "yes",
-                )?;
-                !matches!(answer.trim().to_ascii_lowercase().as_str(), "no" | "n")
-            }
-            (None, None) => true,
-        },
-    };
-    if !wanted {
-        return Ok(decline(host));
-    }
-    Ok(match host.install_service(request.linger) {
-        Ok(detail) => step(names::STATE_DONE, detail),
-        Err(reason) => step(names::STATE_FAILED, Some(reason)),
-    })
+    done.unwrap_or_else(|reason| service(names::STATE_FAILED, Some(reason)))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::auth::tests::{Refusing, account, sign_in_of_a_browser, signed_in_as};
     use super::*;
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -640,6 +820,7 @@ mod tests {
 
     /// A host that answers from a script and records what it was asked.
     struct Scripted {
+        /// `None` when the run has no way to sign in.
         sign_in: Option<Result<String, String>>,
         /// The sign-in of a browser, in place of `sign_in`.
         browser: Option<auth::NewSignIn>,
@@ -665,11 +846,22 @@ mod tests {
     }
 
     impl InitHost for Scripted {
-        fn sign_in(&mut self, provider: &str) -> Option<Result<auth::NewSignIn, String>> {
+        fn can_sign_in(&self, _: &str) -> bool {
+            self.sign_in.is_some() || self.browser.is_some()
+        }
+
+        fn sign_in(&mut self, provider: &str) -> Result<auth::NewSignIn, Refusal> {
             self.calls.push(format!("sign-in {provider}"));
-            let token = self.sign_in.clone();
-            let browser = self.browser.take().map(Ok);
-            browser.or(token.map(|token| token.map(auth::NewSignIn::from)))
+            if let Some(browser) = self.browser.take() {
+                return Ok(browser);
+            }
+            let scripted = self.sign_in.clone().expect("a way to sign in");
+            scripted
+                .map(auth::NewSignIn::from)
+                .map_err(|message| Refusal {
+                    code: constants::auth::REFUSAL_SIGN_IN_FAILED,
+                    message,
+                })
         }
 
         fn cloud_folder(
@@ -711,11 +903,13 @@ mod tests {
     }
 
     /// Answers the questions in order; an empty answer takes the
-    /// suggestion, as Enter does.
+    /// suggestion, as Enter does, and [`LEAVES`] ends the input.
     struct Answers {
         answers: Vec<&'static str>,
         asked: Vec<String>,
     }
+
+    const LEAVES: &str = "(the user leaves)";
 
     impl Answers {
         fn new(answers: &[&'static str]) -> Self {
@@ -734,6 +928,9 @@ mod tests {
             } else {
                 self.answers.remove(0)
             };
+            if answer == LEAVES {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
             Ok(if answer.is_empty() { default } else { answer }.to_string())
         }
 
@@ -764,6 +961,24 @@ mod tests {
             self.temp.path().join(name).display().to_string()
         }
 
+        /// The path of a folder as a scripted answer holds it.
+        fn typed_folder(&self, name: &str) -> &'static str {
+            Box::leak(self.folder(name).into_boxed_str())
+        }
+
+        /// The sign-in of a run that stopped before the profile.
+        fn sign_in_before(&self) {
+            signed_in_as(
+                self.store.as_ref(),
+                &account("default", "gdrive"),
+                "ya29.test",
+            );
+        }
+
+        fn holds_a_sign_in(&self) -> bool {
+            auth::signed_in(self.store.as_ref(), &account("default", "gdrive")).expect("store")
+        }
+
         fn flags(&self) -> InitRequest {
             InitRequest {
                 local: Some(self.folder("local")),
@@ -779,6 +994,14 @@ mod tests {
             host: &mut Scripted,
         ) -> Result<InitReport, InitError> {
             self.run_with(None, request, prompter, host)
+        }
+
+        fn state_of_the_first_profile(&self) -> vapor_daemon::state_db::DurableStateDb {
+            let path = vapor_shared::runtime_paths::profile_database_path_in(
+                &self.storage().state,
+                "default",
+            );
+            vapor_daemon::state_db::DurableStateDb::open(path).expect("state database")
         }
 
         fn storage(&self) -> ProfileStorage {
@@ -925,11 +1148,10 @@ mod tests {
             folder: CloudFolder::Exists,
             ..Scripted::default()
         };
-        let local = install.folder("local");
-        let local: &'static str = Box::leak(local.into_boxed_str());
+        let local = install.typed_folder("local");
         // Provider, then the two folders, then the mode, then start at
-        // login. Empty answers take the suggestion.
-        let mut answers = Answers::new(&["gdrive", local, "/Vapor", "", ""]);
+        // login, then the start. Empty answers take the suggestion.
+        let mut answers = Answers::new(&["gdrive", local, "/Vapor", "", "", ""]);
         let report = install
             .run(&InitRequest::default(), Some(&mut answers), &mut host)
             .expect("init");
@@ -943,6 +1165,7 @@ mod tests {
                 "Folder in the cloud",
                 "Sync mode (two-way, pull-only, push-only)",
                 "Start Vapor at login and keep it running in the background (yes, no)",
+                "Start now (yes, no)",
             ]
         );
         // The sign-in comes before the folders, so the cloud folder is
@@ -959,9 +1182,76 @@ mod tests {
         );
         assert_eq!(
             host.notes,
-            ["/Vapor exists in the cloud: Vapor syncs with what is in it"]
+            [
+                "/Vapor exists in the cloud: Vapor syncs with what is in it".to_string(),
+                format!(
+                    "Vapor is ready to start:\n  on this device: {local}\n  in the cloud: /Vapor \
+                     (Google Drive)\n  sync mode: two-way\n  start at login: yes"
+                ),
+            ]
         );
-        assert!(auth::signed_in(install.store.as_ref(), "default", "gdrive").expect("store"));
+        assert!(install.holds_a_sign_in());
+    }
+
+    /// A run that ends at any question before the yes to the start
+    /// leaves the sign-in, when it was made, and nothing else.
+    #[test]
+    fn before_the_start_a_run_writes_the_sign_in_alone() {
+        let install = Install::fresh();
+        let local = install.typed_folder("local");
+        let answers = ["gdrive", local, "/Vapor", "push-only", "", "no"];
+        for stops_at in 0..=answers.len() {
+            let install = Install::fresh();
+            let mut host = Scripted {
+                sign_in: Some(Ok("ya29.test".to_string())),
+                ..Scripted::default()
+            };
+            let mut given = answers[..stops_at].to_vec();
+            given.push(LEAVES);
+            let mut given = Answers::new(&given);
+            let ended = install.run(&InitRequest::default(), Some(&mut given), &mut host);
+            if stops_at < answers.len() {
+                assert!(ended.is_err(), "left at question {stops_at}: {ended:?}");
+            } else {
+                // The no to the start is an answer, and no error.
+                let report = ended.expect("a no");
+                assert!(!report.initialized);
+                assert_eq!(states(&report), [("profile", "waits"), ("sign-in", "done")]);
+            }
+            assert_eq!(given.asked.len(), answers.len().min(stops_at + 1));
+
+            assert_eq!(install.holds_a_sign_in(), stops_at > 0);
+            assert!(!install.config().exists(), "stopped at {stops_at}");
+            assert!(!install.storage().state.exists(), "stopped at {stops_at}");
+            assert!(
+                !host
+                    .calls
+                    .iter()
+                    .any(|call| call.starts_with("install") || call == "decline"),
+                "stopped at {stops_at}: {:?}",
+                host.calls
+            );
+        }
+    }
+
+    #[test]
+    fn the_run_after_a_stop_goes_on_at_the_folders() {
+        let install = Install::fresh();
+        install.sign_in_before();
+        let local = install.typed_folder("local");
+        let mut host = Scripted::default();
+        let mut answers = Answers::new(&[local, "/Vapor"]);
+        let report = install
+            .run(&InitRequest::default(), Some(&mut answers), &mut host)
+            .expect("init");
+        assert!(report.initialized, "{report:?}");
+        assert_eq!(report.profiles[0].provider, "gdrive");
+        assert_eq!(answers.asked[0], "Folder on this device");
+        assert!(
+            host.notes[0].starts_with("You are signed in to Google Drive."),
+            "{:?}",
+            host.notes
+        );
     }
 
     #[test]
@@ -984,8 +1274,7 @@ mod tests {
 
     #[test]
     fn the_browser_hears_whether_the_sign_in_was_stored() {
-        use auth::tests::{Refusing, sign_in_of_a_browser};
-        let accounts = [("default".to_string(), "gdrive".to_string())];
+        let accounts = [account("default", "gdrive")];
         let sign_in = |store: &dyn SecretStore| {
             let (browser, page) = sign_in_of_a_browser("ya29.test");
             let mut host = Scripted {
@@ -996,21 +1285,22 @@ mod tests {
                 store,
                 problem: None,
             };
-            let step = sign_in_step(&secrets, &mut host, &accounts);
+            let ended = sign_in_step(&secrets, &mut host, &accounts).expect("the step");
             // A browser that the step never took would wait for ever.
             drop(host);
-            (step.map(|ended| ended.made), page.join().expect("browser"))
+            (ended, page.join().expect("browser"))
         };
 
-        let (made, page) = sign_in(&InMemorySecretStore::new());
+        let (ended, page) = sign_in(&InMemorySecretStore::new());
         assert_eq!(
-            made.expect("stored"),
+            ended.made,
             [("default".to_string(), "ya29.test".to_string())]
         );
         assert!(page.contains("Vapor is authorized"), "{page}");
 
-        let (made, page) = sign_in(&Refusing(InMemorySecretStore::new()));
-        let refused = made.expect_err("the store refuses").to_string();
+        let (ended, page) = sign_in(&Refusing(InMemorySecretStore::new()));
+        assert_eq!(ended.step.state, names::STATE_FAILED);
+        let refused = ended.step.detail.expect("the reason");
         assert!(refused.contains("remove the item first"), "{refused}");
         assert!(page.contains("did not complete"), "{page}");
     }
@@ -1068,7 +1358,7 @@ mod tests {
             ]
         );
         // Nobody is signed in, so nobody looked into the account.
-        assert_eq!(host.calls, ["sign-in gdrive", "service", "install None"]);
+        assert_eq!(host.calls, ["service", "install None"]);
         assert_eq!(
             report.steps[0].detail.as_deref(),
             Some("/Vapor was not looked up: not signed in yet")
@@ -1088,8 +1378,7 @@ mod tests {
     #[test]
     fn a_sign_in_kept_from_a_run_that_stopped_is_used_and_not_asked_for_again() {
         let install = Install::fresh();
-        auth::store_sign_in(install.store.as_ref(), "default", "gdrive", "ya29.test")
-            .expect("store");
+        install.sign_in_before();
         let mut host = Scripted::default();
         let request = InitRequest {
             provider: Some("gdrive".to_string()),
@@ -1105,16 +1394,125 @@ mod tests {
         );
     }
 
+    /// A run with no terminal and no provider takes the one that the
+    /// user signed in to, and says so. Another provider has to be named.
     #[test]
     fn a_profile_for_another_provider_drops_the_sign_in_made_before_it() {
-        let install = Install::fresh();
-        auth::store_sign_in(install.store.as_ref(), "default", "gdrive", "ya29.test")
-            .expect("store");
-        let mut host = Scripted::default();
-        install
-            .run(&install.flags(), None, &mut host)
-            .expect("init with the filesystem provider");
-        assert!(!auth::signed_in(install.store.as_ref(), "default", "gdrive").expect("store"));
+        for (named, provider) in [(None, "gdrive"), (Some("filesystem"), "filesystem")] {
+            let install = Install::fresh();
+            install.sign_in_before();
+            let mut host = Scripted::default();
+            let request = InitRequest {
+                provider: named.map(str::to_string),
+                ..install.flags()
+            };
+            let report = install.run(&request, None, &mut host).expect("init");
+            assert_eq!(report.profiles[0].provider, provider);
+            assert_eq!(install.holds_a_sign_in(), provider == "gdrive");
+            assert_eq!(
+                host.notes
+                    .iter()
+                    .any(|note| note.starts_with("You are signed in to Google Drive.")),
+                named.is_none(),
+                "{:?}",
+                host.notes
+            );
+        }
+    }
+
+    #[test]
+    fn a_terminal_asks_about_a_one_way_mode_after_the_start() {
+        // The answers after the start, the mode the profile ends with,
+        // and whether it syncs then.
+        for (after, mode, syncs) in [
+            (&["yes"][..], "push-only", true),
+            (&["no", "yes"][..], "two-way", true),
+            (&["no", "no"][..], "push-only", false),
+            (&["maybe", "", ""][..], "push-only", false),
+        ] {
+            let install = Install::fresh();
+            let mut host = Scripted::default();
+            let mut answers = Answers::new(&["", "push-only", "", "yes"]);
+            answers.answers.extend(after);
+            let report = install
+                .run(&install.flags(), Some(&mut answers), &mut host)
+                .expect("init");
+            let start = answers
+                .asked
+                .iter()
+                .position(|question| question == "Start now (yes, no)")
+                .expect("the start");
+            assert_eq!(answers.asked[start + 1], "Enable push-only (yes, no)");
+            assert_eq!(answers.asked.len(), start + 1 + after.len());
+            assert!(
+                host.notes
+                    .iter()
+                    .any(|note| note.contains("exact copy") && note.contains("no undo")),
+                "{:?}",
+                host.notes
+            );
+
+            assert_eq!(report.profiles[0].sync_mode, mode, "{after:?}");
+            assert_eq!(report.initialized, syncs, "{after:?}: {report:?}");
+            assert_eq!(report.question.is_some(), !syncs);
+
+            // The next run asks only what has no answer yet.
+            let mut answers = Answers::new(&["yes"]);
+            let report = install
+                .run(&InitRequest::default(), Some(&mut answers), &mut host)
+                .expect("second run");
+            assert_eq!(answers.asked.len(), usize::from(!syncs), "{after:?}");
+            assert!(report.initialized, "{after:?}: {report:?}");
+            assert!(report.question.is_none());
+
+            // A yes is the answer to one question, and nothing more: the
+            // daemon alone records that the user accepted the loss.
+            let state_db = install.state_of_the_first_profile();
+            let asked = state_db.decisions(true).expect("questions");
+            if mode == "two-way" {
+                assert_eq!(asked, vec![], "{after:?}");
+            } else {
+                assert_eq!(asked.len(), 1, "{after:?}: {asked:?}");
+                assert_eq!(asked[0].choice.as_deref(), Some("enable"), "{after:?}");
+                assert_eq!(asked[0].applied_at, None, "{after:?}");
+            }
+            let acknowledged = state_db.state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY);
+            assert_eq!(acknowledged.expect("read"), None, "{after:?}");
+        }
+    }
+
+    /// The user said yes to the start, so the rest of the start happens
+    /// although the terminal goes away before the one-way question has
+    /// an answer.
+    #[test]
+    fn an_input_that_ends_after_the_start_leaves_the_question_and_starts_the_service() {
+        for after in [&[LEAVES][..], &["no", LEAVES][..]] {
+            let install = Install::fresh();
+            let mut host = Scripted::default();
+            let mut answers = Answers::new(&["", "push-only", "yes", "yes"]);
+            answers.answers.extend(after);
+            let report = install
+                .run(&install.flags(), Some(&mut answers), &mut host)
+                .expect("init");
+            assert_eq!(
+                states(&report),
+                [
+                    ("profile", "waits"),
+                    ("sign-in", "not-needed"),
+                    ("service", "done")
+                ],
+                "{after:?}"
+            );
+            assert_eq!(report.profiles[0].sync_mode, "push-only", "{after:?}");
+            assert!(report.question.is_some(), "{after:?}");
+            assert!(
+                host.notes
+                    .iter()
+                    .any(|note| note.contains("No answer came")),
+                "{after:?}: {:?}",
+                host.notes
+            );
+        }
     }
 
     #[test]
@@ -1135,6 +1533,13 @@ mod tests {
         };
         let report = install.run(&request, None, &mut host).expect("init");
         assert!(waits(&report), "{report:?}");
+        // The question comes with the report, as `vapor decisions list`
+        // gives it, so a surface can show it and answer it.
+        let question = report.question.as_ref().expect("the question");
+        assert_eq!(question.profile_id, "default");
+        assert_eq!(question.kind, constants::decision::KIND_ONE_WAY_MODE);
+        assert_eq!(question.options[0].key, "enable");
+        let (id, mark) = (question.id, question.mark.clone());
 
         // A later run finds the profile written and still held: the
         // question has no answer, so the install is not set up.
@@ -1142,8 +1547,14 @@ mod tests {
             .run(&InitRequest::default(), None, &mut host)
             .expect("second run");
         assert!(waits(&report), "{report:?}");
+        let again = report.question.expect("the question");
+        assert_eq!(
+            (again.id, again.mark),
+            (id, mark),
+            "one question, however many runs"
+        );
 
-        // The answer, as `vapor decisions resolve` records it.
+        // The answer, as the daemon records it.
         let config = vapor_shared::config::load_from(&install.config()).config;
         let profile = vapor_daemon::profiles::resolve_profiles(&config).remove(0);
         let database = vapor_shared::runtime_paths::profile_database_path_in(
@@ -1359,6 +1770,7 @@ mod tests {
                 idle_boost: None,
                 problem: None,
             }],
+            question: None,
             daemon: Some(DaemonLine {
                 state: "sign-in-required".to_string(),
                 reason: "sign in again".to_string(),

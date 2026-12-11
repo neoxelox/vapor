@@ -74,7 +74,8 @@ Detection:
   profile has `signInRequired: true`, and its run state is `error` with
   a reason that names the command to run.
 - `vapor auth status` lists each profile as `signed-in`, `signed-out`,
-  or `not-needed`.
+  or `not-needed`. A sign-in that waits for a profile (`pending` with
+  `--json`) belongs to an onboarding that was not finished.
 - The daemon log has one WARNING when the hold starts. A rejected
   token request is logged with its `error_code`, never with its body.
 - The timeline has a `sign-in` entry.

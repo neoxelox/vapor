@@ -43,7 +43,7 @@ recompile + CI job once those waves land, not a rewrite.
 ## 3) Command surface
 
 ```
-vapor init [--provider --local --cloud --mode --token - --auto-launch on|off] [--json]
+vapor init [--name --provider --local --cloud --mode --token - --auto-launch on|off] [--json]
                                         # the first run: profile, sign-in, background service
 vapor status [--json]                   # what the daemon does and why
 vapor pause|resume [--json]
@@ -53,9 +53,11 @@ vapor decisions list|show|resolve       # conflicts and parked questions (resolv
 vapor ignored [--profile <id>] [--json] # what the ignore rules keep out of sync, with the rule
 vapor trash list|restore|empty          # what Vapor removed, on this device and in a cloud folder on a disk (empty asks, or --yes)
 vapor config get|set <key> [value]      # edits vapor.json
-vapor auth login [--profile <id>]       # signs the profile in to its provider (--token - reads stdin)
+vapor providers [--json]                # the providers of this build, and which need a sign-in
+vapor auth login [--profile <id>] [--provider <provider>] [--json]
+                                        # signs a profile in, also one that does not exist yet (--token - reads stdin)
 vapor auth logout [--profile <id>]
-vapor auth status [--profile <id>] [--json]  # signed-in / signed-out / not-needed, never the token
+vapor auth status [--profile <id>] [--json]  # signed-in / signed-out / not-needed, and what waits for its profile; never the token
 vapor service bootstrap                 # install+start only when autolaunch is enabled
 vapor service install                   # native ServiceInstaller, with the supervisor (--linger on|off on Linux)
 vapor service uninstall                 # stops the daemon and removes the service
@@ -82,8 +84,11 @@ profile without it.
 - `init`: the first run of an install, and the same onboarding as an
   app's: the same steps in the same order (`AGENTS.md` §2). The order is
   provider, sign-in when the provider has an account, folder on this
-  device, folder in the cloud, sync mode with the one-way question,
-  start at login, then a summary. Each step reads its state from what
+  device, folder in the cloud, sync mode, start at login, then a
+  summary and `Start now`. On a terminal nothing but the sign-in is
+  written before that yes: no profile, no folder, no service. The
+  data-loss question of a one-way mode comes right after it, and a no
+  offers `two-way`. Each step reads its state from what
   is true on the device (a profile exists, a sign-in is stored, the
   service is registered or `autoLaunch` is off), so a later run does
   only what is left and no marker says "initialized". The sign-in comes
@@ -91,7 +96,9 @@ profile without it.
   so the folder step can look into the account; it stays when the user
   stops, and `auth logout` removes it. With no terminal every answer is
   a flag, `--local` and `--cloud` are required, and no flag answers the
-  one-way question. Exit code 0 when initialized, 1 when a step failed
+  one-way question: `--json` gives it, for `decisions resolve`. `init`
+  never records the acknowledgement itself; the daemon does, when it
+  applies the answer. Exit code 0 when initialized, 1 when a step failed
   or waits for a person. Open work: a menu of the cloud's folders in
   place of the typed folder (`docs/tasks/cli.md`).
 
@@ -151,7 +158,11 @@ profile without it.
   `core/lifecycle` against `<vapor_dir>/state/lifecycle.json`, so
   backoff and pause survive restarts and are shared across surfaces;
   the macOS app shells out to these same subcommands.
-- `auth login`: the profile's provider decides what it does. Google
+- `providers`: what the first step of an onboarding shows, from the
+  build alone. It reads no `vapor.json` and no secret.
+- `auth login`: the profile's provider decides what it does, or
+  `--provider` for a profile that does not exist yet. The fields and
+  the codes of a refusal are in `core/cli/README.md`. Google
   Drive runs PKCE in the user's browser with a localhost-loopback
   redirect (or reads a token on stdin when there is no terminal); the
   filesystem provider needs no sign-in and the command says so. Tokens

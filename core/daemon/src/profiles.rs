@@ -447,6 +447,15 @@ pub fn secret_key(profile_id: &str, provider: &str, item: &str) -> String {
     format!("auth.{profile_id}.{provider}.{item}")
 }
 
+/// The profile id, the provider, and the item that a name of
+/// [`secret_key`] holds. `None` for a name that it did not make.
+pub fn secret_key_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = name.strip_prefix("auth.")?.split('.');
+    let (profile_id, provider, item) = (parts.next()?, parts.next()?, parts.next()?);
+    (parts.next().is_none() && is_valid_profile_id(profile_id))
+        .then_some((profile_id, provider, item))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,5 +872,12 @@ mod tests {
             secret_key("work", "gdrive", "token"),
             "auth.work.gdrive.token"
         );
+        assert_eq!(
+            secret_key_parts("auth.work.gdrive.token"),
+            Some(("work", "gdrive", "token"))
+        );
+        for other in ["auth.work.gdrive", "auth.work.gdrive.token.old", "device"] {
+            assert_eq!(secret_key_parts(other), None, "{other}");
+        }
     }
 }
