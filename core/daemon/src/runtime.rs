@@ -180,10 +180,13 @@ enum CloudRootOutcome {
 
 /// The answer about the cloud root that a probe carries out on the
 /// worker, so the tick thread never waits on the provider for it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum CloudAnswer {
-    /// `reattach`: the folder that is at the path now.
-    Reattach,
+    /// `reattach`: the folder that the question named, by the identity
+    /// that the probe before it found (`None` for a folder that has
+    /// none). Another folder that is at the path by then is judged as in
+    /// a probe with no answer: the user did not answer for it.
+    Reattach { found: Option<String> },
     /// `recreate`: make the folder, empty.
     Recreate,
 }
@@ -258,9 +261,22 @@ struct RootHold {
     decision_id: Option<i64>,
     /// An absence rather than a replacement.
     missing: bool,
+    /// The folder that the `root-replaced` question names. Any other
+    /// hold names none.
+    found: crate::root_identity::FoundFolder,
     /// A hold with no question, while the provider merges the adopted
     /// cloud root into the folder at its path: since when.
     merging: Option<Instant>,
+}
+
+impl RootHold {
+    /// Whether an answered question with `evidence` is about the folder
+    /// that this hold asks about. A hold for a merge asks nothing: the
+    /// probe that carries the answer compares the folder.
+    fn asks_about(&self, evidence: &serde_json::Value) -> bool {
+        self.merging.is_some()
+            || crate::root_identity::FoundFolder::named_by(evidence).is_still(&self.found)
+    }
 }
 
 /// A scan whose walk stopped for the provider and keeps its place.
@@ -531,6 +547,7 @@ fn probe_cloud_root(
         Ok(found) if adopted.elsewhere && adopted.identity.is_empty() => RootStatus::Replaced {
             expected: String::new(),
             found,
+            folder: None,
         },
         probe => classify_cloud_probe(&adopted.identity, probe),
     };
@@ -598,7 +615,12 @@ fn probe_cloud_root(
                 Err(failed) => failed_try(failed, found.as_ref(), false),
             }
         }
-        RootStatus::Replaced { ref found, .. } if answer == Some(CloudAnswer::Reattach) => {
+        RootStatus::Replaced { ref found, .. }
+            if answer
+                == Some(CloudAnswer::Reattach {
+                    found: found.clone(),
+                }) =>
+        {
             match adopt(false, found.as_ref()) {
                 Ok(identity) => CloudRootOutcome::Answered { identity },
                 Err(failed) => failed.outcome,
@@ -2987,7 +3009,7 @@ impl DaemonRuntime {
             state_db.delete_state(constants::state::CLEAN_STOP_KEY)?;
         }
         let device_id = vapor_shared::device_id::for_process();
-        let mut local_replacement: Option<Option<String>> = None;
+        let mut local_replacement: Option<crate::root_identity::FoundFolder> = None;
         let mut local_root_is_the_adopted_one = false;
         let mut first_local_check_pending = false;
         if let Some(local_root) = sync_scope.local_root.as_deref() {
@@ -3027,8 +3049,11 @@ impl DaemonRuntime {
                         local_root.to_path_buf(),
                     ));
                 }
-                crate::root_identity::RootStatus::Replaced { found, .. } => {
-                    local_replacement = Some(found);
+                crate::root_identity::RootStatus::Replaced { found, folder, .. } => {
+                    local_replacement = Some(crate::root_identity::FoundFolder {
+                        identity: found,
+                        folder,
+                    });
                 }
                 crate::root_identity::RootStatus::Unreachable(_) => {}
             }
@@ -3419,7 +3444,11 @@ impl DaemonRuntime {
         if let Some(found) = local_replacement {
             runtime.hold_for_replaced_root(crate::root_identity::RootSide::Local, found, now)?;
         } else if let Some(found) = cloud_replacement {
-            runtime.hold_for_replaced_root(crate::root_identity::RootSide::Cloud, found, now)?;
+            runtime.hold_for_replaced_root(
+                crate::root_identity::RootSide::Cloud,
+                crate::root_identity::FoundFolder::with_identity(found),
+                now,
+            )?;
         } else if cloud_missing {
             runtime.hold_for_missing_root(crate::root_identity::RootSide::Cloud, now)?;
         } else if cloud_merging {
@@ -4502,9 +4531,11 @@ impl DaemonRuntime {
                     return Ok(());
                 }
                 crate::root_identity::forget_cloud_creation(&mut self.state_db)?;
-                if let Err(error) =
-                    self.hold_for_replaced_root(crate::root_identity::RootSide::Cloud, found, now)
-                {
+                if let Err(error) = self.hold_for_replaced_root(
+                    crate::root_identity::RootSide::Cloud,
+                    crate::root_identity::FoundFolder::with_identity(found),
+                    now,
+                ) {
                     logging::warning(
                         "Could not open the root-replaced decision",
                         &[("error", format!("{error:?}"))],
@@ -4739,7 +4770,7 @@ impl DaemonRuntime {
         };
         self.last_cloud_root_attempt_inst = Some(now_inst);
         self.cloud_probe_started_inst = Some(now_inst);
-        self.cloud_answer_call = answer.map(|(decision_id, _)| decision_id);
+        self.cloud_answer_call = answer.as_ref().map(|(decision_id, _)| *decision_id);
         let answer = answer.map(|(_, answer)| answer);
         let provider = self.app.provider_handle();
         let cloud_root = self.sync_scope.cloud_root.clone();
@@ -4845,7 +4876,8 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> AnswerToCarry {
         use crate::root_identity::{
-            DECISION_KIND, MISSING_DECISION_KIND, OPTION_REATTACH, OPTION_RECREATE, RootSide,
+            DECISION_KIND, FoundFolder, MISSING_DECISION_KIND, OPTION_REATTACH, OPTION_RECREATE,
+            RootSide,
         };
         let hold = self.root_holds.of(RootSide::Cloud);
         // A start whose cloud root has given no answer yet: an answer of
@@ -4887,8 +4919,14 @@ impl DaemonRuntime {
                 {
                     CloudAnswer::Recreate
                 }
-                (DECISION_KIND, OPTION_REATTACH) if hold.is_some_and(|hold| !hold.missing) => {
-                    CloudAnswer::Reattach
+                (DECISION_KIND, OPTION_REATTACH)
+                    if hold.is_some_and(|hold| {
+                        !hold.missing && hold.asks_about(&decision.evidence)
+                    }) =>
+                {
+                    CloudAnswer::Reattach {
+                        found: FoundFolder::named_by(&decision.evidence).identity,
+                    }
                 }
                 _ => return None,
             };
@@ -5424,11 +5462,14 @@ impl DaemonRuntime {
     }
 
     /// The decision that a hold for a root question waits on. An open
-    /// question that asks what the profile asks now is kept. One that
-    /// asks about another path or in the words of another mode (the
-    /// user changed the profile since) goes, and a new one opens. An
-    /// answer to this very question that a run before this one recorded
-    /// and did not apply is the one: the question is not asked twice.
+    /// question that asks what the profile asks now is kept. When
+    /// another folder took the place of the one that it names, it is
+    /// written again under its number, so its mark changes, and an
+    /// answer that was read before is refused. One that asks about
+    /// another path or in the words of another mode (the user changed
+    /// the profile since) goes, and a new one opens. An answer to this
+    /// very question that a run before this one recorded and did not
+    /// apply is the one: the question is not asked twice.
     fn root_question(
         &mut self,
         kind: &str,
@@ -5438,6 +5479,8 @@ impl DaemonRuntime {
         evidence: serde_json::Value,
         now: SystemTime,
     ) -> Result<i64, DaemonRuntimeError> {
+        use crate::root_identity::FoundFolder;
+        let found = FoundFolder::named_by(&evidence);
         let path = match side {
             crate::root_identity::RootSide::Local => self.sync_scope.local_root.clone(),
             crate::root_identity::RootSide::Cloud => None,
@@ -5452,11 +5495,32 @@ impl DaemonRuntime {
             }
             if kept.is_none()
                 && open.path == path
-                && open.question == question
+                && self.names_this_root(side, &open.evidence)
                 && open.options.as_slice() == options
             {
-                kept = Some(open.id);
-                continue;
+                let named = FoundFolder::named_by(&open.evidence);
+                if named.identity != found.identity || !named.is_still(&found) {
+                    if self
+                        .state_db
+                        .update_open_decision(open.id, question, options, &evidence)?
+                    {
+                        logging::warning(
+                            "Sync root changed while its question was open; the question names the folder that is there now",
+                            &[
+                                ("side", side.label().to_string()),
+                                ("root", self.root_text(side)),
+                                ("decision_id", open.id.to_string()),
+                            ],
+                        );
+                        self.announce_decisions(&[open.id], now);
+                        kept = Some(open.id);
+                    }
+                    continue;
+                }
+                if open.question == question {
+                    kept = Some(open.id);
+                    continue;
+                }
             }
             self.withdraw_decision(open.id, now)?;
         }
@@ -5472,6 +5536,7 @@ impl DaemonRuntime {
                 decision.kind == kind
                     && decision.evidence["side"] == side.label()
                     && self.names_this_root(side, &decision.evidence)
+                    && FoundFolder::named_by(&decision.evidence).is_still(&found)
             })
         {
             return Ok(answered.id);
@@ -5502,19 +5567,18 @@ impl DaemonRuntime {
     }
 
     /// Opens (or finds) the `root-replaced` decision for `side` and holds
-    /// the profile behind it.
+    /// the profile behind it. A hold that is on already goes on, and its
+    /// question names the folder that is there now.
     fn hold_for_replaced_root(
         &mut self,
         side: crate::root_identity::RootSide,
-        found: Option<String>,
+        found: crate::root_identity::FoundFolder,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         use crate::root_identity::{DECISION_KIND, OPTION_REATTACH, question};
-        if self
-            .root_holds
-            .of(side)
-            .is_some_and(|hold| !hold.missing && hold.merging.is_none())
-        {
+        if self.root_holds.of(side).is_some_and(|hold| {
+            !hold.missing && hold.merging.is_none() && hold.found.is_still(&found)
+        }) {
             return Ok(());
         }
         self.note_a_root_merge_that_stopped(side, "asks which folder to sync");
@@ -5537,13 +5601,9 @@ impl DaemonRuntime {
         let decision_id = self.root_question(
             DECISION_KIND,
             side,
-            &question(side, &root, found.as_deref(), mode),
+            &question(side, &root, found.identity.as_deref(), mode),
             &options,
-            serde_json::json!({
-                "side": side.label(),
-                "root": root,
-                "found_identity": found,
-            }),
+            found.evidence(side, &root),
             now,
         )?;
         let reason = format!(
@@ -5555,6 +5615,7 @@ impl DaemonRuntime {
             reason: reason.clone(),
             decision_id: Some(decision_id),
             missing: false,
+            found,
             merging: None,
         });
         if self.app.snapshot().run_state != RunState::Paused {
@@ -5616,6 +5677,7 @@ impl DaemonRuntime {
             reason: reason.clone(),
             decision_id: Some(decision_id),
             missing: true,
+            found: Default::default(),
             merging: None,
         });
         if self.app.snapshot().run_state != RunState::Paused {
@@ -5657,6 +5719,7 @@ impl DaemonRuntime {
             reason: reason.clone(),
             decision_id: None,
             missing: false,
+            found: Default::default(),
             merging: Some(self.clock.now()),
         });
         if self.app.snapshot().run_state != RunState::Paused {
@@ -5973,7 +6036,11 @@ impl DaemonRuntime {
                     // hold when the adopted folder is back.
                     self.cloud_root_ready = false;
                     self.cloud_root_seen_missing = false;
-                    self.hold_for_replaced_root(crate::root_identity::RootSide::Cloud, found, now)?;
+                    self.hold_for_replaced_root(
+                        crate::root_identity::RootSide::Cloud,
+                        crate::root_identity::FoundFolder::with_identity(found),
+                        now,
+                    )?;
                 }
                 CloudRootOutcome::Merging => {
                     self.release_sign_in_hold(now);
@@ -6181,7 +6248,7 @@ impl DaemonRuntime {
         status: crate::root_identity::RootStatus,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        use crate::root_identity::{RootSide, RootStatus};
+        use crate::root_identity::{FoundFolder, RootSide, RootStatus};
         let first_check = std::mem::take(&mut self.first_local_check_pending);
         let was_in_doubt = match &status {
             RootStatus::Unreachable(_) => false,
@@ -6226,8 +6293,12 @@ impl DaemonRuntime {
                 self.reconcile_after_root_check = false;
                 self.hold_for_missing_root(RootSide::Local, now)?;
             }
-            RootStatus::Replaced { found, .. } => {
+            RootStatus::Replaced { found, folder, .. } => {
                 self.reconcile_after_root_check = false;
+                let found = FoundFolder {
+                    identity: found,
+                    folder,
+                };
                 self.hold_for_replaced_root(RootSide::Local, found, now)?;
             }
             // A folder or a marker that cannot be read says nothing
@@ -8981,12 +9052,14 @@ impl DaemonRuntime {
         if side == RootSide::Local && self.local_root_elsewhere.is_some() {
             return Ok(None);
         }
-        // An answer is for the hold that asks, about the root that it
-        // asked about. It can wait for its turn (a device with no
-        // network), and the root can settle another way in that time:
-        // the folder comes back, or the user sets another path. Applied
-        // then, the answer would drop the index and the queued
-        // deletions of a profile that runs. It is closed with no action.
+        // An answer is for the hold that asks, about the root and the
+        // folder that it asked about. It can wait for its turn (a device
+        // with no network), and the root can settle another way in that
+        // time: the folder comes back, a third folder takes the place of
+        // the one that the user answered for, or the user sets another
+        // path. Applied then, the answer would drop the index and the
+        // queued deletions of a profile that runs, or merge a folder
+        // that the user never saw. It is closed with no action.
         let held = self.root_holds.of(side);
         // A worker that carried the answer out acted on the question: a
         // probe of the cloud root at the first probe of a start, before
@@ -9002,8 +9075,9 @@ impl DaemonRuntime {
                 .is_some_and(|(id, _)| *id == decision.id),
         };
         let asked = carried
-            || (held.is_some_and(|hold| hold.missing == recreate)
-                && self.names_this_root(side, &decision.evidence));
+            || (held.is_some_and(|hold| {
+                hold.missing == recreate && hold.asks_about(&decision.evidence)
+            }) && self.names_this_root(side, &decision.evidence));
         // The root has not answered yet in this run (the first look of a
         // start, a root that cannot be reached or read), or a worker
         // carries this answer: the answer waits. Closed now, it would be
@@ -9035,13 +9109,7 @@ impl DaemonRuntime {
             self.state_db
                 .mark_decision_applied(decision.id, now)
                 .map_err(|error| error.to_string())?;
-            return Ok(Some(match held {
-                Some(_) => format!(
-                    "not applied: the profile asks another question about the {} root now",
-                    side.label()
-                ),
-                None => "not needed any more: the root is settled".to_string(),
-            }));
+            return Ok(Some(self.why_a_root_answer_was_not_applied(side, decision)));
         }
         if recreate && !crate::root_identity::offers_recreate(side, self.sync_scope.sync_mode) {
             self.refuse_recreate(decision, side, now)
@@ -9057,7 +9125,7 @@ impl DaemonRuntime {
         }
         let adopted = match side {
             RootSide::Local => {
-                use crate::root_identity::LocalRootLook;
+                use crate::root_identity::{FoundFolder, LocalRootLook};
                 let root = self
                     .sync_scope
                     .local_root
@@ -9087,9 +9155,16 @@ impl DaemonRuntime {
                 } else {
                     None
                 };
+                let task = if recreate {
+                    crate::root_identity::LocalRootTask::Recreate
+                } else {
+                    crate::root_identity::LocalRootTask::Reattach(FoundFolder::named_by(
+                        &decision.evidence,
+                    ))
+                };
                 let Some(look) = self.local_answer_look(
                     decision.id,
-                    recreate,
+                    task,
                     creation.as_ref().map(|creation| creation.root_id.clone()),
                 ) else {
                     return Ok(None);
@@ -9100,7 +9175,7 @@ impl DaemonRuntime {
                 // The folder that this answer made on a try whose write
                 // did not land.
                 let look = match look {
-                    LocalRootLook::Present(Ok(Some(seen)))
+                    LocalRootLook::Present(Ok(seen))
                         if creation
                             .as_ref()
                             .is_some_and(|creation| creation.root_id == seen.root_id) =>
@@ -9152,9 +9227,7 @@ impl DaemonRuntime {
                     // check, and the answer is closed with no action.
                     look => {
                         let look = match look {
-                            LocalRootLook::Adopted(Ok(seen)) => {
-                                LocalRootLook::Present(Ok(Some(seen)))
-                            }
+                            LocalRootLook::Adopted(Ok(seen)) => LocalRootLook::Present(Ok(seen)),
                             look => look,
                         };
                         // The record of the folder that the answer makes
@@ -9172,18 +9245,22 @@ impl DaemonRuntime {
                             now,
                         )
                         .map_err(|error| error.to_string())?;
-                        let settled = status == crate::root_identity::RootStatus::Ready;
                         self.note_local_root_status(status, now)
                             .map_err(|error| format!("{error:?}"))?;
+                        // The folder is the one that the question named,
+                        // and its marker changed under the worker: the
+                        // answer waits for the next look.
+                        if self
+                            .root_holds
+                            .of(side)
+                            .is_some_and(|hold| hold.decision_id == Some(decision.id))
+                        {
+                            return Ok(None);
+                        }
                         self.state_db
                             .mark_decision_applied(decision.id, now)
                             .map_err(|error| error.to_string())?;
-                        return Ok(Some(if settled {
-                            "not needed any more: the root is settled".to_string()
-                        } else {
-                            "not applied: the profile asks another question about the local root now"
-                                .to_string()
-                        }));
+                        return Ok(Some(self.why_a_root_answer_was_not_applied(side, decision)));
                     }
                 }
             }
@@ -9322,7 +9399,7 @@ impl DaemonRuntime {
     fn local_answer_look(
         &mut self,
         decision_id: i64,
-        recreate: bool,
+        task: crate::root_identity::LocalRootTask,
         root_id: Option<String>,
     ) -> Option<crate::root_identity::LocalRootLook> {
         if self
@@ -9335,12 +9412,39 @@ impl DaemonRuntime {
         if self.local_root_call.is_some() || self.local_answer_taken.is_some() {
             return None;
         }
-        self.start_local_look(
-            LocalRootJob::Answer(decision_id),
-            crate::root_identity::LocalRootTask::Answer { recreate },
-            root_id,
-        );
+        self.start_local_look(LocalRootJob::Answer(decision_id), task, root_id);
         self.harvest_local_look().map(|(_, look)| look)
+    }
+
+    /// Why an answer about the root of `side` was closed with no action,
+    /// for the log and the timeline: the root settled another way, or
+    /// the profile asks something else about it now.
+    fn why_a_root_answer_was_not_applied(
+        &self,
+        side: crate::root_identity::RootSide,
+        decision: &crate::state_db::DecisionRecord,
+    ) -> String {
+        let Some(hold) = self.root_holds.of(side) else {
+            return "not needed any more: the root is settled".to_string();
+        };
+        match hold.decision_id {
+            Some(asks)
+                if !hold.missing
+                    && decision.kind == crate::root_identity::DECISION_KIND
+                    && !hold.asks_about(&decision.evidence) =>
+            {
+                format!(
+                    "not applied: the folder at the {} root {} is not the one that you answered \
+                     for any more. Vapor syncs nothing with it; decision {asks} asks about it",
+                    side.label(),
+                    self.root_text(side)
+                )
+            }
+            _ => format!(
+                "not applied: the profile asks another question about the {} root now",
+                side.label()
+            ),
+        }
     }
 
     /// Refuses a `recreate` answer where the mode makes no empty folder
@@ -15840,7 +15944,12 @@ mod tests {
             );
         }
         // The answer `reattach` is about the folder that the probe read.
-        let outcome = probe(false, Some(CloudAnswer::Reattach));
+        let outcome = probe(
+            false,
+            Some(CloudAnswer::Reattach {
+                found: Some("made".to_string()),
+            }),
+        );
         assert!(
             matches!(outcome, CloudRootOutcome::Unreachable(_)),
             "{outcome:?}"
@@ -16504,6 +16613,365 @@ mod tests {
             std::fs::read(fixture.cloud_root.join("kept.txt")).expect("uploaded"),
             b"kept"
         );
+    }
+
+    /// What is at the path of a replaced root.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum AtTheRoot {
+        /// A sync folder of another profile: it has an identity.
+        ASyncFolder,
+        /// A folder that Vapor never adopted.
+        AnyFolder,
+        Nothing,
+        TheAdoptedFolder,
+    }
+
+    /// A synced profile whose root of `side` is taken from its path by
+    /// the test.
+    struct ARootInTurns {
+        fixture: BidirectionalFixture,
+        side: crate::root_identity::RootSide,
+        timeline: Arc<crate::timeline::TimelineBuffer>,
+        /// How many folders were at the path.
+        folders: usize,
+    }
+
+    impl ARootInTurns {
+        fn new(side: crate::root_identity::RootSide) -> Self {
+            let mut fixture = BidirectionalFixture::new();
+            let timeline = crate::timeline::TimelineBuffer::new(100);
+            fixture.runtime.attach_timeline(timeline.clone());
+            fixture.tick(6_000);
+            fixture.write_local("kept.txt", b"kept");
+            fixture.converge(12);
+            assert!(fixture.cloud_root.join("kept.txt").is_file());
+            Self {
+                fixture,
+                side,
+                timeline,
+                folders: 0,
+            }
+        }
+
+        fn root(&self) -> PathBuf {
+            match self.side {
+                crate::root_identity::RootSide::Local => self.fixture.watch_root.clone(),
+                crate::root_identity::RootSide::Cloud => self.fixture.cloud_root.clone(),
+            }
+        }
+
+        fn other_root(&self) -> PathBuf {
+            match self.side {
+                crate::root_identity::RootSide::Local => self.fixture.cloud_root.clone(),
+                crate::root_identity::RootSide::Cloud => self.fixture.watch_root.clone(),
+            }
+        }
+
+        /// Puts `next` in the place of what is at the path, and returns
+        /// the name of the one file that a folder brings.
+        fn put(&mut self, next: AtTheRoot) -> String {
+            let aside = |number: usize| self.fixture._temp.path().join(format!("aside-{number}"));
+            let root = self.root();
+            std::fs::rename(&root, aside(self.folders)).expect("take the folder away");
+            self.folders += 1;
+            let file = format!("only-in-{}.txt", self.folders);
+            match next {
+                AtTheRoot::Nothing => {}
+                AtTheRoot::TheAdoptedFolder => {
+                    std::fs::rename(aside(0), &root).expect("the adopted folder is back");
+                }
+                AtTheRoot::ASyncFolder | AtTheRoot::AnyFolder => {
+                    crate::root_identity::another_folder_at(&root);
+                    std::fs::write(root.join(&file), b"another").expect("its file");
+                    if next == AtTheRoot::ASyncFolder {
+                        vapor_providers::root_marker::write_marker(
+                            &root,
+                            "another-device",
+                            SystemTime::now(),
+                        )
+                        .expect("its marker");
+                    }
+                }
+            }
+            file
+        }
+
+        fn asks(&self) -> Option<crate::state_db::DecisionRecord> {
+            self.fixture
+                .open_root_question(crate::root_identity::DECISION_KIND, self.side)
+        }
+
+        fn tick_until_it_asks(&mut self) -> crate::state_db::DecisionRecord {
+            for _ in 0..30 {
+                if let Some(question) = self.asks() {
+                    return question;
+                }
+                self.fixture.tick(6_000);
+            }
+            panic!("the profile does not ask about its {:?} root", self.side);
+        }
+
+        /// The question as a command of the CLI answers it.
+        fn answer(&mut self, question: &crate::state_db::DecisionRecord) {
+            let now = timestamp_ms(self.fixture.now_ms);
+            self.fixture
+                .runtime
+                .state_db_mut()
+                .resolve_decision(question.id, "reattach", now)
+                .expect("resolve");
+        }
+
+        fn is_closed(&self, question: &crate::state_db::DecisionRecord) -> bool {
+            self.fixture
+                .runtime
+                .state_db()
+                .decision(question.id)
+                .expect("read")
+                .is_some_and(|decision| decision.applied_at.is_some())
+        }
+
+        /// The question about the folder that is there is answered, and
+        /// the two sides merge.
+        fn reattaches(&mut self, question: &crate::state_db::DecisionRecord, file: &str) {
+            self.answer(question);
+            let (here, there) = (self.root(), self.other_root());
+            for _ in 0..60 {
+                self.fixture.tick(6_000);
+                if here.join("kept.txt").is_file() && there.join(file).is_file() {
+                    break;
+                }
+            }
+            assert!(
+                here.join("kept.txt").is_file() && there.join(file).is_file(),
+                "the answer about the folder that is there merges the two sides"
+            );
+            assert_eq!(self.asks(), None);
+        }
+    }
+
+    /// Each pair of folders that take the place of a root one after the
+    /// other, on each side. A folder of a provider on a disk that has no
+    /// marker cannot be told from another one.
+    fn folders_that_follow_each_other()
+    -> Vec<(crate::root_identity::RootSide, AtTheRoot, AtTheRoot)> {
+        use crate::root_identity::RootSide;
+        let mut rows = Vec::new();
+        for side in [RootSide::Local, RootSide::Cloud] {
+            for first in [AtTheRoot::ASyncFolder, AtTheRoot::AnyFolder] {
+                for second in [AtTheRoot::ASyncFolder, AtTheRoot::AnyFolder] {
+                    let known = side == RootSide::Local
+                        || first == AtTheRoot::ASyncFolder
+                        || second == AtTheRoot::ASyncFolder;
+                    if known {
+                        rows.push((side, first, second));
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_question_about_a_replaced_root_names_the_folder_that_is_there_now() {
+        let kept = crate::decision_loss::Trashes {
+            device: true,
+            cloud: true,
+        };
+        for (side, first, second) in folders_that_follow_each_other() {
+            let row = format!("{side:?}, {first:?}, then {second:?}");
+            let mut root = ARootInTurns::new(side);
+            let file = root.put(first);
+            let read = root.tick_until_it_asks();
+            // The folder stays: the question does too.
+            for _ in 0..6 {
+                root.fixture.tick(6_000);
+            }
+            assert_eq!(root.asks().as_ref(), Some(&read), "{row}");
+
+            let next_file = root.put(second);
+            for _ in 0..6 {
+                root.fixture.tick(6_000);
+            }
+            let now = root.asks().expect("the profile still asks");
+            assert_eq!(now.id, read.id, "{row}: the question keeps its number");
+            assert_ne!(
+                crate::decision_mark::of_question(&now, kept),
+                crate::decision_mark::of_question(&read, kept),
+                "{row}: an answer with the mark that was read before is refused"
+            );
+            for name in [&file, &next_file] {
+                assert!(!root.other_root().join(name).exists(), "{row}: {name}");
+            }
+            root.reattaches(&now, &next_file);
+            assert!(!root.other_root().join(&file).exists(), "{row}");
+        }
+    }
+
+    #[test]
+    fn reattach_is_for_the_folder_that_the_user_answered_for() {
+        use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
+        let mut rows = folders_that_follow_each_other();
+        for side in [RootSide::Local, RootSide::Cloud] {
+            for first in [AtTheRoot::ASyncFolder, AtTheRoot::AnyFolder] {
+                rows.push((side, first, AtTheRoot::Nothing));
+                rows.push((side, first, AtTheRoot::TheAdoptedFolder));
+            }
+        }
+        for (side, first, then) in rows {
+            let row = format!("{side:?}, {first:?}, then {then:?}");
+            let mut root = ARootInTurns::new(side);
+            let file = root.put(first);
+            let question = root.tick_until_it_asks();
+            // The answer comes first, and the folder goes before the
+            // daemon reads the answer.
+            root.answer(&question);
+            let next_file = root.put(then);
+            for _ in 0..8 {
+                root.fixture.tick(6_000);
+            }
+
+            assert!(root.is_closed(&question), "{row}: the answer still waits");
+            for name in [&file, &next_file] {
+                assert!(!root.other_root().join(name).exists(), "{row}: {name}");
+            }
+            assert!(root.other_root().join("kept.txt").is_file(), "{row}");
+            let said: Vec<String> = root
+                .timeline
+                .snapshot(None)
+                .into_iter()
+                .map(|event| event.message)
+                .filter(|message| message.starts_with(&format!("Decision {} ", question.id)))
+                .collect();
+            let says = |part: &str| {
+                assert!(
+                    matches!(said.as_slice(), [one] if one.contains(part)),
+                    "{row}: {part:?} is not what the timeline says: {said:?}"
+                );
+            };
+            let missing = root.fixture.open_root_question(MISSING_DECISION_KIND, side);
+            let state = root.fixture.runtime.app().snapshot().run_state;
+            match then {
+                AtTheRoot::ASyncFolder | AtTheRoot::AnyFolder => {
+                    let now = root.asks().expect("the profile asks about the folder");
+                    assert_ne!(now.id, question.id, "{row}");
+                    assert_eq!(state, RunState::Error, "{row}");
+                    says(&format!("decision {} asks about it", now.id));
+                    root.reattaches(&now, &next_file);
+                    assert!(!root.other_root().join(&file).exists(), "{row}");
+                }
+                AtTheRoot::Nothing => {
+                    assert_eq!(root.asks(), None, "{row}");
+                    assert!(missing.is_some(), "{row}: the profile waits for its root");
+                    assert_eq!(state, RunState::Error, "{row}");
+                    assert!(!root.root().exists(), "{row}: the answer makes no folder");
+                    says("the profile asks another question");
+                }
+                AtTheRoot::TheAdoptedFolder => {
+                    assert_eq!(root.asks(), None, "{row}");
+                    assert_eq!(missing, None, "{row}");
+                    assert_eq!(state, RunState::Running, "{row}");
+                    assert!(root.root().join("kept.txt").is_file(), "{row}");
+                    says("not needed any more");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_about_a_root_that_waits_for_a_start_is_for_the_folder_that_it_named() {
+        for (side, first, second) in folders_that_follow_each_other() {
+            for same_folder in [true, false] {
+                let row = format!("{side:?}, {first:?}, then {second:?}, same: {same_folder}");
+                let mut root = ARootInTurns::new(side);
+                let mut file = root.put(first);
+                let question = root.tick_until_it_asks();
+                root.answer(&question);
+                let before = file.clone();
+                if !same_folder {
+                    file = root.put(second);
+                }
+                root.fixture = root
+                    .fixture
+                    .restarted_in_the_daemon(|provider| Box::new(provider));
+                if same_folder {
+                    for _ in 0..60 {
+                        root.fixture.tick(6_000);
+                    }
+                    assert!(root.is_closed(&question), "{row}");
+                    assert_eq!(root.asks(), None, "{row}: the question is asked twice");
+                    assert!(root.other_root().join(&file).is_file(), "{row}");
+                    continue;
+                }
+                for _ in 0..8 {
+                    root.fixture.tick(6_000);
+                }
+                assert!(root.is_closed(&question), "{row}: the answer still waits");
+                assert!(!root.other_root().join(&file).exists(), "{row}");
+                let now = root.asks().expect("the profile asks about the folder");
+                assert_ne!(now.id, question.id, "{row}");
+                root.reattaches(&now, &file);
+                assert!(!root.other_root().join(&before).exists(), "{row}");
+            }
+        }
+    }
+
+    /// The system stops to show the folder that the question named. That
+    /// says nothing about which folder is there: the question stays as
+    /// the user read it, and the answer waits for a look.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_about_a_replaced_root_waits_while_the_system_does_not_show_the_folder() {
+        for (first, same_folder) in [
+            (AtTheRoot::ASyncFolder, true),
+            (AtTheRoot::ASyncFolder, false),
+            (AtTheRoot::AnyFolder, true),
+            (AtTheRoot::AnyFolder, false),
+        ] {
+            let row = format!("{first:?}, same: {same_folder}");
+            let mut root = ARootInTurns::new(crate::root_identity::RootSide::Local);
+            let mut file = root.put(first);
+            let question = root.tick_until_it_asks();
+
+            // A link to itself is refused for every user.
+            let (path, away) = (root.root(), root.fixture._temp.path().join("away"));
+            std::fs::rename(&path, &away).expect("take the folder away");
+            std::os::unix::fs::symlink(&path, &path).expect("a path that the system refuses");
+            for _ in 0..6 {
+                root.fixture.tick(6_000);
+            }
+            assert!(root.fixture.runtime.local_root_in_doubt.is_some(), "{row}");
+            assert_eq!(root.asks().as_ref(), Some(&question), "{row}");
+            root.answer(&question);
+            for _ in 0..6 {
+                root.fixture.tick(6_000);
+            }
+            assert!(!root.is_closed(&question), "{row}: closed with no look");
+            assert_eq!(root.asks(), None, "{row}: the question is asked twice");
+
+            let before = file.clone();
+            if same_folder {
+                std::fs::remove_file(&path).expect("the path is free");
+                std::fs::rename(&away, &path).expect("the folder is shown again");
+            } else {
+                file = root.put(AtTheRoot::AnyFolder);
+            }
+            for _ in 0..60 {
+                root.fixture.tick(6_000);
+            }
+            assert!(root.is_closed(&question), "{row}: the answer still waits");
+            assert!(root.fixture.runtime.local_root_in_doubt.is_none(), "{row}");
+            assert_eq!(
+                root.other_root().join(&file).is_file(),
+                same_folder,
+                "{row}: only the folder that the question named is merged"
+            );
+            if !same_folder {
+                let now = root.asks().expect("the profile asks about the folder");
+                assert_ne!(now.id, question.id, "{row}");
+                root.reattaches(&now, &file);
+                assert!(!root.other_root().join(&before).exists(), "{row}");
+            }
+        }
     }
 
     /// Another folder is another pair of roots, so every answer that
