@@ -485,8 +485,8 @@ fn is_blocked(path: &Path) -> bool {
 /// Puts one entry back. `profile` says which one when more than one
 /// profile holds the id, and `location` limits the search to one place.
 /// A refusal names its cause only where a look of its own found it.
-/// `config_was_read` is `false` for the defaults that stand in for a
-/// `vapor.json` that cannot be read: then no one knows every place.
+/// `config_was_read` is `false` with a `vapor.json` that names no
+/// profile because it cannot be read: then no one knows every place.
 #[allow(clippy::too_many_arguments)]
 pub fn restore(
     config: &VaporConfig,
@@ -586,14 +586,17 @@ pub fn restore(
         });
     }
     let Some((cloud, entry)) = in_cloud.first() else {
-        return Err(Refusal {
+        return Err(if all_read {
+            Refusal {
+                code: codes::REFUSED_GONE,
+                message: format!("no trash holds entry {id}"),
+            }
+        } else {
             // A place that was passed over can hold it.
-            code: if all_read {
-                codes::REFUSED_GONE
-            } else {
-                codes::REFUSED_RESTORE
-            },
-            message: format!("no trash holds entry {id}"),
+            Refusal {
+                code: codes::REFUSED_RESTORE,
+                message: format!("no trash that could be read holds entry {id}"),
+            }
         });
     };
     let restored_to = cloud.trash.restore(&entry.id).map_err(|error| Refusal {

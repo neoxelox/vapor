@@ -1253,15 +1253,18 @@ fn change_profile(
 
 fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
     let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
+    let (DecisionsAction::List { json, .. }
+    | DecisionsAction::Show { json, .. }
+    | DecisionsAction::Resolve { json, .. }) = action;
     // The questions are those of the profiles: with no file that names
     // them, "no question" is not known.
     if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
-        let (DecisionsAction::List { json, .. }
-        | DecisionsAction::Show { json, .. }
-        | DecisionsAction::Resolve { json, .. }) = action;
         return refuse(refusal, json);
     }
-    if let Some(issue) = &loaded.load_issue {
+    // With `--json`, stderr is for an error that is no answer.
+    if let Some(issue) = &loaded.load_issue
+        && !json
+    {
         eprintln!("vapor: warning: {issue}");
     }
     match action {
@@ -1341,8 +1344,13 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
     let config_path = resolve_configuration_path();
     let loaded = vapor_shared::config::load_from(&config_path);
     let problems = refusal::configuration_problems(&loaded);
-    // The list names its problems itself.
+    let (TrashAction::List { json, .. }
+    | TrashAction::Restore { json, .. }
+    | TrashAction::Empty { json, .. }) = action;
+    // The list names its problems itself, and with `--json` stderr is
+    // for an error that is no answer.
     if let Some(issue) = &loaded.load_issue
+        && !json
         && (problems.is_empty() || !matches!(action, TrashAction::List { .. }))
     {
         eprintln!("vapor: warning: {issue}");
@@ -1380,7 +1388,7 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
         } => {
             let report = trash_cmd::restore(
                 &loaded.config,
-                !loaded.unreadable,
+                problems.is_empty(),
                 &trash_root,
                 &device_id,
                 &state_directory,

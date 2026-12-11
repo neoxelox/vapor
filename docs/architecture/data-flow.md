@@ -2132,10 +2132,14 @@ say which reading is right. The rules:
   stopped), and the settings can change in that time. The answer with a
   mark keeps the `loss` that the user saw, in the state DB. When the
   answer would lose more at the moment when the daemon applies it, the
-  daemon does nothing and opens the same question again, with its new
-  `loss` and under its number, and a `decision` timeline entry says
-  why. The earlier answer is not applied later. An answer whose work
-  began is not checked again.
+  daemon opens the same question again, with its new `loss` and under
+  its number, and a `decision` timeline entry says why. The earlier
+  answer is not applied later. The daemon looks before each try, and
+  not while a worker carries out the answer. A try that failed, or that
+  a restart ended, can have removed a part: only the rest waits for the
+  new answer. `prefer-local` ends with a deletion in the queue, and
+  from there it is a deletion like any other: it goes by the trash
+  setting of the moment when it runs.
 - **What an option loses.** Each option in `vapor decisions
   list|show|resolve --json` has a `key`, a `label`, and a `loss`:
   `none` (the answer removes and overwrites nothing), `trash` (what it

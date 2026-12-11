@@ -1138,12 +1138,26 @@ fn an_answer_with_the_mark_of_another_question_is_refused() {
     let now = mark();
     refused(&number, "prefer-nothing", &now, "answer-failed");
     refused("99", "prefer-cloud", &now, CLOSED);
+    let of_no_profile = vapor(
+        home.path(),
+        &["decisions", "resolve", "99", "--choose", "skip", "--json"],
+    );
+    assert_eq!(json(&of_no_profile)["code"], CLOSED);
     let asked = db.decision(id).expect("read").expect("question");
     assert!(asked.is_open(), "a refused answer was recorded: {asked:?}");
 
     let taken = answer(&number, "prefer-cloud", &["--mark", &now, "--json"]);
     assert!(taken.status.success(), "{}", stdout(&taken));
     assert_eq!(json(&taken)["choice"], "prefer-cloud");
+
+    // A warning about `vapor.json` is for a terminal.
+    let config = home.path().join("vapor.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).expect("config")).expect("JSON");
+    settings["notASetting"] = true.into();
+    std::fs::write(&config, settings.to_string()).expect("config");
+    let in_text = stderr(&answer(&number, "prefer-cloud", &[]));
+    assert!(in_text.contains("warning: "), "{in_text}");
     refused(&number, "prefer-cloud", &now, CLOSED);
 }
 
@@ -1279,6 +1293,10 @@ fn a_list_says_that_the_configuration_cannot_be_read() {
         assert_eq!(json(&trash)["problems"], *problems);
         let trash = stdout(&vapor(home.path(), &["trash", "list"]));
         assert!(trash.contains(problem), "{trash}");
+        // The trash of a cloud folder can hold it: it is not gone.
+        let restore = vapor(home.path(), &["trash", "restore", "nope", "--json"]);
+        assert_eq!(stderr(&restore), "");
+        assert_eq!(json(&restore)["code"], "trash-restore-failed");
     }
 
     // The next write repairs the file that is empty.

@@ -169,7 +169,7 @@ pub fn show_decision(
     id: i64,
     profile: Option<&str>,
 ) -> Result<DecisionJson, String> {
-    let profile_id = pick_profile(&load.config, id, profile)?;
+    let profile_id = pick_profile(&load.config, id, profile).map_err(|refusal| refusal.message)?;
     let db = open_profile_db(&profile_id)?;
     let record = db
         .decision(id)
@@ -196,7 +196,7 @@ pub fn resolve_decision(
     profile: Option<&str>,
     mark: Option<&str>,
 ) -> Result<DecisionJson, Refusal> {
-    let profile_id = pick_profile(&load.config, id, profile).map_err(failed)?;
+    let profile_id = pick_profile(&load.config, id, profile)?;
     let mut db = open_profile_db(&profile_id).map_err(failed)?;
     let trashes = Trashes::of_profile(load, &profile_id);
     let now = SystemTime::now();
@@ -318,18 +318,20 @@ pub(crate) fn answer_conflict(
 ) -> Result<(), Refusal> {
     let id = current.id;
     let original = current.path.clone().unwrap_or_default();
-    if !root_is_there() {
-        return Err(failed(format!(
-            "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
-        )));
-    }
-    let found = Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
-        failed(format!(
-            "cannot list the folder of {}: {error}; the question stays open",
-            original.display()
-        ))
-    })?;
-    let Some(found) = found else {
+    let versions_now = || {
+        if !root_is_there() {
+            return Err(failed(format!(
+                "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
+            )));
+        }
+        Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
+            failed(format!(
+                "cannot list the folder of {}: {error}; the question stays open",
+                original.display()
+            ))
+        })
+    };
+    let Some(found) = versions_now()? else {
         db.withdraw_decision(id, now).map_err(refused)?;
         return Err(Refusal {
             code: codes::REFUSAL_QUESTION_CLOSED,
@@ -341,57 +343,75 @@ pub(crate) fn answer_conflict(
         });
     };
     let enabled = trash.settings().enabled;
-    let fresh = conflict::question(&found, device_id, enabled);
+    let asks_now = |found: &Conflict| conflict::question(found, device_id, enabled);
     let keys = |options: &[DecisionOption]| {
         options
             .iter()
             .map(|option| option.key.clone())
             .collect::<Vec<_>>()
     };
-    if keys(&fresh.options) != keys(&current.options) || fresh.evidence != current.evidence {
+    let is_current = |asked: &conflict::ConflictQuestion| {
+        keys(&asked.options) == keys(&current.options) && asked.evidence == current.evidence
+    };
+    let changed = || Refusal {
+        code: codes::REFUSAL_VERSIONS_CHANGED,
+        message: format!(
+            "the versions of {} changed since the question was asked; see them with \
+             `vapor decisions show {id}` and answer again",
+            original.display()
+        ),
+    };
+    let fresh = asks_now(&found);
+    if !is_current(&fresh) {
         db.update_open_decision(id, &fresh.question, &fresh.options, &fresh.evidence)
             .map_err(refused)?;
-        return Err(Refusal {
-            code: codes::REFUSAL_VERSIONS_CHANGED,
-            message: format!(
-                "the versions of {} changed since the question was asked; see them with \
-                 `vapor decisions show {id}` and answer again",
-                original.display()
-            ),
-        });
+        return Err(changed());
     }
     db.answer_question(current, choice, None, now)
         .map_err(refused)?;
-    let kept = conflict::keep(&found, choice, |path, recorded| {
-        trash
-            .discard_recorded_as(
-                path,
-                recorded,
-                constants::trash::REASON_CONFLICT,
-                now,
-                root_is_there,
-            )
-            .map(|_| ())
-    });
-    if let Err(error) = kept {
+    // The claim waits for another process that writes, and a version can
+    // change in that wait. So the versions are read again, and the files
+    // move right after.
+    let outcome = match versions_now() {
+        Ok(Some(found)) if is_current(&asks_now(&found)) => {
+            conflict::keep(&found, choice, |path, recorded| {
+                trash
+                    .discard_recorded_as(
+                        path,
+                        recorded,
+                        constants::trash::REASON_CONFLICT,
+                        now,
+                        root_is_there,
+                    )
+                    .map(|_| ())
+            })
+            .map_err(|error| {
+                failed(format!(
+                    "{error}; the question is open again with the versions there are now"
+                ))
+            })
+        }
+        Ok(_) => Err(changed()),
+        Err(refusal) => Err(refusal),
+    };
+    if let Err(refusal) = outcome {
         db.reopen_decision(id).map_err(refused)?;
-        if let Ok(Some(now_found)) = Conflict::find_in(trash.sync_root(), &original) {
-            let asked = conflict::question(&now_found, device_id, enabled);
+        if let Ok(Some(found)) = Conflict::find_in(trash.sync_root(), &original) {
+            let asked = asks_now(&found);
             db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence)
                 .map_err(refused)?;
         }
-        return Err(failed(format!(
-            "{error}; the question is open again with the versions there are now"
-        )));
+        return Err(refusal);
     }
     db.mark_decision_applied(id, now).map_err(refused)
 }
 
-fn pick_profile(config: &VaporConfig, id: i64, profile: Option<&str>) -> Result<String, String> {
+fn pick_profile(config: &VaporConfig, id: i64, profile: Option<&str>) -> Result<String, Refusal> {
     if let Some(profile) = profile {
         return Ok(profile.to_string());
     }
     let mut holders = Vec::new();
+    let mut unread = Vec::new();
     for profile in resolve_profiles(config)
         .into_iter()
         .filter(|profile| profile.enabled)
@@ -400,19 +420,26 @@ fn pick_profile(config: &VaporConfig, id: i64, profile: Option<&str>) -> Result<
         if !path.exists() {
             continue;
         }
-        if let Ok(db) = DurableStateDb::open(&path)
-            && db.decision(id).ok().flatten().is_some()
-        {
-            holders.push(profile.id.clone());
+        match DurableStateDb::open(&path).and_then(|db| db.decision(id)) {
+            Ok(Some(_)) => holders.push(profile.id.clone()),
+            Ok(None) => {}
+            Err(error) => unread.push(format!("{}: {error}", profile.id)),
         }
     }
     match holders.as_slice() {
         [one] => Ok(one.clone()),
-        [] => Err(format!("no profile holds decision {id}")),
-        many => Err(format!(
+        [] if unread.is_empty() => Err(Refusal {
+            code: codes::REFUSAL_QUESTION_CLOSED,
+            message: format!("no profile holds decision {id}"),
+        }),
+        [] => Err(failed(format!(
+            "no profile that could be read holds decision {id}; not read: {}",
+            unread.join("; ")
+        ))),
+        many => Err(failed(format!(
             "decision {id} exists in several profiles ({}); pass --profile",
             many.join(", ")
-        )),
+        ))),
     }
 }
 
@@ -674,6 +701,41 @@ mod tests {
             // The question now shows what is there, so the next answer
             // goes through.
             answer(&mut setup, "report.md").expect("applied");
+        }
+
+        /// The claim can wait for the daemon to end a write, and the file
+        /// is saved in that wait.
+        #[test]
+        fn a_version_that_changed_while_the_answer_was_recorded_stays() {
+            const EDIT: &[u8] = b"saved while the answer waited for its turn";
+            let mut setup = setup();
+            let current = record(&setup);
+            let looks = std::cell::Cell::new(0);
+            let original = setup.original.clone();
+            let error = answer_conflict(
+                &mut setup.db,
+                &current,
+                THEIRS,
+                "this-mac",
+                &setup.trash,
+                &|| {
+                    looks.set(looks.get() + 1);
+                    if looks.get() == 2 {
+                        fs::write(&original, EDIT).expect("an edit");
+                    }
+                    true
+                },
+                SystemTime::now(),
+            )
+            .expect_err("nobody saw that version");
+            assert_eq!(error.code, codes::REFUSAL_VERSIONS_CHANGED, "{error:?}");
+            assert_eq!(fs::read(&setup.original).expect("read"), EDIT);
+            assert!(setup.original.with_file_name(THEIRS).exists());
+            assert!(setup.trash.list().is_empty());
+            // It is open again, about the versions that are there.
+            assert!(record(&setup).is_open());
+            answer(&mut setup, "report.md").expect("applied");
+            assert_eq!(fs::read(&setup.original).expect("read"), EDIT);
         }
 
         #[test]

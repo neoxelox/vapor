@@ -8022,8 +8022,9 @@ impl DaemonRuntime {
                         self.profile_id.clone(),
                         format!(
                             "Decision {} is open again: the answer {choice} was to send files \
-                             to a trash, and that trash keeps nothing now. Vapor did not apply it. \
-                             Read it with `vapor decisions show {}` and answer again.",
+                             to a trash, and that trash keeps nothing now. Vapor removes nothing \
+                             more until you read it with `vapor decisions show {}` and answer \
+                             again.",
                             decision.id, decision.id
                         ),
                         now,
@@ -8157,8 +8158,10 @@ impl DaemonRuntime {
     /// Whether the answer `choice` removes for good now what the user
     /// was told goes to a trash: the trash went off after the answer,
     /// and the answer waited (a pause, a daemon that was stopped). Not
-    /// for an answer that a worker applies already, and not for one that
-    /// was given with no mark of its question.
+    /// for an answer that a worker applies right now, and not for one
+    /// that was given with no mark of its question. A try that failed or
+    /// that a restart ended can have removed a part: the question that
+    /// opens again is about the rest.
     fn loses_more_than_accepted(
         &self,
         decision: &crate::state_db::DecisionRecord,
