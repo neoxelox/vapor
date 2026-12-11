@@ -3054,12 +3054,12 @@ impl DurableStateDb {
     }
 
     /// The names directly inside `directory` that the sync index holds
-    /// a row for, or rows under. One index seek for each name, however
-    /// many rows lie under it.
+    /// a row for, or rows under, each with whether rows are under it.
+    /// One index seek for each name, however many rows lie under it.
     pub fn sync_index_names_in(
         &self,
         directory: &Path,
-    ) -> Result<std::collections::BTreeSet<String>, StateDbError> {
+    ) -> Result<std::collections::BTreeMap<String, bool>, StateDbError> {
         let (lower, upper) = rows_under_bounds(directory)?;
         let mut from_row = self.connection.prepare_cached(
             "SELECT path_text FROM sync_index
@@ -3069,7 +3069,7 @@ impl DurableStateDb {
             "SELECT path_text FROM sync_index
              WHERE path_text > ? AND path_text < ? ORDER BY path_text LIMIT 1",
         )?;
-        let mut names = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeMap::new();
         // The next seek starts at `position`, or just past it.
         let (mut position, mut inclusive) = (lower.clone(), true);
         loop {
@@ -3093,10 +3093,10 @@ impl DurableStateDb {
                     // seen already.
                     position = rows_under_bounds(&directory.join(name))?.1;
                     inclusive = true;
-                    names.insert(name.to_string());
+                    names.insert(name.to_string(), true);
                 }
                 None => {
-                    names.insert(below.to_string());
+                    names.insert(below.to_string(), false);
                     position = path;
                     inclusive = false;
                 }
@@ -3110,13 +3110,20 @@ impl DurableStateDb {
     /// those paths that were written before `before` too. The record of
     /// a path with queued work stays: an upload that is out can land
     /// after `before`. Returns the rows removed.
+    ///
+    /// `a_file_has_the_name` says that a file took the name of the
+    /// folder: the row of the file at `path`, and the record of its
+    /// uploads, stay.
     pub fn remove_sync_index_tree_written_before(
         &mut self,
         path: &Path,
         before: SystemTime,
+        a_file_has_the_name: bool,
     ) -> Result<usize, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
         let path_text = path_to_text(path)?;
+        // A comparison with no value matches no row.
+        let file_text = (!a_file_has_the_name).then_some(path_text.as_str());
         let before_ms = system_time_to_millis(before)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         transaction.execute(
@@ -3129,10 +3136,12 @@ impl DurableStateDb {
             "DELETE FROM sync_index
              WHERE (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
                AND updated_at_ms < ?4",
-            params![path_text, lower, upper, before_ms],
+            params![file_text, lower, upper, before_ms],
         )?;
         let mut records = upload_records_under(&transaction, &lower, &upper)?;
-        records.extend(upload_record_of(&transaction, &path_text)?);
+        if let Some(file) = file_text {
+            records.extend(upload_record_of(&transaction, file)?);
+        }
         let mut gone = Vec::with_capacity(records.len());
         for record in records {
             if record.updated_at_ms < before_ms && !has_queued_intent(&transaction, &record.path)? {
@@ -8042,6 +8051,33 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_whose_name_a_file_has_leaves_the_row_and_the_record_of_that_file() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let file = PathBuf::from("/tmp/vapor-root").join("photos");
+        let below = file.join("2026/a.jpg");
+        for path in [&file, &below] {
+            seed_row(&mut database, path, 1);
+            record_an_upload(&mut database, path, "op-1", 2);
+        }
+        // A folder that has the name at the same time as a file: the
+        // file took it, and nothing took the folder out of the index.
+        database
+            .record_synced_folder(&file, "id-photos", timestamp_ms(1))
+            .expect("folder");
+
+        let removed = database
+            .remove_sync_index_tree_written_before(&file, timestamp_ms(10), true)
+            .expect("remove");
+
+        assert_eq!(removed, 1);
+        assert_eq!(database.sync_index(&below).expect("read"), None);
+        assert_eq!(recorded(&database, &below), None);
+        assert_eq!(database.synced_folder_id(&file).expect("read"), None);
+        assert!(database.sync_index(&file).expect("read").is_some());
+        assert!(recorded(&database, &file).is_some());
+    }
+
+    #[test]
     fn a_tree_removed_by_age_takes_the_records_older_than_its_bound() {
         let mut database = DurableStateDb::open_in_memory().expect("open");
         let root = PathBuf::from("/tmp/vapor-root");
@@ -8063,7 +8099,7 @@ mod tests {
             .expect("enqueue");
 
         database
-            .remove_sync_index_tree_written_before(&root.join("photos"), timestamp_ms(10))
+            .remove_sync_index_tree_written_before(&root.join("photos"), timestamp_ms(10), false)
             .expect("remove");
         assert_eq!(recorded(&database, &old), None);
         assert_eq!(

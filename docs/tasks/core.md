@@ -586,6 +586,22 @@ is not counted as open work (`README.md`).
       - The two tests come back with a fix of the runtime, or with a
         way around that is proven. Found by a red `test` job on
         Windows, 2026-12-11.
+- [ ] P-67 Forget the rows under a file that took the name of a synced
+      folder at once, in each case.
+      - Today they stay until a later walk of the folder that holds
+        the file when a cloud removal under that name arrives while a
+        change of this device is not in the queue yet, or while the
+        rows can belong to a folder that this device moved. They do
+        harm only when another device also removes the file and puts
+        the folder back with the same bytes before that walk.
+      - The result: the cloud file that came back reads as removed
+        here, and it goes to the trash of the provider.
+      - A stricter rule does not work: the write that records a file as
+        synced would remove every row under its name. It also removes
+        the rows that pair a file or a folder that both devices moved,
+        and that entry then arrives a second time, under the cloud's
+        name. Found by the review of the pull request for a file over a
+        synced folder, 2026-12-11.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.

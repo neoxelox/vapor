@@ -451,6 +451,18 @@ pub(crate) fn renamed_in_its_folder(
         return Ok(crate::name_collision::colliding_local_path(gone)
             .filter(|respelled| is_at(respelled, is_folder)));
     }
+    renamed_next_to(state_db, volumes, gone, is_folder)
+}
+
+/// The look of [`renamed_in_its_folder`] at the entries next to `gone`,
+/// whatever has that name now: a file can take the name of a folder
+/// that got another one.
+pub(crate) fn renamed_next_to(
+    state_db: &DurableStateDb,
+    volumes: Option<&crate::volumes::VolumeBoundary>,
+    gone: &Path,
+    is_folder: bool,
+) -> Result<Option<PathBuf>, StateDbError> {
     let Some(folder) = gone.parent() else {
         return Ok(None);
     };

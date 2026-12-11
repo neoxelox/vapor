@@ -26,6 +26,9 @@ use vapor_shared::SyncMode;
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
 
+#[path = "runtime_under_a_file_tests.rs"]
+mod under_a_file;
+
 /// A change of the cloud root, at the stat of a path with a count.
 type OnStat = (String, usize, Box<dyn FnOnce(&Path) + Send>);
 
@@ -6818,6 +6821,28 @@ fn a_mirror_asks_nothing_when_a_file_takes_the_name_of_a_synced_folder() {
                 .collect::<Vec<_>>(),
             vec![pull.local("Top")],
             "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_pull_only_mirror_brings_a_cloud_folder_down_right_after_the_file_that_held_its_name() {
+    // A walk into the name while the file is here reads nothing. It is
+    // not a folder that could not be read, which is walked again only
+    // minutes later.
+    for announced in [false, true] {
+        let mut pull = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::PullOnly, announced);
+        let began = pull.now_ms;
+        pull.scan();
+        assert_eq!(
+            files_under(&pull.watch_root),
+            TOP_IN_THE_CLOUD_WITH_A_NEW_FILE,
+            "announced: {announced}"
+        );
+        let took = Duration::from_millis(pull.now_ms - began);
+        assert!(
+            took < Duration::from_secs(120),
+            "announced: {announced}: it took {took:?}"
         );
     }
 }

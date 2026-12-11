@@ -1029,24 +1029,45 @@ find no object there) while its scope enforcement rejects any path that
 resolves through a symlink to *outside* the configured root (classic
 path-traversal risk). Event paths are symlink-resolved per component on
 the runtime thread, and events that resolve outside the watch root are
-dropped with a logged warning. The trash refuses a path in the root that
-a link on the way takes out of it: the path names no item of the root. A
-discard reads it as gone, and a restore writes nothing there. A change
-that the cloud asks for is checked the same way, with one check for all
-of them: when its work is planned, and again right before the step that
-a link made since then would take out of the root. A download that ran
-for minutes is checked before it lands, and the rename that carries a
-cloud rename checks its old path and its new path. So does the rename
-that takes the place of a download, when a file of this device holds the
-content that the cloud has under another name: a new path behind a link
-is refused, and a file behind a link stays where it is and the object
-downloads. A download that a link stops fails, and nothing lands; its
-staging file can stay where the link leads. This is deliberate:
-following symlinks would let one link pull an arbitrary external tree
-(or a cycle) into sync scope, cloud providers have no faithful symlink
-representation, and Windows symlink creation requires elevated
-privileges, so the safe, portable contract is "symlinks are invisible to
-sync."
+dropped with a logged warning. The trash refuses a path in the root
+that a link on the way takes out of it: the path names no item of the
+root. A discard reads it as gone, and a restore writes nothing there.
+A change that the cloud asks for is checked the same way, with one
+check for all of them: when its work is planned, and again right
+before the step that a link made since then would take out of the
+root. The check reads the nearest entry above the path that exists. A
+path under a file of the root passes it, because the path names no
+item. A removal from the cloud then finds nothing here, and the index
+must not keep a row that would read a cloud file that comes back as
+removed here. The rule in `two-way`: the removal of a path that is
+under a file here, or that has the name of one, takes every row under
+the path, and the rows that can still belong to a change of this
+device (one that is not in the queue yet, or a folder that moved) stay
+until the walk finds a file here and no folder in the cloud under the
+name. The row of the file itself stays. To forget a row can only keep
+data, at the removal and in the walk: with no row nothing is deleted
+on either side. A row that stays for a while still vouches for what it
+describes: the removal of a cloud file that is exactly as it synced.
+A download waits on the file above. When a file takes the name of a
+folder above a download while the cloud is asked, no transfer starts,
+and the download is planned again. An upload whose folder became a file
+ends, as for a file that is gone. A walk that meets a folder under a
+file here compares nothing under it, and does not walk it again later:
+the walk of the folder that holds the file compares the file with the
+cloud folder. A link or a special file at the name of a cloud folder is
+not compared that way, so the walk of that folder is tried again later. A
+download that ran for minutes is checked before it lands, and the
+rename that carries a cloud rename checks its old path and its new
+path. So does the rename that takes the place of a download, when a
+file of this device holds the content that the cloud has under another
+name: a new path behind a link is refused, and a file behind a link
+stays where it is and the object downloads. A download that a link
+stops fails, and nothing lands; its staging file can stay where the
+link leads. This is deliberate: following symlinks
+would let one link pull an arbitrary external tree (or a cycle) into
+sync scope, cloud providers have no faithful symlink representation, and
+Windows symlink creation requires elevated privileges, so the safe,
+portable contract is "symlinks are invisible to sync."
 
 **A profile syncs the volume of its local root, and no other.** A
 folder inside the root that is on another volume (a disk or a disk

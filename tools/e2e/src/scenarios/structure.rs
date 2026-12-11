@@ -310,6 +310,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: keep_this_devices_file_asks_again_after_a_cloud_change,
         },
         Scenario {
+            id: "S197",
+            name: "file-over-synced-folder-with-a-new-cloud-file-two-levels-down",
+            proves: "a synced folder that this device replaces with a file, while another device puts a new file two levels down in the cloud folder, opens one type-mismatch question about the folder: no intent fails, nothing waits, and prefer-cloud brings the cloud folder down with the new file",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: file_over_synced_folder_with_a_new_cloud_file_two_levels_down,
+        },
+        Scenario {
+            id: "S198",
+            name: "save-that-waits-while-its-folder-becomes-a-file",
+            proves: "a file that is saved, and whose folder is then replaced with a file before the save goes to the cloud, holds nothing back: the queue drains, and the new file takes the place of the folder in the cloud",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: save_that_waits_while_its_folder_becomes_a_file,
+        },
+        Scenario {
             id: "S36",
             name: "directory-trees",
             proves: "nested directories flow up when created locally and down when created in the cloud; an emptied directory's files are removed",
@@ -841,6 +857,133 @@ fn type_mismatch_question_ends_when_a_side_goes(ctx: &mut Ctx) -> Result<(), Fai
         "the file that this device never synced came down"
     );
     ctx.allow_warning("type mismatch");
+    Ok(())
+}
+
+fn file_over_synced_folder_with_a_new_cloud_file_two_levels_down(
+    ctx: &mut Ctx,
+) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("Top/a.txt"), "synced a\n")?;
+    write_file(&home.local.join("Top/sub/b.txt"), "synced b\n")?;
+    write_file(&home.local.join("next.txt"), "next to it\n")?;
+    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Top/sub/b.txt"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+
+    // Vapor is paused, so both changes are in its hands before it syncs
+    // either: another device puts a file in a folder of the cloud
+    // folder, and this device replaces the folder with a file. The new
+    // file is then two levels under a file here.
+    ctx.cli().pause()?;
+    let new_in_the_cloud = home.cloud.join("Top/sub/new.txt");
+    write_file(&new_in_the_cloud, "added elsewhere\n")?;
+    fs::remove_dir_all(home.local.join("Top"))?;
+    write_file(&home.local.join("Top"), "a file now\n")?;
+    let (local, cloud) = (home.local.clone(), home.cloud.clone());
+    wait::hold_for(
+        Duration::from_secs(5),
+        "a paused Vapor leaves both sides as they are",
+        || local.join("Top").is_file() && cloud.join("Top/sub/new.txt").is_file(),
+    )?;
+    ctx.cli().resume()?;
+
+    let cli = ctx.cli();
+    let top = home.local.join("Top");
+    let mut found = None;
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "a type-mismatch question about the folder",
+        || {
+            let Ok(report) = cli.json(&["decisions", "list", "--json"]) else {
+                return false;
+            };
+            found = report["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|decision| {
+                    decision["kind"] == "type-mismatch"
+                        && decision["choice"].is_null()
+                        && decision["path"].as_str() == top.to_str()
+                })
+                .cloned();
+            found.is_some()
+        },
+    )?;
+    // The queue drains: nothing waits on the question.
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let decisions = cli.json(&["decisions", "list", "--json"])?;
+    ensure!(
+        decisions["decisions"]
+            .as_array()
+            .is_some_and(|open| open.len() == 1),
+        "one question, asked one time: {decisions}"
+    );
+    ensure!(
+        ctx.db().failed_intents().unwrap_or(0) == 0,
+        "the download under the file failed instead of waiting on the question"
+    );
+    ensure!(
+        read_string(&top)? == "a file now\n"
+            && read_string(&new_in_the_cloud)? == "added elsewhere\n",
+        "both sides keep what the user and the other device made"
+    );
+
+    let id = found
+        .and_then(|decision| decision["id"].as_i64())
+        .ok_or_else(|| Failure::new("the question has no id"))?
+        .to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "prefer-cloud"])?;
+    ctx.wait_exists(&home.local.join("Top/sub/new.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.local.join("Top/sub/new.txt"))? == "added elsewhere\n"
+            && read_string(&home.local.join("Top/sub/b.txt"))? == "synced b\n",
+        "the cloud folder came down with the new file"
+    );
+    ensure!(
+        ctx.db().failed_intents().unwrap_or(0) == 0,
+        "an intent failed after the answer"
+    );
+    ctx.allow_warning("type mismatch");
+    Ok(())
+}
+
+fn save_that_waits_while_its_folder_becomes_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("Top/a.txt"), "synced a\n")?;
+    write_file(&home.local.join("Top/sub/b.txt"), "synced b\n")?;
+    write_file(&home.local.join("next.txt"), "next to it\n")?;
+    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Top/sub/b.txt"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+
+    // Vapor is paused, so the uploads of both saves wait in the queue,
+    // one and two levels under the folder that becomes a file.
+    let uploads_queued = "SELECT COUNT(*) FROM queue_intents WHERE kind = 'upload';";
+    ctx.cli().pause()?;
+    write_file(&home.local.join("Top/a.txt"), "saved again\n")?;
+    write_file(&home.local.join("Top/sub/b.txt"), "saved again too\n")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the uploads of both saves wait", || {
+        ctx.db().scalar_i64(uploads_queued) == Some(2)
+    })?;
+    fs::remove_dir_all(home.local.join("Top"))?;
+    write_file(&home.local.join("Top"), "a file now\n")?;
+    ctx.cli().resume()?;
+
+    let cloud = home.cloud.join("Top");
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the file takes the place of the folder in the cloud",
+        || read_string(&cloud).is_ok_and(|body| body == "a file now\n"),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }
 
