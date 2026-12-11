@@ -609,6 +609,24 @@ is not counted as open work (`README.md`).
       before the count covered new objects and listings: one run, and
       the cause is not proven. Found by the review of the pull request
       for small files, 2026-12-07.
+- [ ] P-66 Run the script tests of `scope.sh` and `version.sh` on
+      Windows again. Until then nothing checks under Git for Windows
+      that `scope.sh` gives the right mode and record for each kind of
+      change, or that `version.sh` bumps, checks, and refuses
+      correctly; macOS and Linux check both.
+      - Proven: the bash of Git for Windows ran the body of one `$( )`
+        of `scope-test` twice at the same time, and both runs failed
+        on a pipe that nobody read. In the source of its runtime,
+        `fork()` gives the parent 0, as it does the child, when the
+        runtime does not find the `winpid.<n>` link of the child.
+      - Not proven: that a missing link is what happened, and why one
+        is missing. `scope-test` was red in 2 of 203 real jobs, and in
+        0 of 1001 runs on the same runner with no cargo run before
+        them. So the first thing to try is the script tests before
+        cargo.
+      - The two tests come back with a fix of the runtime, or with a
+        way around that is proven. Found by a red `test` job on
+        Windows, 2026-12-11.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.

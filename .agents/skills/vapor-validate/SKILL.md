@@ -57,10 +57,15 @@ account) can start after the PR opens, next to CI and the review
   pre-commit hook runs Tier 1 with them set, and with them every git
   command of the test acts on the real repository.
 - A script test is a list of cases that `scripts/tests/cases.sh` runs
-  side by side, because a process starts slowly on Windows. A case is
-  a function with a fixture of its own, and a new case goes into the
+  side by side, because a case starts tens of processes. A case is a
+  function with a fixture of its own, and a new case goes into the
   list. A case that needs the state of another one builds that state
   in its own fixture.
+- A script test that starts hundreds of processes or more does not run
+  on Windows (`scripts/test.sh` skips it there): the bash of Git for
+  Windows can run the body of a `$( )` twice, each process is one more
+  chance, and the test fails with no fault in the script. Name in
+  `docs/ci/overview.md` what Windows then no longer checks.
 - A script test sources `cases.sh` and calls `explain_failures` before
   its first step, so a command that ends the test is named with its
   status, its line, and the calls that led to it. A case leaves the

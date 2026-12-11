@@ -55,12 +55,14 @@ print_calls() {
 # A case is a function that exits non-zero when it fails and that
 # shares no file that it writes with another case. Each case runs in a
 # subshell of its own, in the background, with its output in a log of
-# its own: a case starts tens of processes, and a process starts slowly
-# on Windows. Every case is waited for, and the failures are printed in
-# the order of the list, each with its name, its status, and its log, so
-# two runs print the same text. The log is the one place that says why a
-# case failed, so a case keeps the error output of the script that it
-# tests.
+# its own, because a case starts tens of processes. Every case is waited
+# for, and the failures are printed in the order of the list, each with
+# its name, its status, and its log, so two runs print the same text.
+# The log is the one place that says why a case failed, so a case keeps
+# the error output of the script that it tests.
+#
+# A case passes only when it got past its last step: a shell that ends
+# early with status 0 leaves no `.done` file, and the case fails.
 #
 # usage: run_cases <tag> <log directory> <case>...
 #
@@ -76,6 +78,7 @@ run_cases() {
     (
       explain_failures
       "$name"
+      : >"$log_dir/$name.done"
     ) >"$log_dir/$name.log" 2>&1 &
     pids+=("$!")
   done
@@ -83,9 +86,10 @@ run_cases() {
   for index in "${!cases[@]}"; do
     status=0
     wait "${pids[$index]}" || status=$?
-    if [[ "$status" != 0 ]]; then
+    if [[ "$status" != 0 || ! -e "$log_dir/${cases[$index]}.done" ]]; then
       failed=true
       printf '[%s] %s failed with status %s:\n' "$tag" "${cases[$index]}" "$status" >&2
+      [[ "$status" != 0 ]] || echo "the case ended before its last step" >&2
       cat "$log_dir/${cases[$index]}.log" >&2 ||
         printf 'the log is not printed: cat ended with status %s\n' "$?" >&2
     fi

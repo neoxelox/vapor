@@ -109,7 +109,22 @@ reads the changed files and prints one mode for the job:
   the platform layer too: they are part of the shared runtime, and no
   file name inside `core/` gates a job.
 - A new top-level path is `core` until `scripts/scope.sh` names it.
-  `scripts/tests/scope.sh` holds the cases, and Tier 1 runs it.
+  `scripts/tests/scope.sh` holds the cases, and Tier 1 runs it on macOS
+  and Linux.
+- Tier 1 on Windows does not run the script tests of `scope.sh` and
+  `version.sh`. The bash of Git for Windows can run the body of a
+  `$( )` twice at the same time, which fails a test with no fault in
+  the script. Each process that a test starts is one more chance, and
+  these two start thousands. So nothing checks there that `scope.sh`
+  gives the right mode and record for each kind of change, or that
+  `version.sh` bumps, checks, and refuses correctly. Both scripts still
+  run for real in each Windows job that has work: `scope.sh` as its
+  first step, and `version.sh check-sync` before the build, the lint,
+  and the tests.
+- The other bash steps of a Windows job can meet the same fault: the
+  step fails with an error, or in rare cases it ends early with status
+  0. They start tens of processes, not thousands, so no guard is built
+  for it.
 
 ## A push with the same code
 
