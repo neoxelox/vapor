@@ -32,6 +32,26 @@ and `--idle-boost-ramp-down-seconds`. The value `null` takes a field
 away, so the profile follows the top-level value. All flags of one
 call go into one write. The ranges are in
 `docs/product/configuration.md`.
+`trash list --json` gives three lists. `entries` has the items, newest
+first. `places` has one row for each profile and place (`device` or
+`cloud`) that holds an item: `count`, `sizeBytes`, and a `mark`, which
+changes when the set of items changes. `unread` has one row for each
+place that could not be read, or not in full, with its `path`, a
+`reason`, and a `code`: `away` (the folder is not there, or has no
+marker) or `unreadable` (the system refused a read). The exit code is
+0 with such a row too.
+`trash empty --yes --profile <id> --location <place> --mark <mark>`
+removes the set of items that had that mark, or nothing. A refusal of
+it and of `trash restore` is `{"code", "message"}` with `--json`:
+
+| `code` | Meaning |
+|---|---|
+| `trash-changed` | `empty`: the place holds another set of items than the mark says, or no item, or it cannot be read. |
+| `trash-in-use` | `restore`: another restore, an empty, or a removal holds the item now. |
+| `trash-gone` | `restore`: every place that was asked for was read, and none holds the item. |
+| `trash-blocked` | `restore`: something that is no folder stands where a folder of the old path must be. |
+| `trash-restore-failed` | `restore`: any other cause; the `message` has it. |
+
 Every command that reports state takes `--json`: keys are camelCase and
 values kebab-case, the same shape the daemon's IPC status uses. The
 shapes are locked by assertion tests in each command module. `vapor
@@ -45,7 +65,7 @@ code first and the output second.
 | Code | Meaning | Output |
 |---|---|---|
 | `0` | The command did what it was asked. "Nothing to do" counts: an empty list, a profile that is enabled already. | The result on stdout. |
-| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no, with `--json` the answer is on stdout as for code 0. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
+| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `trash restore`, or `trash empty`), with `--json` the answer is on stdout as for code 0, and not on stderr. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
 | `2` | The command line is wrong: an unknown command, an unknown option, a missing value. | The usage message on stderr. |
 
 A command that needs the daemon exits with `1` within seconds when no

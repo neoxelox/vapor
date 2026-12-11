@@ -27,6 +27,16 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
+- [ ] P-70 Try an answer again soon after the user repairs its cause.
+      An answer that fails, such as `recreate` for a sync folder that
+      the system refuses to make, is tried again after 5 seconds, then
+      after 1 minute, and from then on each 10 minutes
+      (`constants::decision::APPLY_RETRY_SECONDS`). So a user who gives
+      the permission or connects the disk can wait about 10 minutes:
+      `vapor status` still shows the old reason, and the profile does
+      not sync. A restart of the daemon tries the answer at once. Found
+      by the work on the pull request that says why a folder that the
+      user ordered waits, 2026-12-11.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -620,6 +630,16 @@ is not counted as open work (`README.md`).
         and that entry then arrives a second time, under the cloud's
         name. Found by the review of the pull request for a file over a
         synced folder, 2026-12-11.
+- [ ] P-71 End a crash-loop pause also when `vapor config set
+      autoLaunch false` is killed before its end. The command removes
+      the jobs, writes the key, and clears the crash history last. A
+      kill between the last two steps leaves the pause. The user sees
+      it later: `vapor config set autoLaunch true` refuses, and says
+      that a crash-loop pause holds the daemon. `vapor service
+      acknowledge` or a second `false` ends it. It is rare: the daemon
+      must be in a pause already, and the kill must come between two
+      writes of small files. Found by the work on the pull request that
+      says why a folder that the user ordered waits, 2026-12-11.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.

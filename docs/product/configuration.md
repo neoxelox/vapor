@@ -479,7 +479,9 @@ device, each with its place (`--location cloud` shows these alone).
 `vapor trash restore <id>` puts a file back at its path in the cloud
 folder, or next to it when that path is taken, and it syncs as a new
 file. `vapor trash empty` asks once for this device and once for each
-cloud folder. With `enabled: false` a deletion there is for good. For
+cloud folder. While a disk is not connected, `vapor trash list` names
+the local folder or the cloud folder on it as not read, and lists the
+rest. With `enabled: false` a deletion there is for good. For
 a Google Drive profile, `vapor trash` covers the trash of this device
 only: what Vapor removes in Google Drive is in the trash of Google
 Drive, which Vapor never lists or empties.

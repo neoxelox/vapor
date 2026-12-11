@@ -32,8 +32,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use vapor_platform::TrashBin;
-use vapor_platform::fs_ops;
+use vapor_platform::fs_ops::{self, FirstFailure};
 use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
 use vapor_shared::constants;
 
@@ -251,7 +252,10 @@ impl LocalTrash {
             return Some(pinned.clone());
         }
         let scope = self.volume_scope.as_deref()?;
-        volume_trash_folder(path, &self.root, scope).map(|folder| folder.join(&self.profile_id))
+        volume_trash_folder(path, &self.root, scope)
+            .ok()
+            .flatten()
+            .map(|folder| folder.join(&self.profile_id))
     }
 
     /// Every location that may hold entries: the home one and, when
@@ -899,14 +903,20 @@ impl LocalTrash {
     /// without a readable `meta.json`, or without its payload, is not
     /// listed, and neither is a folder that a removal claimed.
     pub fn list(&self) -> Vec<TrashEntry> {
-        let mut found: Vec<TrashEntry> = self
-            .locations()
-            .iter()
-            .filter_map(|location| fs::read_dir(location).ok())
-            .flat_map(|entries| entries.flatten().collect::<Vec<_>>())
-            .filter(|entry| is_an_entry_id(&entry.file_name()))
-            .filter_map(|entry| self.read_entry(&entry.path()))
-            .collect();
+        self.list_or_why_not(&mut FirstFailure::default())
+    }
+
+    /// [`Self::list`]. `failure` gets the cause when a location, or an
+    /// entry in it, is there and cannot be read.
+    pub fn list_or_why_not(&self, failure: &mut FirstFailure) -> Vec<TrashEntry> {
+        let mut found: Vec<TrashEntry> = Vec::new();
+        for location in self.locations() {
+            for entry in failure.entries(&location) {
+                if is_an_entry_id(&entry.file_name()) {
+                    found.extend(read_whole_entry(&entry.path(), failure));
+                }
+            }
+        }
         found.sort_by(|a, b| {
             b.discarded_at_ms
                 .cmp(&a.discarded_at_ms)
@@ -917,7 +927,7 @@ impl LocalTrash {
 
     pub fn entry(&self, id: &str) -> Option<TrashEntry> {
         self.entry_dir(id)
-            .and_then(|entry_dir| self.read_entry(&entry_dir))
+            .and_then(|entry_dir| read_whole_entry(&entry_dir, &mut FirstFailure::default()))
     }
 
     /// The directory holding entry `id`, in whichever location has it.
@@ -936,10 +946,6 @@ impl LocalTrash {
             })
     }
 
-    fn read_entry(&self, entry_dir: &Path) -> Option<TrashEntry> {
-        read_entry(entry_dir).filter(|entry| has_payload(entry_dir, entry))
-    }
-
     /// Puts an entry back at its original path, or next to it under
     /// `<stem>~restored-<id><ext>` when that path is taken. Returns
     /// where it landed. Nothing is replaced: an item that takes the
@@ -948,7 +954,7 @@ impl LocalTrash {
     /// room holds, in this process or another, fails with
     /// [`io::ErrorKind::ResourceBusy`] and stays as it is.
     pub fn restore(&self, id: &str) -> io::Result<PathBuf> {
-        let no_entry = || io::Error::new(io::ErrorKind::NotFound, format!("no trash entry {id}"));
+        let no_entry = || RestoreRefusal::Gone.of(format!("no trash entry {id}"));
         let entry_dir = self.entry_dir(id).ok_or_else(no_entry)?;
         let _hold = Hold::take(&entry_dir)
             .map_err(|error| match error.kind() {
@@ -956,18 +962,14 @@ impl LocalTrash {
                 _ => error,
             })?
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    format!("trash entry {id} is in use; try again in a moment"),
-                )
+                RestoreRefusal::InUse
+                    .of(format!("trash entry {id} is in use; try again in a moment"))
             })?;
-        let entry = self.read_entry(&entry_dir).ok_or_else(no_entry)?;
+        let entry =
+            read_whole_entry(&entry_dir, &mut FirstFailure::default()).ok_or_else(no_entry)?;
         let payload = payload_path(&entry_dir, &entry.file_name);
         if fs::symlink_metadata(&payload).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("trash entry {id} has no payload"),
-            ));
+            return Err(RestoreRefusal::Gone.of(format!("trash entry {id} has no payload")));
         }
         let original = entry.original_path.clone();
         let beside = restored_beside(&original, &entry.id);
@@ -1047,11 +1049,11 @@ impl LocalTrash {
 /// The folder of the install `scope` in the trash on the volume of
 /// `path`, which holds a folder for each profile of the install:
 /// `<volume root>/.vapor/volume-trash/<scope>`. `None` when `path` is on
-/// the volume of `home`, the trash folder of the runtime directory, or
-/// when the volume cannot be told. The trash folder of the runtime
-/// directory is never in it, also where the runtime directory is
+/// the volume of `home`, the trash folder of the runtime directory, and
+/// an error when the volume cannot be told. The trash folder of the
+/// runtime directory is never in it, also where the runtime directory is
 /// `<volume root>/.vapor`.
-fn volume_trash_folder(path: &Path, home: &Path, scope: &str) -> Option<PathBuf> {
+fn volume_trash_folder(path: &Path, home: &Path, scope: &str) -> io::Result<Option<PathBuf>> {
     #[cfg(test)]
     let pinned = pinned_volumes::top_of(path);
     #[cfg(not(test))]
@@ -1059,17 +1061,28 @@ fn volume_trash_folder(path: &Path, home: &Path, scope: &str) -> Option<PathBuf>
     let top = match pinned {
         Some(top) => top,
         None => {
-            if fs_ops::same_volume(path, home).ok()? {
-                return None;
+            if fs_ops::same_volume(path, home)? {
+                return Ok(None);
             }
-            fs_ops::volume_root_of(path).ok()?
+            fs_ops::volume_root_of(path)?
         }
     };
-    Some(
+    Ok(Some(
         top.join(constants::runtime::VAPOR_DIRECTORY_NAME)
             .join(constants::runtime::VOLUME_TRASH_DIRECTORY_NAME)
             .join(scope),
-    )
+    ))
+}
+
+/// The trash folders of the profiles of this install, as one read found
+/// them ([`look_at_trash_folders`]).
+#[derive(Debug, Default)]
+pub struct TrashFolders {
+    /// Each with the id of its profile.
+    pub folders: Vec<(String, PathBuf)>,
+    /// Each place that could not be read: the local folder whose volume
+    /// it is on, or `None` for the runtime directory, and the cause.
+    pub unread: Vec<(Option<PathBuf>, String)>,
 }
 
 /// The trash folder of each profile of this install, with the id of the
@@ -1086,38 +1099,76 @@ pub fn profile_trash_folders(
     local_roots: &[PathBuf],
     device_id: &str,
 ) -> Vec<(String, PathBuf)> {
-    let mut on_volumes: Vec<PathBuf> = Vec::new();
+    look_at_trash_folders(home, local_roots, device_id).folders
+}
+
+/// [`profile_trash_folders`], with each place that could not be read.
+pub fn look_at_trash_folders(
+    home: &Path,
+    local_roots: &[PathBuf],
+    device_id: &str,
+) -> TrashFolders {
+    let mut found = TrashFolders::default();
+    // Each folder of this install on a volume, with the local folders
+    // that are on that volume.
+    let mut on_volumes: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
     if let Some(scope) = vapor_shared::runtime_paths::volume_trash_scope(device_id) {
         for root in local_roots {
-            if let Some(folder) = volume_trash_folder(root, home, &scope)
-                && !on_volumes.contains(&folder)
-            {
-                on_volumes.push(folder);
+            let folder = match volume_trash_folder(root, home, &scope) {
+                Ok(Some(folder)) => folder,
+                Ok(None) => continue,
+                // Windows, with the drive of the folder away.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    found.unread.push((
+                        Some(root.clone()),
+                        format!("cannot tell the volume of {}: {error}", root.display()),
+                    ));
+                    continue;
+                }
+            };
+            match on_volumes.iter_mut().find(|(known, _)| *known == folder) {
+                Some((_, roots)) => roots.push(root.clone()),
+                None => on_volumes.push((folder, vec![root.clone()])),
             }
         }
     }
-    profile_folders_in(home, &on_volumes)
-        .into_iter()
-        .filter_map(|folder| Some((folder.file_name()?.to_str()?.to_string(), folder)))
-        .filter(|(profile_id, _)| crate::profiles::is_valid_profile_id(profile_id))
-        .collect()
+    let at_home = (home.to_path_buf(), Vec::new());
+    for (folder, roots) in std::iter::once(at_home).chain(on_volumes) {
+        let mut failure = FirstFailure::default();
+        for profile_folder in folders_in(&folder, &mut failure) {
+            if let Some(profile_id) = profile_folder.file_name().and_then(|name| name.to_str())
+                && crate::profiles::is_valid_profile_id(profile_id)
+            {
+                found
+                    .folders
+                    .push((profile_id.to_string(), profile_folder.clone()));
+            }
+        }
+        if let Some(cause) = failure.into_text() {
+            if roots.is_empty() {
+                found.unread.push((None, cause));
+            } else {
+                found
+                    .unread
+                    .extend(roots.into_iter().map(|root| (Some(root), cause.clone())));
+            }
+        }
+    }
+    found
 }
 
-/// The folders in `home` and in each of `on_volumes`, with no link.
-fn profile_folders_in(home: &Path, on_volumes: &[PathBuf]) -> Vec<PathBuf> {
-    std::iter::once(home)
-        .chain(on_volumes.iter().map(PathBuf::as_path))
-        .flat_map(folders_in)
-        .collect()
-}
-
-fn folders_in(folder: &Path) -> Vec<PathBuf> {
-    fs::read_dir(folder)
+/// The folders in `folder`, with no link.
+fn folders_in(folder: &Path, failure: &mut FirstFailure) -> Vec<PathBuf> {
+    failure
+        .entries(folder)
         .into_iter()
-        .flatten()
-        .flatten()
         .map(|entry| entry.path())
-        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .filter(|path| {
+            failure
+                .note(path, fs::symlink_metadata(path))
+                .is_some_and(|meta| meta.is_dir())
+        })
         .collect()
 }
 
@@ -1150,6 +1201,8 @@ pub fn purge_other_profiles_job(
                     .zip(local_root.as_deref())
                     .and_then(|(scope, local_root)| {
                         volume_trash_folder(local_root, &trash_root, scope)
+                            .ok()
+                            .flatten()
                     })
                     .map(|folder| folder.join(id));
                 std::iter::once(trash_root.join(id)).chain(on_its_volume)
@@ -1294,13 +1347,30 @@ pub fn remove_days(days: &[TrashDay]) -> (usize, u64) {
 /// name (a path, `..`) names no item: both read as an entry with no
 /// metadata, so nothing out of the trash is moved or removed for them.
 fn read_entry(entry_dir: &Path) -> Option<TrashEntry> {
-    if !is_a_folder(entry_dir) {
+    read_entry_or_why_not(entry_dir, &mut FirstFailure::default())
+}
+
+/// [`read_entry`]. `failure` gets the cause when the system refuses the
+/// read. A metadata file that does not parse is no failure: a discard in
+/// another process can write it at this moment.
+fn read_entry_or_why_not(entry_dir: &Path, failure: &mut FirstFailure) -> Option<TrashEntry> {
+    let metadata = failure.note(entry_dir, fs::symlink_metadata(entry_dir))?;
+    if !metadata.is_dir() {
         return None;
     }
-    let meta = fs::read(entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)).ok()?;
+    let meta = entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME);
+    let meta = failure.note(&meta, fs::read(&meta))?;
     serde_json::from_slice::<TrashEntry>(&meta)
         .ok()
         .filter(|entry| is_one_name(&entry.file_name))
+}
+
+/// [`read_entry_or_why_not`], for an entry whose item is there too.
+fn read_whole_entry(entry_dir: &Path, failure: &mut FirstFailure) -> Option<TrashEntry> {
+    let entry = read_entry_or_why_not(entry_dir, failure)?;
+    let payload = payload_path(entry_dir, &entry.file_name);
+    failure.note(&payload, fs::symlink_metadata(&payload))?;
+    Some(entry)
 }
 
 /// Whether `path` is a folder, and not a link to one.
@@ -1332,6 +1402,68 @@ fn payload_path(entry_dir: &Path, file_name: &str) -> PathBuf {
     } else {
         entry_dir.join(file_name)
     }
+}
+
+/// Why a restore put nothing back, where the trash itself knows it:
+/// [`restore_refusal`] reads it from the error. Any other failure of a
+/// restore is one of the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreRefusal {
+    /// Another restore, an empty, a purge, or a take for room holds the
+    /// entry.
+    InUse,
+    /// The trash does not hold the entry, or not its item.
+    Gone,
+}
+
+#[derive(Debug)]
+struct RefusedRestore {
+    why: RestoreRefusal,
+    message: String,
+}
+
+impl std::fmt::Display for RefusedRestore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RefusedRestore {}
+
+impl RestoreRefusal {
+    fn of(self, message: String) -> io::Error {
+        let kind = match self {
+            Self::InUse => io::ErrorKind::ResourceBusy,
+            Self::Gone => io::ErrorKind::NotFound,
+        };
+        io::Error::new(kind, RefusedRestore { why: self, message })
+    }
+}
+
+/// Why [`LocalTrash::restore`] gave `error`, when the trash itself
+/// refused. The kind of the error is not enough: the system gives the
+/// same kinds for causes of its own.
+pub fn restore_refusal(error: &io::Error) -> Option<RestoreRefusal> {
+    error
+        .get_ref()?
+        .downcast_ref::<RefusedRestore>()
+        .map(|refused| refused.why)
+}
+
+/// A mark for the set of items that `keys` name, each with a key of its
+/// own: the same for the same keys in any order, and another one when a
+/// key comes or goes.
+pub fn mark_of(mut keys: Vec<Vec<u8>>) -> String {
+    keys.sort();
+    let mut hasher = Sha256::new();
+    for key in &keys {
+        hasher.update((key.len() as u64).to_be_bytes());
+        hasher.update(key);
+    }
+    hasher.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// How a move into the trash failed.
@@ -2218,6 +2350,14 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
+    /// The folders in `home` and in each of `on_volumes`, with no link.
+    fn profile_folders_in(home: &Path, on_volumes: &[PathBuf]) -> Vec<PathBuf> {
+        std::iter::once(home)
+            .chain(on_volumes.iter().map(PathBuf::as_path))
+            .flat_map(|folder| folders_in(folder, &mut FirstFailure::default()))
+            .collect()
+    }
+
     fn managed(temp: &TempDir) -> LocalTrash {
         LocalTrash::new(
             "default",
@@ -2229,6 +2369,15 @@ mod tests {
             },
             Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
         )
+    }
+
+    #[test]
+    fn a_mark_is_the_one_of_its_keys_in_any_order() {
+        let mark = |keys: &[&str]| mark_of(keys.iter().map(|key| key.as_bytes().into()).collect());
+        assert_eq!(mark(&["a", "bc"]), mark(&["bc", "a"]));
+        assert_ne!(mark(&["a", "bc"]), mark(&["ab", "c"]));
+        assert_ne!(mark(&["a"]), mark(&["a", "a"]));
+        assert_eq!(mark(&["a"]).len(), 16);
     }
 
     #[test]

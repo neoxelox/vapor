@@ -34,7 +34,7 @@ mod deletions;
 mod feed;
 mod trash_room;
 
-pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, purge_trash_of_stored};
+pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, purge_trash_of_stored};
 pub use feed::ManualFeedHandle;
 
 use std::fs;
@@ -2449,9 +2449,21 @@ pub fn cloud_trash_root(root: &Path) -> PathBuf {
 /// in it are folders and no link, as they were at this look: a removal
 /// in the trash never leaves the cloud folder through a link there.
 fn trash_folder(root: &Path) -> Option<PathBuf> {
+    look_at_trash_folder(root).ok().flatten()
+}
+
+/// [`trash_folder`], with the error of a look that the system refused.
+fn look_at_trash_folder(root: &Path) -> io::Result<Option<PathBuf>> {
     let trash = cloud_trash_root(root);
-    let is_a_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|kind| kind.is_dir());
-    (trash.parent().is_some_and(is_a_folder) && is_a_folder(&trash)).then_some(trash)
+    for folder in trash.parent().into_iter().chain([trash.as_path()]) {
+        match fs::symlink_metadata(folder) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(trash))
 }
 
 /// Puts `source` at `destination` in the trash and replaces nothing.

@@ -13,13 +13,18 @@
 //! that left `vapor.json`, hold the user's files as much as the others.
 //! Design: `docs/architecture/data-flow.md` §Remote to local.
 
+use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use vapor_daemon::profiles::resolve_profiles;
-use vapor_daemon::trash::{LocalTrash, TrashEntry};
-use vapor_providers::filesystem::{CloudTrashEntry, ListedCloudTrash};
+use vapor_daemon::root_identity::{RootSide, stored_identity};
+use vapor_daemon::trash::{LocalTrash, RestoreRefusal, TrashEntry, mark_of, restore_refusal};
+use vapor_platform::fs_ops::FirstFailure;
+use vapor_providers::filesystem::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash};
 use vapor_shared::config::VaporConfig;
+use vapor_shared::constants::trash as codes;
 
 /// Where a trash entry is.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, clap::ValueEnum)]
@@ -44,10 +49,54 @@ pub struct TrashEntryJson {
     pub size_bytes: u64,
 }
 
+/// What the trash of one profile in one place holds.
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashPlaceJson {
+    pub profile_id: String,
+    pub location: Location,
+    pub count: usize,
+    pub size_bytes: u64,
+    /// Changes when the set of items changes. `empty --mark` takes it.
+    pub mark: String,
+}
+
+/// Why a place is not in the list, or not all of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnreadCode {
+    /// Its folder is not there, or has no marker of a profile.
+    Away,
+    /// The system refused a read.
+    Unreadable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadPlaceJson {
+    pub profile_id: String,
+    pub location: Location,
+    /// The folder of the profile, or the trash folder of this device.
+    pub path: PathBuf,
+    pub code: UnreadCode,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashListReport {
     pub entries: Vec<TrashEntryJson>,
+    /// One for each profile and place that holds an item.
+    pub places: Vec<TrashPlaceJson>,
+    pub unread: Vec<UnreadPlaceJson>,
+}
+
+/// A request that was refused, as `--json` prints it. `code` is one of
+/// `constants::trash::REFUSED_*`.
+#[derive(Debug, Serialize)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +145,10 @@ impl CloudTrashOf {
         self.trash.entries()
     }
 
+    fn mark(&self) -> String {
+        mark_of(self.trash.file_keys())
+    }
+
     fn to_json(&self, entry: CloudTrashEntry) -> TrashEntryJson {
         TrashEntryJson {
             profile_id: self.profile_id.clone(),
@@ -110,41 +163,94 @@ impl CloudTrashOf {
     }
 }
 
-/// The trash of `cloud_root`, when the folder is the cloud root that
-/// the profile of the state database `database` adopted. It reads this
-/// device's runtime directory only.
-fn open_cloud_trash(database: &Path, cloud_root: &Path) -> Option<ListedCloudTrash> {
-    let identity = vapor_daemon::root_identity::stored_cloud_identity(database)?;
-    ListedCloudTrash::list(cloud_root, &identity)
+/// What a look at the trash in one place found.
+struct Look<T> {
+    trashes: Vec<T>,
+    unread: Vec<UnreadPlaceJson>,
+    /// Whether an item that is in none of `trashes` is not in the place
+    /// at all. Not so with a row in `unread`, and with a folder that no
+    /// row names because nothing tells that it is the one that the
+    /// profile adopted: the folder of another root, or one that the
+    /// state database says nothing about.
+    complete: bool,
 }
 
 /// The trash of the cloud folder of each profile of `vapor.json` whose
-/// cloud folder is on a disk, enabled or not, or of `profile` alone. A
-/// profile that never adopted its cloud folder put nothing in a trash,
-/// and a folder that is not the one it adopted is not its trash: such
-/// a profile has none here.
+/// cloud folder is on a disk, enabled or not, or of `profile` alone, and
+/// the ones that could not be read. A profile that never adopted its
+/// cloud folder put nothing in a trash, and a folder that is the root of
+/// another profile is not its trash: such a profile has none here. It
+/// reads this device's runtime directory and the cloud folders only.
 fn cloud_trashes(
     config: &VaporConfig,
     state_directory: &Path,
     profile: Option<&str>,
-) -> Vec<CloudTrashOf> {
-    vapor_daemon::profiles::cloud_folders_on_a_disk(&resolve_profiles(config))
-        .into_iter()
-        .filter(|(id, _)| profile.is_none_or(|profile| profile == id))
-        .filter_map(|(profile_id, cloud_root)| {
-            let database =
-                vapor_shared::runtime_paths::profile_database_path_in(state_directory, &profile_id);
-            let trash = open_cloud_trash(&database, &cloud_root)?;
-            Some(CloudTrashOf {
-                profile_id,
-                cloud_root,
-                trash,
-            })
-        })
-        .collect()
+) -> Look<CloudTrashOf> {
+    let mut trashes = Vec::new();
+    let mut unread = Vec::new();
+    let mut complete = true;
+    for (profile_id, cloud_root) in
+        vapor_daemon::profiles::cloud_folders_on_a_disk(&resolve_profiles(config))
+    {
+        if profile.is_some_and(|profile| profile != profile_id) {
+            continue;
+        }
+        let mut not_read = |code, reason| {
+            unread.push(UnreadPlaceJson {
+                profile_id: profile_id.clone(),
+                location: Location::Cloud,
+                path: cloud_root.clone(),
+                code,
+                reason,
+            });
+        };
+        let database =
+            vapor_shared::runtime_paths::profile_database_path_in(state_directory, &profile_id);
+        let identity = match stored_identity(&database, RootSide::Cloud) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                // With no database, the profile never ran.
+                complete &= !database.exists();
+                continue;
+            }
+            Err(reason) => {
+                not_read(UnreadCode::Unreadable, reason);
+                continue;
+            }
+        };
+        match ListedCloudTrash::look(&cloud_root, &identity) {
+            Ok(Some(trash)) => {
+                if let Some(reason) = trash.unread() {
+                    not_read(UnreadCode::Unreadable, reason.to_string());
+                }
+                trashes.push(CloudTrashOf {
+                    profile_id,
+                    cloud_root,
+                    trash,
+                });
+            }
+            Ok(None) => complete = false,
+            Err(UnreadCloudTrash::Away(reason)) => not_read(UnreadCode::Away, reason),
+            Err(UnreadCloudTrash::Unreadable(reason)) => not_read(UnreadCode::Unreadable, reason),
+        }
+    }
+    Look {
+        complete: complete && unread.is_empty(),
+        trashes,
+        unread,
+    }
 }
 
-/// The trash of this device, one for each profile folder: at home
+/// The entries of one profile folder of the trash of this device, as
+/// one read found them.
+struct DeviceTrash {
+    profile_id: String,
+    trash: LocalTrash,
+    entries: Vec<TrashEntry>,
+}
+
+/// The trash of this device, one for each profile folder, or the ones of
+/// `profile` alone, and what could not be read. The folders are: at home
 /// under `trash_root`, and in the folder of this install (`device_id`,
 /// the one of `vapor.json`) in the trash on the volume of each local
 /// folder of `vapor.json`. These are the folders that the purge of the
@@ -157,38 +263,160 @@ fn device_trashes(
     config: &VaporConfig,
     trash_root: &Path,
     device_id: &str,
-) -> Vec<(String, LocalTrash)> {
+    state_directory: &Path,
+    profile: Option<&str>,
+) -> Look<DeviceTrash> {
+    let asked = |id: &str| profile.is_none_or(|profile| profile == id);
     let profiles = resolve_profiles(config);
     let local_roots: Vec<PathBuf> = profiles
         .iter()
         .filter_map(|profile| profile.scope.local_root.clone())
         .collect();
-    let mut folders =
-        vapor_daemon::trash::profile_trash_folders(trash_root, &local_roots, device_id);
+    let mut unread: Vec<UnreadPlaceJson> = Vec::new();
+    let mut not_read = |profile_id: &str, path: &Path, code, reason: String| {
+        let place = UnreadPlaceJson {
+            profile_id: profile_id.to_string(),
+            location: Location::Device,
+            path: path.to_path_buf(),
+            code,
+            reason,
+        };
+        if !unread.contains(&place) {
+            unread.push(place);
+        }
+    };
+    let found = vapor_daemon::trash::look_at_trash_folders(trash_root, &local_roots, device_id);
+    for (local_root, reason) in found.unread {
+        // The trash of this device at home is the one of every profile.
+        for profile in profiles
+            .iter()
+            .filter(|profile| local_root.is_none() || profile.scope.local_root == local_root)
+        {
+            let path = local_root.as_deref().unwrap_or(trash_root);
+            not_read(&profile.id, path, UnreadCode::Unreadable, reason.clone());
+        }
+    }
+    let mut folders = found.folders;
+    let mut complete = true;
     for profile in &profiles {
         let home = trash_root.join(&profile.id);
+        for folder in [trash_root, &home] {
+            if let Some((code, reason)) = why_a_link_leads_nowhere(folder) {
+                not_read(&profile.id, folder, code, reason);
+            }
+        }
         if home.is_dir() && !folders.iter().any(|(_, folder)| *folder == home) {
             // At home before a volume, as the others are.
             folders.insert(0, (profile.id.clone(), home));
         }
+        if let Some(local_root) = &profile.scope.local_root {
+            let database =
+                vapor_shared::runtime_paths::profile_database_path_in(state_directory, &profile.id);
+            match is_the_adopted_folder(local_root, &database) {
+                Ok(adopted) => complete &= adopted || !asked(&profile.id),
+                Err((code, reason)) => not_read(&profile.id, local_root, code, reason),
+            }
+        }
     }
-    folders
-        .into_iter()
-        .map(|(profile_id, folder)| {
-            // A restore stays in the local folder that the profile has
-            // now, and goes through no link out of it.
-            let sync_root = profiles
-                .iter()
-                .find(|profile| profile.id == profile_id)
-                .and_then(|profile| profile.scope.local_root.clone());
-            let trash = LocalTrash::open(&profile_id, folder).with_sync_root(sync_root);
-            (profile_id, trash)
-        })
-        .collect()
+    let mut trashes = Vec::new();
+    for (profile_id, folder) in folders {
+        // A restore stays in the local folder that the profile has
+        // now, and goes through no link out of it.
+        let sync_root = profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .and_then(|profile| profile.scope.local_root.clone());
+        let trash = LocalTrash::open(&profile_id, folder).with_sync_root(sync_root);
+        let mut failure = FirstFailure::default();
+        let entries = trash.list_or_why_not(&mut failure);
+        if let Some(reason) = failure.into_text() {
+            not_read(&profile_id, trash.root(), UnreadCode::Unreadable, reason);
+        }
+        trashes.push(DeviceTrash {
+            profile_id,
+            trash,
+            entries,
+        });
+    }
+    trashes.retain(|trash| asked(&trash.profile_id));
+    unread.retain(|place| asked(&place.profile_id));
+    Look {
+        complete: complete && unread.is_empty(),
+        trashes,
+        unread,
+    }
+}
+
+/// Why the folder `path` of the trash is out of reach, when it is a link
+/// to a folder that is not there or that the system does not show.
+fn why_a_link_leads_nowhere(path: &Path) -> Option<(UnreadCode, String)> {
+    if !std::fs::symlink_metadata(path).ok()?.is_symlink() {
+        return None;
+    }
+    let error = std::fs::metadata(path).err()?;
+    Some(if error.kind() == io::ErrorKind::NotFound {
+        let reason = "the trash folder is a link to a folder that is not there; its disk may not \
+                      be connected";
+        (UnreadCode::Away, reason.to_string())
+    } else {
+        let reason = format!("cannot read {}: {error}", path.display());
+        (UnreadCode::Unreadable, reason)
+    })
+}
+
+/// Whether `local_root` is the folder that the profile of the state
+/// database `database` adopted, so that the trash on its disk is the one
+/// of the profile. `true` also for a profile that never ran. The error is
+/// for a folder whose disk can be away: its path looks like a folder of
+/// the disk of the runtime directory then, so nothing else tells that a
+/// trash is not read.
+fn is_the_adopted_folder(local_root: &Path, database: &Path) -> Result<bool, (UnreadCode, String)> {
+    let unreadable = |error: io::Error| {
+        let reason = format!("cannot read {}: {error}", local_root.display());
+        (UnreadCode::Unreadable, reason)
+    };
+    let is_there = match std::fs::metadata(local_root) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(unreadable(error)),
+    };
+    let marker = if is_there {
+        vapor_providers::root_marker::read_marker(local_root).map_err(|error| {
+            let reason = format!(
+                "cannot read the marker of {}: {error}",
+                local_root.display()
+            );
+            (UnreadCode::Unreadable, reason)
+        })?
+    } else {
+        None
+    };
+    let adopted = stored_identity(database, RootSide::Local);
+    if let Some(marker) = marker {
+        // A root is there, so its disk is too: no row for it.
+        return Ok(adopted.is_ok_and(|adopted| adopted.as_deref() == Some(&marker.root_id)));
+    }
+    let away = |reason: &str| Err((UnreadCode::Away, reason.to_string()));
+    match adopted.map_err(|reason| (UnreadCode::Unreadable, reason))? {
+        // A folder that could hold no marker when it was adopted.
+        Some(identity) if is_there && identity.is_empty() => Ok(false),
+        Some(_) if is_there => away(
+            "the folder at this path does not have the marker of this profile; its disk may not \
+             be connected",
+        ),
+        Some(_) => away("the local folder is not there; its disk may not be connected"),
+        None => Ok(!database.exists()),
+    }
+}
+
+fn mark_of_entries<'a>(entries: impl Iterator<Item = &'a TrashEntry>) -> String {
+    // An id is never used twice.
+    mark_of(entries.map(|entry| entry.id.clone().into_bytes()).collect())
 }
 
 /// Every entry of every profile in `location`, or in both places,
-/// newest first.
+/// newest first, what each place holds, and the places that could not be
+/// read.
 pub fn list_trash(
     config: &VaporConfig,
     trash_root: &Path,
@@ -196,85 +424,150 @@ pub fn list_trash(
     state_directory: &Path,
     location: Option<Location>,
 ) -> TrashListReport {
-    let mut entries: Vec<TrashEntryJson> = Vec::new();
+    let mut report = TrashListReport::default();
     if location != Some(Location::Cloud) {
-        entries.extend(
-            device_trashes(config, trash_root, device_id)
-                .iter()
-                .flat_map(|(_, trash)| trash.list())
-                .map(to_json),
-        );
-    }
-    if location != Some(Location::Device) {
-        for cloud in cloud_trashes(config, state_directory, None) {
-            entries.extend(
-                cloud
-                    .entries()
-                    .into_iter()
-                    .map(|entry| cloud.to_json(entry)),
-            );
+        let look = device_trashes(config, trash_root, device_id, state_directory, None);
+        report.unread.extend(look.unread);
+        // The folders of one profile are one place.
+        let mut places: BTreeMap<String, Vec<TrashEntry>> = BTreeMap::new();
+        for trash in look.trashes {
+            places
+                .entry(trash.profile_id)
+                .or_default()
+                .extend(trash.entries);
+        }
+        for (profile_id, entries) in places {
+            report.places.push(TrashPlaceJson {
+                profile_id,
+                location: Location::Device,
+                count: entries.len(),
+                size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
+                mark: mark_of_entries(entries.iter()),
+            });
+            report.entries.extend(entries.into_iter().map(to_json));
         }
     }
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.discarded_at_ms));
-    TrashListReport { entries }
+    if location != Some(Location::Device) {
+        let look = cloud_trashes(config, state_directory, None);
+        report.unread.extend(look.unread);
+        for cloud in look.trashes {
+            let entries = cloud.entries();
+            report.places.push(TrashPlaceJson {
+                profile_id: cloud.profile_id.clone(),
+                location: Location::Cloud,
+                count: entries.len(),
+                size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
+                mark: cloud.mark(),
+            });
+            report
+                .entries
+                .extend(entries.into_iter().map(|entry| cloud.to_json(entry)));
+        }
+    }
+    report.places.retain(|place| place.count > 0);
+    report
+        .entries
+        .sort_by_key(|entry| std::cmp::Reverse(entry.discarded_at_ms));
+    report
+}
+
+/// Whether something that is no folder stands where a folder of `path`
+/// must be: then no restore can make the folders of that path.
+fn is_blocked(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+        .is_some_and(|nearest| match std::fs::metadata(nearest) {
+            Ok(metadata) => !metadata.is_dir(),
+            // A link that leads nowhere.
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        })
 }
 
 /// Puts one entry back. `profile` says which one when more than one
 /// profile holds the id, and `location` limits the search to one place.
+/// A refusal names its cause only where a look of its own found it.
+/// `config_was_read` is `false` for the defaults that stand in for a
+/// `vapor.json` that cannot be read: then no one knows every place.
 #[allow(clippy::too_many_arguments)]
 pub fn restore(
     config: &VaporConfig,
+    config_was_read: bool,
     trash_root: &Path,
     device_id: &str,
     state_directory: &Path,
     id: &str,
     profile: Option<&str>,
     location: Option<Location>,
-) -> Result<RestoreReport, String> {
-    let mut on_device: Vec<(String, LocalTrash)> = Vec::new();
+) -> Result<RestoreReport, Refusal> {
+    let mut on_device: Vec<(String, LocalTrash, PathBuf)> = Vec::new();
+    let mut all_read = config_was_read;
     if location != Some(Location::Cloud) {
-        for (profile_id, trash) in device_trashes(config, trash_root, device_id) {
+        let look = device_trashes(config, trash_root, device_id, state_directory, profile);
+        all_read &= look.complete;
+        for held in look.trashes {
             // Two folders of one profile that hold the id: the first
             // one, at home before a volume.
-            if profile.is_none_or(|profile| profile == profile_id)
-                && trash.entry(id).is_some()
-                && !on_device.iter().any(|(held_by, _)| *held_by == profile_id)
+            if let Some(entry) = held.entries.iter().find(|entry| entry.id == id)
+                && !on_device
+                    .iter()
+                    .any(|(held_by, _, _)| *held_by == held.profile_id)
             {
-                on_device.push((profile_id, trash));
+                on_device.push((held.profile_id, held.trash, entry.original_path.clone()));
             }
         }
     }
-    let mut in_cloud: Vec<CloudTrashOf> = Vec::new();
+    let mut in_cloud: Vec<(CloudTrashOf, PathBuf)> = Vec::new();
     if location != Some(Location::Device) {
-        in_cloud = cloud_trashes(config, state_directory, profile)
-            .into_iter()
-            .filter(|cloud| cloud.entries().iter().any(|entry| entry.id == id))
-            .collect();
+        let look = cloud_trashes(config, state_directory, profile);
+        all_read &= look.complete;
+        for cloud in look.trashes {
+            let held = cloud.entries().into_iter().find(|entry| entry.id == id);
+            if let Some(entry) = held {
+                let original = cloud.to_json(entry).original_path;
+                in_cloud.push((cloud, original));
+            }
+        }
     }
     if on_device.len() + in_cloud.len() > 1 {
         let mut holders: Vec<String> = on_device
             .iter()
-            .map(|(profile_id, _)| format!("{profile_id} on this device"))
+            .map(|(profile_id, _, _)| format!("{profile_id} on this device"))
             .collect();
         holders.extend(
             in_cloud
                 .iter()
-                .map(|cloud| format!("{} in the cloud folder", cloud.profile_id)),
+                .map(|(cloud, _)| format!("{} in the cloud folder", cloud.profile_id)),
         );
         let narrow = if on_device.is_empty() || in_cloud.is_empty() {
             "--profile"
         } else {
             "--profile or --location"
         };
-        return Err(format!(
-            "trash entry {id} exists in several places ({}); pass {narrow}",
-            holders.join(", ")
-        ));
+        return Err(Refusal {
+            code: codes::REFUSED_RESTORE,
+            message: format!(
+                "trash entry {id} exists in several places ({}); pass {narrow}",
+                holders.join(", ")
+            ),
+        });
     }
-    if let Some((profile_id, trash)) = on_device.first() {
-        let restored_to = trash
-            .restore(id)
-            .map_err(|error| format!("cannot restore trash entry {id}: {error}"))?;
+    let cause_at = |original: &Path| {
+        if is_blocked(original) {
+            codes::REFUSED_BLOCKED
+        } else {
+            codes::REFUSED_RESTORE
+        }
+    };
+    if let Some((profile_id, trash, original)) = on_device.first() {
+        let restored_to = trash.restore(id).map_err(|error| Refusal {
+            code: match restore_refusal(&error) {
+                Some(RestoreRefusal::InUse) => codes::REFUSED_IN_USE,
+                Some(RestoreRefusal::Gone) => codes::REFUSED_GONE,
+                None => cause_at(original),
+            },
+            message: format!("cannot restore trash entry {id}: {error}"),
+        })?;
         return Ok(RestoreReport {
             profile_id: profile_id.clone(),
             location: Location::Device,
@@ -282,13 +575,25 @@ pub fn restore(
             restored_to,
         });
     }
-    let Some(cloud) = in_cloud.first() else {
-        return Err(format!("no trash holds entry {id}"));
+    let Some((cloud, original)) = in_cloud.first() else {
+        return Err(Refusal {
+            // A place that was passed over can hold it.
+            code: if all_read {
+                codes::REFUSED_GONE
+            } else {
+                codes::REFUSED_RESTORE
+            },
+            message: format!("no trash holds entry {id}"),
+        });
     };
-    let restored_to = cloud
-        .trash
-        .restore(id)
-        .map_err(|error| format!("cannot restore trash entry {id}: {}", error.message))?;
+    let restored_to = cloud.trash.restore(id).map_err(|error| Refusal {
+        code: if error.kind == vapor_shared::ProviderErrorKind::NotFound {
+            codes::REFUSED_GONE
+        } else {
+            cause_at(original)
+        },
+        message: format!("cannot restore trash entry {id}: {}", error.message),
+    })?;
     Ok(RestoreReport {
         profile_id: cloud.profile_id.clone(),
         location: Location::Cloud,
@@ -304,11 +609,19 @@ pub struct EmptyPlace {
     pub size_bytes: u64,
     /// The folders of the trash of this device that the place is, each
     /// with the entries that it held at the list.
-    trashes: Vec<(LocalTrash, Vec<TrashEntry>)>,
+    trashes: Vec<DeviceTrash>,
     cloud: Option<CloudTrashOf>,
 }
 
 impl EmptyPlace {
+    /// The mark that `list` gives for the same set of items.
+    fn mark(&self) -> String {
+        match &self.cloud {
+            Some(cloud) => cloud.mark(),
+            None => mark_of_entries(self.trashes.iter().flat_map(|trash| &trash.entries)),
+        }
+    }
+
     /// The question `empty` asks before it deletes the place for good.
     pub fn question(&self) -> String {
         let place = match &self.cloud {
@@ -339,16 +652,9 @@ pub fn empty_places(
 ) -> Vec<EmptyPlace> {
     let mut places = Vec::new();
     if location != Some(Location::Cloud) {
-        let trashes: Vec<(LocalTrash, Vec<TrashEntry>)> =
-            device_trashes(config, trash_root, device_id)
-                .into_iter()
-                .filter(|(profile_id, _)| profile.is_none_or(|profile| profile == profile_id))
-                .map(|(_, trash)| {
-                    let entries = trash.list();
-                    (trash, entries)
-                })
-                .collect();
-        let entries = || trashes.iter().flat_map(|(_, entries)| entries);
+        let trashes =
+            device_trashes(config, trash_root, device_id, state_directory, profile).trashes;
+        let entries = || trashes.iter().flat_map(|trash| &trash.entries);
         places.push(EmptyPlace {
             location: Location::Device,
             count: entries().count(),
@@ -358,7 +664,7 @@ pub fn empty_places(
         });
     }
     if location != Some(Location::Device) {
-        for cloud in cloud_trashes(config, state_directory, profile) {
+        for cloud in cloud_trashes(config, state_directory, profile).trashes {
             let entries = cloud.entries();
             places.push(EmptyPlace {
                 location: Location::Cloud,
@@ -373,6 +679,33 @@ pub fn empty_places(
     places
 }
 
+/// Refuses `places`, what `empty` would remove of the trash of `profile`
+/// in `location`, when they do not hold the set of items that had `mark`
+/// in a list. The removal acts on the items of this read only, so no
+/// item can come between this look and the removal.
+pub fn refuse_another_set(
+    places: &[EmptyPlace],
+    profile: &str,
+    location: Location,
+    mark: &str,
+) -> Result<(), Refusal> {
+    if places.len() == 1 && places[0].mark() == mark {
+        return Ok(());
+    }
+    let place = match location {
+        Location::Device => "on this device",
+        Location::Cloud => "in its cloud folder",
+    };
+    Err(Refusal {
+        code: codes::REFUSED_CHANGED,
+        message: format!(
+            "the trash of profile {profile} {place} holds other items than the list with this \
+             mark, or it cannot be read; nothing was removed. List it again with `vapor trash \
+             list`"
+        ),
+    })
+}
+
 /// Removes what `places` held at the list, for good. The caller has the
 /// user's confirmation for each.
 pub fn empty(places: Vec<EmptyPlace>) -> EmptyReport {
@@ -383,7 +716,7 @@ pub fn empty(places: Vec<EmptyPlace>) -> EmptyReport {
                 report.device += place
                     .trashes
                     .iter()
-                    .map(|(trash, entries)| trash.empty(entries))
+                    .map(|held| held.trash.empty(&held.entries))
                     .sum::<usize>();
             }
             Some(cloud) => report.cloud += cloud.trash.empty(),
@@ -394,7 +727,7 @@ pub fn empty(places: Vec<EmptyPlace>) -> EmptyReport {
 }
 
 pub fn render_list(report: &TrashListReport) -> String {
-    if report.entries.is_empty() {
+    if report.entries.is_empty() && report.unread.is_empty() {
         return "The trash is empty.".to_string();
     }
     let mut lines = Vec::new();
@@ -419,10 +752,26 @@ pub fn render_list(report: &TrashListReport) -> String {
             ),
         });
     }
-    lines.push(format!(
-        "{} item(s). Restore one with: vapor trash restore <id>",
-        report.entries.len()
-    ));
+    if report.entries.is_empty() {
+        lines.push("No item in the places that were read.".to_string());
+    } else {
+        lines.push(format!(
+            "{} item(s). Restore one with: vapor trash restore <id>",
+            report.entries.len()
+        ));
+    }
+    for place in &report.unread {
+        lines.push(format!(
+            "Not read: [{}{}] {}: {}",
+            place.profile_id,
+            match place.location {
+                Location::Device => "",
+                Location::Cloud => ", cloud folder",
+            },
+            place.path.display(),
+            place.reason
+        ));
+    }
     lines.join("\n")
 }
 
@@ -481,7 +830,7 @@ mod tests {
                     ..ProfileConfig::default()
                 });
             }
-            Self {
+            let disks = Self {
                 temp,
                 trash_root,
                 state,
@@ -489,7 +838,11 @@ mod tests {
                     profiles,
                     ..VaporConfig::default()
                 },
+            };
+            for id in ids {
+                disks.adopt_local(id);
             }
+            disks
         }
 
         fn cloud(&self, id: &str) -> PathBuf {
@@ -521,7 +874,23 @@ mod tests {
             entry
         }
 
-        fn list(&self, location: Option<Location>) -> Vec<(Location, String)> {
+        fn local(&self, id: &str) -> PathBuf {
+            self.temp.path().join(format!("{id}-local"))
+        }
+
+        /// Adopts the local folder of `id`, as its first start does.
+        fn adopt_local(&self, id: &str) {
+            let now = std::time::SystemTime::now();
+            let identity = vapor_providers::root_marker::adopt(&self.local(id), "testdev", now)
+                .expect("marker")
+                .root_id;
+            let database = vapor_shared::runtime_paths::profile_database_path_in(&self.state, id);
+            let mut db = vapor_daemon::state_db::DurableStateDb::open(&database).expect("db");
+            vapor_daemon::root_identity::record_identity(&mut db, RootSide::Local, &identity, now)
+                .expect("identity");
+        }
+
+        fn report(&self, location: Option<Location>) -> TrashListReport {
             list_trash(
                 &self.config,
                 &self.trash_root,
@@ -529,15 +898,57 @@ mod tests {
                 &self.state,
                 location,
             )
-            .entries
-            .into_iter()
-            .map(|entry| (entry.location, entry.id))
-            .collect()
         }
 
-        fn restore(&self, id: &str, profile: Option<&str>) -> Result<RestoreReport, String> {
+        fn list(&self, location: Option<Location>) -> Vec<(Location, String)> {
+            self.report(location)
+                .entries
+                .into_iter()
+                .map(|entry| (entry.location, entry.id))
+                .collect()
+        }
+
+        /// Each place that the list could not read, with its code.
+        fn unread(&self, location: Option<Location>) -> Vec<(String, Location, UnreadCode)> {
+            self.report(location)
+                .unread
+                .into_iter()
+                .map(|place| (place.profile_id, place.location, place.code))
+                .collect()
+        }
+
+        /// The mark of the one place of `id` in `location`.
+        fn mark(&self, id: &str, location: Location) -> String {
+            let mut places = self.report(Some(location)).places;
+            places.retain(|place| place.profile_id == id);
+            assert_eq!(places.len(), 1);
+            places.remove(0).mark
+        }
+
+        /// `empty --mark` of one place: what it removed, or the code of
+        /// the refusal.
+        fn empty_with_mark(
+            &self,
+            id: &str,
+            location: Location,
+            mark: &str,
+        ) -> Result<usize, &'static str> {
+            let places = empty_places(
+                &self.config,
+                &self.trash_root,
+                DEVICE_ID,
+                &self.state,
+                Some(id),
+                Some(location),
+            );
+            refuse_another_set(&places, id, location, mark).map_err(|refusal| refusal.code)?;
+            Ok(empty(places).removed)
+        }
+
+        fn restore(&self, id: &str, profile: Option<&str>) -> Result<RestoreReport, Refusal> {
             restore(
                 &self.config,
+                true,
                 &self.trash_root,
                 DEVICE_ID,
                 &self.state,
@@ -613,8 +1024,17 @@ mod tests {
         assert_eq!(profiles, vec!["gone", "paused", "work"]);
 
         // Restore finds the entry of the removed profile with no flag.
-        let restored =
-            restore(&config, &trash_root, DEVICE_ID, &state, &ids[2], None, None).expect("restore");
+        let restored = restore(
+            &config,
+            true,
+            &trash_root,
+            DEVICE_ID,
+            &state,
+            &ids[2],
+            None,
+            None,
+        )
+        .expect("restore");
         assert_eq!(restored.profile_id, "gone");
         assert_eq!(restored.location, Location::Device);
         assert!(root.join("gone.txt").is_file());
@@ -654,6 +1074,15 @@ mod tests {
             None,
         );
         assert_eq!(listed.entries.len(), 3);
+        let held: Vec<(Location, usize, u64)> = listed
+            .places
+            .iter()
+            .map(|place| (place.location, place.count, place.size_bytes))
+            .collect();
+        assert_eq!(
+            held,
+            vec![(Location::Device, 1, 6), (Location::Cloud, 2, 7)]
+        );
         let first = listed
             .entries
             .iter()
@@ -787,6 +1216,409 @@ mod tests {
         );
     }
 
+    /// A file whose name no list can show is in no question and in no
+    /// count, so an empty leaves it, and the list names it as not read.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_leaves_a_file_that_no_list_can_show() {
+        let disks = DiskProfiles::new(&["disk"]);
+        let shown = disks.discarded("disk", "2026-12-06/a.txt", b"a");
+        let hidden = disks.discarded("disk", "2026-12-06/b\\c.txt", b"hidden");
+        let row = vec![("disk".to_string(), Location::Cloud, UnreadCode::Unreadable)];
+
+        assert_eq!(disks.list(None).len(), 1);
+        assert_eq!(disks.unread(None), row);
+        let places = disks.empty_places();
+        assert_eq!((places.len(), places[0].count), (1, 1));
+        let report = disks.empty(places);
+
+        assert_eq!((report.removed, report.cloud), (1, 1));
+        assert!(!shown.exists());
+        assert_eq!(std::fs::read(&hidden).expect("the file stays"), b"hidden");
+        assert_eq!(disks.unread(None), row);
+    }
+
+    /// The mark is the one of the set of items: the same in each list of
+    /// the same set, and another one when an item comes, goes, or is
+    /// replaced by one with the same name.
+    #[test]
+    fn the_mark_of_a_place_changes_with_its_set_of_items() {
+        let disks = DiskProfiles::new(&["disk"]);
+        let put = |location, name: &str, bytes: &[u8]| match location {
+            Location::Device => {
+                let file = disks.local("disk").join(name);
+                std::fs::write(&file, bytes).expect("seed");
+                let trash = LocalTrash::open("disk", disks.trash_root.join("disk"));
+                trash
+                    .discard(&file, "cloud-delete", std::time::SystemTime::now(), &|| {
+                        true
+                    })
+                    .expect("discard");
+            }
+            Location::Cloud => {
+                disks.discarded("disk", &format!("2026-12-06/{name}"), bytes);
+            }
+        };
+        let take_back = |location, name: &str| {
+            let id = disks
+                .report(Some(location))
+                .entries
+                .into_iter()
+                .find(|entry| entry.original_path.ends_with(name))
+                .expect("listed")
+                .id;
+            let restored = disks.restore(&id, None).expect("restore").restored_to;
+            std::fs::remove_file(restored).expect("remove");
+        };
+        for location in [Location::Device, Location::Cloud] {
+            put(location, "a.txt", b"a");
+            let one = disks.mark("disk", location);
+            assert_eq!(one, disks.mark("disk", location), "{location:?}: two lists");
+
+            put(location, "b.txt", b"b");
+            let two = disks.mark("disk", location);
+            assert_ne!(one, two, "{location:?}: an item came");
+
+            take_back(location, "b.txt");
+            assert_eq!(one, disks.mark("disk", location), "{location:?}: it went");
+
+            take_back(location, "a.txt");
+            put(location, "a.txt", b"b");
+            if location == Location::Cloud {
+                // A file system can give it the node of the first one.
+                let file = disks.discarded("disk", "2026-12-06/a.txt", b"b");
+                let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+                std::fs::File::options()
+                    .write(true)
+                    .open(file)
+                    .and_then(|file| file.set_modified(later))
+                    .expect("time");
+            }
+            let replaced = disks.mark("disk", location);
+            assert_ne!(one, replaced, "{location:?}: the same name and size");
+        }
+    }
+
+    /// With a mark, an empty removes the set that the caller saw, or
+    /// nothing.
+    #[test]
+    fn an_empty_with_the_mark_of_another_set_removes_nothing() {
+        let disks = DiskProfiles::new(&["disk", "other"]);
+        disks.discarded_on_device("other", b"not asked for");
+        for location in [Location::Device, Location::Cloud] {
+            let put = |index: usize| match location {
+                Location::Device => {
+                    disks.discarded_on_device("disk", b"a");
+                }
+                Location::Cloud => {
+                    disks.discarded("disk", &format!("2026-12-06/{index}.txt"), b"a");
+                }
+            };
+            put(1);
+            let seen = disks.mark("disk", location);
+            put(2);
+            assert_eq!(
+                disks.empty_with_mark("disk", location, &seen),
+                Err(codes::REFUSED_CHANGED)
+            );
+            assert_eq!(disks.report(Some(location)).places[0].count, 2);
+
+            let seen = disks.mark("disk", location);
+            assert_eq!(disks.empty_with_mark("disk", location, &seen), Ok(2));
+            // Nothing is there now: that is another set too.
+            assert_eq!(
+                disks.empty_with_mark("disk", location, &seen),
+                Err(codes::REFUSED_CHANGED)
+            );
+        }
+        assert_eq!(
+            disks.list(None).len(),
+            1,
+            "the other profile keeps its item"
+        );
+    }
+
+    /// A cloud folder that is away, a local folder that is away, and a
+    /// folder with no marker at either path are named. The rest of the
+    /// trash is listed.
+    #[test]
+    fn a_place_whose_folder_is_away_is_named() {
+        let disks = DiskProfiles::new(&["disk", "near"]);
+        disks.discarded("disk", "2026-12-06/a.txt", b"a");
+        let at_home = disks.discarded_on_device("disk", b"at home");
+        assert_eq!(disks.unread(None), vec![]);
+
+        let cases = [
+            (Location::Cloud, disks.cloud("disk")),
+            (Location::Device, disks.local("disk")),
+        ];
+        for (location, folder) in cases {
+            let aside = folder.with_extension("aside");
+            let items = disks.list(None);
+            std::fs::rename(&folder, &aside).expect("the disk goes");
+            let away = vec![("disk".to_string(), location, UnreadCode::Away)];
+            assert_eq!(disks.unread(None), away);
+            assert_eq!(disks.report(None).unread[0].path, folder);
+            // The empty folder that a disk was mounted at.
+            std::fs::create_dir(&folder).expect("an empty folder");
+            assert_eq!(disks.unread(None), away);
+            let other = match location {
+                Location::Device => Location::Cloud,
+                Location::Cloud => Location::Device,
+            };
+            assert_eq!(disks.unread(Some(other)), vec![]);
+            assert!(
+                disks
+                    .list(None)
+                    .contains(&(Location::Device, at_home.clone())),
+                "the trash at home is read"
+            );
+            // An item can be on the disk that is away.
+            let gone = disks.restore("nope", Some("disk")).expect_err("no item");
+            assert_eq!(gone.code, codes::REFUSED_RESTORE);
+            let gone = disks.restore("nope", Some("near")).expect_err("no item");
+            assert_eq!(gone.code, codes::REFUSED_GONE);
+
+            std::fs::remove_dir(&folder).expect("the empty folder");
+            std::fs::rename(&aside, &folder).expect("the disk is back");
+            assert_eq!(disks.unread(None), vec![]);
+            assert_eq!(disks.list(None), items);
+        }
+    }
+
+    /// A state database that cannot be read says nothing about the cloud
+    /// folder of its profile, so the place is named. The local folder has
+    /// a marker, and needs no database to be known.
+    #[test]
+    fn a_place_whose_state_cannot_be_read_is_named() {
+        let disks = DiskProfiles::new(&["disk"]);
+        disks.discarded("disk", "2026-12-06/a.txt", b"a");
+        let database = vapor_shared::runtime_paths::profile_database_path_in(&disks.state, "disk");
+        std::fs::write(&database, b"no database at all, but a text").expect("damage");
+
+        let report = disks.report(None);
+
+        assert!(report.entries.is_empty());
+        assert_eq!(report.unread.len(), 1);
+        assert_eq!(report.unread[0].location, Location::Cloud);
+        assert_eq!(report.unread[0].code, UnreadCode::Unreadable);
+        assert!(
+            report.unread[0]
+                .reason
+                .contains("cannot read the state database"),
+            "{}",
+            report.unread[0].reason
+        );
+    }
+
+    /// A trash folder that the system does not let Vapor read is named:
+    /// the one of a profile for that profile, and the one that holds
+    /// them all for each profile.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_folder_of_this_device_that_cannot_be_read_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let disks = DiskProfiles::new(&["one", "two"]);
+        let id = disks.discarded_on_device("one", b"1");
+        disks.discarded_on_device("two", b"2");
+        let unread_at = |folder: &Path| {
+            let mode = |mode| {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))
+                    .expect("mode");
+            };
+            mode(0o000);
+            let unread = disks.unread(None);
+            mode(0o700);
+            unread
+        };
+        let row = |id: &str| (id.to_string(), Location::Device, UnreadCode::Unreadable);
+        assert_eq!(unread_at(&disks.trash_root.join("one")), vec![row("one")]);
+        assert_eq!(unread_at(&disks.trash_root), vec![row("one"), row("two")]);
+        // One item of the trash, its metadata, and the marker of the
+        // local folder.
+        let item = disks.trash_root.join("one").join(&id);
+        assert_eq!(unread_at(&item), vec![row("one")]);
+        assert_eq!(unread_at(&item.join("meta.json")), vec![row("one")]);
+        let marker = vapor_providers::root_marker::marker_path(&disks.local("two"));
+        assert_eq!(unread_at(&marker), vec![row("two")]);
+        assert_eq!(disks.unread(None), vec![]);
+    }
+
+    /// An item that the system does not let Vapor read is not gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_of_an_item_that_cannot_be_read_does_not_say_that_it_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let disks = DiskProfiles::new(&["disk"]);
+        let id = disks.discarded_on_device("disk", b"a");
+        let item = disks.trash_root.join("disk").join(&id);
+        let mode = |mode| {
+            std::fs::set_permissions(&item, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        mode(0o000);
+        let refused = disks.restore(&id, None);
+        mode(0o700);
+        assert_eq!(refused.expect_err("refused").code, codes::REFUSED_RESTORE);
+        disks.restore(&id, None).expect("restore");
+    }
+
+    /// The folder of a profile at home, and the one that holds them all,
+    /// can be a link to a disk that is away.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_folder_that_is_a_link_to_a_disk_that_is_away_is_named() {
+        let disks = DiskProfiles::new(&["one", "two"]);
+        let elsewhere = disks.temp.path().join("elsewhere");
+        let aside = disks.temp.path().join("aside");
+        let row = |id: &str| (id.to_string(), Location::Device, UnreadCode::Away);
+        std::fs::create_dir_all(&disks.trash_root).expect("trash");
+        let of_one = disks.trash_root.join("one");
+        for (link, rows) in [
+            (&of_one, vec![row("one")]),
+            (&disks.trash_root, vec![row("one"), row("two")]),
+        ] {
+            let _ = std::fs::remove_file(&of_one);
+            let _ = std::fs::remove_dir_all(&disks.trash_root);
+            std::fs::create_dir_all(link.parent().expect("a folder")).expect("folder");
+            std::fs::create_dir(&elsewhere).expect("elsewhere");
+            std::os::unix::fs::symlink(&elsewhere, link).expect("link");
+            assert_eq!(disks.unread(None), vec![]);
+
+            std::fs::rename(&elsewhere, &aside).expect("the disk goes");
+            assert_eq!(disks.unread(None), rows);
+            let refused = disks.restore("nope", Some("one")).expect_err("no item");
+            assert_eq!(refused.code, codes::REFUSED_RESTORE);
+            std::fs::remove_dir(&aside).expect("the disk");
+        }
+    }
+
+    /// A folder that is passed over with no row can hold the item, so the
+    /// refusal does not say that it is gone.
+    #[test]
+    fn a_restore_does_not_say_gone_after_a_place_that_was_passed_over() {
+        let code = |disks: &DiskProfiles| {
+            let refused = disks.restore("nope", None).expect_err("no item");
+            refused.code
+        };
+        let now = std::time::SystemTime::now();
+        for cloud in [true, false] {
+            let disks = DiskProfiles::new(&["disk"]);
+            assert_eq!(code(&disks), codes::REFUSED_GONE);
+            let root = if cloud {
+                disks.cloud("disk")
+            } else {
+                disks.local("disk")
+            };
+            vapor_providers::root_marker::write_marker(&root, "otherdev", now)
+                .expect("the marker of another root");
+            assert_eq!(disks.unread(None), vec![]);
+            assert_eq!(code(&disks), codes::REFUSED_RESTORE, "cloud: {cloud}");
+        }
+
+        // The daemon set the database aside, and the new one is empty.
+        let disks = DiskProfiles::new(&["disk"]);
+        let database = vapor_shared::runtime_paths::profile_database_path_in(&disks.state, "disk");
+        std::fs::remove_file(&database).expect("aside");
+        drop(vapor_daemon::state_db::DurableStateDb::open(&database).expect("a new one"));
+        assert_eq!(code(&disks), codes::REFUSED_RESTORE);
+    }
+
+    /// A refused restore names a cause that the code checked, and says
+    /// what it said before the codes came.
+    #[test]
+    fn a_refused_restore_names_the_cause_that_it_checked() {
+        let disks = DiskProfiles::new(&["disk"]);
+
+        let gone = disks.restore("nope", None).expect_err("no item");
+        assert_eq!(gone.code, codes::REFUSED_GONE);
+        assert_eq!(gone.message, "no trash holds entry nope");
+
+        // Another command holds the entry: it has the lock of the entry.
+        let id = disks.discarded_on_device("disk", b"held");
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(disks.trash_root.join("disk").join(format!("{id}.lock")))
+            .expect("the lock file");
+        held.lock().expect("the lock");
+        let in_use = disks.restore(&id, None).expect_err("held");
+        assert_eq!(in_use.code, codes::REFUSED_IN_USE, "{in_use:?}");
+        drop(held);
+
+        // A file stands where the folder of the item was, on each side.
+        let folder = disks.local("disk").join("docs");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join("a.txt"), b"a").expect("seed");
+        LocalTrash::open("disk", disks.trash_root.join("disk"))
+            .discard(
+                &folder.join("a.txt"),
+                "cloud-delete",
+                std::time::SystemTime::now(),
+                &|| true,
+            )
+            .expect("discard");
+        std::fs::remove_dir(&folder).expect("the folder goes");
+        std::fs::write(&folder, b"a file").expect("a file at its path");
+        disks.discarded("disk", "2026-12-06/docs/b.txt", b"b");
+        std::fs::write(disks.cloud("disk").join("docs"), b"a file").expect("a file");
+        let blocked: Vec<String> = disks
+            .report(None)
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .original_path
+                    .parent()
+                    .expect("folder")
+                    .ends_with("docs")
+            })
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(blocked.len(), 2);
+        for id in &blocked {
+            let refused = disks.restore(id, None).expect_err("a file is in the way");
+            assert_eq!(refused.code, codes::REFUSED_BLOCKED, "{refused:?}");
+            assert!(
+                refused
+                    .message
+                    .starts_with(&format!("cannot restore trash entry {id}: ")),
+                "{refused:?}"
+            );
+        }
+
+        // The folder is free again: the item comes back.
+        std::fs::remove_file(&folder).expect("the file goes");
+        std::fs::remove_file(disks.cloud("disk").join("docs")).expect("the file goes");
+        for id in &blocked {
+            disks.restore(id, None).expect("restore");
+        }
+    }
+
+    /// A folder that is missing is made again, so a restore that fails
+    /// for another reason is not a folder in the way.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_the_system_refuses_keeps_the_general_code() {
+        use std::os::unix::fs::PermissionsExt;
+        let disks = DiskProfiles::new(&["disk"]);
+        let id = disks.discarded_on_device("disk", b"a");
+        let local = disks.local("disk");
+        let mode = |mode| {
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        mode(0o500);
+        let refused = disks.restore(&id, None);
+        mode(0o700);
+        let refused = refused.expect_err("the folder takes no file");
+        assert_eq!(refused.code, codes::REFUSED_RESTORE, "{refused:?}");
+        assert!(
+            refused.message.starts_with("cannot restore trash entry"),
+            "{refused:?}"
+        );
+        assert_eq!(disks.list(None).len(), 1);
+    }
+
     #[test]
     fn an_id_in_the_trash_of_two_cloud_folders_needs_the_profile() {
         let disks = DiskProfiles::new(&["one", "two"]);
@@ -796,12 +1628,15 @@ mod tests {
 
         let both = disks.restore(id, None).expect_err("two profiles hold it");
         assert!(
-            both.contains("(one in the cloud folder, two in the cloud folder); pass --profile"),
-            "{both}"
+            both.message
+                .contains("(one in the cloud folder, two in the cloud folder); pass --profile"),
+            "{both:?}"
         );
+        assert_eq!(both.code, codes::REFUSED_RESTORE);
         assert!(
             restore(
                 &disks.config,
+                true,
                 &disks.trash_root,
                 DEVICE_ID,
                 &disks.state,
@@ -810,6 +1645,7 @@ mod tests {
                 Some(Location::Device),
             )
             .expect_err("not on this device")
+            .message
             .contains("no trash holds entry")
         );
         let restored = disks.restore(id, Some("two")).expect("restore");
@@ -872,6 +1708,20 @@ mod tests {
                 discarded_at_ms: 1_700_000_000_000,
                 size_bytes: 12,
             }],
+            places: vec![TrashPlaceJson {
+                profile_id: "default".into(),
+                location: Location::Device,
+                count: 1,
+                size_bytes: 12,
+                mark: "9f2c4be07a1d3358".into(),
+            }],
+            unread: vec![UnreadPlaceJson {
+                profile_id: "work".into(),
+                location: Location::Cloud,
+                path: PathBuf::from("/Volumes/Disk/Vapor"),
+                code: UnreadCode::Away,
+                reason: "the cloud folder is not there; its disk may not be connected".into(),
+            }],
         };
         let rendered = serde_json::to_string_pretty(&report).expect("serialize");
         assert_eq!(
@@ -888,8 +1738,56 @@ mod tests {
       "discardedAtMs": 1700000000000,
       "sizeBytes": 12
     }
+  ],
+  "places": [
+    {
+      "profileId": "default",
+      "location": "device",
+      "count": 1,
+      "sizeBytes": 12,
+      "mark": "9f2c4be07a1d3358"
+    }
+  ],
+  "unread": [
+    {
+      "profileId": "work",
+      "location": "cloud",
+      "path": "/Volumes/Disk/Vapor",
+      "code": "away",
+      "reason": "the cloud folder is not there; its disk may not be connected"
+    }
   ]
 }"#
+        );
+        assert_eq!(
+            serde_json::to_string(&UnreadCode::Unreadable).expect("serialize"),
+            r#""unreadable""#
+        );
+    }
+
+    #[test]
+    fn the_shape_and_the_codes_of_a_refusal_are_locked() {
+        let refusal = Refusal {
+            code: codes::REFUSED_CHANGED,
+            message: "why".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&refusal).expect("serialize"),
+            r#"{"code":"trash-changed","message":"why"}"#
+        );
+        assert_eq!(
+            [
+                codes::REFUSED_IN_USE,
+                codes::REFUSED_GONE,
+                codes::REFUSED_BLOCKED,
+                codes::REFUSED_RESTORE,
+            ],
+            [
+                "trash-in-use",
+                "trash-gone",
+                "trash-blocked",
+                "trash-restore-failed",
+            ]
         );
     }
 
@@ -918,6 +1816,7 @@ mod tests {
                     size_bytes: 1,
                 },
             ],
+            ..TrashListReport::default()
         };
         let rendered = render_list(&report);
         assert!(rendered.contains("3.0 MiB"), "{rendered}");
@@ -927,8 +1826,26 @@ mod tests {
         );
         assert!(rendered.contains("vapor trash restore <id>"));
         assert_eq!(
-            render_list(&TrashListReport { entries: vec![] }),
+            render_list(&TrashListReport::default()),
             "The trash is empty."
+        );
+
+        // A place that was not read can hold items.
+        let away = UnreadPlaceJson {
+            profile_id: "disk".into(),
+            location: Location::Cloud,
+            path: PathBuf::from("/Volumes/Disk/Vapor"),
+            code: UnreadCode::Away,
+            reason: "the cloud folder is not there; its disk may not be connected".into(),
+        };
+        assert_eq!(
+            render_list(&TrashListReport {
+                unread: vec![away],
+                ..TrashListReport::default()
+            }),
+            "No item in the places that were read.\n\
+             Not read: [disk, cloud folder] /Volumes/Disk/Vapor: the cloud folder is not there; \
+             its disk may not be connected"
         );
     }
 }

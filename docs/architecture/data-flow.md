@@ -446,6 +446,33 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    this device as a change of the cloud. A restore makes no folder on
    a disk mounted in the cloud folder: the file stays in the trash.
    `empty` asks once for this device and once for each cloud folder.
+   `list` names each place that it could not read, with the reason,
+   next to what it read. A cloud folder that is not there, or that has
+   no marker, is `away`: on Linux, a disk that is not mounted can
+   leave the empty folder of its mount point. The local folder of a
+   profile follows the same rule, because the trash on its own disk
+   goes with it: while the disk is away, the path looks like a folder
+   of the disk of the runtime directory, and nothing else tells that a
+   trash is missing. So a local folder that was removed from the disk
+   of the runtime directory gives the row too. A trash folder that is
+   a link to a folder that is not there is `away` as well. A folder
+   whose marker holds another identity is another root, and is not
+   named. Vapor cannot look for the trash of the profile then, so a
+   refused restore does not say that the item is gone.
+   A database, a marker, a volume, a folder of a trash, or an item in
+   it is `unreadable` when the system refuses the read. So is a file
+   of a cloud folder's trash whose name no list can show (it is not
+   text, or it has a `\` in it). `empty` leaves such a file, and the
+   purge removes it with its day.
+   Each profile and place that holds an item has a mark: a hash of the
+   ids of the items on this device, and of the path, the node, the
+   size, and the modification time of each file in a cloud folder. The
+   number of the volume is no part of it, because a disk can get
+   another one each time that it is connected. Neither is the node of
+   an empty file, which macOS makes up on exFAT and FAT32. With
+   `--mark`, `empty` reads the place one time, compares the mark of
+   that read, and removes the items of that read only. So no item that
+   came after the list of the caller can go.
    The trash of Google Drive is not in reach: `vapor trash` covers the
    trash of this device only for a Google Drive profile.
 

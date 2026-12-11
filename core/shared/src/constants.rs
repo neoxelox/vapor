@@ -654,6 +654,13 @@ pub mod trash {
     pub const REASON_MIRROR_DELETE: &str = "mirror-delete";
     /// A version of a conflicted file the user did not keep.
     pub const REASON_CONFLICT: &str = "conflict";
+    /// Why `vapor trash empty` or `vapor trash restore` refused, as the
+    /// `code` of its JSON names it.
+    pub const REFUSED_CHANGED: &str = "trash-changed";
+    pub const REFUSED_IN_USE: &str = "trash-in-use";
+    pub const REFUSED_GONE: &str = "trash-gone";
+    pub const REFUSED_BLOCKED: &str = "trash-blocked";
+    pub const REFUSED_RESTORE: &str = "trash-restore-failed";
 }
 
 pub mod sync_mode {

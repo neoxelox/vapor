@@ -85,19 +85,28 @@ pub fn recorded_identity(
     Ok(state_db.state(side.state_key())?.map(|entry| entry.value))
 }
 
-/// The identity of the cloud root that the profile of the state
-/// database at `database` adopted, for a caller that does not run the
+/// The identity of the root that the profile of the state database at
+/// `database` adopted on `side`, for a caller that does not run the
 /// profile; empty for a root known by its place alone. `None` with no
-/// database (the profile never ran, so it put nothing in a trash), with
-/// no adopted cloud root, and with a database that cannot be read: each
-/// of them says nothing about a trash, and the caller leaves it whole.
-/// The database is not made and not set aside.
-pub fn stored_cloud_identity(database: &Path) -> Option<String> {
-    if !database.is_file() {
-        return None;
+/// database (the profile never ran, so it put nothing in a trash) and
+/// with no adopted root. The error says why the database cannot be
+/// read. The database is not made and not set aside.
+pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>, String> {
+    let cannot_read = |error: &dyn std::fmt::Display| {
+        format!(
+            "cannot read the state database {}: {error}",
+            database.display()
+        )
+    };
+    match std::fs::metadata(database) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(cannot_read(&error)),
     }
-    let state_db = DurableStateDb::open(database).ok()?;
-    recorded_identity(&state_db, RootSide::Cloud).ok()?
+    DurableStateDb::open(database)
+        .and_then(|state_db| recorded_identity(&state_db, side))
+        .map_err(|error| cannot_read(&error))
 }
 
 pub fn record_identity(

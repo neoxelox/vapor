@@ -18,13 +18,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_platform::fs_caps::{
     CaseSensitivity, FilesystemCapabilities, NativeFilesystemCapabilities,
 };
-use vapor_platform::fs_ops::{self, NodeId, VolumeId, node_of_metadata};
+use vapor_platform::fs_ops::{self, FirstFailure, NodeId, VolumeId, node_of_metadata};
 use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
 use vapor_shared::constants;
 
 use super::{
-    cloud_trash_root, is_a_trash_day, is_internal_file_name, marker_identity, purge_cloud_trash,
-    remove_empty_trash_folders, trash_folder,
+    cloud_trash_root, is_a_trash_day, is_internal_file_name, look_at_trash_folder, marker_identity,
+    purge_cloud_trash, remove_empty_trash_folders, trash_folder,
 };
 use crate::tags::OpIdTagStore;
 use crate::{ProviderError, RemotePath};
@@ -43,6 +43,18 @@ pub struct CloudTrashEntry {
     pub size_bytes: u64,
 }
 
+/// Why the trash of a cloud folder could not be read. Each holds the
+/// cause in words.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnreadCloudTrash {
+    /// The cloud folder is not there, or the folder at its path has no
+    /// marker: on Linux, a disk that is not connected can leave the
+    /// empty folder that it is mounted at.
+    Away(String),
+    /// The folder is there, and the system refused a read.
+    Unreadable(String),
+}
+
 /// The files in the trash of the cloud folder of a profile at one
 /// moment. A restore and an empty act on these files only: a file that
 /// came after the list is the file of a deletion that the user did not
@@ -55,6 +67,8 @@ pub struct ListedCloudTrash {
     /// the host could not be read: nothing is listed then.
     edge: Option<TrashEdge>,
     files: ReadFiles,
+    /// Why a part of the trash, or all of it, is not in `files`.
+    unread: Option<String>,
 }
 
 /// The files that a read of the trash found, each with what the read
@@ -83,6 +97,24 @@ impl SeenFile {
             modified: metadata.modified().ok(),
         }
     }
+
+    /// The same text for the same file at each read, also after its
+    /// disk was connected again. An empty file has no node in it: macOS
+    /// makes one up for it on exFAT and FAT32, another at each time.
+    fn key(&self) -> String {
+        let node = self.node.filter(|_| self.size_bytes > 0);
+        let modified = self.modified.map(|modified| {
+            modified.duration_since(UNIX_EPOCH).map_or_else(
+                |before| format!("-{}", before.duration().as_nanos()),
+                |since| since.as_nanos().to_string(),
+            )
+        });
+        format!(
+            "{:?} {} {modified:?}",
+            node.map(NodeId::number_on_the_volume),
+            self.size_bytes
+        )
+    }
 }
 
 impl ListedCloudTrash {
@@ -94,39 +126,94 @@ impl ListedCloudTrash {
     /// tells that root from a folder that took its path, and when the
     /// folder or its marker cannot be read.
     pub fn list(root: &Path, adopted_identity: &str) -> Option<Self> {
-        Self::list_with_mounts(
+        Self::look(root, adopted_identity).ok().flatten()
+    }
+
+    /// [`Self::list`], with the reason when the folder cannot be read or
+    /// has no marker. `Ok(None)` is a folder that is not the root that
+    /// the profile adopted.
+    pub fn look(root: &Path, adopted_identity: &str) -> Result<Option<Self>, UnreadCloudTrash> {
+        Self::look_with_mounts(
             root,
             adopted_identity,
             &NativeMountTable::for_current_host(),
         )
     }
 
-    fn list_with_mounts(
+    fn look_with_mounts(
         root: &Path,
         adopted_identity: &str,
         mounts: &dyn MountTable,
-    ) -> Option<Self> {
-        let root = vapor_shared::paths::canonicalize(root).ok()?;
-        let identity = marker_identity(&root).ok()??;
-        if adopted_identity.is_empty() || identity != adopted_identity {
-            return None;
+    ) -> Result<Option<Self>, UnreadCloudTrash> {
+        if adopted_identity.is_empty() {
+            return Ok(None);
+        }
+        let root = vapor_shared::paths::canonicalize(root).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                UnreadCloudTrash::Away(
+                    "the cloud folder is not there; its disk may not be connected".to_string(),
+                )
+            } else {
+                UnreadCloudTrash::Unreadable(format!("cannot read {}: {error}", root.display()))
+            }
+        })?;
+        let identity = marker_identity(&root)
+            .map_err(|error| UnreadCloudTrash::Unreadable(error.message))?
+            .ok_or_else(|| {
+                UnreadCloudTrash::Away(
+                    "the folder at this path does not have the marker of this profile; its disk \
+                     may not be connected"
+                        .to_string(),
+                )
+            })?;
+        if identity != adopted_identity {
+            return Ok(None);
         }
         let names =
             match NativeFilesystemCapabilities::for_current_host().case_sensitivity_at(&root) {
                 CaseSensitivity::Insensitive => NameRule::Folded,
                 CaseSensitivity::Sensitive => NameRule::Exact,
             };
-        let edge = TrashEdge::read(&root, mounts, names);
+        let mut failure = FirstFailure::default();
+        let edge = failure
+            .note(
+                &cloud_trash_root(&root),
+                TrashEdge::look(&root, mounts, names),
+            )
+            .flatten();
         let files = edge
             .as_ref()
-            .map(|edge| {
-                days(edge.trash())
-                    .iter()
-                    .flat_map(|day| files_of_day(edge, day))
-                    .collect()
-            })
+            .map(|edge| read_files(edge, &mut failure))
             .unwrap_or_default();
-        Some(Self { root, edge, files })
+        Ok(Some(Self {
+            root,
+            edge,
+            files,
+            unread: failure.into_text(),
+        }))
+    }
+
+    /// Why a part of the trash, or all of it, is not in the list. `None`
+    /// for a trash that was read in full, and for a folder that has none.
+    pub fn unread(&self) -> Option<&str> {
+        self.unread.as_deref()
+    }
+
+    /// One key for each file that the trash held at the list. A file
+    /// has the same key at each list, and a file that took its path has
+    /// another one, as far as [`SeenFile`] tells them apart.
+    pub fn file_keys(&self) -> Vec<Vec<u8>> {
+        let trash = cloud_trash_root(&self.root);
+        self.files
+            .iter()
+            .map(|(file, seen)| {
+                let path = file.strip_prefix(&trash).unwrap_or(file);
+                let mut key = path.as_os_str().as_encoded_bytes().to_vec();
+                key.push(0);
+                key.extend_from_slice(seen.key().as_bytes());
+                key
+            })
+            .collect()
     }
 
     /// The cloud folder, with its links resolved.
@@ -138,12 +225,8 @@ impl ListedCloudTrash {
     pub fn entries(&self) -> Vec<CloudTrashEntry> {
         let trash = cloud_trash_root(&self.root);
         self.files
-            .keys()
-            .filter_map(|file| {
-                let day = file.strip_prefix(&trash).ok()?.components().next()?;
-                let discarded_at_ms = day_start_ms(day.as_os_str().to_str()?)?;
-                entry_of(&trash, file, discarded_at_ms)
-            })
+            .iter()
+            .filter_map(|(file, seen)| entry_of(&trash, file, *seen))
             .collect()
     }
 
@@ -184,19 +267,26 @@ pub fn purge_trash_of_stored(
     ListedCloudTrash::list(root, adopted_identity).map_or(0, |trash| trash.purge(retention, now))
 }
 
-/// The files in the day folder `day` of the trash that `edge` reads,
-/// each as it is now. A file on a disk mounted in the trash is none
-/// of them.
-fn files_of_day<'a>(
-    edge: &'a TrashEdge,
-    day: &str,
-) -> impl Iterator<Item = (PathBuf, SeenFile)> + 'a {
-    edge.files_under(&edge.trash().join(day))
-        .into_iter()
-        .filter_map(|file| {
-            let seen = SeenFile::of(&fs::symlink_metadata(&file).ok()?);
-            Some((file, seen))
-        })
+/// The files in the days of the trash that `edge` reads, each as it is
+/// now. A file on a disk mounted in the trash is none of them, and
+/// neither is one that no entry can name (a name that is not text, or
+/// that has a `\`): nobody saw it in a list, so an empty leaves it.
+fn read_files(edge: &TrashEdge, failure: &mut FirstFailure) -> ReadFiles {
+    let mut files = ReadFiles::new();
+    for day in days(edge.trash(), failure) {
+        for file in edge.files_under(&edge.trash().join(day), failure) {
+            let Some(metadata) = failure.note(&file, fs::symlink_metadata(&file)) else {
+                continue;
+            };
+            let seen = SeenFile::of(&metadata);
+            let named = entry_of(edge.trash(), &file, seen)
+                .ok_or_else(|| io::Error::other("Vapor cannot show a file with such a name"));
+            if failure.note(&file, named).is_some() {
+                files.insert(file, seen);
+            }
+        }
+    }
+    files
 }
 
 /// Whether `file` still names the file that a read found as `seen`.
@@ -415,7 +505,10 @@ fn root_path(root: &Path, path: &RemotePath) -> PathBuf {
         .fold(root.to_path_buf(), |path, name| path.join(name))
 }
 
-fn entry_of(trash: &Path, file: &Path, discarded_at_ms: u64) -> Option<CloudTrashEntry> {
+/// The entry of `file`, a file of the trash folder `trash` that a read
+/// found as `seen`. `None` when its path has no name that an id and a
+/// path of the cloud can hold.
+fn entry_of(trash: &Path, file: &Path, seen: SeenFile) -> Option<CloudTrashEntry> {
     let names = file
         .strip_prefix(trash)
         .ok()?
@@ -428,8 +521,8 @@ fn entry_of(trash: &Path, file: &Path, discarded_at_ms: u64) -> Option<CloudTras
     Some(CloudTrashEntry {
         id: names.join("/"),
         original_path: RemotePath::new(original_names(&names)?.join("/")).ok()?,
-        discarded_at_ms,
-        size_bytes: fs::symlink_metadata(file).ok()?.len(),
+        discarded_at_ms: day_start_ms(names.first()?)?,
+        size_bytes: seen.size_bytes,
     })
 }
 
@@ -455,11 +548,10 @@ pub(super) fn is_own_folder(name: &str) -> bool {
 }
 
 /// The day folders of the trash folder `trash`, oldest first.
-pub(super) fn days(trash: &Path) -> Vec<String> {
-    let mut days: Vec<String> = fs::read_dir(trash)
+pub(super) fn days(trash: &Path, failure: &mut FirstFailure) -> Vec<String> {
+    let mut days: Vec<String> = failure
+        .entries(trash)
         .into_iter()
-        .flatten()
-        .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
         .filter(|name| is_a_trash_day(name))
@@ -507,31 +599,40 @@ impl TrashEdge {
     /// there is not Vapor's. Then nothing in the trash is counted,
     /// listed, or removed.
     pub(super) fn read(root: &Path, table: &dyn MountTable, names: NameRule) -> Option<Self> {
-        let trash = trash_folder(root)?;
-        let volume = fs_ops::volume_of(&trash).ok()?;
-        if fs_ops::volume_of(root).ok()? != volume {
-            return None;
+        Self::look(root, table, names).ok().flatten()
+    }
+
+    /// [`Self::read`], with the cause when the trash is there and is out
+    /// of reach. `Ok(None)` is a trash that is missing or a link.
+    fn look(root: &Path, table: &dyn MountTable, names: NameRule) -> io::Result<Option<Self>> {
+        let a_disk = || io::Error::other("a disk is mounted at it");
+        let Some(trash) = look_at_trash_folder(root)? else {
+            return Ok(None);
+        };
+        let volume = fs_ops::volume_of(&trash)?;
+        if fs_ops::volume_of(root)? != volume {
+            return Err(a_disk());
         }
-        let points = table.mount_points().ok()?;
+        let points = table.mount_points()?;
         let root_disks = mounts::mounts_inside(&points, root, names);
         if root_disks
             .iter()
             .any(|point| names.starts_with(&trash, point))
         {
-            return None;
+            return Err(a_disk());
         }
         let disks = points
             .into_iter()
             .filter(|point| names.starts_with(point, &trash))
             .collect();
-        Some(Self {
+        Ok(Some(Self {
             root: root.to_path_buf(),
             trash,
             volume,
             disks,
             root_disks,
             names,
-        })
+        }))
     }
 
     /// Whether `path` is at or under a disk mounted inside the root.
@@ -607,16 +708,16 @@ impl TrashEdge {
     /// The regular files under `folder`, at any depth, but Vapor's own
     /// and the ones on a disk. A link is no file and no folder here,
     /// and is not followed.
-    fn files_under(&self, folder: &Path) -> Vec<PathBuf> {
+    fn files_under(&self, folder: &Path, failure: &mut FirstFailure) -> Vec<PathBuf> {
         let mut files = Vec::new();
-        let mut folders: Vec<PathBuf> = self.folders_to_walk(folder).into_iter().collect();
+        let mut folders: Vec<PathBuf> = self.folders_to_walk(folder, failure).into_iter().collect();
         while let Some(current) = folders.pop() {
-            for child in fs::read_dir(&current).into_iter().flatten().flatten() {
-                let Ok(kind) = child.file_type() else {
+            for child in failure.entries(&current) {
+                let Some(kind) = failure.note(&child.path(), child.file_type()) else {
                     continue;
                 };
                 if kind.is_dir() {
-                    folders.extend(self.folders_to_walk(&child.path()));
+                    folders.extend(self.folders_to_walk(&child.path(), failure));
                 } else if kind.is_file()
                     && !is_internal_file_name(&child.file_name().to_string_lossy())
                 {
@@ -629,8 +730,8 @@ impl TrashEdge {
     }
 
     /// `folder`, when it is a folder that is on no disk.
-    fn folders_to_walk(&self, folder: &Path) -> Option<PathBuf> {
-        let metadata = fs::symlink_metadata(folder).ok()?;
+    fn folders_to_walk(&self, folder: &Path, failure: &mut FirstFailure) -> Option<PathBuf> {
+        let metadata = failure.note(folder, fs::symlink_metadata(folder))?;
         (metadata.is_dir() && !self.is_a_disk(folder, &metadata)).then(|| folder.to_path_buf())
     }
 
@@ -638,12 +739,17 @@ impl TrashEdge {
     /// deepest first. A folder that holds something stays, and a disk is
     /// not entered.
     fn remove_empty_folders(&self, folder: &Path) {
-        let mut folders: Vec<PathBuf> = self.folders_to_walk(folder).into_iter().collect();
+        // A folder that cannot be read stays.
+        let mut failure = FirstFailure::default();
+        let mut folders: Vec<PathBuf> = self
+            .folders_to_walk(folder, &mut failure)
+            .into_iter()
+            .collect();
         let mut index = 0;
         while let Some(current) = folders.get(index).cloned() {
-            for child in fs::read_dir(&current).into_iter().flatten().flatten() {
+            for child in failure.entries(&current) {
                 if child.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    folders.extend(self.folders_to_walk(&child.path()));
+                    folders.extend(self.folders_to_walk(&child.path(), &mut failure));
                 }
             }
             index += 1;
@@ -716,6 +822,12 @@ mod tests {
         fn listed(&self) -> ListedCloudTrash {
             ListedCloudTrash::list(&self.root, &self.identity).expect("the trash of the folder")
         }
+
+        fn listed_with(&self, mounts: &dyn MountTable) -> ListedCloudTrash {
+            ListedCloudTrash::look_with_mounts(&self.root, &self.identity, mounts)
+                .expect("read")
+                .expect("the trash of the folder")
+        }
     }
 
     fn day_ms(day: &str) -> u64 {
@@ -724,10 +836,7 @@ mod tests {
 
     /// The files of the trash that `edge` reads, as a list reads them.
     fn read_files(edge: &TrashEdge) -> ReadFiles {
-        days(edge.trash())
-            .iter()
-            .flat_map(|day| files_of_day(edge, day))
-            .collect()
+        super::read_files(edge, &mut FirstFailure::default())
     }
 
     fn side_file_tags() -> OpIdTagStore {
@@ -1082,13 +1191,14 @@ mod tests {
             PathBuf::from("/"),
             cloud.root.join(".vapor"),
         ]);
-        let trash = ListedCloudTrash::list_with_mounts(&cloud.root, &cloud.identity, &mounts)
-            .expect("the trash of the folder");
+        let trash = cloud.listed_with(&mounts);
 
         assert!(trash.entries().is_empty());
         assert_eq!(trash.empty(), 0);
         assert!(TrashEdge::read(&cloud.root, &mounts, NameRule::Exact).is_none());
         assert!(on_the_disk.is_file());
+        let unread = trash.unread().expect("a trash out of reach is named");
+        assert!(unread.contains("a disk is mounted at it"), "{unread}");
     }
 
     #[test]
@@ -1101,8 +1211,7 @@ mod tests {
         fs::create_dir_all(&empty_on_the_disk).expect("folder");
         let mounts =
             vapor_platform::InMemoryMountTable::new([PathBuf::from("/"), disk.to_path_buf()]);
-        let trash = ListedCloudTrash::list_with_mounts(&cloud.root, &cloud.identity, &mounts)
-            .expect("the trash of the folder");
+        let trash = cloud.listed_with(&mounts);
 
         let ids: Vec<String> = trash.entries().into_iter().map(|entry| entry.id).collect();
         assert_eq!(ids, vec!["2026-12-06/docs/a.txt"]);
@@ -1129,17 +1238,124 @@ mod tests {
         fs::create_dir_all(file.parent().expect("a folder")).expect("folder");
         fs::write(&file, b"a").expect("file");
 
-        // A folder with no marker.
-        assert!(ListedCloudTrash::list(&root, "the-adopted-folder").is_none());
+        // A folder with no marker, as an empty folder is that a disk
+        // was mounted at.
+        let Err(UnreadCloudTrash::Away(reason)) =
+            ListedCloudTrash::look(&root, "the-adopted-folder")
+        else {
+            panic!("away");
+        };
+        assert!(
+            reason.contains("does not have the marker of this profile"),
+            "{reason}"
+        );
         let identity = crate::root_marker::adopt(&root, "device-test", SystemTime::now())
             .expect("adopt")
             .root_id;
         // A folder whose marker holds another identity.
-        assert!(ListedCloudTrash::list(&root, "the-adopted-folder").is_none());
+        let look = |root: &Path, identity: &str| {
+            ListedCloudTrash::look(root, identity).map(|trash| trash.is_some())
+        };
+        assert_eq!(look(&root, "the-adopted-folder"), Ok(false));
         // A root that the profile adopted with no identity: nothing tells
         // it from a folder that took its path.
-        assert!(ListedCloudTrash::list(&root, "").is_none());
+        assert_eq!(look(&root, ""), Ok(false));
         let trash = ListedCloudTrash::list(&root, &identity).expect("adopted");
         assert_eq!(trash.entries().len(), 1);
+
+        // A folder that is not there.
+        fs::remove_dir_all(&root).expect("away");
+        let Err(UnreadCloudTrash::Away(reason)) = ListedCloudTrash::look(&root, &identity) else {
+            panic!("away");
+        };
+        assert!(reason.contains("is not there"), "{reason}");
+    }
+
+    /// A folder of the trash that the system does not let Vapor read is
+    /// named, and the rest of the trash is listed. A trash that holds
+    /// nothing, or is not there, is read in full.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_the_trash_that_cannot_be_read_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let cloud = Cloud::new();
+        assert_eq!(cloud.listed().unread(), None, "no trash folder");
+        cloud.discarded("2026-12-05/b.txt", b"b");
+        let locked = cloud.discarded("2026-12-06/docs/a.txt", b"a");
+        let folder = locked.parent().expect("docs");
+        let allow = |mode: u32| {
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).expect("mode");
+        };
+
+        allow(0o000);
+        let trash = cloud.listed();
+        allow(0o700);
+
+        let ids: Vec<String> = trash.entries().into_iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, vec!["2026-12-05/b.txt"]);
+        let unread = trash.unread().expect("named");
+        assert!(
+            unread.contains(&folder.display().to_string()) && unread.contains("Permission denied"),
+            "{unread}"
+        );
+        assert_eq!(cloud.listed().unread(), None);
+    }
+
+    /// A file whose name no entry can hold is named as not read. It is in
+    /// no key and in no removal, because no list showed it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_the_list_cannot_name_is_in_no_mark_and_no_empty() {
+        let cloud = Cloud::new();
+        let shown = cloud.discarded("2026-12-06/docs/a.txt", b"a");
+        let keys = cloud.listed().file_keys();
+        let hidden = cloud.discarded("2026-12-06/docs/b\\c.txt", b"hidden");
+
+        let trash = cloud.listed();
+        assert_eq!(trash.entries().len(), 1);
+        assert_eq!(trash.file_keys(), keys);
+        let unread = trash.unread().expect("named");
+        assert!(unread.contains(&hidden.display().to_string()), "{unread}");
+        assert_eq!(trash.empty(), 1);
+        assert!(!shown.exists());
+        assert_eq!(fs::read(&hidden).expect("the file stays"), b"hidden");
+
+        // The purge takes it with its day, and not before.
+        let purge_at = |day: &str| {
+            let now = UNIX_EPOCH + Duration::from_millis(day_ms(day));
+            let week = Duration::from_secs(7 * 86_400);
+            purge_trash_of_stored(&cloud.root, &cloud.identity, week, now)
+        };
+        assert_eq!(purge_at("2026-12-07"), 0);
+        assert!(hidden.is_file(), "it went before its day");
+        assert_eq!(purge_at("2026-12-31"), 1);
+        assert!(!hidden.exists());
+        assert_eq!(cloud.listed().unread(), None);
+    }
+
+    /// Each thing that a read saw of a file is in its key: a file of the
+    /// same name and size that came later, or that is another node, is
+    /// another file. An empty file has no node of its own on each volume.
+    #[test]
+    fn the_key_of_a_file_tells_a_later_file_of_the_same_size_apart() {
+        let cloud = Cloud::new();
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let seen = |name: &str, bytes: &[u8], modified: SystemTime| {
+            let file = cloud.discarded(&format!("2026-12-06/{name}"), bytes);
+            let open = fs::File::options().write(true).open(&file).expect("open");
+            open.set_modified(modified).expect("time");
+            SeenFile::of(&fs::metadata(&file).expect("metadata"))
+        };
+        let first = seen("a.txt", b"1", at(1_700_000_000));
+        assert_eq!(first.key(), seen("a.txt", b"1", at(1_700_000_000)).key());
+        assert_ne!(first.key(), seen("a.txt", b"2", at(1_700_000_010)).key());
+        let other_node = seen("b.txt", b"1", at(1_700_000_000));
+        assert_eq!(first.key() != other_node.key(), other_node.node.is_some());
+        let empty = seen("c.txt", b"", at(1_700_000_000));
+        assert_eq!(
+            empty.key(),
+            seen("d.txt", b"", at(1_700_000_000)).key(),
+            "the number of an empty file can be made up"
+        );
     }
 }

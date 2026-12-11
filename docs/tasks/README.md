@@ -102,6 +102,8 @@ decides the order; this is the order by what a user loses.
 - Left by the review of the profile change with no restart
   (2026-11-29): `core.md` C6-14 (`vapor run` on Windows).
 - Real providers in a guest: `macos.md` MT-6.
+- Left by the status of an answer that waits (2026-12-11): `core.md`
+  P-70 (the next try can come 10 minutes after the repair).
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
   `macos.md` MT-9 (work with the lock of the tier that has no time
   limit), MT-10 (the cause of Tart's internal error).
