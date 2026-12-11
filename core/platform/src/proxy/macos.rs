@@ -59,6 +59,9 @@ unsafe extern "C" {
     static kCFProxyTypeHTTPS: CFStringRef;
 }
 
+/// The proxies of a network, as the system reports them.
+type Proxies = CFDictionary<CFString, CFType>;
+
 /// The run loop mode a script run waits in. A mode of its own, so the
 /// wait serves no other source of the thread.
 const RUN_LOOP_MODE: &str = "sh.arn.vapor.proxy-script";
@@ -90,21 +93,9 @@ impl ProxySettings for NativeProxySettings {
             return HttpsProxy::None;
         }
         // SAFETY: `raw` is a non-null dictionary this call owns.
-        let proxies: CFDictionary<CFString, CFType> =
-            unsafe { CFDictionary::wrap_under_create_rule(raw) };
-        let value = |key: &'static str| proxies.find(CFString::from_static_string(key));
-        let number = |key: &'static str| {
-            value(key)
-                .and_then(|value| value.downcast::<CFNumber>())
-                .and_then(|number| number.to_i64())
-        };
-        let text = |key: &'static str| {
-            value(key)
-                .and_then(|value| value.downcast::<CFString>())
-                .map(|text| text.to_string())
-                .filter(|text| !text.trim().is_empty())
-        };
-        let bypass = value("ExceptionsList")
+        let proxies: Proxies = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+        let bypass = proxies
+            .find(CFString::from_static_string("ExceptionsList"))
             .and_then(|value| value.downcast::<CFArray>())
             .map(|rules| {
                 rules
@@ -122,21 +113,16 @@ impl ProxySettings for NativeProxySettings {
             .unwrap_or_default();
         // A script names the proxy of each request, so it comes before
         // a fixed proxy, as in the system's own order.
-        if number("ProxyAutoConfigEnable") == Some(1) {
-            let source = text("ProxyAutoConfigJavaScript")
-                .map(ScriptSource::Text)
-                .or_else(|| text("ProxyAutoConfigURLString").map(ScriptSource::Url));
-            if let Some(source) = source {
-                return HttpsProxy::Script(ProxyScript { source, bypass });
-            }
+        if let Some(source) = script_source(&proxies) {
+            return HttpsProxy::Script(ProxyScript { source, bypass });
         }
-        if number("HTTPSEnable") != Some(1) {
+        if number(&proxies, "HTTPSEnable") != Some(1) {
             return HttpsProxy::None;
         }
-        let Some(host) = text("HTTPSProxy") else {
+        let Some(host) = text(&proxies, "HTTPSProxy") else {
             return HttpsProxy::None;
         };
-        let Some(port) = number("HTTPSPort")
+        let Some(port) = number(&proxies, "HTTPSPort")
             .and_then(|port| u16::try_from(port).ok())
             .filter(|port| *port != 0)
         else {
@@ -161,6 +147,43 @@ impl ProxySettings for NativeProxySettings {
         }
         answers
     }
+}
+
+fn number(proxies: &Proxies, key: &'static str) -> Option<i64> {
+    proxies
+        .find(CFString::from_static_string(key))
+        .and_then(|value| value.downcast::<CFNumber>())
+        .and_then(|number| number.to_i64())
+}
+
+fn text(proxies: &Proxies, key: &'static str) -> Option<String> {
+    proxies
+        .find(CFString::from_static_string(key))
+        .and_then(|value| value.downcast::<CFString>())
+        .map(|text| text.to_string())
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// The source of the script that the settings name. With automatic
+/// discovery on and no script set, the system itself names an address:
+/// the one that DHCP gives, else `http://wpad/wpad.dat`, whether a
+/// server is there or not. It reports discovery as on only with such an
+/// address: a script that the user set turns discovery off in what the
+/// system reports.
+fn script_source(proxies: &Proxies) -> Option<ScriptSource> {
+    if number(proxies, "ProxyAutoConfigEnable") != Some(1) {
+        return None;
+    }
+    if let Some(script) = text(proxies, "ProxyAutoConfigJavaScript") {
+        return Some(ScriptSource::Text(script));
+    }
+    let address = text(proxies, "ProxyAutoConfigURLString")?;
+    let discovered = number(proxies, "ProxyAutoDiscoveryEnable").is_some_and(|on| on != 0);
+    Some(if discovered {
+        ScriptSource::Discovered(address)
+    } else {
+        ScriptSource::Url(address)
+    })
 }
 
 /// Runs `script` for `https://<host>/` on this thread, and waits in a
@@ -350,6 +373,52 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    fn proxies(numbers: &[(&'static str, i64)], texts: &[(&'static str, &str)]) -> Proxies {
+        let numbers = numbers
+            .iter()
+            .map(|(key, value)| (*key, CFNumber::from(*value).as_CFType()));
+        let texts = texts
+            .iter()
+            .map(|(key, value)| (*key, CFString::new(value).as_CFType()));
+        let pairs: Vec<(CFString, CFType)> = numbers
+            .chain(texts)
+            .map(|(key, value)| (CFString::from_static_string(key), value))
+            .collect();
+        CFDictionary::from_CFType_pairs(&pairs)
+    }
+
+    #[test]
+    fn an_address_is_a_discovered_one_only_while_the_system_reports_discovery() {
+        const DISCOVERED: &str = "http://wpad/wpad.dat";
+        const SET: &str = "http://proxy.example/proxy.pac";
+        let script = ("ProxyAutoConfigEnable", 1);
+        assert_eq!(
+            script_source(&proxies(
+                &[script, ("ProxyAutoDiscoveryEnable", 1)],
+                &[("ProxyAutoConfigURLString", DISCOVERED)],
+            )),
+            Some(ScriptSource::Discovered(DISCOVERED.to_string()))
+        );
+        // A script that the user set, with discovery on next to it and
+        // with discovery never touched.
+        for discovery in [&[script, ("ProxyAutoDiscoveryEnable", 0)][..], &[script]] {
+            assert_eq!(
+                script_source(&proxies(discovery, &[("ProxyAutoConfigURLString", SET)])),
+                Some(ScriptSource::Url(SET.to_string()))
+            );
+        }
+        assert_eq!(
+            script_source(&proxies(
+                &[
+                    ("ProxyAutoConfigEnable", 0),
+                    ("ProxyAutoDiscoveryEnable", 1)
+                ],
+                &[("ProxyAutoConfigURLString", SET)],
+            )),
+            None
+        );
+    }
 
     /// A run loop that never answers, on a clock that moves by the time
     /// of each turn: the wait ends at the limit, with a failure.

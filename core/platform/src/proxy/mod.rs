@@ -7,14 +7,13 @@
 //!
 //! macOS reads the proxies of the current network (`macos.rs`): a proxy
 //! with a fixed address, or a proxy auto-configuration script, which
-//! the system runs for the caller. Linux has no one place for it: a
+//! the system runs for the caller. With automatic proxy discovery on
+//! (WPAD), macOS finds the address of the script itself and reports it
+//! as a discovered one. Linux has no one place for a proxy: a
 //! desktop keeps it in its own settings store, and a server in the
 //! environment of the service, which the HTTP transport reads on every
 //! OS. So the Linux implementation reports none. Windows (WinHTTP) is
 //! not a shipping surface yet and reports none as well.
-//!
-//! A network that has the device find its script (WPAD) is not
-//! followed: the address of the script comes from the settings only.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -69,8 +68,12 @@ pub struct ProxyScript {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptSource {
-    /// The address that the script is read from.
+    /// The address that the user or an administrator set.
     Url(String),
+    /// The address that automatic proxy discovery gave. The system can
+    /// name one on a network that has no script, so an address with
+    /// nothing behind it is a healthy state.
+    Discovered(String),
     /// The text of the script, held in the settings.
     Text(String),
 }
@@ -249,7 +252,9 @@ mod tests {
                     assert_ne!(proxy.port, 0, "{proxy:?}");
                 }
                 HttpsProxy::Script(script) => match &script.source {
-                    ScriptSource::Url(url) => assert!(!url.trim().is_empty()),
+                    ScriptSource::Url(url) | ScriptSource::Discovered(url) => {
+                        assert!(!url.trim().is_empty())
+                    }
                     ScriptSource::Text(text) => assert!(!text.trim().is_empty()),
                 },
             }
@@ -292,11 +297,13 @@ mod tests {
             ]))
         });
         exercise_contract(&settings, true);
-        settings.set(HttpsProxy::Script(ProxyScript {
-            source: ScriptSource::Url("http://wpad.example/proxy.pac".to_string()),
-            bypass: Vec::new(),
-        }));
-        exercise_contract(&settings, true);
+        for source in [ScriptSource::Url, ScriptSource::Discovered] {
+            settings.set(HttpsProxy::Script(ProxyScript {
+                source: source("http://wpad.example/proxy.pac".to_string()),
+                bypass: Vec::new(),
+            }));
+            exercise_contract(&settings, true);
+        }
     }
 
     /// The native settings of this host, whatever they say today.
