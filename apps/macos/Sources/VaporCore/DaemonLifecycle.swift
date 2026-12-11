@@ -234,12 +234,9 @@ public protocol LaunchAgentControlling {
   @discardableResult
   func installAndEnable() throws -> DaemonLifecycleActionResult
   /// Disable autolaunch and remove the service definition
-  /// (`vapor service uninstall [--keep-running]`). `stopDaemonNow`
-  /// only controls the explicit stop signal; on macOS the daemon exits
-  /// either way because launchd tears the job down when its service
-  /// definition is booted out.
+  /// (`vapor service uninstall`), which stops the daemon.
   @discardableResult
-  func disableAndUninstall(stopDaemonNow: Bool) throws -> DaemonLifecycleActionResult
+  func disableAndUninstall() throws -> DaemonLifecycleActionResult
   /// Stop the daemon (`vapor service stop`).
   func stopDaemon() throws
   /// The daemon job and the start-at-login setting, read with nothing
@@ -303,6 +300,9 @@ public enum LoginItemRegistrationOutcome: Equatable, Sendable {
 public protocol LoginItemControlling {
   @discardableResult
   func register() throws -> LoginItemRegistrationOutcome
+  /// What macOS does with the login item now, `nil` when it has none of
+  /// this app.
+  func currentOutcome() -> LoginItemRegistrationOutcome?
   func unregister() throws
   /// Opens System Settings at the Login Items pane so the user can
   /// approve a blocked registration. No-op where unsupported.
@@ -314,6 +314,8 @@ public struct NoopLoginItemController: LoginItemControlling {
 
   @discardableResult
   public func register() throws -> LoginItemRegistrationOutcome { .unavailable }
+
+  public func currentOutcome() -> LoginItemRegistrationOutcome? { nil }
 
   public func unregister() throws {}
 
@@ -327,9 +329,7 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
 
   public func installAndEnable() throws -> DaemonLifecycleActionResult { .unchanged }
 
-  public func disableAndUninstall(stopDaemonNow _: Bool) throws -> DaemonLifecycleActionResult {
-    .unchanged
-  }
+  public func disableAndUninstall() throws -> DaemonLifecycleActionResult { .unchanged }
 
   public func stopDaemon() throws {}
 
@@ -374,16 +374,10 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// serialized lifecycle operations, and the public accessor reads
   /// through the same queue.
   private var loginItemOutcome: LoginItemRegistrationOutcome = .unavailable
-  // Process-shared so that "one lifecycle operation at a time" holds even
-  // when the app swaps in a fresh manager on a config save: the health
-  // monitor keeps a reference to the original manager, so a per-instance
-  // queue would let a periodic health read run in the middle of a
-  // user-initiated install/uninstall/stop on a different queue, and
-  // show a state that exists only halfway through it.
-  private var stateQueue: DispatchQueue { Self.sharedStateQueue }
-  private static let sharedStateQueue = DispatchQueue(
-    label: "sh.arn.vapor.daemon-lifecycle.state"
-  )
+  /// One lifecycle operation at a time. A periodic read in the middle of
+  /// an install or an uninstall would show a state that exists only
+  /// halfway through it, so the app has one manager for all of them.
+  private let stateQueue = DispatchQueue(label: "sh.arn.vapor.daemon-lifecycle.state")
   private let logger: StructuredLogger
 
   public init(
@@ -425,15 +419,9 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   }
 
   @discardableResult
-  public func setAutoLaunchEnabled(
-    _ enabled: Bool,
-    stopDaemonNow: Bool = false
-  ) throws -> DaemonLifecycleActionResult {
+  public func setAutoLaunchEnabled(_ enabled: Bool) throws -> DaemonLifecycleActionResult {
     try stateQueue.sync {
-      logger.info(
-        "Updating auto-launch setting",
-        metadata: ["enabled": String(enabled), "stop_now": String(stopDaemonNow)]
-      )
+      logger.info("Updating auto-launch setting", metadata: ["enabled": String(enabled)])
 
       if enabled {
         let result = try launchAgentController.installAndEnable()
@@ -441,7 +429,7 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
         return result
       }
 
-      let result = try launchAgentController.disableAndUninstall(stopDaemonNow: stopDaemonNow)
+      let result = try launchAgentController.disableAndUninstall()
       unregisterLoginItemIfAvailable()
       logger.warning("Disabled auto-launch; crash-loop state was reset by the lifecycle core")
       return result
@@ -539,12 +527,22 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     logger.info("Sign-in stored", metadata: ["profile": profile])
   }
 
-  /// Last login-item registration outcome. Read after
-  /// `setAutoLaunchEnabled` / `bootstrapIfNeeded` so the UI can surface
-  /// a blocked registration instead of showing the toggle ON while the
-  /// app will not actually launch at login.
-  public func lastLoginItemRegistrationOutcome() -> LoginItemRegistrationOutcome {
-    stateQueue.sync { loginItemOutcome }
+  /// Whether macOS keeps the app from starting at login although the
+  /// setting is on. The user can block the login item and approve it in
+  /// System Settings at any time, and macOS tells the app neither.
+  public func loginItemIsBlocked() -> Bool {
+    stateQueue.sync {
+      // With the setting off the app has no item to look at.
+      if loginItemOutcome != .unavailable, let outcome = loginItemController?.currentOutcome() {
+        loginItemOutcome = outcome
+      }
+      switch loginItemOutcome {
+      case .requiresApproval, .failed:
+        return true
+      case .registered, .unavailable:
+        return false
+      }
+    }
   }
 
   /// Opens System Settings at the Login Items pane.

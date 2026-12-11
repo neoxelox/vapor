@@ -180,6 +180,9 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
 - **A crashed daemon comes back on its own**, with the app open or
   closed. Every install registers a small supervisor next to the
   daemon for it (`docs/operations/macos/launchagent-policy.md`).
+- **If the Vapor icon is missing from the menu bar after a restart of
+  the Mac, open Vapor one time.** Sync ran the whole time, and the icon
+  stays from then on.
 - **On a Linux server Vapor keeps running after you log out.** On a
   host with no desktop, the install of the background service turns
   lingering on for your account. `--linger off` leaves it alone.

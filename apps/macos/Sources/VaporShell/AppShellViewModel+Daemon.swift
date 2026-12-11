@@ -11,7 +11,7 @@ extension AppShellViewModel {
     logger.info("Scheduling non-blocking daemon lifecycle bootstrap")
 
     perform(.bootstrap) {
-      try Self.bootstrap($0)
+      try $0.bootstrapIfNeeded()
     } completion: { [weak self] outcome in
       guard let self else {
         return
@@ -19,8 +19,8 @@ extension AppShellViewModel {
       // Whatever became of the start, the app follows the daemon from
       // here: the read that ends this action is the first one.
       self.healthMonitor.start()
-      if case .success(let bootstrap) = outcome {
-        self.show(bootstrap)
+      if case .success(let result) = outcome {
+        self.show(result)
       }
     }
   }
@@ -29,10 +29,10 @@ extension AppShellViewModel {
   public func startSync() {
     logger.info("Requesting the start of the daemon")
     perform(.bootstrap) {
-      try Self.bootstrap($0)
+      try $0.bootstrapIfNeeded()
     } completion: { [weak self] outcome in
-      if case .success(let bootstrap) = outcome {
-        self?.show(bootstrap)
+      if case .success(let result) = outcome {
+        self?.show(result)
       }
     }
   }
@@ -43,18 +43,8 @@ extension AppShellViewModel {
     healthMonitor.refresh()
   }
 
-  /// What the start of the daemon gave: its result, and what macOS did
-  /// with the login item.
-  typealias Bootstrap = (DaemonLifecycleActionResult, LoginItemRegistrationOutcome)
-
-  nonisolated static func bootstrap(_ manager: DaemonLifecycleManager) throws -> Bootstrap {
-    let result = try manager.bootstrapIfNeeded()
-    return (result, manager.lastLoginItemRegistrationOutcome())
-  }
-
-  func show(_ bootstrap: Bootstrap) {
-    let (result, loginItemOutcome) = bootstrap
-    state.loginItemRequiresApproval = Self.loginItemNeedsAttention(loginItemOutcome)
+  /// What the start of the daemon gave.
+  func show(_ result: DaemonLifecycleActionResult) {
     logger.info(
       "Daemon lifecycle bootstrap completed",
       metadata: ["result": String(describing: result)]
@@ -83,9 +73,9 @@ extension AppShellViewModel {
     {
       state.autoLaunchEnabled = reading.service.autoLaunchEnabled
       clearFailure(of: .startAtLogin)
-      clearFailure(of: .stopNow)
     }
-    state.serviceIsStopped = reading.service.health == .stoppedExpected
+    state.loginItemRequiresApproval = reading.loginItemIsBlocked
+    state.serviceIsStopped = [.stoppedExpected, .notInstalled].contains(reading.service.health)
     state.showStates(of: reading, copy: localization)
     state.scanIsWaiting = status?.scanIsWaiting ?? false
     state.scanIsRunning = status?.scanIsRunning ?? false
@@ -100,6 +90,7 @@ extension AppShellViewModel {
     // status answer (daemon stopped or restarting) keeps what is known
     // instead of pretending nothing is waiting.
     guard let status else {
+      endStoredSignIns(isFollowedUp: reading.isFollowedUp)
       return
     }
     state.decisions = status.decisions

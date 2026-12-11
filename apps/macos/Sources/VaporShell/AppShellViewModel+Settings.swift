@@ -9,7 +9,6 @@ extension AppShellViewModel {
     }
     if save(.ignoreFiles, [VaporConstants.ConfigKeys.useGitignore], { $0.useGitignore = enabled }) {
       state.useGitignore = enabled
-      refreshDaemonLifecycleManagerForCurrentConfiguration()
     }
   }
 
@@ -21,7 +20,6 @@ extension AppShellViewModel {
       .ignoreFiles, [VaporConstants.ConfigKeys.useVaporignore], { $0.useVaporignore = enabled })
     {
       state.useVaporignore = enabled
-      refreshDaemonLifecycleManagerForCurrentConfiguration()
     }
   }
 
@@ -52,14 +50,9 @@ extension AppShellViewModel {
       return
     }
 
-    if save(
-      .ignoreRules, changedKeys,
-      {
-        $0.preIgnoreRules = preIgnoreRules
-        $0.postIgnoreRules = postIgnoreRules
-      })
-    {
-      refreshDaemonLifecycleManagerForCurrentConfiguration()
+    _ = save(.ignoreRules, changedKeys) {
+      $0.preIgnoreRules = preIgnoreRules
+      $0.postIgnoreRules = postIgnoreRules
     }
   }
 
@@ -100,14 +93,6 @@ extension AppShellViewModel {
     localization = localizationStore.resolve(languageCode: configuration.language)
     state.language = configuration.language
     state.effectiveLanguageCode = localization.effectiveLanguageCode
-  }
-
-  private func refreshDaemonLifecycleManagerForCurrentConfiguration() {
-    daemonLifecycleManager = lifecycleManagerFactory(configuration)
-    // `state.autoLaunchEnabled` is deliberately not re-read here: the
-    // manager-backed read spawns a CLI subprocess (main-thread jank)
-    // and sync/filter config changes cannot affect autolaunch.
-    refreshLifecycleCoordinator()
   }
 
   /// After a save, the banner reflects the file as it is now: a value the

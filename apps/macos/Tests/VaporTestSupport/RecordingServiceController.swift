@@ -29,7 +29,6 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 
   public var bootstrapResult: DaemonLifecycleActionResult = .started
   public var restartResult: DaemonLifecycleActionResult = .started
-  public var uninstallResult: DaemonLifecycleActionResult = .unchanged
   /// Whether a sign-in waits for its browser, or ends at once.
   public var signInsWait = false
   private var browsers: [String: [DispatchSemaphore]] = [:]
@@ -129,10 +128,10 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return .started
   }
 
-  public func disableAndUninstall(stopDaemonNow: Bool) throws -> DaemonLifecycleActionResult {
-    try record(stopDaemonNow ? "uninstall(stop-now)" : "uninstall(keep-running)")
+  public func disableAndUninstall() throws -> DaemonLifecycleActionResult {
+    try record("uninstall")
     autoLaunchEnabled = false
-    return uninstallResult
+    return .stopped
   }
 
   public func stopDaemon() throws {

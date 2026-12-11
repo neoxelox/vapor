@@ -38,10 +38,10 @@ struct OverviewView: View {
       ProfilesSection(viewModel: viewModel)
 
       Section {
-        Toggle(viewModel.localized("settings_start_at_login"), isOn: autoLaunchBinding)
-          .accessibilityIdentifier(AccessibilityID.Overview.autoLaunch)
-        ActionFailureNotice(viewModel: viewModel, actions: [.startAtLogin, .bootstrap])
-        LoginItemApprovalNotice(viewModel: viewModel)
+        VStack(alignment: .leading, spacing: 4) {
+          StartAtLoginSettings(
+            viewModel: viewModel, identifier: AccessibilityID.Overview.autoLaunch)
+        }
       } footer: {
         Text(viewModel.localized("runtime_directory_format", viewModel.state.vaporDirectoryPath))
           .font(.caption)
@@ -51,12 +51,5 @@ struct OverviewView: View {
     }
     .formStyle(.grouped)
     .frame(minWidth: 460, minHeight: 320)
-  }
-
-  private var autoLaunchBinding: Binding<Bool> {
-    Binding(
-      get: { viewModel.state.autoLaunchEnabled },
-      set: { _ in viewModel.toggleAutoLaunch() }
-    )
   }
 }

@@ -198,7 +198,7 @@ when a read shows that what failed has happened after all:
 |---|---|
 | the start of the daemon with the app | a daemon answers |
 | Restart sync | a daemon answers again after a read with no answer |
-| Start Vapor at login, Disable auto-launch and stop now | the setting changed |
+| Start Vapor at login | the setting changed |
 | Acknowledge and resume | the pause is over |
 | Sync now | a scan runs |
 | Pause sync, Resume sync | the profile is paused, or is not paused any more |

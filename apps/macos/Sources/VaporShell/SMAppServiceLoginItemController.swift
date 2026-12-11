@@ -25,16 +25,21 @@ import VaporCore
         }
         throw error
       }
+      // register() returned without error but the service is not
+      // enabled: report it rather than pretending the app will
+      // launch at login.
+      return currentOutcome()
+        ?? .failed("login item status \(service.status.rawValue) after registration")
+    }
+
+    func currentOutcome() -> LoginItemRegistrationOutcome? {
       switch service.status {
       case .enabled:
         return .registered
       case .requiresApproval:
         return .requiresApproval
       default:
-        // register() returned without error but the service is not
-        // enabled: report it rather than pretending the app will
-        // launch at login.
-        return .failed("login item status \(service.status.rawValue) after registration")
+        return nil
       }
     }
 

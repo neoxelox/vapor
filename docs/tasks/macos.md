@@ -92,15 +92,6 @@ colour while something waits for the user.
       read which app macOS says is in front. The second press did not
       ask for the front at all. That was a fault of its own, and it is
       fixed.
-- [ ] M3-19 "Start Vapor at login" set to off stops sync at once. On
-      macOS the removal of a launchd job ends its process, so the
-      toggle stops the daemon while the app stays open, and
-      `vapor service uninstall --keep-running` cannot keep it up (its
-      own test says so). The button "Disable auto-launch and stop now"
-      in Settings then does nothing more than the toggle. Decide what
-      "off" means for the daemon that runs now: keep it running until
-      the next logout, or say on the toggle that sync stops, and
-      remove the second control.
 
 Exit gate:
 
@@ -177,15 +168,6 @@ Exit gate:
       privacy answers. A fresh guest of Tier VM
       (`docs/development/vm-verification.md`) is the Mac to check it
       on, and the scenario that proves the removal belongs there.
-- [ ] M5-6 A restart of the Mac within a few seconds of the first
-      start loses the login item. macOS writes a new login item to
-      disk a few seconds after the app registers it. After a restart
-      inside that window the daemon and the supervisor run, the app
-      does not start, and no menu bar item shows until the user opens
-      the app, which registers the item again. Decide whether that is
-      acceptable, or whether a job that already runs at login should
-      start the app. Found by Tier VM: its start-at-login scenario
-      waits until macOS saved the item.
 - [ ] M5-7 Three notifications at the first start, and how macOS lists
       Vapor's background items. The first start gives "Login Item
       Added" for the app, and one "App Background Activity" each for
@@ -317,3 +299,13 @@ is not counted as open work (`README.md`).
       while the other place is free. The two prepared guests are the
       same, and a guest could take the place that is free. That
       changes what `--second` means, so the owner decides.
+- [ ] M5-6 A job that opens the app one time when macOS lost the login
+      item. macOS writes a new login item to disk a few seconds after
+      the app registers it, so a restart of the Mac inside that window
+      loses the item. The daemon and the supervisor run, the app does
+      not start, and no menu bar item shows until the user opens the
+      app, which registers the item again. `docs/product/install.md`
+      says so. The fix would be in a job that already runs at login.
+      First a Tier VM guest must show that a job can read from macOS
+      that the item is lost, because a user who removed the item wants
+      no such start.

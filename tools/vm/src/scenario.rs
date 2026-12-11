@@ -585,6 +585,7 @@ pub const MENU_BAR_ITEM: &str = "subrole=AXMenuExtra";
 /// The items of that menu.
 pub const MENU_STATUS: &str = "id=menu.status";
 pub const MENU_STATE_ACTION: &str = "id=menu.state-action";
+pub const MENU_NOTICE: &str = "id=menu.notice";
 pub const MENU_PAUSE: &str = "id=menu.pause";
 pub const MENU_RESUME: &str = "id=menu.resume";
 pub const MENU_SYNC_NOW: &str = "id=menu.sync-now";
@@ -610,6 +611,8 @@ pub const DIAGNOSTICS_RESTART: &str = "id=diagnostics.restart";
 pub const NOTICE_RESTART_REQUIRED: &str = "id=notice.restart-required";
 pub const NOTICE_DECISIONS: &str = "id=notice.decisions";
 pub const NOTICE_SIGN_IN_BUTTON: &str = "id=notice.sign-in-button";
+/// What start at login off means for sync, under the switch.
+pub const NOTICE_START_AT_LOGIN_OFF: &str = "id=notice.start-at-login-off";
 /// Why the last action did not work, next to its control.
 pub const NOTICE_ACTION_FAILURE: &str = "id=notice.action-failure";
 pub const SETTINGS_USE_GITIGNORE: &str = "id=settings.use-gitignore";

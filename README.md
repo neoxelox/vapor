@@ -131,7 +131,7 @@ In flight and coming next:
 | `vapor auth logout` | `--profile <id>` | Removes a profile's stored sign-in. With no profile yet, it removes the sign-in that `vapor init` kept. |
 | `vapor auth status` | `--profile <id>`, `--json` | Shows which profiles are signed in. |
 | `vapor service install` | `--linger <on\|off>` (Linux), `--json` | Starts Vapor at login and starts it now, with the supervisor that restarts a crashed daemon. On a Linux host with no desktop it turns lingering on, so Vapor keeps running after you log out; `--linger off` leaves that alone. |
-| `vapor service uninstall` | `--keep-running`, `--json` | Stops starting Vapor at login, and stops it unless `--keep-running`. |
+| `vapor service uninstall` | `--json` | Stops Vapor now, and stops starting it at login. |
 | `vapor service start`, `stop`, `restart` | `--json` | Starts, stops, or restarts the daemon. A restart applies the settings that need one. |
 | `vapor service status` | `--json` | Says whether the service is installed and running, whether the daemon answers, whether it agrees with `autoLaunch`, or that it is paused after repeated crashes. Changes nothing. |
 | `vapor service bootstrap` | `--json` | Installs and starts the service when `autoLaunch` is on. The app runs it at startup. |

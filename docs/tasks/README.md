@@ -113,8 +113,8 @@ Status: pending and unblocked.
 
 - `macos.md` M3-3 … M3-21: the diagnostics panel, the per-item "why
   stuck" view, the decisions pane (conflicts and the options of a sync
-  root included), the trash pane, notifications, the ignored-paths view,
-  and what "off" means for Start Vapor at login.
+  root included), the trash pane, notifications, and the ignored-paths
+  view.
 - `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
   disable, and delete flows; profile-scoped settings (including the
   per-profile `syncMode` selector and its one-way question); safe

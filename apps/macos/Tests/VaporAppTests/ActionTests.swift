@@ -72,8 +72,7 @@ func theDaemonIsReadAfterEveryAction() async throws {
     ("resume(all)", "paused", { $0.resumeSync() }),
     ("resume(default)", "paused", { $0.resumeSync(profile: "default") }),
     ("restart", "running", { $0.restartDaemon() }),
-    ("uninstall(keep-running)", "running", { $0.toggleAutoLaunch() }),
-    ("uninstall(stop-now)", "running", { $0.disableAutoLaunchAndStopNow() }),
+    ("uninstall", "running", { $0.toggleAutoLaunch() }),
   ]
   for action in actions {
     for failure in [nil, RecordingServiceController.Failure()] {
@@ -105,6 +104,8 @@ func theBackgroundServiceOffAndOnShowsEachStateAtOnce() async throws {
   await app.settle()
   #expect(app.viewModel.state.syncState == .stopped)
   #expect(!app.viewModel.state.autoLaunchEnabled)
+  #expect(
+    app.viewModel.statusReason == "Sync does not run while Start Vapor at login is off.")
 
   app.controller.healths = [.running]
   app.viewModel.toggleAutoLaunch()
@@ -155,7 +156,7 @@ func aReadThatBeganBeforeAnActionEndedChangesNothing() async throws {
 func aRefusedToggleGoesBackAndSaysWhy() async throws {
   let app = try AppFixture()
   let reason = "the service on this device belongs to the install at /tmp/other"
-  app.controller.failures["uninstall(keep-running)"] = VaporCLIServiceError.commandFailed(
+  app.controller.failures["uninstall"] = VaporCLIServiceError.commandFailed(
     arguments: [], exitCode: 1, standardError: "vapor: \(reason)\n")
 
   app.viewModel.toggleAutoLaunch()
@@ -199,12 +200,10 @@ func aFailureGoesWhenTheDaemonShowsWhatTheActionWasFor() throws {
 
   // The setting is the one that the user asked for, from a terminal or
   // from a command that ended late.
-  for action in [ShellAction.startAtLogin, .stopNow] {
-    fail(action)
-    #expect(read(.sample()) == action)
-    #expect(read(nil, .notInstalled, autoLaunch: false) == nil)
-    #expect(read(.sample()) == nil)
-  }
+  fail(.startAtLogin)
+  #expect(read(.sample()) == .startAtLogin)
+  #expect(read(nil, .notInstalled, autoLaunch: false) == nil)
+  #expect(read(.sample()) == nil)
 
   fail(.acknowledgeCrashLoop)
   #expect(read(nil, .crashLoopPaused) == .acknowledgeCrashLoop)

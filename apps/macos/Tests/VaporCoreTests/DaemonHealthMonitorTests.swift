@@ -21,6 +21,28 @@ func aReadReportsTheServiceAndTheDaemon() {
 }
 
 @Test
+func aReadSaysThatMacOSBlocksTheLoginItemOnlyWithTheSettingOn() throws {
+  let reads = MonitorFixture()
+  reads.loginItem.registrationOutcome = .requiresApproval
+  try reads.manager.setAutoLaunchEnabled(true)
+
+  // Each change is one that the app did not make: in System Settings,
+  // and in a terminal.
+  for (outcome, setting, isBlocked) in [
+    (LoginItemRegistrationOutcome.requiresApproval, true, true),
+    (.registered, true, false),
+    (.requiresApproval, true, true),
+    (.requiresApproval, false, false),
+  ] {
+    reads.loginItem.registrationOutcome = outcome
+    reads.controller.autoLaunchEnabled = setting
+    reads.monitor.readNow()
+    reads.drain()
+    #expect(reads.readings.last?.loginItemIsBlocked == isBlocked, "\(outcome), \(setting)")
+  }
+}
+
+@Test
 func aDaemonThatDoesNotRunIsNotAskedForItsStatus() {
   let reads = MonitorFixture()
 
@@ -305,6 +327,7 @@ private func reading(
 /// queue of the monitor guards everything in it.
 private final class MonitorFixture: @unchecked Sendable {
   let controller = RecordingServiceController()
+  let loginItem = RecordingLoginItemController()
   let queue = DispatchQueue(label: "test.daemon-health")
   var now: TimeInterval = 0
   private(set) var delays: [TimeInterval] = []
@@ -316,8 +339,10 @@ private final class MonitorFixture: @unchecked Sendable {
   private(set) var failures = 0
   private var waiting: [(due: TimeInterval, read: @Sendable () -> Void)] = []
 
+  private(set) lazy var manager = DaemonLifecycleManager(
+    launchAgentController: controller, loginItemController: loginItem)
   private(set) lazy var monitor = DaemonHealthMonitor(
-    manager: DaemonLifecycleManager(launchAgentController: controller),
+    manager: manager,
     interval: 3_600,
     queue: queue,
     clock: { [unowned self] in now },

@@ -39,22 +39,11 @@ func installAndRestartAndStopComposeExpectedArguments() throws {
 }
 
 @Test
-func disableWithoutStopAppendsKeepRunningFlag() throws {
-  let runner = ScriptedCLIRunner(standardOutput: #"{"result":"unchanged"}"#)
-  let controller = VaporCLIServiceController(runner: runner)
-
-  let result = try controller.disableAndUninstall(stopDaemonNow: false)
-
-  #expect(result == .unchanged)
-  #expect(runner.invocations == [["service", "uninstall", "--json", "--keep-running"]])
-}
-
-@Test
-func disableWithStopOmitsKeepRunningFlag() throws {
+func turningTheSettingOffRemovesTheServiceAndStopsTheDaemon() throws {
   let runner = ScriptedCLIRunner(standardOutput: #"{"result":"stopped"}"#)
   let controller = VaporCLIServiceController(runner: runner)
 
-  let result = try controller.disableAndUninstall(stopDaemonNow: true)
+  let result = try controller.disableAndUninstall()
 
   #expect(result == .stopped)
   #expect(runner.invocations == [["service", "uninstall", "--json"]])

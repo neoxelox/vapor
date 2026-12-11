@@ -100,7 +100,7 @@ func startupPreservesUserSelectedLanguageCodeEvenWhenCatalogFallsBackToEnglish()
 
 @MainActor
 @Test
-func saveIgnoreRuleSettingsPersistsConfigurationAndRefreshesLifecycleFactory() throws {
+func saveIgnoreRuleSettingsPersistsConfiguration() throws {
   let fileManager = FileManager.default
   let rootURL = makeTemporaryRoot(fileManager: fileManager)
   defer { try? fileManager.removeItem(at: rootURL) }
@@ -114,15 +114,10 @@ func saveIgnoreRuleSettingsPersistsConfigurationAndRefreshesLifecycleFactory() t
     postIgnoreRules: []
   )
 
-  var refreshedConfigurations: [VaporConfiguration] = []
   let viewModel = AppShellViewModel(
     daemonLifecycleManager: .placeholder(),
     configurationStore: configurationStore,
-    configuration: configuration,
-    lifecycleManagerFactory: { configuration in
-      refreshedConfigurations.append(configuration)
-      return .placeholder()
-    }
+    configuration: configuration
   )
 
   viewModel.updatePreIgnoreRulesDraft("tmp/\r\n!.keep\r\n")
@@ -136,14 +131,11 @@ func saveIgnoreRuleSettingsPersistsConfigurationAndRefreshesLifecycleFactory() t
   #expect(viewModel.state.preIgnoreRules == "tmp/\n!.keep")
   #expect(viewModel.state.postIgnoreRules == "build/")
   #expect(!viewModel.hasPendingIgnoreRuleChanges)
-  #expect(refreshedConfigurations.count == 1)
-  #expect(refreshedConfigurations[0].preIgnoreRules == ["tmp/", "!.keep"])
-  #expect(refreshedConfigurations[0].postIgnoreRules == ["build/"])
 }
 
 @MainActor
 @Test
-func useGitignoreTogglePersistsConfigurationAndRefreshesLifecycleFactory() throws {
+func useGitignoreTogglePersistsConfiguration() throws {
   let fileManager = FileManager.default
   let rootURL = makeTemporaryRoot(fileManager: fileManager)
   defer { try? fileManager.removeItem(at: rootURL) }
@@ -152,15 +144,10 @@ func useGitignoreTogglePersistsConfigurationAndRefreshesLifecycleFactory() throw
     fileManager: fileManager,
     environment: ["VAPOR_DIR": rootURL.path]
   )
-  var refreshedConfigurations: [VaporConfiguration] = []
   let viewModel = AppShellViewModel(
     daemonLifecycleManager: .placeholder(),
     configurationStore: configurationStore,
-    configuration: VaporConfiguration(useGitignore: true),
-    lifecycleManagerFactory: { configuration in
-      refreshedConfigurations.append(configuration)
-      return .placeholder()
-    }
+    configuration: VaporConfiguration(useGitignore: true)
   )
 
   viewModel.setUseGitignore(false)
@@ -168,13 +155,11 @@ func useGitignoreTogglePersistsConfigurationAndRefreshesLifecycleFactory() throw
   let persisted = configurationStore.load()
   #expect(persisted.useGitignore == false)
   #expect(viewModel.state.useGitignore == false)
-  #expect(refreshedConfigurations.count == 1)
-  #expect(refreshedConfigurations[0].useGitignore == false)
 }
 
 @MainActor
 @Test
-func useVaporignoreTogglePersistsConfigurationAndRefreshesLifecycleFactory() throws {
+func useVaporignoreTogglePersistsConfiguration() throws {
   let fileManager = FileManager.default
   let rootURL = makeTemporaryRoot(fileManager: fileManager)
   defer { try? fileManager.removeItem(at: rootURL) }
@@ -183,15 +168,10 @@ func useVaporignoreTogglePersistsConfigurationAndRefreshesLifecycleFactory() thr
     fileManager: fileManager,
     environment: ["VAPOR_DIR": rootURL.path]
   )
-  var refreshedConfigurations: [VaporConfiguration] = []
   let viewModel = AppShellViewModel(
     daemonLifecycleManager: .placeholder(),
     configurationStore: configurationStore,
-    configuration: VaporConfiguration(useVaporignore: true),
-    lifecycleManagerFactory: { configuration in
-      refreshedConfigurations.append(configuration)
-      return .placeholder()
-    }
+    configuration: VaporConfiguration(useVaporignore: true)
   )
 
   viewModel.setUseVaporignore(false)
@@ -199,8 +179,6 @@ func useVaporignoreTogglePersistsConfigurationAndRefreshesLifecycleFactory() thr
   let persisted = configurationStore.load()
   #expect(persisted.useVaporignore == false)
   #expect(viewModel.state.useVaporignore == false)
-  #expect(refreshedConfigurations.count == 1)
-  #expect(refreshedConfigurations[0].useVaporignore == false)
 }
 
 @MainActor

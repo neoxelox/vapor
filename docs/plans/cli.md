@@ -58,7 +58,7 @@ vapor auth logout [--profile <id>]
 vapor auth status [--profile <id>] [--json]  # signed-in / signed-out / not-needed, never the token
 vapor service bootstrap                 # install+start only when autolaunch is enabled
 vapor service install                   # native ServiceInstaller, with the supervisor (--linger on|off on Linux)
-vapor service uninstall [--keep-running]
+vapor service uninstall                 # stops the daemon and removes the service
 vapor service start|stop|restart|status
 vapor service check [--loop]            # one crash-loop supervision tick; the supervisor job runs the loop
 vapor service acknowledge               # clear a crash-loop pause

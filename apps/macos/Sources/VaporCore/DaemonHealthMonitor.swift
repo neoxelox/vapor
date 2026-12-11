@@ -11,6 +11,8 @@ public struct DaemonReading: Equatable, Sendable {
   /// The questions that wait for the user, `nil` when the status counts
   /// some and the list could not be read.
   public var questions: OpenQuestionList?
+  /// The app is set to start at login, and macOS does not let it.
+  public var loginItemIsBlocked: Bool
   /// Another read follows within seconds, because the daemon was
   /// between two states in this one.
   public var isFollowedUp: Bool
@@ -20,12 +22,14 @@ public struct DaemonReading: Equatable, Sendable {
     status: DaemonStatusSnapshot?,
     profiles: [SyncProfile]? = nil,
     questions: OpenQuestionList? = OpenQuestionList(),
+    loginItemIsBlocked: Bool = false,
     isFollowedUp: Bool = false
   ) {
     self.service = service
     self.status = status
     self.profiles = profiles
     self.questions = questions
+    self.loginItemIsBlocked = loginItemIsBlocked
     self.isFollowedUp = isFollowedUp
   }
 
@@ -280,7 +284,10 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
       let service = try manager.serviceStatus()
       let answer = service.health == .running ? Result { try manager.daemonStatus() } : nil
       var reading = DaemonReading(
-        service: service, status: try? answer?.get(), profiles: readProfiles())
+        service: service, status: try? answer?.get(), profiles: readProfiles(),
+        // A terminal can turn the setting off, and the item of the app
+        // stays until its next start.
+        loginItemIsBlocked: service.autoLaunchEnabled && manager.loginItemIsBlocked())
       if let status = reading.status {
         reading.questions = questions(for: status)
       }

@@ -113,6 +113,18 @@ public enum StateAction: Equatable, Sendable {
   case signIn
   case acknowledgeCrashLoop
   case start
+  /// Nothing starts sync while the setting is off, so what starts it is
+  /// the setting.
+  case turnOnStartAtLogin
+}
+
+/// What waits for the user while sync goes on, so the state does not
+/// speak of it.
+public enum MenuNotice: Equatable, Sendable {
+  /// A changed setting that only a restart applies, in the words of the
+  /// daemon.
+  case restartRequired(String)
+  case loginItemBlocked
 }
 
 public struct AppShellState: Equatable, Codable, Sendable {
@@ -147,8 +159,8 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// A daemon answered the last read, so a control that talks to it has
   /// someone to talk to.
   public var daemonIsReachable: Bool
-  /// The daemon was stopped, and its service is registered: a start
-  /// brings it back.
+  /// No daemon runs because it was stopped or has no service: a start
+  /// of sync brings it back.
   public var serviceIsStopped: Bool
   /// The daemon's notice that a restart-required setting changed.
   public var restartRequired: String?
@@ -283,6 +295,13 @@ public struct AppShellState: Equatable, Codable, Sendable {
     Set(profiles.map(\.syncState)).count > 1
   }
 
+  /// The profile to name with the state of the install. `nil` while that
+  /// state is of every profile, or of none, as an entry of `vapor.json`
+  /// that the daemon skips.
+  public var profileOfTheState: ProfileState? {
+    worstProfile.flatMap { profilesDiffer && $0.syncState == syncState ? $0 : nil }
+  }
+
   /// How many files the state of the install is about, while that state
   /// is that some cannot sync.
   public var blockedFiles: UInt64 {
@@ -313,11 +332,24 @@ public struct AppShellState: Equatable, Codable, Sendable {
       return signInRequired.contains { $0.profileId == worstProfile?.id }
         ? .signIn : .showQuestion
     case .stopped:
-      return serviceIsStopped && autoLaunchEnabled ? .start : nil
+      guard serviceIsStopped else {
+        return nil
+      }
+      return autoLaunchEnabled ? .start : .turnOnStartAtLogin
     case .error, .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle,
       .notSetUp, .turnedOff:
       return nil
     }
+  }
+
+  /// The restart comes first: until it, the daemon works with the old
+  /// setting. A daemon that the user started by hand with the setting
+  /// off is not the app's to restart, and the window says what it needs.
+  public var menuNotice: MenuNotice? {
+    if let restartRequired, canRestart {
+      return .restartRequired(restartRequired)
+    }
+    return loginItemRequiresApproval ? .loginItemBlocked : nil
   }
 
   /// True while Vapor is waiting on something only the user can do:
@@ -331,11 +363,12 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// other failure is the answer to a click. The menu bar mark turns
   /// the brand colour while this holds.
   public var needsUserAction: Bool {
-    !signInRequired.isEmpty
-      || decisions > 0
+    // With no daemon, what it last asked for is old, and an answer does
+    // nothing. The next daemon asks again.
+    let daemonAsks = !signInRequired.isEmpty || decisions > 0
+    return (daemonAsks && syncState != .stopped)
       || crashLoopPaused
-      || loginItemRequiresApproval
-      || restartRequired != nil
+      || menuNotice != nil
       || hasConfigurationIssue
       || syncState.needsUser
       || actionFailure?.action == .bootstrap

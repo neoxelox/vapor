@@ -214,6 +214,43 @@ func anInstallWithNoProfileToSyncSaysWhy() {
       == .init(.checking, "profile `home` starts again with its new settings"))
 }
 
+/// What `vapor status --json` gives for two entries with one id: the
+/// first one runs, and the second one has no row.
+@Test
+func anEntryThatTheDaemonSkipsIsAnErrorOfTheInstall() {
+  let reason = "two profiles have the id `work`; the second one is skipped"
+  let work = ProfileStatusSnapshot.sample(id: "work", runReason: "watching /v")
+  let home = ProfileStatusSnapshot.sample(id: "home", runState: "paused")
+  var state = AppShellState.initial
+  state.showStates(
+    of: reading(.running, .sample(runState: "error", runReason: reason, profiles: [work, home])),
+    copy: shippedCatalog)
+  #expect(State(state.syncState, state.syncDetail) == .init(.error, reason))
+  #expect(state.profiles.map(\.syncState) == [.idle, .paused])
+  #expect(state.profileOfTheState == nil, "no profile did this")
+
+  // A row in error explains the install by itself.
+  let missing = OpenQuestion(
+    profileId: "docs", kind: "root-missing", scope: "profile", text: "Again?")
+  let docs = ProfileStatusSnapshot.sample(id: "docs", runState: "error", decisions: 1)
+  state.showStates(
+    of: DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample(runState: "error", runReason: reason, profiles: [work, docs]),
+      questions: OpenQuestionList(questions: [missing])),
+    copy: shippedCatalog)
+  #expect(State(state.syncState, state.syncDetail) == .init(.folderNotFound, "Again?"))
+  #expect(state.profileOfTheState?.id == "docs")
+
+  // So does a profile that runs with changes that failed.
+  let photos = ProfileStatusSnapshot.sample(id: "photos", failed: 2)
+  state.showStates(
+    of: reading(.running, .sample(runState: "error", runReason: reason, profiles: [work, photos])),
+    copy: shippedCatalog)
+  #expect(state.profileOfTheState?.id == "photos")
+  #expect(state.syncDetail == state.profiles[1].reason)
+}
+
 @Test
 func aDaemonWithNoAnswerIsCheckedOnlyWhileAnotherReadFollows() {
   for health in [ServiceHealthOutcome.running, .restartDeferred(0)] {

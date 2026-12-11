@@ -550,6 +550,8 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V55 `menu-settings` | shared | Settings in the menu opens the Settings window in front of the other apps, with no main window, and a second click opens no second one. |
 | V56 `menu-two-profiles` | shared | With two profiles in different states the menu names the one that is worse off, and a click on the state opens the window at it. With both in one state the menu names none. |
 | V57 `menu-failed-click` | shared | A click on Pause sync that the daemon does not answer shows why under that item, in a row that has room for it, and the item stays on for another try. |
+| V98 `menu-start-at-login-off` | shared | Start Vapor at login off ends the daemon. The menu says Stopped and why, and a new start of the app starts no sync. The Overview and Settings say under the switch what off does. The one action of the menu turns the setting on and starts sync again. |
+| V99 `menu-restart-needed` | shared | A setting that needs a restart shows in the menu under Idle with the daemon's reason, and a click on it restarts the daemon and ends it. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
 | V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Overview names its folder and says why. |
 | V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Overview says so while it waits, and the file syncs once its writes stop. |

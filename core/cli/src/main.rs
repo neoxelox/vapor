@@ -593,10 +593,6 @@ enum ServiceAction {
     },
     /// Turn auto-launch off, remove the service, and stop the daemon.
     Uninstall {
-        /// Leave the daemon running. On macOS launchd stops it anyway
-        /// when the service is removed.
-        #[arg(long)]
-        keep_running: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -944,7 +940,6 @@ impl init_cmd::InitHost for NativeInitHost {
             let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
             let outcome = service_cmd::set_auto_launch(
                 true,
-                false,
                 service_cmd::AutoLaunchDoor::Key,
                 &service,
                 running_daemon_build().as_deref(),
@@ -970,7 +965,6 @@ impl init_cmd::InitHost for NativeInitHost {
             let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
             let outcome = service_cmd::set_auto_launch(
                 false,
-                true,
                 service_cmd::AutoLaunchDoor::Key,
                 &service,
                 None,
@@ -1819,7 +1813,6 @@ enum ServiceRequest {
     /// `install` and `uninstall`: doors that set `autoLaunch`.
     AutoLaunch {
         wanted: bool,
-        stop_now: bool,
     },
 }
 
@@ -1850,21 +1843,9 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             {
                 linger_choice = linger.map(Switch::is_on);
             }
-            (
-                ServiceRequest::AutoLaunch {
-                    wanted: true,
-                    stop_now: false,
-                },
-                json,
-            )
+            (ServiceRequest::AutoLaunch { wanted: true }, json)
         }
-        ServiceAction::Uninstall { json, keep_running } => (
-            ServiceRequest::AutoLaunch {
-                wanted: false,
-                stop_now: !keep_running,
-            },
-            json,
-        ),
+        ServiceAction::Uninstall { json } => (ServiceRequest::AutoLaunch { wanted: false }, json),
         ServiceAction::Start { json } => (ServiceRequest::Command(ServiceCommand::Start), json),
         ServiceAction::Stop { json } => (ServiceRequest::Command(ServiceCommand::Stop), json),
         ServiceAction::Restart { json } => (ServiceRequest::Command(ServiceCommand::Restart), json),
@@ -1947,11 +1928,10 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
         }
         let now = Instant::now();
         let outcome = match request {
-            ServiceRequest::AutoLaunch { wanted, stop_now } => {
+            ServiceRequest::AutoLaunch { wanted } => {
                 let running_build = if wanted { running_daemon_build() } else { None };
                 let result = service_cmd::set_auto_launch(
                     wanted,
-                    stop_now,
                     service_cmd::AutoLaunchDoor::Service,
                     &service,
                     running_build.as_deref(),
@@ -2073,7 +2053,6 @@ fn set_auto_launch_key(path: &std::path::Path, value: &str) -> Result<ExitCode, 
         let running_build = if wanted { running_daemon_build() } else { None };
         let outcome = service_cmd::set_auto_launch(
             wanted,
-            true,
             service_cmd::AutoLaunchDoor::Key,
             &service,
             running_build.as_deref(),

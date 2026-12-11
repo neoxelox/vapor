@@ -132,15 +132,15 @@ func eachStateHasTheOneActionThatItNeeds() {
     } == .showQuestion, "the action is about the profile that the state is about")
   #expect(action(.needsYou) { $0.crashLoopPaused = true } == .acknowledgeCrashLoop)
 
-  // A start needs a service to start. With start at login off there is
-  // none, and the setting is what brings it back.
+  // Nothing starts sync while start at login is off, so the setting is
+  // what brings it back.
   #expect(action(.stopped) == nil)
   #expect(action(.stopped) { $0.serviceIsStopped = true } == .start)
   #expect(
     action(.stopped) {
       $0.serviceIsStopped = true
       $0.autoLaunchEnabled = false
-    } == nil)
+    } == .turnOnStartAtLogin)
 
   for syncState in SyncSurfaceState.allCases
   where ![.folderNotFound, .needsYou, .stopped].contains(syncState) {

@@ -50,11 +50,10 @@ surface produced by `core/platform/service::macos`.
   the definition cannot diverge between surfaces.
 - Uninstall semantics: removing the agent (`vapor service uninstall`,
   `vapor config set autoLaunch false`, the app's autolaunch-off toggle)
-  boots the job out of launchd, and
-  launchd terminates the running daemon as part of bootout. That is how
-  launchd works; `--keep-running` therefore only suppresses the
-  *explicit* stop signal and is meaningful on service managers that
-  keep a disabled unit running (e.g. systemd on Linux).
+  boots the job out of launchd, and launchd terminates the running
+  daemon as part of bootout. So off stops sync now, and no option keeps
+  that daemon up. A daemon that a person started with `vapor run` is no
+  job, and it keeps running.
 - Install is idempotent: when the plist on disk is the one the
   installer would write and the job is loaded, install changes
   nothing, so a running daemon is not restarted by a second install.
@@ -102,11 +101,11 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
    service stop`), `launchd` and the supervisor do nothing, and the
    daemon stays stopped until the next user trigger (app launch, login,
    Start sync in the menubar, Restart sync on the Diagnostics page).
-   The last two exist only while the job is registered: with auto-launch
-   off there is no job, `vapor service restart` answers
-   `not-installed`, the menu has no Start sync, and the app disables
-   Restart sync with a hint that Start Vapor at login is what runs sync
-   in the background.
+   With auto-launch off there is no job and nothing starts sync:
+   `vapor service restart` answers `not-installed`, the menu offers to
+   turn Start Vapor at login on in place of Start sync, and the app
+   disables Restart sync with a hint that Start Vapor at login is what
+   runs sync in the background.
 2. On any other exit (panic, SIGSEGV, SIGKILL from external signal, OOM,
    an error that ends the daemon), the lifecycle owner registers the
    crash with the shared
