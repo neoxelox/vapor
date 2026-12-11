@@ -13934,26 +13934,25 @@ mod tests {
         // folder at the name, with an `a.txt` of the same bytes, and
         // another device removes the cloud file, or the cloud folder.
         // The file here never synced: it stays.
-        for removed in ["Top/a.txt", "Top"] {
+        for whole_folder in [false, true] {
             let mut fixture = Fixture::new();
             let (name, file) = an_answer_whose_look_read(&mut fixture, b"bytes");
+            let removed = if whole_folder { &name } else { &file };
             std::fs::create_dir(&name).expect("the folder of the user");
             std::fs::write(&file, b"bytes").expect("the file of the user");
             std::fs::remove_dir_all(fixture.cloud_root.join("Top")).expect("removed there");
 
-            let intent = fixture.enqueue_and_lease(
-                &fixture.local_root.join(removed),
-                PendingIntentKind::ApplyRemoteDelete,
-            );
+            let intent = fixture.enqueue_and_lease(removed, PendingIntentKind::ApplyRemoteDelete);
             fixture
                 .executor
                 .try_start(&mut fixture.app, intent, timestamp_ms(0));
             let report = fixture.run_to_quiescence(8);
-            assert_eq!(report.failed, 0, "{removed}");
+            assert_eq!(report.failed, 0, "{}", removed.display());
             assert_eq!(
                 std::fs::read(&file).expect("the file stays"),
                 b"bytes",
-                "{removed}"
+                "{}",
+                removed.display()
             );
         }
     }
@@ -14900,7 +14899,7 @@ mod tests {
         fixture
             .state_db
             .set_sync_index_from_a_look(
-                &fixture.local_root.join("Top/new.txt"),
+                &fixture.local_root.join("Top").join("new.txt"),
                 15,
                 object_time,
                 Some(&hash_hex_of_bytes(b"added elsewhere")),
@@ -14928,7 +14927,7 @@ mod tests {
         assert_eq!(
             fixture
                 .state_db
-                .sync_index(&fixture.local_root.join("Top/new.txt"))
+                .sync_index(&fixture.local_root.join("Top").join("new.txt"))
                 .expect("read"),
             None,
             "the row of the look went with the object"
@@ -23652,13 +23651,14 @@ mod tests {
     fn an_answer_holds_while_no_question_about_its_name_waits() {
         let mut fixture = Fixture::new();
         let name = fixture.local_root.join("Top");
-        let leased = fixture.enqueue_and_lease(&name.join("f2/05.txt"), PendingIntentKind::Delete);
+        let leased =
+            fixture.enqueue_and_lease(&name.join("f2").join("05.txt"), PendingIntentKind::Delete);
         let answered = DurableIntentRecord {
             approved: true,
             ..leased.clone()
         };
         let elsewhere = DurableIntentRecord {
-            path: fixture.local_root.join("Other/f2/05.txt"),
+            path: fixture.local_root.join("Other").join("f2").join("05.txt"),
             ..answered.clone()
         };
         let holds = |fixture: &mut Fixture, intent: &DurableIntentRecord| {
@@ -23812,7 +23812,7 @@ mod tests {
         // The folder lists again, and nothing is asked.
         let mut fixture = Fixture::new();
         let top = fixture.local_root.join("Top");
-        let file = top.join("sub/b.txt");
+        let file = top.join("sub").join("b.txt");
         std::fs::create_dir_all(fixture.cloud_root.join("Top/sub")).expect("cloud folder");
         std::fs::write(fixture.cloud_root.join("Top/sub/b.txt"), b"synced").expect("cloud file");
         seed_synced_index(&mut fixture, &file, b"synced");

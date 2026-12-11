@@ -1349,7 +1349,7 @@ mod tests {
         // answer read. The file here never synced with it: it stays.
         let mut fixture = Fixture::new();
         let root = fixture.root.clone();
-        let file = root.join("Top/a.txt");
+        let file = root.join("Top").join("a.txt");
         crate::type_mismatch::an_answer_kept_the_side_here(
             &mut fixture.state_db,
             &root.join("Top"),
@@ -1365,7 +1365,7 @@ mod tests {
 
         let outcome = fixture
             .renames(SyncMode::TwoWay)
-            .settle(&file, &root.join("Else/a.txt"), false, Some("id-a"))
+            .settle(&file, &root.join("Else").join("a.txt"), false, Some("id-a"))
             .expect("settle");
 
         assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");

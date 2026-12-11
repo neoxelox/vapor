@@ -8028,7 +8028,10 @@ fn a_deletion_that_waited_before_the_answer_keeps_a_cloud_file_that_changes_afte
     assert_eq!(open.len(), 1, "{open:?}");
     assert!(open[0].id > id, "a new question: {open:?}");
     assert!(
-        open[0].question.contains("Top/new.txt, which changed"),
+        open[0].question.contains(&format!(
+            "{}, which changed",
+            device.local("Top/new.txt").display()
+        )),
         "{}",
         open[0].question
     );
