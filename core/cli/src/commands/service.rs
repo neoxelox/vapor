@@ -25,8 +25,9 @@
 //! directory its definition names, and no command acts on the job of
 //! another install ([`OwnedInstaller`]).
 //!
-//! The `restart` command is a stop-then-start sequence; both halves
-//! tolerate the daemon already being in the target state. With no
+//! The `restart` command stops the daemon and starts a new one, and the
+//! daemon stays meant to run in between; a daemon that is down already
+//! is started. With no
 //! service definition registered, `start` and `restart` report
 //! `not-installed` instead of asking the service manager to kick a job
 //! it does not have; auto-launch (`vapor service install`) is what
@@ -265,10 +266,7 @@ pub fn dispatch(
                     DaemonLifecycleActionResult::NotInstalled,
                 ));
             }
-            manager.stop_daemon_for_termination(now)?;
-            Ok(ServiceCommandOutcome::Action(
-                manager.start_daemon_if_allowed(now)?,
-            ))
+            Ok(ServiceCommandOutcome::Action(manager.replace_daemon(now)?))
         }
         ServiceCommand::Status => {
             let probed = installer.status()?;
@@ -456,10 +454,10 @@ pub fn render_text(outcome: &ServiceCommandOutcome) -> String {
                 "service check: daemon stopped (expected)".to_string()
             }
             DaemonHealthCheckOutcome::RestartedAfterCrash => {
-                "service check: unexpected exit detected; daemon restarted".to_string()
+                "service check: the daemon was down; restarted it".to_string()
             }
             DaemonHealthCheckOutcome::RestartDeferred(remaining) => format!(
-                "service check: unexpected exit detected; restart deferred {:.1}s",
+                "service check: the daemon is down; restart deferred {:.1}s",
                 remaining.as_secs_f64()
             ),
             DaemonHealthCheckOutcome::CrashLoopPaused => {
@@ -747,7 +745,9 @@ pub struct AutoLaunchOutcome {
 /// supervisor job, and replaces a daemon of another build. A
 /// registration starts the daemon (`RunAtLoad`), so while the
 /// crash-loop guard holds a start it registers nothing, and writes the
-/// key only when the jobs are registered already.
+/// key only when the jobs are registered already. What follows the key
+/// (a start that the guard holds, the replacement) can fail with the key
+/// written: the jobs are in place then.
 ///
 /// `false` removes the supervisor job and then the daemon job of this
 /// install, and stops the daemon when `stop_now` is set. With no job of
@@ -897,12 +897,15 @@ pub fn set_auto_launch(
             // A registration would start the daemon at once.
             return Err(refused(format!("{held}; run this command again then")));
         }
-        // The supervisor starts the daemon when the guard lets it.
         ensure_supervisor(jobs.daemon.as_ref(), jobs.supervisor.as_ref())
             .and_then(|_| Ok(manager.record_auto_launch(true)?))
             .map_err(undo)?;
+        // The guard holds this start, and the supervisor starts the
+        // daemon when the guard lets it. It comes after the key: nothing
+        // is meant to run while the key is off.
+        let action = manager.start_daemon_if_allowed(now)?;
         return Ok(AutoLaunchOutcome {
-            action: DaemonLifecycleActionResult::RelaunchDeferred(delay),
+            action,
             notes: vec![format!("the login job is registered already; {held}")],
         });
     }
@@ -1427,7 +1430,7 @@ mod tests {
     use super::*;
     use vapor_lifecycle::{
         AutoLaunchSettingStore, CrashLoopPolicy, FixedWallClock, InMemoryAutoLaunchSettingStore,
-        InMemoryLifecycleStateStore,
+        InMemoryLifecycleStateStore, JsonFileError, LifecycleStateStore, PersistedLifecycleState,
     };
     use vapor_platform::{InMemoryServiceInstaller, ServiceDescriptor};
 
@@ -1445,7 +1448,7 @@ mod tests {
 
     fn durable_manager(
         installer: Arc<InMemoryServiceInstaller>,
-        store: Arc<InMemoryLifecycleStateStore>,
+        store: Arc<dyn LifecycleStateStore>,
     ) -> DaemonLifecycleManager {
         DaemonLifecycleManager::with_durable_state(
             installer,
@@ -1803,6 +1806,14 @@ mod tests {
         assert_eq!(doors.daemon.operations(), vec!["install"]);
         assert_eq!(doors.supervisor.operations(), vec!["install", "start"]);
         assert_eq!(doors.settings.read().expect("read"), Some(true));
+
+        // The supervisor does the start that the pause holds.
+        let manager = &doors.service.manager;
+        manager.acknowledge_crash_loop_pause(t0).expect("ack");
+        assert_eq!(
+            manager.check_daemon_health(t0).expect("check"),
+            DaemonHealthCheckOutcome::RestartedAfterCrash
+        );
     }
 
     /// A supervisor job that the service manager refuses.
@@ -2601,6 +2612,242 @@ mod tests {
         )
         .expect("restart");
         assert_eq!(installer.operations(), vec!["stop", "start"]);
+    }
+
+    /// A daemon that crashed `crashes` times, and that something else
+    /// than Vapor started again before the crash-loop guard allows it.
+    fn daemon_held_by_the_guard(
+        crashes: u32,
+        now: Instant,
+    ) -> (
+        Arc<InMemoryServiceInstaller>,
+        Arc<InMemoryLifecycleStateStore>,
+        DaemonLifecycleManager,
+    ) {
+        let installer = fake_installer();
+        let store = Arc::new(InMemoryLifecycleStateStore::new());
+        let manager = durable_manager(installer.clone(), store.clone());
+        installer.install_and_enable().expect("install");
+        dispatch(ServiceCommand::Start, &manager, installer.as_ref(), now).expect("start");
+        for _ in 0..crashes {
+            installer.set_status_for_testing(ServiceStatus::Running);
+            manager.check_daemon_health(now).expect("running");
+            installer.set_status_for_testing(ServiceStatus::Stopped);
+            manager.check_daemon_health(now).expect("crash");
+        }
+        installer.set_status_for_testing(ServiceStatus::Running);
+        manager.check_daemon_health(now).expect("running");
+        let state = store.current().expect("state");
+        assert_eq!(state.consecutive_crashes, crashes);
+        assert!(!state.awaiting_restart);
+        (installer, store, manager)
+    }
+
+    #[test]
+    fn the_next_check_ends_a_restart_that_a_backoff_holds() {
+        let t0 = Instant::now();
+        let (installer, store, manager) = daemon_held_by_the_guard(2, t0);
+
+        let outcome =
+            dispatch(ServiceCommand::Restart, &manager, installer.as_ref(), t0).expect("restart");
+        assert_eq!(
+            render_json(&outcome).to_string(),
+            r#"{"remainingSeconds":2.0,"result":"relaunch-deferred"}"#
+        );
+        assert!(store.current().expect("state").daemon_should_be_running);
+
+        let check = |seconds: u64| {
+            manager
+                .check_daemon_health(t0 + Duration::from_secs(seconds))
+                .expect("check")
+        };
+        assert_eq!(
+            check(1),
+            DaemonHealthCheckOutcome::RestartDeferred(Duration::from_secs(1))
+        );
+        assert_eq!(check(3), DaemonHealthCheckOutcome::RestartedAfterCrash);
+        assert_eq!(installer.status().expect("status"), ServiceStatus::Running);
+        assert_eq!(
+            store.current().expect("state").consecutive_crashes,
+            2,
+            "the exit that the restart asked for is no crash"
+        );
+    }
+
+    /// The state on disk, with each value that "is the daemon meant to
+    /// run" had.
+    #[derive(Default)]
+    struct RecordsTheIntent {
+        inner: InMemoryLifecycleStateStore,
+        meant_to_run: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl LifecycleStateStore for RecordsTheIntent {
+        fn load(&self) -> Result<Option<PersistedLifecycleState>, JsonFileError> {
+            self.inner.load()
+        }
+        fn save(&self, state: &PersistedLifecycleState) -> Result<(), JsonFileError> {
+            let mut meant_to_run = self.meant_to_run.lock().expect("lock");
+            meant_to_run.push(state.daemon_should_be_running);
+            self.inner.save(state)
+        }
+    }
+
+    /// A restart that dies between its stop and its start must leave a
+    /// daemon that the supervisor starts.
+    #[test]
+    fn a_restart_says_at_no_moment_that_the_daemon_is_meant_to_be_stopped() {
+        let t0 = Instant::now();
+        let installer = fake_installer();
+        let store = Arc::new(RecordsTheIntent::default());
+        let manager = durable_manager(installer.clone(), store.clone());
+        installer.install_and_enable().expect("install");
+        for command in [ServiceCommand::Start, ServiceCommand::Restart] {
+            dispatch(command, &manager, installer.as_ref(), t0).expect("command");
+        }
+        assert_eq!(
+            installer.operations(),
+            vec!["install", "start", "stop", "start"]
+        );
+        let meant_to_run = store.meant_to_run.lock().expect("lock");
+        assert!(meant_to_run.iter().all(|&value| value), "{meant_to_run:?}");
+    }
+
+    #[test]
+    fn a_restart_in_the_crash_loop_pause_starts_after_the_acknowledgement() {
+        let t0 = Instant::now();
+        let (installer, store, manager) = daemon_held_by_the_guard(3, t0);
+
+        let outcome =
+            dispatch(ServiceCommand::Restart, &manager, installer.as_ref(), t0).expect("restart");
+        assert_eq!(
+            render_json(&outcome).to_string(),
+            r#"{"result":"crash-loop-paused"}"#
+        );
+        let later = t0 + Duration::from_secs(300);
+        assert_eq!(
+            manager.check_daemon_health(later).expect("check"),
+            DaemonHealthCheckOutcome::CrashLoopPaused
+        );
+        assert_eq!(store.current().expect("state").consecutive_crashes, 3);
+
+        dispatch(
+            ServiceCommand::Acknowledge,
+            &manager,
+            installer.as_ref(),
+            later,
+        )
+        .expect("acknowledge");
+        assert_eq!(
+            manager.check_daemon_health(later).expect("check"),
+            DaemonHealthCheckOutcome::RestartedAfterCrash
+        );
+        assert_eq!(installer.status().expect("status"), ServiceStatus::Running);
+    }
+
+    /// The two starts that follow a stop: `vapor service start`, and the
+    /// one of the app when it opens after a Quit.
+    const STARTS: [ServiceCommand; 2] = [ServiceCommand::Start, ServiceCommand::Bootstrap];
+
+    #[test]
+    fn the_next_check_does_a_start_that_a_backoff_holds_after_a_stop() {
+        for start in STARTS {
+            let t0 = Instant::now();
+            let (installer, store, manager) = daemon_held_by_the_guard(2, t0);
+            let run = |command| dispatch(command, &manager, installer.as_ref(), t0);
+            run(ServiceCommand::Stop).expect("stop");
+            assert_eq!(
+                render_json(&run(start).expect("start")).to_string(),
+                r#"{"remainingSeconds":2.0,"result":"relaunch-deferred"}"#,
+                "{start:?}"
+            );
+
+            let check = |seconds: u64| {
+                manager
+                    .check_daemon_health(t0 + Duration::from_secs(seconds))
+                    .expect("check")
+            };
+            assert_eq!(
+                check(1),
+                DaemonHealthCheckOutcome::RestartDeferred(Duration::from_secs(1)),
+                "{start:?}"
+            );
+            assert_eq!(
+                check(3),
+                DaemonHealthCheckOutcome::RestartedAfterCrash,
+                "{start:?}"
+            );
+            assert_eq!(store.current().expect("state").consecutive_crashes, 2);
+        }
+    }
+
+    #[test]
+    fn a_start_in_the_pause_after_a_stop_waits_for_the_acknowledgement() {
+        for start in STARTS {
+            let t0 = Instant::now();
+            let (installer, _store, manager) = daemon_held_by_the_guard(3, t0);
+            let later = t0 + Duration::from_secs(300);
+            let run = |command, now| dispatch(command, &manager, installer.as_ref(), now);
+            run(ServiceCommand::Stop, t0).expect("stop");
+            assert_eq!(
+                render_json(&run(start, t0).expect("start")).to_string(),
+                r#"{"result":"crash-loop-paused"}"#,
+                "{start:?}"
+            );
+            assert_eq!(
+                manager.check_daemon_health(later).expect("check"),
+                DaemonHealthCheckOutcome::CrashLoopPaused,
+                "{start:?}"
+            );
+            assert_eq!(installer.status().expect("status"), ServiceStatus::Stopped);
+
+            run(ServiceCommand::Acknowledge, later).expect("acknowledge");
+            assert_eq!(
+                manager.check_daemon_health(later).expect("check"),
+                DaemonHealthCheckOutcome::RestartedAfterCrash,
+                "{start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_after_a_start_that_the_guard_holds_keeps_the_daemon_stopped() {
+        for start in STARTS {
+            let t0 = Instant::now();
+            let (installer, _store, manager) = daemon_held_by_the_guard(2, t0);
+            for command in [ServiceCommand::Stop, start, ServiceCommand::Stop] {
+                dispatch(command, &manager, installer.as_ref(), t0).expect("command");
+            }
+            assert_eq!(
+                manager
+                    .check_daemon_health(t0 + Duration::from_secs(60))
+                    .expect("check"),
+                DaemonHealthCheckOutcome::StoppedExpected,
+                "{start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_start_of_the_app_leaves_a_stopped_daemon_stopped_while_the_key_is_off() {
+        let t0 = Instant::now();
+        let (installer, _store, manager) = daemon_held_by_the_guard(2, t0);
+        let run = |command| dispatch(command, &manager, installer.as_ref(), t0);
+        run(ServiceCommand::Stop).expect("stop");
+        // The key went to false by hand, so the job is still there.
+        manager.record_auto_launch(false).expect("key");
+
+        assert_eq!(
+            run(ServiceCommand::Bootstrap).expect("bootstrap"),
+            ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Unchanged)
+        );
+        assert_eq!(
+            manager
+                .check_daemon_health(t0 + Duration::from_secs(60))
+                .expect("check"),
+            DaemonHealthCheckOutcome::StoppedExpected
+        );
+        assert_eq!(installer.status().expect("status"), ServiceStatus::Stopped);
     }
 
     #[test]

@@ -123,9 +123,9 @@ profile without it.
 - The key `autoLaunch` and the service agree at every door. `service
   install` and `config set autoLaunch true` register both jobs;
   `service uninstall`, `config set autoLaunch false`, and `init
-  --auto-launch off` remove them. Each writes the key last, after the
-  service agrees, and a step that fails leaves the key and the jobs as
-  they were. A job of another install, or one that cannot be
+  --auto-launch off` remove them. Each writes the key once the
+  service agrees, and a step that fails before that leaves the key and
+  the jobs as they were. A job of another install, or one that cannot be
   proven to be this install's, is never changed: the command refuses,
   or for `false` writes the key and says that the job stays. A `HOME`
   that is not the home of the account reaches no service manager.
@@ -134,7 +134,12 @@ profile without it.
   definition only. With none registered (auto-launch off, or a host
   that never ran `service install`) both answer `not-installed` with
   exit 0 instead of asking the service manager to kick a job it does
-  not have; the text form names the command that registers one.
+  not have; the text form names the command that registers one. When
+  the crash-loop guard holds the start, they answer
+  `relaunch-deferred` or `crash-loop-paused`, and the supervisor
+  starts the daemon once the guard allows it. A `restart` answers
+  `stopped` when a `service stop` came while it waited for the old
+  daemon.
 - `service bootstrap` / `check` / `acknowledge`: the shared lifecycle
   entry points (app startup, the supervision tick that the supervisor
   job runs, and clearing a crash-loop pause). The supervisor ends

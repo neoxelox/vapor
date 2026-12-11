@@ -98,16 +98,17 @@ surface produced by `core/platform/service::macos`.
 The Rust-backed `CrashLoopGuard` in `core/lifecycle` owns crash-loop
 protection. `launchd` is intentionally passive (`KeepAlive = false`):
 
-1. On a clean exit (signal-driven shutdown from app menubar quit, or a
-   fatal-but-expected classified error), `launchd` does nothing and the
+1. On a stop that a person asked for (Quit in the menubar, `vapor
+   service stop`), `launchd` and the supervisor do nothing, and the
    daemon stays stopped until the next user trigger (app launch, login,
    explicit restart via menubar). The menubar restart exists only while
    the job is registered: with auto-launch off there is no job, `vapor
    service restart` answers `not-installed`, and the app disables the
    control with a hint that Start Vapor at login is what runs sync in
    the background.
-2. On an unclean exit (panic, SIGSEGV, SIGKILL from external signal, OOM),
-   the lifecycle owner registers the crash with the shared
+2. On any other exit (panic, SIGSEGV, SIGKILL from external signal, OOM,
+   an error that ends the daemon), the lifecycle owner registers the
+   crash with the shared
    `CrashLoopGuard` and applies exponential backoff before attempting
    restart. The canonical schedule (locked in by
    `core/lifecycle/tests/crash_loop_parity.rs` and mirrored by the Swift
@@ -135,14 +136,24 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
    service status`, which reports the `health` a check would find and
    changes nothing, and the app shows it. Expected stops are never
    counted, and the `awaitingRestart` marker prevents the same exit
-   from being counted twice. Crash-loop bookkeeping
+   from being counted twice. A start that the guard holds is not
+   lost: after a `vapor service restart`, a `vapor service start`, or
+   the start of the app with auto-launch on, the daemon is meant to
+   run. The command answers `relaunch-deferred`, and the supervisor
+   starts the daemon at its next check after the backoff, within 30
+   seconds. In the pause the command answers
+   `crash-loop-paused`, and the supervisor starts the daemon after the
+   acknowledgement. Crash-loop bookkeeping
    (`consecutiveCrashes`, `lastCrashAtMs`, `pausedIndefinitely`,
    `awaitingRestart`) persists durably in
    `<vapor_dir>/state/lifecycle.json` (owned by `core/lifecycle`), so
    backoff and pause survive process restarts and are shared across
-   surfaces. Each process reads the file again before it acts and
-   writes its change before it starts the daemon, so the supervisor's
-   tick and a `vapor service` command do not undo each other.
+   surfaces. A command reads the file when it starts, and the
+   supervisor before each tick. A restart writes that the daemon is
+   meant to run and when it asked for the stop, and it reads the file
+   again once the old daemon is gone: a `vapor service stop` that came
+   in between wins. Until then the supervisor starts nothing. It does
+   the start itself when the restart did not, 40 seconds after the stop.
 3. After 5 consecutive crashes within the `failureWindow` (default 10
    minutes), the guard enters a durable `CrashLoopPaused` state, stops
    attempting auto-restart (`vapor service status` reports
@@ -214,8 +225,9 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   when a job is registered.
 - `vapor config set autoLaunch true`, `vapor service install`, and the
   switch register both jobs and start the daemon.
-- The CLI writes the key last. A step that fails leaves the key as it
-  was, and puts back what that call registered or removed.
+- The CLI writes the key once the jobs are as it says. A step that
+  fails before that leaves the key as it was, and puts back what that
+  call registered or removed.
 - `vapor service bootstrap`, which the app runs at its start, registers
   the jobs when the key is on and removes nothing when it is off. A
   hand edit of `vapor.json` changes no job; `vapor service status` and

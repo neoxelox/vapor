@@ -977,6 +977,11 @@ pub mod service {
     /// "on its way out". A worker inside a network call can hold the
     /// exit for as long as its socket timeout.
     pub const STOP_GRACE_SECONDS: u64 = 180;
+    /// How long the supervisor leaves a daemon that a restart stopped to
+    /// that restart, which starts the new one itself. After it the
+    /// restart has died, and the supervisor starts the daemon. Longer
+    /// than any stop takes, so the two never start one at the same time.
+    pub const RESTART_LIMIT_SECONDS: u64 = 40;
     /// The supervisor: a second service definition, registered by
     /// every install, that runs `vapor service check --loop`. It is the
     /// one thing that restarts a crashed daemon, under the crash-loop

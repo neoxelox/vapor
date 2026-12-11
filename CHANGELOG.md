@@ -143,6 +143,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: a folder that another device makes, or that moves into the synced folder, reaches this device also when the feed names none of its files. A folder that moves costs a listing of that folder, not of everything next to it, and two long scans no longer start again in turn. A large folder removed at once on this device now leaves the cloud too, not only its files.
 - The trash on another disk keeps every version: a file saved during a copy there stays, links are kept, and two installs never share a folder. Devices that sync one cloud folder on a disk no longer remove a version that another still compares. `vapor trash empty` removes only what its question counted. Breaking: a disk's old `.vapor/trash` is no longer read.
 - Google Drive: two devices that make the same new sync folder in the cloud at the same moment no longer end with two folders and a question. The device of the later folder moves what it put there into the first one and syncs with it.
+- After `vapor service restart`, `vapor service start`, or the start of the Mac app, a daemon that the crash guard holds now comes up by itself, within 30 seconds of the end of the delay. Before, sync could stay stopped until you started it. In the crash-loop pause it starts only after you acknowledge.
 
 ### Docs
 
