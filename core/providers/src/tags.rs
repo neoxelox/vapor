@@ -321,14 +321,24 @@ mod tests {
         // file works, and the rename fails.
         let side_file = dir.path().join("a.txt.vapor-meta.json");
         std::fs::create_dir(&side_file).expect("a folder at the name");
+        // Another device tags the same path now.
+        let staged_there = side_file.with_file_name(format!(
+            "{}{}",
+            crate::filesystem::temp_file_name("op-theirs"),
+            constants::provider::OP_ID_SIDE_FILE_SUFFIX
+        ));
+        std::fs::write(&staged_there, "theirs").expect("staged by another device");
 
         put_side_file(&side_file, "op-1", "payload").expect_err("the name is a folder");
 
-        let left: Vec<_> = std::fs::read_dir(dir.path())
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
             .expect("the folder")
             .map(|entry| entry.expect("entry").path())
             .collect();
-        assert_eq!(left, [side_file]);
+        left.sort();
+        let mut expected = [side_file, staged_there];
+        expected.sort();
+        assert_eq!(left, expected);
     }
 
     #[test]

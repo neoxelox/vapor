@@ -3238,6 +3238,12 @@ impl FilesystemUploadSession {
         // already there, so the untagged object comes back through the
         // changes feed as another writer's edit.
         let replaced_tag = if needs_side_file {
+            // A file that landed at the new name during the transfer has
+            // its own tag file, which the write below would go over.
+            if self.require_absent && fs::symlink_metadata(&self.target).is_ok() {
+                self.remove_staged_file();
+                return Err(self.name_is_taken());
+            }
             match self.tags.write_side_file(&self.target, &self.op_id) {
                 Ok(replaced) => Some(replaced),
                 Err(error) => {
@@ -3289,10 +3295,7 @@ impl FilesystemUploadSession {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let _ = fs::remove_file(&self.temp_path);
-                    Err(ProviderError::precondition_failed(format!(
-                        "upload target {} was created by another writer during the transfer",
-                        self.remote_path
-                    )))
+                    Err(self.name_is_taken())
                 }
                 Err(error) => Err(ProviderError::transient(format!(
                     "cannot move upload into place at {}: {error}",
@@ -3308,6 +3311,13 @@ impl FilesystemUploadSession {
         } else {
             self.rename_into_place()
         }
+    }
+
+    fn name_is_taken(&self) -> ProviderError {
+        ProviderError::precondition_failed(format!(
+            "upload target {} was created by another writer during the transfer",
+            self.remote_path
+        ))
     }
 
     fn rename_into_place(&self) -> Result<(), ProviderError> {
@@ -4051,7 +4061,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_commit_leaves_the_side_file_tag_of_another_device() {
+    fn an_upload_to_a_name_that_was_taken_never_writes_the_tag_file_of_its_new_object() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let cloud = dir.path().join("cloud");
         fs::create_dir_all(&cloud).expect("cloud root");
@@ -4080,6 +4090,15 @@ mod tests {
             .tag_store()
             .write_op_id(&taken, "op-theirs")
             .expect("tag of the other device");
+        // A write that is undone later leaves the same tag, and a new
+        // time.
+        let tag_file = OpIdTagStore::side_file_path(&taken);
+        let written_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tag_file)
+            .and_then(|file| file.set_modified(written_at))
+            .expect("time of the tag file");
 
         let error = loop {
             match session.step(8 * 1024) {
@@ -4095,6 +4114,58 @@ mod tests {
         assert_eq!(
             provider.tag_store().read_op_id(&taken),
             Some("op-theirs".to_string())
+        );
+        assert_eq!(
+            fs::metadata(&tag_file)
+                .and_then(|file| file.modified())
+                .expect("time of the tag file"),
+            written_at
+        );
+        assert!(!cloud.join(temp_file_name("op-ours")).exists());
+    }
+
+    /// Unix: the staged file goes while the session holds it open.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_fails_puts_back_the_tag_file_that_it_wrote_over() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let caps = Arc::new(InMemoryFilesystemCapabilities::new(
+            false,
+            CaseSensitivity::Sensitive,
+        ));
+        let (provider, _feed) =
+            FilesystemProvider::with_manual_feed(&cloud, caps).expect("provider");
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"ours").expect("seed source");
+        let target = cloud.join("note.txt");
+        provider
+            .tag_store()
+            .write_side_file(&target, "op-before")
+            .expect("tag file from before");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
+                local_source: source.clone(),
+                remote_path: RemotePath::new("note.txt").expect("remote path"),
+                op_id: "op-ours".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("session");
+
+        fs::remove_file(cloud.join(temp_file_name("op-ours"))).expect("the staged file goes");
+        loop {
+            match session.step(8 * 1024) {
+                Ok(TransferStep::Progressed { .. }) => continue,
+                Ok(TransferStep::Completed(_)) => panic!("nothing is left to commit"),
+                Err(_) => break,
+            }
+        }
+
+        assert_eq!(
+            provider.tag_store().read_op_id(&target),
+            Some("op-before".to_string())
         );
     }
 
