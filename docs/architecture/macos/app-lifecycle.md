@@ -182,6 +182,20 @@ of every profile, so another selected profile starts no process. While
 the pane is not on the screen (another pane shows, or the window is
 closed, minimized, or covered), or with no profile, it starts nothing.
 
+The Trash pane lists the trash itself, with one `vapor trash list
+--json`: when it comes on the screen, when another profile is selected,
+and with the last of several reads above that follow each other. After a
+restore or an Empty it is the first one too: Empty is off until that
+list is there. The trash commands need no daemon, so the pane works
+while sync is stopped. An Empty carries the mark that the list gave for
+the place, so the CLI deletes the items that the user confirmed or
+nothing. When it refuses because the place changed, the app lists the
+trash again and asks again, also behind another window. The pane names
+each trash folder that the CLI could not read, and each reason why the
+CLI could not tell every place, such as a `vapor.json` that cannot be
+read; with one of them, a list with no item is no empty trash. While
+the pane is not on the screen it starts nothing else.
+
 An action that the CLI refuses shows the CLI's own message at the
 place of the action: under its button or toggle, or as the second line
 of its menu item. A start or a restart in the crash-loop pause is a

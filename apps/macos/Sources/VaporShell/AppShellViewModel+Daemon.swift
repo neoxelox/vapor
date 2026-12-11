@@ -96,6 +96,7 @@ extension AppShellViewModel {
     state.daemonIsReachable = status != nil
     applyProfiles(of: reading)
     readActivity(after: reading)
+    applyTrash(of: reading)
     // Below are facts about the profiles that last, so a read without a
     // status answer (daemon stopped or restarting) keeps what is known
     // instead of pretending nothing is waiting.
@@ -141,6 +142,7 @@ extension AppShellViewModel {
   /// app that never had one says why instead of checking for ever.
   func applyFailedReading(_ error: any Error) {
     readActivity()
+    readTrash()
     guard state.syncState == .checking, !state.daemonIsReachable else {
       return
     }

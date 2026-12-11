@@ -11,6 +11,8 @@ public final class AppShellViewModel: ObservableObject {
   /// The profiles of the install, and the one that the window shows.
   @Published public internal(set) var profileSelection: ProfileSelection
   @Published var activity = ActivityPane()
+  /// The Trash pane.
+  @Published public internal(set) var trash = TrashPane()
   var daemonLifecycleManager: DaemonLifecycleManager
   let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore

@@ -193,7 +193,9 @@ a transition, a state that changes while you look.
 
 The harness closes the notifications of macOS before a screenshot, so
 they do not cover the app. The scenario that asserts a notification
-keeps them.
+keeps them. A click goes to what is on top, so a scenario that clicks
+at the right edge of the window closes them first
+(`scenarios/trash.rs`, `click_uncovered`).
 
 ## Guests
 
@@ -577,6 +579,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V73 `activity-of-one-profile` | shared | With no profile the Activity pane says so. With two it lists the events of the selected one, and another selection changes the list. A change of the settings is in both, marked as one of all profiles. |
 | V74 `activity-with-no-daemon` | shared | When the daemon stops answering, the Activity pane keeps its list under a notice with the reason of the CLI. A pane that opens then shows the reason alone, and the list comes back with the daemon. |
 | V75 `activity-off-the-screen` | shared | The app asks for the timeline with each read of the daemon while the Activity pane is on the screen, and never while another pane shows or the window is minimized or closed. |
+| V84 `trash-restore` | shared | A file that sync removes on this Mac is a row of the Trash pane, with its old path, its reason, and its place. Restore puts it back, and puts it next to its old path, and says so, when that path is taken. |
+| V85 `trash-empty` | shared | Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each. A cancel deletes nothing. After both confirmations the list is empty and the files are gone. |
+| V86 `trash-of-one-profile` | shared | With no profile the Trash pane says so. With two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only. |
+| V87 `trash-with-no-daemon` | shared | With the daemon stopped the Trash pane lists the trash, and says that it could not read the one of a cloud folder that is not there. A restore and an Empty that do not work each show the reason, and both work once nothing is in their way. |
 
 The app reads the daemon's state when it starts, after each action in
 the app, and on a 30-second timer. A scenario that changes the state

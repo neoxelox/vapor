@@ -34,6 +34,9 @@ struct SidebarItem: Identifiable {
     SidebarItem(AccessibilityID.Sidebar.activity, "nav_activity", "clock.arrow.circlepath") {
       ActivityView(viewModel: $0)
     },
+    SidebarItem(AccessibilityID.Sidebar.trash, "nav_trash", "trash") {
+      TrashView(viewModel: $0)
+    },
     SidebarItem(AccessibilityID.Sidebar.diagnostics, "nav_diagnostics", "stethoscope") {
       DiagnosticsView(viewModel: $0)
     },

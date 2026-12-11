@@ -55,6 +55,10 @@ or durable state in Swift.
    - Activity pane: the recent events of the selected profile, newest
      first, as the daemon holds them. The app writes none of them down,
      so a daemon that starts again starts an empty list.
+   - Trash pane: what Vapor removed for the selected profile, with a
+     Restore for each item and one Empty that asks first, once for each
+     place. The CLI moves and deletes; the app names the item and the
+     place.
    - Consumes Keychain via macOS-native APIs (production `SecretStore`
      implementation in `core/platform/secrets/macos.rs`).
    - Invokes the Rust-backed lifecycle layer (`core/lifecycle`) for

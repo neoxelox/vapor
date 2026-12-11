@@ -20,8 +20,19 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var questions: [OpenQuestion] = []
     var skippedProfiles: [String] = []
     var timeline = TimelineEventList()
+    var trash: [TrashItem] = []
+    var unreadTrash: [UnreadTrash] = []
+    var trashProblems: [String] = []
+    var restoredPaths: [TrashItem.ID: String] = [:]
+    var itemsInUse: Set<TrashItem.ID> = []
     var autoLaunchEnabled = true
     var profiles: [SyncProfile] = []
+
+    /// One for each place that holds an item, as the CLI gives them.
+    var marks: [TrashPlace: String] {
+      Dictionary(grouping: trash.map(\.id), by: \.place)
+        .mapValues { $0.map(\.entry).sorted().joined(separator: " ") }
+    }
   }
 
   private let lock = NSLock()
@@ -85,6 +96,34 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var timelineAnswer: TimelineEventList {
     get { lock.withLock { answers.timeline } }
     set { lock.withLock { answers.timeline = newValue } }
+  }
+
+  /// What the trash holds. A restore and an empty that work take from it.
+  public var trash: [TrashItem] {
+    get { lock.withLock { answers.trash } }
+    set { lock.withLock { answers.trash = newValue } }
+  }
+
+  public var unreadTrash: [UnreadTrash] {
+    get { lock.withLock { answers.unreadTrash } }
+    set { lock.withLock { answers.unreadTrash = newValue } }
+  }
+
+  public var trashProblems: [String] {
+    get { lock.withLock { answers.trashProblems } }
+    set { lock.withLock { answers.trashProblems = newValue } }
+  }
+
+  /// Where a restore puts an item, when that is not its old path.
+  public var restoredPaths: [TrashItem.ID: String] {
+    get { lock.withLock { answers.restoredPaths } }
+    set { lock.withLock { answers.restoredPaths = newValue } }
+  }
+
+  /// The items that an empty passes over.
+  public var itemsInUse: Set<TrashItem.ID> {
+    get { lock.withLock { answers.itemsInUse } }
+    set { lock.withLock { answers.itemsInUse = newValue } }
   }
 
   /// The start-at-login setting, which an install and an uninstall that
@@ -190,6 +229,39 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public func timeline() throws -> TimelineEventList {
     try record("timeline")
     return timelineAnswer
+  }
+
+  public func trashListing() throws -> TrashListing {
+    try record("trash")
+    return lock.withLock {
+      TrashListing(
+        items: answers.trash, marks: answers.marks,
+        unread: answers.unreadTrash, problems: answers.trashProblems)
+    }
+  }
+
+  public func restore(_ item: TrashItem.ID) throws -> String {
+    try record("restore(\(item.profileId) \(item.location.rawValue) \(item.entry))")
+    return try lock.withLock {
+      guard let index = answers.trash.firstIndex(where: { $0.id == item }) else {
+        throw Failure()
+      }
+      let old = answers.trash.remove(at: index).originalPath
+      return answers.restoredPaths[item] ?? old
+    }
+  }
+
+  public func emptyTrash(in place: TrashPlace, mark: String) throws -> Int {
+    try record("empty-trash(\(place.profileId) \(place.location.rawValue))")
+    return try lock.withLock {
+      guard answers.marks[place] == mark else {
+        throw TrashChanged()
+      }
+      let before = answers.trash.count
+      let inUse = answers.itemsInUse
+      answers.trash.removeAll { $0.id.place == place && !inUse.contains($0.id) }
+      return before - answers.trash.count
+    }
   }
 
   /// Waits for its browser while `signInsWait` is on, as the real one
