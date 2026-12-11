@@ -20,7 +20,9 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use vapor_daemon::profiles::{ProfileSet, ResolvedProfile, is_valid_profile_id};
+use vapor_daemon::profiles::{
+    ProfileSet, ResolvedProfile, is_valid_profile_id, profile_id_problem, resolve_entry,
+};
 use vapor_daemon::resource_budget::LimitsInEffect;
 use vapor_shared::config::{IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig};
 use vapor_shared::{SyncMode, constants};
@@ -310,7 +312,12 @@ fn set_fields<T: Serialize>(group: &T) -> Option<Map<String, Value>> {
 /// `vapor profiles list`.
 pub fn list(config_path: &Path) -> ProfilesListReport {
     let load = vapor_shared::config::load_from(config_path);
-    let ProfileSet { profiles, problems } = vapor_daemon::profiles::resolve_profile_set(&load);
+    let ProfileSet {
+        profiles,
+        mut problems,
+        problems_of_disabled,
+    } = vapor_daemon::profiles::resolve_profile_set(&load);
+    problems.extend(problems_of_disabled);
     ProfilesListReport {
         profiles: profiles
             .iter()
@@ -458,7 +465,7 @@ fn suggested_id(local: &str, taken: &[String]) -> String {
         })
         .collect();
     let from_folder = from_folder.trim_matches('-').to_string();
-    if is_valid_profile_id(&from_folder) && !taken.contains(&from_folder) {
+    if profile_id_problem(&from_folder).is_none() && !taken.contains(&from_folder) {
         return from_folder;
     }
     (taken.len() + 1..)
@@ -592,10 +599,8 @@ fn plan(
             );
         }
     };
-    if !is_valid_profile_id(&id) {
-        return invalid(format!(
-            "'{id}' is not a profile id: use lowercase letters, digits, `-` and `_`"
-        ));
+    if let Some(reason) = profile_id_problem(&id) {
+        return invalid(reason);
     }
     if existing.iter().any(|profile| profile.id == id) {
         return invalid(format!("a profile with the id '{id}' exists already"));
@@ -650,10 +655,10 @@ fn plan(
         sync_mode: mode_text,
         ..VaporConfig::default()
     };
-    if let Some(problem) = vapor_daemon::profiles::scope_problem(&candidate) {
+    let scope = vapor_daemon::sync_directories::resolve_with_config(&candidate);
+    if let Some(problem) = vapor_daemon::profiles::scope_problem(&candidate, &scope) {
         return invalid(problem);
     }
-    let scope = vapor_daemon::sync_directories::resolve_with_config(&candidate);
     let Some(local_resolved) = scope.local_root else {
         return invalid(format!(
             "the local folder {local} is not usable: it has to be a folder path"
@@ -1702,9 +1707,8 @@ pub fn remove(
     use constants::config as keys;
     // With a file that cannot name profiles, "the profile is not in
     // vapor.json" is not known, and its state must not go as a leftover.
-    let problems = vapor_daemon::profiles::unusable_configuration(
-        &vapor_shared::config::load_from(config_path),
-    );
+    let load = vapor_shared::config::load_from(config_path);
+    let problems = vapor_daemon::profiles::unusable_configuration(&load);
     if !problems.is_empty() {
         return Err(ProfilesError::UnreadableConfig(problems.join("; ")));
     }
@@ -1713,7 +1717,13 @@ pub fn remove(
         .profiles
         .iter()
         .find(|profile| profile.id == profile_id)
-        .cloned();
+        .cloned()
+        // An entry whose id no profile can have is in the file too.
+        .or_else(|| {
+            written_entry(&load.config, profile_id)
+                .filter(|_| is_valid_profile_id(profile_id))
+                .map(|entry| row(&resolve_entry(&load.config, entry), &load.config))
+        });
     let in_configuration = configured.is_some();
     let Some(profile) = configured.or_else(|| leftover_profile(storage, profile_id)) else {
         return Err(ProfilesError::UnknownProfile {
@@ -2123,6 +2133,13 @@ mod tests {
             ),
             (
                 AddRequest {
+                    id: Some(constants::timeline::INSTALL_PROFILE_ID.to_string()),
+                    ..base.clone()
+                },
+                "'daemon' is the id of the events of Vapor itself",
+            ),
+            (
+                AddRequest {
                     cloud: Some(format!("{}/inside", base.local.clone().unwrap())),
                     ..base.clone()
                 },
@@ -2348,6 +2365,7 @@ mod tests {
         assert_eq!(prompter.asked.len(), 4, "the folder was given");
         assert_eq!(suggested_id("/tmp/default", &taken), "profile-2");
         assert_eq!(suggested_id("/", &taken), "profile-2");
+        assert_eq!(suggested_id("/tmp/daemon", &taken), "profile-2");
 
         // An id that was given is not asked.
         let mut prompter = Scripted::new(&["", "", "", ""]);
@@ -2684,6 +2702,51 @@ mod tests {
         )
         .expect_err("unknown");
         assert!(matches!(unknown, ProfilesError::UnknownProfile { .. }));
+    }
+
+    #[test]
+    fn a_profile_whose_id_is_taken_by_vapor_can_still_be_removed() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        for id in ["work", "old"] {
+            let request = AddRequest {
+                id: Some(id.to_string()),
+                ..request(&temp, id)
+            };
+            add(&path, &storage(&temp), &request, None, now()).expect("add");
+        }
+        // An install from before the id was taken.
+        let taken = constants::timeline::INSTALL_PROFILE_ID;
+        let mut before = document(&path);
+        before["profiles"][1]["id"] = json!(taken);
+        std::fs::write(&path, before.to_string()).expect("write");
+        let state = storage(&temp).state.join("profiles").join(taken);
+        std::fs::create_dir_all(&state).expect("state");
+
+        let asked = std::cell::RefCell::new(String::new());
+        let outcome = remove(
+            &path,
+            &storage(&temp),
+            taken,
+            false,
+            &no_secrets,
+            &mut |profile| {
+                *asked.borrow_mut() = remove_question(profile);
+                Ok(true)
+            },
+        )
+        .expect("remove");
+        assert!(
+            asked.borrow().contains("Vapor stops syncing") && asked.borrow().contains("old-local"),
+            "{}",
+            asked.borrow()
+        );
+        assert_eq!(outcome.removed, taken);
+        assert!(!state.exists(), "the state goes");
+        let report = list(&path);
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(report.profiles.len(), 1);
+        assert_eq!(report.profiles[0].id, "work");
     }
 
     fn document(path: &Path) -> Value {

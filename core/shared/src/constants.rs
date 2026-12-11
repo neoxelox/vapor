@@ -845,6 +845,9 @@ pub mod conflict {
 
 /// Kinds of the entries in the activity timeline (`vapor timeline`).
 pub mod timeline {
+    /// The profile id of an event of the whole install (a live setting).
+    /// No profile can have it.
+    pub const INSTALL_PROFILE_ID: &str = "daemon";
     pub const KIND_RUN_STATE: &str = "run-state";
     pub const KIND_THROTTLE: &str = "throttle";
     pub const KIND_PROFILE: &str = "profile";
@@ -1136,9 +1139,12 @@ pub mod filtering {
     pub const INTERNAL_IGNORE_FILE_NAMES: &[&str] = &[super::provider::ROOT_MARKER_FILE_NAME];
     /// Directory names that are Vapor's own state wherever they sit
     /// and never sync, with everything under them: the runtime
-    /// directory (`~/.vapor`, a `VAPOR_DIR` inside a sync root, a dev
-    /// checkout's `./.vapor` with its logs and e2e sandboxes) and the
-    /// trash a sync root's volume carries under `<volume root>/.vapor/`.
+    /// directory (`~/.vapor`, a `VAPOR_DIR` of this name inside a sync
+    /// root, a dev checkout's `./.vapor` with its logs and e2e sandboxes)
+    /// and the trash a sync root's volume carries under
+    /// `<volume root>/.vapor/`. The daemon refuses a root that holds its
+    /// runtime directory under another name, or deeper than right under
+    /// the root.
     /// Matched as a whole name only, so `.vaporignore` still syncs.
     pub const INTERNAL_IGNORE_DIRECTORY_NAMES: &[&str] = &[".vapor"];
     /// The local root that setup offers (`vapor profiles add`, the

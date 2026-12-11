@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 
-use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
+use vapor_shared::config::{ProfileConfig, VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants;
 
 use crate::logging;
@@ -65,12 +65,15 @@ pub struct ProfileSet {
     /// What to fix in `vapor.json`, in words for the user. Empty for a
     /// healthy file, and for one that names no sync scope yet.
     pub problems: Vec<String>,
+    /// The same for the entries that are disabled. They sync nothing
+    /// either way, so nothing waits for the user.
+    pub problems_of_disabled: Vec<String>,
 }
 
 impl ProfileSet {
     /// Nothing is set up and nothing is wrong: a fresh install.
     pub fn is_unconfigured(&self) -> bool {
-        self.profiles.is_empty() && self.problems.is_empty()
+        self.profiles.is_empty() && self.problems.is_empty() && self.problems_of_disabled.is_empty()
     }
 }
 
@@ -85,6 +88,7 @@ pub fn resolve_profile_set(load: &VaporConfigLoadResult) -> ProfileSet {
         return ProfileSet {
             profiles: Vec::new(),
             problems,
+            ..ProfileSet::default()
         };
     }
     resolve_profile_set_from(&load.config)
@@ -127,7 +131,7 @@ pub fn resolve_profile_set_from(config: &VaporConfig) -> ProfileSet {
     if config.profiles.is_empty() {
         return ProfileSet {
             profiles: implicit_default_profile(config).into_iter().collect(),
-            problems: Vec::new(),
+            ..ProfileSet::default()
         };
     }
 
@@ -135,55 +139,58 @@ pub fn resolve_profile_set_from(config: &VaporConfig) -> ProfileSet {
     let mut set = ProfileSet::default();
     for (position, profile) in config.profiles.iter().enumerate() {
         let id = profile.id.trim();
-        if !is_valid_profile_id(id) {
-            let problem = format!(
-                "profile {} has no valid id (`{}`): lowercase letters, digits, `-` and `_`",
-                position + 1,
-                id
-            );
-            logging::error("Skipping a profile", &[("problem", problem.clone())]);
-            set.problems.push(problem);
-            continue;
+        let problem = match profile_id_problem(id) {
+            Some(reason) => Some(format!("profile {} does not sync: {reason}", position + 1)),
+            None => (!seen_ids.insert(id.to_string()))
+                .then(|| format!("two profiles have the id `{id}`; the second one is skipped")),
+        };
+        match problem {
+            None => set.profiles.push(resolve_entry(config, profile)),
+            Some(problem) if profile.enabled == Some(false) => {
+                set.problems_of_disabled.push(problem);
+            }
+            Some(problem) => {
+                logging::error("Skipping a profile", &[("problem", problem.clone())]);
+                set.problems.push(problem);
+            }
         }
-        if !seen_ids.insert(id.to_string()) {
-            let problem = format!("two profiles have the id `{id}`; the second one is skipped");
-            logging::error("Skipping a profile", &[("problem", problem.clone())]);
-            set.problems.push(problem);
-            continue;
-        }
-
-        // Categorical override resolution: the profile's value wins
-        // outright; unset fields inherit the top-level configuration.
-        let mut effective = config.clone();
-        effective.profiles = Vec::new();
-        if let Some(provider) = &profile.provider {
-            effective.provider = provider.clone();
-        }
-        if let Some(local) = &profile.local_root {
-            effective.local_root = Some(local.clone());
-        }
-        if let Some(cloud) = &profile.cloud_root {
-            effective.cloud_root = Some(cloud.clone());
-        }
-        if let Some(sync_mode) = &profile.sync_mode {
-            effective.sync_mode = sync_mode.clone();
-        }
-
-        set.profiles.push(ResolvedProfile {
-            id: id.to_string(),
-            name: profile
-                .name
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| id.to_string()),
-            provider_kind: effective.provider.clone(),
-            invalid: scope_problem(&effective),
-            scope: sync_directories::resolve_with_config(&effective),
-            enabled: profile.enabled.unwrap_or(true),
-        });
     }
     refuse_profiles_that_cannot_be_neighbours(&mut set.profiles);
     set
+}
+
+/// One entry of `config`'s `profiles` with what it inherits: the
+/// entry's value wins outright, and a field that it does not set follows
+/// the top-level configuration. Whether its id can be one is not asked.
+pub fn resolve_entry(config: &VaporConfig, entry: &ProfileConfig) -> ResolvedProfile {
+    let mut effective = config.clone();
+    effective.profiles = Vec::new();
+    if let Some(provider) = &entry.provider {
+        effective.provider = provider.clone();
+    }
+    if let Some(local) = &entry.local_root {
+        effective.local_root = Some(local.clone());
+    }
+    if let Some(cloud) = &entry.cloud_root {
+        effective.cloud_root = Some(cloud.clone());
+    }
+    if let Some(sync_mode) = &entry.sync_mode {
+        effective.sync_mode = sync_mode.clone();
+    }
+    let id = entry.id.trim().to_string();
+    let scope = sync_directories::resolve_with_config(&effective);
+    ResolvedProfile {
+        name: entry
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| id.clone()),
+        id,
+        provider_kind: effective.provider.clone(),
+        invalid: scope_problem(&effective, &scope),
+        scope,
+        enabled: entry.enabled.unwrap_or(true),
+    }
 }
 
 /// Why a profile with these folders cannot run next to `profiles`.
@@ -278,9 +285,12 @@ fn refuse_profiles_that_cannot_be_neighbours(profiles: &mut [ResolvedProfile]) {
 }
 
 /// What stops `config`'s scope from being a profile, if anything: a
-/// root that is not set, a root that is a relative path, or a sync mode
-/// that is not one.
-pub fn scope_problem(config: &VaporConfig) -> Option<String> {
+/// root that is not set, a root that is a relative path, a sync mode
+/// that is not one, or a root that overlaps the files that Vapor itself
+/// works with.
+///
+/// `scope` is what `config` resolves to.
+pub fn scope_problem(config: &VaporConfig, scope: &sync_directories::SyncScope) -> Option<String> {
     use constants::config as keys;
     let missing = match (
         config.configured_local_root(),
@@ -298,6 +308,13 @@ pub fn scope_problem(config: &VaporConfig) -> Option<String> {
     missing
         .or_else(|| sync_directories::unusable_root(config))
         .or_else(|| sync_directories::parse_sync_mode(&config.sync_mode).err())
+        .or_else(|| {
+            sync_directories::runtime_files_overlap(
+                config,
+                scope,
+                &vapor_shared::runtime_paths::vapor_directory(),
+            )
+        })
 }
 
 /// The profile the top-level keys give when there is no `profiles`
@@ -306,13 +323,29 @@ fn implicit_default_profile(config: &VaporConfig) -> Option<ResolvedProfile> {
     if config.configured_local_root().is_none() && config.configured_cloud_root().is_none() {
         return None;
     }
+    let scope = sync_directories::resolve_with_config(config);
     Some(ResolvedProfile {
         id: constants::profile::DEFAULT_PROFILE_ID.to_string(),
         name: constants::profile::DEFAULT_PROFILE_ID.to_string(),
         provider_kind: config.provider.clone(),
-        invalid: scope_problem(config),
-        scope: sync_directories::resolve_with_config(config),
+        invalid: scope_problem(config, &scope),
+        scope,
         enabled: true,
+    })
+}
+
+/// Why no profile can have the id `id`, or `None` when one can.
+pub fn profile_id_problem(id: &str) -> Option<String> {
+    if !is_valid_profile_id(id) {
+        return Some(format!(
+            "'{id}' is not a profile id: use lowercase letters, digits, `-` and `_`, at most {}",
+            constants::profile::MAX_PROFILE_ID_LENGTH
+        ));
+    }
+    (id == constants::timeline::INSTALL_PROFILE_ID).then(|| {
+        format!(
+            "'{id}' is the id of the events of Vapor itself in `vapor timeline`: use another id"
+        )
     })
 }
 
@@ -418,7 +451,6 @@ pub fn secret_key(profile_id: &str, provider: &str, item: &str) -> String {
 mod tests {
     use super::*;
     use vapor_shared::SyncMode;
-    use vapor_shared::config::ProfileConfig;
 
     /// A fixture path that is absolute on this host: `/tmp/x` names no
     /// drive on Windows, where it is a relative path.
@@ -507,6 +539,10 @@ mod tests {
                 ..ProfileConfig::default()
             },
             ProfileConfig {
+                id: constants::timeline::INSTALL_PROFILE_ID.to_string(),
+                ..ProfileConfig::default()
+            },
+            ProfileConfig {
                 id: "good".to_string(),
                 ..ProfileConfig::default()
             },
@@ -514,14 +550,25 @@ mod tests {
                 id: "good".to_string(),
                 ..ProfileConfig::default()
             },
+            ProfileConfig {
+                id: constants::timeline::INSTALL_PROFILE_ID.to_string(),
+                enabled: Some(false),
+                ..ProfileConfig::default()
+            },
         ];
 
         let set = resolve_profile_set_from(&config);
+        assert_eq!(set.problems_of_disabled.len(), 1, "{set:?}");
         assert_eq!(set.profiles.len(), 1);
         assert_eq!(set.profiles[0].id, "good");
-        assert_eq!(set.problems.len(), 3, "{:?}", set.problems);
+        assert_eq!(set.problems.len(), 4, "{:?}", set.problems);
         assert!(set.problems[1].contains("Not A Slug!"));
-        assert!(set.problems[2].contains("`good`"));
+        assert!(
+            set.problems[2].contains("'daemon' is the id of the events of Vapor itself"),
+            "{:?}",
+            set.problems
+        );
+        assert!(set.problems[3].contains("`good`"));
     }
 
     #[test]

@@ -738,8 +738,7 @@ pub struct AutoLaunchOutcome {
 /// Sets `autoLaunch`, and registers or removes the login job and the
 /// supervisor job to match, so the key and the service agree. The key
 /// is written last, once the service is as it says. A refusal changes
-/// neither. A failure keeps the key, and puts back what this call
-/// registered or removed.
+/// neither, and a failure before the key is written keeps it.
 ///
 /// `true` registers the daemon job, starts the daemon, registers the
 /// supervisor job, and replaces a daemon of another build. A
@@ -797,13 +796,25 @@ pub fn set_auto_launch(
     }
 
     if !wanted {
+        // A key that cannot be written is found here, with nothing
+        // removed yet.
+        let key = manager.auto_launch_enabled().unwrap_or(true);
+        manager
+            .record_auto_launch(key)
+            .map_err(|error| refused(error.to_string()))?;
+        let of_this_install = daemon == JobOwner::ThisInstall;
+        // Read before the job that says it is gone.
+        let secret_store_note = jobs
+            .daemon
+            .installed_environment()
+            .ok()
+            .and_then(|job| uninstalled_secret_command_note(&job));
         let removed = (|| -> Result<DaemonLifecycleActionResult, ServiceCommandError> {
             if supervisor == JobOwner::ThisInstall {
                 jobs.supervisor.disable_and_uninstall()?;
             }
-            let action = if matches!(daemon, JobOwner::ThisInstall | JobOwner::Nobody) {
-                manager
-                    .unregister_for_auto_launch(stop_now && daemon == JobOwner::ThisInstall, now)?
+            let action = if of_this_install || daemon == JobOwner::Nobody {
+                manager.unregister_for_auto_launch(stop_now && of_this_install)?
             } else {
                 DaemonLifecycleActionResult::Unchanged
             };
@@ -813,31 +824,49 @@ pub fn set_auto_launch(
         let action = match removed {
             Ok(action) => action,
             Err(error) => {
-                // Register again what this call removed, so the key,
-                // which stays, agrees with the service.
                 let gone = |job: &OwnedInstaller| job.owner().is_ok_and(|o| o == JobOwner::Nobody);
-                let mut restore: Result<(), String> = Ok(());
-                if daemon == JobOwner::ThisInstall && gone(&jobs.daemon) {
-                    restore = manager
-                        .register_for_auto_launch(now)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string());
-                }
-                if supervisor == JobOwner::ThisInstall && gone(&jobs.supervisor) {
-                    restore = restore.and(
+                // A daemon job that is still registered gets its
+                // supervisor back. One that is gone stays gone: a
+                // registration starts the daemon (`RunAtLoad`), also one
+                // that the user stopped or that the guard holds.
+                if supervisor == JobOwner::ThisInstall
+                    && gone(&jobs.supervisor)
+                    && let Err(left) =
                         ensure_supervisor(jobs.daemon.as_ref(), jobs.supervisor.as_ref())
-                            .map(|_| ())
-                            .map_err(|error| error.to_string()),
-                    );
+                {
+                    return Err(ServiceCommandError::Refused(format!(
+                        "{error}; and registering the supervisor job again failed: {left}"
+                    )));
                 }
-                return Err(match restore {
-                    Ok(()) => error,
-                    Err(left) => ServiceCommandError::Refused(format!(
-                        "{error}; and registering again what this command removed failed: {left}"
-                    )),
+                let removed = [(&daemon, &jobs.daemon), (&supervisor, &jobs.supervisor)]
+                    .into_iter()
+                    .any(|(before, job)| *before == JobOwner::ThisInstall && gone(job));
+                return Err(if removed {
+                    let note = secret_store_note
+                        .filter(|_| gone(&jobs.daemon))
+                        .map(|note| format!("; {note}"))
+                        .unwrap_or_default();
+                    ServiceCommandError::Refused(format!(
+                        "{error}. The jobs of this install are removed, and autoLaunch is still \
+                         {key}: run this command again{note}"
+                    ))
+                } else {
+                    error
                 });
             }
         };
+        if of_this_install || daemon == JobOwner::Nobody {
+            manager.forget_unregistered_daemon(now).map_err(|error| {
+                let note = secret_store_note
+                    .as_ref()
+                    .map(|note| format!("; {note}"))
+                    .unwrap_or_default();
+                ServiceCommandError::Refused(format!(
+                    "{error}. autoLaunch is false and the jobs of this install are removed, but \
+                     the crash history of the daemon stays: run this command again{note}"
+                ))
+            })?;
+        }
         let mut notes: Vec<String> = [&supervisor, &daemon]
             .into_iter()
             .filter_map(JobOwner::left_in_place)
@@ -850,6 +879,7 @@ pub fn set_auto_launch(
         if daemon == JobOwner::Nobody && supervisor == JobOwner::Nobody {
             notes.push("no service of this install was registered".to_string());
         }
+        notes.extend(secret_store_note);
         return Ok(AutoLaunchOutcome { action, notes });
     }
 
@@ -869,8 +899,8 @@ pub fn set_auto_launch(
         if !daemon_before {
             removal = removal.and(
                 manager
-                    .unregister_for_auto_launch(false, now)
-                    .map(|_| ())
+                    .unregister_for_auto_launch(false)
+                    .and_then(|_| manager.forget_unregistered_daemon(now))
                     .map_err(|error| error.to_string()),
             );
         }
@@ -1144,7 +1174,7 @@ pub fn kept_secret_command_note(
 
 /// The line that an uninstall prints when the job carried a secret
 /// command: a later install with no variable has none to keep.
-pub fn uninstalled_secret_command_note(job: &[(String, String)]) -> Option<String> {
+fn uninstalled_secret_command_note(job: &[(String, String)]) -> Option<String> {
     installed_secret_command(job).map(|_| {
         format!(
             "the service kept its sign-ins in {}; an install with no {} gives the daemon the \
@@ -1428,6 +1458,7 @@ fn next_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use vapor_lifecycle::{
         AutoLaunchSettingStore, CrashLoopPolicy, FixedWallClock, InMemoryAutoLaunchSettingStore,
         InMemoryLifecycleStateStore, JsonFileError, LifecycleStateStore, PersistedLifecycleState,
@@ -1875,14 +1906,37 @@ mod tests {
         assert_eq!(doors.settings.read().expect("read"), Some(false));
     }
 
-    /// A `vapor.json` that cannot be written: the key keeps `value`.
-    struct RefusesWrites(Option<bool>);
+    /// A `vapor.json` that takes `permits` writes more, and then cannot
+    /// be written: the key keeps `value`.
+    struct RefusesWrites {
+        value: Option<bool>,
+        permits: AtomicUsize,
+    }
+
+    impl RefusesWrites {
+        fn after(permits: usize, value: Option<bool>) -> Arc<Self> {
+            Arc::new(Self {
+                value,
+                permits: AtomicUsize::new(permits),
+            })
+        }
+    }
 
     impl AutoLaunchSettingStore for RefusesWrites {
         fn read(&self) -> Result<Option<bool>, vapor_lifecycle::JsonFileError> {
-            Ok(self.0)
+            Ok(self.value)
         }
-        fn write(&self, _value: bool) -> Result<(), vapor_lifecycle::JsonFileError> {
+        fn write(&self, value: bool) -> Result<(), vapor_lifecycle::JsonFileError> {
+            let permitted = self
+                .permits
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if permitted {
+                assert_eq!(Some(value), self.value, "the write changes no key");
+                return Ok(());
+            }
             Err(vapor_lifecycle::JsonFileError::Parse(
                 "expected value at line 1 column 2".to_string(),
             ))
@@ -1891,7 +1945,7 @@ mod tests {
 
     #[test]
     fn a_true_whose_key_cannot_be_written_removes_what_it_registered() {
-        let doors = doors_over(Arc::new(RefusesWrites(Some(false))), INSTALL, None);
+        let doors = doors_over(RefusesWrites::after(0, Some(false)), INSTALL, None);
         let error = set_auto_launch(
             true,
             false,
@@ -1914,7 +1968,7 @@ mod tests {
     #[test]
     fn a_true_under_a_crash_loop_delay_whose_key_cannot_be_written_removes_the_supervisor() {
         let t0 = Instant::now();
-        let doors = doors_over(Arc::new(RefusesWrites(Some(false))), INSTALL, None);
+        let doors = doors_over(RefusesWrites::after(0, Some(false)), INSTALL, None);
         doors.daemon.install_and_enable().expect("install");
         for _ in 0..2 {
             doors
@@ -1939,29 +1993,205 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_false_whose_key_cannot_be_written_registers_again_what_it_removed() {
-        let doors = doors_over(Arc::new(RefusesWrites(Some(true))), INSTALL, None);
+    /// What keeps a registered daemon down.
+    #[derive(Clone, Copy, Debug)]
+    enum Down {
+        Stopped,
+        Paused,
+    }
+
+    /// Both jobs registered, the key on in `settings`, and the daemon
+    /// kept down.
+    fn a_daemon_kept_down(
+        down: Down,
+        settings: Arc<dyn AutoLaunchSettingStore>,
+        now: Instant,
+    ) -> Doors {
+        let doors = doors_over(settings, INSTALL, None);
         for job in [&doors.daemon, &doors.supervisor] {
             job.install_and_enable().expect("install");
             job.start_daemon().expect("start");
         }
-        let error = set_auto_launch(
-            false,
-            true,
-            AutoLaunchDoor::Key,
-            &doors.service,
-            None,
-            Instant::now(),
-        )
-        .expect_err("the key is not written");
-        assert!(error.to_string().contains("line 1 column 2"), "{error}");
-        for job in [&doors.daemon, &doors.supervisor] {
-            assert_eq!(job.status().expect("status"), ServiceStatus::Running);
+        let manager = &doors.service.manager;
+        manager.check_daemon_health(now).expect("the daemon runs");
+        match down {
+            Down::Stopped => manager.stop_daemon_for_termination(now).expect("stop"),
+            Down::Paused => {
+                doors.daemon.end_process_for_testing();
+                for _ in 0..3 {
+                    manager.register_unexpected_daemon_exit(now).expect("crash");
+                }
+                assert!(manager.is_in_crash_loop_pause());
+            }
         }
+        doors
+    }
+
+    fn set_false(doors: &Doors, now: Instant) -> Result<AutoLaunchOutcome, ServiceCommandError> {
+        set_auto_launch(false, true, AutoLaunchDoor::Key, &doors.service, None, now)
+    }
+
+    #[test]
+    fn a_false_whose_key_cannot_be_written_changes_nothing() {
+        for down in [Down::Stopped, Down::Paused] {
+            let now = Instant::now();
+            let doors = a_daemon_kept_down(down, RefusesWrites::after(0, Some(true)), now);
+            let before = (
+                doors.daemon.operations(),
+                doors.supervisor.operations(),
+                doors.service.manager.crash_loop_state(now),
+            );
+            let reason = refusal(set_false(&doors, now));
+            assert!(
+                reason.contains("autoLaunch keeps its value") && reason.contains("line 1 column 2"),
+                "{down:?}: {reason}"
+            );
+            assert_eq!(
+                (
+                    doors.daemon.operations(),
+                    doors.supervisor.operations(),
+                    doors.service.manager.crash_loop_state(now),
+                ),
+                before,
+                "{down:?}"
+            );
+            assert_eq!(
+                doors.daemon.status().expect("status"),
+                ServiceStatus::Stopped,
+                "{down:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_false_whose_last_write_fails_leaves_the_jobs_removed_and_the_daemon_down() {
+        for down in [Down::Stopped, Down::Paused] {
+            let now = Instant::now();
+            let doors = a_daemon_kept_down(down, RefusesWrites::after(1, Some(true)), now);
+            let before = doors.service.manager.crash_loop_state(now);
+            assert_eq!(
+                refusal(set_false(&doors, now)),
+                "lifecycle error: auto-launch settings failed: auto-launch store parse \
+                 error: expected value at line 1 column 2. The jobs of this install are removed, \
+                 and autoLaunch is still true: run this command again",
+                "{down:?}"
+            );
+            for job in [&doors.daemon, &doors.supervisor] {
+                assert_eq!(
+                    job.status().expect("status"),
+                    ServiceStatus::NotInstalled,
+                    "{down:?}"
+                );
+            }
+            // The next start of the app registers the job again while
+            // the key is on, and the guard still has its say then.
+            assert_eq!(
+                doors.service.manager.crash_loop_state(now),
+                before,
+                "{down:?}"
+            );
+        }
+    }
+
+    /// With no job there is nothing to hold down: the daemon of a later
+    /// `true` starts.
+    #[test]
+    fn a_false_ends_a_crash_loop_pause() {
+        let now = Instant::now();
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
+        let doors = a_daemon_kept_down(Down::Paused, settings, now);
+        set_false(&doors, now).expect("false");
+        let state = doors.service.manager.crash_loop_state(now);
+        assert!(!state.paused, "{state:?}");
+        assert_eq!(state.consecutive_crashes, 0);
+    }
+
+    #[test]
+    fn a_false_that_cannot_clear_the_crash_history_says_what_is_done() {
+        struct RefusesSaves;
+        impl LifecycleStateStore for RefusesSaves {
+            fn load(&self) -> Result<Option<PersistedLifecycleState>, JsonFileError> {
+                Ok(None)
+            }
+            fn save(&self, _: &PersistedLifecycleState) -> Result<(), JsonFileError> {
+                Err(JsonFileError::Parse("no room".to_string()))
+            }
+        }
+        let mut doors = doors(Some(true));
+        doors.daemon.install_other_definition_for_testing(vec![
+            ("VAPOR_DIR".to_string(), INSTALL.to_string()),
+            (
+                "VAPOR_SECRETS_COMMAND".to_string(),
+                "/opt/tools/pass-vapor".to_string(),
+            ),
+        ]);
+        doors.service.manager = durable_manager(doors.daemon.clone(), Arc::new(RefusesSaves));
+        let reason = refusal(set_false(&doors, Instant::now()));
+        // The next run finds no job, so this error is the one place for
+        // the note about the sign-ins.
+        assert!(
+            reason.contains("no room")
+                && reason.contains("autoLaunch is false and the jobs of this install are removed")
+                && reason.contains("external command `pass-vapor`"),
+            "{reason}"
+        );
+        assert!(!doors.service.manager.auto_launch_enabled().expect("key"));
+    }
+
+    /// The next registration has no job to take the secret command
+    /// from, so a removal says where the sign-ins were, also when the
+    /// command fails after it.
+    #[test]
+    fn a_false_says_where_the_removed_job_kept_its_sign_ins() {
+        let now = Instant::now();
+        for (settings, done) in [
+            (
+                Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)))
+                    as Arc<dyn AutoLaunchSettingStore>,
+                true,
+            ),
+            (RefusesWrites::after(1, Some(true)), false),
+        ] {
+            let doors = doors_over(settings, INSTALL, None);
+            doors.daemon.install_other_definition_for_testing(vec![
+                ("VAPOR_DIR".to_string(), INSTALL.to_string()),
+                (
+                    "VAPOR_SECRETS_COMMAND".to_string(),
+                    "/opt/tools/pass-vapor".to_string(),
+                ),
+            ]);
+            let outcome = set_false(&doors, now);
+            let words = match outcome {
+                Ok(outcome) if done => outcome.notes.join("; "),
+                outcome => refusal(outcome),
+            };
+            assert!(
+                words.contains("kept its sign-ins in external command `pass-vapor`"),
+                "{words}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_false_that_cannot_remove_the_daemon_job_puts_its_supervisor_back() {
+        let now = Instant::now();
+        let doors = doors(Some(true));
+        for job in [&doors.daemon, &doors.supervisor] {
+            job.install_and_enable().expect("install");
+            job.start_daemon().expect("start");
+        }
+        doors.daemon.refuse_uninstall_for_testing();
+        let process = doors.daemon.process_for_testing();
+        let error = set_false(&doors, now).expect_err("the job stays");
+        assert!(
+            error.to_string().contains("refused the uninstall")
+                && !error.to_string().contains("are removed"),
+            "{error}"
+        );
+        assert_eq!(doors.daemon.process_for_testing(), process);
         assert_eq!(
-            doors.daemon.operations(),
-            vec!["install", "start", "uninstall", "install", "start"]
+            doors.supervisor.status().expect("status"),
+            ServiceStatus::Running
         );
         assert_eq!(doors.settings.read().expect("read"), Some(true));
     }

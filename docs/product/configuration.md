@@ -84,8 +84,9 @@ The key and the service agree. `vapor config set autoLaunch false`
 removes the daemon job and the supervisor job and stops the daemon, as
 `vapor service uninstall` does; `true` registers them and starts it,
 as `vapor service install` does. The switch of the app and `vapor init
---auto-launch` do the same. A step that fails leaves the key and the
-jobs as they were.
+--auto-launch` do the same. A step that fails leaves the key as it was.
+`false` can fail after it removed the jobs: it says so, and the same
+command again finishes the work.
 
 - A hand edit of the file changes no job. `vapor service status` and
   `vapor doctor` say when the key and the service disagree.
@@ -155,6 +156,13 @@ With `filesystem` this is a local path with the rules of `localRoot`,
 and it must not overlap `localRoot`: one inside the other, or the same
 folder under two spellings on a volume that folds case, refuses to
 sync.
+
+Neither folder can overlap `state` or `logs` of the runtime directory,
+one inside the other or the same folder, because the daemon has the
+databases in `state` open. A profile with such a folder does not run,
+and `vapor status` says why. The one exception is a runtime directory
+with the name `.vapor`, the default, right under the folder: it never
+syncs. Deeper in the folder, it would move with the folder around it.
 
 A profile that gets another cloud folder path, with no folder at that
 path, makes the folder and fills it from the device. It asks nothing
@@ -272,7 +280,7 @@ profile of the pair does not run and `vapor status` gives the reason.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `id` | yes | The profile's name in commands (`--profile <id>`) and on disk. |
+| `id` | yes | The profile's name in commands (`--profile <id>`) and on disk: lowercase letters, digits, `-` and `_`, at most 32. `daemon` is taken: it marks the events of Vapor itself in `vapor timeline`. |
 | `name` | no | A display name. |
 | `enabled` | no | `false` keeps the profile configured but not syncing. |
 | `provider`, `localRoot`, `cloudRoot`, `syncMode` | no | Override the top-level value. |

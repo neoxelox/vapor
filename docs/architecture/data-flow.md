@@ -1903,7 +1903,7 @@ A child of the later folder moves when its name is free in the folder made first
 
 The folder made first is read again before each round of moves, and the merge stops when it left its place. A listing of Drive can be behind: when the listings do not show a folder of the walk, the merge reads it by its id before the highest one goes to the trash, and waits when it is still there.
 
-A child that comes into the later folder while it goes to the trash is found by the listing after that request, as for any merge: it moves into the folder made first at a free name, or the folder comes back out of the trash and the merge ends. A folder that comes back loses the `vaporTwin` mark in the same request, and the cloud root that went to the trash inside it loses its own after that.
+A child that comes into the later folder while it goes to the trash is found by the listing after that request, as for any merge: it moves into the folder made first at a free name, or the folder comes back out of the trash and the merge ends. In the common case that folder is then outside the cloud folder of every profile: no file is lost, what it holds does not sync, and nothing asks. A folder that comes back loses the `vaporTwin` mark in the same request, and the cloud root that went to the trash inside it loses its own after that.
 
 The record lives 20 minutes (`ROOT_RECORD_LIFE`, two times `TWIN_GRACE` of 10 minutes): 10 minutes for a check to find the other folder, and 10 more for the merge that it starts. A check that finds no other folder in the first 10 minutes ends the record, and so does a merge that ends or stops. A folder that an upload of this device still writes into waits for it within that time. A merge spends at most 64 requests in a poll or in a call of the engine, and at most 3 more for its end. They are no part of the 8 requests that a poll has for the checks of files and folders: one pass over a path of four new folders takes more than those.
 
@@ -2513,9 +2513,15 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   user set: neither root has a default. A local root that the system
   refuses to make is no question: the profile holds, its status names
   the folder and the cause, and each root check tries again. A
-  `recreate` answer that the system refuses for a parked profile goes
-  the same way: the answer stays, and no second question opens. A
-  local root that is a symlink is followed to the folder it names. Two
+  `recreate` or `reattach` answer that cannot be carried out, on this
+  device or in the cloud, goes the same way: the status names the
+  root and the cause in place of the question, the answer stays and is
+  tried again, and no second question opens. For a root that went away
+  while the profile ran, the tries come after 5 seconds, 60 seconds,
+  and then each 10 minutes, and a profile that the user paused stays
+  `paused` in the status meanwhile. A profile that started without its
+  local folder tries at each root check. A local root that is a
+  symlink is followed to the folder it names. Two
   adopters that find no marker at the same moment (two profiles of one daemon on one
   cloud folder, two devices on a shared one) end with one identity:
   the marker is published with a hard link, which fails when the name

@@ -167,6 +167,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     let crate::profiles::ProfileSet {
         profiles,
         problems: config_problems,
+        ..
     } = profile_set;
     let filter_options = EventPathFilterOptions::from_config(&config);
     let inputs_source = throttle_inputs_source();

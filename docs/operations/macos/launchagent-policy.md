@@ -227,8 +227,17 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
 - `vapor config set autoLaunch true`, `vapor service install`, and the
   switch register both jobs and start the daemon.
 - The CLI writes the key once the jobs are as it says. A step that
-  fails before that leaves the key as it was, and puts back what that
-  call registered or removed.
+  fails before that leaves the key as it was. `true` then removes the
+  jobs that it registered. `false` first writes the key with the value
+  in effect (`true` when the file does not say), so a `vapor.json` that
+  cannot be written stops it before it removes a job. When only the
+  daemon job cannot be removed, it registers the supervisor job again.
+- One state can stay: the jobs are removed and the key is still `true`,
+  when the stop of the daemon or the last write of `false` fails, or
+  the command is killed before that write. The command registers
+  nothing, because a registration starts the
+  daemon. The same command again ends the state, and so does the next
+  start of the app, which registers the jobs because the key is on.
 - `vapor service bootstrap`, which the app runs at its start, registers
   the jobs when the key is on and removes nothing when it is off. A
   hand edit of `vapor.json` changes no job; `vapor service status` and

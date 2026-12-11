@@ -5,10 +5,11 @@
 //! The public surface is `bootstrap_if_needed`,
 //! `register_for_auto_launch` and `unregister_for_auto_launch` (the
 //! service steps, before the caller writes the key with
-//! `record_auto_launch`), `register_unexpected_daemon_exit`,
+//! `record_auto_launch`), `forget_unregistered_daemon` (the last step of
+//! a removal, after the key), `register_unexpected_daemon_exit`,
 //! `start_daemon_if_allowed`, `stop_daemon_for_termination`,
-//! `replace_daemon`, and `acknowledge_crash_loop_pause`, over a durable-state and
-//! health-check layer:
+//! `replace_daemon`, and `acknowledge_crash_loop_pause`, over a
+//! durable-state and health-check layer:
 //!
 //! - With a [`LifecycleStateStore`] attached, crash-loop bookkeeping is
 //!   hydrated from and persisted to `<vapor_dir>/state/lifecycle.json`,
@@ -350,29 +351,34 @@ impl DaemonLifecycleManager {
     }
 
     /// Removes the daemon job: the service half of turning auto-launch
-    /// off. The key is the caller's to write once every step went
-    /// through.
+    /// off. The key is the caller's to write after it, and then
+    /// [`Self::forget_unregistered_daemon`].
     pub fn unregister_for_auto_launch(
         &self,
         stop_daemon_now: bool,
-        now: Instant,
     ) -> Result<DaemonLifecycleActionResult, DaemonLifecycleError> {
         self.installer.disable_and_uninstall()?;
-        self.with_inner(|inner| {
-            inner.crash_loop_guard.reset();
-            inner.last_crash_at_ms = None;
-            // The service definition is gone; nothing supervises an
-            // unregistered daemon, whether or not it keeps running.
-            inner.daemon_should_be_running = false;
-            inner.awaiting_restart = false;
-            inner.stop_requested_at_ms = stop_daemon_now.then(|| self.wall_clock.now_ms());
-            self.persist_locked(inner, now)
-        })?;
         if stop_daemon_now {
             self.installer.stop_daemon()?;
             return Ok(DaemonLifecycleActionResult::Stopped);
         }
         Ok(DaemonLifecycleActionResult::Unchanged)
+    }
+
+    /// Clears the crash history and the marks of a daemon whose job is
+    /// removed: nothing supervises it, whether or not it keeps running.
+    /// It comes after the key. While the key is still on, the next start
+    /// of the app registers the job again, and a crash-loop pause must
+    /// hold the daemon then.
+    pub fn forget_unregistered_daemon(&self, now: Instant) -> Result<(), DaemonLifecycleError> {
+        self.with_inner(|inner| {
+            inner.crash_loop_guard.reset();
+            inner.last_crash_at_ms = None;
+            inner.daemon_should_be_running = false;
+            inner.awaiting_restart = false;
+            inner.stop_requested_at_ms = None;
+            self.persist_locked(inner, now)
+        })
     }
 
     /// Writes the `autoLaunch` key.
@@ -846,7 +852,7 @@ mod tests {
         let manager = manager_with(installer.clone(), settings.clone());
 
         let result = manager
-            .unregister_for_auto_launch(false, Instant::now())
+            .unregister_for_auto_launch(false)
             .expect("unregister");
 
         assert_eq!(result, DaemonLifecycleActionResult::Unchanged);
@@ -862,7 +868,7 @@ mod tests {
         let manager = manager_with(installer.clone(), settings);
 
         let result = manager
-            .unregister_for_auto_launch(true, Instant::now())
+            .unregister_for_auto_launch(true)
             .expect("unregister");
 
         assert_eq!(result, DaemonLifecycleActionResult::Stopped);

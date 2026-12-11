@@ -551,6 +551,24 @@ is not counted as open work (`README.md`).
       that version is the hidden one. P-60 is the same idea for the
       root. Found by the review of the pull request that cleans up
       after an upload that does not land, 2026-12-11.
+- [ ] P-63 A cloud root that a merge left in Google Drive. Two
+      devices made the same cloud root at one moment, and a file whose
+      name is taken came into the later folder while that folder went
+      to the trash. The folder comes back and the merge ends. When the
+      profile adopted the folder made first, the common case, the
+      later one then stays in Drive outside every sync root. No file
+      is lost. What it holds does not sync, and nothing tells the
+      user. The idea: name that folder once in the log, the timeline,
+      and the status. Found by the build of that merge, 2026-12-11.
+- [ ] P-64 A cloud folder on a disk: a link to a folder inside the
+      cloud folder is followed. The documents say that links are
+      invisible to sync. The filesystem provider refuses a link in a
+      folder above a path only when it leads out of the cloud folder
+      (`scope_in`), so one that leads to another place inside it goes
+      through, for a look at one path too. No listing shows a path
+      under such a link, so only a local file at that path brings the
+      engine there. Found by the build of the fix for a folder that
+      is renamed during a download into it, 2026-12-11.
 - [ ] P-61 Check the count of the Google Drive cache by path. A walk
       or a listing keeps nothing that it found when any trust of a
       folder was dropped while one of its requests ran, wherever that

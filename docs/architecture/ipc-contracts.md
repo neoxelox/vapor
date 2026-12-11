@@ -175,8 +175,12 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   `unconfigured`. `unconfigured` means the daemon is up and has no
   profile to run: none is set, or every one is disabled. It syncs
   nothing, creates no folder, and `run.reason` names the command that
-  helps. A `vapor.json` that does not parse, or whose profiles have no
-  valid id, is `error`, with the problem as the reason. `starting` covers a profile's first check of its
+  helps. A `vapor.json` that does not parse is `error`, with the
+  problem as the reason. So is an entry of `profiles` that the daemon
+  skips, such as one with no valid id, also next to a profile that
+  runs: the entry has no row in `profiles`, and the reason names it. A
+  disabled entry counts for nothing here.
+  `starting` covers a profile's first check of its
   cloud folder, which runs on a worker so the socket answers at once,
   and the wait while the cloud cannot be reached for now (no route, a
   rate limit, a server error): the reason names the cause, and the
@@ -333,7 +337,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
 - `Timeline` returns the bounded activity buffer: `entries` of
   `{timestampMs, kind, message, profileId}`, newest last, and
-  `truncated`.
+  `truncated`. `profileId` is `daemon` for an event of the whole
+  install, and no profile can have that id.
 - `kind` is one of `run-state`, `throttle`, `profile`, `config`,
   `decision`, `conflict` (a file Vapor kept both versions of; the
   message names it, and says how many more when a tick made several),

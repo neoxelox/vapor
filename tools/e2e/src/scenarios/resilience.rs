@@ -153,7 +153,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S192",
             name: "first-local-root-refused",
-            proves: "a first local folder that the system refuses to make holds the profile with no question: the status names the folder and the cause, the log gets one line, and the profile starts and syncs with no restart when the permission is there",
+            proves: "a first local folder that the system refuses to make holds the profile with no question: the status names the folder and the cause, the log gets one line, and the profile starts and syncs with no restart when the permission is there; when that folder goes away later and the system refuses the new one that recreate orders, the status gives the cause in place of the answered question, and the folder is made and filled when the permission is there",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: first_local_root_refused,
@@ -1383,18 +1383,23 @@ fn first_local_root_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.start_daemon_in(&home, DaemonKind::CliRun, false)?;
     let cli = ctx.cli();
     cli.wait_run_state("error", Duration::from_secs(30))?;
-    let reason = cli
-        .status()
-        .and_then(|status| {
-            status
-                .profiles
-                .first()
-                .map(|profile| profile.run.reason.clone())
-        })
-        .unwrap_or_default();
+    let reason = || {
+        cli.status()
+            .and_then(|status| {
+                status
+                    .profiles
+                    .first()
+                    .map(|profile| profile.run.reason.clone())
+            })
+            .unwrap_or_default()
+    };
+    let says_why = |reason: &str| {
+        reason.contains(&home.local.display().to_string()) && reason.contains("permission denied")
+    };
     ensure!(
-        reason.contains(&home.local.display().to_string()) && reason.contains("permission denied"),
-        "the status must name the folder and why it is not made: {reason:?}"
+        says_why(&reason()),
+        "the status must name the folder and why it is not made: {:?}",
+        reason()
     );
     // Longer than the time between two tries.
     std::thread::sleep(Duration::from_secs(
@@ -1422,7 +1427,31 @@ fn first_local_root_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
     ctx.wait_exists(&home.cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder is adopted now. When it goes away, Vapor asks, and the
+    // system refuses the new folder that the answer orders.
+    fs::remove_dir_all(&home.local)?;
+    set_mode(&locked, 0o555)?;
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the status to say why the folder is not made again",
+        || says_why(&reason()),
+    )?;
+    ensure!(!home.local.exists(), "the system refused the folder");
+
+    set_mode(&locked, 0o755)?;
+    // Longer than the minute between the second try and the third.
+    cli.wait_run_state("running", Duration::from_secs(120))?;
+    for name in ["from-cloud.txt", "after.txt"] {
+        ctx.wait_exists(&home.local.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.allow_warning(HOLD_LINE);
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("Could not apply an answered decision");
     Ok(())
 }
 

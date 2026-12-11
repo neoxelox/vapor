@@ -1743,7 +1743,7 @@ impl MultiProfileRuntime {
             );
             self.timeline.push(
                 constants::timeline::KIND_CONFIG,
-                "daemon",
+                constants::timeline::INSTALL_PROFILE_ID,
                 format!("applied live settings: {}", live_keys.join(", ")),
                 self.clock.now_system(),
             );
@@ -2516,6 +2516,18 @@ impl MultiProfileRuntime {
         };
         snapshot.run_reason = daemon_run_reason(&snapshot.profiles, &snapshot.run_state)
             .unwrap_or(snapshot.run_reason);
+        // An entry that the daemon skips has no row. It counts as a
+        // profile that cannot run does, and the reason names it also
+        // next to such a profile. With no profile the reason has it.
+        if !self.config_problems.is_empty() && !snapshot.profiles.is_empty() {
+            let error = RunState::Error.wire_name();
+            let mut reason = self.config_problems.join("; ");
+            if snapshot.run_state == error && !snapshot.run_reason.is_empty() {
+                reason = format!("{}; {reason}", snapshot.run_reason);
+            }
+            snapshot.run_state = error.to_string();
+            snapshot.run_reason = reason;
+        }
         snapshot
     }
 }
@@ -6675,6 +6687,68 @@ mod tests {
             "the profile that the file refuses does not go on"
         );
         assert!(composed(&multi, "mirror"));
+    }
+
+    #[test]
+    fn the_status_names_an_entry_that_the_daemon_skips_next_to_a_profile_that_runs() {
+        use crate::clock::Clock as _;
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let config_path = temp.path().join("vapor.json");
+        let entry = |id: &str, cloud: &str, enabled: bool| {
+            serde_json::json!({
+                "id": id,
+                "enabled": enabled,
+                "localRoot": temp.path().join(format!("{id}-local")),
+                "cloudRoot": temp.path().join(cloud),
+            })
+        };
+        let profiles =
+            |entries: &[serde_json::Value]| serde_json::json!({ "profiles": entries }).to_string();
+        let skipped = constants::timeline::INSTALL_PROFILE_ID;
+        let work = entry("work", "work-cloud", true);
+        let with_a_skipped_one = profiles(&[entry(skipped, "cloud", true), work.clone()]);
+        std::fs::write(&config_path, with_a_skipped_one).expect("seed config");
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        multi.tick_all(clock.now_system());
+        let status = multi.aggregate_status(clock.now_system());
+        assert_eq!(status.run_state, RunState::Error.wire_name());
+        assert!(
+            status.run_reason.contains("profile 1 does not sync"),
+            "{}",
+            status.run_reason
+        );
+        let rows: Vec<_> = status.profiles.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(rows, ["work"]);
+        assert_ne!(status.profiles[0].run.state, RunState::Error.wire_name());
+
+        // Next to a profile that cannot run, the reason names both.
+        let broken = entry("broken", "broken-local/inside", true);
+        let mut status_with = |entries: &[serde_json::Value], written: u64| {
+            rewrite_config(&config_path, &profiles(entries), written);
+            clock.advance(Duration::from_secs(2));
+            multi.tick_all(clock.now_system());
+            multi.aggregate_status(clock.now_system())
+        };
+        let status = status_with(&[entry(skipped, "cloud", true), work.clone(), broken], 5);
+        for named in ["profile 1 does not sync", "is inside localRoot"] {
+            assert!(
+                status.run_reason.contains(named),
+                "{named}: {}",
+                status.run_reason
+            );
+        }
+
+        // A disabled entry syncs nothing by the choice of the user.
+        for (entries, written) in [
+            (vec![entry(skipped, "cloud", false), work.clone()], 10),
+            (vec![work], 15),
+        ] {
+            let status = status_with(&entries, written);
+            assert_eq!(status.profiles.len(), 1);
+            assert_eq!(status.run_state, status.profiles[0].run.state);
+            assert_ne!(status.run_state, RunState::Error.wire_name());
+        }
     }
 
     #[test]

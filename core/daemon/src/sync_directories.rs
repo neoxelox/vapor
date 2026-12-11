@@ -83,6 +83,59 @@ pub fn unusable_root(config: &vapor_shared::config::VaporConfig) -> Option<Strin
     None
 }
 
+/// Why a root of `config`, which resolves to `scope`, cannot sync
+/// because the files that Vapor works with are in it or around it, if
+/// they are. The databases in `state` are open and locked while the
+/// daemon runs, and a daemon that reads one as a file to sync loses its
+/// locks on it; the logs get a line for each file that syncs. A runtime
+/// directory under the name that never syncs (`.vapor`) may lie in a
+/// root, right under it: deeper, it would move and go with the synced
+/// folder around it.
+pub fn runtime_files_overlap(
+    config: &vapor_shared::config::VaporConfig,
+    scope: &SyncScope,
+    runtime_directory: &Path,
+) -> Option<String> {
+    use constants::config as keys;
+    let cloud_on_this_device = (config.provider.trim() == constants::provider::FILESYSTEM)
+        .then(|| PathBuf::from(&scope.cloud_root));
+    let roots = [
+        (keys::KEY_LOCAL_ROOT, scope.local_root.clone()),
+        (keys::KEY_CLOUD_ROOT, cloud_on_this_device),
+    ];
+    let folds_case = &crate::name_collision::folds_case_at;
+    let own_directories = [
+        constants::runtime::STATE_DIRECTORY_NAME,
+        constants::runtime::LOGS_DIRECTORY_NAME,
+    ]
+    .map(|name| OverlapPath::of(&runtime_directory.join(name), folds_case));
+    roots.into_iter().find_map(|(key, root)| {
+        let root = OverlapPath::of(&root?, folds_case);
+        let own = own_directories.iter().find(|own| {
+            if root.compared.starts_with(&own.compared) {
+                return true;
+            }
+            // The name as it is written: the ignore rule does not fold it.
+            let first_name = own
+                .shown
+                .components()
+                .nth(root.compared.components().count());
+            own.compared.starts_with(&root.compared)
+                && !first_name.is_some_and(|name| {
+                    constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES
+                        .iter()
+                        .any(|internal| name.as_os_str() == *internal)
+                })
+        })?;
+        Some(format!(
+            "`{key}` ({}) overlaps {}, which holds files that Vapor itself works with and \
+             cannot sync; choose another folder",
+            root.shown.display(),
+            own.shown.display()
+        ))
+    })
+}
+
 fn is_relative(raw: &str) -> bool {
     let trimmed = raw.trim();
     !(trimmed == "~" || trimmed.starts_with("~/") || Path::new(trimmed).is_absolute())
@@ -408,6 +461,61 @@ mod tests {
         let scope = resolve_scope(&config, Some(home.as_path()));
 
         assert_eq!(scope.cloud_root, "/Backups/Vapor");
+    }
+
+    #[test]
+    fn a_root_that_overlaps_the_runtime_files_is_refused_unless_they_never_sync() {
+        let temp = TempDir::new().expect("temp dir");
+        let base = vapor_shared::paths::canonicalize(temp.path()).expect("canonical base");
+        let problem = |provider: &str, local: &Path, cloud: &Path, runtime: &Path| {
+            let config = VaporConfig {
+                provider: provider.to_string(),
+                local_root: Some(local.to_string_lossy().into_owned()),
+                cloud_root: Some(cloud.to_string_lossy().into_owned()),
+                ..VaporConfig::default()
+            };
+            runtime_files_overlap(&config, &resolve_with_config(&config), runtime)
+        };
+        let disk = constants::provider::FILESYSTEM;
+        let docs = base.join("docs");
+        let apart = base.join("apart");
+        let custom = docs.join("tools").join("vapor-state");
+        std::fs::create_dir_all(&custom).expect("runtime directory");
+
+        let held = problem(disk, &docs, &apart, &custom).expect("it holds the databases");
+        assert!(held.contains("`localRoot`"), "{held}");
+        let held = problem(disk, &apart, &docs, &custom).expect("a disk folder is read too");
+        assert!(held.contains("`cloudRoot`"), "{held}");
+        assert_eq!(
+            problem(constants::provider::GDRIVE, &apart, &docs, &custom),
+            None,
+            "the cloud folder of an account is no path on this device"
+        );
+        assert_eq!(problem(disk, &docs, &apart, &base.join("elsewhere")), None);
+
+        // The name that never syncs, right under the root.
+        let named = |folder: &Path| folder.join(constants::runtime::VAPOR_DIRECTORY_NAME);
+        assert_eq!(problem(disk, &docs, &apart, &named(&docs)), None);
+        assert!(
+            problem(disk, &docs, &apart, &named(&docs.join("tools"))).is_some(),
+            "it goes where the synced folder around it goes"
+        );
+        assert!(
+            problem(disk, &docs, &apart, &docs.join(".Vapor")).is_some(),
+            "the ignore rule does not know this name, also before the folder is there"
+        );
+
+        // A root in the runtime directory, whatever its name is.
+        for runtime in [custom, named(&docs)] {
+            for inside in ["state", "state/profiles", "logs"] {
+                let root = runtime.join(inside);
+                assert!(
+                    problem(disk, &root, &apart, &runtime).is_some(),
+                    "{}",
+                    root.display()
+                );
+            }
+        }
     }
 
     #[test]
