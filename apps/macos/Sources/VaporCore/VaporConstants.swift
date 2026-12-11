@@ -290,6 +290,32 @@ public enum VaporConstants {
     public static let profileScope = "profile"
   }
 
+  /// The kinds of the events of `vapor timeline`. Mirrors
+  /// `core/shared/src/constants.rs::timeline`.
+  public enum TimelineKind: String, CaseIterable, Sendable {
+    case runState = "run-state"
+    case throttle
+    case profile
+    case config
+    case decision
+    case conflict
+    case collision
+    case mirror
+    case cloudDelete = "cloud-delete"
+    case failure
+    case reconcile
+    case feed
+    case cloudRoot = "cloud-root"
+    case signIn = "sign-in"
+    case cloudFull = "cloud-full"
+    case deviceFull = "device-full"
+    case trashRoom = "trash-room"
+
+    /// The profile id of an event of the whole install, such as a change
+    /// of the settings. No profile can have it.
+    public static let installProfileId = "daemon"
+  }
+
   public enum ServiceResult {
     public static let unchanged = "unchanged"
     public static let started = "started"

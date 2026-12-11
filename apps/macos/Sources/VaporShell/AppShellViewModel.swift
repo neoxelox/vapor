@@ -10,6 +10,7 @@ public final class AppShellViewModel: ObservableObject {
   @Published public internal(set) var state: AppShellState = .initial
   /// The profiles of the install, and the one that the window shows.
   @Published public internal(set) var profileSelection: ProfileSelection
+  @Published var activity = ActivityPane()
   var daemonLifecycleManager: DaemonLifecycleManager
   let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore

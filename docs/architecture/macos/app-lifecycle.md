@@ -175,6 +175,13 @@ A read can be on its way when an action ends. It shows the daemon as it
 was before, so the app drops it and takes the read that the action
 asked for.
 
+The Activity pane asks for the events itself, with one `vapor timeline
+--json`: when it comes on the screen, and with each read above, once
+for an action and the reads that follow it. One answer holds the events
+of every profile, so another selected profile starts no process. While
+the pane is not on the screen (another pane shows, or the window is
+closed, minimized, or covered), or with no profile, it starts nothing.
+
 An action that the CLI refuses shows the CLI's own message at the
 place of the action: under its button or toggle, or as the second line
 of its menu item. A start or a restart in the crash-loop pause is a

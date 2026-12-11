@@ -304,6 +304,18 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return OpenQuestionList(questions: questions, skippedProfiles: response.skippedProfiles)
   }
 
+  public func timeline() throws -> TimelineEventList {
+    let arguments = ["timeline", "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: TimelineResponse = try decode(data: data, arguments: arguments)
+    let events = (response.entries ?? []).map {
+      TimelineEvent(
+        profileId: $0.profileId ?? "", kind: $0.kind, message: $0.message,
+        timestampMs: $0.timestampMs)
+    }
+    return TimelineEventList(oldestFirst: events, isTruncated: response.truncated ?? false)
+  }
+
   public func reconcile() throws {
     try control("reconcile")
   }
@@ -386,6 +398,19 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
     let decisions: [Decision]
     let skippedProfiles: [String]
+  }
+
+  /// Mirrors `core/ipc/src/protocol.rs::TimelineResponse`.
+  private struct TimelineResponse: Decodable {
+    struct Entry: Decodable {
+      let timestampMs: UInt64
+      let kind: String
+      let message: String
+      let profileId: String?
+    }
+
+    let entries: [Entry]?
+    let truncated: Bool?
   }
 
   private struct StatusResponse: Decodable {

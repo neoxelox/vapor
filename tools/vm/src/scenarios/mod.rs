@@ -4,6 +4,7 @@
 
 use crate::scenario::Scenario;
 
+pub mod activity;
 pub mod app;
 pub mod finder;
 pub mod install;
@@ -17,6 +18,7 @@ pub fn all() -> Vec<Scenario> {
     let mut list = Vec::new();
     list.extend(install::scenarios());
     list.extend(app::scenarios());
+    list.extend(activity::scenarios());
     list.extend(states::scenarios());
     list.extend(menu::scenarios());
     list.extend(window::scenarios());

@@ -70,7 +70,7 @@ Available now:
 - 🚀 **Always on.** It starts at login, restarts after a crash with or without the app open, and stops retrying when something is really broken.
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync now.** Changes wait while paused, and Sync now compares both folders right away.
-- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. A live timeline and a support report with your file names hidden come with it.
+- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app lists the recent activity of each profile, `vapor timeline` prints it, and a support report hides your file names.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
@@ -79,7 +79,7 @@ Available now:
 
 In flight and coming next:
 
-- 🪟 **Diagnostics window.** Throttle reason, queue, open questions, and timeline in the Mac app.
+- 🪟 **Diagnostics window.** Throttle reason, queue, and open questions in the Mac app.
 - 🚪 **First-run setup.** The Mac app asks for the cloud and the two folders, in place of the terminal command.
 - 🔔 **Notifications.** A system notification when Vapor has a question for you.
 - 🖥️ **Windows and Linux apps.** The same runtime as the Mac app.

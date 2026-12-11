@@ -37,6 +37,7 @@ Current implementation notes:
   - When the command ends well, the main window opens in front of the browser, and the app reads the daemon until it no longer asks for that sign-in, within the bounds of the reads after an action. The daemon notices a new sign-in at its next root check, up to 15 seconds later. Until then the notice says that the sign-in is stored and that sync starts again soon, so the app never claims more than the daemon confirms.
   - `Quit Vapor` ends a sign-in that still waits.
   - The ellipsis follows the HIG rule for a button that needs more input before the action completes; the input happens in the browser, where Google's consent page belongs.
+- The Activity pane lists the events of the selected profile from `vapor timeline --json`, the newest first, one section for each day, in the daemon's own words. It is a native `List`, one row for each event with a symbol, the kind, the time on the clock of the device, and the message, which can be selected and copied. An event of the whole install, such as a changed setting, is in the list of every profile and says "All profiles". The pane holds the last answer only, writes it nowhere, and drops it when the user leaves the pane. A read that fails keeps the list under a notice with the CLI's reason and the time of the last read. When the daemon left older events out of its answer, the last row says so. When the app reads: `docs/architecture/macos/app-lifecycle.md`.
 - `Restart sync`, on the Diagnostics page and next to a setting that needs it, acts on the registered LaunchAgent only. With Start Vapor at login off there is none, and in a crash-loop pause no start works; the control is disabled for both (`AppShellState.canRestart`). A restart that the crash-loop guard holds for some seconds is no failure: the state says how long it waits, and the supervisor does it. A `not-installed` answer from `vapor service restart` leaves the surface at Stopped rather than Error.
 - The app never writes `cloudRoot` unless the user set one. Neither root has a default: the suggestion for each provider comes from `vapor profiles add`.
 - Settings/config surface includes `language`, which defaults UI copy to English and falls back to English again if a requested catalog is unavailable.
@@ -137,9 +138,9 @@ meet in one file.
 |---|---|
 | `Sources/VaporCore/` | state, configuration, localization, and the calls to the `vapor` CLI; no view |
 | `Sources/VaporShell/` | `AppShellViewModel`, with one extension file for each group of actions; only this target can write the state |
-| `Sources/Vapor/` | the app itself, the main window, and the menu bar item |
+| `Sources/Vapor/` | the app itself, the main window, the menu bar item, and what the panes share (`PaneVisibility.swift`) |
 | `Sources/Vapor/Sidebar/` | the profile switcher, and the list of the places in the window: a pane adds itself to `SidebarItem.all` with one entry, at its place in the fixed order |
-| `Sources/Vapor/Overview/`, `Diagnostics/`, `Settings/`, `MenuBar/` | the parts of the window and the menu, one view for each control group |
+| `Sources/Vapor/Overview/`, `Activity/`, `Diagnostics/`, `Settings/`, `MenuBar/` | the parts of the window and the menu, one view for each control group |
 | `Sources/Vapor/Notices/` | the messages that the parts of the window share, one file for each |
 | `Tests/VaporCoreTests/`, `Tests/VaporAppTests/` | the logic tests: of `VaporCore`, and of `VaporShell` and `Vapor` |
 | `Tests/VaporTestSupport/` | the fake of the CLI calls that both test targets use; in no product |

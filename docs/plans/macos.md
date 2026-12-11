@@ -51,7 +51,10 @@ or durable state in Swift.
      The states and their order are in `apps/macos/README.md` ("The
      states").
    - Controls: `Pause`/`Resume`, `Sync now`, the one action that the
-     state needs, diagnostics panel, timeline tab.
+     state needs, diagnostics panel.
+   - Activity pane: the recent events of the selected profile, newest
+     first, as the daemon holds them. The app writes none of them down,
+     so a daemon that starts again starts an empty list.
    - Consumes Keychain via macOS-native APIs (production `SecretStore`
      implementation in `core/platform/secrets/macos.rs`).
    - Invokes the Rust-backed lifecycle layer (`core/lifecycle`) for

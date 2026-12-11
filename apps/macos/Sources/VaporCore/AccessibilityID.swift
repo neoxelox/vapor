@@ -26,6 +26,7 @@ public enum AccessibilityID {
 
   public enum Sidebar {
     public static let overview = "sidebar.overview"
+    public static let activity = "sidebar.activity"
     public static let decisions = "sidebar.decisions"
     public static let diagnostics = "sidebar.diagnostics"
     public static let profileSwitcher = "sidebar.profile-switcher"
@@ -60,6 +61,20 @@ public enum AccessibilityID {
     public static func profileState(_ id: String) -> String { "overview.profile-state.\(id)" }
     public static func profileReason(_ id: String) -> String { "overview.profile-reason.\(id)" }
     public static func profilePause(_ id: String) -> String { "overview.profile-pause.\(id)" }
+  }
+
+  public enum Activity {
+    /// What the pane says when it has no event to show.
+    public static let message = "activity.message"
+    public static let messageDetail = "activity.message-detail"
+    /// Each event has these three, so the first match is the newest.
+    public static let eventKind = "activity.event-kind"
+    public static let eventTime = "activity.event-time"
+    public static let eventMessage = "activity.event-message"
+    public static let olderEventsLeftOut = "activity.older-events-left-out"
+    /// Why the list is not a new one, and when it was read.
+    public static let outdated = "activity.outdated"
+    public static let lastRead = "activity.last-read"
   }
 
   public enum Diagnostics {
