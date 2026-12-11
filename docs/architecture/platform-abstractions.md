@@ -81,7 +81,8 @@ Callback discipline: the OS callback only normalizes the kind and pushes
 onto the channel. A change of permissions of a folder that the watcher
 left out goes to the thread that adds its watch; the callback makes no
 watch call and walks no folder. No DB / hash / network work in the
-callback path.
+callback path. A folder behind a link gets no watch; the root itself is
+watched where its links lead.
 Per-component symlink resolution runs on the runtime thread, not in the
 callback. See `docs/architecture/data-flow.md` §"Local to remote".
 

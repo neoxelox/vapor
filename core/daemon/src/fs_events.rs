@@ -681,6 +681,9 @@ pub fn normalize_event_path(watch_root: &Path, event_path: &Path) -> Option<Path
     }
 }
 
+/// Whether an event at `candidate` is about an entry of the watch root.
+/// A link on the way to it leads to another folder, so an event behind
+/// one is not. The entry itself can be a link that leads into the root.
 pub fn resolve_event_path_within_watch_root(watch_root: &Path, candidate: &Path) -> bool {
     path_resolves_within_watch_root(watch_root, candidate)
 }
@@ -742,8 +745,11 @@ fn path_resolves_within_watch_root(watch_root: &Path, candidate: &Path) -> bool 
         };
         // A path under a file names nothing: the event of the file
         // carries the change. Unix says so with `NotADirectory` at the
-        // next step, while Windows calls such a path "not found".
-        if holds_nothing && components.peek().is_some() {
+        // next step, while Windows calls such a path "not found". A path
+        // under a link names an entry of another folder, also when the
+        // link leads into the root: that entry has a path of its own.
+        let through_a_link = next_path != resolved_path.join(part);
+        if (holds_nothing || through_a_link) && components.peek().is_some() {
             return false;
         }
         resolved_path = next_path;
@@ -935,9 +941,13 @@ mod tests {
                 &watch_root,
                 &at("to-a-file/c.txt")
             ));
-            assert!(resolve_event_path_within_watch_root(
+            assert!(!resolve_event_path_within_watch_root(
                 &watch_root,
                 &at("to-a-folder/new.txt")
+            ));
+            assert!(resolve_event_path_within_watch_root(
+                &watch_root,
+                &at("to-a-folder")
             ));
         }
     }
@@ -980,7 +990,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_resolving_inside_watch_root_is_accepted_by_resolve_helper() {
+    fn an_event_behind_a_link_into_the_watch_root_is_dropped() {
         let temp_dir = TempDir::new().expect("temp dir");
         let watch_root = temp_dir.path().join("watch");
         let target_root = watch_root.join("nested/target");
@@ -988,10 +998,13 @@ mod tests {
         symlink(watch_root.join("nested"), watch_root.join("alias"))
             .expect("create inside symlink");
 
-        let candidate = watch_root.join("alias/target");
+        assert!(!resolve_event_path_within_watch_root(
+            &watch_root,
+            &watch_root.join("alias/target")
+        ));
         assert!(resolve_event_path_within_watch_root(
             &watch_root,
-            &candidate
+            &target_root
         ));
     }
 

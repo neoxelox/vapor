@@ -9,7 +9,7 @@
 //! `docs/architecture/data-flow.md` §Decisions and
 //! `docs/architecture/conflict-resolution.md`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -125,7 +125,9 @@ pub fn list_decisions(load: &VaporConfigLoadResult, include_closed: bool) -> Dec
                 Ok(records) => decisions.extend(
                     records
                         .into_iter()
-                        .filter(|record| !is_settled_conflict(record))
+                        .filter(|record| {
+                            !is_settled_conflict(profile.scope.local_root.as_deref(), record)
+                        })
                         .map(|record| to_json(&profile.id, trashes, record)),
                 ),
                 Err(_) => skipped_profiles.push(profile.id.clone()),
@@ -142,11 +144,11 @@ pub fn list_decisions(load: &VaporConfigLoadResult, include_closed: bool) -> Dec
 /// An open conflict question with no copy left (resolved in the Finder
 /// while the daemon was stopped). The daemon closes it on its next
 /// pass; until then a listing does not show it.
-fn is_settled_conflict(record: &DecisionRecord) -> bool {
+fn is_settled_conflict(local_root: Option<&Path>, record: &DecisionRecord) -> bool {
     record.kind == constants::decision::KIND_CONFLICT
         && record.is_open()
         && match record.path.as_deref() {
-            Some(path) => matches!(Conflict::find(path), Ok(None)),
+            Some(path) => matches!(Conflict::find_in(local_root, path), Ok(None)),
             None => true,
         }
 }
@@ -272,7 +274,7 @@ pub(crate) fn answer_conflict(
             "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
         ));
     }
-    let found = Conflict::find(&original).map_err(|error| {
+    let found = Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
         format!(
             "cannot list the folder of {}: {error}; the question stays open",
             original.display()
@@ -318,7 +320,7 @@ pub(crate) fn answer_conflict(
     });
     if let Err(error) = kept {
         db.reopen_decision(id).map_err(|error| error.to_string())?;
-        if let Ok(Some(now_found)) = Conflict::find(&original) {
+        if let Ok(Some(now_found)) = Conflict::find_in(trash.sync_root(), &original) {
             let asked = conflict::question(&now_found, device_id, enabled);
             db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence)
                 .map_err(|error| error.to_string())?;
@@ -518,7 +520,7 @@ mod tests {
                 TrashSettings::default(),
                 Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
             );
-            let found = Conflict::find(&original)
+            let found = Conflict::find_in(None, &original)
                 .expect("listable")
                 .expect("a conflict");
             let asked = conflict::question(&found, "this-mac", true);

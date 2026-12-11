@@ -54,7 +54,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S29",
             name: "push-only-mirror",
-            proves: "push-only uploads local content, overwrites a divergent cloud edit, and removes a cloud-only file without ever downloading",
+            proves: "push-only uploads local content, overwrites a divergent cloud edit, and removes a cloud-only file without ever downloading; a cloud folder with the name of a link here goes, and no file of where the link leads goes up",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: push_only_mirror,
@@ -207,6 +207,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: type_mismatch_decision,
+        },
+        Scenario {
+            id: "S196",
+            name: "link-in-the-place-of-a-synced-folder",
+            proves: "a synced folder that the user moves out of the local folder, with a link left in its place, stays in the cloud with every file and opens one type-mismatch decision with two answers; no file is read, sent, changed, or written where the link leads, also when the cloud folder changes; prefer-cloud moves the link alone to the trash and brings the folder down",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: link_in_the_place_of_a_synced_folder,
         },
         Scenario {
             id: "S50",
@@ -610,9 +618,13 @@ fn push_only_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
     fs::create_dir_all(&home.local)?;
     write_file(&home.local.join("shared.txt"), "local version\n")?;
     write_file(&home.local.join("local-only.txt"), "must upload\n")?;
+    #[cfg(unix)]
+    let elsewhere = link_to_a_folder_outside(ctx, "linked")?;
     ctx.configure_scope(&home)?;
     ctx.cli().config_set("syncMode", "push-only")?;
     ctx.start_daemon_confirming_one_way()?;
+    #[cfg(unix)]
+    ctx.wait_absent(&home.cloud.join("linked"), CONVERGE_TIMEOUT)?;
     ctx.wait_exists(&home.cloud.join("local-only.txt"), CONVERGE_TIMEOUT)?;
     ctx.wait_absent(&home.cloud.join("cloud-only.txt"), CONVERGE_TIMEOUT)?;
     ctx.wait_same_content(
@@ -633,6 +645,18 @@ fn push_only_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
             && !tree_contains_content(&home.cloud, b"the cloud version of shared\n"),
         "push-only kept the cloud version somewhere (strict mirror must not)"
     );
+    #[cfg(unix)]
+    {
+        ensure!(
+            fs::symlink_metadata(home.local.join("linked"))?.is_symlink(),
+            "the link of the user left the local folder"
+        );
+        ensure!(
+            !tree_contains_content(&home.cloud, b"never part of the sync\n"),
+            "push-only sent a file from outside the local folder"
+        );
+        ensure_outside_is_untouched(&elsewhere)?;
+    }
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }
@@ -2101,6 +2125,148 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
 #[cfg(not(unix))]
 fn unsyncable_name_decision(_ctx: &mut Ctx) -> Result<(), Failure> {
     Err(Failure::new("non-UTF-8 names need a Unix host"))
+}
+
+/// What [`link_to_a_folder_outside`] puts where the link leads.
+#[cfg(unix)]
+const OUTSIDE: [(&str, &str); 2] = [
+    ("mine.txt", "never part of the sync\n"),
+    ("shared.txt", "outside the sync\n"),
+];
+
+/// A link `name` in the local folder that leads out of it, and a cloud
+/// folder of that name. Returns the folder that the link leads to.
+#[cfg(unix)]
+pub(crate) fn link_to_a_folder_outside(
+    ctx: &Ctx,
+    name: &str,
+) -> Result<std::path::PathBuf, Failure> {
+    let home = &ctx.primary;
+    let outside = ctx.sandbox.root.join("outside");
+    for (file, content) in OUTSIDE {
+        write_file(&outside.join(file), content)?;
+    }
+    fs::create_dir_all(&home.local)?;
+    std::os::unix::fs::symlink(&outside, home.local.join(name))?;
+    write_file(
+        &home.cloud.join(name).join("shared.txt"),
+        "of the cloud folder\n",
+    )?;
+    Ok(outside)
+}
+
+/// The folder that the link leads to holds what it held.
+#[cfg(unix)]
+pub(crate) fn ensure_outside_is_untouched(outside: &Path) -> Result<(), Failure> {
+    let mut names: Vec<_> = fs::read_dir(outside)?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    ensure!(
+        names == OUTSIDE.map(|(file, _)| file),
+        "the folder outside the sync changed: {names:?}"
+    );
+    for (file, content) in OUTSIDE {
+        ensure!(
+            read_string(&outside.join(file))? == content,
+            "a file outside the sync changed: {file}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn link_in_the_place_of_a_synced_folder(_ctx: &mut Ctx) -> Result<(), Failure> {
+    Err(Failure::new("the scenario needs a Unix host"))
+}
+
+#[cfg(unix)]
+fn link_in_the_place_of_a_synced_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let photos = home.local.join("photos");
+    let in_the_cloud = home.cloud.join("photos");
+    let mark = ctx.mark();
+    write_file(&photos.join("a.txt"), "first\n")?;
+    write_file(&photos.join("trip/b.txt"), "second\n")?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder goes to a larger disk, with a link in its place. The
+    // folder there holds a file that the user never put in the sync.
+    let larger_disk = ctx.sandbox.root.join("larger-disk");
+    fs::rename(&photos, &larger_disk)?;
+    write_file(&larger_disk.join("mine.txt"), "never part of the sync\n")?;
+    std::os::unix::fs::symlink(&larger_disk, &photos)?;
+    ctx.cli().reconcile()?;
+    let cli = ctx.cli();
+    let mut open = Vec::new();
+    wait::wait_until(Duration::from_secs(60), "a question about the link", || {
+        open = open_decisions(&cli).unwrap_or_default();
+        !open.is_empty()
+    })?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    // The cloud folder changes while the question is open.
+    write_file(&in_the_cloud.join("a.txt"), "changed in the cloud\n")?;
+    write_file(&in_the_cloud.join("trip/new.txt"), "new in the cloud\n")?;
+    fs::remove_file(in_the_cloud.join("trip/b.txt"))?;
+    ctx.cli().reconcile()?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    let outside_is_untouched = || -> Result<(), Failure> {
+        ensure!(
+            read_string(&larger_disk.join("a.txt"))? == "first\n"
+                && read_string(&larger_disk.join("trip/b.txt"))? == "second\n"
+                && read_string(&larger_disk.join("mine.txt"))? == "never part of the sync\n"
+                && !larger_disk.join("trip/new.txt").exists(),
+            "a file was changed, removed, or written where the link leads"
+        );
+        Ok(())
+    };
+    outside_is_untouched()?;
+    ensure!(
+        read_string(&in_the_cloud.join("a.txt"))? == "changed in the cloud\n"
+            && in_the_cloud.join("trip/new.txt").is_file(),
+        "the cloud folder lost a file while the question is open"
+    );
+    ensure!(
+        !tree_contains_content(&home.cloud, b"never part of the sync\n"),
+        "a file from outside the local folder went to the cloud"
+    );
+    let open = open_decisions(&cli)?;
+    ensure!(open.len() == 1, "one question is open: {open:?}");
+    let keys: Vec<_> = open[0]["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option["key"].as_str())
+        .collect();
+    ensure!(
+        open[0]["kind"] == "type-mismatch"
+            && open[0]["evidence"]["local"] == "link"
+            && keys == ["keep-both", "prefer-cloud"],
+        "unexpected question: {}",
+        open[0]
+    );
+
+    let id = open[0]["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "prefer-cloud"])?;
+    ctx.wait_exists(&photos.join("trip/new.txt"), Duration::from_secs(60))?;
+    ctx.settle(Duration::from_secs(60))?;
+    ensure!(
+        fs::symlink_metadata(&photos)?.is_dir()
+            && read_string(&photos.join("a.txt"))? == "changed in the cloud\n",
+        "the cloud folder came down in the place of the link"
+    );
+    outside_is_untouched()?;
+    ensure!(
+        open_decisions(&cli)?.is_empty(),
+        "the question closed with its answer"
+    );
+    ctx.allow_warning("type mismatch");
+    Ok(())
 }
 
 fn type_mismatch_decision(ctx: &mut Ctx) -> Result<(), Failure> {

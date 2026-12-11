@@ -4,8 +4,8 @@
 
 1. The platform fs-watch source emits path metadata (FSEvents on macOS, ReadDirectoryChangesW on Windows, inotify on Linux). inotify refuses a watch on a folder that the user may not read. The watcher leaves that folder out, watches the rest of the tree, and adds the watch when a change of permissions makes the folder readable. Until then the scans look at the folder, and they tell the user that they cannot read it. One limit stays: a tree that arrives later (a move, an archive that a tool unpacks) with such a folder in it gets no watch for the folders that come after that folder, and only the scans compare them.
 2. Daemon callback canonicalizes the watch root once at startup, then for each event performs only lexical path normalization, watch-root prefix check, and ignore-rule filtering before pushing the record onto a bounded incoming-events queue. Per-component symlink resolution is deliberately NOT done in the callback. Paired renames split into a delete for the source path and a create for the destination so both sides stay actionable. When the callback observes a change to an ignore file, it flags the shared path filter for a rebuild. The rebuild runs on a worker, the runtime swaps the new rules in between ticks, and a whole-scope reconcile follows, so a rule change applies without a daemon restart and to the files that already exist. A change to the rule keys of `vapor.json` takes the same path. Events dropped at the bounded-queue boundary are counted and repaired by a deferred whole-scope reconcile scheduled on the next drain.
-3. The runtime thread drains the incoming queue into the bounded in-memory event/intent maps on its next tick. When an event leaves its quiet window, the tick performs full per-component symlink resolution against the real filesystem; events whose paths resolve outside the watch root (symlink escape, traversal through symlink chains) are dropped with a diagnostic and never enter the scheduler. So are events whose path runs under a file: a folder that a file replaced, whose own event carries the change. The rule is the same on every OS, though Unix reads such a path as "not a directory" and Windows as "not found".
-4. Per-directory 2s storm thresholds (200 unique paths or 600 events) compact noisy subtrees strictly *below* the watch root into deferred `RECONCILE_SUBTREE` markers so storms stop per-path fan-out early; the watch root itself compacts only via the separate 5000-pending global trigger, so a busy-but-healthy tree cannot collapse the whole scope. A storm is compacted in the folder that holds it. A few changes next to a burst can take the folder above it over a threshold first; the compaction then goes down, one level at a time, to the folder whose window holds more than half of what tripped, until no folder under it does. The changes next to the burst stay events of their own. A compaction takes its burst with it: the detector forgets the windows of the folder right under the watch root that holds it and of every folder under that one, so one save in a folder next to it does not compact their common parent, and no window counts an event that the window above it lost. The reconcile of a compacted folder starts a fixed time after the storm in it ends: 1.5 seconds in `Idle` (`DEFERRED_RECONCILE_IDLE_QUIET_RELEASE_MILLIS`), 30 seconds in the other states. The storm is over when the folder takes in fewer than `STORM_ABSORBED_BUSY_EVENTS` events in a window, so ordinary work in it (a save a second) does not push the reconcile back. A storm that goes on is scanned all the same: 30 seconds after it was first seen in `Idle`, and `DEFERRED_RECONCILE_MAX_DELAY_MILLIS` after in the other states. The compaction ends when its reconcile is released, not when the walk is done: the walk lists the folder after that moment, so it sees every change the compaction took in, and a later change travels as its own event again. When the compacted folder is no longer a folder here and the index has rows under it, the walk also compares it by its name in the folder that holds it, as the walk of a folder that the cloud names does: the removal of the folder follows the index, and the cloud keeps no empty folder. While a folder waits for its scan, `vapor status` reports `reconcile.state: waiting` with the number of changes it holds and the folder. A change is one event of the watcher: each event of the paths the compaction took, and each one the folder took in after.
+3. The runtime thread drains the incoming queue into the bounded in-memory event/intent maps on its next tick. When an event leaves its quiet window, the tick performs full per-component symlink resolution against the real filesystem; events whose paths resolve outside the watch root (symlink escape, traversal through symlink chains) are dropped with a diagnostic and never enter the scheduler. So are events of a path behind a link in the root, wherever the link leads; the watcher sets no watch behind one. So are events whose path runs under a file: a folder that a file replaced, whose own event carries the change. The rule is the same on every OS, though Unix reads such a path as "not a directory" and Windows as "not found".
+4. Per-directory 2s storm thresholds (200 unique paths or 600 events) compact noisy subtrees strictly *below* the watch root into deferred `RECONCILE_SUBTREE` markers so storms stop per-path fan-out early; the watch root itself compacts only via the separate 5000-pending global trigger, so a busy-but-healthy tree cannot collapse the whole scope. A storm is compacted in the folder that holds it. A few changes next to a burst can take the folder above it over a threshold first; the compaction then goes down, one level at a time, to the folder whose window holds more than half of what tripped, until no folder under it does. The changes next to the burst stay events of their own. A compaction takes its burst with it: the detector forgets the windows of the folder right under the watch root that holds it and of every folder under that one, so one save in a folder next to it does not compact their common parent, and no window counts an event that the window above it lost. The reconcile of a compacted folder starts a fixed time after the storm in it ends: 1.5 seconds in `Idle` (`DEFERRED_RECONCILE_IDLE_QUIET_RELEASE_MILLIS`), 30 seconds in the other states. The storm is over when the folder takes in fewer than `STORM_ABSORBED_BUSY_EVENTS` events in a window, so ordinary work in it (a save a second) does not push the reconcile back. A storm that goes on is scanned all the same: 30 seconds after it was first seen in `Idle`, and `DEFERRED_RECONCILE_MAX_DELAY_MILLIS` after in the other states. The compaction ends when its reconcile is released, not when the walk is done: the walk lists the folder after that moment, so it sees every change the compaction took in, and a later change travels as its own event again. When the compacted folder is no longer a folder here and the index has rows under it, the walk also compares it by its name in the folder that holds it, as the walk of a folder that the cloud names does: the removal of the folder follows the index, and the cloud keeps no empty folder. So does the walk of a name that is a file or a link here, which has nothing to list on this device, and the next try of a walk whose cloud folder could not be listed, since the cloud can hold a file at the name. While a folder waits for its scan, `vapor status` reports `reconcile.state: waiting` with the number of changes it holds and the folder. A change is one event of the watcher: each event of the paths the compaction took, and each one the folder took in after.
 5. A 250ms debounce/coalesce tick emits stabilized events after per-path quiet windows (shorter for key configs, longer for lockfiles). A file whose type has no class waits one second when its writes came in one go (a copy, a save): how a file was written says more about whether it is complete than its name does. Only a file whose writes are spread over more than a second, which is what a file that still grows looks like, waits the longer 4 seconds.
 6. A keyed latest-wins scheduler keeps one intent per path, supersedes stale actions, and requeues dirty paths after in-flight work finishes.
 7. A throttle controller evaluates 1s power, thermal, load, disk, network, and activity samples to select `Idle`, `Light`, `Throttled`, or `Suspended`.
@@ -705,9 +705,9 @@ mechanics and the "why":
 | Folders | Containers, not synced objects: each side creates them automatically as the files inside them sync, and deleting a folder propagates. An empty folder does not appear on the other side. A folder that is renamed or moved on this device is one move of the cloud folder, on a provider that can move an object. A folder that is renamed in the cloud is one rename on this device where the provider has an id for it (Google Drive) and the index holds that id (the first transfer into the folder, or a scan that saw it on both sides, gave it), or where the `filesystem` provider tells it by its inode and its first entries while the daemon runs; else it is worked file by file. |
 | Ignored files | Anything matching the ignore rules never syncs in either direction: it can't be pulled down from the cloud, and it never causes a conflict. |
 | Conflicting edits | When both sides change the same file, both versions are kept: the other device's version stays next to the local one as a `~conflict-` copy until resolved. Nothing is ever silently overwritten. |
-| Symlinks | Never followed and never synced: a link could pull content from outside the sync root into scope, and cloud providers can't represent them faithfully. |
+| Links (a symbolic link, and on Windows also a junction or a mount point) | Never followed and never synced: a link could pull content from outside the sync root into scope, and cloud providers can't represent them faithfully. Where the cloud holds an entry with the name of a link, `two-way` asks. |
 | Hard links | Synced as an ordinary independent file; the link relationship is not preserved on the other side. |
-| Special files (pipes, sockets, devices) | Ignored entirely: they carry no transferable content and never block the files around them. |
+| Special files (pipes, sockets, devices) | Ignored entirely: they carry no transferable content and never block the files around them. One that has the name of a cloud entry is treated as a link is. |
 | A folder on another volume (a disk mounted inside the local root) | Left out on this device, in both directions, like an ignored name: nothing on the disk is sent, and nothing from the cloud is written onto it. |
 | A disk mounted at a folder of the cloud folder (a cloud folder on a disk) | Left out by the provider, in both directions: nothing on the disk comes down, nothing is written onto it, and the files that it hides are not read as removed. |
 | Metadata (permissions, extended attributes, timestamps) | Content is the synced object. POSIX permissions carry over on filesystem-backed transfers (an executable script stays `0755` on the other side), but a permissions-only change does not propagate (sync state compares content hashes), and providers without a native mode concept (Google Drive) do not preserve modes. Extended attributes and timestamps are not synced. Vapor's own bookkeeping tags (op-id xattrs / side-files) stay invisible and never appear in listings. |
@@ -1020,54 +1020,122 @@ the durable queue forever as a permanently-`WaitingForHash` row. Hard
 links are indistinguishable from regular files at the path level and
 sync as independent files (the link relationship is not preserved).
 
-**Symlinks are outside the sync contract entirely.** They are never
-followed, never uploaded, and never created locally: the reconcile walk
-and the conflict scan skip them, the executor no-ops upload intents for
-them, and the filesystem provider treats symlinks inside the cloud root
-as invisible (no listing shows one, and a look, a hash, and a download
-find no object there) while its scope enforcement rejects any path that
-resolves through a symlink to *outside* the configured root (classic
-path-traversal risk). Event paths are symlink-resolved per component on
-the runtime thread, and events that resolve outside the watch root are
-dropped with a logged warning. The trash refuses a path in the root
-that a link on the way takes out of it: the path names no item of the
-root. A discard reads it as gone, and a restore writes nothing there.
-A change that the cloud asks for is checked the same way, with one
-check for all of them: when its work is planned, and again right
-before the step that a link made since then would take out of the
-root. The check reads the nearest entry above the path that exists. A
-path under a file of the root passes it, because the path names no
-item. A removal from the cloud then finds nothing here, and the index
-must not keep a row that would read a cloud file that comes back as
-removed here. The rule in `two-way`: the removal of a path that is
-under a file here, or that has the name of one, takes every row under
-the path, and the rows that can still belong to a change of this
-device (one that is not in the queue yet, or a folder that moved) stay
-until the walk finds a file here and no folder in the cloud under the
-name. The row of the file itself stays. To forget a row can only keep
-data, at the removal and in the walk: with no row nothing is deleted
-on either side. A row that stays for a while still vouches for what it
-describes: the removal of a cloud file that is exactly as it synced.
+**A link is invisible to sync.** It is never followed, never uploaded,
+and never created here, wherever it leads, also to another place in the
+local root. The rule covers a symbolic link, and on Windows a junction
+and a mount point. Only names below the local root count: the root
+itself can be reached through a link. Following links would let one
+pull an arbitrary tree (or a cycle) into the sync scope, cloud
+providers have no faithful form for one, and Windows asks for a
+privilege to make a symbolic link.
+
+With a link at `root/a`, the path `root/a/x` names an item of another
+folder, so nothing at that path is read, written, renamed, or removed:
+
+- The scan does not enter a link, and the conflict scan takes no link
+  for a version of a file. An upload, a removal, and a rename of a path
+  behind a link end with nothing done.
+- The trash reads such a path as gone, and a restore writes nothing
+  there.
+- The filesystem provider treats links inside the cloud root as
+  invisible: no listing shows one, and a look, a hash, and a download
+  find no object there. It refuses a path that a link takes out of the
+  configured root.
+- An ignore file of the local root that is a link itself is still read
+  for its rules. The file does not sync.
+
+The check looks at each name from the root to the path, with no read of
+content. A user can move a folder out of the root and leave a link to it
+at any moment, also while work for the folder waits or runs. So the
+check runs when the work is planned, and again right before each step
+that takes something by its path:
+
+- An upload: before the hash, after the wait for a slot to the cloud,
+  and before the transfer.
+- A change of a name or a place in the cloud, and in `two-way` a
+  deletion there: after the wait for the slot. A move that the cloud is
+  owed is given up when its new name is a link by then, or is behind
+  one, and what the cloud moved comes down from where it is.
+- A download: before it starts, before its worker makes a folder or
+  writes (it can wait for room on the disk first), and before it lands.
+- A rename on this device, also the one that gives a file its conflict
+  name.
+- The trash: before the item moves or is removed, and after a copy to
+  another volume, before the original goes. A restore looks before the
+  item gets its name.
+- The removal of old staging files, and of a folder that holds only
+  files of the OS.
+
+What finds a link there does nothing more: the rules of the table below
+say what becomes of the link and of the cloud entry.
+
+The look and the step are two calls of the OS, one right after the
+other, and a step follows a link that comes between the two. Two steps
+take longer than that:
+
+- **The staged copy of a download or of a restore.** Vapor writes it
+  next to the place of the item, by its path. When the folder becomes a
+  link in that time, the rest of the copy, or its removal, can happen
+  where the link leads. The copy never gets the name of the item there,
+  and nothing of the user is changed. What a user can find in that
+  folder is a file or a folder whose name starts with `.vapor-tmp-`, or
+  an empty folder that the start of a download made. Both are safe to
+  delete: the item is still in the cloud, or still in the trash.
+- **The read of a file for its hash or its upload.** A link that comes
+  at the name of the file between the last look and the open is
+  followed. A provider commits only the bytes of the planned hash, so
+  bytes from behind a link that came for the upload alone land nowhere,
+  and a link that came for the hash and stays ends the upload at the
+  look before its transfer.
+
+What has the name of a link in the cloud decides what becomes of the
+link. A special file has the same rules. The names count as this device
+reads them: on a volume that folds case, the link `docs` has the name of
+the cloud folder `Docs`.
+
+| The cloud holds | `two-way` | `pull-only` | `push-only` |
+|---|---|---|---|
+| nothing of that name | The link stays. | The link stays. | The link stays. |
+| a file or a folder | The link, the cloud entry, and the index stay as they are, and the `type-mismatch` question asks about the two. | The link itself goes to the trash, and the cloud entry comes down. | This device has nothing of that name, so the cloud entry is removed, and nothing goes up. |
+
+A link is no sign that the user removed what had the name before. A
+user can move a synced folder to a larger disk and leave a link to it:
+in `two-way` the files stay in the cloud, also when the index holds
+each of them, until the user answers or the link goes. When the link
+goes with no answer, the question closes and the name syncs as any
+other: what had synced is removed in the cloud, and what never synced
+comes down. In each mode, a link at the path of something that the cloud
+removed stays, and only the index rows of that path go. When a mirror
+removes a whole folder, the links in it go along.
+
+The event of a new link that leads out of the root is dropped, so the
+question can wait for the next scan, or for the next change of the cloud
+entry. Nothing goes through the link in that time.
+
+**A path under a file of the root names no item.** The check passes such
+a path, because no link is on the way. A removal from the cloud then
+finds nothing here, and the index must not keep a row that would read a
+cloud file that comes back as removed here. The rule in `two-way`: the
+removal of a path that is under a file here, or that has the name of
+one, takes every row under the path, and the rows that can still belong
+to a change of this device (one that is not in the queue yet, or a
+folder that moved) stay until the walk finds a file here and no folder
+in the cloud under the name. The row of the file itself stays. To forget
+a row can only keep data, at the removal and in the walk: with no row
+nothing is deleted on either side. A row that stays for a while still
+vouches for what it describes: the removal of a cloud file that is
+exactly as it synced. Under a link the rows stay: when the folder comes
+back in the place of the link, what the cloud removed is removed there
+too.
+
 A download waits on the file above. When a file takes the name of a
 folder above a download while the cloud is asked, no transfer starts,
 and the download is planned again. An upload whose folder became a file
 ends, as for a file that is gone. A walk that meets a folder under a
 file here compares nothing under it, and does not walk it again later:
 the walk of the folder that holds the file compares the file with the
-cloud folder. A link or a special file at the name of a cloud folder is
-not compared that way, so the walk of that folder is tried again later. A
-download that ran for minutes is checked before it lands, and the
-rename that carries a cloud rename checks its old path and its new
-path. So does the rename that takes the place of a download, when a
-file of this device holds the content that the cloud has under another
-name: a new path behind a link is refused, and a file behind a link
-stays where it is and the object downloads. A download that a link
-stops fails, and nothing lands; its staging file can stay where the
-link leads. This is deliberate: following symlinks
-would let one link pull an arbitrary external tree (or a cycle) into
-sync scope, cloud providers have no faithful symlink representation, and
-Windows symlink creation requires elevated privileges, so the safe,
-portable contract is "symlinks are invisible to sync."
+cloud folder. The same walk compares a link or a special file with the
+cloud folder, by the table above.
 
 **A profile syncs the volume of its local root, and no other.** A
 folder inside the root that is on another volume (a disk or a disk
@@ -1696,7 +1764,7 @@ staged file along. The move of the folder waits for a download in work
 under it. A download whose folder left makes no folder at its end, and
 it is planned again with no try counted. The move then removes the
 staged files that the folder took along, by their exact names under the
-new name of the folder, when no link on the way leads out of the root.
+new name of the folder, when no link is on the way there.
 The name of a staged file follows from the device, the profile, and the
 queue row of its download, so the move finds it from the queue, also
 after a restart, and two profiles on one local folder never write one
@@ -2090,12 +2158,24 @@ say which reading is right. The rules:
   to a conflict name and the cloud side comes down under the original
   name), `prefer-local` (the cloud side is removed, guarded, and the
   local side goes up), and `prefer-cloud` (the local side goes to the
-  trash and the cloud side comes down; a local folder moves on a
-  worker, and the answer is applied on the tick after the move lands).
-  An answer applies only while the name is still a file against a
-  folder. Vapor reads the side here, and the cloud side on a worker.
+  trash, or is deleted when the trash is off, and the cloud side comes
+  down; a local folder moves on a worker, and the answer is applied on
+  the tick after the move lands). The stored texts say what an answer
+  removes and never name the trash, because the user can turn the trash
+  on or off before the answer. A link or a special file here that has
+  the name of a cloud file or folder gets the same question with
+  `keep-both` and `prefer-cloud` only: it never goes up, so nothing
+  would take the place of the cloud side. Both answers move the link
+  itself.
+  An answer applies only while the name is still what the question is
+  about: a file against a folder, or a link here against a cloud entry.
+  Vapor reads the side here, and the cloud side on a worker.
   When a side is gone or both are of one kind, the answer is recorded
   as applied with nothing to do, nothing moves, and a walk follows.
+  When a link took the name here after the question opened, or a file or
+  a folder took the name of the link, no answer moves anything either:
+  the answer is recorded as applied, and the question about what has the
+  name now opens in the same write.
   `keep-both` and `prefer-cloud` first remove the index rows at the
   path and under it: they describe what synced before the clash. With
   no file here they would read as removals made on this device, and
@@ -2463,8 +2543,10 @@ source of truth of the mirror decides.
 
 A `type-mismatch` question closes with no answer at the next walk of
 its folder that finds the name no longer a file against a folder: one
-side is gone, or both sides are of one kind. A link here counts as a
-file, as it does when the question is asked. A change that can end
+side is gone, or both sides are of one kind. While a link here has the
+name of a cloud entry, a question stays open: one that was asked about
+a file or a folder gives way to the question about the link, in one
+write, and the other way around. A change that can end
 the question asks for that walk at once. On this device, that is an
 event at the name, or at a folder above it, when the entry there is
 gone or of the other kind: one look at the path. In the cloud, it is a

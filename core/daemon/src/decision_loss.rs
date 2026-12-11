@@ -291,7 +291,11 @@ mod tests {
             ),
             (
                 KIND_TYPE_MISMATCH,
-                crate::type_mismatch::options(true, true).to_vec(),
+                crate::type_mismatch::options(true).to_vec(),
+            ),
+            (
+                KIND_TYPE_MISMATCH,
+                crate::type_mismatch::options_about_a_link(true, true).to_vec(),
             ),
             (KIND_UNSYNCABLE_NAME, crate::unsyncable::options().to_vec()),
             (

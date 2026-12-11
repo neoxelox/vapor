@@ -30,6 +30,13 @@ fn file_state(path: &Path) -> Option<FileState> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
+/// [`file_state`] of a file that is in `local_root` with no link on the
+/// way to it.
+fn file_state_in(local_root: Option<&Path>, path: &Path) -> Option<FileState> {
+    crate::executor::entry_here(local_root, path).ok()?;
+    file_state(path)
+}
+
 #[cfg(test)]
 thread_local! {
     static CONTENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -113,6 +120,9 @@ impl LocalHashes {
 
 /// The synced files a cloud deletion is about to be checked against.
 pub(crate) struct TouchedFileCheck {
+    /// The folder that syncs. A file behind a link in it is not read:
+    /// it is a file of another folder.
+    pub local_root: Option<PathBuf>,
     /// The index row of the file, or every row under the folder.
     pub rows: Vec<SyncIndexEntry>,
     pub algorithm: HashAlgorithm,
@@ -128,7 +138,9 @@ impl TouchedFileCheck {
         let mut hashes = HashMap::new();
         let mut cut_short = false;
         for row in &self.rows {
-            let Some((size_bytes, modified_at)) = file_state(&row.path) else {
+            let Some((size_bytes, modified_at)) =
+                file_state_in(self.local_root.as_deref(), &row.path)
+            else {
                 continue;
             };
             if size_bytes != row.size_bytes || row.matches_local(size_bytes, Some(modified_at)) {
@@ -148,6 +160,8 @@ impl TouchedFileCheck {
 
 /// The local file a download is about to displace.
 pub(crate) struct DisplacedFileCheck {
+    /// The folder that syncs, as for a [`TouchedFileCheck`].
+    pub local_root: Option<PathBuf>,
     pub local_path: PathBuf,
     /// The index row of the path when the download was dispatched.
     pub index: Option<SyncIndexEntry>,
@@ -169,7 +183,9 @@ impl DisplacedFileCheck {
         incoming_size_bytes: u64,
         may_read: &dyn Fn() -> bool,
     ) -> Result<Option<LocalFileHash>, HashingOnHold> {
-        let Some((size_bytes, modified_at)) = file_state(&self.local_path) else {
+        let Some((size_bytes, modified_at)) =
+            file_state_in(self.local_root.as_deref(), &self.local_path)
+        else {
             return Ok(None);
         };
         let index = self.index.as_ref();
@@ -302,6 +318,7 @@ mod tests {
         set_modified(&untouched, synced_at);
 
         let check = TouchedFileCheck {
+            local_root: None,
             rows: vec![
                 index_row(&touched, b"same bytes", Some(synced_at)),
                 index_row(&untouched, b"same bytes", Some(synced_at)),
@@ -340,12 +357,52 @@ mod tests {
         assert_eq!(hashes.hash_of(&resized, size, modified_at), None);
     }
 
+    /// A file behind a link is a file of another folder, so its content
+    /// says nothing about the synced one that had the path.
+    #[cfg(unix)]
+    #[test]
+    fn no_file_behind_a_link_is_hashed() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        for folder in [&root, &outside] {
+            fs::create_dir(folder).expect("folder");
+        }
+        fs::write(outside.join("a.txt"), b"same bytes").expect("seed");
+        std::os::unix::fs::symlink(&outside, root.join("Docs")).expect("link");
+        let behind = root.join("Docs").join("a.txt");
+
+        let reads_before = content_reads_on_this_thread();
+        let hashes = TouchedFileCheck {
+            local_root: Some(root.clone()),
+            rows: vec![index_row(&behind, b"same bytes", None)],
+            algorithm: HashAlgorithm::Sha256,
+        }
+        .run(&|| true);
+        let (size, modified_at) = state_of(&outside.join("a.txt"));
+        assert_eq!(hashes.hash_of(&behind, size, modified_at), None);
+        let displaced = DisplacedFileCheck {
+            local_root: Some(root),
+            local_path: behind,
+            index: None,
+            algorithm: HashAlgorithm::Sha256,
+        }
+        .run(size, &|| true);
+        assert!(matches!(displaced, Ok(None)));
+        assert_eq!(
+            content_reads_on_this_thread(),
+            reads_before,
+            "nothing was read"
+        );
+    }
+
     #[test]
     fn a_hash_is_not_used_for_a_file_that_changed_after_it_was_read() {
         let temp = tempfile::TempDir::new().expect("temp");
         let file = temp.path().join("notes.txt");
         fs::write(&file, b"first").expect("seed");
         let hashes = TouchedFileCheck {
+            local_root: None,
             rows: vec![index_row(&file, b"first", None)],
             algorithm: HashAlgorithm::Sha256,
         }
@@ -365,6 +422,7 @@ mod tests {
         let file = temp.path().join("report.md");
         fs::write(&file, b"local edit").expect("seed");
         let check = |index| DisplacedFileCheck {
+            local_root: None,
             local_path: file.clone(),
             index,
             algorithm: HashAlgorithm::Sha256,
@@ -393,6 +451,7 @@ mod tests {
         let file = temp.path().join("report.md");
         fs::write(&file, b"local edit").expect("seed");
         let check = |index| DisplacedFileCheck {
+            local_root: None,
             local_path: file.clone(),
             index,
             algorithm: HashAlgorithm::Sha256,

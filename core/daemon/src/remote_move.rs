@@ -121,7 +121,17 @@ impl DeviceRenames<'_> {
                 ));
             }
         }
-        if from == to || self.is_synced_at(to, from, is_folder)? {
+        // Nothing of this device is behind a link: an entry that the
+        // looks below would find there is in another folder. A link on
+        // the way to `to` does not end the pair: the cloud object can go
+        // back to the place that this device has for the entry.
+        let behind_a_link =
+            |place| crate::executor::verify_within_local_root(self.local_root, place).err();
+        if let Some(reason) = behind_a_link(from) {
+            return Ok(CloudMove::FileByFile(reason));
+        }
+        let no_entry_at_to = behind_a_link(to);
+        if from == to || (no_entry_at_to.is_none() && self.is_synced_at(to, from, is_folder)?) {
             return Ok(CloudMove::AlreadyThere);
         }
         // This device moved the entry, and the move it owes the cloud
@@ -140,6 +150,9 @@ impl DeviceRenames<'_> {
         }
         if let Some(carry) = carry {
             if carry.new == to {
+                if let Some(reason) = no_entry_at_to {
+                    return Ok(CloudMove::FileByFile(reason));
+                }
                 // The cloud gave the entry the name of this device.
                 self.state_db.remove_name_carry(&carry.new)?;
                 self.move_rows(&carry.rows_at, to, is_folder)?;
@@ -164,13 +177,19 @@ impl DeviceRenames<'_> {
             && (!is_folder || folder_still_holds_its_rows(self.state_db, from)?)
         {
             Some(from.to_path_buf())
-        } else if holds_what_the_index_describes(self.state_db, to, from, is_folder)? {
+        } else if no_entry_at_to.is_none()
+            && holds_what_the_index_describes(self.state_db, to, from, is_folder)?
+        {
             // Both sides gave the entry the same name, or a rename of
             // an earlier run was made and its index write was lost.
             Some(to.to_path_buf())
-        } else if let Some(renamed) =
-            renamed_in_its_folder(self.state_db, self.volumes, from, is_folder)?
-        {
+        } else if let Some(renamed) = renamed_in_its_folder(
+            self.state_db,
+            self.volumes,
+            self.local_root,
+            from,
+            is_folder,
+        )? {
             Some(renamed)
         } else if sync_mode.allows_local_to_remote() {
             moved_on_this_device(
@@ -444,14 +463,15 @@ impl DeviceRenames<'_> {
 pub(crate) fn renamed_in_its_folder(
     state_db: &DurableStateDb,
     volumes: Option<&crate::volumes::VolumeBoundary>,
+    local_root: &Path,
     gone: &Path,
     is_folder: bool,
 ) -> Result<Option<PathBuf>, StateDbError> {
-    if fs::symlink_metadata(gone).is_ok() {
+    if crate::executor::entry_here(Some(local_root), gone).is_ok() {
         return Ok(crate::name_collision::colliding_local_path(gone)
             .filter(|respelled| is_at(respelled, is_folder)));
     }
-    renamed_next_to(state_db, volumes, gone, is_folder)
+    renamed_next_to(state_db, volumes, local_root, gone, is_folder)
 }
 
 /// The look of [`renamed_in_its_folder`] at the entries next to `gone`,
@@ -460,9 +480,15 @@ pub(crate) fn renamed_in_its_folder(
 pub(crate) fn renamed_next_to(
     state_db: &DurableStateDb,
     volumes: Option<&crate::volumes::VolumeBoundary>,
+    local_root: &Path,
     gone: &Path,
     is_folder: bool,
 ) -> Result<Option<PathBuf>, StateDbError> {
+    // With a link above, the folder is another one, and no entry of it
+    // is the one that the index holds.
+    if crate::executor::verify_within_local_root(local_root, gone).is_err() {
+        return Ok(None);
+    }
     let Some(folder) = gone.parent() else {
         return Ok(None);
     };
@@ -588,6 +614,7 @@ pub(crate) fn moved_on_this_device(
         if volumes
             .as_ref()
             .is_some_and(|volumes| volumes.path_is_outside(&candidate))
+            || crate::executor::verify_within_local_root(local_root, &candidate).is_err()
         {
             continue;
         }
@@ -996,13 +1023,14 @@ impl FolderPairs {
         &mut self,
         state_db: &DurableStateDb,
         volumes: Option<&crate::volumes::VolumeBoundary>,
+        local_root: &Path,
         gone: &Path,
         left_out: &dyn Fn(&Path) -> bool,
     ) -> Result<Option<PathBuf>, StateDbError> {
         if self.found_no_new_name_next_to(gone) || left_out(gone) {
             return Ok(None);
         }
-        let new = renamed_in_its_folder(state_db, volumes, gone, true)?.filter(|new| {
+        let new = renamed_in_its_folder(state_db, volumes, local_root, gone, true)?.filter(|new| {
             !left_out(new) && !self.given_up.contains(&(gone.to_path_buf(), new.clone()))
         });
         if new.is_none() {
@@ -1541,6 +1569,33 @@ mod tests {
         assert!(fixture.renamed.is_empty());
     }
 
+    /// A synced file got another name in its folder, and the folder then
+    /// moved out of the root, with a link in its place. The file is no
+    /// entry of the sync there, so its new name pairs with nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_file_behind_a_link_is_not_the_synced_one() {
+        let mut fixture = Fixture::new();
+        let gone = fixture.synced("Docs/a.txt", b"aaa");
+        let root = fixture.root.clone();
+        let renamed = root.join("Docs/b.txt");
+        fs::rename(&gone, &renamed).expect("another name");
+        let found = |fixture: &Fixture| {
+            renamed_in_its_folder(&fixture.state_db, None, &root, &gone, false).expect("look")
+        };
+        assert_eq!(found(&fixture), Some(renamed));
+
+        let outside = root.with_file_name("outside");
+        fs::rename(root.join("Docs"), &outside).expect("out of the root");
+        std::os::unix::fs::symlink(&outside, root.join("Docs")).expect("a link in its place");
+
+        assert_eq!(found(&fixture), None);
+        // Other capitals are another name of the file too, where the
+        // volume folds case.
+        fs::rename(outside.join("b.txt"), outside.join("A.txt")).expect("other capitals");
+        assert_eq!(found(&fixture), None);
+    }
+
     #[test]
     fn a_new_path_that_is_taken_is_never_replaced() {
         let mut fixture = Fixture::new();
@@ -1718,6 +1773,116 @@ mod tests {
                     .expect("lease")
                     .expect("the intent that makes the move");
                 assert_eq!(intent.path, root.join("Pics"));
+            }
+        }
+    }
+
+    /// A mirror of this device owes the cloud a move back to the name
+    /// here, and `two-way` one to the place that this device gave the
+    /// entry. Neither is a place behind a link: nothing of this device
+    /// is there.
+    #[cfg(unix)]
+    #[test]
+    fn no_move_is_owed_to_a_name_behind_a_link() {
+        for sync_mode in [SyncMode::PushOnly, SyncMode::TwoWay] {
+            for moved_here in [false, true] {
+                for link_comes in [false, true] {
+                    let mut fixture = Fixture::new();
+                    let root = fixture.root.clone();
+                    let from = fixture.synced("Albums/a.jpg", b"aaa");
+                    let mut here = from.clone();
+                    if moved_here {
+                        here = root.join("Docs/a.jpg");
+                        fs::create_dir(root.join("Docs")).expect("folder");
+                        fs::rename(&from, &here).expect("moved here");
+                        fixture
+                            .state_db
+                            .enqueue_intent(&here, PendingIntentKind::Upload, now())
+                            .expect("its upload");
+                    }
+                    if link_comes {
+                        let folder = here.parent().expect("folder");
+                        let outside = root.with_file_name("outside");
+                        fs::rename(folder, &outside).expect("out of the root");
+                        std::os::unix::fs::symlink(&outside, folder).expect("a link");
+                    }
+
+                    let settled = fixture
+                        .renames(sync_mode)
+                        .settle(&from, &root.join("Other/a.jpg"), false, None)
+                        .expect("settle");
+
+                    let case = format!("{sync_mode:?}, moved: {moved_here}, link: {link_comes}");
+                    let owes = !link_comes && (moved_here || sync_mode == SyncMode::PushOnly);
+                    assert_eq!(
+                        matches!(&settled, CloudMove::OwedToCloud(to) if *to == here),
+                        owes,
+                        "{case}: {settled:?}"
+                    );
+                    assert_eq!(
+                        matches!(settled, CloudMove::FileByFile(_)),
+                        link_comes,
+                        "{case}: {settled:?}"
+                    );
+                    assert_eq!(
+                        fixture.state_db.name_carries().expect("read").is_empty(),
+                        !owes,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The cloud moved an entry to a place that is behind a link here.
+    /// Whatever the looks would find at that place is in another folder:
+    /// the entry is not there, and no row gets the name.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_behind_a_link_is_not_the_one_that_the_cloud_moved() {
+        #[derive(Clone, Copy, Debug)]
+        enum Looks {
+            SyncedAtTheNewPlace,
+            MovedToTheNewPlaceHereToo,
+            OwedToTheNewPlace,
+        }
+        for looks in [
+            Looks::SyncedAtTheNewPlace,
+            Looks::MovedToTheNewPlaceHereToo,
+            Looks::OwedToTheNewPlace,
+        ] {
+            for link in [false, true] {
+                let mut fixture = Fixture::new();
+                let root = fixture.root.clone();
+                let (from, to) = (root.join("Albums/a.jpg"), root.join("Docs/a.jpg"));
+                let rows_at = match looks {
+                    Looks::SyncedAtTheNewPlace => &to,
+                    _ => &from,
+                };
+                let name = rows_at.strip_prefix(&root).expect("in the root");
+                fixture.synced(name.to_str().expect("name"), b"aaa");
+                if *rows_at != to {
+                    fs::create_dir(root.join("Docs")).expect("folder");
+                    fs::rename(&from, &to).expect("moved here");
+                }
+                if matches!(looks, Looks::OwedToTheNewPlace) {
+                    assert!(fixture.owe(&to, &from, &from));
+                }
+                if link {
+                    let outside = root.with_file_name("outside");
+                    fs::rename(root.join("Docs"), &outside).expect("out of the root");
+                    std::os::unix::fs::symlink(&outside, root.join("Docs")).expect("a link");
+                }
+
+                let settled = fixture
+                    .renames(SyncMode::PushOnly)
+                    .settle(&from, &to, false, None)
+                    .expect("settle");
+
+                let case = format!("{looks:?}, link: {link}: {settled:?}");
+                assert_eq!(matches!(settled, CloudMove::FileByFile(_)), link, "{case}");
+                let follows = !link || matches!(looks, Looks::SyncedAtTheNewPlace);
+                assert_eq!(fixture.has_row("Docs/a.jpg"), follows, "{case}");
             }
         }
     }
@@ -2234,6 +2399,7 @@ mod tests {
                 .new_name_next_to(
                     &fixture.state_db,
                     None,
+                    &fixture.root,
                     &library.join(gone),
                     &nothing_left_out,
                 )
@@ -2523,6 +2689,7 @@ mod tests {
                 .new_name_next_to(
                     &fixture.state_db,
                     None,
+                    &fixture.root,
                     &root.join("Photos"),
                     &nothing_left_out
                 )

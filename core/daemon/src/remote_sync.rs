@@ -874,6 +874,10 @@ impl RemotePoller {
                 // the changes it leaves out (outside the root) do not show
                 // in the length of the page.
                 let more_pages = page.has_more;
+                let is_here = |path: &Path, kind: fn(&std::fs::Metadata) -> bool| {
+                    crate::executor::entry_here(Some(local_root), path)
+                        .is_ok_and(|metadata| kind(&metadata))
+                };
                 let mut batch = Vec::new();
                 // The folders that moved, and the names of questions that
                 // a change can end, each with the time of its change:
@@ -1062,7 +1066,7 @@ impl RemotePoller {
                                 // canonical: overwrite when a local
                                 // counterpart exists, remove cloud-only
                                 // content when it does not.
-                                if local_file_exists(&local_target) {
+                                if is_here(&local_target, std::fs::Metadata::is_file) {
                                     batch.push((
                                         local_target,
                                         PendingIntentKind::Upload,
@@ -1126,13 +1130,13 @@ impl RemotePoller {
                                         PendingIntentKind::ReconcileSubtree,
                                         event_time,
                                     ));
-                                } else if local_file_exists(&local_target) {
+                                } else if is_here(&local_target, std::fs::Metadata::is_file) {
                                     batch.push((
                                         local_target,
                                         PendingIntentKind::Upload,
                                         event_time,
                                     ));
-                                } else if local_dir_exists(&local_target) {
+                                } else if is_here(&local_target, std::fs::Metadata::is_dir) {
                                     // A trashed remote folder arrives as a
                                     // single Removed (no per-descendant
                                     // events). Reconcile the local subtree so
@@ -1651,20 +1655,6 @@ fn respelled_folder_above(target: &Path) -> Option<PathBuf> {
     folder_of_other_spelling(target).filter(|folder| Some(folder.as_path()) != target.parent())
 }
 
-fn local_file_exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false)
-}
-
-/// Whether a real directory exists at `path` (used to restore a
-/// remotely-trashed folder in push-only mirror mode).
-fn local_dir_exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_dir())
-        .unwrap_or(false)
-}
-
 /// Durable second-line echo correlator that outlives the live-cache TTL.
 /// The self-write cache expires records after ~30s, but the poll cadence
 /// reaches 60s under Throttled (and stops entirely under Suspended), so
@@ -1944,6 +1934,49 @@ mod tests {
             .expect("intent");
         assert_eq!(intent.kind, PendingIntentKind::ApplyRemoteDelete);
         assert_eq!(intent.path, fixture.local_root.join("gone.txt"));
+    }
+
+    /// A `push-only` mirror takes a file behind a link for no file of
+    /// this device: a change of the cloud file sends nothing up, and a
+    /// removal restores nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_only_mirror_restores_nothing_from_behind_a_link() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = SyncMode::PushOnly;
+        let outside = fixture.local_root.with_file_name("outside");
+        std::fs::create_dir_all(outside.join("sub")).expect("folders elsewhere");
+        std::fs::write(outside.join("a.txt"), b"mine").expect("a file elsewhere");
+        std::os::unix::fs::symlink(&outside, fixture.local_root.join("Docs")).expect("a link");
+        std::fs::create_dir(fixture.cloud_root.join("Docs")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("Docs/a.txt"), b"cloud").expect("cloud file");
+        fixture.poll(ts(0)); // baseline
+
+        for (name, kind) in [
+            ("Docs/a.txt", WatchEventKind::Modified),
+            ("Docs/a.txt", WatchEventKind::Removed),
+            ("Docs/sub", WatchEventKind::Removed),
+        ] {
+            fixture
+                .feed
+                .emit(fixture.cloud_root.join(name), kind, ts(10));
+            fixture.poll(ts(20));
+        }
+
+        let queued: Vec<_> = fixture
+            .state_db
+            .list_queue_intents(8)
+            .expect("queue")
+            .into_iter()
+            .map(|intent| (intent.path, intent.kind))
+            .collect();
+        assert_eq!(
+            queued,
+            [(
+                fixture.local_root.join("Docs").join("a.txt"),
+                PendingIntentKind::Delete
+            )]
+        );
     }
 
     #[test]

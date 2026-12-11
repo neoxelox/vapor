@@ -36,6 +36,15 @@ reasons in engine terms, are in
   on the other device (`npm install`, `bundle install`). The default
   ignore rules leave `node_modules` out, so that device needs the
   install in any case.
+- You can move a synced folder to a larger disk and leave a link in its
+  place, but the files there no longer sync. The cloud keeps its folder,
+  and `vapor decisions` asks whether to keep both or to bring the cloud
+  folder down in place of the link. Neither answer changes the files on
+  the larger disk. If you remove the link and give no answer, Vapor
+  reads the folder as removed, and it leaves the cloud too. To sync the
+  folder where it is now, give it a profile of its own. In a one-way
+  mode there is no question: `pull-only` puts the cloud folder in place
+  of the link, and `push-only` removes the cloud folder.
 - Do not use a synced folder as the only copy of a git repository that
   has no commit yet.
 - Keep a file that must stay sparse (a disk image) outside the synced

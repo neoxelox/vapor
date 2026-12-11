@@ -217,9 +217,20 @@ impl Conflict {
     /// exists. A folder is never in conflict: a copy next to one is the
     /// `keep-both` answer to a file/folder clash, not a question. A
     /// folder that cannot be listed (an unplugged drive, a permission
-    /// error) is an error, never "no copy left".
-    pub fn find(original: &Path) -> io::Result<Option<Self>> {
-        if original.is_dir() {
+    /// error) is an error, never "no copy left". A link is no version,
+    /// and a folder of `local_root` that is behind a link is not
+    /// listed: its files are no part of the sync.
+    pub fn find_in(local_root: Option<&Path>, original: &Path) -> io::Result<Option<Self>> {
+        if let Some(root) = local_root
+            && vapor_shared::paths::link_above(root, original)?.is_some()
+        {
+            return Ok(None);
+        }
+        Self::find(original)
+    }
+
+    fn find(original: &Path) -> io::Result<Option<Self>> {
+        if fs::symlink_metadata(original).is_ok_and(|metadata| metadata.is_dir()) {
             return Ok(None);
         }
         let (Some(parent), Some(wanted)) = (
@@ -238,9 +249,14 @@ impl Conflict {
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let parsed = parse_conflict_copy_name(name.to_str()?)?;
-                let path = entry.path();
-                (parsed.canonical_file_name == wanted && path.is_file())
-                    .then(|| (parsed.timestamp_ms, parsed.sequence.unwrap_or(1), path))
+                let is_a_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+                (parsed.canonical_file_name == wanted && is_a_file).then(|| {
+                    (
+                        parsed.timestamp_ms,
+                        parsed.sequence.unwrap_or(1),
+                        entry.path(),
+                    )
+                })
             })
             .collect();
         if copies.is_empty() {
@@ -250,7 +266,9 @@ impl Conflict {
         let clash = crate::name_collision::colliding_local_path(original);
         let under_the_name = match &clash {
             Some(sibling) => Some(sibling.clone()),
-            None => original.is_file().then(|| original.to_path_buf()),
+            None => fs::symlink_metadata(original)
+                .is_ok_and(|metadata| metadata.is_file())
+                .then(|| original.to_path_buf()),
         };
         let versions = under_the_name
             .into_iter()
@@ -305,7 +323,7 @@ impl std::fmt::Display for KeepError {
 /// Keeps the version whose file name is `choice` under the file's name
 /// and hands every other version to `discard` (the trash), with the
 /// path where that version stands now and the path it is recorded as.
-/// Every path touched comes from [`Conflict::find`], the file under the
+/// Every path touched comes from [`Conflict::find_in`], the file under the
 /// name and the machine-named copies of it, so an answer can never
 /// reach any other file. The daemon syncs the result like any user
 /// edit.
@@ -1070,6 +1088,48 @@ mod tests {
         if !listable {
             assert!(found.is_err(), "{found:?}");
         }
+    }
+
+    /// A link is no version of a file, and the folder that a link in the
+    /// sync root leads to is not listed: an answer about a conflict
+    /// renames and removes what is found here.
+    #[cfg(unix)]
+    #[test]
+    fn a_conflict_takes_no_link_and_nothing_from_behind_one() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let original = seed(&root, &[MINE]);
+        assert!(
+            Conflict::find_in(Some(&root), &original)
+                .expect("listable")
+                .is_some()
+        );
+
+        symlink(root.join("docs"), root.join("linked")).expect("a link to the folder");
+        let behind = root.join("linked").join("report.md");
+        assert!(
+            Conflict::find_in(Some(&root), &behind)
+                .expect("listable")
+                .is_none()
+        );
+
+        let copy = original.with_file_name(MINE);
+        fs::remove_file(&copy).expect("the copy goes");
+        symlink(&original, &copy).expect("a link with the name of a copy");
+        assert!(
+            Conflict::find_in(Some(&root), &original)
+                .expect("listable")
+                .is_none()
+        );
+
+        fs::remove_file(&copy).expect("the link goes");
+        fs::rename(&original, &copy).expect("only the copy is left");
+        symlink(&copy, &original).expect("a link with the name of the file");
+        let found = Conflict::find_in(Some(&root), &original)
+            .expect("listable")
+            .expect("the copy is in conflict");
+        assert_eq!(found.versions, [copy], "the link is no version");
     }
 
     fn never_exists(_: &Path) -> bool {

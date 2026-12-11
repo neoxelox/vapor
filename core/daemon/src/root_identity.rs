@@ -2272,8 +2272,8 @@ mod tests {
                 crate::type_mismatch::DECISION_KIND,
                 crate::state_db::DecisionScope::Path,
                 Some(&file),
-                &crate::type_mismatch::question(&file, false, &[], true),
-                &crate::type_mismatch::options(false, true),
+                &crate::type_mismatch::question(&file, false, &[]),
+                &crate::type_mismatch::options(false),
                 &serde_json::json!({}),
                 at(0),
             )

@@ -132,6 +132,9 @@ pub struct StagedExecutorReport {
     /// file that the index cannot vouch for, each with the files that
     /// the planner saw. The runtime asks about each one time.
     pub files_against_folders: Vec<crate::type_mismatch::Met>,
+    /// Links and special files here that have the name of a cloud
+    /// entry. The runtime asks about each one time.
+    pub links_in_the_way: Vec<crate::type_mismatch::LinkMet>,
     /// Cloud folders that a deletion from this device kept, because
     /// they hold files that no listing shows. Each one is on this
     /// device again, empty; the runtime asks what becomes of the files.
@@ -907,6 +910,10 @@ enum PlanOutcome {
     /// completes, and the user is asked about the file and the folder
     /// one time.
     FileAgainstFolder(crate::type_mismatch::Met),
+    /// A link or a special file here has the name of a cloud entry.
+    /// Nothing is removed and nothing comes down: the intent completes,
+    /// and the user is asked about the two one time.
+    LinkInTheWay(crate::type_mismatch::LinkMet),
     /// Not now: the intent goes back to the queue for `delay` without
     /// counting as an attempt (a deletion waiting for the create it may
     /// be the other half of).
@@ -1037,11 +1044,12 @@ impl StagedExecutor {
     }
 
     /// Runs what [`Self::hold_until_saved`] held, once the writes of
-    /// the tick are saved. The local root is checked again before a
-    /// held rename: the rest of the tick ran since its plan, and in a
-    /// root that is another folder now the file is no file of the
-    /// profile. It stays, and the download that waits for its name
-    /// keeps both versions once the root is back.
+    /// the tick are saved. The local root and the file are looked at
+    /// again before a held rename: the rest of the tick ran since its
+    /// plan. In a root that is another folder now the file is no file
+    /// of the profile, and neither is one behind a link. It stays, and
+    /// the download that waits for its name keeps both versions once
+    /// the root is back, or settles what has the name now.
     pub fn release_after_save(
         &mut self,
         state_db: &DurableStateDb,
@@ -1057,6 +1065,13 @@ impl StagedExecutor {
             if root_in_doubt {
                 crate::logging::info(
                     "The local root is not the folder of the profile; a file that lost a race of uploads keeps its name",
+                    &[("path", rename.from.display().to_string())],
+                );
+                continue;
+            }
+            if !entry_here(local_root, &rename.from).is_ok_and(|metadata| metadata.is_file()) {
+                crate::logging::info(
+                    "A file that lost a race of uploads is not at its name any more; nothing gets a conflict name",
                     &[("path", rename.from.display().to_string())],
                 );
                 continue;
@@ -1514,7 +1529,8 @@ impl StagedExecutor {
                     && execution.intent.path.starts_with(&folder)
             }) {
                 self.folders_made_for_nothing.insert(folder);
-            } else if fs::remove_dir(&folder).is_ok() {
+            } else if not_behind_a_link(env.local_root, &folder) && fs::remove_dir(&folder).is_ok()
+            {
                 env.local_echoes.record_delete(path_key(&folder), now);
             }
         }
@@ -1622,6 +1638,49 @@ impl StagedExecutor {
                         )?;
                         report.retried += 1;
                         return Ok(None);
+                    }
+                    // A move that the cloud is owed can wait for hours.
+                    // When its new name is a link by now, or is behind
+                    // one, the entry is not on this device any more. The
+                    // record goes, so nothing waits for the move. A look
+                    // that fails does not say so, and the record stays.
+                    let in_its_place = match env.local_root {
+                        Some(root) if respelling.owed_from.is_some() => {
+                            a_link_or_a_special_file_on_the_way(root, &respelling.new)
+                        }
+                        _ => Ok(None),
+                    };
+                    match in_its_place {
+                        Ok(None) => {}
+                        Ok(Some(_)) => {
+                            app.release_work(permit);
+                            self.give_up_folder_move(
+                                state_db,
+                                &respelling,
+                                "the new name, or a folder on the way to it, is a link",
+                                true,
+                                now,
+                            )?;
+                            state_db.requeue_leased(intent.id, now, None)?;
+                            report.retried += 1;
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            app.release_work(permit);
+                            self.resolve_failure(
+                                app,
+                                state_db,
+                                &intent,
+                                RetryFailureKind::Transient,
+                                &format!(
+                                    "cannot look at {} before its move in the cloud: {error}",
+                                    respelling.new.display()
+                                ),
+                                now,
+                                report,
+                            )?;
+                            return Ok(None);
+                        }
                     }
                     if respelling.only_this_device_renamed()
                         && !folder_is_still_the_renamed_one(state_db, &respelling)?
@@ -1995,6 +2054,11 @@ impl StagedExecutor {
             }
             PlanOutcome::FileAgainstFolder(met) => {
                 report.files_against_folders.push(met);
+                self.complete(state_db, &intent, report)?;
+                Ok(None)
+            }
+            PlanOutcome::LinkInTheWay(met) => {
+                report.links_in_the_way.push(met);
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -3159,23 +3223,17 @@ impl StagedExecutor {
                         return Ok(None);
                     }
                     // The path was checked when the download was
-                    // planned. A link put on the way since then takes
-                    // the landing out of the sync root. The staging
-                    // file is not touched: its path goes through the
-                    // link too.
-                    if let Some(root) = env.local_root
-                        && let Err(reason) = verify_within_local_root(root, &plan.local_path)
+                    // planned. A link put there, or on the way, since
+                    // then would be replaced by the landing, or take it
+                    // out of the sync root. The staging file goes too,
+                    // unless its path goes through the link.
+                    if let Some(settled) =
+                        a_link_in_the_way_of_a_download(state_db, env, &plan.local_path, now)
                     {
-                        self.resolve_failure(
-                            app,
-                            state_db,
-                            &intent,
-                            RetryFailureKind::Permanent,
-                            &reason,
-                            now,
-                            report,
-                        )?;
-                        return Ok(None);
+                        discard_staged_payload(env.local_root, &plan);
+                        return self.apply_plan_outcome(
+                            app, state_db, env, intent, settled, now, now_inst, report,
+                        );
                     }
                     // Last line of defence for name collisions: between
                     // planning and apply another download may have
@@ -3186,9 +3244,7 @@ impl StagedExecutor {
                     if let Some(existing) =
                         crate::name_collision::colliding_local_path(&plan.local_path)
                     {
-                        if let Some(staging) = &plan.staging_path {
-                            let _ = fs::remove_file(staging);
-                        }
+                        discard_staged_payload(env.local_root, &plan);
                         // The walk over the folder has both listings and
                         // settles it: one file under two spellings, or
                         // two cloud objects this filesystem cannot hold.
@@ -3335,7 +3391,7 @@ impl StagedExecutor {
                             Ok(None)
                         }
                         Err(message) => {
-                            discard_staged_payload(&plan);
+                            discard_staged_payload(env.local_root, &plan);
                             self.resolve_failure(
                                 app,
                                 state_db,
@@ -3421,7 +3477,7 @@ impl StagedExecutor {
                     // a quota holds the folder, or the payload had no
                     // known size.
                     app.release_work(permit);
-                    discard_staged_payload(&plan);
+                    discard_staged_payload(env.local_root, &plan);
                     let message = format!(
                         "{}: {}",
                         shown_in_root(env, &plan.local_path),
@@ -3434,7 +3490,7 @@ impl StagedExecutor {
                     if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
                 {
                     app.release_work(permit);
-                    discard_staged_payload(&plan);
+                    discard_staged_payload(env.local_root, &plan);
                     if phase == TransferPhase::Begin
                         && env.sync_mode == vapor_shared::SyncMode::PullOnly
                     {
@@ -3466,13 +3522,13 @@ impl StagedExecutor {
                 }
                 ProviderJobOutcome::TransferFailed { error, .. } => {
                     app.release_work(permit);
-                    discard_staged_payload(&plan);
+                    discard_staged_payload(env.local_root, &plan);
                     self.resolve_provider_failure(app, state_db, &intent, error, now, report)?;
                     Ok(None)
                 }
                 other => {
                     app.release_work(permit);
-                    discard_staged_payload(&plan);
+                    discard_staged_payload(env.local_root, &plan);
                     self.fail_unexpected_outcome(
                         app, state_db, &intent, other, "download", now, report,
                     )
@@ -3509,8 +3565,14 @@ impl StagedExecutor {
         now: SystemTime,
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
-        match apply_remote_delete_locally(env, state_db, &intent.path, &LocalHashes::default(), now)
-        {
+        match apply_remote_delete_locally(
+            env,
+            state_db,
+            &intent.path,
+            &LocalHashes::default(),
+            LinkInTheRemoval::Stays,
+            now,
+        ) {
             PlanOutcome::AppliedLocally => report.mirror_deletes += 1,
             PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits,
@@ -3696,7 +3758,19 @@ impl StagedExecutor {
         // re-hash). Read before the file is opened: a file replaced
         // between the two reads as changed when its row is written. The
         // size also picks the place of the hash.
-        let metadata = fs::symlink_metadata(&plan.local_path).ok();
+        //
+        // The plan can be old: an upload waits here for as long as
+        // hashing is on hold. The open below follows a link, so a link
+        // that took the path, or a folder above it, since the plan ends
+        // the upload: what it names is no file of the sync.
+        let metadata = match entry_here(env.local_root, &plan.local_path) {
+            Ok(metadata) if metadata.is_file() => Some(metadata),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => None,
+            _ => {
+                self.complete(state_db, &intent, report)?;
+                return Ok(None);
+            }
+        };
         let small = metadata
             .as_ref()
             .is_some_and(|metadata| metadata.len() <= constants::engine::SMALL_TRANSFER_MAX_BYTES);
@@ -3983,6 +4057,15 @@ impl StagedExecutor {
                 stage_started_inst,
             }));
         };
+        // The wait for the slot can be long, and a link can have taken
+        // the name, or the name of a folder above, since the plan. Then
+        // nothing at the path is a change of this device: no removal,
+        // and no new name of a file.
+        if let Some(outcome) = a_link_took_the_name(env, intent.kind, &plan) {
+            app.release_work(permit);
+            return self
+                .apply_plan_outcome(app, state_db, env, intent, outcome, now, now_inst, report);
+        }
         if intent.kind == PendingIntentKind::Delete {
             self.jobs.dispatch(
                 intent.id,
@@ -4232,6 +4315,7 @@ impl StagedExecutor {
             None => None,
         };
         let trash = env.trash.cloned();
+        let local_root = env.local_root.map(Path::to_path_buf);
         let path = intent.path.clone();
         // The planner judged the file as it is now. The worker may get
         // to it later, and a save in between is a file nobody judged:
@@ -4255,6 +4339,7 @@ impl StagedExecutor {
                     reason,
                     at,
                     adopted.as_ref(),
+                    local_root.as_deref(),
                     &removed,
                 ),
                 None => discard_on_worker(
@@ -4264,6 +4349,7 @@ impl StagedExecutor {
                     reason,
                     at,
                     adopted.as_ref(),
+                    local_root.as_deref(),
                 ),
             })),
         );
@@ -4312,6 +4398,13 @@ impl StagedExecutor {
                 report,
             );
         };
+        // The look at the object, or the refused move, took its time
+        // here too: what the path names now can be no file of the sync.
+        if let Some(outcome) = a_link_took_the_name(env, intent.kind, &plan) {
+            app.release_work(permit);
+            return self
+                .apply_plan_outcome(app, state_db, env, intent, outcome, now, now_inst, report);
+        }
         // The file has another size or another time than when its hash
         // was read: the provider would refuse its bytes at the end of
         // the transfer. This look saves that transfer, and the record
@@ -4398,6 +4491,15 @@ impl StagedExecutor {
                 stage_started_inst,
             }));
         };
+        // The plan can be old: a download waits here while other work
+        // holds each slot. The staging file goes next to the file, so a
+        // link on the way since then would take it out of the root.
+        if let Some(settled) = a_link_in_the_way_of_a_download(state_db, env, &plan.local_path, now)
+        {
+            app.release_work(permit);
+            return self
+                .apply_plan_outcome(app, state_db, env, intent, settled, now, now_inst, report);
+        }
         let make_folder = match env.local_root {
             Some(root) if on_the_way(root, &plan.local_path) != OnTheWay::TheFolder => {
                 let path_here = PathOnThisDevice::read(env, &intent.path);
@@ -4440,6 +4542,7 @@ impl StagedExecutor {
                     remote_path: plan.remote_path.clone(),
                     destination: staging,
                 },
+                local_root: env.local_root.map(Path::to_path_buf),
                 make_folder,
                 size: plan.remote_size,
                 displaced: displaced_file_check(env, state_db, &plan),
@@ -4675,8 +4778,9 @@ impl StagedExecutor {
     /// object and goes as a move of its own.
     ///
     /// `old_name_is_gone_in_the_cloud` says that the cloud has no
-    /// folder under the old name. The folders that hold the two names
-    /// are compared then. That scan has both listings: it finds the
+    /// folder under the old name. The folders that hold the two names,
+    /// and the name that the cloud gave the folder, are compared then.
+    /// That scan has both listings: it finds the
     /// files of a move that the cloud made and this daemon never
     /// recorded, the folder that the cloud gave another name too, and
     /// the rows of a name that neither side holds any more. A row that
@@ -4693,11 +4797,11 @@ impl StagedExecutor {
         state_db.remove_name_carry(&respelling.new)?;
         self.folder_pairs.give_up(&respelling.old, &respelling.new);
         if old_name_is_gone_in_the_cloud {
-            let mut folders: Vec<PathBuf> = [&respelling.new, &respelling.old]
+            let folders: BTreeSet<PathBuf> = [&respelling.new, &respelling.old]
                 .into_iter()
+                .chain(&respelling.owed_from)
                 .filter_map(|path| path.parent().map(Path::to_path_buf))
                 .collect();
-            folders.dedup();
             for folder in folders {
                 state_db.enqueue_intents_coalesced(
                     &[(folder, PendingIntentKind::ReconcileSubtree, now)],
@@ -4754,9 +4858,13 @@ impl StagedExecutor {
             return Ok(());
         }
         let left_out = |folder: &Path| folder_is_out_of_sync(env, folder);
-        let Some(new) =
-            self.folder_pairs
-                .new_name_next_to(state_db, env.volumes, gone, &left_out)?
+        let Some(new) = self.folder_pairs.new_name_next_to(
+            state_db,
+            env.volumes,
+            local_root,
+            gone,
+            &left_out,
+        )?
         else {
             return Ok(());
         };
@@ -5020,7 +5128,7 @@ impl StagedExecutor {
     /// the stale-lease sweep. A suspended or aborted profile thus leaks
     /// no daemon-wide concurrency slot to healthy profiles, and leaves
     /// no copy of a file in the user's folder.
-    pub fn abort_all(&mut self, app: &mut DaemonApp) {
+    pub fn abort_all(&mut self, app: &mut DaemonApp, local_root: Option<&Path>) {
         // Invalidate in-flight jobs: workers abort their sessions at the
         // next step boundary and the stale outcomes are dropped by the
         // pool's generation filter.
@@ -5083,7 +5191,7 @@ impl StagedExecutor {
                     plan,
                     held: HeldDownload::Landing { .. },
                 } => {
-                    discard_staged_payload(&plan);
+                    discard_staged_payload(local_root, &plan);
                     app.release_work(permit);
                 }
                 // Waiting stages hold a plan but no permit.
@@ -5547,6 +5655,10 @@ fn respelling_to_carry(
                 .folder_respelling(state_db, local_root, folder)
         })
         .or_else(|| respelling_of(state_db, &stored))?;
+    // Other capitals behind a link are no change of a synced name.
+    if !not_behind_a_link(Some(local_root), &respelling.new) {
+        return None;
+    }
     let from = RemotePath::from_local(local_root, &respelling.old)?;
     let to = RemotePath::from_local(local_root, &respelling.new)?;
     Some((respelling, from, to))
@@ -5802,11 +5914,14 @@ fn is_on_another_volume(env: &ExecutionEnv<'_>, path: &Path) -> bool {
         .is_some_and(|volumes| volumes.look().path_is_outside(path))
 }
 
-/// Whether an ignore rule hides the folder `folder`, or a disk that is
-/// mounted inside the local root holds it. Such a folder takes part in
-/// no move of a folder in the cloud.
+/// Whether an ignore rule hides the folder `folder`, a disk that is
+/// mounted inside the local root holds it, or a link is on the way to
+/// it. Such a folder takes part in no move of a folder in the cloud.
 fn folder_is_out_of_sync(env: &ExecutionEnv<'_>, folder: &Path) -> bool {
     is_on_another_volume(env, folder)
+        || env
+            .local_root
+            .is_some_and(|root| verify_within_local_root(root, folder).is_err())
         || env
             .path_filter
             .is_some_and(|filter| filter.should_ignore_kind(folder, true))
@@ -5871,10 +5986,11 @@ fn plan_intent(
             // Inside the root, and still no remote path: a name the path
             // model refuses. That is not a failure of the file, and no
             // retry changes it.
-            None if intent
-                .path
-                .strip_prefix(local_root)
-                .is_ok_and(|relative| relative.to_string_lossy().contains('\\')) =>
+            None if intent.path.strip_prefix(local_root).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .any(|name| name.as_os_str().to_string_lossy().contains('\\'))
+            }) =>
             {
                 return PlanOutcome::Unsyncable(crate::unsyncable::UnsyncableName::backslash(
                     &intent.path,
@@ -5928,6 +6044,9 @@ fn plan_intent(
 
     match intent.kind {
         PendingIntentKind::Upload | PendingIntentKind::Rename => {
+            if let Some(outcome) = nothing_behind_a_link(local_root, &intent.path) {
+                return outcome;
+            }
             if let crate::name_collision::LocalSpelling::Other(_) = path_here.spelling() {
                 // The file is stored under another spelling now; that
                 // name has its own intent. Uploading through this one
@@ -5968,12 +6087,6 @@ fn plan_intent(
         }
         PendingIntentKind::Delete => plan_delete(env, state_db, intent, remote_path, op_id, now),
         PendingIntentKind::Download => {
-            if let Err(reason) = verify_within_local_root(local_root, &intent.path) {
-                return PlanOutcome::Fail {
-                    failure: RetryFailureKind::Permanent,
-                    message: reason,
-                };
-            }
             match folder_of_a_download(env, state_db, intent, local_root, now) {
                 FolderOfDownload::There | FolderOfDownload::Make { .. } => {}
                 FolderOfDownload::UnderAFile(file) => {
@@ -5987,6 +6100,12 @@ fn plan_intent(
                     );
                 }
                 FolderOfDownload::Wait(wait) => return *wait,
+            }
+            if let Err(reason) = verify_within_local_root(local_root, &intent.path) {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Permanent,
+                    message: reason,
+                };
             }
             let staging_path =
                 staged_file_of(&intent.path, env.device_id, env.profile_id, intent.id);
@@ -6037,11 +6156,8 @@ fn plan_intent(
             }
         }
         PendingIntentKind::ApplyRemoteDelete => {
-            if let Err(reason) = verify_within_local_root(local_root, &intent.path) {
-                return PlanOutcome::Fail {
-                    failure: RetryFailureKind::Permanent,
-                    message: reason,
-                };
+            if let Some(outcome) = nothing_behind_a_link(local_root, &intent.path) {
+                return outcome;
             }
             if let crate::name_collision::LocalSpelling::Other(_) = path_here.spelling() {
                 // The cloud removed a name; what this device stores
@@ -6129,6 +6245,7 @@ fn plan_intent(
                         stat_also: None,
                         local_hashes_if_absent: Some(touched_file_check(
                             state_db,
+                            local_root,
                             &intent.path,
                             env.hash_algorithm,
                         )),
@@ -6336,10 +6453,11 @@ fn plan_delete(
 /// Returns `None` when the deletion may go on.
 fn keep_cloud_file_of_present_path(
     state_db: &mut DurableStateDb,
+    local_root: Option<&Path>,
     local_path: &Path,
     now: SystemTime,
 ) -> Option<PlanOutcome> {
-    match fs::symlink_metadata(local_path) {
+    match entry_here(local_root, local_path) {
         // A file stored under another spelling is not this file.
         Ok(metadata)
             if metadata.is_file() && crate::name_collision::exactly_present(local_path) => {}
@@ -6421,14 +6539,22 @@ fn continue_plan_delete(
     };
     if let Ok(Some(remote_entry)) = stat {
         if sync_mode == vapor_shared::SyncMode::TwoWay {
+            // A link here has the name, or the name of a folder above:
+            // nothing under it counts as removed on this device while
+            // the link is there. The user is asked what the name is.
+            if let Some(outcome) = local_root.and_then(|root| {
+                a_link_in_the_way_of_a_deletion(root, &plan.local_path, remote_entry.kind)
+            }) {
+                return outcome;
+            }
             plan.delete_only = Some(Box::new(remote_entry.clone()));
         }
         if remote_entry.kind == vapor_providers::RemoteEntryKind::Directory {
-            return continue_plan_directory_delete(
-                state_db, sync_mode, local_root, intent, plan, probe, now,
-            );
+            return continue_plan_directory_delete(state_db, env, intent, plan, probe, now);
         }
-        if let Some(outcome) = keep_cloud_file_of_present_path(state_db, &plan.local_path, now) {
+        if let Some(outcome) =
+            keep_cloud_file_of_present_path(state_db, local_root, &plan.local_path, now)
+        {
             return outcome;
         }
     }
@@ -6664,8 +6790,7 @@ fn probe_found_a_folder(probe: &ProbeResult) -> bool {
 /// ones the rules preserved.
 fn continue_plan_directory_delete(
     state_db: &mut DurableStateDb,
-    sync_mode: vapor_shared::SyncMode,
-    local_root: Option<&Path>,
+    env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
     plan: TransferPlan,
     probe: &ProbeResult,
@@ -6673,7 +6798,7 @@ fn continue_plan_directory_delete(
 ) -> PlanOutcome {
     // A folder that is on this device again was not deleted: its
     // children that are gone still expand below, the folder stays.
-    let local_folder_present = fs::symlink_metadata(&plan.local_path)
+    let local_folder_present = entry_here(env.local_root, &plan.local_path)
         .is_ok_and(|metadata| metadata.is_dir())
         && crate::name_collision::exactly_present(&plan.local_path);
     let subtree = match probe.subtree.as_ref() {
@@ -6743,14 +6868,15 @@ fn continue_plan_directory_delete(
     // by the same rule: a file that it keeps can come down only after
     // the answer, so an expansion would only ask for it again. A
     // mirror asks nothing.
-    let name = if sync_mode != vapor_shared::SyncMode::TwoWay {
+    let name = if env.sync_mode != vapor_shared::SyncMode::TwoWay {
         None
     } else if fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| !metadata.is_dir())
         && crate::name_collision::exactly_present(&plan.local_path)
     {
         Some(intent.path.clone())
     } else {
-        local_root.and_then(|root| a_file_above(root, &plan.local_path))
+        env.local_root
+            .and_then(|root| a_file_above(root, &plan.local_path))
     };
     if let Some(name) = name {
         match files_the_index_cannot_vouch_for(
@@ -6820,7 +6946,8 @@ fn continue_plan_directory_delete(
         }
         if comes_down
             || holds_one_that_comes_down.contains(&local)
-            || crate::name_collision::exactly_present(&local)
+            || (crate::name_collision::exactly_present(&local)
+                && entry_here(env.local_root, &local).is_ok())
         {
             kept += 1;
             continue;
@@ -7335,10 +7462,11 @@ fn nothing_is_there(error: &std::io::Error) -> bool {
 }
 
 /// The file, or the link, here that stands at the name of a folder
-/// above `path` inside `local_root`: the nearest entry above that
-/// exists is not a folder, so a download to `path` has no folder of the
-/// root to land in. Under a file, `path` names no item here. One stat
-/// when the parent is a folder.
+/// above `path` inside `local_root`: the first entry on the way from
+/// the root that is no folder, so a download to `path` has no folder of
+/// the root to land in. The one nearest to the root counts: what is
+/// behind a link can look like a folder on the way. Under a file,
+/// `path` names no item here.
 pub(crate) fn a_file_above(local_root: &Path, path: &Path) -> Option<PathBuf> {
     match on_the_way(local_root, path) {
         OnTheWay::AFile(file) => Some(file),
@@ -7354,28 +7482,28 @@ enum OnTheWay {
     /// The folder of `path` is not there. `top` is the highest folder
     /// on the way that is not there either.
     NoFolder { top: PathBuf },
-    /// A file holds the name of a folder on the way.
+    /// A file, or a link, holds the name of a folder on the way.
     AFile(PathBuf),
 }
 
-/// Looks at the folders above `path`, from the nearest one up, and
-/// stops at the first folder that is there: one look when the folder
-/// of `path` is there.
+/// Looks at the names from the local root down to the folder of `path`,
+/// and stops at the first one that is no folder: what is behind a link
+/// can look like a folder of this root.
 fn on_the_way(local_root: &Path, path: &Path) -> OnTheWay {
-    let mut top = None;
-    for ancestor in path
-        .ancestors()
-        .skip(1)
-        .take_while(|ancestor| *ancestor != local_root && ancestor.starts_with(local_root))
-    {
-        match fs::symlink_metadata(ancestor) {
-            Ok(metadata) if metadata.is_dir() => break,
-            Ok(_) => return OnTheWay::AFile(ancestor.to_path_buf()),
-            // Not there yet, or under a file: the folder above says.
-            Err(_) => top = Some(ancestor.to_path_buf()),
-        }
+    let Some(folder) = path.parent() else {
+        return OnTheWay::TheFolder;
+    };
+    if let Ok(Some((file, _))) = vapor_shared::paths::first_that_is_no_folder(local_root, folder) {
+        return OnTheWay::AFile(file);
     }
-    top.map_or(OnTheWay::TheFolder, |top| OnTheWay::NoFolder { top })
+    folder
+        .ancestors()
+        .take_while(|ancestor| *ancestor != local_root && ancestor.starts_with(local_root))
+        .take_while(|ancestor| fs::symlink_metadata(ancestor).is_err())
+        .last()
+        .map_or(OnTheWay::TheFolder, |top| OnTheWay::NoFolder {
+            top: top.to_path_buf(),
+        })
 }
 
 /// What a download does about the folder of its file.
@@ -7515,6 +7643,138 @@ fn wait_for_the_folder_of_a_download(
     })
 }
 
+/// The link or the special file here that has the name of `path` or of
+/// a folder above it.
+fn a_link_or_a_special_file_on_the_way(
+    local_root: &Path,
+    path: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    Ok(
+        vapor_shared::paths::first_that_is_no_folder(local_root, path)?
+            .filter(|(_, metadata)| !metadata.is_file())
+            .map(|(link, _)| link),
+    )
+}
+
+fn a_link_or_a_special_file_is_at(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir() && !metadata.is_file())
+}
+
+/// What becomes of the link or the special file at `link` when the
+/// cloud holds an entry of its name. It never syncs, and no download
+/// replaces it. In `two-way` the user is asked. A `pull-only` mirror
+/// moves the link itself to the trash, and what the cloud holds comes
+/// down when the name is free.
+fn settle_the_link_at_a_cloud_name(
+    state_db: &mut DurableStateDb,
+    sync_mode: vapor_shared::SyncMode,
+    link: &Path,
+    cloud_is_folder: bool,
+    now: SystemTime,
+) -> PlanOutcome {
+    if sync_mode == vapor_shared::SyncMode::TwoWay {
+        return PlanOutcome::LinkInTheWay(crate::type_mismatch::LinkMet {
+            link: link.to_path_buf(),
+            cloud_is_folder,
+            kept_by_a_deletion: false,
+        });
+    }
+    match state_db.enqueue_intents_coalesced(
+        &[(
+            link.to_path_buf(),
+            PendingIntentKind::ApplyRemoteDelete,
+            now,
+        )],
+        crate::safeguards::IntentSource::Fresh,
+    ) {
+        Ok(_) => {
+            PlanOutcome::Noop("a link here has the name of a cloud entry; the link goes first")
+        }
+        Err(error) => PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot queue the removal of a link: {error}"),
+        },
+    }
+}
+
+/// The end of a `two-way` deletion of the cloud entry at `path`, a file
+/// or a folder by `cloud`, when a link or a special file here has its
+/// name, or the name of a folder above it: the user is asked what the
+/// name is. `None` when nothing is in the way.
+fn a_link_in_the_way_of_a_deletion(
+    local_root: &Path,
+    path: &Path,
+    cloud: vapor_providers::RemoteEntryKind,
+) -> Option<PlanOutcome> {
+    match a_link_or_a_special_file_on_the_way(local_root, path) {
+        Ok(None) => None,
+        Ok(Some(link)) => Some(PlanOutcome::LinkInTheWay(crate::type_mismatch::LinkMet {
+            cloud_is_folder: link != path || cloud == vapor_providers::RemoteEntryKind::Directory,
+            link,
+            kept_by_a_deletion: true,
+        })),
+        Err(error) => Some(PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot tell whether the local path is gone: {error}"),
+        }),
+    }
+}
+
+/// The end of work that waited for a slot to the cloud, when a link
+/// took the name of its path, or of a folder above it, in that time.
+/// `None` when the work goes on: also for the deletion of a mirror,
+/// which holds nothing at the name of a link.
+fn a_link_took_the_name(
+    env: &ExecutionEnv<'_>,
+    kind: PendingIntentKind,
+    plan: &TransferPlan,
+) -> Option<PlanOutcome> {
+    let root = env.local_root?;
+    if kind == PendingIntentKind::Delete {
+        // Only `two-way` compares the object that it removes.
+        let seen = plan.delete_only.as_ref()?;
+        return a_link_in_the_way_of_a_deletion(root, &plan.local_path, seen.kind);
+    }
+    match a_link_or_a_special_file_on_the_way(root, &plan.local_path) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(PlanOutcome::Noop(
+            "a link took the name of a file, or of a folder above it, before the file went to the cloud",
+        )),
+        Err(error) => Some(PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot tell whether a link took the name of a file: {error}"),
+        }),
+    }
+}
+
+/// What becomes of a download to `path` when a link or a special file
+/// here has its name, or the name of a folder above it. `None` when
+/// nothing is in the way.
+fn a_link_in_the_way_of_a_download(
+    state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    path: &Path,
+    now: SystemTime,
+) -> Option<PlanOutcome> {
+    match a_link_or_a_special_file_on_the_way(env.local_root?, path) {
+        Ok(None) => None,
+        Ok(Some(link)) => Some(settle_the_link_at_a_cloud_name(
+            state_db,
+            env.sync_mode,
+            &link,
+            link != path,
+            now,
+        )),
+        Err(error) => Some(PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!(
+                "cannot tell whether a link is on the way to {}: {error}",
+                path.display()
+            ),
+        }),
+    }
+}
+
 /// A download to `path` under the file here `file`, which holds the
 /// name of a cloud folder. Nothing comes down while the file is there.
 /// In `two-way`, a file that never synced over an entry that never
@@ -7524,7 +7784,8 @@ fn wait_for_the_folder_of_a_download(
 /// a question shows a cloud file, or its answer is still to act, the
 /// answer decides, and the download asks the cloud nothing. Any other
 /// case goes to the walk, which compares the file with the folder: a
-/// side that is as synced gives way, and a mirror replaces one side.
+/// side that is as synced gives way, and a mirror replaces one side. A
+/// link has a rule of its own ([`settle_the_link_at_a_cloud_name`]).
 fn wait_for_the_file_above(
     state_db: &mut DurableStateDb,
     sync_mode: vapor_shared::SyncMode,
@@ -7533,6 +7794,9 @@ fn wait_for_the_file_above(
     remote_path: RemotePath,
     now: SystemTime,
 ) -> PlanOutcome {
+    if a_link_or_a_special_file_is_at(&file) {
+        return settle_the_link_at_a_cloud_name(state_db, sync_mode, &file, true, now);
+    }
     let read_failed = |error: StateDbError| PlanOutcome::Fail {
         failure: RetryFailureKind::Transient,
         message: format!("cannot read the index of a file and a folder: {error}"),
@@ -7719,7 +7983,7 @@ fn continue_plan_download(
         // move of a renamed folder under its old name. `pull-only` goes
         // on: its download reads the cloud root before it says that the
         // object is gone.
-        discard_staged_payload(&plan);
+        discard_staged_payload(env.local_root, &plan);
         ask_about_emptied_folder(env, state_db, &plan.local_path, now);
         return PlanOutcome::Noop("the cloud has no object at the path any more");
     }
@@ -7751,6 +8015,11 @@ fn continue_plan_download(
         return PlanOutcome::Noop(
             "remote object is a directory; its subtree is reconciled instead",
         );
+    }
+    if remote_entry.is_some()
+        && let Some(settled) = a_link_in_the_way_of_a_download(state_db, env, &plan.local_path, now)
+    {
+        return settled;
     }
     if remote_entry.is_some()
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
@@ -8259,20 +8528,17 @@ fn apply_local_move(
     }
     // Links are no part of the sync, and the cloud was asked since the
     // paths were checked. With a link above the new path the rename
-    // would put the file into another folder: the download is refused,
-    // as the planner refuses it. With a link above the old path the
-    // file is one of another folder: it stays, and the download brings
-    // the object.
-    if let Some(root) = env.local_root {
-        if let Err(reason) = verify_within_local_root(root, &plan.local_path) {
-            return PlanOutcome::Fail {
-                failure: RetryFailureKind::Permanent,
-                message: reason,
-            };
-        }
-        if verify_within_local_root(root, &source.path).is_err() {
-            return PlanOutcome::Download(plan);
-        }
+    // would put the file into another folder. With a link above the old
+    // path the file is one of another folder: it stays, and the
+    // download brings the object.
+    if let Some(settled) = a_link_in_the_way_of_a_download(state_db, env, &plan.local_path, now) {
+        return settled;
+    }
+    if env
+        .local_root
+        .is_some_and(|root| verify_within_local_root(root, &source.path).is_err())
+    {
+        return PlanOutcome::Download(plan);
     }
     if let Some(parent) = plan.local_path.parent()
         && fs::create_dir_all(parent).is_err()
@@ -8353,6 +8619,15 @@ fn continue_apply_remote_delete(
     asked_at: SystemTime,
     now: SystemTime,
 ) -> PlanOutcome {
+    // A folder above can be a link since the plan. Nothing here counts
+    // for the path then, and its rows stay: the folder can come back in
+    // the place of the link, and the removal counts there.
+    if let Some(outcome) = env
+        .local_root
+        .and_then(|root| nothing_behind_a_link(root, &intent.path))
+    {
+        return outcome;
+    }
     // Only a stat that answers "no object" confirms the deletion. An
     // error is not an answer: a vanished cloud root makes every probe
     // fail, and finishing deletions on that evidence would mirror a
@@ -8432,14 +8707,20 @@ fn continue_apply_remote_delete(
             };
         }
     }
-    let outcome =
-        match apply_remote_delete_locally(env, state_db, &intent.path, &probe.local_hashes, now) {
-            PlanOutcome::DiscardOnWorker { only_os_files, .. } => PlanOutcome::DiscardOnWorker {
-                cloud_folder_waits: cloud_holds_a_folder,
-                only_os_files,
-            },
-            other => other,
-        };
+    let outcome = match apply_remote_delete_locally(
+        env,
+        state_db,
+        &intent.path,
+        &probe.local_hashes,
+        LinkInTheRemoval::Stays,
+        now,
+    ) {
+        PlanOutcome::DiscardOnWorker { only_os_files, .. } => PlanOutcome::DiscardOnWorker {
+            cloud_folder_waits: cloud_holds_a_folder,
+            only_os_files,
+        },
+        other => other,
+    };
     if matches!(outcome, PlanOutcome::AppliedLocally) {
         forget_deleted_path(state_db, &intent.path);
         ask_about_emptied_folder(env, state_db, &intent.path, now);
@@ -8618,12 +8899,30 @@ fn continue_mirror_remote_delete(
     asked_at: SystemTime,
     now: SystemTime,
 ) -> PlanOutcome {
+    let cloud_holds_the_name = matches!(probe.stat.as_ref(), Some(Ok(Some(_))));
+    let a_link_has_the_name = cloud_holds_the_name && a_link_or_a_special_file_is_at(&intent.path);
     match probe.stat.as_ref() {
         // No one removed the object: the cloud hides it, and the mirror
         // does not write the cloud to bring it back. A walk of a hidden
         // folder would read it as empty, so nothing is compared.
         Some(Ok(Some(_))) if probe.found_hidden => {
             return PlanOutcome::Noop("the cloud hides the object, and no one removed it");
+        }
+        // A link or a special file has the name of the cloud entry
+        // here: it goes, and the entry comes down once the name is
+        // free. A file is queued now, behind this removal.
+        Some(Ok(Some(entry))) if a_link_has_the_name => {
+            if entry.kind == vapor_providers::RemoteEntryKind::File
+                && let Err(error) = state_db.enqueue_intents_coalesced(
+                    &[(intent.path.clone(), PendingIntentKind::Download, now)],
+                    crate::safeguards::IntentSource::Fresh,
+                )
+            {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot queue the download to the name of a link: {error}"),
+                };
+            }
         }
         // A folder in the cloud where this device holds a file: the
         // file goes, and the folder comes down once the name is free.
@@ -8692,6 +8991,11 @@ fn continue_mirror_remote_delete(
         state_db,
         &intent.path,
         &LocalHashes::default(),
+        if cloud_holds_the_name {
+            LinkInTheRemoval::GivesWay
+        } else {
+            LinkInTheRemoval::Stays
+        },
         now,
     ) {
         PlanOutcome::DiscardOnWorker { only_os_files, .. } => PlanOutcome::DiscardOnWorker {
@@ -8951,7 +9255,17 @@ impl StagedExecutor {
         intent: &DurableIntentRecord,
         now: SystemTime,
     ) -> PlanOutcome {
-        match fs::symlink_metadata(&intent.path) {
+        match entry_here(env.local_root, &intent.path) {
+            // The user put a link in the place of the local loser: it is
+            // no version of the file, so it keeps its name, and the user
+            // is asked about the cloud file.
+            Ok(metadata) if !metadata.is_file() && !metadata.is_dir() => {
+                return PlanOutcome::LinkInTheWay(crate::type_mismatch::LinkMet {
+                    link: intent.path.clone(),
+                    cloud_is_folder: false,
+                    kept_by_a_deletion: false,
+                });
+            }
             Ok(_) => {}
             // The local loser vanished mid-conflict: nothing to keep.
             Err(error) if nothing_is_there(&error) => {
@@ -9114,6 +9428,7 @@ fn differs_from_indexed_content(
 /// the files among them that only their content can clear.
 fn touched_file_check(
     state_db: &DurableStateDb,
+    local_root: &Path,
     path: &Path,
     algorithm: vapor_providers::HashAlgorithm,
 ) -> TouchedFileCheck {
@@ -9131,7 +9446,11 @@ fn touched_file_check(
             .collect(),
         _ => Vec::new(),
     };
-    TouchedFileCheck { rows, algorithm }
+    TouchedFileCheck {
+        local_root: Some(local_root.to_path_buf()),
+        rows,
+        algorithm,
+    }
 }
 
 /// What a download worker needs to compare the local file its payload
@@ -9144,6 +9463,7 @@ fn displaced_file_check(
     plan: &TransferPlan,
 ) -> Option<DisplacedFileCheck> {
     (env.sync_mode != vapor_shared::SyncMode::PushOnly).then(|| DisplacedFileCheck {
+        local_root: env.local_root.map(Path::to_path_buf),
         local_path: plan.local_path.clone(),
         index: state_db.synced_row(&plan.local_path).ok().flatten(),
         algorithm: env.hash_algorithm,
@@ -9518,6 +9838,13 @@ fn move_source_for(
                     .iter()
                     .any(|carry| entry.path.starts_with(&carry.rows_at))
                 && !crate::name_collision::exactly_present(&entry.path)
+                // Behind a link nothing counts as gone from its name.
+                && env.local_root.is_none_or(|root| {
+                    matches!(
+                        a_link_or_a_special_file_on_the_way(root, &entry.path),
+                        Ok(None)
+                    )
+                })
                 && !state_db
                     .queued_kinds_at(&entry.path)
                     .unwrap_or_default()
@@ -9661,10 +9988,10 @@ fn forget_rows_under_a_path_that_left_both_sides(
     path: &Path,
     asked_at: Option<SystemTime>,
 ) {
-    let Some(asked_at) = asked_at else {
+    let (Some(asked_at), Some(local_root)) = (asked_at, env.local_root) else {
         return;
     };
-    let a_file_has_the_name = match fs::symlink_metadata(path) {
+    let a_file_has_the_name = match entry_here(Some(local_root), path) {
         Ok(metadata) if metadata.is_file() => true,
         Ok(_) => return,
         Err(_) => false,
@@ -9690,23 +10017,26 @@ fn forget_rows_under_a_path_that_left_both_sides(
     }
     // A folder above the path that is gone too is the one that was
     // renamed or removed: its new name is next to it, not next to the
-    // path. A file can have the old name now.
+    // path. A file or a link can have the old name now.
     let mut gone = path;
     while let Some(above) = gone.parent()
-        && env
-            .local_root
-            .is_none_or(|root| above != root && above.starts_with(root))
-        && fs::symlink_metadata(above)
-            .map(|metadata| metadata.is_file())
-            .unwrap_or(true)
+        && above != local_root
+        && above.starts_with(local_root)
+        && !fs::symlink_metadata(above).is_ok_and(|metadata| metadata.is_dir())
     {
         gone = above;
     }
     let may_have_moved = (|| {
         Ok::<_, StateDbError>(
             rows_may_have_moved(state_db, env.move_hints, path)?
-                || crate::remote_move::renamed_next_to(state_db, env.volumes, gone, true)?
-                    .is_some(),
+                || crate::remote_move::renamed_next_to(
+                    state_db,
+                    env.volumes,
+                    local_root,
+                    gone,
+                    true,
+                )?
+                .is_some(),
         )
     })();
     // Rows that cannot be judged stay.
@@ -9768,25 +10098,60 @@ fn local_size(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Verifies that a change at `target` cannot leave the local sync root
-/// through a link on the way. `RemotePath` validation is purely
-/// lexical, so a link in a folder above (`root/link -> /elsewhere`)
-/// would otherwise let a cloud path `link/x` write into `/elsewhere`,
-/// or move or remove something there. A path is checked when its work
-/// is planned, and again right before a step that a link made since
-/// then would take out of the root.
+/// Verifies that a change at `target` goes through no link on the way
+/// from the local sync root. `RemotePath` validation is purely lexical,
+/// so a link in a folder above (`root/link -> /elsewhere`) would
+/// otherwise let a cloud path `link/x` write into `/elsewhere`, or move
+/// or remove something there. A link to a place inside the root is
+/// refused too: the path names an item that syncs under another one. A
+/// path is checked when its work is planned, and again right before a
+/// step that a link made since then would take somewhere else.
 pub(crate) fn verify_within_local_root(local_root: &Path, target: &Path) -> Result<(), String> {
-    match vapor_shared::paths::leaves_through_a_link(local_root, target) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(format!(
-            "refusing to act on {}: a link on the way leads out of the sync root",
-            target.display()
+    match vapor_shared::paths::link_above(local_root, target) {
+        Ok(None) => Ok(()),
+        Ok(Some(link)) => Err(format!(
+            "refusing to act on {}: {} is a link, and links are no part of the sync",
+            target.display(),
+            link.display()
         )),
         Err(error) => Err(format!(
             "cannot verify that {} stays in the sync root: {error}",
             target.display()
         )),
     }
+}
+
+/// The end of work at a `path` with a link on the way: nothing of the
+/// sync is there. `None` when no link is on the way, and the work goes
+/// on.
+fn nothing_behind_a_link(local_root: &Path, path: &Path) -> Option<PlanOutcome> {
+    match vapor_shared::paths::link_above(local_root, path) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(PlanOutcome::Noop(
+            "a folder on the way is a link, and nothing behind a link is part of the sync",
+        )),
+        Err(error) => Some(PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!(
+                "cannot tell whether a link is on the way to {}: {error}",
+                path.display()
+            ),
+        }),
+    }
+}
+
+/// The metadata of the entry at `path` as sync sees this device. An
+/// entry behind a link is not there: it belongs to another folder.
+pub(crate) fn entry_here(local_root: Option<&Path>, path: &Path) -> std::io::Result<fs::Metadata> {
+    if let Some(root) = local_root
+        && let Some(link) = vapor_shared::paths::link_above(root, path)?
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} is a link", link.display()),
+        ));
+    }
+    fs::symlink_metadata(path)
 }
 
 /// Method-form conflict finisher shared by the upload gate and the
@@ -9808,6 +10173,10 @@ impl StagedExecutor {
         match self.resolve_upload_conflict(env, state_db, intent, now) {
             PlanOutcome::ConflictResolved => {
                 report.conflict_paths.push(intent.path.clone());
+                self.complete(state_db, intent, report)
+            }
+            PlanOutcome::LinkInTheWay(met) => {
+                report.links_in_the_way.push(met);
                 self.complete(state_db, intent, report)
             }
             PlanOutcome::Noop(_) => self.complete(state_db, intent, report),
@@ -9890,6 +10259,7 @@ impl RemovedByWorker {
 /// (a disk that left, and another one mounted at its path) the item is
 /// missing or is another item, and neither is the one that the planner
 /// judged: nothing moves, and the removal waits for the root.
+/// `local_root` is its path, also for a root with no identity.
 fn discard_on_worker(
     trash: Option<&crate::trash::LocalTrash>,
     path: &Path,
@@ -9897,11 +10267,13 @@ fn discard_on_worker(
     reason: &str,
     at: SystemTime,
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
+    local_root: Option<&Path>,
 ) -> Result<(), LocalWorkError> {
     let root_is_there = || root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there);
     if !root_is_there() {
         return Err(LocalWorkError::NotTheAdoptedRoot);
     }
+    a_link_took_a_folder_above(local_root, path)?;
     let (done, failed) = match trash {
         Some(_) if judged.is_some() && file_size_and_time(path) != judged => {
             return Err(LocalWorkError::ChangedWhileCopied(format!(
@@ -9918,6 +10290,19 @@ fn discard_on_worker(
         None => (fs_ops::remove_on_one_volume(path), "cannot remove"),
     };
     discard_outcome(done, failed, path)
+}
+
+/// Stops a discard on a worker when a folder above `path` became a link
+/// since the planner looked: the path names an item of another folder.
+/// Nothing moves, and the removal is planned again.
+fn a_link_took_a_folder_above(
+    local_root: Option<&Path>,
+    path: &Path,
+) -> Result<(), LocalWorkError> {
+    match local_root.map(|root| verify_within_local_root(root, path)) {
+        Some(Err(reason)) => Err(LocalWorkError::ChangedWhileCopied(reason)),
+        _ => Ok(()),
+    }
 }
 
 /// The answer of a worker for the discard of `path` that ended with
@@ -9982,12 +10367,14 @@ fn discard_os_files_on_worker(
     reason: &str,
     at: SystemTime,
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
+    local_root: Option<&Path>,
     removed: &RemovedByWorker,
 ) -> Result<(), LocalWorkError> {
     let root_is_there = || root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there);
     if !root_is_there() {
         return Err(LocalWorkError::NotTheAdoptedRoot);
     }
+    a_link_took_a_folder_above(local_root, path)?;
     let Some(above) = path.parent() else {
         return Err(LocalWorkError::Failed(format!(
             "{} has no folder above it",
@@ -10006,6 +10393,7 @@ fn discard_os_files_on_worker(
         reason,
         at,
         root_is_there: &root_is_there,
+        local_root,
         removed,
     };
     walk.discard(path)
@@ -10020,6 +10408,7 @@ struct OsFileWalk<'a> {
     reason: &'a str,
     at: SystemTime,
     root_is_there: &'a dyn Fn() -> bool,
+    local_root: Option<&'a Path>,
     removed: &'a RemovedByWorker,
 }
 
@@ -10100,6 +10489,7 @@ impl OsFileWalk<'_> {
                 ),
                 None => (
                     if (self.root_is_there)() {
+                        a_link_took_a_folder_above(self.local_root, &file)?;
                         fs_ops::remove_on_one_volume(&file)
                     } else {
                         Err(crate::root_identity::not_the_adopted_root())
@@ -10113,6 +10503,8 @@ impl OsFileWalk<'_> {
         if !(self.root_is_there)() {
             return Err(LocalWorkError::NotTheAdoptedRoot);
         }
+        // The copies above took time.
+        a_link_took_a_folder_above(self.local_root, folder)?;
         match fs::remove_dir(folder) {
             Ok(()) => {
                 self.removed.add(folder);
@@ -10197,6 +10589,17 @@ fn note_wait_for_a_disk(intent: &DurableIntentRecord, reason: &str) {
     }
 }
 
+/// What a removal on this device does with a link or a special file at
+/// its path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkInTheRemoval {
+    /// The cloud holds nothing of the name.
+    Stays,
+    /// A `pull-only` mirror needs the name for what the cloud holds.
+    /// Only the link itself moves, never what it leads to.
+    GivesWay,
+}
+
 /// ApplyRemoteDelete happens inline in the planner: local deletion is a
 /// metadata operation, and splitting it into more stages would only add
 /// latency to the remote→local pipeline.
@@ -10213,6 +10616,7 @@ fn apply_remote_delete_locally(
     state_db: &mut DurableStateDb,
     path: &Path,
     local_hashes: &LocalHashes,
+    link: LinkInTheRemoval,
     now: SystemTime,
 ) -> PlanOutcome {
     // Before the first look at the path. The answer of the cloud that
@@ -10222,12 +10626,21 @@ fn apply_remote_delete_locally(
     if local_root_is_in_doubt(env, state_db) {
         return PlanOutcome::LocalRootSuspect;
     }
-    match fs::symlink_metadata(path) {
+    match entry_here(env.local_root, path) {
         Err(error) if nothing_is_there(&error) => PlanOutcome::Noop("local file already gone"),
         Err(error) => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
             message: format!("cannot stat local file for remote-delete apply: {error}"),
         },
+        // It never synced, so it is not what the cloud removed, and a
+        // mirror does not read it as content that only this device has.
+        // The row is of the entry whose name it took.
+        Ok(metadata)
+            if !metadata.is_dir() && !metadata.is_file() && link == LinkInTheRemoval::Stays =>
+        {
+            forget_deleted_path(state_db, path);
+            PlanOutcome::Noop("symlinks and special files are outside the sync contract")
+        }
         Ok(metadata) => {
             if metadata.is_dir() {
                 if env.sync_mode == vapor_shared::SyncMode::TwoWay {
@@ -10561,11 +10974,20 @@ fn child_delete_is_safe(
 
 /// Removes what a download left in its staging file when the attempt
 /// ends without an apply. The payload is a full copy of the file, and
-/// it sits in the user's folder.
-fn discard_staged_payload(plan: &TransferPlan) {
-    if let Some(staging) = &plan.staging_path {
+/// it sits in the user's folder. Behind a link it stays: nothing there
+/// is touched.
+fn discard_staged_payload(local_root: Option<&Path>, plan: &TransferPlan) {
+    if let Some(staging) = &plan.staging_path
+        && not_behind_a_link(local_root, staging)
+    {
         let _ = fs::remove_file(staging);
     }
+}
+
+/// Whether no link is on the way to `path`, for a step that cleans up
+/// and leaves the rest to a later one when it cannot tell.
+fn not_behind_a_link(local_root: Option<&Path>, path: &Path) -> bool {
+    local_root.is_none_or(|root| verify_within_local_root(root, path).is_ok())
 }
 
 /// What the apply of a downloaded payload did.
@@ -11285,6 +11707,17 @@ mod tests {
     use vapor_providers::FilesystemProvider;
     use vapor_providers::filesystem::hash_hex_of_bytes;
 
+    /// The links that `report` asks about, each with whether the cloud
+    /// entry is a folder.
+    #[cfg(unix)]
+    fn links_met(report: &StagedExecutorReport) -> Vec<(PathBuf, bool)> {
+        report
+            .links_in_the_way
+            .iter()
+            .map(|met| (met.link.clone(), met.cloud_is_folder))
+            .collect()
+    }
+
     struct Fixture {
         _temp: tempfile::TempDir,
         local_root: PathBuf,
@@ -11439,6 +11872,7 @@ mod tests {
                 total.cloud_root_suspect |= report.cloud_root_suspect;
                 total.local_root_suspect |= report.local_root_suspect;
                 total.kept_cloud_folders.extend(report.kept_cloud_folders);
+                total.links_in_the_way.extend(report.links_in_the_way);
                 let snapshot = self.executor.snapshot();
                 if snapshot.active_total == 0 && !snapshot.owed_transfer {
                     break;
@@ -14731,68 +15165,111 @@ mod tests {
         );
     }
 
+    /// The cloud path `link/payload.txt` names a file of the folder that
+    /// the link leads to, so nothing is written there, wherever that is:
+    /// out of the sync root, nowhere, or at another folder of the root.
     #[cfg(unix)]
     #[test]
-    fn remote_download_through_symlinked_parent_is_refused() {
-        use std::os::unix::fs::symlink;
-        let mut fixture = Fixture::new();
-        // A directory outside the sync root, reachable via a symlink inside
-        // it: an attacker-controlled cloud path `link/x` must not write
-        // there.
-        let outside = fixture._temp.path().join("outside");
-        std::fs::create_dir_all(&outside).expect("outside");
-        symlink(&outside, fixture.local_root.join("link")).expect("symlink");
+    fn a_download_behind_a_link_writes_nothing_and_the_link_is_settled() {
+        for (leads_to, sync_mode) in [
+            ("../outside", vapor_shared::SyncMode::TwoWay),
+            ("../not-there", vapor_shared::SyncMode::TwoWay),
+            ("real", vapor_shared::SyncMode::TwoWay),
+            ("real", vapor_shared::SyncMode::PullOnly),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.sync_mode = sync_mode;
+            let outside = fixture.local_root.with_file_name("outside");
+            let real = fixture.local_root.join("real");
+            for folder in [&outside, &real, &fixture.cloud_root.join("link")] {
+                std::fs::create_dir_all(folder).expect("folder");
+            }
+            let link = fixture.local_root.join("link");
+            std::os::unix::fs::symlink(leads_to, &link).expect("symlink");
+            std::fs::write(fixture.cloud_root.join("link/payload.txt"), b"x").expect("cloud file");
 
-        let target = fixture.local_root.join("link/payload.txt");
-        std::fs::write(fixture.cloud_root.join("link/payload.txt"), b"x").ok();
-        let intent = fixture.enqueue_and_lease(&target, PendingIntentKind::Download);
-        assert_eq!(
-            fixture
-                .executor
-                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
-            StartDecision::Started
-        );
-        let report = fixture.run_to_quiescence(8);
+            let intent =
+                fixture.enqueue_and_lease(&link.join("payload.txt"), PendingIntentKind::Download);
+            start(&mut fixture, intent);
+            let report = fixture.run_to_quiescence(8);
 
-        assert_eq!(report.failed, 1);
-        // Nothing was written outside the sync root.
-        assert!(!outside.join("payload.txt").exists());
+            let case = format!("{leads_to} {sync_mode:?}");
+            assert_eq!(
+                (report.completed, report.failed, report.retried),
+                (1, 0, 0),
+                "{case}"
+            );
+            assert!(names_in(&outside).is_empty(), "{case}");
+            assert!(names_in(&real).is_empty(), "{case}");
+            assert!(
+                !fixture.local_root.with_file_name("not-there").exists(),
+                "{case}"
+            );
+            if sync_mode == vapor_shared::SyncMode::TwoWay {
+                assert_eq!(links_met(&report), [(link, true)], "{case}");
+                assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0, "{case}");
+            } else {
+                assert_eq!(links_met(&report), [], "{case}");
+                assert_eq!(
+                    fixture.state_db.queued_kinds_at(&link).expect("queue"),
+                    [PendingIntentKind::ApplyRemoteDelete],
+                    "{case}"
+                );
+            }
+        }
     }
 
+    /// A link or a special file that takes the name of the file itself
+    /// while its download runs is not replaced, and the payload leaves
+    /// no staging file behind.
     #[cfg(unix)]
     #[test]
-    fn a_download_through_a_link_that_leads_nowhere_is_refused_when_it_is_planned() {
-        use std::os::unix::fs::symlink;
-        let mut fixture = Fixture::new();
-        symlink(
-            fixture._temp.path().join("not-there"),
-            fixture.local_root.join("link"),
-        )
-        .expect("symlink");
-        std::fs::create_dir_all(fixture.cloud_root.join("link")).expect("cloud folder");
-        std::fs::write(fixture.cloud_root.join("link/payload.txt"), b"x").expect("cloud file");
+    fn a_landing_replaces_no_link_that_took_the_name_while_the_download_ran() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            let local_root: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::default();
+            let seen = local_root.clone();
+            let mut fixture = Fixture::with_provider(move |cloud_root| {
+                Box::new(MeddlingProvider {
+                    inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                    at: MeddleAt::DownloadBegun,
+                    meddle: Arc::new(move || {
+                        let root = seen.lock().expect("root").clone().expect("the root is set");
+                        let _ = std::os::unix::fs::symlink("mine.txt", root.join("new.txt"));
+                    }),
+                    identity_refusal: Arc::default(),
+                })
+            });
+            *local_root.lock().expect("root") = Some(fixture.local_root.clone());
+            fixture.sync_mode = sync_mode;
+            std::fs::write(fixture.local_root.join("mine.txt"), b"mine").expect("local file");
+            std::fs::write(fixture.cloud_root.join("new.txt"), b"from the cloud")
+                .expect("cloud file");
+            let target = fixture.local_root.join("new.txt");
 
-        let target = fixture.local_root.join("link/payload.txt");
-        let intent = fixture.enqueue_and_lease(&target, PendingIntentKind::Download);
-        assert_eq!(
-            fixture
-                .executor
-                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
-            StartDecision::Started
-        );
-        let report = fixture.run_to_quiescence(8);
+            let intent = fixture.enqueue_and_lease(&target, PendingIntentKind::Download);
+            start(&mut fixture, intent);
+            let report = fixture.run_to_quiescence(12);
 
-        // One refusal with its reason: no transfer starts, and nothing
-        // is tried again.
-        assert_eq!((report.failed, report.retried), (1, 0));
-        let reasons = fixture.state_db.failed_summaries();
-        assert!(
-            reasons
-                .iter()
-                .any(|reason| reason.contains("a link on the way leads out of the sync root")),
-            "{reasons:?}"
-        );
-        assert!(!fixture._temp.path().join("not-there").exists());
+            assert_eq!((report.completed, report.failed), (1, 0), "{sync_mode:?}");
+            assert_eq!(
+                std::fs::read_link(&target).expect("the link stays"),
+                Path::new("mine.txt")
+            );
+            assert_eq!(
+                std::fs::read(fixture.local_root.join("mine.txt")).expect("what it names"),
+                b"mine"
+            );
+            assert_eq!(
+                names_in(&fixture.local_root),
+                ["mine.txt", "new.txt"],
+                "{sync_mode:?}"
+            );
+            let asked = links_met(&report) == [(target.clone(), false)];
+            assert_eq!(asked, sync_mode == vapor_shared::SyncMode::TwoWay);
+        }
     }
 
     #[cfg(unix)]
@@ -14840,11 +15317,36 @@ mod tests {
 
         let moved = fixture.local_root.with_file_name("moved-out");
         assert!(moved.is_dir(), "the link was made while the download ran");
+        // Not even the payload is removed there: the folder is out of
+        // the root now, and Vapor touches nothing in it.
+        let left = names_in(&moved);
         assert!(
-            !moved.join("new.txt").exists(),
-            "the download landed outside the sync root"
+            left.len() == 1 && left[0].starts_with(constants::provider::TEMP_FILE_PREFIX),
+            "{left:?}"
         );
-        assert_eq!((report.completed, report.failed), (0, 1));
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(links_met(&report), [(fixture.local_root.join("sub"), true)]);
+    }
+
+    /// A download to a name that a link has ends when it is planned: it
+    /// waits for no place.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_at_the_name_of_a_link_waits_for_no_place() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.cloud_root.join("a.txt"), b"cloud").expect("cloud file");
+        let link = fixture.local_root.join("a.txt");
+        std::os::unix::fs::symlink("elsewhere.txt", &link).expect("a link");
+        for class in [WorkClass::Download, WorkClass::SmallDownload] {
+            while fixture.app.try_acquire_work(class).is_ok() {}
+        }
+
+        let intent = fixture.enqueue_and_lease(&link, PendingIntentKind::Download);
+        start(&mut fixture, intent);
+        let report = fixture.run_to_quiescence(8);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(links_met(&report), [(link, false)]);
     }
 
     #[test]
@@ -15631,8 +16133,8 @@ mod tests {
 
     /// The walk of the worker looks at the volume and at the root by
     /// itself, also where no file goes to the trash: an empty folder
-    /// stays when it is on another volume now, or when the root is
-    /// another folder.
+    /// stays when it is on another volume now, when the root is another
+    /// folder, or when a folder above it became a link.
     #[cfg(unix)]
     #[test]
     fn a_worker_removes_no_empty_folder_of_another_volume_or_another_root() {
@@ -15643,10 +16145,31 @@ mod tests {
         let elsewhere = fs_ops::volume_of(Path::new("/dev")).expect("volume");
         assert_ne!(here, elsewhere, "the devices are a volume of their own");
 
-        for (volume, root_is_there, answer) in [
-            (&elsewhere, true, Err(LocalWorkError::OnAnotherVolume)),
-            (&here, false, Err(LocalWorkError::NotTheAdoptedRoot)),
-            (&here, true, Ok(())),
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).expect("root");
+        std::os::unix::fs::symlink(temp.path(), root.join("link")).expect("a link");
+        let behind_a_link = root.join("link/Inbox");
+
+        for (path, volume, root_is_there, answer) in [
+            (
+                &folder,
+                &elsewhere,
+                true,
+                Err(LocalWorkError::OnAnotherVolume),
+            ),
+            (
+                &folder,
+                &here,
+                false,
+                Err(LocalWorkError::NotTheAdoptedRoot),
+            ),
+            (
+                &behind_a_link,
+                &here,
+                true,
+                a_link_took_a_folder_above(Some(&root), &behind_a_link),
+            ),
+            (&folder, &here, true, Ok(())),
         ] {
             let removed = RemovedByWorker::default();
             let walk = OsFileWalk {
@@ -15655,9 +16178,10 @@ mod tests {
                 reason: "test",
                 at: SystemTime::UNIX_EPOCH,
                 root_is_there: &|| root_is_there,
+                local_root: path.starts_with(&root).then_some(root.as_path()),
                 removed: &removed,
             };
-            assert_eq!(walk.discard(&folder), answer);
+            assert_eq!(walk.discard(path), answer);
             assert_eq!(folder.exists(), answer.is_err());
             assert_eq!(
                 removed.0.lock().expect("removed").is_empty(),
@@ -15887,6 +16411,1225 @@ mod tests {
         }
     }
 
+    /// The cloud holds nothing of the name, so nothing needs the place
+    /// of the link: the removal is of what had the name before, and the
+    /// link stays, with no row. A special file has the same rule.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_path_of_a_removal_stays_and_loses_its_row() {
+        use vapor_shared::SyncMode::{PullOnly, TwoWay};
+        for (sync_mode, kind, special_file) in [
+            (TwoWay, PendingIntentKind::ApplyRemoteDelete, false),
+            (TwoWay, PendingIntentKind::ApplyRemoteDelete, true),
+            (PullOnly, PendingIntentKind::ApplyRemoteDelete, false),
+            (PullOnly, PendingIntentKind::ApplyRemoteDelete, true),
+            (PullOnly, PendingIntentKind::Download, false),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.sync_mode = sync_mode;
+            let mut trash = a_trash_on_another_volume(&fixture);
+            trash.rename_crosses_devices = false;
+            fixture.trash = Some(Arc::new(trash));
+            let elsewhere = fixture.local_root.with_file_name("elsewhere");
+            std::fs::create_dir_all(&elsewhere).expect("a folder elsewhere");
+            std::fs::write(elsewhere.join("mine.txt"), b"mine").expect("a file elsewhere");
+            let path = fixture.local_root.join("Inbox");
+            fixture
+                .state_db
+                .set_sync_index(&path, "hash", 4, None, None, "op-past", timestamp_ms(0))
+                .expect("the row of what had the name");
+            if special_file {
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .expect("mkfifo");
+                assert!(made.success());
+            } else {
+                std::os::unix::fs::symlink(&elsewhere, &path).expect("a link");
+            }
+
+            let removal = fixture.enqueue_and_lease(&path, kind);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+            run_the_queue(&mut fixture);
+
+            let case = format!("{sync_mode:?} {kind:?} special file: {special_file}");
+            assert_eq!(report.failed, 0, "{case}");
+            assert_eq!(report.mirror_deletes, 0, "{case}");
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "{case}");
+            assert_eq!(names_in(&elsewhere), ["mine.txt"], "{case}");
+            assert!(names_in_the_trash(&fixture).is_empty(), "{case}");
+            assert!(
+                fixture.state_db.sync_index(&path).expect("read").is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    /// A download waits for a slot, and its folder becomes a link in
+    /// that time. No staging file is written where the link leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_whose_folder_became_a_link_writes_no_staging_file() {
+        let mut fixture = Fixture::new();
+        let folder = fixture.local_root.join("Docs");
+        let outside = fixture.local_root.with_file_name("outside");
+        for folder in [&folder, &outside, &fixture.cloud_root.join("Docs")] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        std::fs::write(fixture.cloud_root.join("Docs/a.txt"), b"cloud").expect("cloud file");
+        // Other work holds each slot.
+        let mut places = Vec::new();
+        for class in [WorkClass::Download, WorkClass::SmallDownload] {
+            while let Ok(place) = fixture.app.try_acquire_work(class) {
+                places.push(place);
+            }
+        }
+        let intent = fixture.enqueue_and_lease(&folder.join("a.txt"), PendingIntentKind::Download);
+        start(&mut fixture, intent);
+        fixture.run_to_quiescence(4);
+        assert_eq!(fixture.executor.snapshot().waiting_for_download, 1);
+
+        std::fs::remove_dir(&folder).expect("the folder leaves");
+        std::os::unix::fs::symlink(&outside, &folder).expect("a link");
+        // A file that came and went leaves another time on the folder.
+        let changed = |folder: &Path| {
+            std::fs::symlink_metadata(folder)
+                .and_then(|metadata| metadata.modified())
+                .expect("time")
+        };
+        let before = changed(&outside);
+        for place in places {
+            fixture.app.release_work(place);
+        }
+        let report = fixture.run_to_quiescence(16);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(links_met(&report), [(folder, true)]);
+        assert!(names_in(&outside).is_empty());
+        assert_eq!(changed(&outside), before, "no file was written there");
+    }
+
+    /// The removal of a synced file, or of its folder, runs, and the
+    /// folder, or the file itself, is a link now. That says nothing
+    /// about the file: the cloud keeps it, and the user is asked what
+    /// the name is, also when the index knows nothing of the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_behind_a_link_keeps_the_cloud_file_and_asks() {
+        for (replaced, the_folder_goes, synced) in [
+            ("folder", false, true),
+            ("file", false, true),
+            ("folder", true, true),
+            ("folder", true, false),
+        ] {
+            let mut fixture = Fixture::new();
+            let folder = fixture.local_root.join("Docs");
+            let file = folder.join("a.txt");
+            let outside = fixture.local_root.with_file_name("outside");
+            std::fs::create_dir_all(&outside).expect("a folder elsewhere");
+            std::fs::create_dir_all(fixture.cloud_root.join("Docs")).expect("cloud folder");
+            std::fs::write(fixture.cloud_root.join("Docs/a.txt"), b"synced").expect("cloud file");
+            if synced {
+                seed_synced_index(&mut fixture, &file, b"synced");
+            }
+            let removed = if the_folder_goes { &folder } else { &file }.clone();
+            let link = if replaced == "folder" {
+                folder
+            } else {
+                std::fs::create_dir_all(&folder).expect("folder");
+                file.clone()
+            };
+            std::os::unix::fs::symlink(&outside, &link).expect("a link");
+
+            let removal = fixture.enqueue_and_lease(&removed, PendingIntentKind::Delete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+
+            let replaced = format!("{replaced}, removed: {}", removed.display());
+            assert_eq!(
+                (report.completed, report.failed),
+                (1, 0),
+                "{replaced}: {report:?}"
+            );
+            let is_folder = replaced.starts_with("folder");
+            assert_eq!(links_met(&report), [(link, is_folder)], "{replaced}");
+            assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join("Docs/a.txt")).expect("in the cloud"),
+                b"synced",
+                "{replaced}"
+            );
+        }
+    }
+
+    /// A fixture whose folder `Docs` moves to `goes_to`, with a link in
+    /// its place, at one question to the cloud: the one after
+    /// `questions_before` others. Returns it with the place that the
+    /// folder moves to, and with the number of questions.
+    #[cfg(unix)]
+    fn fixture_whose_folder_becomes_a_link(
+        goes_to: DocsGoes,
+        at: MeddleAt,
+        questions_before: usize,
+    ) -> (Fixture, PathBuf, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let root: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::default();
+        let (seen, count) = (root.clone(), asked.clone());
+        let fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(MeddlingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                at,
+                meddle: Arc::new(move || {
+                    if count.fetch_add(1, Ordering::SeqCst) == questions_before {
+                        let root = seen.lock().expect("root").clone();
+                        goes_to.leave_a_link(&root.expect("the root is set"));
+                    }
+                }),
+                identity_refusal: Arc::default(),
+            })
+        });
+        *root.lock().expect("root") = Some(fixture.local_root.clone());
+        let moved_to = goes_to.place(&fixture.local_root);
+        (fixture, moved_to, asked)
+    }
+
+    /// Where the user moves the folder `Docs` of the root to.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum DocsGoes {
+        OutOfTheRoot,
+        /// To another name in the root, which syncs.
+        ToKeep,
+    }
+
+    #[cfg(unix)]
+    impl DocsGoes {
+        fn place(self, root: &Path) -> PathBuf {
+            match self {
+                Self::OutOfTheRoot => root.with_file_name("outside"),
+                Self::ToKeep => root.join("Keep"),
+            }
+        }
+
+        /// Moves the folder, and leaves a link to it.
+        fn leave_a_link(self, root: &Path) {
+            let (docs, moved_to) = (root.join("Docs"), self.place(root));
+            std::fs::rename(&docs, &moved_to).expect("the folder moves");
+            std::os::unix::fs::symlink(&moved_to, &docs).expect("a link");
+        }
+    }
+
+    /// Both sides changed a file, and the user puts a link in its place
+    /// while the cloud file is read: the link is no version of the file.
+    /// It keeps its name, the cloud file stays, and the user is asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_takes_the_name_in_a_conflict_gets_no_conflict_name() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut asked = 0;
+        for hashes_before in 0.. {
+            let hashes = Arc::new(AtomicUsize::new(0));
+            let file: Arc<std::sync::OnceLock<PathBuf>> = Arc::default();
+            let (counted, place) = (hashes.clone(), file.clone());
+            let mut fixture = Fixture::with_provider(move |cloud_root| {
+                Box::new(MeddlingProvider {
+                    inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                    at: MeddleAt::Hash,
+                    meddle: Arc::new(move || {
+                        if counted.fetch_add(1, Ordering::SeqCst) == hashes_before {
+                            let file = place.get().expect("set");
+                            std::fs::remove_file(file).expect("the file leaves");
+                            std::os::unix::fs::symlink("mine.txt", file).expect("a link");
+                        }
+                    }),
+                    identity_refusal: Arc::default(),
+                })
+            });
+            let here = fixture.local_root.join("a.txt");
+            file.set(here.clone()).expect("once");
+            std::fs::write(fixture.local_root.join("mine.txt"), b"mine").expect("mine");
+            seed_synced_index(&mut fixture, &here, b"synced");
+            std::fs::write(&here, b"edited here").expect("local");
+            let cloud = fixture.cloud_root.join("a.txt");
+            std::fs::write(&cloud, b"edited elsewhere").expect("cloud");
+
+            let upload = fixture.enqueue_and_lease(&here, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            let report = fixture.run_to_quiescence(16);
+
+            if hashes.load(Ordering::SeqCst) <= hashes_before {
+                assert!(hashes_before > 0, "the cloud file is read");
+                break;
+            }
+            let case = format!("after {hashes_before} hashes");
+            assert_eq!(
+                names_in(&fixture.local_root),
+                ["a.txt", "mine.txt"],
+                "{case}"
+            );
+            assert!(std::fs::read_link(&here).is_ok(), "{case}");
+            assert_eq!(std::fs::read(&cloud).expect("cloud"), b"edited elsewhere");
+            assert!(fixture.state_db.sync_index(&here).expect("row").is_some());
+            if links_met(&report) == [(here, false)] {
+                asked += 1;
+            }
+        }
+        assert!(asked > 0, "the user is asked");
+    }
+
+    /// The rename of a conflict waits for the save of the tick, and the
+    /// user puts a link in the place of the file, or of its folder, in
+    /// that time. Nothing gets a conflict name.
+    #[cfg(unix)]
+    #[test]
+    fn a_conflict_name_that_waited_for_the_save_goes_to_nothing_behind_a_link() {
+        for link_at in ["Docs", "Docs/a.txt", ""] {
+            let mut fixture = Fixture::new();
+            for root in [&fixture.local_root, &fixture.cloud_root] {
+                std::fs::create_dir_all(root.join("Docs")).expect("folder");
+            }
+            let file = fixture.local_root.join("Docs/a.txt");
+            fixture.adopt_local_root();
+            seed_synced_index(&mut fixture, &file, b"synced");
+            std::fs::write(&file, b"edited here").expect("local");
+            std::fs::write(fixture.cloud_root.join("Docs/a.txt"), b"edited elsewhere")
+                .expect("cloud");
+            fixture.executor.hold_until_saved();
+            let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            fixture.run_to_quiescence(16);
+            assert_eq!(std::fs::read(&file).expect("its name"), b"edited here");
+
+            let folder = match link_at {
+                "Docs" => {
+                    DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root);
+                    DocsGoes::OutOfTheRoot.place(&fixture.local_root)
+                }
+                "Docs/a.txt" => {
+                    std::fs::remove_file(&file).expect("the file leaves");
+                    std::os::unix::fs::symlink("elsewhere", &file).expect("a link");
+                    fixture.local_root.join("Docs")
+                }
+                _ => fixture.local_root.join("Docs"),
+            };
+            fixture.executor.release_after_save(
+                &fixture.state_db,
+                Some(&fixture.local_root),
+                &mut fixture.local_echoes,
+                &fixture.tags,
+            );
+
+            assert_eq!(
+                names_in(&folder) == ["a.txt"],
+                !link_at.is_empty(),
+                "a link at {link_at:?}: {:?}",
+                names_in(&folder)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn hold_every_upload_slot(fixture: &mut Fixture) -> Vec<crate::workgate::WorkPermit> {
+        let held: Vec<_> =
+            std::iter::from_fn(|| acquire_transfer(&mut fixture.app, WorkClass::Upload, true).ok())
+                .collect();
+        assert!(!held.is_empty());
+        held
+    }
+
+    /// A new name of a file waits for a slot to the cloud, and the user
+    /// puts a link in the place of the file, or of its folder, in that
+    /// time: the cloud gets no entry for a name that holds nothing here.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_name_that_waited_for_a_slot_goes_to_no_place_behind_a_link() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PushOnly,
+        ] {
+            for link_at in ["Docs", "Docs/new.txt", ""] {
+                let mut fixture = Fixture::new();
+                fixture.sync_mode = sync_mode;
+                let old = fixture.local_root.join("old.txt");
+                let new = fixture.local_root.join("Docs/new.txt");
+                std::fs::create_dir_all(fixture.local_root.join("Docs")).expect("folder");
+                std::fs::write(&new, b"synced").expect("renamed here");
+                std::fs::write(fixture.cloud_root.join("old.txt"), b"synced").expect("cloud");
+                seed_synced_index(&mut fixture, &old, b"synced");
+                let held = hold_every_upload_slot(&mut fixture);
+                let renamed = fixture.enqueue_and_lease(&new, PendingIntentKind::Rename);
+                start(&mut fixture, renamed);
+                for _ in 0..8 {
+                    fixture.tick_at(fixture_now(), |_| {});
+                }
+                match link_at {
+                    "Docs" => DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root),
+                    "Docs/new.txt" => {
+                        std::fs::remove_file(&new).expect("the file leaves");
+                        std::os::unix::fs::symlink("elsewhere", &new).expect("a link");
+                    }
+                    _ => {}
+                }
+                for permit in held {
+                    fixture.app.release_work(permit);
+                }
+                let report = fixture.run_to_quiescence(16);
+
+                let case = format!("{sync_mode:?}, a link at {link_at:?}");
+                let moved = link_at.is_empty();
+                assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+                assert_eq!(
+                    (
+                        fixture.cloud_root.join("old.txt").exists(),
+                        fixture.cloud_root.join("Docs/new.txt").exists(),
+                        fixture.state_db.sync_index(&new).expect("row").is_some(),
+                    ),
+                    (!moved, moved, moved),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A deletion waits for a slot, and the user puts a link in the
+    /// place of what was removed, or of its folder, in that time. In
+    /// `two-way` the cloud entry stays, and the user is asked; a
+    /// `push-only` mirror holds nothing at the name of a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_deletion_that_waited_for_a_slot_asks_about_a_link_at_the_name() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PushOnly,
+        ] {
+            for link_at in ["Docs", "Docs/a.txt", ""] {
+                let mut fixture = Fixture::new();
+                fixture.sync_mode = sync_mode;
+                for root in [&fixture.local_root, &fixture.cloud_root] {
+                    std::fs::create_dir_all(root.join("Docs")).expect("folder");
+                }
+                let file = fixture.local_root.join("Docs/a.txt");
+                let cloud = fixture.cloud_root.join("Docs/a.txt");
+                std::fs::write(&cloud, b"synced").expect("cloud");
+                seed_synced_index(&mut fixture, &file, b"synced");
+                let held = hold_every_upload_slot(&mut fixture);
+                let removal = fixture.enqueue_and_lease(&file, PendingIntentKind::Delete);
+                start(&mut fixture, removal);
+                for _ in 0..8 {
+                    fixture.tick_at(fixture_now(), |_| {});
+                }
+                assert!(cloud.exists(), "the deletion waits");
+                match link_at {
+                    "Docs" => DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root),
+                    "Docs/a.txt" => std::os::unix::fs::symlink("elsewhere", &file).expect("a link"),
+                    _ => {}
+                }
+                for permit in held {
+                    fixture.app.release_work(permit);
+                }
+                let report = fixture.run_to_quiescence(16);
+
+                let case = format!("{sync_mode:?}, a link at {link_at:?}");
+                let asks = sync_mode == vapor_shared::SyncMode::TwoWay && !link_at.is_empty();
+                assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+                assert_eq!(cloud.exists(), asks, "{case}");
+                assert_eq!(
+                    fixture.state_db.sync_index(&file).expect("row").is_some(),
+                    asks,
+                    "{case}"
+                );
+                let met: &[_] = if asks {
+                    &[(fixture.local_root.join(link_at), link_at == "Docs")]
+                } else {
+                    &[]
+                };
+                assert_eq!(links_met(&report), met, "{case}");
+            }
+        }
+    }
+
+    /// The cloud is owed the new name of a folder, and the user puts a
+    /// link in the place of the folder above it before the move is sent.
+    /// The cloud folder keeps its name, and nothing waits for the move.
+    #[cfg(unix)]
+    #[test]
+    fn an_owed_move_goes_to_no_name_behind_a_link() {
+        for link_comes in [false, true] {
+            let mut fixture = Fixture::new();
+            let old = fixture.local_root.join("Docs/Old");
+            let new = fixture.local_root.join("Docs/New");
+            std::fs::create_dir_all(&new).expect("renamed here");
+            std::fs::create_dir_all(fixture.cloud_root.join("Docs/Old")).expect("cloud");
+            std::fs::write(new.join("a.txt"), b"synced").expect("file");
+            std::fs::write(fixture.cloud_root.join("Docs/Old/a.txt"), b"synced").expect("cloud");
+            let modified = std::fs::metadata(new.join("a.txt"))
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            fixture
+                .state_db
+                .set_sync_index(
+                    &old.join("a.txt"),
+                    &hash_hex_of_bytes(b"synced"),
+                    6,
+                    modified,
+                    None,
+                    "op-mine",
+                    timestamp_ms(0),
+                )
+                .expect("row");
+            assert!(
+                owe_the_move_of_a_renamed_folder(
+                    &mut fixture.state_db,
+                    &fixture.local_root,
+                    &old,
+                    &new,
+                    timestamp_ms(0)
+                )
+                .expect("owed")
+            );
+            if link_comes {
+                DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root);
+            }
+            for _ in 0..4 {
+                let Some(intent) = fixture
+                    .state_db
+                    .lease_next_ready(fixture_now())
+                    .expect("lease")
+                else {
+                    break;
+                };
+                if intent.kind == PendingIntentKind::ReconcileSubtree {
+                    // The runtime walks; the executor does not.
+                    fixture
+                        .state_db
+                        .complete_leased(intent.id)
+                        .expect("the walk");
+                    continue;
+                }
+                start(&mut fixture, intent);
+                fixture.run_to_quiescence(16);
+            }
+
+            assert_eq!(
+                (
+                    fixture.cloud_root.join("Docs/Old/a.txt").exists(),
+                    fixture.cloud_root.join("Docs/New/a.txt").exists(),
+                    fixture
+                        .state_db
+                        .sync_index_has_rows_under(&new)
+                        .expect("rows"),
+                ),
+                (link_comes, !link_comes, !link_comes),
+                "a link comes: {link_comes}"
+            );
+            assert!(
+                fixture.state_db.name_carries().expect("carries").is_empty(),
+                "a link comes: {link_comes}"
+            );
+            assert_eq!(
+                fixture.state_db.queue_depth().expect("queue"),
+                0,
+                "a link comes: {link_comes}"
+            );
+        }
+    }
+
+    /// Both sides gave the folder another name, so the cloud is owed a
+    /// move from a name that this device never had. With a link at the
+    /// new name, or on the way to it, the move is given up, and the
+    /// folder that holds it in the cloud is scanned, so it comes down.
+    /// A look that fails says nothing: the move stays owed.
+    #[cfg(unix)]
+    #[test]
+    fn an_owed_move_between_two_new_names_ends_at_a_link_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Nothing,
+            LinkAbove,
+            LinkAtTheNewName,
+            TheLookFailsOnce,
+        }
+        for then in [
+            Then::Nothing,
+            Then::LinkAbove,
+            Then::LinkAtTheNewName,
+            Then::TheLookFailsOnce,
+        ] {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let rows_at = root.join("Albums/Sub");
+            let new = root.join("Top/Docs/Sub");
+            let cloud_at = root.join("Other/Sub");
+            std::fs::create_dir(root.join("Albums")).expect("folder");
+            std::fs::create_dir_all(&new).expect("renamed here");
+            std::fs::write(new.join("a.txt"), b"synced").expect("file");
+            std::fs::create_dir_all(fixture.cloud_root.join("Top/Docs")).expect("cloud");
+            std::fs::create_dir_all(fixture.cloud_root.join("Other/Sub")).expect("cloud");
+            std::fs::write(fixture.cloud_root.join("Other/Sub/a.txt"), b"synced").expect("cloud");
+            seed_synced_index(&mut fixture, &rows_at.join("a.txt"), b"synced");
+            assert!(
+                crate::remote_move::owe_cloud_move(
+                    &mut fixture.state_db,
+                    &root,
+                    crate::state_db::NameCarry {
+                        new: new.clone(),
+                        rows_at: rows_at.clone(),
+                        cloud_at: cloud_at.clone(),
+                    },
+                    None,
+                    timestamp_ms(0),
+                )
+                .expect("owed")
+            );
+            let outside = root.with_file_name("outside");
+            let the_link = match then {
+                Then::LinkAbove => Some(root.join("Top/Docs")),
+                Then::LinkAtTheNewName => Some(new.clone()),
+                _ => None,
+            };
+            if let Some(the_link) = &the_link {
+                std::fs::rename(the_link, &outside).expect("out of the root");
+                std::os::unix::fs::symlink(&outside, the_link).expect("a link");
+            }
+            let closed = |closed: bool| {
+                let mode = if closed { 0o000 } else { 0o755 };
+                std::fs::set_permissions(root.join("Top"), std::fs::Permissions::from_mode(mode))
+                    .expect("mode");
+            };
+            closed(then == Then::TheLookFailsOnce);
+
+            let mut scanned = std::collections::BTreeSet::new();
+            let mut at = 0;
+            while let Some(intent) = fixture
+                .state_db
+                .lease_next_ready(timestamp_ms(at))
+                .expect("lease")
+            {
+                assert!(at < 20 * 3_600_000, "{then:?}: the work never ends");
+                at += 3_600_000;
+                if intent.kind == PendingIntentKind::ReconcileSubtree {
+                    // The runtime walks; the executor does not.
+                    scanned.insert(intent.path.clone());
+                    fixture
+                        .state_db
+                        .complete_leased(intent.id)
+                        .expect("the walk");
+                    continue;
+                }
+                start(&mut fixture, intent);
+                fixture.run_to_quiescence(16);
+                if at == 3_600_000 && then == Then::TheLookFailsOnce {
+                    let owed = fixture.state_db.name_carries().expect("carries");
+                    assert_eq!(owed.len(), 1, "{then:?}: the move is owed no more");
+                    closed(false);
+                }
+            }
+
+            let moves = the_link.is_none();
+            assert_eq!(
+                (
+                    fixture.cloud_root.join("Other/Sub/a.txt").exists(),
+                    fixture.cloud_root.join("Top/Docs/Sub/a.txt").exists(),
+                ),
+                (!moves, moves),
+                "{then:?}"
+            );
+            assert!(
+                fixture.state_db.name_carries().expect("carries").is_empty(),
+                "{then:?}"
+            );
+            for folder in [&new, &rows_at, &cloud_at] {
+                let folder = folder.parent().expect("folder");
+                assert_eq!(scanned.contains(folder), !moves, "{then:?}: {scanned:?}");
+            }
+        }
+    }
+
+    /// Other capitals of a name behind a link are no rename of a synced
+    /// entry, so the cloud keeps the name that it has.
+    #[cfg(unix)]
+    #[test]
+    fn other_capitals_behind_a_link_go_to_no_cloud_folder() {
+        for link_comes in [false, true] {
+            let mut fixture = Fixture::new();
+            if !crate::name_collision::folds_case_at(&fixture.local_root) {
+                return;
+            }
+            let file = fixture.local_root.join("Docs/Notes/a.txt");
+            std::fs::create_dir_all(fixture.local_root.join("Docs/Notes")).expect("folder");
+            std::fs::write(&file, b"synced").expect("file");
+            let cloud = fixture.cloud_root.join("Docs");
+            std::fs::create_dir_all(cloud.join("notes")).expect("cloud folder");
+            std::fs::write(cloud.join("notes/a.txt"), b"synced").expect("cloud");
+            let row = fixture.local_root.join("Docs/notes/a.txt");
+            seed_synced_index(&mut fixture, &row, b"synced");
+            if link_comes {
+                DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root);
+            }
+
+            let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            fixture.run_to_quiescence(16);
+
+            let name = if link_comes { "notes" } else { "Notes" };
+            assert_eq!(names_in(&cloud), [name], "a link comes: {link_comes}");
+        }
+    }
+
+    /// A path that goes up out of the root is none of the sync. Its
+    /// work ends at once, with no later try, and the file that the path
+    /// leads to stays as it is.
+    #[test]
+    fn work_on_a_path_that_is_not_written_below_the_root_ends_at_once() {
+        for kind in [
+            PendingIntentKind::Upload,
+            PendingIntentKind::Delete,
+            PendingIntentKind::Download,
+            PendingIntentKind::ApplyRemoteDelete,
+        ] {
+            let mut fixture = Fixture::new();
+            let outside = fixture.local_root.with_file_name("outside.txt");
+            std::fs::write(&outside, b"not synced").expect("a file elsewhere");
+            let path = fixture.local_root.join("..").join("outside.txt");
+
+            let work = fixture.enqueue_and_lease(&path, kind);
+            start(&mut fixture, work);
+            let report = fixture.run_to_quiescence(16);
+
+            assert_eq!(
+                (report.completed, report.retried, report.failed),
+                (0, 0, 1),
+                "{kind:?}"
+            );
+            assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
+            assert_eq!(std::fs::read(&outside).expect("stays"), b"not synced");
+            assert!(names_in(&fixture.cloud_root).is_empty(), "{kind:?}");
+        }
+    }
+
+    /// This device and the cloud both removed a folder, and a folder
+    /// above it is a link now: what the path leads to is no folder of
+    /// the sync, so it keeps no row of the folder that is gone. When the
+    /// link leads to the folder under its new name in the root, the rows
+    /// are what pairs the two names, and they stay.
+    #[cfg(unix)]
+    #[test]
+    fn the_rows_of_a_folder_that_left_both_sides_go_behind_a_link_too() {
+        for link_to in [None, Some(DocsGoes::OutOfTheRoot), Some(DocsGoes::ToKeep)] {
+            let mut fixture = Fixture::new();
+            let removed = fixture.local_root.join("Docs/sub");
+            let file = removed.join("a.txt");
+            std::fs::create_dir_all(&removed).expect("folders");
+            std::fs::create_dir(fixture.cloud_root.join("Docs")).expect("cloud folder");
+            std::fs::write(&file, b"synced").expect("file");
+            let modified = std::fs::metadata(&file)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            fixture
+                .state_db
+                .set_sync_index(
+                    &file,
+                    &hash_hex_of_bytes(b"synced"),
+                    6,
+                    modified,
+                    None,
+                    "op-mine",
+                    timestamp_ms(0),
+                )
+                .expect("row");
+            if let Some(goes_to) = link_to {
+                goes_to.leave_a_link(&fixture.local_root);
+                assert!(file.exists(), "behind the link");
+            } else {
+                std::fs::remove_dir_all(&removed).expect("removed here");
+            }
+
+            let removal = fixture.enqueue_and_lease(&removed, PendingIntentKind::Delete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{link_to:?}");
+            let row = fixture.state_db.sync_index(&file).expect("read");
+            let stays = matches!(link_to, Some(DocsGoes::ToKeep));
+            assert_eq!(row.is_some(), stays, "{link_to:?}");
+        }
+    }
+
+    /// Work that is planned behind a link ends there: the cloud is asked
+    /// nothing about it.
+    #[cfg(unix)]
+    #[test]
+    fn work_behind_a_link_asks_the_cloud_nothing() {
+        for kind in [
+            PendingIntentKind::Upload,
+            PendingIntentKind::ApplyRemoteDelete,
+        ] {
+            let (mut fixture, outside, asked) = fixture_whose_folder_becomes_a_link(
+                DocsGoes::OutOfTheRoot,
+                MeddleAt::CloudAsked,
+                usize::MAX,
+            );
+            let file = fixture.local_root.join("Docs/a.txt");
+            std::fs::create_dir_all(fixture.local_root.join("Docs")).expect("folder");
+            std::fs::write(&file, b"edited").expect("local file");
+            seed_synced_index(&mut fixture, &file, b"synced");
+            DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root);
+
+            let intent = fixture.enqueue_and_lease(&file, kind);
+            start(&mut fixture, intent);
+            let report = fixture.run_to_quiescence(16);
+
+            assert_eq!(
+                (report.completed, report.failed, report.retried),
+                (1, 0, 0),
+                "{kind:?}"
+            );
+            assert_eq!(
+                asked.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{kind:?}"
+            );
+            assert_eq!(names_in(&outside), ["a.txt"], "{kind:?}");
+        }
+    }
+
+    /// The user moves a folder and leaves a link in its place, and the
+    /// cloud removed something of the folder: a file, an empty folder,
+    /// or the folder itself. What the link leads to stays, in the root
+    /// or out of it, and the removal ends with no other try. The link
+    /// comes before the plan of the removal, or while the cloud is
+    /// asked. With no link, each removal takes what the cloud removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_from_the_cloud_takes_nothing_behind_a_link() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum LinkComes {
+            BeforeThePlan,
+            WhileTheCloudIsAsked,
+            Never,
+        }
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            for goes_to in [DocsGoes::OutOfTheRoot, DocsGoes::ToKeep] {
+                for removed in ["Docs/a.txt", "Docs/empty", "Docs"] {
+                    for link_comes in [
+                        LinkComes::BeforeThePlan,
+                        LinkComes::WhileTheCloudIsAsked,
+                        LinkComes::Never,
+                    ] {
+                        let case = format!("{sync_mode:?} {goes_to:?} {removed} {link_comes:?}");
+                        let questions_before = match link_comes {
+                            LinkComes::WhileTheCloudIsAsked => 0,
+                            _ => usize::MAX,
+                        };
+                        let (mut fixture, moved_to, _) = fixture_whose_folder_becomes_a_link(
+                            goes_to,
+                            MeddleAt::CloudAsked,
+                            questions_before,
+                        );
+                        fixture.sync_mode = sync_mode;
+                        let docs = fixture.local_root.join("Docs");
+                        std::fs::create_dir_all(docs.join("empty")).expect("folders");
+                        std::fs::write(docs.join("a.txt"), b"synced").expect("local file");
+                        seed_synced_index(&mut fixture, &docs.join("a.txt"), b"synced");
+                        if link_comes == LinkComes::BeforeThePlan {
+                            goes_to.leave_a_link(&fixture.local_root);
+                        }
+
+                        let path = fixture.local_root.join(removed);
+                        let removal =
+                            fixture.enqueue_and_lease(&path, PendingIntentKind::ApplyRemoteDelete);
+                        start(&mut fixture, removal);
+                        let report = fixture.run_to_quiescence(16);
+
+                        assert_eq!(
+                            (report.completed, report.failed, report.retried),
+                            (1, 0, 0),
+                            "{case}"
+                        );
+                        if link_comes == LinkComes::Never {
+                            assert!(!path.exists(), "{case}");
+                            continue;
+                        }
+                        assert_eq!(names_in(&moved_to), ["a.txt", "empty"], "{case}");
+                        assert_eq!(std::fs::read_link(&docs).expect("the link"), moved_to);
+                        // The row of a file behind the link stays: the
+                        // folder can come back. It goes with the scan
+                        // that finds the name on neither side.
+                        let row = fixture.state_db.sync_index(&docs.join("a.txt"));
+                        assert!(row.expect("read").is_some(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// An edit here meets another edit in the cloud. The copy that keeps
+    /// both is a rename of the file here. The folder of the file becomes
+    /// a link at any of the hashes that are read in the cloud on the way
+    /// there: no file where the link leads is renamed.
+    #[cfg(unix)]
+    #[test]
+    fn a_conflict_renames_no_file_behind_a_link() {
+        let mut hashes_before = 0;
+        loop {
+            let (mut fixture, outside, asked) = fixture_whose_folder_becomes_a_link(
+                DocsGoes::OutOfTheRoot,
+                MeddleAt::Hash,
+                hashes_before,
+            );
+            let file = fixture.local_root.join("Docs/a.txt");
+            for root in [&fixture.local_root, &fixture.cloud_root] {
+                std::fs::create_dir_all(root.join("Docs")).expect("folder");
+            }
+            seed_synced_index(&mut fixture, &file, b"synced");
+            std::fs::write(&file, b"edited here").expect("local file");
+            std::fs::write(fixture.cloud_root.join("Docs/a.txt"), b"edited elsewhere")
+                .expect("cloud file");
+
+            let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            let report = fixture.run_to_quiescence(16);
+
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join("Docs/a.txt")).expect("in the cloud"),
+                b"edited elsewhere"
+            );
+            assert_eq!((report.completed, report.failed), (1, 0));
+            if asked.load(std::sync::atomic::Ordering::SeqCst) <= hashes_before {
+                // No link came: the file here got a name of its own.
+                let names = names_in(&fixture.local_root.join("Docs"));
+                assert!(
+                    names.len() == 1 && names[0].starts_with("a~conflict-"),
+                    "{names:?}"
+                );
+                break;
+            }
+            assert_eq!(names_in(&outside), ["a.txt"], "{hashes_before}");
+            hashes_before += 1;
+        }
+        assert!(hashes_before > 0, "the cloud was asked for a hash");
+    }
+
+    /// A `push-only` mirror removes a cloud folder that this device no
+    /// longer has. What a link leads to is not on this device, also when
+    /// it has the names that the cloud folder has.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_removal_counts_nothing_behind_a_link_as_here() {
+        // The folder of the removal is the link itself, or is behind it.
+        for removed in ["Docs", "Docs/sub"] {
+            let mut fixture = Fixture::new();
+            fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+            let outside = fixture.local_root.with_file_name("outside");
+            for folder in [&outside, &fixture.cloud_root.join("Docs")] {
+                std::fs::create_dir_all(folder.join("sub")).expect("folders");
+                std::fs::write(folder.join("sub/a.txt"), b"a").expect("file");
+            }
+            let link = fixture.local_root.join("Docs");
+            std::os::unix::fs::symlink(&outside, &link).expect("a link");
+
+            fixture
+                .state_db
+                .enqueue_intent(
+                    &fixture.local_root.join(removed),
+                    PendingIntentKind::Delete,
+                    timestamp_ms(0),
+                )
+                .expect("enqueue");
+            run_the_queue(&mut fixture);
+
+            assert!(!fixture.cloud_root.join(removed).exists(), "{removed}");
+            assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
+            assert_eq!(names_in(&outside.join("sub")), ["a.txt"], "{removed}");
+        }
+    }
+
+    /// A file that moved out of a folder goes up as a new file when a
+    /// link has the name of the folder now: its old cloud object belongs
+    /// to a name that waits for the answer of the user.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_takes_no_cloud_object_from_behind_a_link() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.release();
+        let photos = fixture.local_root.join("Photos");
+        let new = fixture.local_root.join("g00.txt");
+        std::fs::rename(photos.join("f00.txt"), &new).expect("the file moves out");
+        std::fs::remove_dir(&photos).expect("the folder leaves");
+        let outside = fixture.local_root.with_file_name("outside");
+        std::fs::create_dir_all(&outside).expect("a folder elsewhere");
+        std::os::unix::fs::symlink(&outside, &photos).expect("a link");
+
+        let upload = fixture.enqueue_and_lease(&new, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        fixture.run_on_worker_threads();
+
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        for name in ["g00.txt", "Photos/f00.txt"] {
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join(name)).expect("in the cloud"),
+                b"file number 0",
+                "{name}"
+            );
+        }
+    }
+
+    /// The same for a whole folder: the cloud folder under the name of
+    /// the link does not move to the new name.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_takes_no_cloud_folder_from_behind_a_link() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(0);
+        held.release();
+        let trips = fixture.local_root.join("Trips");
+        let synced = trips.join("Rome").join("a.txt");
+        std::fs::create_dir_all(trips.join("Rome")).expect("local folders");
+        std::fs::create_dir_all(fixture.cloud_root.join("Trips/Rome")).expect("cloud folders");
+        std::fs::write(&synced, b"a photo").expect("local file");
+        std::fs::write(fixture.cloud_root.join("Trips/Rome/a.txt"), b"a photo")
+            .expect("cloud file");
+        let modified = std::fs::metadata(&synced)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        fixture
+            .state_db
+            .set_sync_index(
+                &synced,
+                &hash_hex_of_bytes(b"a photo"),
+                7,
+                modified,
+                None,
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("the row of the file");
+        let rome = fixture.local_root.join("Rome");
+        std::fs::rename(trips.join("Rome"), &rome).expect("the folder moves out");
+        std::fs::remove_dir(&trips).expect("the folder above leaves");
+        let outside = fixture.local_root.with_file_name("outside");
+        std::fs::create_dir_all(&outside).expect("a folder elsewhere");
+        std::os::unix::fs::symlink(&outside, &trips).expect("a link");
+
+        let upload = fixture.enqueue_and_lease(&rome.join("a.txt"), PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        fixture.run_on_worker_threads();
+
+        assert_eq!(fixture.state_db.name_carries().expect("read"), []);
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        for name in ["Rome/a.txt", "Trips/Rome/a.txt"] {
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join(name)).expect("in the cloud"),
+                b"a photo",
+                "{name}"
+            );
+        }
+    }
+
+    /// A removal waits for a worker, and a folder above its path becomes
+    /// a link in that time. With the trash off, and in a root with no
+    /// identity, the worker still removes nothing where the link leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_with_no_trash_removes_nothing_behind_a_link() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(outside.join("views")).expect("folders elsewhere");
+        std::fs::write(outside.join("a.txt"), b"mine").expect("a file elsewhere");
+        std::fs::write(outside.join("views/.DS_Store"), b"a view").expect("a file of the OS");
+        std::os::unix::fs::symlink(&outside, root.join("Docs")).expect("a link");
+        let at = SystemTime::UNIX_EPOCH;
+
+        let file = root.join("Docs/a.txt");
+        let stays = discard_on_worker(None, &file, None, "test", at, None, Some(&root));
+        assert!(
+            matches!(stays, Err(LocalWorkError::ChangedWhileCopied(_))),
+            "{stays:?}"
+        );
+        let removed = RemovedByWorker::default();
+        let views = root.join("Docs/views");
+        let stays =
+            discard_os_files_on_worker(None, &views, "test", at, None, Some(&root), &removed);
+        assert!(
+            matches!(stays, Err(LocalWorkError::ChangedWhileCopied(_))),
+            "{stays:?}"
+        );
+        assert_eq!(names_in(&outside), ["a.txt", "views"]);
+        assert_eq!(names_in(&outside.join("views")), [".DS_Store"]);
+    }
+
+    /// The same for a link that takes the name of the folder while a
+    /// worker removes the files of an OS in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_comes_while_a_worker_removes_the_files_of_an_os_keeps_the_next_one() {
+        for link_comes in [false, true] {
+            let temp = tempfile::TempDir::new().expect("temp");
+            let root = temp.path().join("root");
+            let outside = temp.path().join("outside");
+            let views = root.join("Docs/views");
+            std::fs::create_dir_all(&views).expect("folders");
+            std::fs::write(views.join(".DS_Store"), b"a view").expect("a file of the OS");
+            let removed = RemovedByWorker::default();
+            let volume = fs_ops::volume_of(&views).expect("volume");
+            let root_is_there = || {
+                if link_comes && !outside.exists() {
+                    std::fs::rename(root.join("Docs"), &outside).expect("out of the root");
+                    std::os::unix::fs::symlink(&outside, root.join("Docs")).expect("a link");
+                }
+                true
+            };
+            let walk = OsFileWalk {
+                trash: None,
+                volume: &volume,
+                reason: "test",
+                at: SystemTime::UNIX_EPOCH,
+                root_is_there: &root_is_there,
+                local_root: Some(&root),
+                removed: &removed,
+            };
+
+            let done = walk.discard(&views);
+
+            if link_comes {
+                assert!(
+                    matches!(done, Err(LocalWorkError::ChangedWhileCopied(_))),
+                    "{done:?}"
+                );
+                assert_eq!(names_in(&outside.join("views")), [".DS_Store"]);
+            } else {
+                assert_eq!(done, Ok(()));
+                assert!(!views.exists());
+            }
+        }
+    }
+
+    /// An upload waits for its hash, or with its hash for a slot, and
+    /// the folder of its file becomes a link in that time. The file that
+    /// the path names now is of another folder, also one of the same
+    /// bytes: nothing goes up.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_whose_folder_became_a_link_sends_nothing() {
+        for (held, replaced) in [
+            ([WorkClass::Hash, WorkClass::SmallHash], "folder"),
+            ([WorkClass::Hash, WorkClass::SmallHash], "file"),
+            ([WorkClass::Upload, WorkClass::SmallUpload], "folder"),
+        ] {
+            let mut fixture = Fixture::new();
+            let folder = fixture.local_root.join("Docs");
+            let outside = fixture.local_root.with_file_name("outside");
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(folder.join("a.txt"), b"never synced").expect("file");
+            // Other work holds each place.
+            let mut places = Vec::new();
+            for class in held {
+                while let Ok(place) = fixture.app.try_acquire_work(class) {
+                    places.push(place);
+                }
+            }
+
+            let intent =
+                fixture.enqueue_and_lease(&folder.join("a.txt"), PendingIntentKind::Upload);
+            start(&mut fixture, intent);
+            fixture.run_to_quiescence(8);
+            let waits = fixture.executor.snapshot();
+            assert_eq!(
+                waits.waiting_for_hash + waits.waiting_for_upload,
+                1,
+                "{held:?}"
+            );
+            if replaced == "folder" {
+                std::fs::rename(&folder, &outside).expect("the folder moves out");
+                std::os::unix::fs::symlink(&outside, &folder).expect("a link");
+            } else {
+                std::fs::rename(folder.join("a.txt"), &outside).expect("the file moves out");
+                std::os::unix::fs::symlink(&outside, folder.join("a.txt")).expect("a link");
+            }
+            for place in places {
+                fixture.app.release_work(place);
+            }
+            let reads_before = crate::local_hash::content_reads_on_this_thread();
+            let report = fixture.run_to_quiescence(16);
+
+            let case = format!("{held:?} {replaced}");
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(
+                crate::local_hash::content_reads_on_this_thread(),
+                reads_before,
+                "{case}: the file behind the link was read"
+            );
+            assert!(
+                !fixture.cloud_root.join("Docs/a.txt").exists(),
+                "{case}: a file of another folder went up"
+            );
+        }
+    }
+
+    /// An upload looks at the cloud object once more before it goes,
+    /// and the folder of its file becomes a link in that time. The path
+    /// then names a file of another folder, with the bytes that were
+    /// planned, and the cloud keeps what it has.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_whose_folder_became_a_link_during_its_last_look_sends_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for link_comes in [false, true] {
+            let looks = Arc::new(AtomicUsize::new(0));
+            let roots: Arc<std::sync::OnceLock<(PathBuf, PathBuf)>> = Arc::default();
+            let (counted, places) = (looks.clone(), roots.clone());
+            let mut fixture = Fixture::with_provider(move |cloud_root| {
+                Box::new(MeddlingProvider {
+                    inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                    at: MeddleAt::Hash,
+                    meddle: Arc::new(move || {
+                        // The plan reads the object one time.
+                        if counted.fetch_add(1, Ordering::SeqCst) != 1 {
+                            return;
+                        }
+                        let (local_root, cloud) = places.get().expect("set");
+                        std::fs::write(cloud, b"synced").expect("as it was");
+                        if link_comes {
+                            DocsGoes::OutOfTheRoot.leave_a_link(local_root);
+                        }
+                    }),
+                    identity_refusal: Arc::default(),
+                })
+            });
+            let here = fixture.local_root.join("Docs/a.txt");
+            let cloud = fixture.cloud_root.join("Docs/a.txt");
+            for file in [&here, &cloud] {
+                std::fs::create_dir_all(file.parent().expect("folder")).expect("folders");
+            }
+            roots
+                .set((fixture.local_root.clone(), cloud.clone()))
+                .expect("once");
+            seed_synced_index(&mut fixture, &here, b"synced");
+            std::fs::write(&here, b"edited here").expect("local");
+            std::fs::write(&cloud, b"edited elsewhere").expect("cloud");
+
+            let upload = fixture.enqueue_and_lease(&here, PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            let report = fixture.run_to_quiescence(16);
+
+            assert_eq!(looks.load(Ordering::SeqCst), 2, "the last look ran");
+            assert_eq!((report.completed, report.failed), (1, 0), "{link_comes}");
+            let expected: &[u8] = if link_comes {
+                b"synced"
+            } else {
+                b"edited here"
+            };
+            assert_eq!(std::fs::read(&cloud).expect("cloud"), expected);
+        }
+    }
+
     /// The removed folder keeps a file of the user, and a folder in it
     /// holds only a file of an OS. That folder gets a removal of its
     /// own, which a worker carries out, as the walk removes such a
@@ -15990,7 +17733,15 @@ mod tests {
 
         mounts.mount(root.join("folder/sub"));
         assert_eq!(
-            discard_on_worker(Some(&trash), &root.join("folder"), None, "test", at, None),
+            discard_on_worker(
+                Some(&trash),
+                &root.join("folder"),
+                None,
+                "test",
+                at,
+                None,
+                None
+            ),
             Err(LocalWorkError::OnAnotherVolume)
         );
         assert!(root.join("folder/sub/a.txt").is_file());
@@ -16005,7 +17756,8 @@ mod tests {
                 None,
                 "test",
                 at,
-                None
+                None,
+                None,
             ),
             Err(LocalWorkError::Failed(_))
         ));
@@ -16017,6 +17769,7 @@ mod tests {
                 "test",
                 at,
                 None,
+                None,
             ),
             Err(LocalWorkError::ChangedWhileCopied(_))
         ));
@@ -16024,12 +17777,28 @@ mod tests {
 
         mounts.unmount(&root.join("folder/sub"));
         assert_eq!(
-            discard_on_worker(Some(&trash), &root.join("folder"), None, "test", at, None),
+            discard_on_worker(
+                Some(&trash),
+                &root.join("folder"),
+                None,
+                "test",
+                at,
+                None,
+                None
+            ),
             Ok(())
         );
         assert!(!root.join("folder").exists());
         assert_eq!(
-            discard_on_worker(Some(&trash), &root.join("folder"), None, "test", at, None),
+            discard_on_worker(
+                Some(&trash),
+                &root.join("folder"),
+                None,
+                "test",
+                at,
+                None,
+                None
+            ),
             Ok(()),
             "gone: nothing is left to discard"
         );
@@ -16064,7 +17833,7 @@ mod tests {
         };
         let at = SystemTime::UNIX_EPOCH;
 
-        let waits = discard_on_worker(Some(&trash), &folder, None, "test", at, None);
+        let waits = discard_on_worker(Some(&trash), &folder, None, "test", at, None, None);
         drop(hook);
         assert!(
             matches!(waits, Err(LocalWorkError::ChangedWhileCopied(_))),
@@ -16072,7 +17841,7 @@ mod tests {
         );
         assert!(folder.join("a.txt").is_file());
         assert_eq!(
-            discard_on_worker(Some(&trash), &folder, None, "test", at, None),
+            discard_on_worker(Some(&trash), &folder, None, "test", at, None, None),
             Ok(())
         );
         assert!(!folder.exists());
@@ -17805,7 +19574,15 @@ mod tests {
 
         swap_the_local_root(&root, &["folder/a.txt"]);
         assert_eq!(
-            discard_on_worker(None, &root.join("folder"), None, "test", at, Some(&adopted)),
+            discard_on_worker(
+                None,
+                &root.join("folder"),
+                None,
+                "test",
+                at,
+                Some(&adopted),
+                None
+            ),
             Err(LocalWorkError::NotTheAdoptedRoot)
         );
         assert!(file.is_file(), "the folder of the other disk stays");
@@ -17818,7 +19595,8 @@ mod tests {
                 None,
                 "test",
                 at,
-                Some(&adopted)
+                Some(&adopted),
+                None,
             ),
             Err(LocalWorkError::NotTheAdoptedRoot)
         );
@@ -17827,7 +19605,15 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("the other disk leaves");
         std::fs::rename(where_the_root_went(&root), &root).expect("the root is back");
         assert_eq!(
-            discard_on_worker(None, &root.join("folder"), None, "test", at, Some(&adopted)),
+            discard_on_worker(
+                None,
+                &root.join("folder"),
+                None,
+                "test",
+                at,
+                Some(&adopted),
+                None
+            ),
             Ok(())
         );
         assert!(!root.join("folder").exists());
@@ -18098,7 +19884,11 @@ mod tests {
             0,
             "something was put into a folder outside the sync root"
         );
-        assert_eq!((report.completed, report.failed), (0, 1));
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(
+            links_met(&report),
+            [(fixture.local_root.join("Pictures"), true)]
+        );
     }
 
     /// Wraps a provider and counts the downloads that began.
@@ -19207,6 +20997,7 @@ mod tests {
         // What the download worker reads once the payload is staged:
         // the local file equals the payload.
         let displaced = DisplacedFileCheck {
+            local_root: None,
             local_path: local.clone(),
             index: None,
             algorithm: vapor_providers::HashAlgorithm::Sha256,
@@ -21881,6 +23672,7 @@ mod tests {
             .and_then(|file| file.set_modified(later))
             .expect("touch");
         let check = DisplacedFileCheck {
+            local_root: None,
             local_path: local.clone(),
             index: Some(index.clone()),
             algorithm: fixture.app.provider().content_hash_algorithm(),
@@ -22076,7 +23868,9 @@ mod tests {
 
         // The worker owns no session any more, and its answer is dropped
         // as one of an older generation.
-        fixture.executor.abort_all(&mut fixture.app);
+        fixture
+            .executor
+            .abort_all(&mut fixture.app, Some(&fixture.local_root));
         held.release();
         fixture.run_on_worker_threads_until(|fixture| fixture.executor.jobs.in_flight() == 0);
 
@@ -22093,7 +23887,9 @@ mod tests {
         let (mut fixture, _, _) = a_download_held_at_its_landing(vapor_shared::SyncMode::TwoWay);
         assert_eq!(staged_payloads(&fixture).len(), 1);
 
-        fixture.executor.abort_all(&mut fixture.app);
+        fixture
+            .executor
+            .abort_all(&mut fixture.app, Some(&fixture.local_root));
 
         assert!(staged_payloads(&fixture).is_empty());
         assert_eq!(fixture.executor.snapshot().active_total, 0);
@@ -22833,7 +24629,9 @@ mod tests {
         assert!(waits_for_a_planner_place(&fixture, edit_id));
 
         // An abort gives the place of the lane back.
-        fixture.executor.abort_all(&mut fixture.app);
+        fixture
+            .executor
+            .abort_all(&mut fixture.app, Some(&fixture.local_root));
         let gate = fixture.app.workgate_snapshot();
         assert_eq!(gate.active_small_probes, 0);
         assert_eq!(gate.active_planner_workers, 1, "the place of the test");
@@ -25954,7 +27752,7 @@ mod tests {
                 crate::state_db::DecisionScope::Path,
                 Some(&name),
                 "a file against a folder",
-                &crate::type_mismatch::options(false, true),
+                &crate::type_mismatch::options(false),
                 &serde_json::Value::Null,
                 timestamp_ms(0),
             )
@@ -26016,7 +27814,7 @@ mod tests {
                 crate::state_db::DecisionScope::Path,
                 Some(&name),
                 "a file against a folder",
-                &crate::type_mismatch::options(false, true),
+                &crate::type_mismatch::options(false),
                 &serde_json::Value::Null,
                 timestamp_ms(0),
             )
@@ -26147,27 +27945,68 @@ mod tests {
     }
 
     #[test]
-    fn a_file_above_is_the_nearest_name_above_a_path_that_is_not_a_folder() {
+    fn the_first_name_on_the_way_that_is_no_folder_decides() {
         let fixture = Fixture::new();
         let root = &fixture.local_root;
-        std::fs::create_dir_all(root.join("dir/sub")).expect("folders");
-        std::fs::write(root.join("Top"), b"a file").expect("file");
-        for (path, file) in [
-            ("Top/new.txt", Some("Top")),
-            ("Top/deep/new.txt", Some("Top")),
-            ("dir/sub/new.txt", None),
-            ("dir/new/deeper/new.txt", None),
-            ("new.txt", None),
-        ] {
-            let path = path
-                .split('/')
-                .fold(root.clone(), |path, name| path.join(name));
-            assert_eq!(
-                a_file_above(root, &path),
-                file.map(|name| root.join(name)),
-                "{}",
-                path.display()
-            );
+        let at = |path: &str| {
+            path.split('/')
+                .fold(root.clone(), |path, name| path.join(name))
+        };
+        let file = |path: &str| OnTheWay::AFile(at(path));
+        let missing = |path: &str| OnTheWay::NoFolder { top: at(path) };
+        std::fs::create_dir_all(at("dir/sub")).expect("folders");
+        std::fs::write(at("Top"), b"a file").expect("file");
+        let mut cases = vec![
+            ("new.txt", OnTheWay::TheFolder),
+            ("dir/sub/new.txt", OnTheWay::TheFolder),
+            ("dir/new/new.txt", missing("dir/new")),
+            ("dir/new/deeper/new.txt", missing("dir/new")),
+            ("Top/new.txt", file("Top")),
+            ("Top/deep/new.txt", file("Top")),
+        ];
+        #[cfg(unix)]
+        {
+            // A folder where the link leads is no folder of the root,
+            // and one that is missing there is not made.
+            std::os::unix::fs::symlink(at("dir"), at("link")).expect("a link");
+            cases.extend([
+                ("link/new.txt", file("link")),
+                ("link/sub/new.txt", file("link")),
+                ("link/sub/new/new.txt", file("link")),
+            ]);
+        }
+        for (path, expected) in cases.drain(..) {
+            assert_eq!(on_the_way(root, &at(path)), expected, "{path}");
+        }
+    }
+
+    /// The start of a download failed after it made a folder, and the
+    /// user put a link in the place of the folder above it: the folder
+    /// is out of the root then, and it stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_made_for_nothing_stays_behind_a_link() {
+        for link_comes in [false, true] {
+            let mut fixture = Fixture::new();
+            let docs = fixture.local_root.join("Docs");
+            std::fs::create_dir_all(docs.join("new")).expect("folders");
+            fixture
+                .executor
+                .folders_made_for_nothing
+                .insert(docs.join("new"));
+            if link_comes {
+                DocsGoes::OutOfTheRoot.leave_a_link(&fixture.local_root);
+            }
+
+            fixture.run_to_quiescence(1);
+
+            let folder = if link_comes {
+                DocsGoes::OutOfTheRoot.place(&fixture.local_root)
+            } else {
+                docs
+            };
+            let left: &[&str] = if link_comes { &["new"] } else { &[] };
+            assert_eq!(names_in(&folder), left, "a link: {link_comes}");
         }
     }
 }
