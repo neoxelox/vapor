@@ -3,15 +3,18 @@
 //! today so a change of policy is a deliberate edit, not an accident.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::cli::Cli;
+use crate::daemon::Signal;
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copy_exists, read_string,
     tree_contains_content, write_file,
 };
+use crate::scenarios::resilience::{large_payload, staged_bytes};
 use crate::scenarios::structure::inode_of;
 use crate::scenarios::sync::start_primary;
 use crate::wait;
@@ -252,6 +255,30 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: options_say_what_they_lose,
+        },
+        Scenario {
+            id: "S212",
+            name: "profile-removed-while-another-syncs",
+            proves: "vapor profiles remove with a running daemon deletes the sync state and the sign-in of that profile alone, puts back the file that a stopped deletion left in the trash of its cloud folder, and names the trash that stays; every file on both sides stays, and the upload that another profile has in flight goes on and ends",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: profile_removed_while_another_syncs,
+        },
+        Scenario {
+            id: "S213",
+            name: "profile-removal-survives-a-stop",
+            proves: "a removal that the daemon does not end in time answers, shows in vapor profiles list with what it waits for, and keeps its id taken; the next start of the daemon ends it after a SIGKILL, also when vapor.json names the id again, and the new profile starts with no sync index of the old one; when the daemon dies while the command waits, the command ends the removal itself",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: profile_removal_survives_a_stop,
+        },
+        Scenario {
+            id: "S214",
+            name: "removed-profile-comes-back-as-a-new-one",
+            proves: "the last profile is removed while the daemon runs, and the install has no profile then; a profile with the same id on the same folders starts with no sync index: what left one side meanwhile comes back from the other, and nothing is deleted or put in the trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: removed_profile_comes_back_as_a_new_one,
         },
         Scenario {
             id: "S42",
@@ -1796,6 +1823,334 @@ fn profile_changes_need_no_restart(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.set_oracle(OracleMode::Skip(
         "profiles use their own roots; compared explicitly above".to_string(),
     ));
+    Ok(())
+}
+
+/// A profile of the `filesystem` provider with folders of its own in
+/// the sandbox, as `vapor.json` names it, and the two folders.
+fn profile_on_disk(ctx: &Ctx, id: &str) -> (serde_json::Value, PathBuf, PathBuf) {
+    let local = ctx.sandbox.root.join(format!("{id}-local"));
+    let cloud = ctx.sandbox.root.join(format!("{id}-cloud"));
+    let entry = serde_json::json!({
+        "id": id,
+        "localRoot": local.to_string_lossy(),
+        "cloudRoot": cloud.to_string_lossy(),
+    });
+    (entry, local, cloud)
+}
+
+fn profile_removed_while_another_syncs(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    let (work, work_local, work_cloud) = profile_on_disk(ctx, "work");
+    let (photos, photos_local, photos_cloud) = profile_on_disk(ctx, "photos");
+    // Disabled, so it never asks for the network; its sign-in is stored.
+    let account = serde_json::json!({
+        "id": "account",
+        "enabled": false,
+        "provider": "gdrive",
+        "localRoot": ctx.sandbox.root.join("account-local").to_string_lossy(),
+        "cloudRoot": "/Account",
+    });
+    cli.config_set(
+        "profiles",
+        &serde_json::json!([work, photos, account]).to_string(),
+    )?;
+    let daemon = ctx.start_daemon()?;
+    ctx.drive_sign_in_as(&home, Some("account"), r#"{"access_token": "ya29.test"}"#)?;
+
+    write_file(&work_local.join("kept.txt"), "kept\n")?;
+    write_file(&work_local.join("gone.txt"), "deleted in the cloud\n")?;
+    ctx.wait_exists(&work_cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&work_cloud.join("gone.txt"), CONVERGE_TIMEOUT)?;
+    let work_db = crate::db::StateDb::at(&home.profile_state_db("work"));
+    ctx.wait_until(CONVERGE_TIMEOUT, "the queue of work to drain", || {
+        work_db.queue_drained()
+    })?;
+    fs::remove_file(work_cloud.join("gone.txt"))?;
+    ctx.wait_absent(&work_local.join("gone.txt"), CONVERGE_TIMEOUT)?;
+
+    // What a stop in the middle of a deletion leaves: the file is in
+    // the comparing area of this install and profile, under its path.
+    let config: serde_json::Value = serde_json::from_str(&read_string(&home.config_path())?)
+        .map_err(|error| Failure::new(format!("vapor.json: {error}")))?;
+    let install = config["deviceId"]
+        .as_str()
+        .and_then(vapor_shared::runtime_paths::volume_trash_scope)
+        .ok_or_else(|| Failure::new("vapor.json holds no device id"))?;
+    write_file(
+        &vapor_providers::filesystem::cloud_trash_root(&work_cloud)
+            .join(vapor_shared::constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY)
+            .join(install)
+            .join("work/0123456789abcdef-0/stopped.txt"),
+        "taken out to compare\n",
+    )?;
+
+    // 2% of the capacity that the sandbox pins: the upload of the other
+    // profile is in flight for longer than the removal takes.
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    let large = photos_local.join("large.bin");
+    write_file(&large, large_payload(3))?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the upload of photos to be in flight",
+        || staged_bytes(&photos_cloud) > 0,
+    )?;
+    let staged = staged_bytes(&photos_cloud);
+    let removed = cli.json(&["profiles", "remove", "work", "--yes", "--json"])?;
+    ensure!(
+        staged_bytes(&photos_cloud) >= staged && !photos_cloud.join("large.bin").exists(),
+        "the upload of photos did not stay in flight, so the removal stopped it or the window \
+         proves nothing"
+    );
+    ensure!(
+        removed["removed"] == "work"
+            && removed["localRoot"] == work_local.to_string_lossy().as_ref()
+            && removed["ending"] == false
+            && removed["waitsFor"].is_null(),
+        "remove reports that the removal is over: {removed}"
+    );
+    ensure!(
+        !home
+            .state_db()
+            .with_file_name("profiles")
+            .join("work")
+            .exists(),
+        "the sync state of the removed profile is still there"
+    );
+    let trash = removed["trash"].as_array().cloned().unwrap_or_default();
+    ensure!(
+        trash.len() == 1
+            && trash[0]["location"] == "device"
+            && trash[0]["path"]
+                .as_str()
+                .is_some_and(|path| tree_contains_content(
+                    Path::new(path),
+                    b"deleted in the cloud\n"
+                )),
+        "remove names the trash on this device, and the file is still in it: {removed}"
+    );
+    ensure!(
+        read_string(&work_cloud.join("stopped.txt"))? == "taken out to compare\n",
+        "the file that a stopped deletion took out is back at its path"
+    );
+    for root in [&work_local, &work_cloud] {
+        ensure!(
+            read_string(&root.join("kept.txt"))? == "kept\n",
+            "the removal took a file from {}",
+            root.display()
+        );
+    }
+    let listed = cli.json(&["profiles", "list", "--json"])?;
+    ensure!(
+        listed["profiles"]
+            .as_array()
+            .is_some_and(|profiles| profiles.len() == 2)
+            && listed["removals"] == serde_json::json!([]),
+        "the removed profile is in no list: {listed}"
+    );
+
+    // The sign-in of another profile stayed. It goes with its own.
+    ensure!(
+        ctx.stored_sign_in(&home).is_some(),
+        "the removal of work took the sign-in of account"
+    );
+    let removed = cli.json(&["profiles", "remove", "account", "--yes", "--json"])?;
+    ensure!(
+        removed["ending"] == false && ctx.stored_sign_in(&home).is_none(),
+        "the sign-in of the removed profile is still there: {removed}"
+    );
+
+    // The daemon never stopped: the upload ends, and only photos syncs.
+    write_file(&work_local.join("after.txt"), "after the removal\n")?;
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#)?;
+    ctx.wait_same_content(
+        &large,
+        &photos_cloud.join("large.bin"),
+        Duration::from_secs(60),
+    )?;
+    write_file(&photos_local.join("after.txt"), "after the removal\n")?;
+    ctx.wait_exists(&photos_cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
+    ensure!(
+        !work_cloud.join("after.txt").exists(),
+        "a removed profile synced a file"
+    );
+    ensure!(
+        ctx.daemon(daemon).is_alive(),
+        "the daemon that ran at the start is gone"
+    );
+    ctx.set_oracle(OracleMode::Skip(
+        "profiles use their own roots, and one is removed; compared explicitly above".to_string(),
+    ));
+    Ok(())
+}
+
+fn profile_removal_survives_a_stop(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    let (alpha, alpha_local, alpha_cloud) = profile_on_disk(ctx, "alpha");
+    let (beta, beta_local, beta_cloud) = profile_on_disk(ctx, "beta");
+    cli.config_set("profiles", &serde_json::json!([alpha, beta]).to_string())?;
+    let first = ctx.start_daemon()?;
+    write_file(&alpha_local.join("a.txt"), "alpha\n")?;
+    write_file(&beta_local.join("b.txt"), "beta\n")?;
+    ctx.wait_exists(&alpha_cloud.join("a.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&beta_cloud.join("b.txt"), CONVERGE_TIMEOUT)?;
+    let has_state = |id: &str| home.state_db().with_file_name("profiles").join(id).exists();
+
+    // A daemon that does not answer, and dies while the command waits
+    // for it: the command ends the removal.
+    ctx.daemon(first).signal(Signal::Stop)?;
+    let waiting = {
+        let cli = cli.clone();
+        std::thread::spawn(move || cli.json(&["profiles", "remove", "beta", "--yes", "--json"]))
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "beta to leave vapor.json", || {
+        read_string(&home.config_path()).is_ok_and(|text| !text.contains("\"beta\""))
+    })?;
+    ensure!(has_state("beta"), "a daemon that stands still ended it");
+    ctx.kill_daemon(first)?;
+    let removed = waiting
+        .join()
+        .map_err(|_| Failure::new("the thread of the command panicked"))??;
+    ensure!(
+        removed["ending"] == false && !has_state("beta") && has_state("alpha"),
+        "the command ends the removal that a dead daemon left: {removed}"
+    );
+
+    // A daemon that does not answer in time.
+    let second = ctx.start_daemon()?;
+    ctx.daemon(second).signal(Signal::Stop)?;
+    let removed = cli.json(&["profiles", "remove", "alpha", "--yes", "--json"])?;
+    ensure!(
+        removed["ending"] == true && removed["waitsFor"]["code"] == "work" && has_state("alpha"),
+        "the command answers while the removal is open: {removed}"
+    );
+    let removals = |of: &Cli| -> Result<serde_json::Value, Failure> {
+        Ok(of.json(&["profiles", "list", "--json"])?["removals"].clone())
+    };
+    let open = removals(&cli)?;
+    ensure!(
+        open[0]["id"] == "alpha" && open[0]["waitsFor"]["code"] == "work",
+        "profiles list shows the open removal: {open}"
+    );
+    let taken = cli.run(&[
+        "profiles",
+        "add",
+        "--id",
+        "alpha",
+        "--provider",
+        "filesystem",
+        "--local",
+        &alpha_local.to_string_lossy(),
+        "--cloud",
+        &alpha_cloud.to_string_lossy(),
+        "--json",
+    ])?;
+    ensure!(
+        taken.code == Some(1) && taken.stdout.contains("\"removal-open\""),
+        "the id is not free before the removal is over: {}",
+        taken.combined()
+    );
+    ctx.kill_daemon(second)?;
+    ensure!(has_state("alpha"), "nothing ran that could end the removal");
+
+    // An edit by hand gives the id to a new profile on the same folders.
+    // With the sync index of the old one, a file that left one side
+    // would read as a deletion.
+    cli.config_set("profiles", &serde_json::json!([alpha]).to_string())?;
+    fs::remove_file(alpha_local.join("a.txt"))?;
+    ensure!(
+        removals(&cli)? == open,
+        "the removal does not stand when its id comes back"
+    );
+    ctx.start_daemon()?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the next start to end the removal",
+        || removals(&cli).is_ok_and(|open| open == serde_json::json!([])),
+    )?;
+    ctx.wait_exists(&alpha_local.join("a.txt"), CONVERGE_TIMEOUT)?;
+    for (file, text) in [
+        (alpha_local.join("a.txt"), "alpha\n"),
+        (alpha_cloud.join("a.txt"), "alpha\n"),
+        (beta_local.join("b.txt"), "beta\n"),
+        (beta_cloud.join("b.txt"), "beta\n"),
+    ] {
+        ensure!(read_string(&file)? == text, "{} changed", file.display());
+    }
+    ctx.set_oracle(OracleMode::Skip(
+        "the profiles are removed; their files are compared above".to_string(),
+    ));
+    Ok(())
+}
+
+fn removed_profile_comes_back_as_a_new_one(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    let daemon = start_primary(ctx)?;
+    let mark = ctx.mark();
+    for name in ["kept.txt", "left-here.txt", "left-there.txt"] {
+        write_file(&home.local.join(name), format!("{name}\n"))?;
+    }
+    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let removed = cli.json(&["profiles", "remove", "default", "--yes", "--json"])?;
+    ensure!(
+        removed["ending"] == false && removed["trash"] == serde_json::json!([]),
+        "the removal of the last profile is over: {removed}"
+    );
+    cli.wait_run_state(
+        vapor_shared::constants::run_state::UNCONFIGURED,
+        CONVERGE_TIMEOUT,
+    )?;
+    ensure!(
+        !home.state_db().exists(),
+        "the sync state of the removed profile is still there"
+    );
+
+    fs::remove_file(home.local.join("left-here.txt"))?;
+    fs::remove_file(home.cloud.join("left-there.txt"))?;
+    write_file(&home.cloud.join("new.txt"), "new.txt\n")?;
+    let added = cli.json(&[
+        "profiles",
+        "add",
+        "--provider",
+        "filesystem",
+        "--local",
+        &home.local.to_string_lossy(),
+        "--cloud",
+        &home.cloud.to_string_lossy(),
+        "--json",
+    ])?;
+    ensure!(
+        added["profile"]["id"] == "default",
+        "the id of a removed profile is free again: {added}"
+    );
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.local.join("left-here.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("left-there.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.local.join("new.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in ["kept.txt", "left-here.txt", "left-there.txt", "new.txt"] {
+        for root in [&home.local, &home.cloud] {
+            ensure!(
+                read_string(&root.join(name))? == format!("{name}\n"),
+                "{name} changed in {}",
+                root.display()
+            );
+        }
+    }
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "the new profile put a file in the trash: {trash}"
+    );
+    ensure!(
+        ctx.daemon(daemon).is_alive(),
+        "the daemon that ran at the start is gone"
+    );
     Ok(())
 }
 

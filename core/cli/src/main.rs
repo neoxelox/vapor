@@ -424,8 +424,8 @@ enum ProfilesAction {
         limits: Box<ProfileLimits>,
     },
     /// Remove a profile: Vapor stops syncing its folders and forgets
-    /// its sync state and its sign-in. The files on both sides stay.
-    /// The daemon must be stopped.
+    /// its sync state and its sign-in. The files on both sides stay. A
+    /// running daemon ends the profile, and the others sync on.
     Remove {
         id: String,
         /// Do not ask for a confirmation.
@@ -1052,7 +1052,7 @@ fn dispatch_init(
         token_on_stdin: token.is_some(),
         config_path: path.clone(),
     };
-    let mut report = init_cmd::run(
+    let report = init_cmd::run(
         &path,
         &profiles_cmd::ProfileStorage::of_this_install(),
         &init_cmd::Secrets {
@@ -1063,8 +1063,12 @@ fn dispatch_init(
         interactive.then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
         &mut host,
         std::time::SystemTime::now(),
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    let mut report = match report {
+        Ok(report) => report,
+        Err(init_cmd::InitError::Profiles(error)) => return refuse_profiles(&error, json),
+        Err(error) => return Err(error.to_string()),
+    };
 
     let step_state = |name: &str| {
         report
@@ -1135,7 +1139,8 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
     };
     match action {
         ProfilesAction::List { json } => {
-            let report = profiles_cmd::list(&path);
+            let storage = profiles_cmd::ProfileStorage::of_this_install();
+            let report = profiles_cmd::list(&path, &storage);
             if json {
                 print_json(serde_json::to_value(&report).map_err(|e| e.to_string())?)?;
             } else {
@@ -1176,8 +1181,11 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 &request,
                 interactive.then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
                 std::time::SystemTime::now(),
-            )
-            .map_err(|e| e.to_string())?;
+            );
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => return refuse_profiles(&error, json),
+            };
             let (store, _) = auth_cmd::build_native_store();
             if let Some(left) = auth_cmd::forget_other_providers(
                 store.as_ref(),
@@ -1225,51 +1233,65 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
         ProfilesAction::Remove { id, yes, json } => {
             let interactive = !json && std::io::stdin().is_terminal();
             if !yes && !interactive {
-                return Err(
-                    "removing a profile needs a confirmation; pass --yes to give it".to_string(),
+                return refuse(
+                    refusal::Refusal {
+                        code: vapor_shared::constants::profile::REFUSED_UNCONFIRMED,
+                        message: "removing a profile needs a confirmation; pass --yes to give it"
+                            .to_string(),
+                    },
+                    json,
                 );
             }
-            // A daemon holds the lock of its runtime directory for its
-            // whole life, whether or not it answers on the socket. The
-            // lock stays held here until the removal is over, so no
-            // daemon starts in the middle of it.
-            let daemon_lock =
-                vapor_daemon::singleton::SingletonLock::acquire_for_current_vapor_dir();
-            let daemon_running = match &daemon_lock {
-                Ok(_) => false,
-                Err(vapor_daemon::singleton::SingletonLockError::AlreadyRunning(_)) => true,
-                Err(error) => {
-                    return Err(format!("cannot tell whether a daemon is running: {error}"));
-                }
-            };
-            let open_secrets = || -> std::sync::Arc<dyn vapor_platform::SecretStore> {
-                std::sync::Arc::from(auth_cmd::build_native_store().0)
-            };
-            let mut confirm = |profile: &profiles_cmd::ProfileRow| {
-                if yes {
-                    return Ok(true);
-                }
-                profiles_cmd::Prompter::confirm(
-                    &mut profiles_cmd::TerminalPrompter,
-                    &profiles_cmd::remove_question(profile),
-                )
-            };
+            // Names the folder of this install in the trash of a cloud
+            // folder, for a removal that no daemon carries out.
+            if let Some(device_id) = vapor_shared::device_id::persisted(&path) {
+                vapor_shared::device_id::use_for_process(&device_id, true);
+            }
+            let storage = profiles_cmd::ProfileStorage::of_this_install();
             let outcome = profiles_cmd::remove(
                 &path,
-                &profiles_cmd::ProfileStorage::of_this_install(),
+                &storage,
                 &id,
-                daemon_running,
-                &open_secrets,
-                &mut confirm,
-            )
-            .map_err(|e| e.to_string())?;
+                profiles_cmd::RemovalHost {
+                    confirm: &mut |profile| {
+                        if yes {
+                            return Ok(true);
+                        }
+                        profiles_cmd::Prompter::confirm(
+                            &mut profiles_cmd::TerminalPrompter,
+                            &profiles_cmd::remove_question(profile),
+                        )
+                    },
+                    keep_the_daemon_out:
+                        &vapor_daemon::singleton::SingletonLock::acquire_for_current_vapor_dir,
+                    open_secrets: std::sync::Arc::new(|| {
+                        vapor_platform::open_store(vapor_platform::SecretAccess::Interactive)
+                            .map(std::sync::Arc::from)
+                    }),
+                    now: &std::time::Instant::now,
+                    wait: &mut std::thread::sleep,
+                },
+            );
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => return refuse_profiles(&error, json),
+            };
             if json {
                 print_json(serde_json::to_value(&outcome).map_err(|e| e.to_string())?)?;
             } else {
-                print!("{}", outcome.render_text());
+                print!("{}", outcome.render_text(&storage.trash));
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// The end of a command that Vapor refused for a reason of the profile
+/// set: as [`refuse`] when the reason has a code, and else as an error.
+fn refuse_profiles(error: &profiles_cmd::ProfilesError, json: bool) -> Result<ExitCode, String> {
+    match error.refusal() {
+        Some(refusal) => refuse(refusal, json),
+        None => Err(error.to_string()),
     }
 }
 
@@ -1736,7 +1758,7 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
     {
         eprintln!("vapor: warning: {issue}");
     }
-    match run_auth(action, &loaded.config) {
+    match run_auth(action, &loaded) {
         Ok(said) => {
             println!("{said}");
             Ok(ExitCode::SUCCESS)
@@ -1748,8 +1770,9 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
 /// Runs a command of `vapor auth` and gives what it says on stdout.
 fn run_auth(
     action: AuthAction,
-    config: &vapor_shared::config::VaporConfig,
+    loaded: &vapor_shared::config::VaporConfigLoadResult,
 ) -> Result<String, refusal::Refusal> {
+    let config = &loaded.config;
     let print_json = |value: serde_json::Result<String>| {
         value.map_err(|error| refusal::Refusal {
             code: vapor_shared::constants::auth::REFUSAL_SIGN_IN_FAILED,
@@ -1765,7 +1788,25 @@ fn run_auth(
             browser,
             json,
         } => {
+            let watch = |profile_id: &str, is_of_a_profile| {
+                vapor_daemon::profile_removal::SignInWatch::begin(
+                    &vapor_shared::runtime_paths::state_directory(),
+                    &resolve_configuration_path(),
+                    profile_id,
+                    is_of_a_profile,
+                )
+                .map_err(auth_cmd::AuthError::from)
+            };
+            // Asked before the profile is looked up: an id whose removal
+            // is not over is no id that nobody knows.
+            if let Some(profile_id) = &profile {
+                watch(profile_id, false)?;
+            }
             let account = auth_cmd::login_target(config, profile.as_deref(), provider.as_deref())?;
+            let watch = watch(
+                &account.profile_id,
+                vapor_daemon::profile_removal::is_in_the_configuration(config, &account.profile_id),
+            )?;
             // A token on the command line is refused before the store is
             // asked.
             refuse_a_token_argument("vapor auth login", token.as_deref())?;
@@ -1787,7 +1828,7 @@ fn run_auth(
             let interactive_gdrive = account.provider == vapor_shared::constants::provider::GDRIVE
                 && token.is_none()
                 && (browser || std::io::stdin().is_terminal());
-            auth_cmd::login_with(store.as_ref(), &account, || {
+            auth_cmd::login_with(store.as_ref(), &account, &watch, || {
                 if interactive_gdrive {
                     auth_cmd::run_gdrive_pkce_flow()
                 } else {
@@ -1822,7 +1863,15 @@ fn run_auth(
         AuthAction::Status { profile, json } => {
             let report = auth_cmd::AuthStatusReport {
                 problem: no_store.map(|reason| format!("this host keeps no sign-in: {reason}")),
-                ..auth_cmd::status_from(store.as_ref(), config, profile.as_deref())?
+                ..auth_cmd::status_from(
+                    store.as_ref(),
+                    config,
+                    &vapor_daemon::profile_removal::open_removals(
+                        &vapor_shared::runtime_paths::state_directory(),
+                        loaded,
+                    ),
+                    profile.as_deref(),
+                )?
             };
             if json {
                 print_json(serde_json::to_string_pretty(&report))

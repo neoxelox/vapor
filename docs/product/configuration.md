@@ -260,8 +260,14 @@ of `add` (`vapor profiles set work --mode pull-only`), and refuses what
 again with the new values within a few seconds. `set` also changes
 the limits of one profile, which need no start of the profile (below).
 `remove`
-needs the daemon stopped, forgets the profile's sync state and
-sign-in, keeps its trash, and leaves the files on both sides. Each
+forgets the profile's sync state and sign-in, names the folders where
+its trash still holds files, and leaves the files on both sides. With
+the last entry, a top-level `localRoot` and `cloudRoot` next to the list
+go too, because they would make the implicit profile. A
+running daemon ends the profile first, and the other profiles go on.
+When that takes longer than 20 seconds, or the keychain is locked, the
+command says so, `vapor profiles list` shows the removal until it is
+over, and the `id` is taken until then. Each
 entry runs as an isolated pipeline with its own state database, trash,
 and queue. Two profiles may have the same `localRoot`, each with its
 own cloud folder. Two pairs on one folder are refused: one with a

@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use serde::Serialize;
+use vapor_daemon::profile_removal::SignInWatch;
 use vapor_platform::SecretStore;
 use vapor_shared::config::VaporConfigLoadResult;
 use vapor_shared::constants::{self, init as names};
@@ -279,9 +280,14 @@ pub fn run(
     host: &mut dyn InitHost,
     now: SystemTime,
 ) -> Result<InitReport, InitError> {
-    let listed = profiles::list(config_path);
+    let listed = profiles::list(config_path, storage);
     if !listed.problems.is_empty() {
         return Err(InitError::Config(listed.problems.join("; ")));
+    }
+    // The first profile gets this id, and its sign-in comes first.
+    let first = constants::profile::DEFAULT_PROFILE_ID;
+    if listed.profiles.is_empty() && listed.removals.iter().any(|removal| removal.id == first) {
+        return Err(ProfilesError::RemovalOpen(first.to_string()).into());
     }
 
     let (sign_in, written) = if listed.profiles.is_empty() {
@@ -307,10 +313,10 @@ pub fn run(
                  not used. `vapor profiles list` shows it; `vapor profiles add` adds another.",
             );
         }
-        (sign_in_existing(config_path, secrets, host)?, None)
+        (sign_in_existing(config_path, storage, secrets, host)?, None)
     };
     let waiting = confirm_mirrors(config_path, storage, prompter.as_deref_mut(), host, now)?;
-    let rows = profiles::list(config_path).profiles;
+    let rows = profiles::list(config_path, storage).profiles;
     let (folder, service) = match written {
         Some((folder, service)) => (Some(folder), service),
         None => (None, plan_service(request, prompter, host)?),
@@ -384,7 +390,14 @@ fn first_profile(
     let SignIn {
         step: sign_in,
         made,
-    } = sign_in_step(secrets, host, std::slice::from_ref(&account))?;
+    } = sign_in_step(
+        config_path,
+        storage,
+        secrets,
+        host,
+        std::slice::from_ref(&account),
+        false,
+    )?;
     if sign_in.state == names::STATE_FAILED {
         return Ok(FirstProfile::Stopped(vec![sign_in]));
     }
@@ -408,7 +421,7 @@ fn first_profile(
     // Planned before the mode is asked for: a folder that cannot be a
     // sync root is refused here, and the cloud folder is looked up as
     // the daemon will resolve it.
-    let preview = profiles::preview(config_path, &add)?;
+    let preview = profiles::preview(config_path, storage, &add)?;
     let found = if sign_in.state == names::STATE_WAITS {
         CloudFolder::Unchecked("not signed in yet".to_string())
     } else {
@@ -443,7 +456,7 @@ fn first_profile(
     if let Some(prompter) = prompter {
         // Planned again with the mode, so that a yes is to something
         // that can be written.
-        let choices = profiles::preview(config_path, &add)?;
+        let choices = profiles::preview(config_path, storage, &add)?;
         host.note(&summary(&choices, &service));
         if !profiles::ask_yes_no(prompter, "Start now", true)? {
             let profile = InitStep::new(
@@ -648,6 +661,7 @@ fn profile_step(rows: &[ProfileRow], waiting: &[String], detail: Option<String>)
 /// whose provider has an account and that holds no sign-in.
 fn sign_in_existing(
     config_path: &Path,
+    storage: &ProfileStorage,
     secrets: &Secrets<'_>,
     host: &mut dyn InitHost,
 ) -> Result<InitStep, InitError> {
@@ -656,7 +670,7 @@ fn sign_in_existing(
         .iter()
         .map(Account::of)
         .collect();
-    Ok(sign_in_step(secrets, host, &accounts)?.step)
+    Ok(sign_in_step(config_path, storage, secrets, host, &accounts, true)?.step)
 }
 
 /// The sign-in step, and the tokens it stored: `(profile id, token)`
@@ -676,11 +690,14 @@ impl SignIn {
 }
 
 /// Signs in each account whose provider needs it and that holds no
-/// sign-in yet.
+/// sign-in yet. `are_profiles` is whether `vapor.json` named them.
 fn sign_in_step(
+    config_path: &Path,
+    storage: &ProfileStorage,
     secrets: &Secrets<'_>,
     host: &mut dyn InitHost,
     accounts: &[Account],
+    are_profiles: bool,
 ) -> Result<SignIn, InitError> {
     let store = secrets.store;
     let accounts: Vec<&Account> = accounts
@@ -714,7 +731,15 @@ fn sign_in_step(
             waiting.push(account.profile_id.clone());
             continue;
         }
-        match auth::login_with(store, account, || host.sign_in(provider)) {
+        let signed_in = SignInWatch::begin(
+            &storage.state,
+            config_path,
+            &account.profile_id,
+            are_profiles,
+        )
+        .map_err(|removed| AuthError::from(removed).into())
+        .and_then(|watch| auth::login_with(store, account, &watch, || host.sign_in(provider)));
+        match signed_in {
             Ok(token) => made.push((account.profile_id.clone(), token)),
             Err(refusal) => {
                 return Ok(SignIn::of(
@@ -1066,7 +1091,12 @@ mod tests {
             host.calls,
             ["folder filesystem default", "service", "install None"]
         );
-        assert_eq!(profiles::list(&install.config()).profiles.len(), 1);
+        assert_eq!(
+            profiles::list(&install.config(), &install.storage())
+                .profiles
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1285,7 +1315,16 @@ mod tests {
                 store,
                 problem: None,
             };
-            let ended = sign_in_step(&secrets, &mut host, &accounts).expect("the step");
+            let install = Install::fresh();
+            let ended = sign_in_step(
+                &install.config(),
+                &install.storage(),
+                &secrets,
+                &mut host,
+                &accounts,
+                false,
+            )
+            .expect("the step");
             // A browser that the step never took would wait for ever.
             drop(host);
             (ended, page.join().expect("browser"))
@@ -1303,6 +1342,43 @@ mod tests {
         let refused = ended.step.detail.expect("the reason");
         assert!(refused.contains("remove the item first"), "{refused}");
         assert!(page.contains("did not complete"), "{page}");
+    }
+
+    /// The browser of the first account can be open for minutes, and the
+    /// profile of the next one can be removed meanwhile.
+    #[test]
+    fn a_profile_that_left_before_its_turn_gets_no_sign_in() {
+        let install = Install::fresh();
+        std::fs::write(install.config(), r#"{"profiles": [{"id": "home"}]}"#).expect("config");
+        let accounts = [account("work", "gdrive")];
+        let sign_in = |are_profiles| {
+            let mut host = Scripted {
+                sign_in: Some(Ok("ya29.test".to_string())),
+                ..Scripted::default()
+            };
+            let secrets = Secrets {
+                store: &*install.store,
+                problem: None,
+            };
+            let step = sign_in_step(
+                &install.config(),
+                &install.storage(),
+                &secrets,
+                &mut host,
+                &accounts,
+                are_profiles,
+            );
+            (step.expect("the step"), host.calls)
+        };
+        let (ended, calls) = sign_in(true);
+        assert_eq!(ended.step.state, names::STATE_FAILED);
+        let why = ended.step.detail.expect("a reason");
+        assert!(why.contains("was removed meanwhile"), "{why}");
+        assert!(ended.made.is_empty() && calls.is_empty(), "{calls:?}");
+        assert!(install.store.list().expect("names").is_empty());
+
+        // A profile that `init` makes is not in the file yet.
+        assert_eq!(sign_in(false).0.made.len(), 1);
     }
 
     #[test]
@@ -1693,7 +1769,12 @@ mod tests {
                 ("service", "failed"),
             ]
         );
-        assert_eq!(profiles::list(&install.config()).profiles.len(), 1);
+        assert_eq!(
+            profiles::list(&install.config(), &install.storage())
+                .profiles
+                .len(),
+            1
+        );
     }
 
     #[test]

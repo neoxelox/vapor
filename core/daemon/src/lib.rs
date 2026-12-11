@@ -50,6 +50,7 @@ pub mod multi_runtime;
 pub mod name_collision;
 pub mod one_way;
 pub mod path_filter;
+pub mod profile_removal;
 pub mod profiles;
 pub(crate) mod provider_jobs;
 pub mod reconcile;

@@ -52,6 +52,9 @@ pub mod runtime {
     pub const STATE_DIRECTORY_NAME: &str = "state";
     /// Under the state directory: one directory per named profile.
     pub const PROFILES_DIRECTORY_NAME: &str = "profiles";
+    /// Under the state directory: one `<profile id>.json` for each
+    /// profile whose removal was ordered and is not over.
+    pub const REMOVALS_DIRECTORY_NAME: &str = "removals";
     /// The managed trash: `vapor_dir/trash/<profile>/<entry>/`, one
     /// directory per discarded item holding the payload under its
     /// original name and a `meta.json` next to it. A payload that has
@@ -574,6 +577,42 @@ pub mod profile {
     /// Profile ids must be short filesystem-safe slugs: they name the
     /// per-profile durable state directory and namespace secrets.
     pub const MAX_PROFILE_ID_LENGTH: usize = 32;
+
+    /// Why `vapor profiles` refused a request, as the `code` of its JSON
+    /// names it. No profile has the id.
+    pub const REFUSED_UNKNOWN: &str = "profile-unknown";
+    /// A removal needs `--yes`, or a person at a terminal.
+    pub const REFUSED_UNCONFIRMED: &str = "removal-unconfirmed";
+    /// The order of a removal, or `vapor.json`, could not be written.
+    /// The profile is whole.
+    pub const REFUSED_NOT_WRITTEN: &str = "removal-not-written";
+    /// A profile with this id was removed, and the removal is not over.
+    pub const REFUSED_REMOVAL_OPEN: &str = "removal-open";
+
+    /// What the removal of a profile waits for, as the `code` of its
+    /// `waitsFor` names it: the last call of the profile to its
+    /// provider, or the end of its runtime.
+    pub const REMOVAL_WAITS_FOR_WORK: &str = "work";
+    /// A file of its sync state that the system does not let Vapor
+    /// delete.
+    pub const REMOVAL_WAITS_FOR_STATE: &str = "state";
+    /// A secret store that does not delete its sign-in now.
+    pub const REMOVAL_WAITS_FOR_SIGN_IN: &str = "sign-in";
+
+    /// How long after its first step `vapor profiles remove` still waits
+    /// for a daemon that runs to carry the removal out. The daemon goes
+    /// on after it.
+    pub const REMOVAL_WAIT_SECONDS: u64 = 20;
+    /// How long after its first step the command answers at the latest,
+    /// when it carries the removal out itself. The Mac app ends a command
+    /// after 30 seconds.
+    pub const REMOVAL_ANSWER_SECONDS: u64 = 25;
+    /// How often it looks meanwhile.
+    pub const REMOVAL_LOOK_MILLIS: u64 = 100;
+    /// How long a removal waits for a disk of the profile: for the list
+    /// of what its trash holds, and for the cloud folder that gets back
+    /// what a stopped deletion took out.
+    pub const REMOVAL_DISK_WAIT_SECONDS: u64 = 5;
 }
 
 pub mod resource_limits {

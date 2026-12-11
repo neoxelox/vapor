@@ -159,6 +159,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["config", "get", "nope"], 1),
         (&["config", "set", "nope", "1"], 1),
         (&["profiles", "enable", "nope"], 1),
+        (&["profiles", "remove", "nope", "--yes"], 1),
         (&["profiles", "rename", "nope", "Name"], 1),
         (&["profiles", "set", "nope", "--mode", "two-way"], 1),
         (
@@ -978,6 +979,91 @@ fn a_refused_trash_command_gives_a_code_on_stdout_with_json() {
     let answer = vapor(home.path(), &["trash", "restore", "nope", "--json"]);
     assert_eq!(answer.status.code(), Some(1));
     assert_eq!(json(&answer)["code"], "trash-restore-failed");
+}
+
+/// A removal that is refused, and an id that a removal still holds, give
+/// a code the same way.
+#[test]
+fn a_refused_removal_and_an_id_that_is_not_free_yet_give_a_code_with_json() {
+    let home = TempDir::new().expect("home");
+    let add = |id: &str, flags: &[&str]| {
+        let side = |side: &str| home.path().join(side).join(id).display().to_string();
+        let (local, cloud) = (side("local"), side("cloud"));
+        let args = [
+            "profiles", "add", "--id", id, "--local", &local, "--cloud", &cloud,
+        ];
+        vapor(home.path(), &[&args, flags].concat())
+    };
+    // Two removals that the daemon has not ended.
+    let removals = home.path().join("state").join("removals");
+    std::fs::create_dir_all(&removals).expect("folder");
+    for id in ["default", "work"] {
+        std::fs::write(
+            removals.join(format!("{id}.json")),
+            r#"{"committed": true}"#,
+        )
+        .expect("order");
+    }
+
+    let refused = |output: std::process::Output, code: &str| {
+        assert_eq!(output.status.code(), Some(1), "{code}");
+        assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+        let answer = json(&output);
+        assert_eq!(answer["code"], code);
+        answer["message"].as_str().expect("a message").to_string()
+    };
+    let run = |args: &[&str]| vapor(home.path(), args);
+    let local = home.path().join("local").display().to_string();
+    let cloud = home.path().join("cloud").display().to_string();
+    refused(
+        run(&["init", "--local", &local, "--cloud", &cloud, "--json"]),
+        "removal-open",
+    );
+    // A sign-in for a profile that does not exist yet goes to an id too.
+    let login = ["auth", "login", "--provider", "gdrive", "--json"];
+    for id in [&[][..], &["--profile", "work"]] {
+        refused(run(&[&login[..], id].concat()), "removal-open");
+    }
+    let added = add("home", &[]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let config = std::fs::read_to_string(home.path().join("vapor.json")).expect("config");
+    refused(
+        run(&["profiles", "remove", "home", "--json"]),
+        "removal-unconfirmed",
+    );
+    refused(
+        run(&["profiles", "remove", "nope", "--yes", "--json"]),
+        "profile-unknown",
+    );
+    let open = refused(add("work", &["--json"]), "removal-open");
+    // With no `--json` the same words go to stderr alone.
+    for output in [
+        add("work", &[]),
+        run(&["auth", "login", "--profile", "work"]),
+    ] {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+        assert_eq!(stderr(&output), format!("vapor: {open}\n"));
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("vapor.json")).expect("config"),
+        config,
+        "a refusal changes nothing"
+    );
+
+    // With no daemon the command ends an open removal itself, and the
+    // id is free.
+    let ended = run(&["profiles", "remove", "work", "--yes", "--json"]);
+    assert_eq!(json(&ended)["removed"], "work", "{}", stderr(&ended));
+    assert_eq!(json(&ended)["ending"], false, "{}", stdout(&ended));
+    let added = add("work", &[]);
+    assert!(added.status.success(), "{}", stderr(&added));
+
+    std::fs::write(home.path().join("vapor.json"), "{").expect("damage");
+    refused(
+        run(&["profiles", "remove", "home", "--yes", "--json"]),
+        "configuration-unreadable",
+    );
 }
 
 /// A mark is the one of one profile and one place, and an empty that

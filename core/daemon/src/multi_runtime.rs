@@ -258,6 +258,9 @@ pub struct MultiProfileRuntime {
     /// and the purge in flight.
     last_other_trash_purge_inst: Option<Instant>,
     other_trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
+    /// The profiles whose state database and cloud folder that purge
+    /// reads.
+    other_trash_purge_of: Vec<String>,
     /// Whether the previous tick reported pending work: publishes one
     /// trailing snapshot after work quiets so final counts land.
     last_any_pending_work: bool,
@@ -300,8 +303,15 @@ pub struct MultiProfileRuntime {
     /// shares a place with them still ends. Two runtimes on one state
     /// database would both lease its queue, and two on one folder would
     /// both write into it, so each is composed when every such end is
-    /// over. A runtime on other folders holds nobody up.
+    /// over. A runtime on other folders holds nobody up. A profile whose
+    /// id is the one of an open removal waits for that too.
     awaiting_retirement: Vec<ResolvedProfile>,
+    /// The removals that `vapor profiles remove` ordered and that are not
+    /// over, by profile id. No profile with one of these ids is composed.
+    removals: BTreeMap<String, OpenRemoval>,
+    last_removal_look_inst: Option<Instant>,
+    /// Where a removal finds the sign-in that it deletes.
+    open_secrets: Arc<crate::profile_removal::OpenSecrets>,
     /// The ids of the profiles in the order of the configuration, which
     /// is the order status lists them in.
     profile_order: Vec<String>,
@@ -319,6 +329,27 @@ pub struct MultiProfileRuntime {
     /// The `userActivity` setting that the idle sources of this host
     /// read; a live change of the key sets it.
     user_activity: Arc<vapor_platform::SharedUserActivity>,
+}
+
+/// The removal of a profile that this daemon took up. Its order is
+/// committed.
+struct OpenRemoval {
+    order: crate::profile_removal::RemovalOrder,
+    work: Option<crate::provider_jobs::ProviderCall<Result<(), crate::profile_removal::FailedTry>>>,
+    /// Set when a try failed: the stamp that the order had then. The
+    /// next try comes when the command writes the order again, and at
+    /// the next start of the daemon.
+    failed_at: Option<crate::config_reload::FileStamp>,
+}
+
+impl OpenRemoval {
+    fn new(order: crate::profile_removal::RemovalOrder) -> Self {
+        Self {
+            order,
+            work: None,
+            failed_at: None,
+        }
+    }
 }
 
 /// The cheap observable state of one profile: enough to detect that a
@@ -547,6 +578,7 @@ impl MultiProfileRuntime {
             configuration: None,
             filters_by_root: BTreeMap::new(),
             earlier_polls: BTreeMap::new(),
+            providers: Vec::new(),
         };
         let mut slots = Vec::new();
         let mut profile_order = Vec::new();
@@ -557,9 +589,22 @@ impl MultiProfileRuntime {
             .collect();
         let local_roots = local_roots_of(&profiles);
         let cloud_folders = crate::profiles::cloud_folders_on_a_disk(&profiles);
+        // A profile whose id is the one of a removal that is not over
+        // must not start on what the removal still deletes.
+        let removals: BTreeMap<String, OpenRemoval> =
+            crate::profile_removal::orders(&composer.state_directory())
+                .into_iter()
+                .filter(|(order, _)| order.committed)
+                .map(|(order, _)| (order.profile_id.clone(), OpenRemoval::new(order)))
+                .collect();
+        let mut awaiting_retirement = Vec::new();
         for profile in profiles.into_iter().filter(|profile| profile.enabled) {
             profile_order.push(profile.id.clone());
-            slots.push(compose_slot(&mut composer, profile, now));
+            if removals.contains_key(&profile.id) {
+                awaiting_retirement.push(profile);
+            } else {
+                slots.push(compose_slot(&mut composer, profile, now));
+            }
         }
 
         let watchers = if start_watchers {
@@ -582,6 +627,7 @@ impl MultiProfileRuntime {
             last_status_publish_inst: None,
             last_other_trash_purge_inst: None,
             other_trash_purge: None,
+            other_trash_purge_of: Vec::new(),
             last_any_pending_work: false,
             shared_budget,
             config_reloader: None,
@@ -597,7 +643,12 @@ impl MultiProfileRuntime {
             paused_profiles: std::collections::BTreeSet::new(),
             config_problems: Vec::new(),
             retiring: Vec::new(),
-            awaiting_retirement: Vec::new(),
+            awaiting_retirement,
+            removals,
+            last_removal_look_inst: None,
+            open_secrets: Arc::new(|| {
+                vapor_platform::open_store(vapor_platform::SecretAccess::Background).map(Arc::from)
+            }),
             profile_order,
             disabled_profiles,
             local_roots,
@@ -1164,10 +1215,11 @@ impl MultiProfileRuntime {
             if self.slots.iter().any(|slot| slot.profile.id == profile.id) {
                 continue;
             }
-            if self
-                .retiring
-                .iter()
-                .any(|(ending, _)| shares_a_place(ending, &profile))
+            if self.removals.contains_key(&profile.id)
+                || self
+                    .retiring
+                    .iter()
+                    .any(|(ending, _)| shares_a_place(ending, &profile))
             {
                 self.awaiting_retirement.push(profile);
                 continue;
@@ -1364,10 +1416,16 @@ impl MultiProfileRuntime {
                     let profile_id = slot.profile.id.clone();
                     let cloud_root = slot.profile.scope.cloud_root.as_str().to_string();
                     let provider = hold.provider.take();
+                    // The look can make its provider on the worker, so a
+                    // mark that lives as long as the look counts for it.
+                    let in_use: Arc<dyn Send + Sync> = Arc::new(());
+                    self.composer
+                        .note_provider(&slot.profile.id, Arc::downgrade(&in_use));
                     hold.look = Some(crate::provider_jobs::ProviderCall::start(
                         &mode,
                         "neighbour-look",
                         move || {
+                            let _in_use = in_use;
                             let provider = match provider {
                                 Some(provider) => provider,
                                 None => match provider_for(&kind, &profile_id) {
@@ -1637,13 +1695,14 @@ impl MultiProfileRuntime {
             return;
         }
         self.retiring.retain(|(_, handle)| !handle.is_finished());
-        let retiring = &self.retiring;
+        let (retiring, removals) = (&self.retiring, &self.removals);
         let (waiting, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.awaiting_retirement)
             .into_iter()
             .partition(|profile| {
-                retiring
-                    .iter()
-                    .any(|(ending, _)| shares_a_place(ending, profile))
+                removals.contains_key(&profile.id)
+                    || retiring
+                        .iter()
+                        .any(|(ending, _)| shares_a_place(ending, profile))
             });
         self.awaiting_retirement = waiting;
         if ready.is_empty() {
@@ -1653,6 +1712,200 @@ impl MultiProfileRuntime {
             self.compose_late(profile, now);
         }
         self.after_reshape();
+    }
+
+    /// Carries out the removals that `vapor profiles remove` ordered: a
+    /// look at the orders at the pace of the configuration poll, and the
+    /// end of a removal on any tick. The disks, the state files, and the
+    /// secret store are a worker's.
+    fn carry_out_removals(&mut self, now: SystemTime) {
+        self.harvest_removals(now);
+        let now_inst = self.clock.now();
+        let interval = Duration::from_millis(constants::engine::CONFIG_RELOAD_POLL_MILLIS);
+        if self
+            .last_removal_look_inst
+            .is_some_and(|last| now_inst.saturating_duration_since(last) < interval)
+        {
+            return;
+        }
+        let Some(config_path) = self
+            .config_reloader
+            .as_ref()
+            .map(|reloader| reloader.path().to_path_buf())
+        else {
+            return;
+        };
+        self.last_removal_look_inst = Some(now_inst);
+        self.take_up_removals(&config_path, now);
+        self.start_removals();
+        self.harvest_removals(now);
+    }
+
+    /// Reads the orders. One that never reached its commit, and whose
+    /// profile is in `vapor.json`, goes, and the profile keeps
+    /// everything.
+    fn take_up_removals(&mut self, config_path: &Path, now: SystemTime) {
+        let state_directory = self.composer.state_directory();
+        let orders = crate::profile_removal::orders(&state_directory);
+        self.removals.retain(|id, removal| {
+            removal.work.is_some() || orders.iter().any(|(order, _)| order.profile_id == *id)
+        });
+        for (order, stamp) in orders {
+            if let Some(removal) = self.removals.get_mut(&order.profile_id) {
+                if removal.failed_at.is_some_and(|failed| failed != stamp) {
+                    *removal = OpenRemoval::new(order);
+                }
+                continue;
+            }
+            let committed = vapor_shared::runtime_paths::try_with_config_lock(config_path, || {
+                self.committed_order(&state_directory, config_path, &order.profile_id)
+            });
+            // The command still writes, or the file says nothing now:
+            // the next look asks again.
+            let Ok(Some(Some(order))) = committed else {
+                continue;
+            };
+            let id = order.profile_id.clone();
+            logging::info(
+                "Removing a profile that left the configuration",
+                &[("profile_id", id.clone())],
+            );
+            self.removals.insert(id.clone(), OpenRemoval::new(order));
+            // The id can be back in the file before the daemon saw it
+            // leave. Its runtime still runs on the state of the old
+            // profile, so it ends, and the new profile waits.
+            if let Some(index) = self.slots.iter().position(|slot| slot.profile.id == id) {
+                let slot = self.slots.remove(index);
+                self.awaiting_retirement.push(slot.profile.clone());
+                self.retire_slot(slot, now, Retirement::Changed);
+                self.after_reshape();
+            }
+        }
+    }
+
+    /// The order for `profile_id`, when it stands and the daemon runs the
+    /// profiles that `vapor.json` names now: a removal that is carried
+    /// out before the daemon read the file could be over when a profile
+    /// with this id is composed from the list of before. The caller holds
+    /// the configuration lock.
+    fn committed_order(
+        &self,
+        state_directory: &Path,
+        config_path: &Path,
+        profile_id: &str,
+    ) -> Option<crate::profile_removal::RemovalOrder> {
+        let mut order = crate::profile_removal::read_order(state_directory, profile_id)?;
+        if !self.config_reloader.as_ref()?.read_version().is_current() {
+            return None;
+        }
+        if !order.stands(&vapor_shared::config::load_from(config_path))? {
+            let deleted = crate::profile_removal::delete_order(state_directory, profile_id);
+            logging::info(
+                "Dropped the order to remove a profile: the profile is in vapor.json",
+                &[
+                    ("profile_id", profile_id.to_string()),
+                    (
+                        "error",
+                        deleted.err().map(|e| e.to_string()).unwrap_or_default(),
+                    ),
+                ],
+            );
+            return None;
+        }
+        if !order.committed {
+            order.committed = true;
+            if let Err(error) = crate::profile_removal::write_order(state_directory, &order) {
+                logging::warning(
+                    "Could not note in its order that a profile left the configuration",
+                    &[
+                        ("profile_id", profile_id.to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+            }
+        }
+        Some(order)
+    }
+
+    /// Starts each removal whose profile nothing uses any more.
+    fn start_removals(&mut self) {
+        let mode = self.provider_call_mode();
+        let state_directory = self.composer.state_directory();
+        let ready: Vec<String> = self
+            .removals
+            .iter()
+            .filter(|(id, removal)| {
+                removal.work.is_none() && removal.failed_at.is_none() && !self.is_in_use(id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ready {
+            let Some(removal) = self.removals.get_mut(&id) else {
+                continue;
+            };
+            let order = removal.order.clone();
+            let state_directory = state_directory.clone();
+            let open_secrets = self.open_secrets.clone();
+            removal.work = Some(crate::provider_jobs::ProviderCall::start(
+                &mode,
+                "profile-removal",
+                move || crate::profile_removal::carry_out(&state_directory, &order, &*open_secrets),
+            ));
+        }
+    }
+
+    /// Whether something of this daemon can still read or write the
+    /// state, the sign-in, or the cloud folder of the profile: its
+    /// runtime, a runtime that ends, a call to its provider that outlives
+    /// one, or a purge that opens its database because it does not run.
+    fn is_in_use(&self, profile_id: &str) -> bool {
+        self.slots.iter().any(|slot| slot.profile.id == profile_id)
+            || self
+                .retiring
+                .iter()
+                .any(|(profile, handle)| profile.id == profile_id && !handle.is_finished())
+            || (self.other_trash_purge.is_some()
+                && self.other_trash_purge_of.iter().any(|id| id == profile_id))
+            || self.composer.provider_is_in_use(profile_id)
+    }
+
+    fn harvest_removals(&mut self, now: SystemTime) {
+        let state_directory = self.composer.state_directory();
+        let mut over = Vec::new();
+        for (id, removal) in &mut self.removals {
+            let Some(result) = removal.work.as_mut().and_then(|work| work.take()) else {
+                continue;
+            };
+            removal.work = None;
+            let failed = match result {
+                Ok(Ok(())) => {
+                    over.push(id.clone());
+                    continue;
+                }
+                Ok(Err(failed)) => failed,
+                Err(panic) => {
+                    crate::profile_removal::note_panic(&state_directory, &removal.order, &panic)
+                }
+            };
+            let stamp = crate::profile_removal::order_stamp(&state_directory, id);
+            match crate::profile_removal::read_order(&state_directory, id) {
+                Some(order) if failed.noted && order.waits_for.is_none() => {
+                    *removal = OpenRemoval::new(order);
+                }
+                _ => removal.failed_at = Some(stamp),
+            }
+        }
+        for id in over {
+            self.removals.remove(&id);
+            // A profile that gets this id later is another one.
+            self.paused_profiles.remove(&id);
+            self.timeline.push(
+                constants::timeline::KIND_PROFILE,
+                id,
+                "profile removed: its sync state and its sign-in are gone",
+                now,
+            );
+        }
     }
 
     /// Starts watching `path` for changes to the configuration the daemon
@@ -1905,17 +2158,22 @@ impl MultiProfileRuntime {
             .collect();
         // A slot that waits for its local folder can run an inert
         // runtime, whose provider purges nothing.
-        let cloud_folders: Vec<(PathBuf, PathBuf)> = self
+        let purged: Vec<&(String, PathBuf)> = self
             .cloud_folders
             .iter()
             .filter(|(id, _)| {
                 !ending.contains(id)
+                    && !self.removals.contains_key(id)
                     && !self.slots.iter().any(|slot| {
                         slot.profile.id == *id
                             && slot.failed.is_none()
                             && slot.missing_root.is_none()
                     })
             })
+            .collect();
+        self.other_trash_purge_of = purged.iter().map(|(id, _)| id.clone()).collect();
+        let cloud_folders: Vec<(PathBuf, PathBuf)> = purged
+            .iter()
             .map(|(id, cloud_folder)| (cloud_folder.clone(), self.composer.database_path(id)))
             .collect();
         let local = crate::trash::purge_other_profiles_job(
@@ -1944,6 +2202,7 @@ impl MultiProfileRuntime {
         self.retry_suspended_profiles(now);
         self.purge_other_trash_if_due(now);
         self.composer.forget_ended_polls();
+        self.carry_out_removals(now);
         self.look_again_at_held_neighbours(now);
         // A profile composed since the last tick is judged before it
         // ticks, from the folders that its last run recorded.
@@ -2153,7 +2412,11 @@ impl MultiProfileRuntime {
             // A profile that waits for the end of a runtime is composed
             // by a tick, and the thread that ends the runtime wakes the
             // loop a moment before it is over.
-            let wait = if report.any_pending_work || !self.awaiting_retirement.is_empty() {
+            let composes_soon = self
+                .awaiting_retirement
+                .iter()
+                .any(|profile| !self.removals.contains_key(&profile.id));
+            let wait = if report.any_pending_work || composes_soon {
                 self.tick_interval
             } else {
                 self.idle_tick_interval
@@ -2325,6 +2588,26 @@ impl MultiProfileRuntime {
         pause.is_some() || reconcile || !for_profile.is_empty()
     }
 
+    /// Whether the daemon could not end the removal of an earlier profile
+    /// with this id.
+    fn waits_for_a_removal_that_failed(&self, profile_id: &str) -> bool {
+        self.removals
+            .get(profile_id)
+            .is_some_and(|removal| removal.failed_at.is_some())
+    }
+
+    /// Why a profile of the configuration does not run and has no row in
+    /// the status: an entry that the daemon skips, or an id that a
+    /// removal still holds.
+    fn problems(&self) -> Vec<String> {
+        let held = self
+            .awaiting_retirement
+            .iter()
+            .filter(|profile| self.waits_for_a_removal_that_failed(&profile.id))
+            .map(|profile| crate::profile_removal::removal_open_message(&profile.id));
+        self.config_problems.iter().cloned().chain(held).collect()
+    }
+
     /// One status snapshot for the whole daemon: the most
     /// conservative run state wins, totals aggregate across profiles,
     /// and each profile contributes a status row plus a bounded slice
@@ -2347,15 +2630,20 @@ impl MultiProfileRuntime {
         let Some(worst) = worst else {
             // No profile: the daemon is up and syncs nothing. Either
             // nothing is set up yet, or the file has something to fix.
-            let (run_state, run_reason) = if let Some(first) = self.awaiting_retirement.first() {
+            let problems = self.problems();
+            let (run_state, run_reason) = if let Some(first) = self
+                .awaiting_retirement
+                .iter()
+                .find(|profile| !self.waits_for_a_removal_that_failed(&profile.id))
+            {
                 // The one profile ended to take its new settings, and
                 // it is composed again in a moment.
                 (
                     RunState::Starting,
                     format!("profile `{}` starts again with its new settings", first.id),
                 )
-            } else if !self.config_problems.is_empty() {
-                (RunState::Error, self.config_problems.join("; "))
+            } else if !problems.is_empty() {
+                (RunState::Error, problems.join("; "))
             } else if let Some(first) = self.disabled_profiles.first() {
                 // Set up, and switched off: `vapor init` has nothing
                 // to do here, and the way on is another command.
@@ -2534,9 +2822,10 @@ impl MultiProfileRuntime {
         // An entry that the daemon skips has no row. It counts as a
         // profile that cannot run does, and the reason names it also
         // next to such a profile. With no profile the reason has it.
-        if !self.config_problems.is_empty() && !snapshot.profiles.is_empty() {
+        let problems = self.problems();
+        if !problems.is_empty() && !snapshot.profiles.is_empty() {
             let error = RunState::Error.wire_name();
-            let mut reason = self.config_problems.join("; ");
+            let mut reason = problems.join("; ");
             if snapshot.run_state == error && !snapshot.run_reason.is_empty() {
                 reason = format!("{}; {reason}", snapshot.run_reason);
             }
@@ -2725,7 +3014,14 @@ struct SlotComposer {
     /// The polls of ended runtimes that are still out, by profile: the
     /// runtime composed next for the profile polls after them.
     earlier_polls: BTreeMap<String, Vec<crate::remote_sync::EarlierPoll>>,
+    /// The providers that this daemon made, by profile. A call that
+    /// outlives its runtime holds its provider, and can write a token
+    /// that it refreshed.
+    providers: Vec<(String, ProviderInUse)>,
 }
+
+/// Alive while something holds the provider.
+type ProviderInUse = std::sync::Weak<dyn Send + Sync>;
 
 /// Purges the trash of each cloud folder of `profiles`, each with the
 /// path of the state database of its profile, as the runtime of a disk
@@ -2789,6 +3085,28 @@ impl SlotComposer {
             polls.retain_mut(|poll| !poll.ended());
             !polls.is_empty()
         });
+    }
+
+    /// Keeps count of a provider that was made for `profile_id`.
+    fn note_provider(&mut self, profile_id: &str, provider: ProviderInUse) {
+        self.providers
+            .retain(|(_, provider)| provider.strong_count() > 0);
+        self.providers.push((profile_id.to_string(), provider));
+    }
+
+    /// Whether a runtime or a call still holds a provider of the
+    /// profile.
+    fn provider_is_in_use(&self, profile_id: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|(id, provider)| id == profile_id && provider.strong_count() > 0)
+    }
+
+    fn state_directory(&self) -> PathBuf {
+        match &self.state_root {
+            Some(root) => root.clone(),
+            None => vapor_shared::runtime_paths::state_directory(),
+        }
     }
 
     /// The directory that holds one trash per profile.
@@ -2976,6 +3294,9 @@ fn compose_slot(
         composer.clock.clone(),
         composer.shared_workgate.clone(),
     );
+    let provider: Arc<dyn Send + Sync> = app.provider_arc();
+    composer.note_provider(&profile.id, Arc::downgrade(&provider));
+    drop(provider);
     let mut runtime = match DaemonRuntime::build_with_app(
         profile.scope.clone(),
         composer.filter_options.clone(),
@@ -9794,20 +10115,42 @@ mod tests {
     }
 
     impl HeldProfile {
-        /// Ticks, 6 seconds later each time, until `done`.
+        /// Ticks, 6 seconds later each time, until `done`. After `ticks`
+        /// of them the clock stands still, and the ticks go on for 30
+        /// seconds of real time. Each call that a worker ends wakes the
+        /// next tick, so a number of ticks is over in less time than one
+        /// slow write of another worker takes.
         fn tick_until(&mut self, ticks: usize, done: impl Fn(&mut Self) -> bool) -> bool {
-            for _ in 0..ticks {
+            let end = Instant::now() + Duration::from_secs(30);
+            let mut ticked = 0;
+            while ticked < ticks || Instant::now() < end {
                 if done(self) {
                     return true;
                 }
-                self.clock.advance(Duration::from_secs(6));
-                self.clock.advance_system(Duration::from_secs(6));
-                self.multi.tick_all(self.clock.now_system());
-                self.multi
-                    .tick_waker
-                    .wait_timeout(Duration::from_millis(20));
+                if ticked < ticks {
+                    self.clock.advance(Duration::from_secs(6));
+                    self.clock.advance_system(Duration::from_secs(6));
+                }
+                self.tick_and_wait();
+                ticked += 1;
             }
             done(self)
+        }
+
+        /// `ticks` ticks, 6 seconds later each time.
+        fn tick_times(&mut self, ticks: usize) {
+            for _ in 0..ticks {
+                self.clock.advance(Duration::from_secs(6));
+                self.clock.advance_system(Duration::from_secs(6));
+                self.tick_and_wait();
+            }
+        }
+
+        fn tick_and_wait(&mut self) {
+            self.multi.tick_all(self.clock.now_system());
+            self.multi
+                .tick_waker
+                .wait_timeout(Duration::from_millis(20));
         }
 
         /// Waits with no tick until `done`, 30 seconds at most: a
@@ -10168,7 +10511,7 @@ mod tests {
             &held_profile_config(&fixture.local, &fixture.cloud, "push-only"),
             5,
         );
-        fixture.tick_until(5, |_| false);
+        fixture.tick_times(5);
         assert!(
             fixture.multi.runtime_for("only").is_none(),
             "no runtime of the profile starts while a worker of the earlier one acts"
@@ -10204,7 +10547,7 @@ mod tests {
         );
         let wait_of_the_stop = Instant::now() + Duration::from_millis(200);
         fixture.wait_until(|_| Instant::now() >= wait_of_the_stop);
-        fixture.tick_until(2, |_| false);
+        fixture.tick_times(2);
         assert!(
             fixture.multi.runtime_for("only").is_none(),
             "the deletion outlasted the wait of the stop, and still acts"
@@ -10265,6 +10608,472 @@ mod tests {
             "the profile is composed again"
         );
         assert_eq!(fixture.resumed(), [RECORD_OF_THE_DELETION]);
+    }
+
+    /// A daemon whose profiles can be removed: each is on disk folders
+    /// of its own unless the test says otherwise, with a sign-in in a
+    /// store of the test.
+    struct RemovalFixture {
+        temp: TempDir,
+        clock: Arc<ManualClock>,
+        config_path: PathBuf,
+        secrets: Arc<vapor_platform::InMemorySecretStore>,
+        /// Whether the store refuses, and how often it was opened.
+        store_refuses: Arc<std::sync::atomic::AtomicBool>,
+        store_opened: Arc<std::sync::atomic::AtomicUsize>,
+        control: Arc<RuntimeControl>,
+        multi: MultiProfileRuntime,
+        profiles: Vec<serde_json::Value>,
+        written: u64,
+    }
+
+    impl RemovalFixture {
+        /// Profiles of (id, local folder). The cloud folder of `work`
+        /// is `work-cloud`.
+        fn new(profiles: &[(&str, &str)]) -> Self {
+            let temp = TempDir::new().expect("temp dir");
+            let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+            let profiles: Vec<_> = profiles
+                .iter()
+                .map(|(id, local)| {
+                    let entry = serde_json::json!({
+                        "id": id,
+                        "localRoot": root.join(local),
+                        "cloudRoot": root.join(format!("{id}-cloud")),
+                    });
+                    std::fs::create_dir_all(root.join(local)).expect("local folder");
+                    std::fs::write(root.join(local).join("a.txt"), b"a").expect("file");
+                    entry
+                })
+                .collect();
+            let config_path = temp.path().join("vapor.json");
+            std::fs::write(
+                &config_path,
+                serde_json::json!({ "profiles": profiles }).to_string(),
+            )
+            .expect("config");
+            let secrets = Arc::new(vapor_platform::InMemorySecretStore::new());
+            for profile in &profiles {
+                sign_in(&secrets, profile["id"].as_str().expect("id"));
+            }
+            let clock = Arc::new(ManualClock::at_now());
+            let multi = daemon_from_config(&temp, &config_path, clock.clone());
+            let mut fixture = Self {
+                temp,
+                clock,
+                config_path,
+                secrets,
+                store_refuses: Arc::default(),
+                store_opened: Arc::default(),
+                control: Arc::new(RuntimeControl::new()),
+                multi,
+                profiles,
+                written: 0,
+            };
+            fixture.attach();
+            let synced: Vec<_> = fixture
+                .profiles
+                .iter()
+                .map(|profile| PathBuf::from(profile["cloudRoot"].as_str().expect("root")))
+                .collect();
+            assert!(
+                fixture.tick_until(|_| synced.iter().all(|cloud| cloud.join("a.txt").is_file())),
+                "the profiles sync"
+            );
+            fixture
+        }
+
+        fn attach(&mut self) {
+            let secrets = self.secrets.clone();
+            let (refuses, opened) = (self.store_refuses.clone(), self.store_opened.clone());
+            self.multi.open_secrets = Arc::new(move || {
+                use std::sync::atomic::Ordering;
+                opened.fetch_add(1, Ordering::Relaxed);
+                if refuses.load(Ordering::Relaxed) {
+                    return Err(vapor_platform::SecretStoreError::Unavailable(
+                        "the keychain is locked".to_string(),
+                    ));
+                }
+                Ok(secrets.clone() as Arc<dyn vapor_platform::SecretStore>)
+            });
+            self.multi.attach_control(self.control.clone());
+        }
+
+        /// Another start of the daemon on the same files.
+        fn restart(&mut self) {
+            self.multi = daemon_from_config(&self.temp, &self.config_path, self.clock.clone());
+            self.attach();
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            self.temp.path().join(relative)
+        }
+
+        fn tick(&mut self) {
+            use crate::clock::Clock as _;
+            self.clock.advance(Duration::from_secs(6));
+            self.clock.advance_system(Duration::from_secs(6));
+            self.multi.tick_all(self.clock.now_system());
+        }
+
+        fn tick_until(&mut self, done: impl Fn(&Self) -> bool) -> bool {
+            for _ in 0..60 {
+                if done(self) {
+                    return true;
+                }
+                self.tick();
+            }
+            done(self)
+        }
+
+        fn write_profiles(&mut self, profiles: &[serde_json::Value]) {
+            self.written += 5;
+            rewrite_config(
+                &self.config_path,
+                &serde_json::json!({ "profiles": profiles }).to_string(),
+                self.written,
+            );
+        }
+
+        /// What `vapor profiles remove` writes: the order, the file with
+        /// no profile `id`, and that the order is committed.
+        fn remove(&mut self, id: &str, provider: &str) {
+            self.order(id, provider, false);
+            self.profiles.retain(|profile| profile["id"] != id);
+            let left = self.profiles.clone();
+            self.write_profiles(&left);
+            self.order(id, provider, true);
+        }
+
+        fn order(&self, id: &str, provider: &str, committed: bool) {
+            crate::profile_removal::write_order(
+                &self.path("state"),
+                &crate::profile_removal::RemovalOrder {
+                    profile_id: id.to_string(),
+                    provider: Some(provider.to_string()),
+                    cloud_root: Some(self.path(&format!("{id}-cloud")).display().to_string()),
+                    committed,
+                    waits_for: None,
+                },
+            )
+            .expect("order");
+        }
+
+        fn status(&self) -> DaemonStatusSnapshot {
+            self.multi
+                .aggregate_status(crate::clock::Clock::now_system(&*self.clock))
+        }
+
+        fn ordered(&self, id: &str) -> Option<crate::profile_removal::RemovalOrder> {
+            crate::profile_removal::read_order(&self.path("state"), id)
+        }
+
+        fn has_state(&self, id: &str) -> bool {
+            self.path(&format!("state/profiles/{id}")).exists()
+        }
+
+        fn is_signed_in(&self, id: &str) -> bool {
+            use vapor_platform::SecretStore as _;
+            self.secrets
+                .get(&crate::profiles::secret_key(id, "gdrive", "token"))
+                .is_ok()
+        }
+
+        fn runs(&self, id: &str) -> bool {
+            self.multi
+                .slots
+                .iter()
+                .any(|slot| slot.profile.id == id && slot.failed.is_none())
+        }
+    }
+
+    fn sign_in(secrets: &vapor_platform::InMemorySecretStore, id: &str) {
+        use vapor_platform::SecretStore as _;
+        secrets
+            .set(&crate::profiles::secret_key(id, "gdrive", "token"), "t")
+            .expect("sign in");
+    }
+
+    #[test]
+    fn a_removal_takes_the_state_and_the_sign_in_of_its_profile_and_the_others_sync_on() {
+        // Two profiles on one local folder, and one on its own.
+        let mut fixture =
+            RemovalFixture::new(&[("work", "shared"), ("home", "shared"), ("apart", "apart")]);
+        fixture.remove("work", "filesystem");
+        assert!(
+            fixture.tick_until(|fixture| fixture.ordered("work").is_none()),
+            "the removal ends"
+        );
+        assert!(!fixture.has_state("work") && !fixture.is_signed_in("work"));
+        assert!(!fixture.runs("work"));
+        for file in ["shared/a.txt", "work-cloud/a.txt"] {
+            assert!(fixture.path(file).is_file(), "{file} stays");
+        }
+        for id in ["home", "apart"] {
+            assert!(fixture.has_state(id) && fixture.is_signed_in(id) && fixture.runs(id));
+        }
+        let entries = fixture.multi.timeline().snapshot(None);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.profile_id == "work"
+                    && entry.message.starts_with("profile removed")),
+            "{entries:?}"
+        );
+
+        std::fs::write(fixture.path("shared/b.txt"), b"b").expect("file");
+        std::fs::write(fixture.path("apart/b.txt"), b"b").expect("file");
+        fixture.control.request_reconcile();
+        assert!(
+            fixture.tick_until(|fixture| fixture.path("home-cloud/b.txt").is_file()
+                && fixture.path("apart-cloud/b.txt").is_file()),
+            "the other profiles sync on"
+        );
+        assert!(!fixture.path("work-cloud/b.txt").exists());
+    }
+
+    #[test]
+    fn a_removal_waits_for_the_last_call_to_the_provider_of_its_profile() {
+        let mut fixture = RemovalFixture::new(&[("work", "work"), ("home", "home")]);
+        // A call that outlives the runtime: a poll that still runs.
+        let call = fixture
+            .multi
+            .runtime_for("work")
+            .expect("runtime")
+            .app()
+            .provider_arc();
+        fixture.remove("work", "gdrive");
+        fixture.tick_until(|_| false);
+        assert!(!fixture.runs("work"));
+        assert!(
+            fixture.has_state("work") && fixture.is_signed_in("work"),
+            "nothing goes while the call runs"
+        );
+
+        // It ends with a token that it refreshed.
+        sign_in(&fixture.secrets, "work");
+        drop(call);
+        assert!(fixture.tick_until(|fixture| fixture.ordered("work").is_none()));
+        assert!(!fixture.has_state("work") && !fixture.is_signed_in("work"));
+        assert!(fixture.runs("home") && fixture.is_signed_in("home"));
+    }
+
+    #[test]
+    fn the_same_id_on_the_same_folders_after_a_removal_is_a_new_profile() {
+        let mut fixture = RemovalFixture::new(&[("only", "only")]);
+        fixture
+            .control
+            .request_for_profile("only", ControlRequest::Pause);
+        fixture.tick();
+        let entry = fixture.profiles.clone();
+        fixture.remove("only", "filesystem");
+        assert!(fixture.tick_until(|fixture| fixture.ordered("only").is_none()));
+        assert_eq!(
+            fixture.status().run_state,
+            RunState::Unconfigured.wire_name()
+        );
+
+        // The user changed both sides meanwhile. With no index row,
+        // neither change reads as a deletion on the other side.
+        std::fs::remove_file(fixture.path("only/a.txt")).expect("gone on this device");
+        std::fs::write(fixture.path("only/new.txt"), b"new").expect("new on this device");
+        fixture.write_profiles(&entry);
+        assert!(
+            fixture.tick_until(|fixture| fixture.path("only-cloud/new.txt").is_file()
+                && fixture.path("only/a.txt").is_file()),
+            "the new profile is not paused, and it deletes nothing"
+        );
+    }
+
+    #[test]
+    fn a_removal_that_the_secret_store_refuses_stays_open_until_it_is_asked_for_again() {
+        use std::sync::atomic::Ordering;
+        let mut fixture = RemovalFixture::new(&[("work", "work"), ("home", "home")]);
+        let entries = fixture.profiles.clone();
+        fixture.store_refuses.store(true, Ordering::Relaxed);
+        fixture.remove("work", "gdrive");
+        fixture.tick_until(|_| false);
+        let order = fixture.ordered("work").expect("still open");
+        let waits_for = order.waits_for.expect("the reason");
+        assert_eq!(
+            waits_for.code,
+            constants::profile::REMOVAL_WAITS_FOR_SIGN_IN
+        );
+        assert!(
+            waits_for.message.contains("the keychain is locked"),
+            "{}",
+            waits_for.message
+        );
+        assert_eq!(
+            fixture.store_opened.load(Ordering::Relaxed),
+            1,
+            "one try, not one for each tick"
+        );
+
+        // The profile comes back into the file by hand: it waits for
+        // the end of the removal, also after another start, and the
+        // status says so.
+        fixture.write_profiles(&entries);
+        for _ in 0..2 {
+            fixture.tick_until(|_| false);
+            assert!(!fixture.runs("work") && fixture.runs("home"));
+            assert!(fixture.ordered("work").is_some() && fixture.is_signed_in("work"));
+            let status = fixture.status();
+            assert_eq!(status.run_state, RunState::Error.wire_name());
+            assert!(
+                status.run_reason.contains("the removal of profile `work`"),
+                "{}",
+                status.run_reason
+            );
+            fixture.restart();
+        }
+
+        fixture.tick_until(|_| false);
+        fixture.store_refuses.store(false, Ordering::Relaxed);
+        fixture.order("work", "gdrive", true);
+        assert!(fixture.tick_until(|fixture| fixture.ordered("work").is_none()));
+        assert!(!fixture.is_signed_in("work") && fixture.is_signed_in("home"));
+        assert!(fixture.tick_until(|fixture| fixture.runs("work")));
+    }
+
+    #[test]
+    fn a_removal_that_is_asked_for_again_after_its_try_failed_gets_another_try() {
+        use std::sync::atomic::Ordering;
+        let mut fixture = RemovalFixture::new(&[("work", "work")]);
+        fixture.store_refuses.store(true, Ordering::Relaxed);
+        fixture.remove("work", "gdrive");
+        // The profile ended, and the daemon did not look at the order yet.
+        let state = fixture.path("state");
+        let order = std::fs::read(state.join("removals/work.json")).expect("order");
+        std::fs::remove_file(state.join("removals/work.json")).expect("no order");
+        assert!(fixture.tick_until(|fixture| !fixture.runs("work")));
+        std::fs::write(state.join("removals/work.json"), order).expect("order");
+
+        let now = crate::clock::Clock::now_system(&*fixture.clock);
+        let config_path = fixture.config_path.clone();
+        fixture.multi.take_up_removals(&config_path, now);
+        fixture.multi.start_removals();
+        assert!(fixture.ordered("work").expect("open").waits_for.is_some());
+        // The command writes between the end of the try and the tick
+        // that takes it.
+        fixture.store_refuses.store(false, Ordering::Relaxed);
+        fixture.order("work", "gdrive", true);
+        fixture.multi.harvest_removals(now);
+        assert!(fixture.tick_until(|fixture| fixture.ordered("work").is_none()));
+        assert!(!fixture.is_signed_in("work"));
+    }
+
+    #[test]
+    fn an_id_that_comes_back_before_its_removal_is_over_gets_nothing_of_the_old_profile() {
+        // The daemon runs and never saw the id leave the file, or it
+        // starts after both edits.
+        for starts_after in [false, true] {
+            let mut fixture = RemovalFixture::new(&[("only", "only")]);
+            let entry = fixture.profiles.clone();
+            // With the old index, this would be a deletion to carry to
+            // the cloud.
+            std::fs::remove_file(fixture.path("only/a.txt")).expect("gone on this device");
+            fixture.remove("only", "filesystem");
+            fixture.write_profiles(&entry);
+            if starts_after {
+                drop(std::mem::take(&mut fixture.multi.slots));
+                fixture.restart();
+                assert!(!fixture.runs("only"), "it waits for the removal");
+            }
+            assert!(
+                fixture.tick_until(|fixture| fixture.ordered("only").is_none()
+                    && fixture.path("only/a.txt").is_file()),
+                "starts after: {starts_after}"
+            );
+            assert!(fixture.runs("only") && fixture.path("only-cloud/a.txt").is_file());
+            assert!(!fixture.is_signed_in("only"));
+        }
+    }
+
+    #[test]
+    fn a_purge_that_waits_for_a_disk_holds_only_the_removals_of_the_profiles_it_reads() {
+        let mut fixture = RemovalFixture::new(&[("work", "work"), ("home", "home")]);
+        let (answer, disk) = std::sync::mpsc::channel::<()>();
+        fixture.multi.other_trash_purge = Some(crate::provider_jobs::ProviderCall::start(
+            &crate::provider_jobs::ProviderCallMode::Threaded { waker: None },
+            "trash-purge",
+            move || {
+                let _ = disk.recv();
+                (0, 0)
+            },
+        ));
+        fixture.multi.other_trash_purge_of = vec!["home".to_string()];
+        assert!(fixture.multi.is_in_use("home"));
+        fixture.remove("work", "filesystem");
+        assert!(fixture.tick_until(|fixture| fixture.ordered("work").is_none()));
+        drop(answer);
+    }
+
+    #[test]
+    fn an_order_that_never_reached_vapor_json_removes_nothing() {
+        let mut fixture = RemovalFixture::new(&[("work", "work")]);
+        fixture.order("work", "gdrive", false);
+        // A file that an editor emptied, or took away for a moment, says
+        // nothing about its profiles.
+        let held = std::fs::read(&fixture.config_path).expect("config");
+        std::fs::write(&fixture.config_path, b"").expect("emptied");
+        fixture.tick_until(|_| false);
+        assert!(fixture.ordered("work").is_some() && fixture.has_state("work"));
+        std::fs::remove_file(&fixture.config_path).expect("taken away");
+        fixture.tick_until(|_| false);
+        assert!(fixture.ordered("work").is_some() && fixture.has_state("work"));
+        std::fs::write(&fixture.config_path, held).expect("config");
+        // While the command holds the lock, it can still write the
+        // file: the order is not judged.
+        let config_path = fixture.config_path.clone();
+        vapor_shared::runtime_paths::with_config_lock::<_, std::io::Error>(&config_path, || {
+            fixture.tick_until(|_| false);
+            assert!(fixture.ordered("work").is_some());
+            Ok(())
+        })
+        .expect("lock");
+        assert!(fixture.tick_until(|fixture| fixture.ordered("work").is_none()));
+        fixture.tick_until(|_| false);
+        assert!(fixture.runs("work") && fixture.has_state("work") && fixture.is_signed_in("work"));
+    }
+
+    #[test]
+    fn a_removal_that_a_stop_cut_short_ends_at_the_next_start() {
+        use vapor_platform::SecretStore as _;
+        let token = crate::profiles::secret_key("work", "gdrive", "token");
+        type Step<'a> = (&'a str, &'a dyn Fn(&RemovalFixture));
+        let steps: [Step; 5] = [
+            ("the commit", &|fixture| {
+                fixture.order("work", "gdrive", false)
+            }),
+            ("the order", &|_| {}),
+            ("the database", &|fixture| {
+                std::fs::remove_file(fixture.path("state/profiles/work/vapor.sqlite"))
+                    .expect("database");
+            }),
+            ("the state", &|fixture| {
+                std::fs::remove_dir_all(fixture.path("state/profiles/work")).expect("state");
+            }),
+            ("the sign-in", &|fixture| {
+                std::fs::remove_dir_all(fixture.path("state/profiles/work")).expect("state");
+                fixture.secrets.delete(&token).expect("sign-in");
+            }),
+        ];
+        for (last_step, done) in steps {
+            let mut fixture = RemovalFixture::new(&[("work", "work"), ("home", "home")]);
+            fixture.remove("work", "gdrive");
+            drop(std::mem::take(&mut fixture.multi.slots));
+            done(&fixture);
+            fixture.restart();
+            assert!(
+                fixture.tick_until(|fixture| fixture.ordered("work").is_none()),
+                "a stop after {last_step}: the removal ends"
+            );
+            assert!(!fixture.has_state("work") && !fixture.is_signed_in("work"));
+            assert!(fixture.has_state("home") && fixture.is_signed_in("home"));
+            assert!(fixture.path("work/a.txt").is_file());
+            assert!(fixture.path("work-cloud/a.txt").is_file());
+        }
     }
 }
 
