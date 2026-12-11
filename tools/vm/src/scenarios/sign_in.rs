@@ -21,7 +21,7 @@ use crate::scenario::{
     APP_BUNDLE_ID, Ctx, DASHBOARD_STATUS, GuestKind, MAIN_WINDOW, MENU_QUIT, NOTICE_ACTION_FAILURE,
     NOTICE_SIGN_IN_BUTTON, PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::ui::{self, Node};
+use crate::ui::{self, Node, Ui};
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -35,7 +35,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V68",
             name: "sign-in-brings-the-app-back",
-            proves: "with the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed; the notice of that profile then goes once the daemon read the sign-in",
+            proves: "with the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed; the browser shows the page that says so, and the notice of that profile goes once the daemon read the sign-in",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_in_brings_the_app_back,
         },
@@ -327,7 +327,9 @@ fn sign_in_brings_the_app_back(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
         ctx.app().wait_gone(MAIN_WINDOW, None)?;
         go_back_to_the_browser(ctx)?;
-        accept_and_come_back(ctx, WORK.0, "window-closed")
+        accept_and_come_back(ctx, WORK.0, "window-closed")?;
+        go_back_to_the_browser(ctx)?;
+        ctx.shot("the-page-at-the-end")
     });
     let stopped = google(ctx, "stop");
     result.and(stopped)
@@ -344,11 +346,13 @@ fn google(ctx: &Ctx, step: &str) -> Result<(), Failure> {
         .map(drop)
 }
 
-/// The user accepts in the browser. The app comes to the front with its
-/// window, and the notice of `profile` goes.
+/// The user accepts in the browser. The browser shows the page of Vapor,
+/// the app comes to the front with its window, and the notice of
+/// `profile` goes.
 fn accept_and_come_back(ctx: &mut Ctx, profile: &str, shot: &str) -> Result<(), Failure> {
     google(ctx, "accept")?;
     wait_for_the_app_in_front(ctx)?;
+    Ui::new(ctx.guest, SAFARI).wait_for(AUTHORIZED_PAGE, None)?;
     ctx.shot(&format!("{shot}-the-app-is-back"))?;
     // Well inside one tick of the timer, the daemon has read the
     // sign-in and the app has read the daemon.
@@ -369,6 +373,8 @@ fn accept_and_come_back(ctx: &mut Ctx, profile: &str, shot: &str) -> Result<(), 
 }
 
 const SAFARI: &str = "com.apple.Safari";
+/// The text of the page that `vapor auth login` answers the browser with.
+const AUTHORIZED_PAGE: &str = "value=Vapor is authorized. You can close this tab.";
 
 fn wait_for_the_front(ctx: &Ctx, app: &str) -> Result<(), Failure> {
     let mut last = None;
