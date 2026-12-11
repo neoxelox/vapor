@@ -42,6 +42,10 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the app, the daemon, or a job gets to start or to stop.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A press of the pointer button after which macOS closes a menu at the
+/// release. It does so after about half a second.
+pub const LONG_PRESS: Duration = Duration::from_millis(900);
+
 /// The state of Vapor that a shared guest is put into before a
 /// scenario, so the scenarios that share it do not depend on order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,6 +155,10 @@ pub struct Ctx<'a> {
     pub record_video: bool,
     /// How many video files the scenario started.
     videos: u32,
+    /// How long each click on the app holds the button, for the
+    /// scenario of the slow click. `None` is the short click of the
+    /// driver.
+    pub click_hold: Option<Duration>,
     pub notes: Vec<String>,
 }
 
@@ -173,6 +181,7 @@ impl<'a> Ctx<'a> {
             step: 0,
             record_video: false,
             videos: 0,
+            click_hold: None,
             notes: Vec::new(),
         })
     }
@@ -188,7 +197,7 @@ impl<'a> Ctx<'a> {
 
     /// The driver, bound to the Vapor app.
     pub fn app(&self) -> Ui<'_> {
-        Ui::new(self.guest, APP_BUNDLE_ID)
+        Ui::new(self.guest, APP_BUNDLE_ID).holding(self.click_hold)
     }
 
     // -- Evidence ---------------------------------------------------
@@ -462,27 +471,49 @@ impl<'a> Ctx<'a> {
             .is_some_and(|node| node.is_on_screen()))
     }
 
-    /// Opens the menu of the menu bar item with a click, and waits for
-    /// its items.
+    /// Holds the pointer button on the menu bar item until its menu is
+    /// open, and waits until the release has closed it again. The button
+    /// is down for a long press at least, so a slow guest changes
+    /// nothing. [`Ctx::open_menu`] leaves the pointer out, so this is
+    /// the step that proves that the pointer opens the menu.
+    pub fn hold_menu_open(&self) -> Result<Node, Failure> {
+        let pressed = self.app().holding(Some(LONG_PRESS)).click_until(
+            MENU_BAR_ITEM,
+            None,
+            Some(&self.menu_item(MENU_OPEN)?),
+        )?;
+        wait_until(
+            ui::APPEAR_TIMEOUT,
+            &format!("the menu of Vapor to close after {}", pressed.press_text()),
+            || !self.menu_is_open().unwrap_or(true),
+        )?;
+        Ok(pressed)
+    }
+
+    /// Opens the menu of the menu bar item, and waits for its items.
     pub fn open_menu(&self) -> Result<(), Failure> {
         if self.menu_is_open()? {
             return Ok(());
         }
-        self.app().click(MENU_BAR_ITEM, None)?;
-        wait_until(ui::APPEAR_TIMEOUT, "the menu of Vapor to open", || {
-            self.menu_is_open().unwrap_or(false)
-        })
+        let pressed = self.app().open_menu(MENU_BAR_ITEM)?;
+        wait_until(
+            ui::APPEAR_TIMEOUT,
+            &format!("the menu of Vapor to open after {}", pressed.press_text()),
+            || self.menu_is_open().unwrap_or(false),
+        )
     }
 
-    /// Closes the menu with a second click on the menu bar item.
+    /// Closes the menu with a click on the menu bar item.
     pub fn close_menu(&self) -> Result<(), Failure> {
         if !self.menu_is_open()? {
             return Ok(());
         }
-        self.app().click(MENU_BAR_ITEM, None)?;
-        wait_until(ui::APPEAR_TIMEOUT, "the menu of Vapor to close", || {
-            !self.menu_is_open().unwrap_or(true)
-        })
+        let clicked = self.app().click(MENU_BAR_ITEM, None)?;
+        wait_until(
+            ui::APPEAR_TIMEOUT,
+            &format!("the menu of Vapor to close after {}", clicked.press_text()),
+            || !self.menu_is_open().unwrap_or(true),
+        )
     }
 
     /// Opens the menu and clicks the item that shows the text of `key`.

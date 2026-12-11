@@ -11,9 +11,10 @@ use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECOND
 
 use crate::scenario::{
     APP_MENU_SETTINGS, Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_STATUS, DIAGNOSTICS_VERSION,
-    GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_AUTO_LAUNCH, MENU_BAR_ITEM, MENU_OPEN, MENU_QUIT,
-    MENU_RESTART, MENU_SYNC_NOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
-    SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
+    GuestKind, LOCAL_ROOT, LONG_PRESS, MAIN_WINDOW, MENU_AUTO_LAUNCH, MENU_BAR_ITEM, MENU_OPEN,
+    MENU_QUIT, MENU_RESTART, MENU_SYNC_NOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH,
+    SETTINGS_USE_GITIGNORE, SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario,
+    Start,
 };
 use crate::ui::Node;
 
@@ -31,7 +32,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V10",
             name: "menu",
-            proves: "a click on the menu bar item opens a menu with a status line and every action, and a second click closes it",
+            proves: "a press of the pointer on the menu bar item opens a menu, which has a status line and every action, and a click on the item closes it",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: menu,
         },
@@ -63,6 +64,13 @@ pub fn scenarios() -> Vec<Scenario> {
             guest: GuestKind::Shared(Start::Unconfigured),
             run: provider_after_the_move,
         },
+        Scenario {
+            id: "V71",
+            name: "menu-on-a-slow-mac",
+            proves: "the steps of the harness reach the app also when every click is a press of 900 ms, as on a Mac that stands still in the middle of a click: the menu opens, its item acts, a control of the window acts, and the menu closes",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: menu_on_a_slow_mac,
+        },
     ]
 }
 
@@ -74,6 +82,8 @@ fn menu(ctx: &mut Ctx) -> Result<(), Failure> {
         "the daemon to answer `vapor status`",
         || ctx.status().is_some(),
     )?;
+    let pressed = ctx.hold_menu_open()?;
+    ctx.note(format!("the menu opened under {}", pressed.press_text()));
     ctx.open_menu()?;
     for key in [
         MENU_OPEN,
@@ -279,4 +289,22 @@ fn provider_after_the_move(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.note(format!("Diagnostics shows: {}", shown.text()));
     Ok(())
+}
+
+fn menu_on_a_slow_mac(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.click_hold = Some(LONG_PRESS);
+    let clicked = ctx.click_menu_item(MENU_OPEN)?;
+    ensure!(
+        clicked
+            .press_ms
+            .is_some_and(|length| u128::from(length) >= LONG_PRESS.as_millis()),
+        "the click on the menu item was not a slow one: {}",
+        clicked.press_text()
+    );
+    ctx.app().wait_for(MAIN_WINDOW, None)?;
+    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
+    ctx.app().wait_for(DIAGNOSTICS_VERSION, Some(MAIN_WINDOW))?;
+    ctx.open_menu()?;
+    ctx.shot("menu-after-slow-clicks")?;
+    ctx.close_menu()
 }

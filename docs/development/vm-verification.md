@@ -34,7 +34,8 @@ contributor holds nothing of a test.
 - **The driver**: `tools/vm/driver`, a small Swift tool that runs
   inside the guest only. It reads the controls of the app through the
   accessibility API of macOS and sends pointer clicks, the way a
-  user's hand does.
+  user's hand does. It opens a menu with the accessibility press; see
+  [How the harness clicks](#how-the-harness-clicks).
 - **A scenario** proves one behaviour. It acts through the driver and
   through the installed `vapor` CLI in the guest, and it keeps a
   screenshot of each step.
@@ -414,7 +415,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V02 `first-start` | fresh | The first start registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
 | V03 `start-at-login` | fresh | After a restart of the Mac the app, the daemon, and the supervisor run again, and no window opens. |
 | V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |
-| V10 `menu` | shared | A click on the menu bar item opens a menu with a status line and every action; a second click closes it. |
+| V10 `menu` | shared | A press of the pointer on the menu bar item opens a menu, which has a status line and every action; a click on the item closes it. |
 | V11 `main-window` | shared | Open Vapor shows the main window, a second Open Vapor focuses it, and closing it leaves the menu bar item and the daemon. |
 | V12 `settings` | shared | A setting changed in the Settings window reaches `vapor.json`. |
 | V13 `quit` | shared | Quit Vapor stops the daemon and ends the app, and nothing starts them again. |
@@ -439,6 +440,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V40 `keychain-sign-in` | shared | With the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names only the daemon and the CLI of the app. Another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again. Over an item that another program made, a sign-in fails with what to do in Keychain Access, never says that it signed in, and keeps the item. On a locked keychain a sign-in says how to unlock it before it reads a token or opens the browser, and removes nothing; a daemon that starts then waits with that reason, which the app shows under its status, asks for no sign-in, and reads the sign-in once the keychain is unlocked. |
 | V44 `failed-sign-in-says-why` | shared | A Sign In of the app that fails shows the reason of the CLI under its button and in the menu, and a sign-in that works takes the notice and the reason away. |
 | V41 `finder-puts-back-a-trashed-file` | shared | With `trash.useSystem` on (the default trash is Vapor's own folder), a file that a deletion in the cloud folder sends to the trash of macOS has Put Back in Finder, and the file that Put Back returns reaches the cloud folder again, with nothing else changed. |
+| V71 `menu-on-a-slow-mac` | shared | The steps of the harness reach the app also when every click is a press of 900 ms, as on a Mac that stands still in the middle of a click: the menu opens, its item acts, a control of the window acts, and the menu closes. |
 
 The app reads the daemon's state when it starts, after each action in
 the app, and on a 30-second timer. A scenario that changes the state
@@ -512,6 +514,42 @@ what it was asked, and a watch of 15 seconds for what must not happen,
 which is longer than the 10 seconds after which launchd starts a job
 that is kept alive again. Each line says how long its point took, and
 a point that failed because a wait ran out says so.
+
+### How the harness clicks
+
+A pointer click is two events, the press and the release of the
+button. The driver sends them 60 ms apart. A guest on a loaded Mac can
+stand still between the two, so a click can last longer. Measured on
+2026-12-11 in a manual guest:
+
+- macOS keeps a menu open after a press of up to 430 ms, and closes it
+  at the release after a press of 590 ms or more. Event times that the
+  driver sets itself change nothing.
+- On a Mac that compiled at the same time, one click of 60 ms lasted
+  306 ms, and the driver stood still for 1.2 seconds once, in 45
+  starts of the app.
+- The accessibility press opened the menu in 50 of 50 starts of the
+  app, 25 of them with 12 busy processes in the guest, and also while
+  the app was stopped for 4 seconds.
+- An item of the open menu, a row of the sidebar, and the click that
+  closes the menu act after a press of 900 ms: a control acts at the
+  release.
+
+So `ctx.open_menu()` uses the accessibility press, which has no length
+that a loaded Mac could stretch. `ctx.app().click()` is a pointer
+click, because it is what a user does, and for every other control its
+length does not matter. A scenario opens the menu with
+`ctx.open_menu()` or `ctx.click_menu_item()`, never with a click on the
+menu bar item.
+
+Two scenarios keep this true. `V10` proves that the pointer opens the
+menu: it holds the button down until the menu is on the screen, so the
+length of the press does not matter there either. `V71` makes every
+click last 900 ms.
+
+The message of a failure about the menu says how long the click was, or
+whether the app answered the accessibility press. An app does not
+answer the press that opens its menu.
 
 ### The pace of the daemon in a guest
 
