@@ -223,8 +223,9 @@ pub struct ReconcileWalker {
     /// runtime walks them again when it lands.
     dirs_waiting_for_rules: Vec<PathBuf>,
     /// Entries that this walk met and did not compare: a rename to the
-    /// cloud's spelling that waits for work under the name, and a move
-    /// that is still owed. Nothing under them was looked at.
+    /// cloud's spelling that waits for work under the name, a move that
+    /// is still owed, and a folder under a file here. Nothing under
+    /// them was looked at.
     entries_left_out: Vec<PathBuf>,
     /// The changes of spelling that wait for work under the entry in
     /// the folder that the walk compares now, each by the path under
@@ -271,8 +272,9 @@ pub struct ReconcileWalker {
     held_entries: BTreeMap<PathBuf, BTreeSet<String>>,
     /// The names that left both sides and whose index rows hold an id,
     /// with the time of the listing that found them gone. Those rows
-    /// pair a held entry; they are forgotten when the walk ends.
-    held_forgets: Vec<(PathBuf, SystemTime)>,
+    /// pair a held entry; they are forgotten when the walk ends. The
+    /// last value says that a file had the name of the folder.
+    held_forgets: Vec<(PathBuf, SystemTime, bool)>,
     /// The names of the rows of each held entry, until the step that
     /// holds the names that left both sides reaches them. Each has its
     /// place in the bound from the moment its entry is held.
@@ -1214,9 +1216,13 @@ impl ReconcileWalker {
         // folder row. A file whose first upload has no outcome yet has
         // only the record of that upload.
         let mut names = state_db.sync_index_names_in(directory)?;
-        names.extend(state_db.synced_folder_names_in(directory)?);
-        names.extend(state_db.upload_record_names_in(directory)?);
-        for name in names {
+        for folder in state_db.synced_folder_names_in(directory)? {
+            names.insert(folder, true);
+        }
+        for name in state_db.upload_record_names_in(directory)? {
+            names.entry(name).or_insert(false);
+        }
+        for (name, known_as_folder) in names {
             if self.outside_the_pass(directory, &name) {
                 continue;
             }
@@ -1228,7 +1234,22 @@ impl ReconcileWalker {
             // they are. They get no mark: this device sees its own
             // files under the name, so a file that is gone from here
             // was removed here.
-            if left_out.contains(&name) || listed.contains(&name) || pairs.contains_key(&name) {
+            if left_out.contains(&name) {
+                continue;
+            }
+            // A file has nothing under it. The rows under a name that
+            // is a file here, and no folder in the cloud, are those of
+            // a folder that left both sides, and no walk goes under the
+            // file to forget them.
+            let a_file_has_the_name = pairs.get(&name).is_some_and(|pair| {
+                pair.local.as_ref().is_some_and(|local| !local.is_dir)
+                    && pair
+                        .remote
+                        .as_ref()
+                        .is_none_or(|remote| remote.kind != RemoteEntryKind::Directory)
+            });
+            let a_folder_became_a_file = known_as_folder && a_file_has_the_name;
+            if !a_folder_became_a_file && (listed.contains(&name) || pairs.contains_key(&name)) {
                 continue;
             }
             // This device may have moved the entry while the cloud gave
@@ -1247,10 +1268,15 @@ impl ReconcileWalker {
                 .retain(|rows| !rows.starts_with(&path));
             let reserved = self.rows_of_held_entries.len() < held_before;
             if reserved || (self.can_hold(sync_mode, 1) && rows_hold_an_id(state_db, &path)?) {
-                self.held_forgets.push((path, listed_at));
+                self.held_forgets
+                    .push((path, listed_at, a_folder_became_a_file));
                 continue;
             }
-            removed += state_db.remove_sync_index_tree_written_before(&path, listed_at)?;
+            removed += state_db.remove_sync_index_tree_written_before(
+                &path,
+                listed_at,
+                a_folder_became_a_file,
+            )?;
         }
         if removed > 0 {
             crate::logging::info(
@@ -1461,17 +1487,26 @@ impl ReconcileWalker {
     ) -> Result<(), WalkError> {
         let mut move_hints = crate::executor::MoveHints::default();
         let mut removed = 0usize;
-        for (path, listed_at) in std::mem::take(&mut self.held_forgets) {
+        for (path, listed_at, a_file_had_the_name) in std::mem::take(&mut self.held_forgets) {
             // An entry that is at the name again took the rows with it,
             // or holds them: a move of this device or of the cloud that
             // ended while the walk went on keeps the time that the rows
-            // were written at.
-            if fs::symlink_metadata(&path).is_ok()
-                || crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)?
-            {
+            // were written at. A file holds its own row and none under
+            // it. The row of a file that left its name while the walk
+            // went on stays too: it is the evidence for that removal.
+            let a_file_has_the_name = match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => true,
+                Ok(_) => continue,
+                Err(_) => a_file_had_the_name,
+            };
+            if crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)? {
                 continue;
             }
-            removed += state_db.remove_sync_index_tree_written_before(&path, listed_at)?;
+            removed += state_db.remove_sync_index_tree_written_before(
+                &path,
+                listed_at,
+                a_file_has_the_name,
+            )?;
         }
         if removed > 0 {
             crate::logging::info(
@@ -1883,25 +1918,55 @@ impl ReconcileWalker {
                     });
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            // A non-NotFound read failure (EPERM/EACCES/EMFILE/EIO) is NOT a
-            // positively-observed empty directory. Falling through with an
-            // empty local view would classify every remote entry as
-            // local-only and strict-mirror-delete the cloud tree (or churn
-            // spurious downloads in two-way). Skip the directory entirely
-            // and let a later reconcile pass retry once the error clears.
-            Err(error) => {
-                crate::logging::warning(
-                    "Reconcile walk cannot read a local directory; deferring it",
-                    &[
-                        ("directory", directory.display().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
-                self.unreadable_dirs
-                    .push((directory.to_path_buf(), error.kind()));
-                return Ok(());
-            }
+            Err(error) => match failed_listing(
+                error.kind(),
+                || {
+                    let is_a_file = |path: &Path| {
+                        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+                    };
+                    // A root that is a file keeps its error: the status
+                    // says why nothing syncs. So does a link or a special
+                    // file at the name of the folder: no walk compares
+                    // that with the cloud folder.
+                    directory != self.scope_root
+                        && (is_a_file(directory)
+                            || crate::executor::a_file_above(&self.scope_root, directory)
+                                .is_some_and(|above| is_a_file(&above)))
+                },
+                || directory != self.scope_root && fs::symlink_metadata(directory).is_ok(),
+            ) {
+                FailedListing::Gone => {}
+                // The walk of the folder that holds the file compares
+                // the file with the cloud folder. Nothing under the
+                // file is read as removed before that.
+                FailedListing::UnderAFile => {
+                    crate::logging::info(
+                        "A folder of the walk is under a file here; the walk leaves it to the comparison of the file",
+                        &[("directory", directory.display().to_string())],
+                    );
+                    self.entries_left_out.push(directory.to_path_buf());
+                    return Ok(());
+                }
+                // A non-NotFound read failure (EPERM/EACCES/EMFILE/EIO) is
+                // NOT a positively-observed empty directory. Falling through
+                // with an empty local view would classify every remote entry
+                // as local-only and strict-mirror-delete the cloud tree (or
+                // churn spurious downloads in two-way). Skip the directory
+                // entirely and let a later reconcile pass retry once the
+                // error clears.
+                FailedListing::Unreadable => {
+                    crate::logging::warning(
+                        "Reconcile walk cannot read a local directory; deferring it",
+                        &[
+                            ("directory", directory.display().to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                    self.unreadable_dirs
+                        .push((directory.to_path_buf(), error.kind()));
+                    return Ok(());
+                }
+            },
         }
 
         // A remote name materialized under an alias pairs with its
@@ -1940,7 +2005,10 @@ impl ReconcileWalker {
         // step below, they would count as rows of a name that left
         // both sides, and go.
         if !on_another_volume.is_empty() || !left_out_as_read.is_empty() {
-            let mut indexed = state_db.sync_index_names_in(directory)?;
+            let mut indexed: BTreeSet<String> = state_db
+                .sync_index_names_in(directory)?
+                .into_keys()
+                .collect();
             indexed.extend(state_db.synced_folder_names_in(directory)?);
             for name in indexed {
                 if self.outside_the_pass(directory, &name) {
@@ -2547,6 +2615,43 @@ fn rows_hold_an_id(state_db: &DurableStateDb, path: &Path) -> Result<bool, State
             .sync_index_first_rows_under(path, 1)?
             .first()
             .is_some_and(|row| row.remote_id.is_some()))
+}
+
+/// What the walk does with a folder of this device whose listing
+/// failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedListing {
+    /// Nothing is at the path: the walk compares an empty folder.
+    Gone,
+    /// The path is a file here, or a file holds the name of a folder
+    /// above it: the path names no item.
+    UnderAFile,
+    /// The folder can hold what the walk did not read. It is walked
+    /// again later.
+    Unreadable,
+}
+
+/// The answer for a listing that failed with `kind`. `a_file_here`
+/// says whether the path is a file or under one. The kind alone cannot
+/// tell: Windows says "not found" for a path under a file, and Unix
+/// "not a directory". `an_entry_here` says whether something is at the
+/// path: a link that leads nowhere gives "not found" too.
+fn failed_listing(
+    kind: std::io::ErrorKind,
+    a_file_here: impl FnOnce() -> bool,
+    an_entry_here: impl FnOnce() -> bool,
+) -> FailedListing {
+    let nothing_here = matches!(
+        kind,
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    );
+    if nothing_here && a_file_here() {
+        FailedListing::UnderAFile
+    } else if kind == std::io::ErrorKind::NotFound && !an_entry_here() {
+        FailedListing::Gone
+    } else {
+        FailedListing::Unreadable
+    }
 }
 
 /// Sets aside a name that the walk cannot judge now: the provider
@@ -3859,6 +3964,191 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failed_listing_is_under_a_file_only_when_a_file_is_at_or_above_the_folder() {
+        use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+        // Windows says "not found" under a file, Unix "not a directory".
+        for kind in [NotFound, NotADirectory] {
+            assert_eq!(
+                failed_listing(kind, || true, || true),
+                FailedListing::UnderAFile,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            failed_listing(NotFound, || false, || false),
+            FailedListing::Gone
+        );
+        assert_eq!(
+            failed_listing(NotFound, || false, || true),
+            FailedListing::Unreadable,
+            "a link that leads nowhere"
+        );
+        assert_eq!(
+            failed_listing(NotADirectory, || false, || true),
+            FailedListing::Unreadable
+        );
+        assert_eq!(
+            failed_listing(PermissionDenied, || true, || true),
+            FailedListing::Unreadable
+        );
+    }
+
+    #[test]
+    fn the_walk_forgets_the_rows_under_a_file_that_has_the_name_of_a_folder() {
+        // What the cloud has under the name that is a file here.
+        for (cloud, forgotten) in [("a file", true), ("nothing", true), ("a folder", false)] {
+            let mut fixture = Fixture::new();
+            let below = seed_synced_on_both_sides(&mut fixture, "Top/f0/a.txt", b"a");
+            let file = fixture.local_root.join("Top");
+            std::fs::remove_dir_all(&file).expect("the folder goes");
+            match cloud {
+                "a file" => {
+                    std::fs::remove_dir_all(fixture.cloud_root.join("Top")).expect("cloud");
+                    seed_synced_on_both_sides(&mut fixture, "Top", b"a file now");
+                }
+                "nothing" => {
+                    std::fs::remove_dir_all(fixture.cloud_root.join("Top")).expect("cloud");
+                    std::fs::write(&file, b"a file now").expect("a file in its place");
+                }
+                _ => std::fs::write(&file, b"a file now").expect("a file in its place"),
+            }
+
+            fixture.run_walk(SyncMode::TwoWay);
+
+            let row = |path: &Path| fixture.state_db.sync_index(path).expect("read");
+            assert_eq!(row(&below).is_none(), forgotten, "{cloud}");
+            assert_eq!(row(&file).is_some(), cloud == "a file", "{cloud}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_name_of_a_cloud_folder_is_walked_again_later() {
+        // No walk compares a link with the cloud folder, so the folder
+        // is not left to one. A link can lead to a file, or nowhere.
+        for (target, kind) in [
+            ("file.txt", std::io::ErrorKind::NotADirectory),
+            ("nowhere", std::io::ErrorKind::NotFound),
+        ] {
+            let mut fixture = Fixture::new();
+            std::fs::write(fixture.local_root.join("file.txt"), b"x").expect("a file");
+            std::fs::create_dir(fixture.cloud_root.join("Top")).expect("cloud folder");
+            std::fs::write(fixture.cloud_root.join("Top/c.txt"), b"ccc").expect("cloud file");
+            let link = fixture.local_root.join("Top");
+            std::os::unix::fs::symlink(fixture.local_root.join(target), &link).expect("link");
+
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+            for _ in 0..64 {
+                if walker
+                    .process(
+                        fixture.provider.clone(),
+                        &ProviderCallMode::Inline,
+                        SyncMode::TwoWay,
+                        &mut fixture.state_db,
+                        8,
+                        ts(0),
+                        &|| true,
+                    )
+                    .expect("walk step")
+                {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                walker.take_unreadable_dirs(),
+                vec![(link, kind)],
+                "{target}"
+            );
+            assert_eq!(
+                walker.take_entries_left_out(),
+                Vec::<PathBuf>::new(),
+                "{target}"
+            );
+            let downloads = fixture
+                .queued_kinds()
+                .into_iter()
+                .filter(|(path, _)| path.ends_with("c.txt"))
+                .count();
+            assert_eq!(downloads, 0, "{target}: nothing comes down through a link");
+        }
+    }
+
+    #[test]
+    fn a_file_removed_before_the_walk_ends_keeps_the_row_that_vouches_for_its_removal() {
+        // The walk found the file `Top` in the place of a synced folder,
+        // and held the rows under the name until its end. The user
+        // removes the file before that.
+        for a_file_had_the_name in [true, false] {
+            let mut fixture = Fixture::new();
+            let below = seed_synced_on_both_sides(&mut fixture, "Top/c.txt", b"ccc");
+            let file = fixture.local_root.join("Top");
+            std::fs::remove_dir_all(&file).expect("the folder goes");
+            std::fs::remove_dir_all(fixture.cloud_root.join("Top")).expect("cloud");
+            seed_synced_on_both_sides(&mut fixture, "Top", b"a file now");
+            std::fs::remove_file(&file).expect("the user removes the file");
+
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+            let listed_at = ts(0) + std::time::Duration::from_secs(3_600);
+            walker.held_forgets = vec![(file.clone(), listed_at, a_file_had_the_name)];
+            walker
+                .forget_what_the_walk_held(&mut fixture.state_db)
+                .expect("the end of the walk");
+
+            let has_row = |path: &Path| fixture.state_db.sync_index(path).expect("read").is_some();
+            assert!(!has_row(&below), "{a_file_had_the_name}");
+            assert_eq!(has_row(&file), a_file_had_the_name);
+        }
+    }
+
+    #[test]
+    fn a_walk_of_folders_under_a_file_here_reads_nothing_as_removed_and_waits_for_nothing() {
+        let mut fixture = Fixture::new();
+        seed_synced_on_both_sides(&mut fixture, "Box/Dir/next.txt", b"next to it");
+        seed_synced_on_both_sides(&mut fixture, "Box/Dir/Top/c.txt", b"ccc");
+        let file = fixture.local_root.join("Box");
+        std::fs::remove_dir_all(&file).expect("the folder goes");
+        std::fs::write(&file, b"a file now").expect("a file in its place");
+
+        // The file itself, and folders one and two levels under it.
+        for folder in [file.clone(), file.join("Dir"), file.join("Dir/Top")] {
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &folder, None);
+            for _ in 0..64 {
+                if walker
+                    .process(
+                        fixture.provider.clone(),
+                        &ProviderCallMode::Inline,
+                        SyncMode::TwoWay,
+                        &mut fixture.state_db,
+                        8,
+                        ts(0),
+                        &|| true,
+                    )
+                    .expect("walk step")
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                walker.take_unreadable_dirs(),
+                Vec::new(),
+                "{}: no later walk",
+                folder.display()
+            );
+            assert_eq!(
+                walker.take_entries_left_out(),
+                vec![folder.clone()],
+                "not compared"
+            );
+            assert!(
+                fixture.queued_kinds().is_empty(),
+                "{}: nothing under the file is removed or sent",
+                folder.display()
+            );
+        }
+    }
+
     /// The cloud folder of a fixture, where the listing of each folder
     /// that a test names fails with the error that it gives.
     struct FailingListings {
@@ -5079,7 +5369,7 @@ mod tests {
         // Names that the walk holds from folders that it compared
         // before: two places are left.
         walker.held_forgets = (0..vapor_shared::constants::engine::RECONCILE_HELD_NAMES - 2)
-            .map(|index| (root.join(format!("gone{index:04}")), ts(0)))
+            .map(|index| (root.join(format!("gone{index:04}")), ts(0), false))
             .collect();
         for _ in 0..64 {
             if walker
@@ -5137,7 +5427,7 @@ mod tests {
         // Names that the walk holds from folders that it compared
         // before: two places are left, for the cloud entry and its rows.
         walker.held_forgets = (0..vapor_shared::constants::engine::RECONCILE_HELD_NAMES - 2)
-            .map(|index| (root.join(format!("gone{index:04}")), ts(0)))
+            .map(|index| (root.join(format!("gone{index:04}")), ts(0), false))
             .collect();
         for _ in 0..64 {
             if walker
@@ -5155,6 +5445,46 @@ mod tests {
                 break;
             }
         }
+
+        assert_eq!(
+            fixture.state_db.name_carries().expect("read"),
+            vec![crate::state_db::NameCarry {
+                new: root.join("Albums/Pics"),
+                rows_at: root.join("Archive/Photos"),
+                cloud_at: root.join("Pictures"),
+            }],
+            "the second look pairs the cloud folder with the folder of this device"
+        );
+    }
+
+    #[test]
+    fn the_rows_of_a_held_entry_stay_when_a_file_took_the_name_of_the_folder_above_them() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        let earlier = ts(0) - std::time::Duration::from_secs(60);
+        seed_synced(&mut fixture, "Archive/Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Archive/Photos"), "id-photos", earlier)
+            .expect("folder row");
+        // This device moved the folder out of `Archive` into a new one,
+        // and put a file in the place of `Archive`. The cloud moved the
+        // folder to the root under another name, and removed `Archive`.
+        std::fs::create_dir(root.join("Albums")).expect("folder");
+        std::fs::rename(root.join("Archive/Photos"), root.join("Albums/Pics")).expect("moved here");
+        std::fs::remove_dir(root.join("Archive")).expect("removed here");
+        std::fs::write(root.join("Archive"), b"a file now").expect("a file in its place");
+
+        walk_listing(
+            &mut fixture,
+            vec![remote_entry_with_id(
+                "Pictures",
+                RemoteEntryKind::Directory,
+                0,
+                "id-photos",
+            )],
+            SyncMode::TwoWay,
+        );
 
         assert_eq!(
             fixture.state_db.name_carries().expect("read"),

@@ -161,10 +161,12 @@ pub fn stored_spelling(path: &Path) -> StoredSpelling {
 
 /// Whether a link on the way takes `path` out of `root`. Links are no
 /// part of a sync: with a link at `root/a`, the path `root/a/x` names
-/// an item of another folder. The nearest folder above the path that
-/// exists decides, as a folder that is missing is no link. A link that
-/// leads nowhere takes the path out too. A root that cannot be read is
-/// an error.
+/// an item of another folder. The nearest entry above the path that
+/// exists decides, with every link on the way to it followed. A folder
+/// that is missing is passed, and so is a name under an entry that is
+/// no folder: a path under a file names no item. A link that leads
+/// nowhere takes the path out too. A root that cannot be read is an
+/// error.
 pub fn leaves_through_a_link(root: &Path, path: &Path) -> io::Result<bool> {
     let root = canonicalize(root)?;
     for folder in path.ancestors().skip(1) {
@@ -176,7 +178,11 @@ pub fn leaves_through_a_link(root: &Path, path: &Path) -> io::Result<bool> {
                     Err(error) => Err(error),
                 };
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
             Err(error) => return Err(error),
         }
     }
@@ -246,5 +252,104 @@ mod tests {
             !canonical.to_string_lossy().starts_with(r"\\?\"),
             "{canonical:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    enum Answer {
+        Stays,
+        Leaves,
+        Error,
+    }
+
+    fn answer(root: &Path, names: &[&str]) -> Answer {
+        let path = names
+            .iter()
+            .fold(root.to_path_buf(), |path, name| path.join(name));
+        match leaves_through_a_link(root, &path) {
+            Ok(false) => Answer::Stays,
+            Ok(true) => Answer::Leaves,
+            Err(_) => Answer::Error,
+        }
+    }
+
+    #[test]
+    fn the_nearest_entry_on_the_way_decides_whether_a_path_leaves_the_root() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let base = canonicalize(temp.path()).expect("canonical temp dir");
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        fs::create_dir_all(root.join("d")).expect("root");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(root.join("Top"), b"a file").expect("file");
+        fs::write(root.join("d").join("Top"), b"a file").expect("file");
+
+        let rows: Vec<(&[&str], Answer)> = vec![
+            // Missing folders only.
+            (&["a", "b", "x"], Answer::Stays),
+            // A file in the root, one, two, and three levels above.
+            (&["Top", "x"], Answer::Stays),
+            (&["Top", "f0", "x"], Answer::Stays),
+            (&["Top", "g", "h", "x"], Answer::Stays),
+            (&["d", "Top", "f0", "x"], Answer::Stays),
+            // A path that names a folder outside the root.
+            (&["..", "outside", "x"], Answer::Leaves),
+        ];
+        for (names, expected) in rows {
+            assert_eq!(answer(&root, names), expected, "{names:?}");
+        }
+        // A root that cannot be read.
+        assert_eq!(answer(&base.join("no-root"), &["x"]), Answer::Error);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::write(root.join("inside.txt"), b"").expect("file");
+            fs::write(outside.join("file.txt"), b"").expect("file");
+            fs::create_dir(outside.join("dir")).expect("folder");
+            fs::write(outside.join("dir").join("Top"), b"").expect("file");
+            symlink(root.join("inside.txt"), root.join("in-file")).expect("link");
+            symlink(outside.join("file.txt"), root.join("out-file")).expect("link");
+            symlink(outside.join("dir"), root.join("out-dir")).expect("link");
+            symlink(base.join("nowhere"), root.join("dangling")).expect("link");
+            symlink(root.join("loop-b"), root.join("loop-a")).expect("link");
+            symlink(root.join("loop-a"), root.join("loop-b")).expect("link");
+
+            let rows: Vec<(&[&str], Answer)> = vec![
+                // A link to a file in the root, one and two levels above.
+                (&["in-file", "x"], Answer::Stays),
+                (&["in-file", "f0", "x"], Answer::Stays),
+                // A link to a file outside, one and two levels above.
+                (&["out-file", "x"], Answer::Leaves),
+                (&["out-file", "f0", "x"], Answer::Leaves),
+                // A file reached through a link to a folder outside.
+                (&["out-dir", "Top", "f0", "x"], Answer::Leaves),
+                // A link to a folder outside.
+                (&["out-dir", "x"], Answer::Leaves),
+                (&["out-dir", "new", "x"], Answer::Leaves),
+                // A link that leads nowhere.
+                (&["dangling", "x"], Answer::Leaves),
+                (&["dangling", "f0", "x"], Answer::Leaves),
+                // A loop of links.
+                (&["loop-a", "x"], Answer::Error),
+                (&["loop-a", "f0", "x"], Answer::Error),
+            ];
+            for (names, expected) in rows {
+                assert_eq!(answer(&root, names), expected, "{names:?}");
+            }
+
+            // A folder that cannot be read, where the system enforces
+            // that for this process.
+            let locked = root.join("locked");
+            fs::create_dir(&locked).expect("folder");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+            if fs::read_dir(&locked).is_err() {
+                assert_eq!(answer(&root, &["locked", "a", "x"]), Answer::Error);
+            }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+        }
     }
 }
