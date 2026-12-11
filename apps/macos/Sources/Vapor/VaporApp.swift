@@ -7,6 +7,7 @@ import VaporShell
 struct VaporApp: App {
   private static let mainWindowID = AccessibilityID.mainWindow
 
+  @Environment(\.openWindow) private var openWindow
   @StateObject private var viewModel: AppShellViewModel
   private let logger = StructuredLogger(component: "app-lifecycle")
   private let menuBarIcons: MenuBarIconSet?
@@ -25,9 +26,16 @@ struct VaporApp: App {
     viewModel.configureAppRuntimeControllerIfNeeded(MacAppRuntimeController())
     viewModel.prepareMenubarOnlyStartupSurface()
     viewModel.bootstrapDaemonLifecycleIfNeeded()
+    // Each way to end the app posts this: the menu, the Dock, Command-Q.
+    NotificationCenter.default.addObserver(
+      forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+    ) { _ in
+      MainActor.assumeIsolated { viewModel.endSignIns() }
+    }
   }
 
   var body: some Scene {
+    let _ = connectMainWindow()
     Window(viewModel.localized("app_title"), id: Self.mainWindowID) {
       ContentView(viewModel: viewModel)
         .onDisappear {
@@ -48,9 +56,8 @@ struct VaporApp: App {
     MenuBarExtra {
       MenuBarContentView(
         viewModel: viewModel,
-        mainWindowID: Self.mainWindowID,
         openVaporAction: {
-          viewModel.handleOpenFromMenuBar()
+          viewModel.openMainWindow()
         },
         quitVaporAction: {
           Task { @MainActor in await viewModel.handleQuitFromMenuBar() }
@@ -63,5 +70,11 @@ struct VaporApp: App {
         needsUserAction: viewModel.state.needsUserAction
       )
     }
+  }
+
+  /// Gives the view model the one way to the window. SwiftUI hands
+  /// `openWindow` out only while it makes the scenes.
+  private func connectMainWindow() {
+    viewModel.presentMainWindow = { openWindow(id: Self.mainWindowID) }
   }
 }

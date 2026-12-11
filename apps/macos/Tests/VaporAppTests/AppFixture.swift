@@ -49,7 +49,8 @@ final class AppFixture {
   func settle() async {
     for queue in [viewModel.signInQueue, viewModel.lifecycleQueue, viewModel.healthMonitor.queue] {
       await withCheckedContinuation { continuation in
-        queue.async { DispatchQueue.main.async { continuation.resume() } }
+        // The sign-ins run side by side, and the barrier waits for all.
+        queue.async(flags: .barrier) { DispatchQueue.main.async { continuation.resume() } }
       }
     }
   }

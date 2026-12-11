@@ -59,10 +59,14 @@
   menubar status/control.
 - Reopening from menubar focuses the existing main window when present, or
   restores it when closed.
+- A browser sign-in that the user started from the app and that ends well
+  does the same, so the app is in front of the browser again.
 - Quitting from menubar performs full shutdown semantics (stop daemon,
   then terminate app process). The daemon installs SIGTERM/SIGINT handlers
   via `core/platform/process::macos` so `launchctl kill TERM` (or Ctrl-C
   in dev) exits its tick loop cleanly at the next tick boundary.
+- The end of the app ends the browser sign-ins that still wait for the
+  user.
 - Crash-loop protection is owned by `core/lifecycle::CrashLoopGuard`
   (not `launchd`, and not Swift: the app only relays outcomes). Crash counters, backoff, and pause
   persist in `<vapor_dir>/state/lifecycle.json`, so they survive
@@ -123,7 +127,12 @@ when a read shows that what failed has happened after all:
 | Start Vapor at login, Disable auto-launch and stop now | the setting changed |
 | Acknowledge and resume | the pause is over |
 | Sync now | a scan runs |
-| Sign In | no profile waits for a sign-in |
+| Sign In | that profile no longer waits for a sign-in |
+
+Each profile has its own Sign In, and more than one can fail. So that
+message shows at the button of its profile, and another action leaves
+it: only a new sign-in of that profile, or the read in the table, ends
+it.
 
 A setting that could not be written keeps its message until the next
 action, because no read of the daemon speaks of it.

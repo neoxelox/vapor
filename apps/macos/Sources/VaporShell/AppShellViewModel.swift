@@ -8,6 +8,8 @@ public final class AppShellViewModel: ObservableObject {
   /// actions has an extension in a file of its own, which is why the
   /// parts below are not private.
   @Published public internal(set) var state: AppShellState = .initial
+  /// The profile that the main window was last asked to show.
+  @Published public internal(set) var selectedProfileID: SyncProfile.ID?
   var daemonLifecycleManager: DaemonLifecycleManager
   let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
@@ -16,11 +18,17 @@ public final class AppShellViewModel: ObservableObject {
   var localization: VaporLocalizedCatalog
   let logger = StructuredLogger(component: "app-shell")
   let lifecycleQueue = DispatchQueue(label: "sh.arn.vapor.lifecycle", qos: .utility)
-  /// The browser sign-in waits on the user for minutes, so it gets its
-  /// own queue instead of holding the lifecycle queue.
-  let signInQueue = DispatchQueue(label: "sh.arn.vapor.sign-in", qos: .userInitiated)
+  /// A browser sign-in waits on the user for minutes, so it holds
+  /// neither the lifecycle queue nor the sign-in of another profile.
+  let signInQueue = DispatchQueue(
+    label: "sh.arn.vapor.sign-in", qos: .userInitiated, attributes: .concurrent)
+  /// What ends the sign-in that waits, by the id of its profile.
+  var signInCancellations: [String: VaporCLICancellation] = [:]
   var runtimeController: (any AppRuntimeControlling)?
   var lifecycleCoordinator: AppLifecycleCoordinator?
+  /// Puts the main window on the screen. The app sets it, because only
+  /// SwiftUI opens the window of a scene.
+  public var presentMainWindow: () -> Void = {}
   var hasScheduledBootstrap = false
   /// Whether a daemon answered the last read.
   var daemonAnswers = false

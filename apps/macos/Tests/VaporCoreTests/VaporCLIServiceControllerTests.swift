@@ -137,6 +137,35 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
 }
 
 @Test
+func profilesDecodeInTheirOrderWithTheOnesThatDoNotRun() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "profiles": [
+          {"id": "work", "name": "Work", "provider": "gdrive", "localRoot": "/Users/alice/Work",
+           "cloudRoot": "Work", "syncMode": "two-way", "enabled": true},
+          {"id": "photos", "name": "Photos", "provider": "filesystem", "syncMode": "pull-only",
+           "enabled": false, "problem": "its local folder is not set"}
+        ]
+      }
+      """
+  )
+  let controller = VaporCLIServiceController(runner: runner)
+
+  #expect(
+    try controller.profiles() == [
+      SyncProfile(
+        id: "work", name: "Work", providerKind: "gdrive", localRoot: "/Users/alice/Work",
+        cloudRoot: "Work"),
+      SyncProfile(id: "photos", name: "Photos", providerKind: "filesystem", isEnabled: false),
+    ])
+  #expect(runner.invocations == [["profiles", "list", "--json"]])
+
+  runner.standardOutput = #"{"profiles":[]}"#
+  #expect(try controller.profiles().isEmpty)
+}
+
+@Test
 func acknowledgeValidatesTheAcknowledgedResult() throws {
   let runner = ScriptedCLIRunner(standardOutput: #"{"result":"acknowledged"}"#)
   let controller = VaporCLIServiceController(runner: runner)
@@ -206,7 +235,9 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
     )
   }
 
-  func run(arguments: [String], timeoutSeconds: Int) throws -> VaporCLIResult {
+  func run(
+    arguments: [String], timeoutSeconds: Int, cancellation _: VaporCLICancellation
+  ) throws -> VaporCLIResult {
     let result = try run(arguments: arguments)
     timeouts[timeouts.count - 1] = timeoutSeconds
     return result
@@ -328,15 +359,34 @@ func daemonStatusListsTheProfilesWaitingOnASignIn() throws {
         "failed": 0,
         "profiles": [
           {"id": "docs", "provider": "filesystem", "run": {"state": "running"}},
-          {"id": "default", "provider": "gdrive", "run": {"state": "error"}, "signInRequired": true}
+          {"id": "home", "name": "Photos", "provider": "gdrive", "run": {"state": "error"}, "signInRequired": true},
+          {"id": "work", "name": "", "provider": "gdrive", "run": {"state": "error"}, "signInRequired": true}
         ]
       }
       """)
   let controller = VaporCLIServiceController(runner: runner)
 
-  let snapshot = try controller.daemonStatus()
+  #expect(
+    try controller.daemonStatus().signInRequired == [
+      SignInRequest(providerKind: "gdrive", profileId: "home", profileName: "Photos"),
+      SignInRequest(providerKind: "gdrive", profileId: "work", profileName: "work"),
+    ])
 
-  #expect(snapshot.signInRequired == [SignInRequest(providerKind: "gdrive", profileId: "default")])
+  // The only profile needs no name: there is nothing to tell apart.
+  runner.standardOutput = """
+    {
+      "provider": "gdrive",
+      "run": {"state": "error"},
+      "throttle": {"state": "light"},
+      "profiles": [
+        {"id": "default", "name": "Photos", "provider": "gdrive", "signInRequired": true}
+      ]
+    }
+    """
+  #expect(
+    try controller.daemonStatus().signInRequired == [
+      SignInRequest(providerKind: "gdrive", profileId: "default")
+    ])
 }
 
 @Test
@@ -378,12 +428,12 @@ func daemonStatusDecodesWhatDoesNotSyncAndWhy() throws {
 }
 
 @Test
-func signInRunsTheBrowserLoginWithTheLongerBound() throws {
+func signInLeavesTheEndOfTheWaitToTheCLI() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: "Signed profile work in to gdrive.")
   let controller = VaporCLIServiceController(runner: runner)
 
-  try controller.signIn(profile: "work")
+  try controller.signIn(profile: "work", cancellation: VaporCLICancellation())
 
   #expect(runner.invocations == [["auth", "login", "--profile", "work", "--browser"]])
   let bound = try #require(runner.timeouts.first ?? nil)
@@ -392,6 +442,42 @@ func signInRunsTheBrowserLoginWithTheLongerBound() throws {
   runner.exitCode = 1
   runner.standardError = "vapor: authorization was denied by the user: access_denied"
   #expect(throws: VaporCLIServiceError.self) {
-    try controller.signIn(profile: "work")
+    try controller.signIn(profile: "work", cancellation: VaporCLICancellation())
+  }
+}
+
+@Test
+func aCancelledCommandEndsAndLeavesNoProcess() async throws {
+  let folder = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-cli-tests-\(UUID().uuidString)", isDirectory: true)
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: folder) }
+  // Says its process id on the FIFO that the test reads, then waits
+  // without end, as a sign-in does for its browser.
+  let fifo = folder.appendingPathComponent("pid")
+  #expect(mkfifo(fifo.path, 0o600) == 0)
+  let cli = folder.appendingPathComponent("vapor")
+  try Data("#!/bin/sh\necho $$ > \"$1\"\nexec sleep 600\n".utf8).write(to: cli)
+  try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+  let cancellation = VaporCLICancellation()
+
+  let run = Task.detached {
+    try ProcessVaporCLIRunner(cliExecutableURL: cli)
+      .run(arguments: [fifo.path], timeoutSeconds: 600, cancellation: cancellation)
+  }
+  let said = try await Task.detached { try FileHandle(forReadingFrom: fifo).readToEnd() }.value
+  let pid = try #require(
+    pid_t(String(decoding: said ?? Data(), as: UTF8.self).trimmingCharacters(in: .newlines)))
+  #expect(kill(pid, 0) == 0)
+
+  cancellation.cancel()
+  await #expect(throws: CancellationError.self) { try await run.value }
+  #expect(kill(pid, 0) == -1)
+  #expect(errno == ESRCH)
+
+  // One that was cancelled before it started does not wait either.
+  #expect(throws: CancellationError.self) {
+    try ProcessVaporCLIRunner(cliExecutableURL: URL(fileURLWithPath: "/bin/sleep"))
+      .run(arguments: ["600"], timeoutSeconds: 600, cancellation: cancellation)
   }
 }

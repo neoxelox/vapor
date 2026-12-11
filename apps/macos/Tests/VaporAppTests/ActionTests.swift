@@ -27,23 +27,53 @@ func theFirstAnswerOfTheDaemonReplacesChecking() async throws {
 
 @MainActor
 @Test
+func theStartOfTheAppOpensNoWindowAndDoesNotComeToTheFront() async throws {
+  let app = try AppFixture()
+  let runtime = RecordingRuntime()
+  var windowsShown = 0
+  app.viewModel.presentMainWindow = { windowsShown += 1 }
+  app.viewModel.configureAppRuntimeControllerIfNeeded(runtime)
+
+  // A daemon that asks for a sign-in gives no reason to either.
+  app.controller.statuses = [
+    .sample(signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])
+  ]
+  app.viewModel.prepareMenubarOnlyStartupSurface()
+  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
+  await app.settle()
+
+  // A Dock icon that shows is what brings the app to the front.
+  #expect(runtime.dockVisible == [false])
+  #expect(windowsShown == 0)
+}
+
+@MainActor
+private final class RecordingRuntime: AppRuntimeControlling {
+  var dockVisible: [Bool] = []
+
+  func setDockVisible(_ isVisible: Bool) {
+    dockVisible.append(isVisible)
+  }
+
+  func terminateApplication() {}
+}
+
+@MainActor
+@Test
 func theDaemonIsReadAfterEveryAction() async throws {
   let actions: [(operation: String, start: @MainActor (AppShellViewModel) -> Void)] = [
     ("reconcile", { $0.syncNow() }),
     ("restart", { $0.restartDaemon() }),
     ("uninstall(keep-running)", { $0.toggleAutoLaunch() }),
     ("uninstall(stop-now)", { $0.disableAutoLaunchAndStopNow() }),
-    ("sign-in(default)", { $0.signIn() }),
   ]
   for action in actions {
     for failure in [nil, RecordingServiceController.Failure()] {
       let app = try AppFixture()
-      let held = DaemonStatusSnapshot.sample(
-        signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])
-      app.controller.statuses = [held]
       app.viewModel.apply(
         DaemonReading(
-          service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: held))
+          service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+          status: .sample()))
       app.controller.failures[action.operation] = failure
 
       action.start(app.viewModel)
@@ -112,43 +142,6 @@ func aRefusedToggleGoesBackAndSaysWhy() async throws {
 
   // The reason goes when the user does something else.
   app.viewModel.restartDaemon()
-  #expect(app.viewModel.state.actionFailure == nil)
-}
-
-@MainActor
-@Test
-func aFailedSignInKeepsTheNoticeAndSaysWhyUntilTheProfileIsSignedIn() async throws {
-  let app = try AppFixture()
-  let held = DaemonStatusSnapshot.sample(
-    runState: "error", provider: "gdrive",
-    signInRequired: [
-      SignInRequest(providerKind: "gdrive", profileId: "home"),
-      SignInRequest(providerKind: "gdrive", profileId: "work"),
-    ])
-  app.controller.statuses = [held]
-  app.controller.failures["sign-in(home)"] = VaporCLIServiceError.commandFailed(
-    arguments: [], exitCode: 1, standardError: "vapor: access_denied\n")
-  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
-  await app.settle()
-  app.controller.operations = []
-
-  app.viewModel.signIn()
-  #expect(app.viewModel.state.signInInProgress)
-  await app.settle()
-
-  #expect(
-    app.controller.operations.prefix(2) == ["sign-in(home)", "sign-in(work)"],
-    "one profile that fails does not keep the next from its turn")
-  #expect(!app.viewModel.state.signInInProgress)
-  #expect(app.viewModel.state.signInRequired.count == 2)
-  #expect(
-    app.viewModel.state.actionFailure == ActionFailure(action: .signIn, reason: "access_denied"))
-
-  // A sign-in from a terminal ends the notice, and its reason with it.
-  app.viewModel.apply(
-    DaemonReading(
-      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
-      status: .sample(provider: "gdrive")))
   #expect(app.viewModel.state.actionFailure == nil)
 }
 

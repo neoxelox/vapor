@@ -56,10 +56,14 @@ public struct ServiceStatusSnapshot: Equatable, Sendable {
 public struct SignInRequest: Equatable, Hashable, Codable, Sendable {
   public var providerKind: String
   public var profileId: String
+  /// The name of the profile, `nil` when it is the only one: with more
+  /// than one, the user has to know which account to choose.
+  public var profileName: String?
 
-  public init(providerKind: String, profileId: String) {
+  public init(providerKind: String, profileId: String, profileName: String? = nil) {
     self.providerKind = providerKind
     self.profileId = profileId
+    self.profileName = profileName
   }
 }
 
@@ -182,6 +186,9 @@ public protocol LaunchAgentControlling {
   /// Live daemon status over IPC (`vapor status --json`). Throws when
   /// the daemon is not running.
   func daemonStatus() throws -> DaemonStatusSnapshot
+  /// The profiles that `vapor.json` names, also the disabled ones and
+  /// also with no daemon (`vapor profiles list --json`).
+  func profiles() throws -> [SyncProfile]
   /// The user's on-demand sync (`vapor reconcile --json`): a scan of
   /// both roots that does not wait for an idle moment, plus a short
   /// boost that releases deferred work. Throws when the daemon is not
@@ -190,9 +197,9 @@ public protocol LaunchAgentControlling {
   /// Signs the profile in to its provider again (`vapor auth login
   /// --profile <profile> --browser`; the profile's provider decides the
   /// flow): the CLI opens the consent page and blocks until the browser
-  /// answers or its deadline passes. The running daemon notices the new
-  /// sign-in on its own.
-  func signIn(profile: String) throws
+  /// answers, its deadline passes, or `cancellation` ends it. The
+  /// running daemon notices the new sign-in on its own.
+  func signIn(profile: String, cancellation: VaporCLICancellation) throws
 }
 
 /// Outcome of a login-item registration attempt, surfaced so the UI
@@ -259,9 +266,11 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
     throw NotRunning()
   }
 
+  public func profiles() throws -> [SyncProfile] { [] }
+
   public func reconcile() throws {}
 
-  public func signIn(profile _: String) throws {}
+  public func signIn(profile _: String, cancellation _: VaporCLICancellation) throws {}
 }
 
 /// Thin coordinator over the `LaunchAgentControlling` seam. Owns
@@ -381,6 +390,11 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     try launchAgentController.daemonStatus()
   }
 
+  /// The profiles of the install. Read-only, like the status.
+  public func profiles() throws -> [SyncProfile] {
+    try launchAgentController.profiles()
+  }
+
   /// Stop and start the daemon; the way a restart-required
   /// configuration change is applied.
   @discardableResult
@@ -404,9 +418,9 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// Signs a profile in to its provider again. Stays off the lifecycle
   /// queue: the browser consent can take minutes, and supervision must
   /// keep ticking while the user is in the browser.
-  public func signIn(profile: String) throws {
+  public func signIn(profile: String, cancellation: VaporCLICancellation) throws {
     logger.info("Starting a browser sign-in", metadata: ["profile": profile])
-    try launchAgentController.signIn(profile: profile)
+    try launchAgentController.signIn(profile: profile, cancellation: cancellation)
     logger.info("Sign-in stored", metadata: ["profile": profile])
   }
 

@@ -6,12 +6,12 @@ struct MacAppRuntimeController: AppRuntimeControlling {
   func setDockVisible(_ isVisible: Bool) {
     let application = NSApp ?? NSApplication.shared
     let targetPolicy: NSApplication.ActivationPolicy = isVisible ? .regular : .accessory
-    guard application.activationPolicy() != targetPolicy else {
-      return
+    if application.activationPolicy() != targetPolicy {
+      application.setActivationPolicy(targetPolicy)
     }
 
-    application.setActivationPolicy(targetPolicy)
-
+    // Also with the Dock icon there already: the window can be open
+    // behind another app.
     if isVisible {
       application.activate(ignoringOtherApps: true)
     }
