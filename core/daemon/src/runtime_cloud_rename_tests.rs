@@ -84,6 +84,12 @@ struct CloudBook {
     /// An upload or a move that the cloud made passes this gate before
     /// it answers: a test that holds the gate holds the answer.
     landed: Arc<CallGate>,
+    /// A download passes this gate before the cloud looks for its
+    /// object.
+    download_begins: Arc<CallGate>,
+    /// A download passes this gate when its staged file holds the whole
+    /// file, before the daemon applies it.
+    downloaded: Arc<CallGate>,
     /// The hashes of cloud files that a daemon asked for: one for each
     /// file that it compares by content.
     hashes: usize,
@@ -424,17 +430,15 @@ struct IdSession {
     inner: Box<dyn TransferSession>,
     cloud: IdCloud,
     path: String,
-    /// The gate of a landed upload; none for a download.
-    landed: Option<Arc<CallGate>>,
+    /// The gate that the transfer passes when it lands.
+    landed: Arc<CallGate>,
 }
 
 impl TransferSession for IdSession {
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
         Ok(match self.inner.step(max_bytes)? {
             TransferStep::Completed(mut outcome) => {
-                if let Some(landed) = &self.landed {
-                    landed.pass();
-                }
+                self.landed.pass();
                 let mut book = self.cloud.book();
                 if !book.without_ids {
                     outcome.remote_id = Some(book.id_of(&self.path));
@@ -576,7 +580,7 @@ impl Provider for IdProvider {
             inner,
             cloud: self.cloud.clone(),
             path,
-            landed: Some(landed),
+            landed,
         }))
     }
     fn begin_download(
@@ -584,13 +588,19 @@ impl Provider for IdProvider {
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let path = request.remote_path.as_str().to_string();
+        let begins = self.cloud.book().download_begins.clone();
+        begins.pass();
         let inner = self.inner.begin_download(request)?;
-        self.cloud.book().downloads += 1;
+        let landed = {
+            let mut book = self.cloud.book();
+            book.downloads += 1;
+            book.downloaded.clone()
+        };
         Ok(Box::new(IdSession {
             inner,
             cloud: self.cloud.clone(),
             path,
-            landed: None,
+            landed,
         }))
     }
     fn delete(
@@ -735,6 +745,8 @@ struct Device {
     cloud: IdCloud,
     sync_mode: SyncMode,
     now_ms: u64,
+    /// What the host says of itself in each tick.
+    host: ThrottleInputs,
     running: Option<Running>,
 }
 
@@ -768,6 +780,7 @@ impl Device {
             },
             sync_mode,
             now_ms: 0,
+            host: ThrottleInputs::default(),
             running: None,
         }
     }
@@ -802,7 +815,12 @@ impl Device {
     fn start(&mut self) {
         let state_db = DurableStateDb::open(self.temp.path().join("state/vapor.sqlite"))
             .expect("open durable state db");
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        // The time of the test: work that a stop left leased is due again
+        // from the moment of the start.
+        let clock = Arc::new(crate::clock::ManualClock::new(
+            std::time::Instant::now(),
+            timestamp_ms(self.now_ms),
+        ));
         let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> =
             Arc::new(vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host());
         let (inner, _feed) = FilesystemProvider::with_manual_feed(&self.cloud.root, caps)
@@ -909,12 +927,12 @@ impl Device {
     fn tick(&mut self, advance_ms: u64) -> RuntimeTickReport {
         self.deliver_local_tree_changes();
         self.now_ms += advance_ms;
-        let now = timestamp_ms(self.now_ms);
+        let (now, host) = (timestamp_ms(self.now_ms), self.host);
         let running = self.running();
         running.clock.advance(Duration::from_millis(advance_ms));
         let report = running
             .runtime
-            .tick_with_inputs(now, ThrottleInputs::default())
+            .tick_with_inputs(now, host)
             .expect("runtime tick");
         running.suppressed_echoes += report.suppressed_local_echoes;
         self.deliver_local_tree_changes();
@@ -3574,7 +3592,7 @@ fn a_download_that_waits_under_the_old_name_follows_the_folder() {
 }
 
 #[test]
-fn a_file_that_the_cloud_put_back_under_the_old_name_leaves_the_rename_to_the_files() {
+fn a_file_that_the_cloud_adds_while_this_device_renames_the_folder_lands_in_the_new_name() {
     let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
     device.start();
     device.converge();
@@ -3582,25 +3600,15 @@ fn a_file_that_the_cloud_put_back_under_the_old_name_leaves_the_rename_to_the_fi
 
     // Another device adds a file to the folder in the moment that this
     // device renames it. Its download is planned before the rename is
-    // seen, and makes the folder on this device again, with the file.
+    // seen. It waits for the folder: a download now would make the
+    // folder again under its old name.
     device.cloud.create("Photos/c.jpg", b"a third photo");
     std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
     device.converge();
 
-    // A folder that is on this device under its old name was not
-    // renamed as a whole: it is not moved. What left it goes on its
-    // own, the file as one move and the folder in it as one move, and
-    // the new file stays where the cloud put it.
-    let (uploads, downloads, _, moves) = traffic_since(&device, &before);
-    assert_eq!((uploads, downloads), (0, 1));
-    let mut moves = moves;
-    moves.sort();
     assert_eq!(
-        moves,
-        vec![
-            ("Photos/2026".to_string(), "Pics/2026".to_string()),
-            ("Photos/a.jpg".to_string(), "Pics/a.jpg".to_string()),
-        ]
+        traffic_since(&device, &before),
+        (0, 1, 0, one_move("Photos", "Pics"))
     );
     let files = assert_both_sides_agree(&device);
     assert_eq!(
@@ -3608,14 +3616,14 @@ fn a_file_that_the_cloud_put_back_under_the_old_name_leaves_the_rename_to_the_fi
             .iter()
             .map(|(file, _)| file.as_str())
             .collect::<Vec<_>>(),
-        vec![
-            "Photos/c.jpg",
-            "Pics/2026/b.jpg",
-            "Pics/a.jpg",
-            "report.txt"
-        ]
+        vec!["Pics/2026/b.jpg", "Pics/a.jpg", "Pics/c.jpg", "report.txt"]
+    );
+    assert!(
+        !device.local("Photos").exists(),
+        "the old name is not made again"
     );
     assert_eq!(device.runtime().conflict_count(), 0);
+    assert!(device.trash_is_empty());
 }
 
 /// [`PHOTOS`] with two photos more: a second look at the files of
@@ -4616,6 +4624,551 @@ fn work_under_a_folder_whose_capitals_the_feed_leaves_to_a_walk_waits_from_the_r
     for file in &files {
         assert!(device.has_row(file), "{file}");
     }
+}
+
+#[test]
+fn a_folder_renamed_while_a_file_in_it_downloads_moves_as_one_and_the_file_lands_in_it() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("docs/a.txt", b"page a"), ("docs/b.txt", b"page b")],
+    );
+    device.start();
+    device.converge();
+    let waker = Arc::new(TickWaker::default());
+    device
+        .running()
+        .runtime
+        .enable_transfer_workers(Some(waker.clone()));
+    let downloaded = OpenAtTheEnd(device.cloud.book().downloaded.clone());
+    downloaded.hold();
+    let before = device.cloud.traffic();
+
+    // Another device puts a file into the folder. Its download holds
+    // the whole file in its staged file when the user renames the
+    // folder, and the staged file goes along with the folder.
+    let payload: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+    device.cloud.create("docs/big.bin", &payload);
+    tick_with_workers_until(&mut device, &waker, |_| downloaded.passes() > 0);
+    std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
+    for _ in 0..5 {
+        device.tick(1_000);
+    }
+    downloaded.release();
+
+    let mut quiet_ticks = 0;
+    tick_with_workers_until(&mut device, &waker, |device| {
+        let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
+            && device.runtime().staged_executor.active_stages().is_empty();
+        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
+        quiet_ticks >= 3
+    });
+    let files = vec!["papers/a.txt", "papers/b.txt", "papers/big.bin"];
+    assert_eq!(files_under(&device.cloud.root), files);
+    assert_eq!(files_under(&device.watch_root), files);
+    assert!(
+        !device.local("docs").exists(),
+        "the old name is not made again"
+    );
+    assert_eq!(
+        std::fs::read(device.local("papers/big.bin")).expect("the file"),
+        payload
+    );
+    assert_eq!(
+        staged_files_in(&device.local("papers")),
+        Vec::<String>::new(),
+        "the move removes the staged file that the folder took along"
+    );
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 2, 0, one_move("docs", "papers"))
+    );
+    assert!(device.trash_is_empty());
+    for file in &files {
+        assert!(device.has_row(file), "{file}");
+    }
+}
+
+/// The names in `folder` that a download gives its staged file.
+fn staged_files_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .expect("folder")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with(constants::provider::TEMP_FILE_PREFIX))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_download_whose_staged_file_left_with_its_folder_waits_for_the_move_and_leaves_no_copy() {
+    a_staged_file_that_left_with_its_folder(false);
+}
+
+#[test]
+fn a_staged_file_that_left_with_its_folder_goes_with_the_move_after_a_restart_too() {
+    a_staged_file_that_left_with_its_folder(true);
+}
+
+/// `restarted`: the daemon starts again between the download that lost
+/// its staged file and the move of the folder.
+fn a_staged_file_that_left_with_its_folder(restarted: bool) {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("docs/a.txt", b"page a"), ("docs/b.txt", b"page b")],
+    );
+    device.start();
+    device.converge();
+    let waker = Arc::new(TickWaker::default());
+    device
+        .running()
+        .runtime
+        .enable_transfer_workers(Some(waker.clone()));
+    let downloaded = OpenAtTheEnd(device.cloud.book().downloaded.clone());
+    downloaded.hold();
+    let before = device.cloud.traffic();
+
+    // Another device puts a file into the folder. Its staged file holds
+    // the whole file when the user renames the folder, and the watcher
+    // reports the rename late. Next to the staged file is a file of the
+    // user whose name starts as the staged file's does.
+    let payload: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+    device.cloud.create("docs/big.bin", &payload);
+    tick_with_workers_until(&mut device, &waker, |_| downloaded.passes() > 0);
+    // The staged file changed the folder, and the watcher may have seen
+    // it. That report passes before the rename, or it would tell of the
+    // rename too.
+    for _ in 0..5 {
+        device.tick(1_000);
+    }
+    let seen = device.running().watched.clone();
+    std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
+    let staged = staged_files_in(&device.local("papers"));
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    let mine = format!("{}-mine", staged[0]);
+    std::fs::write(device.local("papers").join(&mine), b"the user's").expect("user file");
+    device.running().watched = local_tree_state(&device.watch_root);
+    downloaded.release();
+
+    // The apply finds no staged file. The try after it is planned
+    // before the move is owed: it waits, and makes no folder `docs`.
+    let download = device.local("docs/big.bin");
+    tick_with_workers_until(&mut device, &waker, |device| {
+        device
+            .runtime()
+            .state_db()
+            .list_queue_intents(100)
+            .expect("queue")
+            .iter()
+            .any(|intent| {
+                intent.path == download
+                    && intent.last_error.as_deref()
+                        == Some(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON)
+            })
+    });
+    assert!(
+        !device.local("docs").exists(),
+        "the old name is not made again"
+    );
+
+    // The watcher reports the rename, or the scan of a new start finds
+    // it: the folder goes as one move, and the staged file that it took
+    // along goes with the move.
+    if restarted {
+        device.stop();
+        device.start();
+        device
+            .running()
+            .runtime
+            .enable_transfer_workers(Some(waker.clone()));
+    } else {
+        device.running().watched = seen;
+    }
+    let mut quiet_ticks = 0;
+    tick_with_workers_until(&mut device, &waker, |device| {
+        let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
+            && device.runtime().staged_executor.active_stages().is_empty();
+        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
+        quiet_ticks >= 3
+    });
+    let files = vec!["papers/a.txt", "papers/b.txt", "papers/big.bin"];
+    assert_eq!(files_under(&device.cloud.root), files);
+    assert_eq!(files_under(&device.watch_root), files);
+    assert!(
+        !device.local("docs").exists(),
+        "the old name is not made again"
+    );
+    assert_eq!(
+        std::fs::read(device.local("papers/big.bin")).expect("the file"),
+        payload
+    );
+    assert_eq!(staged_files_in(&device.local("papers")), vec![mine]);
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 2, 0, one_move("docs", "papers"))
+    );
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn downloads_that_wait_for_a_place_when_their_folder_is_renamed_do_not_make_it_again() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("docs/a.txt", b"page a"), ("docs/b.txt", b"page b")],
+    );
+    device.start();
+    device.converge();
+    let waker = Arc::new(TickWaker::default());
+    device
+        .running()
+        .runtime
+        .enable_transfer_workers(Some(waker.clone()));
+    let downloaded = OpenAtTheEnd(device.cloud.book().downloaded.clone());
+    downloaded.hold();
+    let before = device.cloud.traffic();
+
+    // Another device puts three large files into the folder. The user
+    // works at this device, so one file transfers at a time. The user
+    // renames the folder during the first transfer, and the others are
+    // planned and wait for their place.
+    device.host.user_active = true;
+    for _ in 0..30 {
+        device.tick(1_000);
+    }
+    let payload: Vec<u8> = (0..300_000u32).map(|index| (index % 251) as u8).collect();
+    let large: Vec<String> = (1..=3).map(|index| format!("large-{index}.bin")).collect();
+    for name in &large {
+        device.cloud.create(&format!("docs/{name}"), &payload);
+    }
+    tick_with_workers_until(&mut device, &waker, |device| {
+        downloaded.passes() > 0
+            && device.runtime().staged_executor.active_stages().iter().any(
+                |(_, _, _, stage, ..)| {
+                    *stage == crate::executor::ExecutionStage::WaitingForDownload
+                },
+            )
+    });
+    std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
+    downloaded.release();
+
+    let mut quiet_ticks = 0;
+    tick_with_workers_until(&mut device, &waker, |device| {
+        assert!(
+            !device.local("docs").exists(),
+            "the old name is not made again"
+        );
+        let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
+            && device.runtime().staged_executor.active_stages().is_empty();
+        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
+        quiet_ticks >= 3
+    });
+    let mut files = vec!["papers/a.txt".to_string(), "papers/b.txt".to_string()];
+    files.extend(large.iter().map(|name| format!("papers/{name}")));
+    assert_eq!(files_under(&device.cloud.root), files);
+    assert_eq!(files_under(&device.watch_root), files);
+    assert_eq!(
+        staged_files_in(&device.local("papers")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        traffic_since(&device, &before).3,
+        one_move("docs", "papers")
+    );
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn a_folder_removed_here_while_files_come_into_it_goes_by_the_index_with_no_long_wait() {
+    for user_active in [false, true] {
+        a_folder_removed_while_files_come_into_it(user_active);
+    }
+}
+
+fn a_folder_removed_while_files_come_into_it(user_active: bool) {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    device.host.user_active = user_active;
+    device.converge();
+
+    // The user removes `Top` here. Another device put two files in it
+    // and changed another one: the three downloads wait, because the
+    // folder can have another name here.
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    device.cloud.create("Top/new.txt", b"added elsewhere");
+    device
+        .cloud
+        .create("Top/f1/new.txt", b"added elsewhere, below");
+    device.cloud.create("Top/f0/a.txt", b"changed elsewhere");
+    let downloads =
+        ["Top/f0/a.txt", "Top/f1/new.txt", "Top/new.txt"].map(|name| device.local(name));
+    device.running().watched = local_tree_state(&device.watch_root);
+    let waiting = |device: &Device| {
+        let queue = device
+            .runtime()
+            .state_db()
+            .list_queue_intents(100)
+            .expect("queue");
+        downloads.iter().all(|download| {
+            queue.iter().any(|intent| {
+                intent.path == *download
+                    && intent.last_error.as_deref()
+                        == Some(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON)
+            })
+        })
+    };
+    for _ in 0..30 {
+        if waiting(&device) {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert!(waiting(&device), "the downloads wait for their folder");
+    // After two minutes of wait, each looks again every half a minute.
+    for _ in 0..120 {
+        device.tick(1_000);
+    }
+    assert!(waiting(&device), "the downloads still wait");
+    // A scan finds the folder gone: one deletion for all of it.
+    device.queue_a_walk_after_a_storm("Top");
+    device.cloud.take_listings();
+
+    let queue = |device: &Device| {
+        device
+            .runtime()
+            .state_db()
+            .list_queue_intents(100)
+            .expect("queue")
+    };
+    let mut seconds = 0;
+    while !queue(&device).is_empty() {
+        device.tick(1_000);
+        seconds += 1;
+        assert!(
+            seconds < 90,
+            "the deletion and the downloads wait for each other: {:?}",
+            queue(&device)
+                .into_iter()
+                .map(|intent| (intent.kind, intent.path, intent.last_error))
+                .collect::<Vec<_>>()
+        );
+    }
+    // The deletion keeps the folders that the new files are in. It does
+    // not list them again and again until the files are here. A listing
+    // that was asked for while work ran under the folder is not used: it
+    // can still show files that this work removed since. So each round
+    // of that work, first the deletions and then the downloads, costs
+    // one more listing, whatever the number of files.
+    let listings = device.cloud.take_listings();
+    assert!(
+        listings.values().all(|count| *count <= 6),
+        "user active: {user_active}, listings: {listings:?}"
+    );
+    // What was as synced left the cloud. The new files and the changed
+    // one stayed there and came down.
+    let files = vec!["Top/f0/a.txt", "Top/f1/new.txt", "Top/new.txt", "next.txt"];
+    assert_eq!(files_under(&device.cloud.root), files);
+    assert_eq!(files_under(&device.watch_root), files);
+    assert_eq!(
+        std::fs::read(device.local("Top/f0/a.txt")).expect("the changed file"),
+        b"changed elsewhere"
+    );
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn a_folder_made_for_a_file_that_does_not_come_goes_again_and_stays_in_the_cloud() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("next.txt", b"next to it")]);
+    device.start();
+    device.converge();
+    let waker = Arc::new(TickWaker::default());
+    device
+        .running()
+        .runtime
+        .enable_transfer_workers(Some(waker.clone()));
+    let begins = OpenAtTheEnd(device.cloud.book().download_begins.clone());
+    begins.hold();
+    let before = device.cloud.traffic();
+
+    // Another device puts a file into a new folder. The download makes
+    // the folder here, and the watcher reports it.
+    std::fs::create_dir_all(device.cloud.root.join("docs/deep")).expect("cloud folders");
+    device.cloud.create("docs/deep/new.txt", b"added elsewhere");
+    tick_with_workers_until(&mut device, &waker, |_| begins.passes() > 0);
+    assert!(device.local("docs/deep").is_dir());
+    for _ in 0..10 {
+        device.tick(1_000);
+    }
+
+    // The file leaves the cloud before the cloud looks for it. Its
+    // folder stays there, and holds no file.
+    std::fs::remove_file(device.cloud.root.join("docs/deep/new.txt")).expect("removed elsewhere");
+    begins.release();
+    let mut quiet_ticks = 0;
+    tick_with_workers_until(&mut device, &waker, |device| {
+        let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
+            && device.runtime().staged_executor.active_stages().is_empty();
+        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
+        quiet_ticks >= 20
+    });
+
+    // The folder that the download made goes again here. The user did
+    // not remove it, so nothing leaves the cloud, also after the scan
+    // of a new start.
+    for after in ["the removal", "a new start"] {
+        assert!(!device.local("docs").exists(), "after {after}");
+        assert_eq!(
+            folders_under(&device.cloud.root),
+            vec!["docs", "docs/deep"],
+            "after {after}"
+        );
+        assert_eq!(traffic_since(&device, &before).2, 0, "after {after}");
+        device.stop();
+        device.start();
+        device.converge();
+    }
+}
+
+#[test]
+fn a_mirror_makes_no_folder_for_a_file_that_the_cloud_does_not_have() {
+    let mut device = Device::synced(SyncMode::PullOnly, &[("next.txt", b"next to it")]);
+    device.start();
+    device.converge();
+    let waker = Arc::new(TickWaker::default());
+    device
+        .running()
+        .runtime
+        .enable_transfer_workers(Some(waker.clone()));
+    let begins = OpenAtTheEnd(device.cloud.book().download_begins.clone());
+    begins.hold();
+
+    // The user makes a folder that only this device has, and removes it
+    // before the mirror does. The mirror asks the cloud for each file.
+    std::fs::create_dir_all(device.local("mine/deep")).expect("folders");
+    for file in ["mine/a.txt", "mine/deep/b.txt"] {
+        std::fs::write(device.local(file), b"only here").expect("file");
+    }
+    device.tick(100);
+    std::fs::remove_dir_all(device.local("mine")).expect("remove");
+    tick_with_workers_until(&mut device, &waker, |_| begins.passes() >= 2);
+    assert!(!device.local("mine").exists(), "while the cloud is asked");
+    begins.release();
+
+    let mut quiet_ticks = 0;
+    tick_with_workers_until(&mut device, &waker, |device| {
+        let quiet = device.runtime().state_db().queue_depth().expect("depth") == 0
+            && device.runtime().staged_executor.active_stages().is_empty();
+        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
+        quiet_ticks >= 3
+    });
+    assert!(!device.local("mine").exists());
+    assert_eq!(files_under(&device.watch_root), vec!["next.txt"]);
+}
+
+#[test]
+fn two_profiles_on_one_folder_stage_their_downloads_under_two_names() {
+    // Two profiles of one install: each has its own cloud folder and
+    // its own queue, and both have one folder of this device.
+    let mut first = Device::new(SyncMode::TwoWay);
+    let mut second = Device::new(SyncMode::TwoWay);
+    second.watch_root = first.watch_root.clone();
+    let waker = Arc::new(TickWaker::default());
+    let mut gates = Vec::new();
+    for (device, profile) in [(&mut first, "first"), (&mut second, "second")] {
+        device.start();
+        device.running().runtime.set_profile_id(profile);
+        device.running().runtime.set_device_id("testdev");
+        device.converge();
+        device
+            .running()
+            .runtime
+            .enable_transfer_workers(Some(waker.clone()));
+        let downloaded = OpenAtTheEnd(device.cloud.book().downloaded.clone());
+        downloaded.hold();
+        gates.push(downloaded);
+    }
+
+    // Each cloud gets a file of its own. Both downloads hold the whole
+    // payload, and neither is applied yet.
+    first.cloud.create("a.txt", b"the file of the first cloud");
+    second.cloud.create("b.txt", b"and that of the second one");
+    tick_with_workers_until(&mut first, &waker, |_| gates[0].passes() > 0);
+    tick_with_workers_until(&mut second, &waker, |_| gates[1].passes() > 0);
+    let in_work = |device: &Device| {
+        let stages = device.runtime().staged_executor.active_stages();
+        stages.iter().map(|stage| stage.0).collect::<Vec<_>>()
+    };
+    assert_eq!(in_work(&first), in_work(&second), "one number for both");
+    assert_eq!(staged_files_in(&first.watch_root).len(), 2);
+
+    for gate in &gates {
+        gate.release();
+    }
+    for device in [&mut first, &mut second] {
+        let file = match device.cloud.root.join("a.txt").exists() {
+            true => device.local("a.txt"),
+            false => device.local("b.txt"),
+        };
+        tick_with_workers_until(device, &waker, |_| file.exists());
+    }
+    assert_eq!(
+        std::fs::read(first.local("a.txt")).expect("a"),
+        b"the file of the first cloud"
+    );
+    assert_eq!(
+        std::fs::read(first.local("b.txt")).expect("b"),
+        b"and that of the second one"
+    );
+}
+
+#[test]
+fn a_rename_reported_after_the_longest_wait_of_a_download_loses_nothing() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("docs/a.txt", b"page a"), ("docs/b.txt", b"page b")],
+    );
+    device.start();
+    device.converge();
+
+    // The user renames the folder, and the watcher says nothing of it.
+    // The download into the folder waits, goes after its longest wait,
+    // and makes the folder again under its old name.
+    let seen = device.running().watched.clone();
+    std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
+    device.running().watched = local_tree_state(&device.watch_root);
+    device.cloud.create("docs/new.txt", b"added elsewhere");
+    let mut seconds = 0;
+    while !device.local("docs/new.txt").exists() {
+        assert!(seconds < 360, "the wait of the download has an end");
+        device.tick(1_000);
+        seconds += 1;
+    }
+    assert!(
+        seconds >= constants::engine::RENAME_HALF_WAIT_MAX_SECONDS,
+        "the download went after {seconds} seconds"
+    );
+
+    // The rename is reported now. Both sides hold the same files, each
+    // one time, with their content.
+    device.running().watched = seen;
+    device.converge_in_steps_of(1_000);
+    let files = vec!["docs/new.txt", "papers/a.txt", "papers/b.txt"];
+    assert_eq!(files_under(&device.cloud.root), files);
+    assert_eq!(files_under(&device.watch_root), files);
+    for (file, content) in [
+        ("docs/new.txt", &b"added elsewhere"[..]),
+        ("papers/a.txt", b"page a"),
+        ("papers/b.txt", b"page b"),
+    ] {
+        assert_eq!(std::fs::read(device.local(file)).expect(file), content);
+        assert!(device.has_row(file), "{file}");
+    }
+    assert!(device.trash_is_empty());
 }
 
 #[test]

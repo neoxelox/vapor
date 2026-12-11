@@ -155,12 +155,15 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    above it that is due or under way, or the walk in memory, which
    still has the folder to list or asked for its listing after the
    page landed. A listing asked for before can read the cloud before
-   the change. A signal for the folder of the walk under way, which
-   listed the folder before the change, walks that folder once more
-   when the walk ends. Two signals for one name in one holder are one
-   walk. A walk from the feed is due at once and starts in every
-   throttle state but `Suspended`; its listings run on workers at the
-   caps of the state, never on the tick thread.
+   the change. A listing that compares only some names of its folder
+   (the holder pass, and the second look of a scan at the entries that
+   it held) counts for those names only. A signal for the folder of
+   the walk under way, which listed the folder before the change,
+   walks that folder once more when the walk ends. Two signals for one
+   name in one holder are one walk. A walk from the feed is due at
+   once and starts in every throttle state but `Suspended`; its
+   listings run on workers at the caps of the state, never on the tick
+   thread.
    A watcher event is read at the next poll and is classified by what
    the folder holds then. An event of an object that is gone by then
    becomes a removal. Only a removal event carries the time of the
@@ -1021,28 +1024,29 @@ sync as independent files (the link relationship is not preserved).
 followed, never uploaded, and never created locally: the reconcile walk
 and the conflict scan skip them, the executor no-ops upload intents for
 them, and the filesystem provider treats symlinks inside the cloud root
-as invisible while its scope enforcement rejects any path that resolves
-through a symlink to *outside* the configured root (classic
+as invisible (no listing shows one, and a look, a hash, and a download
+find no object there) while its scope enforcement rejects any path that
+resolves through a symlink to *outside* the configured root (classic
 path-traversal risk). Event paths are symlink-resolved per component on
 the runtime thread, and events that resolve outside the watch root are
-dropped with a logged warning. The trash refuses a path in the root
-that a link on the way takes out of it: the path names no item of the
-root. A discard reads it as gone, and a restore writes nothing there.
-A change that the cloud asks for is checked the same way, with one
-check for all of them: when its work is planned, and again right
-before the step that a link made since then would take out of the
-root. A download that ran for minutes is checked before it lands, and
-the rename that carries a cloud rename checks its old path and its new
-path. So does the rename that takes the place of a download, when a
-file of this device holds the content that the cloud has under another
-name: a new path behind a link is refused, and a file behind a link
-stays where it is and the object downloads. A download that a link
-stops fails, and nothing lands; its staging file can stay where the
-link leads. This is deliberate: following symlinks
-would let one link pull an arbitrary external tree (or a cycle) into
-sync scope, cloud providers have no faithful symlink representation, and
-Windows symlink creation requires elevated privileges, so the safe,
-portable contract is "symlinks are invisible to sync."
+dropped with a logged warning. The trash refuses a path in the root that
+a link on the way takes out of it: the path names no item of the root. A
+discard reads it as gone, and a restore writes nothing there. A change
+that the cloud asks for is checked the same way, with one check for all
+of them: when its work is planned, and again right before the step that
+a link made since then would take out of the root. A download that ran
+for minutes is checked before it lands, and the rename that carries a
+cloud rename checks its old path and its new path. So does the rename
+that takes the place of a download, when a file of this device holds the
+content that the cloud has under another name: a new path behind a link
+is refused, and a file behind a link stays where it is and the object
+downloads. A download that a link stops fails, and nothing lands; its
+staging file can stay where the link leads. This is deliberate:
+following symlinks would let one link pull an arbitrary external tree
+(or a cycle) into sync scope, cloud providers have no faithful symlink
+representation, and Windows symlink creation requires elevated
+privileges, so the safe, portable contract is "symlinks are invisible to
+sync."
 
 **A profile syncs the volume of its local root, and no other.** A
 folder inside the root that is on another volume (a disk or a disk
@@ -1650,6 +1654,12 @@ it compares each one time and transfers nothing. The rows of the old name descri
 holds, and are removed as such. They are never read as deletions of
 the files under the new name.
 
+An upload can find that the cloud holds its bytes already, and end after
+its file left with the folder. Its index row then takes the size and the
+time that the file had when it was hashed, so the row still tells the
+file under the new name. A file that is at the path with another size or
+time gives the row no time, and is compared again.
+
 **When the cloud changed the same folder.** A folder that the cloud
 removed is not under its old name, so the move is refused, and after
 its waits the files of this device go to the cloud under the new name:
@@ -1658,6 +1668,69 @@ not under its old name either. The move waits, and the index rows
 stay, so the rule of §A name or a place that the cloud changed pairs
 the two names when the feed or a scan reports the rename of the
 cloud.
+
+**A download into the folder.** A download keeps its staged file in the
+folder of its file, so a folder that gets another name here takes the
+staged file along. The move of the folder waits for a download in work
+under it. A download whose folder left makes no folder at its end, and
+it is planned again with no try counted. The move then removes the
+staged files that the folder took along, by their exact names under the
+new name of the folder, when no link on the way leads out of the root.
+The name of a staged file follows from the device, the profile, and the
+queue row of its download, so the move finds it from the queue, also
+after a restart, and two profiles on one local folder never write one
+staged file.
+After the move, the comparison of the folder downloads the file under
+its new name.
+
+In `two-way`, a download into a folder that is not on this device,
+while the index holds other files under that folder, waits: the folder
+can have another name here that the cloud is not told of yet, and a
+download now would make the folder again under its old name, so the
+move would be given up and the folder would be in two parts on both
+sides. An index row that an ignore rule hid does not count: its file
+left sync, and no move of it comes. The check runs when the download is
+planned, and again when it gets its place among the transfers, because
+the folder can get another name while the download waits for that
+place. The wait counts no try, its reason is in `vapor status`, and the
+download is planned again from 3 up to 30 seconds. It ends when:
+
+- the folder is back;
+- the index holds no other file under the folder, because the user
+  removed it. The deletion of the folder does not wait for the downloads
+  that wait here, and it keeps each cloud folder that one of them brings
+  a file into that never synced here;
+- the move is owed, and the download then carries it;
+- 5 minutes went by since the first wait of this download in this run
+  of the daemon. The time does not start again for a download that then
+  fails for another cause.
+
+After the wait the download goes, and makes the folder where it has to.
+A waiting download takes only the places of the planner that other due
+work leaves, because the work that ends its wait is in the same queue.
+One that is due for 5 minutes takes a normal place.
+
+Only the engine makes the folder of a download, never the provider. The
+worker of the download makes it before the provider starts, from the
+highest folder that was not there at the check, and none above that one.
+So a folder that gets another name after the check is not made again:
+the download fails with nothing written, and it is planned again with no
+try counted and no warning.
+
+A download makes no folder when its plan finds no object in the cloud.
+When the object leaves after the plan, or the provider does not start
+the download for another reason, the engine removes the folders that
+this start made, from the deepest one up, while they are empty. A folder
+that another download in work goes into stays until that one ends. The
+removal goes into the cache of own writes (§Loop prevention), so the
+report of the watcher is no deletion of the user, and a folder of that
+name in the cloud stays. That cache belongs to one profile. Another
+profile on the same local folder takes the removal for an act of the
+user, as it takes each change that a profile makes there, so an empty
+folder of that name can leave its cloud.
+
+A `pull-only` mirror puts back what this device does not hold, so its
+download does not wait, and `push-only` downloads nothing.
 
 ## Conflict handling
 

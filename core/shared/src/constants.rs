@@ -1567,6 +1567,17 @@ pub mod engine {
     /// spelling, or 5 minutes after that walk was due. It counts no try.
     pub const SPELLING_WAIT_REASON: &str =
         "waits for its folder to take the capitals that the cloud gave it";
+    /// The stored reason of a download into a folder that is not on
+    /// this device while the sync index holds files under it: the user
+    /// can have given the folder another name or place, and the move
+    /// that the cloud is owed is not recorded yet. The wait ends when
+    /// the folder is back, when no other row is left under it that no
+    /// ignore rule hid, when the move is owed, or at
+    /// `RENAME_HALF_WAIT_MAX_SECONDS` after its first wait in this run.
+    /// It counts no try. A row with this reason takes the places of the
+    /// planner that other due work leaves.
+    pub const DOWNLOAD_FOLDER_WAIT_REASON: &str =
+        "waits for its folder, which is not on this device and can have another name here";
     /// How many cloud sizes of queued downloads the daemon keeps in
     /// memory for each profile, so that a deletion that the cloud made
     /// waits only for a download of its size. At this many the record

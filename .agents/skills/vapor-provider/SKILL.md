@@ -91,7 +91,9 @@ Full checklist with acceptance criteria:
   reports `Progressed` or `Completed`. The session names its own step
   size (`step_bytes`) and what is left when it knows (`remaining_bytes`).
   A step that moves zero bytes on a non-empty range must fail as
-  transient, not report progress. Uploads honour `RemotePrecondition`
+  transient, not report progress. A download makes its file and never a
+  folder on this device: a destination whose folder is absent fails
+  through `ProviderError::download_write`. Uploads honour `RemotePrecondition`
   (keep-both safety). A backend whose `HashEquals` is a check followed
   by a write keeps any version the write replaced unseen as a
   `~conflict-replaced-<ms>` copy (`provider-onboarding.md`). An upload

@@ -369,19 +369,28 @@ impl ReconcileWalker {
     /// it has still to list holds it, or is it. A listing on its way
     /// counts when it was asked for after the order ticket `since`, the
     /// landing of the page that named the folder: one asked before can
-    /// read the cloud before the change.
+    /// read the cloud before the change. The holder pass compares one
+    /// name of its folder, and the second look the held names: no other
+    /// name counts there.
     pub fn will_list(&self, folder: &Path, since: u64) -> bool {
         let covers = |directory: &Path| {
             let Ok(rest) = folder.strip_prefix(directory) else {
                 return false;
             };
+            let name = rest
+                .components()
+                .next()
+                .and_then(|first| first.as_os_str().to_str());
+            if self.second_look
+                && let Some(held) = self.held_entries.get(directory)
+            {
+                return name.is_some_and(|name| held.contains(name));
+            }
             match self.pass_in(directory) {
                 None => true,
-                Some(folded) => rest
-                    .components()
-                    .next()
-                    .and_then(|first| first.as_os_str().to_str())
-                    .is_some_and(|name| crate::name_collision::fold(name) == folded),
+                Some(folded) => {
+                    name.is_some_and(|name| crate::name_collision::fold(name) == folded)
+                }
             }
         };
         self.pending_dirs.iter().any(|pending| covers(pending))
@@ -6011,15 +6020,7 @@ mod tests {
     fn the_second_look_keeps_a_type_mismatch_question_that_still_holds() {
         let mut fixture = Fixture::new();
         let root = fixture.local_root.clone();
-        // A held entry in the root: the cloud renamed `Photos` to
-        // `Pictures`, and this device moved it into `Albums/Pics`.
-        seed_synced(&mut fixture, "Photos/a.jpg", b"123", Some("id-a"));
-        fixture
-            .state_db
-            .record_synced_folder(&root.join("Photos"), "id-photos", before_the_walk())
-            .expect("folder row");
-        std::fs::create_dir(root.join("Albums")).expect("folder");
-        std::fs::rename(root.join("Photos"), root.join("Albums/Pics")).expect("moved here");
+        let held = cloud_folder_that_the_first_look_holds(&mut fixture);
         // In the same folder, `Top` is a file here and a folder in the
         // cloud. The second look compares `Pictures` only.
         std::fs::write(root.join("Top"), b"a file").expect("file");
@@ -6027,7 +6028,7 @@ mod tests {
         let mut walker = walk_listing(
             &mut fixture,
             vec![
-                remote_entry_with_id("Pictures", RemoteEntryKind::Directory, 0, "id-photos"),
+                held,
                 remote_entry_with_id("Top", RemoteEntryKind::Directory, 0, "id-top"),
             ],
             SyncMode::TwoWay,
@@ -6038,6 +6039,60 @@ mod tests {
             "the second look ran"
         );
         assert_eq!(walker.take_type_mismatches_gone(), Vec::<i64>::new());
+    }
+
+    /// The cloud renamed the synced `Photos` to `Pictures`, and this
+    /// device moved it into `Albums/Pics`: the first look at the root
+    /// holds the cloud entry, which this returns.
+    fn cloud_folder_that_the_first_look_holds(fixture: &mut Fixture) -> RemoteEntry {
+        let root = fixture.local_root.clone();
+        seed_synced(fixture, "Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Photos"), "id-photos", before_the_walk())
+            .expect("folder row");
+        std::fs::create_dir(root.join("Albums")).expect("folder");
+        std::fs::rename(root.join("Photos"), root.join("Albums/Pics")).expect("moved here");
+        remote_entry_with_id("Pictures", RemoteEntryKind::Directory, 0, "id-photos")
+    }
+
+    #[test]
+    fn the_second_look_counts_for_a_change_of_a_held_name_and_of_no_other() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        let held = cloud_folder_that_the_first_look_holds(&mut fixture);
+        let provider: Arc<dyn Provider> = Arc::new(ListingProvider {
+            entries: vec![held],
+        });
+        let mut walker = ReconcileWalker::new(&root, &root, None);
+        let page = crate::provider_jobs::order_ticket();
+        // One folder for each step, so that the second look is not over
+        // when the step that starts it ends.
+        let mut steps = 0;
+        while !walker.second_look {
+            assert!(steps < 64, "the walk looks at the root again");
+            steps += 1;
+            let done = walker
+                .process(
+                    provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| false,
+                )
+                .expect("walk step");
+            assert!(!done, "the second look is still to come");
+        }
+
+        // The walk lists the root once more, and compares `Pictures`
+        // there. The cloud changed `Docs` after the first look: no
+        // listing of this walk compares it, so it needs another walk.
+        assert!(walker.will_list(&root.join("Pictures"), page));
+        assert!(walker.will_list(&root.join("Pictures/2026"), page));
+        assert!(!walker.will_list(&root.join("Docs"), page));
+        assert!(!walker.will_list(&root, page));
     }
 
     #[cfg(unix)]

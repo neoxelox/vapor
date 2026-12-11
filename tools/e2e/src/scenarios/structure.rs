@@ -62,6 +62,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: local_folder_moved_with_a_new_first_file_is_one_move,
         },
         Scenario {
+            id: "S185",
+            name: "local-folder-renamed-during-a-download-in-it-is-one-move",
+            proves: "a synced folder that is renamed on this device while three files that another device put in its cloud folder come down, one in transfer and two that wait for their turn, is one move of the cloud folder (same inode); each file lands whole in the folder under its new name, the old name is made again on neither side, no staged file and no conflict copy is left, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: local_folder_renamed_during_a_download_in_it_is_one_move,
+        },
+        Scenario {
             id: "S168",
             name: "local-folder-rename-after-edits-is-one-move",
             proves: "a synced folder that is renamed on this device while Vapor does not run, after an edit in two of the sixteen files that tell the folder by its index, is one move of the cloud folder at the next start (same inode); the two edits are sent after it, each other file is the same object as before, and nothing goes to a trash",
@@ -1433,6 +1441,84 @@ fn local_folder_moved_with_a_new_first_file_is_one_move(ctx: &mut Ctx) -> Result
     ensure!(
         read_string(&home.cloud.join("archive/reports/0-new.txt"))? == new,
         "the new file must reach the cloud in the moved folder"
+    );
+    ensure_the_rename_was_one_move(ctx)
+}
+
+fn local_folder_renamed_during_a_download_in_it_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    // 2% of the capacity the sandbox pins: about 250 KB each second,
+    // so each 1.5 MiB download below is in work for seconds. One
+    // transfers at a time, as on a device that its user works at.
+    ctx.cli().config_set(
+        "resourceLimits",
+        r#"{"bandwidthPercent": 2, "concurrentTransfers": 1}"#,
+    )?;
+    ctx.start_daemon()?;
+    let mark = ctx.mark();
+    let pages: Vec<String> = (1..=5).map(|number| format!("page-{number}.txt")).collect();
+    for (number, page) in pages.iter().enumerate() {
+        write_file(
+            &home.local.join("docs").join(page),
+            format!("page {number}\n"),
+        )?;
+    }
+    ctx.converge_from(&mark, pages.len() as i64, CONVERGE_TIMEOUT)?;
+    wait_until_all_are_synced(ctx, &home.cloud.join("docs"), &pages)?;
+    let folder = inode_of(&home.cloud.join("docs"))?;
+
+    // Another device puts three large files into the cloud folder.
+    // While the first one downloads and the others wait for their turn,
+    // the user renames the folder on this device. The staged file goes
+    // along with the folder.
+    let payload: Vec<u8> = (0..1536 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let large = ["large-1.bin", "large-2.bin", "large-3.bin"];
+    for name in large {
+        write_file(&home.cloud.join("docs").join(name), &payload)?;
+    }
+    let in_work =
+        "SELECT COUNT(*) FROM queue_intents WHERE kind = 'download' AND state = 'leased';";
+    wait::wait_until(
+        Duration::from_secs(60),
+        "one download to stage its file and the others to wait for their turn",
+        || {
+            ctx.db().scalar_i64(in_work) == Some(large.len() as i64)
+                && staged_file_in(&home.local.join("docs"))
+        },
+    )?;
+    fs::rename(home.local.join("docs"), home.local.join("papers"))?;
+    for name in large {
+        ctx.wait_exists(
+            &home.local.join("papers").join(name),
+            Duration::from_secs(120),
+        )?;
+    }
+    ctx.wait_absent(&home.cloud.join("docs"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    ensure!(
+        inode_of(&home.cloud.join("papers"))? == folder,
+        "the cloud folder must be the same one under its new name, not a new folder"
+    );
+    ensure!(
+        !home.local.join("docs").exists(),
+        "the old name of the folder must not be made again on this device"
+    );
+    for name in large {
+        ensure!(
+            fs::read(home.local.join("papers").join(name))? == payload,
+            "{name} must land whole in the folder under its new name"
+        );
+    }
+    ensure!(
+        !staged_file_in(&home.local.join("papers")),
+        "the move must remove the staged file that the folder took along"
+    );
+    ensure!(
+        !conflict_copy_exists(&home.local.join("papers"), "large")
+            && !conflict_copy_exists(&home.cloud.join("papers"), "large"),
+        "the rename must make no conflict copy"
     );
     ensure_the_rename_was_one_move(ctx)
 }

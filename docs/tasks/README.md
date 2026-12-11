@@ -106,17 +106,6 @@ decides the order; this is the order by what a user loses.
   `macos.md` MT-9 (work with the lock of the tier that has no time
   limit), MT-10 (the cause of Tart's internal error).
 
-### Before the next wave: left open by the folder rename as one move, 2026-11-29
-
-Status: open. A folder that this device renames or moves is one move
-of the cloud folder (`docs/architecture/data-flow.md` §A name or a
-place that this device changed). What the change found and did not
-build, by what a user loses:
-
-- A folder that is renamed on this device while a file in it
-  downloads: `core.md` E-137 (the folder ends in two parts on both
-  sides, and the file comes down two times).
-
 ### Wave 9: macOS app UX
 
 Status: pending and unblocked.
