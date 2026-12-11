@@ -104,9 +104,8 @@ decides the order; this is the order by what a user loses.
 - Real providers in a guest: `macos.md` MT-6.
 - Left by the status of an answer that waits (2026-12-11): `core.md`
   P-70 (the next try can come 10 minutes after the repair).
-- Left by the queue for the two guest places of Tier VM (2026-11-29):
-  `macos.md` MT-9 (work with the lock of the tier that has no time
-  limit), MT-10 (the cause of Tart's internal error).
+- Left by a Tier VM run on a busy Mac (2026-12-11): `macos.md` M3-25
+  (the first "Open Vapor" can leave the window behind another app).
 
 ### Wave 9: macOS app UX
 

@@ -12,11 +12,14 @@
 //! Process doc: `docs/development/vm-verification.md`.
 
 pub mod guest;
+pub mod host;
 pub mod inspecting_proxy;
 pub mod places;
 pub mod runner;
 pub mod scenario;
 pub mod scenarios;
 pub mod service_contract;
+#[cfg(all(test, unix))]
+mod stand_in;
 pub mod tart;
 pub mod ui;

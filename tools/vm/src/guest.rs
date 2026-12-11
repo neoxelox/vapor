@@ -4,13 +4,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Output};
+use std::process::{ExitStatus, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use vapor_e2e::wait::{wait_for, wait_until};
+use vapor_e2e::wait::wait_for;
 use vapor_e2e::{Failure, ensure};
 
-use crate::tart::{self, Share};
+use crate::host::Running;
+use crate::tart::{self, Share, Store, Tart};
 
 /// Where a macOS guest mounts the directories that the host shares.
 pub const GUEST_SHARES: &str = "/Volumes/My Shared Files";
@@ -28,7 +29,20 @@ const READY_TIMEOUT: Duration = Duration::from_secs(180);
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long one probe of a guest that is coming up gets.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the moment of a start lasts at most: the time in which the
+/// Virtualization framework brings the guest up, and in which no other
+/// guest may start or stop. The framework restores a saved guest in
+/// about 14 s, and a guest that boots answers after about 25 s.
+const START_MOMENT: Duration = Duration::from_secs(60);
+/// How long one probe in that moment gets.
+const MOMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a guest gets to save itself to disk.
+const SUSPEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the `tart run` of a guest gets to end after Tart said that
+/// the guest stopped. Then the harness kills it.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn guest_stage() -> String {
     format!("{GUEST_SHARES}/{STAGE_SHARE}")
@@ -52,8 +66,9 @@ pub enum Session {
 }
 
 pub struct Guest {
+    tart: Tart,
     name: String,
-    child: Option<Child>,
+    child: Option<Box<dyn Running>>,
     stage: PathBuf,
     results: PathBuf,
     session: Session,
@@ -63,17 +78,20 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// Starts the VM `name`, which exists and does not run, and waits
-    /// until it answers commands with both shares mounted and its
-    /// clock set. `stage` is shared read-only and `results`
-    /// read-write.
+    /// Starts the VM `name`, which exists and does not run. Returns
+    /// when the moment of the start is over, so that another guest can
+    /// start or stop, and does not wait for the guest to answer:
+    /// [`Guest::come_up`] does. `stage` is shared read-only and
+    /// `results` read-write.
     pub fn start(
+        tart: &Tart,
         name: &str,
         stage: &Path,
         results: &Path,
         session: Session,
     ) -> Result<Self, Failure> {
         let mut guest = Self {
+            tart: tart.clone(),
             name: name.to_string(),
             child: None,
             stage: stage.to_path_buf(),
@@ -81,12 +99,21 @@ impl Guest {
             session,
             log_before: 0,
         };
-        if let Err(failure) = guest.boot() {
-            // A VM that never came up must not stay behind.
+        if let Err(failure) = guest.run() {
+            // A VM that did not start must not stay behind.
             let _ = guest.destroy();
             return Err(failure);
         }
         Ok(guest)
+    }
+
+    /// Waits until the guest answers commands with both shares mounted
+    /// and its clock set. The caller destroys a guest that does not
+    /// come up.
+    pub fn come_up(&mut self) -> Result<(), Failure> {
+        self.wait_ready()?;
+        self.remount_shares()?;
+        self.set_clock()
     }
 
     /// What Tart prints for this guest.
@@ -94,7 +121,7 @@ impl Guest {
         self.results.join(format!("{}.tart.log", self.name))
     }
 
-    fn boot(&mut self) -> Result<(), Failure> {
+    fn run(&mut self) -> Result<(), Failure> {
         let log = self.tart_log();
         self.log_before = fs::metadata(&log).map_or(0, |log| log.len());
         let shares = [
@@ -113,12 +140,55 @@ impl Guest {
             Session::Run => (false, false, false),
             Session::Manual { window, internet } => (window, internet, true),
         };
-        self.child = Some(tart::start(
-            &self.name, &shares, &log, window, internet, detached,
-        )?);
-        self.wait_ready()?;
-        self.remount_shares()?;
-        self.set_clock()
+        self.child = Some(
+            self.tart
+                .start(&self.name, &shares, &log, window, internet, detached)?,
+        );
+        self.wait_moment()
+    }
+
+    /// Waits until the framework has brought the guest up. Tart says so
+    /// for a guest that it restores from a saved state. A guest that
+    /// boots shows it with its first answer. A start that takes longer
+    /// than the moment is no failure: the guest can still come up, but
+    /// the others wait no longer for it.
+    fn wait_moment(&mut self) -> Result<(), Failure> {
+        let log = self.tart_log();
+        let before = self.log_before;
+        let (tart, name) = (self.tart.clone(), self.name.clone());
+        let child = &mut self.child;
+        let mut exited = None;
+        let over = tart.wait_until(START_MOMENT, "the moment of the start to end", || {
+            exited = child.as_mut().and_then(|child| child.ended());
+            exited.is_some()
+                || tart::is_restored(&printed_since(&log, before)).unwrap_or_else(|| {
+                    tart.exec(&name, &["/usr/bin/true"], MOMENT_PROBE_TIMEOUT)
+                        .is_ok_and(|output| output.status.success())
+                })
+        });
+        if let Some(status) = exited {
+            return Err(self.ended_early(status));
+        }
+        if over.is_err() {
+            println!(
+                "[vm] the start of `{name}` takes more than {}s. Other guests can start now, and the wait for this one goes on",
+                START_MOMENT.as_secs()
+            );
+        }
+        Ok(())
+    }
+
+    /// The failure of a start whose `tart run` ended. The reason is in
+    /// what Tart printed for this start, so the failure quotes its
+    /// last lines.
+    fn ended_early(&self, status: ExitStatus) -> Failure {
+        let log = self.tart_log();
+        Failure::new(format!(
+            "tart stopped before the guest `{}` came up ({status}): {}; see {}",
+            self.name,
+            last_lines(&printed_since(&log, self.log_before), 3),
+            log.display()
+        ))
     }
 
     /// A guest that resumes from a saved state keeps what it knew of
@@ -137,44 +207,29 @@ impl Guest {
     }
 
     fn wait_ready(&mut self) -> Result<(), Failure> {
-        let name = self.name.clone();
-        let stage = guest_stage();
-        let results = guest_results();
+        let (tart, name) = (self.tart.clone(), self.name.clone());
+        // The login session and both shares are up when the Dock runs
+        // and both directories list.
+        let probe = format!(
+            "/usr/bin/pgrep -x Dock >/dev/null && /bin/ls '{}' '{}' >/dev/null",
+            guest_stage(),
+            guest_results()
+        );
         let child = &mut self.child;
         let mut exited = None;
-        let ready = wait_until(
+        let ready = tart.wait_until(
             READY_TIMEOUT,
             "the guest to answer commands with its shares mounted",
             || {
-                if let Some(child) = child.as_mut()
-                    && let Ok(Some(status)) = child.try_wait()
-                {
-                    exited = Some(status);
-                    return true;
-                }
-                // The login session and both shares are up when the
-                // Dock runs and both directories list.
-                tart::exec(
-                    &name,
-                    &[
-                        "/bin/sh",
-                        "-c",
-                        &format!("/usr/bin/pgrep -x Dock >/dev/null && /bin/ls '{stage}' '{results}' >/dev/null"),
-                    ],
-                    PROBE_TIMEOUT,
-                )
-                .is_ok_and(|output| output.status.success())
+                exited = child.as_mut().and_then(|child| child.ended());
+                exited.is_some()
+                    || tart
+                        .exec(&name, &["/bin/sh", "-c", &probe], PROBE_TIMEOUT)
+                        .is_ok_and(|output| output.status.success())
             },
         );
         if let Some(status) = exited {
-            // The reason is in what Tart printed for this start, so
-            // the failure quotes its last lines.
-            let log = self.tart_log();
-            return Err(Failure::new(format!(
-                "tart stopped before the guest `{name}` came up ({status}): {}; see {}",
-                last_lines(&printed_since(&log, self.log_before), 3),
-                log.display()
-            )));
+            return Err(self.ended_early(status));
         }
         ready
     }
@@ -209,7 +264,8 @@ impl Guest {
     /// than a command gets by default.
     pub fn sh_within(&self, script: &str, timeout: Duration) -> Result<Output, Failure> {
         let script = format!("export PATH={GUEST_PATH}; {script}");
-        tart::exec(&self.name, &["/bin/sh", "-c", &script], timeout)
+        self.tart
+            .exec(&self.name, &["/bin/sh", "-c", &script], timeout)
     }
 
     /// Like [`Guest::sh`], but a non-zero exit is a failure that quotes
@@ -246,16 +302,30 @@ impl Guest {
         self.set_clock()
     }
 
-    /// Saves the running guest to disk and ends its `tart run`.
+    /// Saves the running guest to disk and ends its `tart run`. A guest
+    /// that Tart could not save, for example on a full disk, is
+    /// deleted: nothing can resume from it.
     pub fn suspend(mut self) -> Result<(), Failure> {
-        tart::suspend(&self.name)?;
-        self.wait_child(SHUTDOWN_TIMEOUT, "tart to save the guest")
+        self.tart.suspend(&self.name)?;
+        let ended = self.wait_child(SUSPEND_TIMEOUT, "tart to save the guest")?;
+        let Some(status) = ended.filter(|status| !status.success()) else {
+            return Ok(());
+        };
+        let log = self.tart_log();
+        let failure = Failure::new(format!(
+            "tart could not save the guest `{}` ({status}): {}; see {}",
+            self.name,
+            last_lines(&printed_since(&log, self.log_before), 3),
+            log.display()
+        ));
+        let _ = self.destroy();
+        Err(failure)
     }
 
     /// Stops the guest and deletes its clone.
     pub fn destroy(mut self) -> Result<(), Failure> {
         self.stop_now();
-        tart::delete(&self.name)
+        self.tart.delete(&self.name)
     }
 
     /// Leaves the guest running after the harness exits.
@@ -264,23 +334,28 @@ impl Guest {
     }
 
     fn stop_now(&mut self) {
-        let _ = tart::stop(&self.name);
-        if self.wait_child(SHUTDOWN_TIMEOUT, "tart to stop").is_err()
+        let _ = self.tart.stop(&self.name);
+        if self.wait_child(EXIT_TIMEOUT, "tart to stop").is_err()
             && let Some(child) = self.child.as_mut()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill();
         }
         self.child = None;
     }
 
-    fn wait_child(&mut self, timeout: Duration, what: &str) -> Result<(), Failure> {
+    /// Waits for the end of the guest's `tart run` and says how it
+    /// ended, or `None` when there is none.
+    fn wait_child(&mut self, timeout: Duration, what: &str) -> Result<Option<ExitStatus>, Failure> {
         let Some(child) = self.child.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
-        wait_until(timeout, what, || matches!(child.try_wait(), Ok(Some(_))))?;
+        let mut ended = None;
+        self.tart.wait_until(timeout, what, || {
+            ended = child.ended();
+            ended.is_some()
+        })?;
         self.child = None;
-        Ok(())
+        Ok(ended)
     }
 }
 
@@ -307,10 +382,14 @@ fn last_lines(text: &str, count: usize) -> String {
 impl Drop for Guest {
     /// A guest that a panic or an early return left behind is stopped
     /// and its clone deleted, so a failure on any path leaves no VM.
+    /// It is the one stop that does not take the lock of the tier. The
+    /// panic can come from work that has the lock, and a second lock by
+    /// the same process never comes. A stop does not read a disk image,
+    /// so it fails no start of another guest.
     fn drop(&mut self) {
         if self.child.is_some() {
             self.stop_now();
-            let _ = tart::delete(&self.name);
+            let _ = self.tart.delete(&self.name);
         }
     }
 }

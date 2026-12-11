@@ -27,9 +27,9 @@ form; the runbook wins on any disagreement.
    per provider, one soak cell of 30 minutes against Google Drive, and
    the Tier VM suite. Tier VM is the last leg and
    needs Tart and the guest image on this Mac: check
-   `./scripts/vm.sh --list` and `tart list` before the gate starts
-   (`vapor-vm`). The Google Drive leg of the e2e suite runs here, with
-   the dedicated test account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
+   `./scripts/vm.sh --list` and `tart list --source oci` before the
+   gate starts (`vapor-vm`). The Google Drive leg of the e2e suite
+   runs here, with the dedicated test account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
    client, exported or in `.env`. The gate asks Google first, and
    `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
    The soak cell runs after it in the same account (two-way, steady

@@ -11,13 +11,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 # The harness names a guest `vapor-vm-<tag>-manual...`, and the tag is
 # the first four bytes of the SHA-256 of the checkout's path.
 TAG="$(printf '%s' "$ROOT" | shasum -a 256 | cut -c1-8)"
-GUEST="${GUEST:-$(tart list --format json | TAG="$TAG" python3 -c '
-import json, os, sys
-prefix = "vapor-vm-" + os.environ["TAG"] + "-manual"
-names = [v["Name"] for v in json.load(sys.stdin) if v["Name"].startswith(prefix) and v["State"] == "running"]
-if len(names) != 1:
-    sys.exit(f"in-guest: {len(names)} manual guests of this checkout run; start one, or name one with GUEST=")
-print(names[0])')}"
+if [ -z "${GUEST-}" ]; then
+  # The names come from the directory of Tart's store. `tart list` opens
+  # the disk of every guest, and a guest cannot start in that moment.
+  COUNT=0
+  for GUEST_PATH in "${TART_HOME:-$HOME/.tart}/vms/vapor-vm-$TAG-manual"*; do
+    [ -d "$GUEST_PATH" ] || continue
+    GUEST="${GUEST_PATH##*/}"
+    COUNT=$((COUNT + 1))
+  done
+  if [ "$COUNT" -ne 1 ]; then
+    echo "in-guest: this checkout has $COUNT manual guests; start one, or name one with GUEST=" >&2
+    exit 1
+  fi
+fi
 PROFILE="${VT_PROFILE-}"
 # A secret goes to a command of the guest on its stdin, never in its
 # arguments.
