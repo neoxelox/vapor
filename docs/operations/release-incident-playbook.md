@@ -49,18 +49,18 @@ Recovery verification:
 
 Detection:
 
-- Release exists but required artifacts are missing.
-- Asset names differ from expected set.
+- The last step of the `publish` job, `./scripts/rollback.sh --draft <tag>`, fails and names each asset that is missing, changed, or not in `Checksums.txt`.
+- The same command fails by hand, before the publish.
 
 Mitigation:
 
-- Re-run workflow for same tag; upload uses `--clobber` replacement semantics.
-- If needed, manually remove stale assets and rerun.
+- Do not publish the draft. A published release cannot be corrected (scenario 8).
+- Re-run workflow for same tag; upload uses `--clobber` replacement semantics on a draft.
+- If needed, manually remove stale assets from the draft and rerun.
 
 Recovery verification:
 
-- Release contains complete expected assets.
-- Checksums match uploaded binaries.
+- `./scripts/rollback.sh --draft <tag>` passes.
 
 ## 4) Accidental tag push
 
@@ -70,13 +70,14 @@ Detection:
 
 Mitigation:
 
-- Immediately set release to draft/unpublished.
-- Coordinate with release owner before deleting tag/release.
+- Cancel the run, or refuse the approval of its release environment. The workflow makes a draft only, so do not publish it.
+- Coordinate with release owner before deleting the tag or the draft.
+- A release that was published for the tag is locked and cannot go back. It is handled as scenario 8.
 - Apply tag protection/ruleset corrections.
 
 Recovery verification:
 
-- No public stable release remains for accidental tag.
+- No release was published for the accidental tag, or scenario 8 is done.
 - Corrective tag policy is documented in follow-up.
 
 ## 5) Version/changelog mismatch
@@ -124,25 +125,49 @@ Recovery verification:
 
 - The new run passes preflight.
 
-## 8) A published release lost its installer
+## 8) A published release has a wrong file, or a person deleted it
+
+Nothing repairs a published release. GitHub refuses a new, a changed, or a removed file, and the tag does not move (`release-process.md`, "Immutable releases"). The way out is a new version.
 
 Detection:
 
-- Release preflight fails in `./scripts/rollback.sh`. Each line names the release and the asset: it is missing, it does not match `Checksums.txt`, or `Checksums.txt` does not name it.
-- "cannot read ... from GitHub" means that GitHub did not answer. Rerun the workflow. When the same asset fails again, treat it as missing.
+- `./scripts/rollback.sh` fails, by hand after the publish or in the preflight of a later release. Each line names the release and the asset: it is missing, it does not match `Checksums.txt`, or `Checksums.txt` does not name it. The draft had this fault when it was published.
+- "cannot read ... from GitHub" says nothing about the release, because GitHub did not give an answer. Wait, then run the check again. Delete nothing for this line.
+- A wrong build with the right checksums passes that check. A report of a user or a test of the installer finds it.
+- A deleted release also passes it. `CHANGELOG.md` has the version, and `gh release view v<version>` does not find the release. This is no sign of an incident for `0.2.0-alpha.3` and earlier, which have no release on GitHub, or for a version that step 4 withdrew.
 
-Mitigation:
+Mitigation, for a wrong file:
 
-- Find out who changed the release, and why. The release workflow never changes a published one.
-- Find the original SHA-256 of each asset. The `publish` job of the release run printed `Checksums.txt` in its log. Do not trust the `Checksums.txt` on the release before you compared it with that log.
-- `Checksums.txt` is missing or changed: the incident owner uploads it again with the lines of the log. The installers can still be good, so do not withdraw the release for this.
-- An installer is missing or changed: get the original from the `release-<platform>` artifact of the release run. The log and the artifact expire, by default after 90 days. When the SHA-256 of the file is the one in the log, the incident owner uploads it again.
-- No original exists: users cannot go back to that release. With the incident owner's approval, make it a draft (`gh release edit v<version> --draft`). The check does not read drafts.
-- An asset that the log does not name did not come from the release workflow. The incident owner removes it.
+1. The incident owner puts a warning at the top of the notes at once: what is wrong, and which earlier version to install (`gh release edit v<version> --notes-file <file>`). When the release has the mark "latest", the incident owner gives the mark to the last good stable release (`gh release edit v<good version> --latest`).
+2. Find how the draft got the fault. A fault in the code or in the workflow is fixed through a pull request.
+3. Prepare a new version with the flow of `release-process.md`, up to and including `./scripts/version.sh tag`. Its `CHANGELOG.md` section, which becomes its notes, names the version that it replaces and why. The section of the replaced version stays.
+4. Only when `./scripts/rollback.sh` refuses the bad release: it stops the preflight of the new version too, so it has to go first. The incident owner does this by hand, directly before the push of the new tag. No script and no agent deletes a release.
+   - Record the tag, its commit, and the lines of `Checksums.txt` from the log of the `publish` job. The log expires, by default after 90 days. Do not take the lines from the `Checksums.txt` of the bad release.
+   - Delete the release on its page on GitHub. Keep the git tag.
+5. Push the tag of the new version, and publish its draft.
+
+A bad release that `./scripts/rollback.sh` accepts stays, with its warning.
+
+When the preflight of a later release finds the fault, the tag of the new version is pushed already, so no other version is needed. The incident owner does step 1 and the two actions of step 4, then reruns the failed run. The notes of the new version come from its tag, so the incident owner adds the replaced version and the reason to the draft by hand, before the publish.
+
+Mitigation, for a release that a person deleted:
+
+- Find out who deleted it, and why. It cannot come back: GitHub does not let a tag name of an immutable release be used again. Release a new version, as in steps 3 and 5.
+
+What a user sees:
+
+- Until the deletion: the release with the warning at the top of its notes. A missing installer cannot be downloaded.
+- Between the deletion and the publish of the new version: the page and the files of the withdrawn version are gone, and the first release in the list is the one before it. That lasts for one run of the release workflow, which takes more than an hour and waits for an approval. The mark "latest" goes to the newest stable release that is left. A prerelease never gets it, so there can be none.
+- An installed Vapor keeps working. It has no update check, so it does not tell its user about the withdrawn version.
+- The git tag stays, so GitHub still offers the source code of that version. GitHub's documents say that the tag can be deleted after its release, and that its name cannot be used again in either case.
+
+Not checked, because no release of Vapor has been through this: how GitHub refuses a new release on the old tag name, and whether a published release can go back to a draft. GitHub's documents do not name a way back, so do not count on one.
 
 Recovery verification:
 
-- `./scripts/rollback.sh` passes, and the rerun of the release workflow passes preflight.
+- The release workflow of the new version passes preflight. After the publish, `./scripts/rollback.sh` passes and names the new version.
+- `gh release view v<new version> --json isImmutable` says `true`.
+- The notes of the new version name the version that it replaces.
 
 ## Incident command checklist
 

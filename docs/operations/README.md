@@ -34,7 +34,7 @@ incident scenarios) live in per-platform subdirectories.
   environment gating, publication flow.
 - `release-incident-playbook.md`: detection / mitigation / verification
   steps for common release-time failures (signing, notarization,
-  publishing, a published release that lost its installer).
+  publishing, a published release with a wrong file).
 - `incident-runbooks.md`: the runtime incidents: a daemon crash loop,
   a refused sign-in, a provider rate-limit storm, a state database
   that was set aside, and a backlog that does not converge. Each one

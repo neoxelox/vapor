@@ -7,21 +7,35 @@
 # every asset with the SHA-256 that GitHub computed for it. It cannot
 # see a release that a person deleted.
 #
+# `--draft <tag>` checks the draft of one tag in place of the published
+# releases. Once it is published, nothing in it can be corrected.
+#
 # It reads the releases of the repository of this checkout with `gh`,
-# and changes nothing. Release preflight runs it.
+# and changes nothing. Release preflight runs it, and the publish job
+# runs it on the draft that it made.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+
+draft_tag=""
+if (($# > 0)); then
+  if [[ $# != 2 || "$1" != "--draft" || -z "$2" ]]; then
+    echo "usage: ./scripts/rollback.sh [--draft <tag>]" >&2
+    exit 2
+  fi
+  draft_tag="$2"
+fi
 
 if ! command -v gh >/dev/null; then
   echo "[rollback] cannot read the list of releases: gh is not installed" >&2
   exit 1
 fi
 
-python3 - <<'PY'
+python3 - "$draft_tag" <<'PY'
 import json
 import subprocess
+import sys
 
 # gh fills in the owner and the name of the repository.
 RELEASES = "repos/{owner}/{repo}/releases"
@@ -63,14 +77,23 @@ def problems_of(release):
     return problems
 
 
-print("[rollback] reads the published releases on GitHub; it changes and removes nothing", flush=True)
+draft_tag = sys.argv[1]
+print("[rollback] reads the releases on GitHub; it changes and removes nothing", flush=True)
 pages = json.loads(read("the list of releases", "--paginate", "--slurp", f"{RELEASES}?per_page=100"))
-published = [release for page in pages for release in page if not release["draft"]]
-if not published:
-    print("[rollback] no release is published, so there is none to go back to yet")
+releases = [release for page in pages for release in page]
+if draft_tag:
+    chosen = [release for release in releases if release["draft"] and release["tag_name"] == draft_tag]
+    if not chosen:
+        raise SystemExit(f"[rollback] there is no draft of {draft_tag}, or the sign-in of gh cannot see drafts")
+    consequence = "do not publish this draft"
+else:
+    chosen = [release for release in releases if not release["draft"]]
+    if not chosen:
+        print("[rollback] no release is published, so there is none to go back to yet")
+    consequence = "a user cannot go back to a release above"
 
 damaged = False
-for release in published:
+for release in chosen:
     problems = problems_of(release)
     damaged = damaged or bool(problems)
     for problem in problems:
@@ -80,7 +103,7 @@ for release in published:
 
 if damaged:
     raise SystemExit(
-        "[rollback] a user cannot go back to a release above;"
+        f"[rollback] {consequence};"
         " docs/operations/release-incident-playbook.md says what to do"
     )
 PY

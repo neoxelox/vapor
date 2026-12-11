@@ -13,7 +13,7 @@ Release invariants:
 - Packaged app metadata uses Apple-valid bundle version keys, while raw semver/prerelease value and git commit SHA are stored in dedicated Vapor build-info fields.
 - No step pushes to `main`. The release-prep commit reaches it through a pull request, as every commit does, and the tag goes on the commit of the merge.
 - Stable releases (`vX.Y.Z`) require signing and notarization and fail hard if prerequisites are unavailable.
-- Tag history is immutable for released versions.
+- A published release does not change: its files and its tag are locked ("Immutable releases", below). A release with a wrong file gets a new version.
 
 ## Ownership
 
@@ -188,6 +188,46 @@ a human, not broken. This has not been exercised yet: the environment was
 created after the last release ran, so the next tagged release is the first
 one it gates.
 
+## Immutable releases
+
+The repository setting "immutable releases" is on since 2026-12-11.
+What GitHub does with it:
+
+- After a release is published, nobody can add, change, or remove one
+  of its files, and nobody can move its tag, or delete the tag while
+  the release exists. The title, the notes, and the marks "pre-release"
+  and "latest" can still change.
+- It holds for each release that is published while it is on. An admin
+  can turn it off again, and a release that was published before that
+  stays locked.
+- A person can still delete a whole release. Its tag name cannot be
+  used again.
+
+So the publish is the one step of a release that nothing corrects.
+Every file goes up while the release is a draft, the `publish` job
+compares the draft with its `Checksums.txt`, and a person publishes.
+What to do about a wrong file after that:
+`release-incident-playbook.md`, scenario 8.
+
+The setting lives in the repository settings on purpose, like the
+protection of the release environments: anyone with write access can
+edit a workflow or a script, and only an admin can change the setting.
+An admin reads it with this command, and the answer holds
+`"enabled": true`:
+
+```sh
+gh api repos/neoxelox/vapor/immutable-releases
+```
+
+GitHub answers HTTP 404 to a sign-in that is not an admin, and its
+documents give the same answer for a setting that is off. The release
+gate reads it first and stops when it is off or cannot be read. The
+check is not in the preflight of the workflow, because the token of a
+workflow cannot read this setting.
+
+On GitHub the setting is under Settings, General, Releases: "Enable
+release immutability".
+
 ## Apple secret preparation
 
 - Export the `Developer ID Application` certificate and the `Developer ID Installer` certificate, each with its private key, from Keychain Access into one `.p12` file: select both, then export. The first signs the app, the second signs the installer, and the workflow imports the one file.
@@ -249,7 +289,10 @@ tests is the tree that merges, and the tag step checks it.
 
 3. Validate the release commit
    - Run the release gate on the release branch: `./scripts/release.sh`.
-     It asks Google first whether the sign-in of the dedicated test
+     It reads the immutable releases setting first, with the `gh`
+     sign-in of the maintainer, and stops when the setting is off or
+     cannot be read ("Immutable releases", above).
+     It then asks Google whether the sign-in of the dedicated test
      account is good (`./scripts/e2e.sh --drive-check`), then runs the
      format check (it changes no file), `lint`, `test`, and the e2e
      suite once per provider the harness knows
@@ -341,13 +384,16 @@ tests is the tree that merges, and the tag step checks it.
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, lint, test, perf, soak]`, so packaging does not begin unless ref validation and all four gates pass.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
      - Every entry runs `./scripts/build.sh package`, validates its own artifact structure, and uploads its assets as the `release-<platform>` workflow artifact. The macOS entry runs `apps/macos/scripts/verify-package.sh --install`: it checks what the installer holds, installs it on the runner, and checks that `vapor` is on the `PATH` and finds the daemon inside the app.
-     - `publish` (on `ubuntu-latest`, the only job with `contents: write`) downloads every platform's assets into `dist/`, writes one `Checksums.txt` with a SHA-256 line per asset, builds the release body with `scripts/notes.sh` (one line on what the Mac app runs on, then the changelog section of the tag, cut at GitHub's limit with a link to the changelog when it is longer), and creates or updates the GitHub Release. Assets are uploaded with replacement (`--clobber`) while the release is a draft. The job refuses to replace the assets of a published release.
+     - `publish` (on `ubuntu-latest`, the only job with `contents: write`) downloads every platform's assets into `dist/`, writes one `Checksums.txt` with a SHA-256 line per asset, builds the release body with `scripts/notes.sh` (one line on what the Mac app runs on, then the changelog section of the tag, cut at GitHub's limit with a link to the changelog when it is longer), and creates or updates the GitHub Release. Assets are uploaded with replacement (`--clobber`) while the release is a draft. The job refuses to replace the assets of a published release. Its last step, `./scripts/rollback.sh --draft <tag>`, proves that the draft holds every file that `Checksums.txt` names, with the same SHA-256, and no other.
 
 7. Publish policy
    - Every release is created as a draft for operator verification before publishing.
+   - Do step 8 on the draft. Directly before the publish, run `./scripts/rollback.sh --draft v<version>` again, because a draft can change after the job, and read the immutable releases setting ("Immutable releases", above).
+   - The publish locks the files and the tag. `gh release view v<version> --json isImmutable` then says `true`, and `./scripts/rollback.sh` passes and names the release.
+   - When it says `false`, the setting was off at the publish, and the files of this release can still change. Tell the owner, who turns the setting on again. GitHub's changelog says that such a release stays open to changes until it is published again. Nobody has tried that here.
    - Prerelease tags are marked prerelease in GitHub Release metadata.
 
-8. Post-run verification
+8. Post-run verification, on the draft
      - Confirm release assets include:
        - `Vapor-macos-arm64.pkg`
        - `Checksums.txt` (one `sha256sum` line per asset, verifiable with `sha256sum -c` next to the downloaded files)
@@ -416,9 +462,9 @@ are in, since a prerelease signs when the material is present.
 - Rerun the existing tag workflow from GitHub Actions; do not create a manual release run from a branch ref.
 - Asset uploads use replacement semantics (`gh release upload --clobber`)
   while the release is a draft. A rerun on a published release fails
-  before it changes the notes or the assets: users may hold the
-  published files and their checksums, and the owner may have edited
-  the notes, so a published release is corrected with a new tag.
+  before it changes the notes or the assets: GitHub refuses a change of
+  the published files, and the owner may have edited the notes. A
+  published release is corrected with a new version.
 - A draft release object is reused and edited in place when present.
 - If rerun still fails, follow `docs/operations/release-incident-playbook.md`.
 
@@ -443,16 +489,18 @@ Two checks stand behind this:
   installer, that every asset it names is there, that no other asset
   is, and that the SHA-256 GitHub computed for each one is the one in
   the file. It reads, and changes nothing. With no published release it
-  passes and says so.
+  passes and says so. `--draft <tag>` does the same for one draft.
 
-The second check cannot see a release that a person deleted, and it
-passes when a person replaced an installer and `Checksums.txt`
-together. So the rules are:
+A published release is locked, so what the second check finds in one
+was already wrong at the publish, and it stays wrong. The check cannot
+see a release that a person deleted. So the rules are:
 
-- Do not delete a published release, and do not change its assets. The
-  one exception is the repair of a damaged release
+- Do not delete a published release. The one exception is a release
+  that `./scripts/rollback.sh` refuses: nothing can repair it, and it
+  stops the preflight of every later release, the one that corrects it
+  too. Only the incident owner deletes it
   (`release-incident-playbook.md`, scenario 8).
-- Do not move or rewrite release tags.
+- Do not move, rewrite, or delete the tag of a published release.
 - If a release is broken:
   - Keep the failing draft for audit context.
   - Merge the correction through a pull request, then release a new version (for example `v0.2.1`) with the flow above.
@@ -465,7 +513,7 @@ together. So the rules are:
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (`format`, `lint`, `test`, e2e for every provider, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, `format`, `lint`, `test`, e2e for every provider, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.
@@ -477,5 +525,7 @@ together. So the rules are:
 - [ ] A stable tag's packaged `vapor doctor` shows the built-in Google
       Drive client (the macOS package job checks it).
 - [ ] Stable release installer is signed, notarized, and stapled, and holds the signed, stapled app bundle.
-- [ ] Checksums present and verified.
-- [ ] Draft reviewed and published by maintainer.
+- [ ] Checksums present and verified: `./scripts/rollback.sh --draft v<version>` passes directly before the publish.
+- [ ] The immutable releases setting is on directly before the publish (`gh api repos/neoxelox/vapor/immutable-releases`).
+- [ ] Draft reviewed and published by maintainer. Nothing in it can be corrected after that.
+- [ ] `gh release view v<version> --json isImmutable` says `true`, and `./scripts/rollback.sh` passes.

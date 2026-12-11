@@ -349,8 +349,8 @@ trash gets another name with the same request, and a file that it holds
 in the trash stays there for ten seconds. The look of a removal then
 leaves that file in the trash, since a request put it there. It starts
 no daemon and costs about 270 requests.
-`./scripts/release.sh` runs it first, so a sign-in that is missing or
-over stops the gate at its start.
+`./scripts/release.sh` runs it before its first leg, so a sign-in that
+is missing or over stops the gate at its start.
 
 ### One folder for each run
 

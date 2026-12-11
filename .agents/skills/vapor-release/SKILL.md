@@ -23,14 +23,17 @@ form; the runbook wins on any disagreement.
    `Unreleased`; the script only checks that the section exists and
    stops with "CHANGELOG.md missing section" when it does not.
 4. `./scripts/release.sh` green on the release commit, on its branch,
-   before the push: the format check, lint, Tier 1, the e2e suite once
-   per provider, one soak cell of 30 minutes against Google Drive, and
-   the Tier VM suite. Tier VM is the last leg and
-   needs Tart and the guest image on this Mac: check
-   `./scripts/vm.sh --list` and `tart list --source oci` before the
-   gate starts (`vapor-vm`). The Google Drive leg of the e2e suite
-   runs here, with the dedicated test account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
-   client, exported or in `.env`. The gate asks Google first, and
+   before the push: the immutable releases setting of the repository,
+   the format check, lint, Tier 1, the e2e suite once per provider, one
+   soak cell of 30 minutes against Google Drive, and the Tier VM suite.
+   The setting comes first and needs the `gh` sign-in of an admin. When
+   it is off, stop and tell the owner: only the owner asks for a change
+   of a setting. Tier VM is the last leg and needs Tart and the guest
+   image on this Mac: check `./scripts/vm.sh --list` and
+   `tart list --source oci` before the gate starts (`vapor-vm`). The
+   Google Drive leg of the e2e suite runs here, with the dedicated test
+   account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
+   client, exported or in `.env`. The gate asks Google before it runs a leg, and
    `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
    The soak cell runs after it in the same account (two-way, steady
    load, seed 7, `--throttle walk`, every fault that Google Drive
@@ -107,25 +110,32 @@ this flow: the release branch and the tag. Nothing else.
 
 ## The release workflow
 
-The tag triggers `release.yml`: preflight (tag format, `VERSION`
-match, ancestry on `main`, the subject of the release commit, the
-changelog section, and `./scripts/rollback.sh`: every published release
-still holds its installers), then `lint`, `test`, `perf`, and `soak` as
+The tag triggers `release.yml`: preflight (tag format, `VERSION` match,
+ancestry on `main`, the subject of the release commit, the changelog
+section, and `./scripts/rollback.sh`: every published release still
+holds its installers), then `lint`, `test`, `perf`, and `soak` as
 reusable workflows, then one `package (<platform>)` job per shipping
-platform, each of which pauses for its environment's required
-reviewer before the signing certificate is imported, then `publish`,
-which assembles the draft release from every platform's assets. The soak is the long leg: nine cells of 45
-minutes side by side on macOS and Linux runners, so the gates take
-about an hour. A paused run is not a broken run. Signing follows the
-tag on every platform: a stable tag refuses to package without the
-platform's signing secrets, a prerelease tag ships unsigned when none
-is configured. On macOS the material is two identities, set together:
-`VAPOR_SIGN_IDENTITY` for the app and `VAPOR_INSTALLER_SIGN_IDENTITY`
-for the installer. Adding a platform to the package matrix follows the
-recipe in `docs/operations/release-process.md`.
+platform, each of which pauses for its environment's required reviewer
+before the signing certificate is imported, then `publish`, which
+assembles the draft release from every platform's assets and compares it
+with its `Checksums.txt`. A person publishes the draft. The soak is the
+long leg: nine cells of 45 minutes side by side on macOS and Linux
+runners, so the gates take about an hour. A paused run is not a broken
+run. Signing follows the tag on every platform: a stable tag refuses to
+package without the platform's signing secrets, a prerelease tag ships
+unsigned when none is configured. On macOS the material is two
+identities, set together: `VAPOR_SIGN_IDENTITY` for the app and
+`VAPOR_INSTALLER_SIGN_IDENTITY` for the installer. Adding a platform to
+the package matrix follows the recipe in
+`docs/operations/release-process.md`.
 
 ## Post-run verification
 
+Verify the draft. The publish locks the files and the tag, and nothing
+corrects them after it (the runbook, "Immutable releases").
+
+- `./scripts/rollback.sh --draft v<version>` passes directly before the
+  publish, and the immutable releases setting is on.
 - Release assets: `Vapor-macos-arm64.pkg`, `Checksums.txt`.
 - The installer holds `Applications/Vapor.app` with
   `Contents/MacOS/Vapor`, `Contents/MacOS/vapord`, and
@@ -134,8 +144,10 @@ recipe in `docs/operations/release-process.md`.
   (`apps/macos/scripts/verify-package.sh <file>` checks it; the package
   job also installs it on its runner).
 - After the publish, `./scripts/rollback.sh` passes and names the
-  release. Never delete a published release or replace its assets: it
-  is what a user goes back to.
+  release, and `gh release view v<version> --json isImmutable` says
+  `true` (for `false`, see step 7 of the runbook). An agent never deletes a published release: it is what a user
+  goes back to. A wrong file in one is scenario 8 of the incident
+  playbook, and the way out is a new version.
 - Release notes match the `CHANGELOG.md` section for the tag.
 - Never open the packaged app on the host. Tier VM starts it in a
   guest, and the owner judges the look.
@@ -144,6 +156,6 @@ recipe in `docs/operations/release-process.md`.
 
 A rerun for the same tag is allowed while the release is a draft: it
 rewrites the notes and replaces the assets. A rerun on a published
-release fails before it changes anything, because users hold its files
-and its checksums; a published release is corrected with a new tag.
+release fails before it changes anything; a published release is
+corrected with a new version.
 Anything else goes through the incident playbook.

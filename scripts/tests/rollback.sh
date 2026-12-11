@@ -54,9 +54,10 @@ release() {
   printf '{"tag_name": "%s", "draft": %s, "assets": [%s]}' "$tag" "$draft" "$assets"
 }
 
-# Runs the check against the files of a case. Sets `said` and `status`.
+# check <files of the case> [<argument>]...
+# Runs the check against the files. Sets `said` and `status`.
 check() {
-  said="$(PATH="$TEST_ROOT/bin:$PATH" FAKE_GITHUB="$1" bash "$ROOT_DIR/scripts/rollback.sh" 2>&1)" && status=0 || status=$?
+  said="$(PATH="$TEST_ROOT/bin:$PATH" FAKE_GITHUB="$1" bash "$ROOT_DIR/scripts/rollback.sh" "${@:2}" 2>&1)" && status=0 || status=$?
 }
 
 expect() {
@@ -75,7 +76,7 @@ nothing_published_passes() {
   echo '[[]]' >"$files/releases.json"
   check "$files"
   expect 0 "no release is published"
-  [[ "$said" == "[rollback] reads the published releases on GitHub; it changes and removes nothing"* ]] ||
+  [[ "$said" == "[rollback] reads the releases on GitHub; it changes and removes nothing"* ]] ||
     fail "the first line says what the script does not do: $said"
 
   # A draft is not for users, and its assets may still change.
@@ -117,6 +118,27 @@ damaged_releases_fail() {
   expect 1 "v0.1.0: Checksums.txt names no installer"
 }
 
+# The draft of one tag, next to a draft and a published release that are
+# damaged and do not count.
+one_draft_is_checked() {
+  local files
+  files="$(github draft)"
+  echo "[[$(release v0.4.0 true 1 Vapor-macos-arm64.pkg "$INSTALLER_SHA"), \
+    $(release v0.3.0 true 1), \
+    $(release v0.2.0 false -)]]" >"$files/releases.json"
+  printf '%s  %s\n' "$INSTALLER_SHA" Vapor-macos-arm64.pkg >"$files/asset-1"
+  check "$files" --draft v0.4.0
+  expect 0 "v0.4.0: every installer is there"
+  check "$files" --draft v0.3.0
+  expect 1 "v0.3.0: Vapor-macos-arm64.pkg is missing"
+  expect 1 "do not publish this draft"
+  # A published release is not a draft that can still be corrected.
+  check "$files" --draft v0.2.0
+  expect 1 "there is no draft of v0.2.0"
+  check "$files" --draft
+  expect 2 "usage:"
+}
+
 an_unreadable_github_fails() {
   local files
   files="$(github unreadable)"
@@ -132,6 +154,7 @@ run_cases rollback-test "$TEST_ROOT" \
   nothing_published_passes \
   complete_releases_pass \
   damaged_releases_fail \
+  one_draft_is_checked \
   an_unreadable_github_fails
 
 echo "[rollback-test] OK"
