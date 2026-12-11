@@ -1,103 +1,122 @@
+/// What the app says about one profile, or about the whole install.
+///
+/// A profile has one of the first ten. They go from the worst to the
+/// best: a state in which nothing syncs is worse than one in which
+/// something syncs, and inside each of the two groups a state that needs
+/// the user is worse. The last three are of the whole install.
 public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
-  /// No daemon has answered yet: the app just started, or the daemon
-  /// did.
-  case checking = "Checking"
-  case idle = "Idle"
-  case queued = "Queued"
-  case syncing = "Syncing"
-  case throttled = "Throttled"
-  case suspended = "Suspended"
-  case paused = "Paused"
-  case stopped = "Stopped"
   case error = "Error"
+  /// A sync folder is gone, or another folder is in its place.
+  case folderNotFound = "Sync folder not found"
+  /// A question waits, a sign-in is needed, or the daemon is in the
+  /// pause after repeated crashes.
+  case needsYou = "Needs you"
+  case paused = "Paused"
+  case suspended = "Suspended"
+  /// The daemon did not say yet what it does: it has not answered, or it
+  /// still checks its folders.
+  case checking = "Checking"
+  /// Files keep failing. The others sync.
+  case filesCannotSync = "Some files cannot sync"
+  case throttled = "Throttled"
+  case syncing = "Syncing"
+  case idle = "Idle"
+  case notSetUp = "Not set up"
+  /// There are profiles, and each one is switched off.
+  case turnedOff = "Turned off"
+  case stopped = "Stopped"
 
+  /// The catalog key of the name of the state. The one of
+  /// `filesCannotSync` takes the number of them.
   public var labelLocalizationKey: String {
     switch self {
-    case .checking:
-      return "sync_state_checking_label"
-    case .idle:
-      return "sync_state_idle_label"
-    case .queued:
-      return "sync_state_queued_label"
-    case .syncing:
-      return "sync_state_syncing_label"
-    case .throttled:
-      return "sync_state_throttled_label"
-    case .suspended:
-      return "sync_state_suspended_label"
-    case .paused:
-      return "sync_state_paused_label"
-    case .stopped:
-      return "sync_state_stopped_label"
     case .error:
       return "sync_state_error_label"
+    case .folderNotFound:
+      return "sync_state_folder_not_found_label"
+    case .needsYou:
+      return "sync_state_needs_you_label"
+    case .paused:
+      return "sync_state_paused_label"
+    case .suspended:
+      return "sync_state_suspended_label"
+    case .checking:
+      return "sync_state_checking_label"
+    case .filesCannotSync:
+      return "sync_state_files_cannot_sync_label_format"
+    case .throttled:
+      return "sync_state_throttled_label"
+    case .syncing:
+      return "sync_state_syncing_label"
+    case .idle:
+      return "sync_state_idle_label"
+    case .notSetUp:
+      return "sync_state_not_set_up_label"
+    case .turnedOff:
+      return "sync_state_turned_off_label"
+    case .stopped:
+      return "sync_state_stopped_label"
     }
   }
 
   public var detailLocalizationKey: String {
     switch self {
-    case .checking:
-      return "sync_state_checking_detail"
-    case .idle:
-      return "sync_state_idle_detail"
-    case .queued:
-      return "sync_state_queued_detail"
-    case .syncing:
-      return "sync_state_syncing_detail"
-    case .throttled:
-      return "sync_state_throttled_detail"
-    case .suspended:
-      return "sync_state_suspended_detail"
-    case .paused:
-      return "sync_state_paused_detail"
-    case .stopped:
-      return "sync_state_stopped_detail"
     case .error:
       return "sync_state_error_detail"
+    case .folderNotFound:
+      return "sync_state_folder_not_found_detail"
+    case .needsYou:
+      return "sync_state_needs_you_detail"
+    case .paused:
+      return "sync_state_paused_detail"
+    case .suspended:
+      return "sync_state_suspended_detail"
+    case .checking:
+      return "sync_state_checking_detail"
+    case .filesCannotSync:
+      return "sync_state_files_cannot_sync_detail"
+    case .throttled:
+      return "sync_state_throttled_detail"
+    case .syncing:
+      return "sync_state_syncing_detail"
+    case .idle:
+      return "sync_state_idle_detail"
+    case .notSetUp:
+      return "sync_state_not_set_up_detail"
+    case .turnedOff:
+      return "sync_state_turned_off_detail"
+    case .stopped:
+      return "sync_state_stopped_detail"
     }
   }
 
-  /// Maps one read of the daemon onto the surface state. Order matters:
-  /// a daemon in `Error` or `Paused` says so before any queue or
-  /// throttle detail. A daemon that gave no answer is still `Checking`
-  /// while another read follows, and `Stopped` after the last one.
-  public static func from(_ reading: DaemonReading) -> SyncSurfaceState {
-    switch reading.service.health {
-    case .crashLoopPaused:
-      return .error
-    case .notInstalled, .stoppedExpected:
-      return .stopped
-    case .restartDeferred, .running:
-      break
+  /// Sync goes on only after the user did something.
+  public var needsUser: Bool {
+    switch self {
+    case .error, .folderNotFound, .needsYou:
+      return true
+    case .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle,
+      .notSetUp, .turnedOff, .stopped:
+      return false
     }
-    guard let status = reading.status else {
-      return reading.isFollowedUp ? .checking : .stopped
-    }
-    switch status.runState {
-    case VaporConstants.RunState.error:
-      return .error
-    case VaporConstants.RunState.paused, VaporConstants.RunState.unconfigured:
-      // No sync profile yet: nothing runs and nothing is wrong. Until
-      // the first-run flow exists the surface shows it as paused, with
-      // the daemon's reason, which names how to set a profile up.
-      return .paused
-    default:
-      break
-    }
-    if status.throttleState == VaporConstants.ThrottleState.suspended {
-      return .suspended
-    }
-    if status.queued == 0 {
-      return status.failed > 0 ? .error : .idle
-    }
-    if status.throttleState == VaporConstants.ThrottleState.throttled {
-      return .throttled
-    }
-    return .syncing
+  }
+
+  func isWorse(than other: SyncSurfaceState) -> Bool {
+    let order = Self.allCases
+    return order.firstIndex(of: self)! < order.firstIndex(of: other)!
   }
 }
 
+/// What the user can do about a state right where it shows.
+public enum StateAction: Equatable, Sendable {
+  case showQuestion
+  case signIn
+  case acknowledgeCrashLoop
+  case start
+}
+
 public struct AppShellState: Equatable, Codable, Sendable {
+  /// The state of the whole install: the worst one of its profiles.
   public var syncState: SyncSurfaceState
   public var configurationIssuePath: String?
   public var configurationIssueReason: String?
@@ -115,9 +134,19 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// item (user disabled it in System Settings, or MDM policy). The UI
   /// shows a hint with a shortcut to System Settings › Login Items.
   public var loginItemRequiresApproval: Bool
-  /// The daemon's own throttle reason, shown under the state label
-  /// while the daemon is running (diagnostic text, English).
+  /// Why the install is in `syncState`, in the words of the daemon or of
+  /// the CLI (English). `nil` when they give no reason.
   public var syncDetail: String?
+  /// Each profile that is switched on, in the order of the daemon. One
+  /// that the daemon does not speak for now has the state of the
+  /// install.
+  public var profiles: [ProfileState]
+  /// A daemon answered the last read, so a control that talks to it has
+  /// someone to talk to.
+  public var daemonIsReachable: Bool
+  /// The daemon was stopped, and its service is registered: a start
+  /// brings it back.
+  public var serviceIsStopped: Bool
   /// The daemon's notice that a restart-required setting changed.
   public var restartRequired: String?
   /// Questions the daemon parked until the user answers them
@@ -163,6 +192,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
     crashLoopPaused: Bool = false,
     loginItemRequiresApproval: Bool = false,
     syncDetail: String? = nil,
+    profiles: [ProfileState] = [],
+    daemonIsReachable: Bool = false,
+    serviceIsStopped: Bool = false,
     restartRequired: String? = nil,
     decisions: UInt64 = 0,
     scanIsWaiting: Bool = false,
@@ -188,6 +220,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
     self.crashLoopPaused = crashLoopPaused
     self.loginItemRequiresApproval = loginItemRequiresApproval
     self.syncDetail = syncDetail
+    self.profiles = profiles
+    self.daemonIsReachable = daemonIsReachable
+    self.serviceIsStopped = serviceIsStopped
     self.restartRequired = restartRequired
     self.decisions = decisions
     self.scanIsWaiting = scanIsWaiting
@@ -197,35 +232,6 @@ public struct AppShellState: Equatable, Codable, Sendable {
     self.otherVolumeFolders = otherVolumeFolders
     self.filesStillWritten = filesStillWritten
     self.actionFailure = actionFailure
-  }
-
-  /// The one line under the status label. Under Error or Paused the
-  /// run-state reason (a root that cannot be ensured, a decision waited
-  /// on) is what the user needs; a scan that waits or runs is next,
-  /// since it explains why a change has not moved yet; otherwise the
-  /// throttle reason explains the pace. `nil` when the daemon did not
-  /// answer or has nothing to say.
-  public static func syncDetail(
-    for syncState: SyncSurfaceState,
-    status: DaemonStatusSnapshot?
-  ) -> String? {
-    guard let status else {
-      return nil
-    }
-    if syncState == .error || syncState == .paused {
-      // The daemon's reason explains its own run state. An Error the app
-      // derived from failed changes comes with the reason of a healthy
-      // run ("watching ~/Vapor"), which would only mislead.
-      let explains =
-        status.runState == VaporConstants.RunState.error
-        || status.runState == VaporConstants.RunState.paused
-        || status.runState == VaporConstants.RunState.unconfigured
-      return explains ? status.runReason : nil
-    }
-    if (status.scanIsWaiting || status.scanIsRunning) && !status.reconcileDetail.isEmpty {
-      return status.reconcileDetail
-    }
-    return status.throttleReason.isEmpty ? nil : status.throttleReason
   }
 
   public static let initial = AppShellState(
@@ -260,14 +266,52 @@ public struct AppShellState: Equatable, Codable, Sendable {
     autoLaunchEnabled && !crashLoopPaused
   }
 
-  /// A running daemon answered the last status read, so a control that
-  /// talks to it (Sync now) has someone to talk to.
-  public var daemonIsReachable: Bool {
+  /// The profile that gives the install its state, the first one when
+  /// several are in it.
+  public var worstProfile: ProfileState? {
+    ProfileState.worst(of: profiles)
+  }
+
+  /// The profiles differ, so a word about the install has to say which
+  /// one it is about.
+  public var profilesDiffer: Bool {
+    Set(profiles.map(\.syncState)).count > 1
+  }
+
+  /// How many files the state of the install is about, while that state
+  /// is that some cannot sync.
+  public var blockedFiles: UInt64 {
+    profilesDiffer
+      ? worstProfile?.blockedFiles ?? 0 : profiles.reduce(0) { $0 + $1.blockedFiles }
+  }
+
+  /// There is a daemon to ask and a profile to sync.
+  public var canSync: Bool {
+    daemonIsReachable && !profiles.isEmpty
+  }
+
+  /// A pause of the user holds a profile.
+  public var isPaused: Bool {
+    profiles.contains(where: \.isPaused)
+  }
+
+  /// The one thing to do about the state of the install, if there is
+  /// one.
+  public var stateAction: StateAction? {
+    if crashLoopPaused {
+      return .acknowledgeCrashLoop
+    }
     switch syncState {
-    case .checking, .stopped:
-      return false
-    case .idle, .queued, .syncing, .throttled, .suspended, .paused, .error:
-      return !crashLoopPaused
+    case .folderNotFound:
+      return .showQuestion
+    case .needsYou:
+      return signInRequired.contains { $0.profileId == worstProfile?.id }
+        ? .signIn : .showQuestion
+    case .stopped:
+      return serviceIsStopped && autoLaunchEnabled ? .start : nil
+    case .error, .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle,
+      .notSetUp, .turnedOff:
+      return nil
     }
   }
 
@@ -276,8 +320,8 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// conflict, acknowledge a crash-loop pause, approve the login item,
   /// restart after a restart-required setting, fix an unreadable config
   /// file, look at an Error state (a sync root the daemon cannot
-  /// ensure, a failed intent), which the status text already labels
-  /// "Action required", or at a daemon that did not start with the app.
+  /// ensure, a failed intent), or at a daemon that did not start with
+  /// the app.
   /// Nobody looks at the app then, as with a start at login; every
   /// other failure is the answer to a click. The menu bar mark turns
   /// the brand colour while this holds.
@@ -288,7 +332,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
       || loginItemRequiresApproval
       || restartRequired != nil
       || hasConfigurationIssue
-      || syncState == .error
+      || syncState.needsUser
       || actionFailure?.action == .bootstrap
   }
 }

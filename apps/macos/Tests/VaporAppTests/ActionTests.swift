@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 import VaporTestSupport
@@ -61,15 +62,23 @@ private final class RecordingRuntime: AppRuntimeControlling {
 @MainActor
 @Test
 func theDaemonIsReadAfterEveryAction() async throws {
-  let actions: [(operation: String, start: @MainActor (AppShellViewModel) -> Void)] = [
-    ("reconcile", { $0.syncNow() }),
-    ("restart", { $0.restartDaemon() }),
-    ("uninstall(keep-running)", { $0.toggleAutoLaunch() }),
-    ("uninstall(stop-now)", { $0.disableAutoLaunchAndStopNow() }),
+  typealias Action = (
+    operation: String, runState: String, start: @MainActor (AppShellViewModel) -> Void
+  )
+  let actions: [Action] = [
+    ("reconcile", "running", { $0.syncNow() }),
+    ("pause(all)", "running", { $0.pauseSync() }),
+    ("pause(default)", "running", { $0.pauseSync(profile: "default") }),
+    ("resume(all)", "paused", { $0.resumeSync() }),
+    ("resume(default)", "paused", { $0.resumeSync(profile: "default") }),
+    ("restart", "running", { $0.restartDaemon() }),
+    ("uninstall(keep-running)", "running", { $0.toggleAutoLaunch() }),
+    ("uninstall(stop-now)", "running", { $0.disableAutoLaunchAndStopNow() }),
   ]
   for action in actions {
     for failure in [nil, RecordingServiceController.Failure()] {
       let app = try AppFixture()
+      app.controller.statuses = [.sample(runState: action.runState)]
       app.viewModel.apply(
         DaemonReading(
           service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
@@ -81,7 +90,6 @@ func theDaemonIsReadAfterEveryAction() async throws {
 
       #expect(
         app.controller.operations.prefix(3) == [action.operation, "service-status", "status"])
-      #expect(app.viewModel.state.syncState == .idle, "\(action.operation) left no new state")
       #expect((app.viewModel.state.actionFailure != nil) == (failure != nil))
     }
   }
@@ -121,6 +129,25 @@ func aReadThatStartedBeforeAToggleDoesNotPutItBack() async throws {
   #expect(!app.viewModel.state.autoLaunchEnabled)
   app.viewModel.apply(before)
   #expect(app.viewModel.state.autoLaunchEnabled)
+}
+
+@MainActor
+@Test
+func aReadThatBeganBeforeAnActionEndedChangesNothing() async throws {
+  let app = try AppFixture()
+  var seen: [Bool] = []
+  let watch = app.viewModel.$state.map(\.autoLaunchEnabled).removeDuplicates()
+    .sink { seen.append($0) }
+  defer { watch.cancel() }
+
+  let answer = app.readThatWaits()
+  app.viewModel.toggleAutoLaunch()
+  await app.settle(app.viewModel.lifecycleQueue)
+  answer()
+  await app.settle()
+
+  #expect(seen == [true, false], "the old setting is not on the screen again")
+  #expect(app.controller.operations.filter { $0 == "service-status" }.count == 2)
 }
 
 @MainActor
@@ -183,6 +210,13 @@ func aFailureGoesWhenTheDaemonShowsWhatTheActionWasFor() throws {
   #expect(read(nil, .crashLoopPaused) == .acknowledgeCrashLoop)
   #expect(read(nil, .stoppedExpected) == nil)
 
+  fail(.pause)
+  #expect(read(.sample()) == .pause)
+  #expect(read(.sample(runState: "paused")) == nil)
+  fail(.resume)
+  #expect(read(.sample(runState: "paused")) == .resume)
+  #expect(read(.sample()) == nil)
+
   fail(.syncNow)
   #expect(read(.sample()) == .syncNow)
   #expect(read(.sample(reconcileState: "running")) == nil)
@@ -190,6 +224,123 @@ func aFailureGoesWhenTheDaemonShowsWhatTheActionWasFor() throws {
   // No read of the daemon says that a file was written.
   fail(.language)
   #expect(read(.sample()) == .language)
+}
+
+@MainActor
+@Test
+func aFailedPauseOrResumeLooksAtTheProfilesThatItWasFor() throws {
+  let app = try AppFixture()
+  /// Whether the sentence about `action` is still there after a read
+  /// with these run states.
+  func stays(_ action: ShellAction, of profile: String?, _ home: String, _ work: String) -> Bool {
+    app.viewModel.state.actionFailure = ActionFailure(
+      action: action, profileId: profile, reason: "why")
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(
+          profiles: [.sample(id: "home", runState: home), .sample(id: "work", runState: work)])))
+    return app.viewModel.state.actionFailure != nil
+  }
+
+  // One profile: what the other one does is no answer.
+  #expect(stays(.pause, of: "work", "paused", "running"))
+  #expect(!stays(.pause, of: "work", "running", "paused"))
+  #expect(stays(.resume, of: "work", "running", "paused"))
+  #expect(!stays(.resume, of: "work", "paused", "running"))
+
+  // Every profile: one that was paused before is not enough.
+  #expect(stays(.pause, of: nil, "paused", "running"))
+  #expect(!stays(.pause, of: nil, "paused", "paused"))
+  #expect(stays(.resume, of: nil, "paused", "running"))
+  #expect(!stays(.resume, of: nil, "running", "running"))
+
+  // A profile in error shows no pause, so it holds nothing up and
+  // settles nothing.
+  #expect(!stays(.pause, of: nil, "error", "paused"))
+  #expect(stays(.pause, of: nil, "error", "error"))
+  #expect(stays(.pause, of: "home", "error", "paused"))
+}
+
+@MainActor
+@Test
+func aPauseOfOneProfileIsNoneOfTheOthers() async throws {
+  let app = try AppFixture()
+  func profiles(_ home: String, _ work: String) -> DaemonStatusSnapshot {
+    .sample(
+      profiles: [
+        .sample(id: "home", name: "Home", runState: home),
+        .sample(id: "work", name: "Work", runState: work),
+      ])
+  }
+  app.controller.statuses = [profiles("running", "paused")]
+  app.viewModel.pauseSync(profile: "work")
+  await app.settle()
+  #expect(app.viewModel.state.profiles.map(\.isPaused) == [false, true])
+  #expect(app.viewModel.state.isPaused)
+  #expect(app.viewModel.statusLine == "Paused · Work")
+
+  // The daemon takes the request a moment after it accepted it, so the
+  // reads go on until it shows.
+  let settled = AppShellViewModel.isPaused(true, profile: "work")
+  #expect(settled(reading(profiles("running", "paused")), 0))
+  #expect(!settled(reading(profiles("paused", "running")), 0))
+  let allSettled = AppShellViewModel.isPaused(false, profile: nil)
+  #expect(!allSettled(reading(profiles("running", "paused")), 0))
+  #expect(allSettled(reading(profiles("running", "running")), 0))
+
+  app.controller.failures["resume(work)"] = VaporCLIServiceError.refused(
+    arguments: [], reason: "no daemon runs")
+  app.viewModel.resumeSync(profile: "work")
+  await app.settle()
+  #expect(
+    app.viewModel.state.actionFailure
+      == ActionFailure(action: .resume, profileId: "work", reason: "no daemon runs"))
+}
+
+@MainActor
+@Test
+func theStatusLineNamesTheProfileThatTheStateIsAbout() throws {
+  let app = try AppFixture()
+  func line(_ profiles: [ProfileStatusSnapshot]) -> String {
+    app.viewModel.apply(reading(.sample(provider: "gdrive", profiles: profiles)))
+    return app.viewModel.statusLine
+  }
+  let home = ProfileStatusSnapshot.sample(id: "home", name: "Home", provider: "gdrive")
+
+  #expect(line([home]) == "Idle · Google Drive", "there is one profile")
+  #expect(line([home, .sample(id: "work")]) == "Idle", "the line is about all of them")
+  #expect(line([home, .sample(id: "work", runState: "paused")]) == "Paused · work")
+  #expect(
+    line([home, .sample(id: "work", name: "Work", blocked: 3)]) == "3 files cannot sync · Work")
+  #expect(line([.sample(provider: "gdrive", blocked: 1)]) == "1 file cannot sync · Google Drive")
+
+  app.viewModel.apply(
+    reading(.sample(runState: "unconfigured", runReason: "no sync profile yet", profiles: [])))
+  #expect(app.viewModel.statusLine == "Not set up", "there is no provider to name")
+  #expect(app.viewModel.statusReason == "no sync profile yet")
+}
+
+@MainActor
+@Test
+func theProfilesStayWhenTheDaemonGoes() throws {
+  let app = try AppFixture()
+  app.viewModel.apply(
+    reading(.sample(profiles: [.sample(id: "home", name: "Home", runState: "paused")])))
+  #expect(app.viewModel.state.canSync)
+
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .stoppedExpected, autoLaunchEnabled: true),
+      status: nil))
+
+  #expect(
+    app.viewModel.state.profiles == [
+      ProfileState(id: "home", name: "Home", providerKind: "filesystem", syncState: .stopped)
+    ])
+  #expect(!app.viewModel.state.canSync)
+  #expect(app.viewModel.state.stateAction == .start)
+  #expect(app.viewModel.statusReason == app.viewModel.localized("sync_state_stopped_detail"))
 }
 
 @MainActor
@@ -224,15 +375,7 @@ func nothingReadsTheDaemonAfterQuit() async throws {
   #expect(app.controller.operations == ["stop"])
 }
 
-@MainActor
-@Test
-func aLongReasonTakesSeveralItemsOfTheMenu() {
-  let path = String(repeating: "/folder", count: 20)
-  let reason = "Start at login did not change: the service belongs to the install at \(path) now"
-
-  let lines = MenuText.lines(of: reason)
-
-  #expect(lines.joined(separator: " ") == reason)
-  #expect(lines.allSatisfy { $0.count <= MenuText.longestLine || $0 == path })
-  #expect(lines.count == 4)
+private func reading(_ status: DaemonStatusSnapshot) -> DaemonReading {
+  DaemonReading(
+    service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: status)
 }

@@ -211,14 +211,13 @@ change that a user sees gives the owner:
    the CLI (`ctx.vapor_ok("pause")`, `ctx.status()`); assert with
    `ensure!`; take `ctx.shot("step")` at each step a reader wants to
    see.
-4. Name a control in a window by its accessibility identifier. A new
-   control gets one in
+4. Name a control in a window, or an item of the menu bar menu
+   (`ctx.click_menu_item(MENU_PAUSE)`), by its accessibility
+   identifier. A new control gets one in
    `apps/macos/Sources/VaporCore/AccessibilityID.swift`, a modifier in
    the view, and a constant in `tools/vm/src/scenario.rs`. A Tier 1
    test reads every `"id=..."` selector of the harness and fails when
-   the app does not define its identifier. An item of the menu bar
-   menu has no identifier; name it by its catalog key
-   (`ctx.menu_item(key)`).
+   the app does not define its identifier.
 5. Compare a text of the app with the catalog (`ctx.copy.get(key)`,
    `ctx.wait_text`), never with a sentence in the scenario. A text of
    macOS itself (a system menu item, a Finder window) is a literal,

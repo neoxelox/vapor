@@ -4,18 +4,62 @@ import VaporCore
 extension AppShellViewModel {
   /// The user's on-demand sync: the daemon scans both roots without
   /// waiting for an idle moment and releases deferred work. The daemon
-  /// takes the request a moment after it accepted it, so the first read
-  /// can still show the state before the scan.
+  /// takes the request a moment after it accepted it, so a read in the
+  /// first second can still show the state before the scan.
   public func syncNow() {
     logger.info("Requesting an on-demand sync")
-    let scanEnded: DaemonHealthMonitor.Settled = { reading, readsBefore in
-      readsBefore > 0 && reading.isSettled && reading.status?.scanIsRunning != true
+    let scanEnded: DaemonHealthMonitor.Settled = { reading, waited in
+      waited >= VaporConstants.Daemon.followUpFirstDelaySeconds
+        && reading.isSettled && reading.status?.scanIsRunning != true
     }
     perform(.syncNow, until: scanEnded) { try $0.reconcile() }
   }
 
+  /// Holds sync until the user resumes it, of one profile or of all of
+  /// them when `profile` is `nil`.
+  public func pauseSync(profile: String? = nil) {
+    logger.info("Requesting a pause", metadata: ["profile": profile ?? "all"])
+    perform(.pause, profile: profile, until: Self.isPaused(true, profile: profile)) {
+      try $0.pause(profile: profile)
+    }
+  }
+
+  /// Ends the pause, with the same choice.
+  public func resumeSync(profile: String? = nil) {
+    logger.info("Requesting a resume", metadata: ["profile": profile ?? "all"])
+    perform(.resume, profile: profile, until: Self.isPaused(false, profile: profile)) {
+      try $0.resume(profile: profile)
+    }
+  }
+
+  /// The daemon takes a pause and a resume a moment after it accepted
+  /// them.
+  nonisolated static func isPaused(
+    _ paused: Bool, profile: String?
+  ) -> DaemonHealthMonitor.Settled {
+    { reading, _ in
+      reading.status.map { shows(pause: paused, of: profile, in: $0) } ?? reading.isSettled
+    }
+  }
+
+  /// Whether `status` shows the pause of a profile, or of all of them
+  /// when `profile` is `nil`, or with `pause` false, shows that there is
+  /// none. A profile in error keeps that state under a pause, so it
+  /// tells nothing about one.
+  nonisolated static func shows(
+    pause: Bool, of profile: String?, in status: DaemonStatusSnapshot
+  ) -> Bool {
+    let runStates = status.profiles
+      .filter { profile == nil || $0.id == profile }
+      .map(\.runState)
+      .filter { $0 != VaporConstants.RunState.error }
+    return pause
+      ? !runStates.isEmpty && runStates.allSatisfy { $0 == VaporConstants.RunState.paused }
+      : !runStates.contains(VaporConstants.RunState.paused)
+  }
+
   /// Stop and start the daemon. Offered whenever the daemon reports a
-  /// restart-required configuration change, and always from the menu bar
+  /// restart-required configuration change, and always in Diagnostics
   /// while `AppShellState.canRestart` holds. With auto-launch off there is
   /// no service to restart; the CLI says so, and the read after it shows
   /// the daemon as stopped rather than failed.
@@ -27,7 +71,7 @@ extension AppShellViewModel {
       guard let self, case .success(let result) = outcome else {
         return
       }
-      self.reportHeldBackStart(result, of: .restart)
+      self.reportPausedStart(result, of: .restart)
       if result == .notInstalled {
         self.logger.warning(
           "Daemon restart requested with no background service registered; turn on auto-launch to run sync in the background"

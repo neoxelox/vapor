@@ -1,10 +1,17 @@
 import Foundation
+import Synchronization
 
 /// What one read of the daemon found.
 public struct DaemonReading: Equatable, Sendable {
   public var service: ServiceStatusSnapshot
   /// The daemon's own status, `nil` when no daemon answered.
   public var status: DaemonStatusSnapshot?
+  /// The questions that wait for the user, `nil` when the status counts
+  /// some and the list could not be read.
+  public var questions: OpenQuestionList?
+  /// There are profiles, and each one is switched off. The status has
+  /// the same run state for that as for no profile at all.
+  public var everyProfileIsOff: Bool
   /// Another read follows within seconds, because the daemon was
   /// between two states in this one.
   public var isFollowedUp: Bool
@@ -12,10 +19,14 @@ public struct DaemonReading: Equatable, Sendable {
   public init(
     service: ServiceStatusSnapshot,
     status: DaemonStatusSnapshot?,
+    questions: OpenQuestionList? = OpenQuestionList(),
+    everyProfileIsOff: Bool = false,
     isFollowedUp: Bool = false
   ) {
     self.service = service
     self.status = status
+    self.questions = questions
+    self.everyProfileIsOff = everyProfileIsOff
     self.isFollowedUp = isFollowedUp
   }
 
@@ -44,10 +55,18 @@ public struct DaemonReading: Equatable, Sendable {
 /// that every install registers, so a crashed daemon comes back with
 /// the app closed too. When the daemon is running the read also takes
 /// `vapor status --json`, so the UI can show what the daemon is doing.
+/// So a read is two processes. The status only counts the questions that
+/// wait for the user, and it has no row for a profile that is switched
+/// off. The list of either takes one process more, which runs when what
+/// the status says about it changes, and when somebody looks
+/// (`refresh`). Between those moments the last answer stands, because a
+/// question can wait for days.
 ///
 /// A read that was asked for (`readNow`) can come too early: a daemon
 /// that just started answers nothing for a moment. Such a read is
-/// followed by a few more, bounded by a count and by a time.
+/// followed by a few more. All the requests that wait share them, so
+/// more actions do not mean more of those reads, and no action ends what
+/// another one waits for.
 public final class DaemonHealthMonitor: @unchecked Sendable {
   public static let defaultInterval: TimeInterval =
     VaporConstants.Daemon.healthTickIntervalSeconds
@@ -55,17 +74,50 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// Runs a closure on the monitor's queue after a delay.
   typealias Scheduler = (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
-  /// Says that a read shows where the daemon arrived, so that no other
-  /// one has to follow. The number is how many reads of the same request
-  /// came before it.
-  public typealias Settled = @Sendable (DaemonReading, Int) -> Bool
+  /// Says that a read shows where the daemon arrived, so that the
+  /// request needs no other one. The time is how long after the request
+  /// the read began.
+  public typealias Settled = @Sendable (DaemonReading, TimeInterval) -> Bool
 
-  /// The reads of one request.
+  /// What somebody waits for.
   private struct Request {
-    let id: Int
+    let id = UUID()
     let startedAt: TimeInterval
     let isSettled: Settled
-    var followUps = 0
+  }
+
+  /// What a status says about the questions that wait: how many each
+  /// profile has, and why a profile is in error, which names the
+  /// question that holds it.
+  private struct QuestionCount: Equatable {
+    let profileId: String
+    let count: UInt64
+    let error: String?
+
+    init(_ profile: ProfileStatusSnapshot) {
+      profileId = profile.id
+      count = profile.decisions
+      error = profile.runState == VaporConstants.RunState.error ? profile.runReason : nil
+    }
+  }
+
+  /// The last answer to a question that costs a process, and what it
+  /// was asked for.
+  private struct Remembered<Key: Equatable, Answer> {
+    private var last: (key: Key, answer: Answer)?
+
+    mutating func answer(for key: Key, ask: () -> Answer) -> Answer {
+      if let last, last.key == key {
+        return last.answer
+      }
+      let answer = ask()
+      last = (key, answer)
+      return answer
+    }
+
+    mutating func forget() {
+      last = nil
+    }
   }
 
   private let manager: DaemonLifecycleManager
@@ -74,17 +126,30 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   let queue: DispatchQueue
   private let clock: () -> TimeInterval
   private let schedule: Scheduler
-  private let onReading: @Sendable (DaemonReading) -> Void
+  private let onReading: @Sendable (DaemonReading, Int) -> Void
   private let onFailure: @Sendable (any Error) -> Void
   private let logger: StructuredLogger
+  private let requests = Mutex(0)
   /// On `queue` only, as is everything below.
   private var timer: DispatchSourceTimer?
-  private var lastRequestID = 0
+  /// The requests that wait. While there is one, a follow-up is
+  /// scheduled.
+  private var open: [Request] = []
+  /// Counts the follow-ups that were scheduled. Only the last one runs.
+  private var lastFollowUp = 0
+  /// When the last `followUpReadsMax` follow-ups began.
+  private var followUps: [TimeInterval] = []
+  /// The open questions, `nil` when their list could not be read.
+  private var listedQuestions = Remembered<[QuestionCount], OpenQuestionList?>()
+  /// Whether the install has a profile at all, by the reason that the
+  /// daemon gives for running none.
+  private var hasProfiles = Remembered<String?, Bool>()
   private var isStopped = false
 
+  /// `onReading` gets `lastRequest` as it was when the read began.
   public convenience init(
     manager: DaemonLifecycleManager,
-    onReading: @escaping @Sendable (DaemonReading) -> Void,
+    onReading: @escaping @Sendable (DaemonReading, Int) -> Void,
     onFailure: @escaping @Sendable (any Error) -> Void
   ) {
     let queue = DispatchQueue(label: "sh.arn.vapor.daemon-health", qos: .utility)
@@ -105,7 +170,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     clock: @escaping () -> TimeInterval,
     schedule: @escaping Scheduler,
     logger: StructuredLogger = StructuredLogger(component: "daemon-health"),
-    onReading: @escaping @Sendable (DaemonReading) -> Void,
+    onReading: @escaping @Sendable (DaemonReading, Int) -> Void,
     onFailure: @escaping @Sendable (any Error) -> Void
   ) {
     self.manager = manager
@@ -130,7 +195,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
       let source = DispatchSource.makeTimerSource(queue: queue)
       source.schedule(deadline: .now() + interval, repeating: interval)
       source.setEventHandler { [weak self] in
-        self?.read(for: nil)
+        self?.read()
       }
       source.resume()
       self.timer = source
@@ -148,83 +213,151 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
       timer?.cancel()
       timer = nil
       isStopped = true
+      open = []
     }
   }
 
+  /// The number of the last `readNow`. It counts from the call, so a
+  /// read that runs at that moment has an older number.
+  public var lastRequest: Int {
+    requests.withLock { $0 }
+  }
+
   /// Asks for a read as soon as the one that may run has ended, and for
-  /// more of them, within the bounds, while `isSettled` is false. A new
-  /// request takes the place of the one before it.
+  /// more of them while `isSettled` is false, for `effectWaitSeconds`.
   public func readNow(
     until isSettled: @escaping Settled = { reading, _ in reading.isSettled }
   ) {
+    requests.withLock { $0 += 1 }
+    queue.async { [weak self] in
+      self?.serve(isSettled)
+    }
+  }
+
+  /// Reads the daemon and the lists again, for somebody who looks now.
+  /// One read is enough while others follow.
+  public func refresh() {
     queue.async { [weak self] in
       guard let self else {
         return
       }
-      self.lastRequestID += 1
-      self.read(
-        for: Request(id: self.lastRequestID, startedAt: self.clock(), isSettled: isSettled))
+      self.listedQuestions.forget()
+      self.hasProfiles.forget()
+      if self.open.isEmpty {
+        self.serve { reading, _ in reading.isSettled }
+      } else {
+        self.read()
+      }
     }
   }
 
-  /// One read: for a request, or for the timer when there is none. A
-  /// failed one (the CLI could not be spawned) is logged and never
-  /// fatal; it is reported when no other read of the request follows.
-  private func read(for request: Request?) {
+  /// Reads for a new request. One that needs more reads starts the waits
+  /// between them again, for every request that is open.
+  private func serve(_ isSettled: @escaping Settled) {
     guard !isStopped else {
       return
     }
-    var next: TimeInterval?
+    let request = Request(startedAt: clock(), isSettled: isSettled)
+    open.append(request)
+    read()
+    if open.last?.id == request.id {
+      follow(0)
+    }
+  }
+
+  /// One read, which serves every open request. A request ends when the
+  /// read shows what it waits for, or when its time is over. A read that
+  /// failed (the CLI could not be spawned) is logged and never fatal; it
+  /// is reported when no other read follows.
+  private func read() {
+    let lastRequest = self.lastRequest
+    let start = clock()
+    open.removeAll { start - $0.startedAt >= VaporConstants.Daemon.effectWaitSeconds }
     do {
       let service = try manager.serviceStatus()
       let answer = service.health == .running ? Result { try manager.daemonStatus() } : nil
       var reading = DaemonReading(service: service, status: try? answer?.get())
-      next = request.flatMap { $0.isSettled(reading, $0.followUps) ? nil : delay(after: $0) }
-      reading.isFollowedUp = next != nil
+      if let status = reading.status {
+        reading.questions = questions(for: status)
+        reading.everyProfileIsOff = everyProfileIsOff(in: status)
+      }
+      open.removeAll { $0.isSettled(reading, start - $0.startedAt) }
+      reading.isFollowedUp = !open.isEmpty
       if !reading.isFollowedUp {
         log(service.health, answer)
       }
-      onReading(reading)
+      onReading(reading, lastRequest)
     } catch {
       logger.error(
         "Daemon health check failed",
         metadata: ["error": String(describing: error)]
       )
-      next = request.flatMap { delay(after: $0) }
-      if next == nil {
+      if open.isEmpty {
         onFailure(error)
       }
     }
     // The next tick counts from this read, so the two never run one
     // right after the other.
     timer?.schedule(deadline: .now() + interval, repeating: interval)
-    if let request, let next {
-      follow(request, after: next)
+  }
+
+  private func questions(for status: DaemonStatusSnapshot) -> OpenQuestionList? {
+    guard status.decisions > 0 else {
+      listedQuestions.forget()
+      return OpenQuestionList()
+    }
+    return listedQuestions.answer(for: status.profiles.map(QuestionCount.init)) {
+      list("questions") { try manager.openQuestions() }
     }
   }
 
-  /// The wait before the next read of `request`, `nil` at its bounds.
-  private func delay(after request: Request) -> TimeInterval? {
-    let doubled =
-      VaporConstants.Daemon.followUpFirstDelaySeconds * pow(2, Double(request.followUps))
-    let delay = min(doubled, VaporConstants.Daemon.followUpLongestDelaySeconds)
-    let elapsed = clock() - request.startedAt
-    guard request.followUps < VaporConstants.Daemon.followUpReadsMax,
-      elapsed + delay <= VaporConstants.Daemon.followUpWindowSeconds
-    else {
+  private func everyProfileIsOff(in status: DaemonStatusSnapshot) -> Bool {
+    guard status.runState == VaporConstants.RunState.unconfigured else {
+      hasProfiles.forget()
+      return false
+    }
+    return hasProfiles.answer(for: status.runReason) {
+      list("profiles") { try manager.profiles() }?.isEmpty == false
+    }
+  }
+
+  /// A list of the CLI, `nil` when it cannot be read: the status alone
+  /// still says what the daemon does.
+  private func list<Answer>(_ name: String, _ read: () throws -> Answer) -> Answer? {
+    do {
+      return try read()
+    } catch {
+      logger.warning(
+        "Could not read a list for the state of the profiles",
+        metadata: ["list": name, "error": String(describing: error)]
+      )
       return nil
     }
-    return delay
   }
 
-  private func follow(_ request: Request, after delay: TimeInterval) {
-    var request = request
-    request.followUps += 1
-    schedule(delay) { [weak self, request] in
-      guard let self, self.lastRequestID == request.id else {
+  /// Schedules the next follow-up, in place of one that waits. `step` is
+  /// how many there were since the waits started.
+  private func follow(_ step: Int) {
+    let wait = min(
+      VaporConstants.Daemon.followUpFirstDelaySeconds * pow(2, Double(step)),
+      VaporConstants.Daemon.followUpLongestDelaySeconds)
+    // Many actions one after the other use up the reads of the window.
+    let free =
+      followUps.count < VaporConstants.Daemon.followUpReadsMax
+      ? 0 : followUps[0] + VaporConstants.Daemon.followUpWindowSeconds - clock()
+    lastFollowUp += 1
+    schedule(max(wait, free)) { [weak self, lastFollowUp] in
+      guard let self, self.lastFollowUp == lastFollowUp, !self.open.isEmpty else {
         return
       }
-      self.read(for: request)
+      self.followUps.append(self.clock())
+      if self.followUps.count > VaporConstants.Daemon.followUpReadsMax {
+        self.followUps.removeFirst()
+      }
+      self.read()
+      if !self.open.isEmpty {
+        self.follow(step + 1)
+      }
     }
   }
 

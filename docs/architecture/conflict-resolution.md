@@ -224,7 +224,7 @@ stranded.
 | Surface | Notify | List | Resolve |
 |---|---|---|---|
 | `vapor` CLI (shipped) | `vapor timeline` / the `decisions` count in `vapor status` | `vapor decisions list [--json]` | `vapor decisions resolve <id> --choose <file>` |
-| macOS app | the menu bar mark in the brand colour and a count in the menu while `decisions` is non-zero (shipped); a native notification on `conflict` and `decision` timeline events (planned, `docs/tasks/macos.md`) | a decisions pane driving `vapor decisions list --json` (planned) | one "Keep" button per version driving `vapor decisions resolve --json` (planned) |
+| macOS app | the menu bar mark in the brand colour while `decisions` is non-zero, and the question in the menu, with Show the question, which opens the window (shipped); a native notification on `conflict` and `decision` timeline events (planned, `docs/tasks/macos.md`) | a decisions pane driving `vapor decisions list --json` (planned) | one "Keep" button per version driving `vapor decisions resolve --json` (planned) |
 | Windows / Linux apps (future) | same model over the same CLI | same | same |
 
 App shells never reimplement matching or resolution logic; the CLI and

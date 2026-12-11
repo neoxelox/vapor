@@ -47,9 +47,11 @@ or durable state in Swift.
      The filesystem provider is the CLI's and the test suite's default,
      never the app's assumption.
    - Settings UI (app-global + per-profile overrides).
-   - Menubar status: `Idle`, `Queued`, `Syncing`, `Throttled`, `Suspended`,
-     `Error`.
-   - Controls: `Pause`/`Resume`, `Sync now`, diagnostics panel, timeline tab.
+   - Menubar status: the worst state of the profiles, with its reason.
+     The states and their order are in `apps/macos/README.md` ("The
+     states").
+   - Controls: `Pause`/`Resume`, `Sync now`, the one action that the
+     state needs, diagnostics panel, timeline tab.
    - Consumes Keychain via macOS-native APIs (production `SecretStore`
      implementation in `core/platform/secrets/macos.rs`).
    - Invokes the Rust-backed lifecycle layer (`core/lifecycle`) for
@@ -79,8 +81,9 @@ or durable state in Swift.
 
 - **Main window** (`Window` single-instance scene): primary configuration and
   diagnostics UI; Dock-visible while open.
-- **Menubar** (`MenuBarExtra`): always-on quick status and control surface
-  while the app process is running; owns `Open Vapor` and `Quit Vapor`.
+- **Menubar** (`NSStatusItem` with a native `NSMenu`): always-on quick
+  status and control surface while the app process is running; owns
+  `Open Vapor` and `Quit Vapor`.
 - **Daemon** (`vapord`): independent runtime; keeps running when the UI
   window is closed; ships at `Contents/MacOS/vapord`.
 

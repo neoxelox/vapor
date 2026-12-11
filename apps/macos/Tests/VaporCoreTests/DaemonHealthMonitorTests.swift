@@ -69,7 +69,7 @@ func theFollowUpReadsEndAtTheirCount() {
     reads.readings.map(\.isFollowedUp) == [true, true, true, true, true, false],
     "only the last one shows a daemon that does not answer as it is")
   #expect(reads.delays == [1, 2, 4, 8, 8])
-  #expect(reads.delays.reduce(0, +) <= VaporConstants.Daemon.followUpWindowSeconds)
+  #expect(reads.delays.reduce(0, +) == VaporConstants.Daemon.effectWaitSeconds)
 }
 
 @Test
@@ -90,24 +90,73 @@ func theFollowUpReadsEndAtTheirTimeWhenEachReadIsSlow() {
 func aRequestSaysItselfWhenItsEffectShows() {
   let reads = MonitorFixture()
 
-  reads.monitor.readNow(until: { _, readsBefore in readsBefore == 2 })
+  reads.monitor.readNow(until: { _, waited in waited >= 3 })
   reads.drain()
 
   #expect(reads.readings.map(\.isFollowedUp) == [true, true, false])
 }
 
 @Test
-func aNewRequestTakesThePlaceOfTheOneBefore() {
+func aNewRequestLeavesTheReadsOfTheOneBefore() {
   let reads = MonitorFixture()
-  reads.controller.statuses = [nil, .sample()]
 
-  // The first request waits for its second read when the next one comes.
-  reads.monitor.readNow()
+  // The first request waits for its second read when the next one comes,
+  // which has nothing to wait for.
+  reads.monitor.readNow(until: { _, waited in waited >= 3 })
   reads.queue.sync {}
   reads.monitor.readNow()
   reads.drain()
 
-  #expect(reads.readings.map(\.isFollowedUp) == [true, false])
+  #expect(reads.readings.map(\.isFollowedUp) == [true, true, true, false])
+  #expect(reads.delays == [1, 2])
+}
+
+@Test
+func manyRequestsShareTheFollowUpsOfOne() {
+  let reads = MonitorFixture()
+
+  // Three actions, and the daemon shows the effect of none.
+  let actions: [TimeInterval] = [0, 4, 8]
+  for action in actions {
+    reads.drain(until: action)
+    reads.monitor.readNow { _, waited in
+      reads.servedAt[action, default: []].append(action + waited)
+      return false
+    }
+    reads.queue.sync {}
+  }
+  reads.drain()
+
+  let followUps = reads.times.filter { !actions.contains($0) }
+  for start in followUps {
+    let window = start..<start + VaporConstants.Daemon.followUpWindowSeconds
+    let inWindow = followUps.filter { window.contains($0) }
+    #expect(inWindow.count <= VaporConstants.Daemon.followUpReadsMax, "of \(followUps)")
+  }
+  for action in actions {
+    let time = action..<action + VaporConstants.Daemon.effectWaitSeconds
+    let inTime = reads.times.filter { time.contains($0) }
+    #expect(
+      reads.servedAt[action] == inTime, "each read serves every request whose time is not over")
+  }
+}
+
+@Test
+func aRequestStaysOpenForItsWholeTimeWhileOthersComeAndGo() throws {
+  let reads = MonitorFixture()
+
+  reads.monitor.readNow(until: { _, _ in false })
+  for action: TimeInterval in [4, 8] {
+    reads.drain(until: action)
+    reads.monitor.readNow(until: { _, waited in waited >= 1 })
+  }
+  reads.drain()
+
+  let ends = zip(reads.readings, reads.times).filter { !$0.0.isFollowedUp }.map(\.1)
+  #expect(ends.count == 1)
+  let end = try #require(ends.first)
+  #expect(end == reads.times.last)
+  #expect(end >= VaporConstants.Daemon.effectWaitSeconds)
 }
 
 @Test
@@ -134,7 +183,7 @@ func theTimerReadsWithNoRequest() async {
     queue: queue,
     clock: { 0 },
     schedule: { _, _ in },
-    onReading: { continuation.yield($0) },
+    onReading: { reading, _ in continuation.yield(reading) },
     onFailure: { _ in }
   )
 
@@ -147,6 +196,113 @@ func theTimerReadsWithNoRequest() async {
   monitor.stop()
 
   #expect(read == [reading(.running, .sample()), reading(.running, .sample())])
+}
+
+@Test
+func theQuestionsAreListedOnlyWhenTheStatusOfThemChanges() {
+  let reads = MonitorFixture()
+  let question = OpenQuestion(
+    profileId: "home", kind: "conflict", scope: "path", text: "Which one stays?")
+  reads.controller.questions = [question]
+  func operations(_ profiles: [ProfileStatusSnapshot]) -> [String] {
+    reads.controller.statuses = [.sample(profiles: profiles)]
+    reads.controller.operations = []
+    reads.monitor.readNow()
+    reads.drain()
+    return reads.controller.operations
+  }
+  let twoProcesses = ["service-status", "status"]
+
+  #expect(operations([.sample(id: "home")]) == twoProcesses, "no question, no list")
+  #expect(reads.readings.last?.questions == OpenQuestionList())
+
+  #expect(operations([.sample(id: "home", decisions: 1)]) == twoProcesses + ["questions"])
+  #expect(reads.readings.last?.questions == OpenQuestionList(questions: [question]))
+  // A question can wait for days.
+  #expect(operations([.sample(id: "home", queued: 3, decisions: 1)]) == twoProcesses)
+  #expect(reads.readings.last?.questions?.questions == [question], "the last answer stands")
+
+  #expect(operations([.sample(id: "home", decisions: 2)]).last == "questions")
+  #expect(
+    operations([.sample(id: "home", decisions: 1), .sample(id: "work", decisions: 1)]).last
+      == "questions", "the same number, in other profiles")
+  // The reason of a hold names its question.
+  for reason in ["decision #7", "decision #8"] {
+    let held = [
+      ProfileStatusSnapshot.sample(runState: "error", runReason: reason, decisions: 1)
+    ]
+    #expect(operations(held).last == "questions")
+    #expect(operations(held) == twoProcesses)
+  }
+
+  // A list that cannot be read is not tried at each read either.
+  reads.controller.failures["questions"] = RecordingServiceController.Failure()
+  #expect(operations([.sample(id: "home", decisions: 1)]).last == "questions")
+  #expect(reads.readings.last?.questions == nil)
+  #expect(operations([.sample(id: "home", decisions: 1)]) == twoProcesses)
+}
+
+@Test
+func theProfilesAreListedOnlyToTellTurnedOffFromNotSetUp() {
+  let reads = MonitorFixture()
+  func lists(_ status: DaemonStatusSnapshot) -> Int {
+    let before = reads.controller.profileLists
+    reads.controller.statuses = [status]
+    reads.monitor.readNow()
+    reads.drain()
+    return reads.controller.profileLists - before
+  }
+  func empty(_ reason: String) -> DaemonStatusSnapshot {
+    .sample(runState: "unconfigured", runReason: reason, profiles: [])
+  }
+
+  #expect(lists(.sample()) == 0)
+
+  #expect(lists(empty("no sync profile yet")) == 1)
+  #expect(reads.readings.last?.everyProfileIsOff == false)
+  #expect(lists(empty("no sync profile yet")) == 0)
+
+  reads.controller.profileList = [
+    SyncProfile(id: "home", name: "Home", providerKind: "gdrive", isEnabled: false)
+  ]
+  #expect(lists(empty("every profile is disabled (home)")) == 1)
+  #expect(reads.readings.last?.everyProfileIsOff == true)
+  #expect(lists(empty("every profile is disabled (home)")) == 0)
+  #expect(reads.readings.last?.everyProfileIsOff == true, "the last answer stands")
+}
+
+@Test
+func somebodyWhoLooksGetsTheQuestionsAsTheyAreNow() {
+  let reads = MonitorFixture()
+  reads.controller.statuses = [.sample(profiles: [.sample(decisions: 1)])]
+  reads.monitor.readNow()
+  reads.drain()
+
+  reads.controller.operations = []
+  reads.monitor.refresh()
+  reads.queue.sync {}
+  reads.drain()
+
+  #expect(reads.controller.operations == ["service-status", "status", "questions"])
+}
+
+@Test
+func somebodyWhoLooksDoesNotEndTheReadsOfAnAction() {
+  let reads = MonitorFixture()
+  reads.controller.statuses = [nil, nil, .sample()]
+
+  // The daemon starts, and the user opens the menu before it answers.
+  reads.monitor.readNow()
+  reads.queue.sync {}
+  reads.monitor.refresh()
+  reads.queue.sync {}
+  #expect(
+    reads.readings.map(\.isFollowedUp) == [true, true],
+    "a daemon that still gets its time is not stopped")
+  reads.drain()
+
+  #expect(reads.readings.last == reading(.running, .sample()))
+  #expect(reads.delays == [1])
 }
 
 @Test
@@ -182,8 +338,12 @@ private final class MonitorFixture: @unchecked Sendable {
   var now: TimeInterval = 0
   private(set) var delays: [TimeInterval] = []
   private(set) var readings: [DaemonReading] = []
+  /// When each of the readings came.
+  private(set) var times: [TimeInterval] = []
+  /// When the requests of a test got a reading, by the time of each.
+  var servedAt: [TimeInterval: [TimeInterval]] = [:]
   private(set) var failures = 0
-  private var waiting: [(TimeInterval, @Sendable () -> Void)] = []
+  private var waiting: [(due: TimeInterval, read: @Sendable () -> Void)] = []
 
   private(set) lazy var monitor = DaemonHealthMonitor(
     manager: DaemonLifecycleManager(launchAgentController: controller),
@@ -192,20 +352,27 @@ private final class MonitorFixture: @unchecked Sendable {
     clock: { [unowned self] in now },
     schedule: { [unowned self] delay, work in
       delays.append(delay)
-      waiting.append((delay, work))
+      waiting.append((now + delay, work))
     },
-    onReading: { [unowned self] in readings.append($0) },
+    onReading: { [unowned self] reading, _ in
+      readings.append(reading)
+      times.append(now)
+    },
     onFailure: { [unowned self] _ in failures += 1 }
   )
 
-  /// Runs what is on the queue, and each read that waits for its delay.
-  func drain() {
+  /// Runs what is on the queue, and each read that waits for its delay,
+  /// up to a time of the clock.
+  func drain(until end: TimeInterval = .infinity) {
     queue.sync {
-      while !waiting.isEmpty {
-        let (delay, work) = waiting.removeFirst()
-        now += delay
-        work()
+      while let next = waiting.indices.min(by: { waiting[$0].due < waiting[$1].due }),
+        waiting[next].due <= end
+      {
+        let (due, read) = waiting.remove(at: next)
+        now = max(now, due)
+        read()
       }
+      now = end.isFinite ? max(now, end) : now
     }
   }
 }

@@ -113,15 +113,34 @@ func aSignInThatIsStoredBringsTheAppBackAndReadsTheDaemon() async throws {
 
 @MainActor
 @Test
+func aStoredSignInLivesThroughAReadThatBeganBeforeIt() async throws {
+  let app = try await appThatAsks(for: [home])
+  var seen: [SignInProgress?] = []
+  let watch = app.viewModel.$state.map { $0.signIns["home"] }.removeDuplicates()
+    .sink { seen.append($0) }
+  defer { watch.cancel() }
+
+  app.viewModel.signIn(profile: "home")
+  app.controller.waitForSignIn()
+  let answer = app.readThatWaits()
+  app.controller.finishSignIn(of: "home")
+  await app.settle(app.viewModel.signInQueue)
+  answer()
+  await app.settle()
+
+  #expect(seen == [nil, .waitsForBrowser, .stored], "the window does not ask again")
+}
+
+@MainActor
+@Test
 func aStoredSignInWaitsForTheDaemonAndAsksAgainWhenTheCloudRefusesIt() async throws {
   let app = try await appThatAsks(for: [home])
-  app.viewModel.state.signIns = ["home": .stored]
-
-  app.viewModel.apply(reading(asking: [home], isFollowedUp: true))
+  app.controller.signInsWait = false
+  app.viewModel.signIn(profile: "home")
+  await app.settle()
   #expect(app.viewModel.state.signIns == ["home": .stored], "the daemon did not look yet")
 
   // An action of the user in between starts reads of its own.
-  app.controller.signInsWait = false
   app.controller.failures["sign-in(work)"] = denied("access_denied")
   app.viewModel.signIn(profile: "work")
   await app.settle()
@@ -132,6 +151,33 @@ func aStoredSignInWaitsForTheDaemonAndAsksAgainWhenTheCloudRefusesIt() async thr
   app.viewModel.apply(reading(asking: [home]))
   #expect(app.viewModel.state.signIns.isEmpty, "the notice offers Sign In again")
   #expect(app.viewModel.state.signInRequired == [home])
+}
+
+@MainActor
+@Test
+func anActionAfterAStoredSignInAddsNoReadsForIt() async throws {
+  let app = try await appThatAsks(for: [home])
+  let followUps = app.holdFollowUps()
+  app.controller.signInsWait = false
+
+  // The daemon answers, so a restart has nothing more to wait for.
+  app.viewModel.restartDaemon()
+  await app.settle()
+  #expect(followUps.count == 0)
+
+  app.viewModel.signIn(profile: "home")
+  await app.settle()
+  #expect(followUps.count == 1)
+  app.viewModel.restartDaemon()
+  await app.settle()
+  #expect(followUps.count == 1, "the sign-in has its own reads")
+  #expect(app.viewModel.state.signIns == ["home": .stored])
+
+  app.controller.statuses = [.sample()]
+  followUps.runNext()
+  await app.settle()
+  #expect(followUps.count == 0)
+  #expect(app.viewModel.state.signIns.isEmpty)
 }
 
 @MainActor
@@ -151,9 +197,8 @@ func theEndOfTheAppEndsEverySignInThatWaits() async throws {
       == ["sign-in-ended(home)", "sign-in-ended(work)"])
 }
 
-private func reading(asking requests: [SignInRequest], isFollowedUp: Bool = false) -> DaemonReading
-{
+private func reading(asking requests: [SignInRequest]) -> DaemonReading {
   DaemonReading(
     service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
-    status: .sample(runState: "error", signInRequired: requests), isFollowedUp: isFollowedUp)
+    status: .sample(runState: "error", signInRequired: requests))
 }

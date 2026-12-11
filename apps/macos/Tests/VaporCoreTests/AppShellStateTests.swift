@@ -48,35 +48,6 @@ func theAppStartsWithNoStateOfTheDaemon() {
 }
 
 @Test
-func surfaceStateFollowsTheDaemonStatusWhenRunning() {
-  func surface(_ status: DaemonStatusSnapshot) -> SyncSurfaceState {
-    .from(reading(.running, status))
-  }
-  #expect(surface(.sample()) == .idle)
-  #expect(surface(.sample(queued: 3)) == .syncing)
-  #expect(surface(.sample(throttleState: "throttled", queued: 3)) == .throttled)
-  #expect(surface(.sample(throttleState: "suspended", queued: 3)) == .suspended)
-  #expect(surface(.sample(runState: "paused")) == .paused)
-  #expect(surface(.sample(runState: "unconfigured")) == .paused)
-  #expect(surface(.sample(runState: "error")) == .error)
-  #expect(surface(.sample(failed: 2)) == .error)
-}
-
-@Test
-func aDaemonWithNoAnswerIsCheckedOnlyWhileAnotherReadFollows() {
-  for health in [ServiceHealthOutcome.running, .restartDeferred(30)] {
-    #expect(SyncSurfaceState.from(reading(health, nil, isFollowedUp: true)) == .checking)
-    #expect(SyncSurfaceState.from(reading(health, nil)) == .stopped)
-  }
-  // An answer counts from the first read, whatever follows.
-  #expect(SyncSurfaceState.from(reading(.running, .sample(), isFollowedUp: true)) == .idle)
-  // With no daemon to wait for, there is nothing to check.
-  #expect(SyncSurfaceState.from(reading(.stoppedExpected, nil)) == .stopped)
-  #expect(SyncSurfaceState.from(reading(.notInstalled, nil)) == .stopped)
-  #expect(SyncSurfaceState.from(reading(.crashLoopPaused, nil)) == .error)
-}
-
-@Test
 func needsUserActionFollowsEveryStateOnlyTheUserCanClear() {
   var state = AppShellState.initial
   #expect(!state.needsUserAction)
@@ -105,11 +76,13 @@ func needsUserActionFollowsEveryStateOnlyTheUserCanClear() {
   #expect(state.needsUserAction)
   state.configurationIssuePath = nil
 
-  // The Error state's own copy says "Action required"; the mark agrees.
-  state.syncState = .error
-  #expect(state.needsUserAction)
-  state.syncState = .paused
-  #expect(!state.needsUserAction)
+  for syncState in SyncSurfaceState.allCases {
+    state.syncState = syncState
+    #expect(
+      state.needsUserAction == [.error, .folderNotFound, .needsYou].contains(syncState),
+      "\(syncState)")
+  }
+  state.syncState = .idle
 
   // Nobody clicked when the daemon did not start with the app. The
   // other failures answer a click, and the user has seen them.
@@ -133,68 +106,76 @@ func onlyASuspensionMakesAScanWaitForSyncToResume() {
 }
 
 @Test
-func syncDetailPrefersTheReasonTheUserCanActOn() {
-  func status(
-    run: String = "running",
-    throttle: String = "user activity is active",
-    runReason: String? = nil,
-    scan: String = "",
-    scanDetail: String = ""
-  ) -> DaemonStatusSnapshot {
-    DaemonStatusSnapshot(
-      runState: run, throttleState: "throttled", throttleReason: throttle,
-      provider: "filesystem", queued: 1, failed: 0,
-      runReason: runReason, reconcileState: scan, reconcileDetail: scanDetail)
+func eachStateHasTheOneActionThatItNeeds() {
+  func action(
+    _ syncState: SyncSurfaceState, _ change: (inout AppShellState) -> Void = { _ in }
+  ) -> StateAction? {
+    var state = AppShellState.initial
+    state.syncState = syncState
+    state.profiles = [
+      ProfileState(id: "home", name: "Home", providerKind: "gdrive", syncState: .idle),
+      ProfileState(id: "work", name: "Work", providerKind: "gdrive", syncState: syncState),
+    ]
+    change(&state)
+    return state.stateAction
   }
-  // Nothing answered: nothing to say.
-  #expect(AppShellState.syncDetail(for: .stopped, status: nil) == nil)
-  // The throttle explains the pace by default.
+
+  #expect(action(.folderNotFound) == .showQuestion)
+  #expect(action(.needsYou) == .showQuestion)
   #expect(
-    AppShellState.syncDetail(for: .throttled, status: status()) == "user activity is active")
-  // A held or running scan explains why nothing has moved yet.
+    action(.needsYou) {
+      $0.signInRequired = [SignInRequest(providerKind: "gdrive", profileId: "work")]
+    } == .signIn)
   #expect(
-    AppShellState.syncDetail(
-      for: .throttled,
-      status: status(
-        scan: "waiting", scanDetail: "waiting: thermal pressure is critical")
-    ) == "waiting: thermal pressure is critical")
+    action(.folderNotFound) {
+      $0.signInRequired = [SignInRequest(providerKind: "gdrive", profileId: "home")]
+    } == .showQuestion, "the action is about the profile that the state is about")
+  #expect(action(.needsYou) { $0.crashLoopPaused = true } == .acknowledgeCrashLoop)
+
+  // A start needs a service to start. With start at login off there is
+  // none, and the setting is what brings it back.
+  #expect(action(.stopped) == nil)
+  #expect(action(.stopped) { $0.serviceIsStopped = true } == .start)
   #expect(
-    AppShellState.syncDetail(
-      for: .syncing, status: status(scan: "running", scanDetail: "scanning /Users/alex/Vapor")
-    ) == "scanning /Users/alex/Vapor")
-  // Under Error the daemon's own reason wins over both.
-  #expect(
-    AppShellState.syncDetail(
-      for: .error,
-      status: status(
-        run: "error", runReason: "cloud root /Vapor is unavailable", scan: "waiting",
-        scanDetail: "waiting")
-    ) == "cloud root /Vapor is unavailable")
-  // An Error the app derived from failed changes never borrows the
-  // reason of a healthy run.
-  #expect(
-    AppShellState.syncDetail(for: .error, status: status(runReason: "watching ~/Vapor")) == nil)
-  // An empty throttle reason is no detail at all.
-  #expect(AppShellState.syncDetail(for: .idle, status: status(throttle: "")) == nil)
+    action(.stopped) {
+      $0.serviceIsStopped = true
+      $0.autoLaunchEnabled = false
+    } == nil)
+
+  for syncState in SyncSurfaceState.allCases
+  where ![.folderNotFound, .needsYou, .stopped].contains(syncState) {
+    #expect(action(syncState) { $0.serviceIsStopped = true } == nil)
+  }
 }
 
 @Test
-func daemonIsReachableOnlyWhileTheDaemonAnswers() {
+func theCountOfFilesIsOfTheProfileThatTheStateIsAbout() {
   var state = AppShellState.initial
-  state.syncState = .idle
-  #expect(state.daemonIsReachable)
-  state.syncState = .stopped
-  #expect(!state.daemonIsReachable)
-  state.syncState = .error
-  #expect(state.daemonIsReachable)
-  state.crashLoopPaused = true
-  #expect(!state.daemonIsReachable)
+  state.profiles = [
+    ProfileState(
+      id: "home", name: "Home", providerKind: "gdrive", syncState: .paused, blockedFiles: 4),
+    ProfileState(
+      id: "work", name: "Work", providerKind: "gdrive", syncState: .filesCannotSync,
+      blockedFiles: 2),
+  ]
+  #expect(state.worstProfile?.id == "home")
+  state.profiles[0].syncState = .filesCannotSync
+  #expect(state.blockedFiles == 6, "the line is about every profile")
+  state.profiles[0].syncState = .idle
+  #expect(state.worstProfile?.id == "work")
+  #expect(state.blockedFiles == 2)
 }
 
-private func reading(
-  _ health: ServiceHealthOutcome, _ status: DaemonStatusSnapshot?, isFollowedUp: Bool = false
-) -> DaemonReading {
-  DaemonReading(
-    service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: true), status: status,
-    isFollowedUp: isFollowedUp)
+@Test
+func syncNeedsADaemonAndAProfile() {
+  var state = AppShellState.initial
+  #expect(!state.canSync)
+  state.daemonIsReachable = true
+  #expect(!state.canSync, "there is nothing to sync")
+  state.profiles = [
+    ProfileState(id: "home", name: "Home", providerKind: "gdrive", syncState: .idle)
+  ]
+  #expect(state.canSync)
+  state.daemonIsReachable = false
+  #expect(!state.canSync)
 }

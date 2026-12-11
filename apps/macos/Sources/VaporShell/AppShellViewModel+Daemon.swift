@@ -25,6 +25,24 @@ extension AppShellViewModel {
     }
   }
 
+  /// Starts a daemon that was stopped, as the start of the app does.
+  public func startSync() {
+    logger.info("Requesting the start of the daemon")
+    perform(.bootstrap) {
+      try Self.bootstrap($0)
+    } completion: { [weak self] outcome in
+      if case .success(let bootstrap) = outcome {
+        self?.show(bootstrap)
+      }
+    }
+  }
+
+  /// Reads the daemon for somebody who looks now: the menu or the
+  /// window opens.
+  public func refresh() {
+    healthMonitor.refresh()
+  }
+
   /// What the start of the daemon gave: its result, and what macOS did
   /// with the login item.
   typealias Bootstrap = (DaemonLifecycleActionResult, LoginItemRegistrationOutcome)
@@ -41,7 +59,16 @@ extension AppShellViewModel {
       "Daemon lifecycle bootstrap completed",
       metadata: ["result": String(describing: result)]
     )
-    reportHeldBackStart(result, of: .bootstrap)
+    reportPausedStart(result, of: .bootstrap)
+  }
+
+  /// Takes a read of the monitor. One that began before the last
+  /// request shows the daemon as it was before the action that asked,
+  /// and the read for that request comes next.
+  func take(_ reading: DaemonReading, request: Int) {
+    if request == healthMonitor.lastRequest {
+      apply(reading)
+    }
   }
 
   /// Shows what one read of the daemon found. The Rust core owns
@@ -58,22 +85,15 @@ extension AppShellViewModel {
       clearFailure(of: .startAtLogin)
       clearFailure(of: .stopNow)
     }
-    // A configuration issue owns the Error state until it is fixed;
-    // otherwise the daemon's own status drives the surface.
-    if !state.hasConfigurationIssue {
-      state.syncState = SyncSurfaceState.from(reading)
-    }
-    state.syncDetail = AppShellState.syncDetail(for: state.syncState, status: status)
-    if state.syncDetail == nil, state.syncState == .error, let status, status.failed > 0 {
-      state.syncDetail = localized("sync_detail_failed_format", String(status.failed))
-    }
+    state.serviceIsStopped = reading.service.health == .stoppedExpected
+    state.showStates(of: reading, copy: localization)
     state.scanIsWaiting = status?.scanIsWaiting ?? false
     state.scanIsRunning = status?.scanIsRunning ?? false
     state.restartRequired = status?.restartRequired
     state.otherVolumeFolders = status?.otherVolumeFolders ?? .none
     state.filesStillWritten = status?.filesStillWritten ?? 0
     clearFailuresThatEnded(by: reading)
-    daemonAnswers = status != nil
+    state.daemonIsReachable = status != nil
     // Below are facts about the profiles that last, so a read without a
     // status answer (daemon stopped or restarting) keeps what is known
     // instead of pretending nothing is waiting.
@@ -100,18 +120,25 @@ extension AppShellViewModel {
     clearFailure(of: .bootstrap)
     // A daemon that answered all the time is the one that the restart
     // was to replace.
-    if !daemonAnswers {
+    if !state.daemonIsReachable {
       clearFailure(of: .restart)
     }
     if status.scanIsRunning {
       clearFailure(of: .syncNow)
+    }
+    let profile = state.actionFailure?.profileId
+    if Self.shows(pause: true, of: profile, in: status) {
+      clearFailure(of: .pause)
+    }
+    if Self.shows(pause: false, of: profile, in: status) {
+      clearFailure(of: .resume)
     }
   }
 
   /// A daemon that could not be read keeps the state it last had. The
   /// app that never had one says why instead of checking for ever.
   func applyFailedReading(_ error: any Error) {
-    guard state.syncState == .checking else {
+    guard state.syncState == .checking, !state.daemonIsReachable else {
       return
     }
     state.syncState = .error

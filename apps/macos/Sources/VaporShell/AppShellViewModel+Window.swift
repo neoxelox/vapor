@@ -32,12 +32,22 @@ extension AppShellViewModel {
   /// Opens the main window, or brings the open one to the front. The one
   /// way to it, for the menu and for everything else that leads there.
   /// `profile` is the profile to look at, when the caller has one.
-  public func openMainWindow(onProfile profile: SyncProfile.ID? = nil) {
+  /// `pane` is the sidebar item to show, by its accessibility
+  /// identifier. With none, or with one that this build does not have,
+  /// the window stays on its pane.
+  public func openMainWindow(onProfile profile: SyncProfile.ID? = nil, pane: String? = nil) {
     if let profile {
       selectedProfileID = profile
     }
+    if let pane, panes.contains(pane) {
+      selectedPane = pane
+    }
     lifecycleCoordinator?.handleOpenFromMenuBar()
     presentMainWindow()
+  }
+
+  public func openSettings() {
+    presentSettings()
   }
 
   public func handleQuitFromMenuBar() async {

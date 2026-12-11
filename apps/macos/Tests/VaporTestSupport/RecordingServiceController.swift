@@ -17,6 +17,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var failures: [String: any Error] = [:]
     var healths: [ServiceHealthOutcome] = [.running]
     var statuses: [DaemonStatusSnapshot?] = [.sample()]
+    var questions: [OpenQuestion] = []
+    var skippedProfiles: [String] = []
     var autoLaunchEnabled = true
     var profiles: [SyncProfile] = []
     var profileLists = 0
@@ -65,6 +67,18 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var statuses: [DaemonStatusSnapshot?] {
     get { lock.withLock { answers.statuses } }
     set { lock.withLock { answers.statuses = newValue } }
+  }
+
+  /// The questions that wait for the user.
+  public var questions: [OpenQuestion] {
+    get { lock.withLock { answers.questions } }
+    set { lock.withLock { answers.questions = newValue } }
+  }
+
+  /// The profiles whose questions cannot be read.
+  public var skippedProfiles: [String] {
+    get { lock.withLock { answers.skippedProfiles } }
+    set { lock.withLock { answers.skippedProfiles = newValue } }
   }
 
   /// The start-at-login setting, which an install and an uninstall that
@@ -161,6 +175,19 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     try record("reconcile")
   }
 
+  public func pause(profile: String?) throws {
+    try record("pause(\(profile ?? "all"))")
+  }
+
+  public func resume(profile: String?) throws {
+    try record("resume(\(profile ?? "all"))")
+  }
+
+  public func openQuestions() throws -> OpenQuestionList {
+    try record("questions")
+    return OpenQuestionList(questions: questions, skippedProfiles: skippedProfiles)
+  }
+
   /// Waits for its browser while `signInsWait` is on, as the real one
   /// does: until the app ends it, or the test with `finishSignIn`.
   public func signIn(profile: String, cancellation: VaporCLICancellation) throws {
@@ -197,15 +224,43 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 }
 
 extension DaemonStatusSnapshot {
-  /// A daemon at rest, with what a test changes.
+  /// A daemon at rest, with what a test changes. Its one profile is in
+  /// the same state as the daemon, unless a test gives the profiles.
   public static func sample(
     runState: String = "running", runReason: String? = nil, throttleState: String = "idle",
-    provider: String = "filesystem", queued: UInt64 = 0, failed: UInt64 = 0,
-    reconcileState: String = "", signInRequired: [SignInRequest] = []
+    throttleReason: String = "", provider: String = "filesystem", queued: UInt64 = 0,
+    failed: UInt64 = 0, reconcileState: String = "", signInRequired: [SignInRequest] = [],
+    profiles: [ProfileStatusSnapshot]? = nil
   ) -> DaemonStatusSnapshot {
-    DaemonStatusSnapshot(
-      runState: runState, throttleState: throttleState, throttleReason: "",
-      provider: provider, queued: queued, failed: failed, runReason: runReason,
-      reconcileState: reconcileState, signInRequired: signInRequired)
+    let ids = signInRequired.isEmpty ? ["default"] : signInRequired.map(\.profileId)
+    let profiles =
+      profiles
+      ?? ids.map {
+        .sample(
+          id: $0, provider: provider, runState: runState, runReason: runReason,
+          reconcileState: reconcileState, queued: queued, failed: failed,
+          signInRequired: !signInRequired.isEmpty)
+      }
+    return DaemonStatusSnapshot(
+      runState: runState, throttleState: throttleState, throttleReason: throttleReason,
+      provider: provider, queued: queued, failed: failed,
+      decisions: profiles.reduce(0) { $0 + $1.decisions }, runReason: runReason,
+      reconcileState: reconcileState, signInRequired: signInRequired, profiles: profiles)
+  }
+}
+
+extension ProfileStatusSnapshot {
+  /// A profile at rest, with what a test changes.
+  public static func sample(
+    id: String = "default", name: String = "", provider: String = "filesystem",
+    runState: String = "running", runReason: String? = nil, reconcileState: String = "",
+    reconcileDetail: String = "", queued: UInt64 = 0, failed: UInt64 = 0, blocked: UInt64 = 0,
+    firstBlockedFile: BlockedFile? = nil, decisions: UInt64 = 0, signInRequired: Bool = false
+  ) -> ProfileStatusSnapshot {
+    ProfileStatusSnapshot(
+      id: id, name: name, provider: provider, runState: runState, runReason: runReason,
+      reconcileState: reconcileState, reconcileDetail: reconcileDetail, queued: queued,
+      failed: failed, blocked: blocked, firstBlockedFile: firstBlockedFile, decisions: decisions,
+      signInRequired: signInRequired)
   }
 }

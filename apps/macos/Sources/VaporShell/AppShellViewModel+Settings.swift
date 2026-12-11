@@ -123,7 +123,7 @@ extension AppShellViewModel {
     if issue == nil {
       // The issue hid what the daemon does; ask it.
       state.syncState = .checking
-      readDaemon()
+      healthMonitor.readNow()
     }
   }
 

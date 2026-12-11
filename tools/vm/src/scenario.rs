@@ -457,17 +457,10 @@ impl<'a> Ctx<'a> {
 
     // -- The screen ------------------------------------------------
 
-    /// The selector of the menu item that shows the text of `key`.
-    /// macOS gives the items of this menu no identifier, so the text
-    /// of the catalog is what names one.
-    pub fn menu_item(&self, key: &str) -> Result<String, Failure> {
-        Ok(format!("title={}", self.copy.get(key)?))
-    }
-
     fn menu_is_open(&self) -> Result<bool, Failure> {
         Ok(self
             .app()
-            .find(&self.menu_item(MENU_OPEN)?, Some(MENU_BAR_ITEM))?
+            .find(MENU_OPEN, Some(MENU_BAR_ITEM))?
             .is_some_and(|node| node.is_on_screen()))
     }
 
@@ -480,7 +473,7 @@ impl<'a> Ctx<'a> {
         let pressed = self.app().holding(Some(LONG_PRESS)).click_until(
             MENU_BAR_ITEM,
             None,
-            Some(&self.menu_item(MENU_OPEN)?),
+            Some(MENU_OPEN),
         )?;
         wait_until(
             ui::APPEAR_TIMEOUT,
@@ -516,24 +509,18 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    /// Opens the menu and clicks the item that shows the text of `key`.
-    pub fn click_menu_item(&self, key: &str) -> Result<Node, Failure> {
+    /// Opens the menu, clicks an item, and waits until the menu has
+    /// closed. A menu fades, and until it is gone the next step would
+    /// take it for an open one. Quit takes the whole app away.
+    pub fn click_menu_item(&self, selector: &str) -> Result<Node, Failure> {
         self.open_menu()?;
-        self.app().click(&self.menu_item(key)?, Some(MENU_BAR_ITEM))
-    }
-
-    /// Opens the menu and waits for an item whose text contains the
-    /// text of `key`: the status line carries the state's label.
-    pub fn wait_menu_text(&self, key: &str) -> Result<Node, Failure> {
-        self.open_menu()?;
-        let expected = self.copy.get(key)?;
-        self.app().wait(
-            &format!("title~={expected}"),
-            Some(MENU_BAR_ITEM),
+        let clicked = self.app().click(selector, Some(MENU_BAR_ITEM))?;
+        wait_until(
             ui::APPEAR_TIMEOUT,
-            &format!("an item of the menu to show \"{expected}\""),
-            Node::is_on_screen,
-        )
+            &format!("the menu of Vapor to close after {}", clicked.press_text()),
+            || !self.menu_is_open().unwrap_or(false),
+        )?;
+        Ok(clicked)
     }
 
     /// Whether the app runs and shows no main window. An app that
@@ -586,22 +573,25 @@ impl<'a> Ctx<'a> {
     }
 }
 
-// How a scenario names a control. A control in a window has an
-// accessibility identifier; the source of truth for those is
+// How a scenario names a control. A control in a window and an item of
+// the menu have an accessibility identifier; the source of truth for those is
 // `apps/macos/Sources/VaporCore/AccessibilityID.swift`, and a test
 // below fails when an `id=` selector anywhere in this crate names an
 // identifier that is not in that file.
 
-/// The menu bar item itself. SwiftUI gives it no identifier, and the
-/// app has exactly one. Its menu is searched inside it.
+/// The menu bar item itself. The app has exactly one. Its menu is
+/// searched inside it.
 pub const MENU_BAR_ITEM: &str = "subrole=AXMenuExtra";
-/// The catalog keys of the items of that menu; see [`Ctx::menu_item`].
-pub const MENU_OPEN: &str = "menubar_open_vapor";
-pub const MENU_AUTO_LAUNCH: &str = "menubar_toggle_auto_launch";
-pub const MENU_SYNC_NOW: &str = "menubar_sync_now";
-pub const MENU_RESTART: &str = "menubar_restart_daemon";
-pub const MENU_QUIT: &str = "menubar_quit_vapor";
-pub const MENU_ACKNOWLEDGE: &str = "menubar_acknowledge_crash_loop_pause";
+/// The items of that menu.
+pub const MENU_STATUS: &str = "id=menu.status";
+pub const MENU_STATE_ACTION: &str = "id=menu.state-action";
+pub const MENU_PAUSE: &str = "id=menu.pause";
+pub const MENU_RESUME: &str = "id=menu.resume";
+pub const MENU_SYNC_NOW: &str = "id=menu.sync-now";
+pub const MENU_OPEN: &str = "id=menu.open-vapor";
+pub const MENU_SETTINGS: &str = "id=menu.settings";
+pub const MENU_START_AT_LOGIN: &str = "id=menu.start-at-login";
+pub const MENU_QUIT: &str = "id=menu.quit";
 /// The Settings item of the app menu. SwiftUI adds it and gives it no
 /// identifier; its title is the system's own.
 pub const APP_MENU_SETTINGS: &str = "title=Settings…";
@@ -616,6 +606,7 @@ pub const DASHBOARD_AUTO_LAUNCH: &str = "id=dashboard.auto-launch";
 pub const DASHBOARD_OTHER_VOLUME: &str = "id=dashboard.other-volume";
 pub const DASHBOARD_STILL_WRITTEN: &str = "id=dashboard.still-written";
 pub const DIAGNOSTICS_VERSION: &str = "id=diagnostics.version";
+pub const DIAGNOSTICS_RESTART: &str = "id=diagnostics.restart";
 pub const NOTICE_RESTART_REQUIRED: &str = "id=notice.restart-required";
 pub const NOTICE_DECISIONS: &str = "id=notice.decisions";
 pub const NOTICE_SIGN_IN_BUTTON: &str = "id=notice.sign-in-button";
@@ -682,18 +673,14 @@ mod tests {
     }
 
     #[test]
-    fn the_english_catalog_has_every_menu_item_and_refuses_a_missing_key() {
+    fn the_english_catalog_refuses_a_missing_key() {
         let copy = Copy::load(&repo_root()).expect("the catalog loads");
-        for key in [
-            MENU_OPEN,
-            MENU_AUTO_LAUNCH,
-            MENU_SYNC_NOW,
-            MENU_RESTART,
-            MENU_QUIT,
-            MENU_ACKNOWLEDGE,
-        ] {
-            assert!(!copy.get(key).expect("a menu item's key").is_empty());
-        }
+        assert!(
+            !copy
+                .get("app_title")
+                .expect("the name of the app")
+                .is_empty()
+        );
         assert!(copy.get("no_such_key").is_err());
     }
 }

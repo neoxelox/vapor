@@ -43,6 +43,13 @@ struct DiagnosticsView: View {
           Text(viewModel.localized("runtime_directory_format", viewModel.state.vaporDirectoryPath))
             .foregroundStyle(.secondary)
             .accessibilityIdentifier(AccessibilityID.Diagnostics.runtimeDirectory)
+          Button(viewModel.localized("settings_restart_daemon")) {
+            viewModel.restartDaemon()
+          }
+          .disabled(!viewModel.state.canRestart)
+          .help(viewModel.localized("restart_needs_auto_launch_hint"))
+          .accessibilityIdentifier(AccessibilityID.Diagnostics.restart)
+          ActionFailureNotice(viewModel: viewModel, actions: [.restart])
         }
         .frame(maxWidth: .infinity, alignment: .leading)
       }

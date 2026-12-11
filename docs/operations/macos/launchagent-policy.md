@@ -101,11 +101,12 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
 1. On a stop that a person asked for (Quit in the menubar, `vapor
    service stop`), `launchd` and the supervisor do nothing, and the
    daemon stays stopped until the next user trigger (app launch, login,
-   explicit restart via menubar). The menubar restart exists only while
-   the job is registered: with auto-launch off there is no job, `vapor
-   service restart` answers `not-installed`, and the app disables the
-   control with a hint that Start Vapor at login is what runs sync in
-   the background.
+   Start sync in the menubar, Restart sync on the Diagnostics page).
+   The last two exist only while the job is registered: with auto-launch
+   off there is no job, `vapor service restart` answers
+   `not-installed`, the menu has no Start sync, and the app disables
+   Restart sync with a hint that Start Vapor at login is what runs sync
+   in the background.
 2. On any other exit (panic, SIGSEGV, SIGKILL from external signal, OOM,
    an error that ends the daemon), the lifecycle owner registers the
    crash with the shared
@@ -158,11 +159,11 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
 3. After 5 consecutive crashes within the `failureWindow` (default 10
    minutes), the guard enters a durable `CrashLoopPaused` state, stops
    attempting auto-restart (`vapor service status` reports
-   `crash-loop-paused`), and the app surfaces a reasoned diagnostic to
-   the menubar ("Vapor paused: repeated crashes, click to inspect
-   logs"). The user must explicitly acknowledge (via `vapor service
-   acknowledge`, which the menubar action invokes) before restarts
-   resume.
+   `crash-loop-paused`), and the menubar says "Needs you" with the
+   reason ("Repeated crashes detected. Inspect logs and acknowledge to
+   resume."). The user must explicitly acknowledge (via `vapor service
+   acknowledge`, which Acknowledge and resume in the menu invokes)
+   before restarts resume.
 4. `launchd` is NEVER expected to be the source of a daemon restart. If
    a contributor finds code or scripts that set `KeepAlive = true` on the
    daemon's job, that is a policy violation and must be reverted.

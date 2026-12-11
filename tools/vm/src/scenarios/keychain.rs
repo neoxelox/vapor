@@ -13,9 +13,11 @@ use vapor_platform::secrets::LOCKED_LOGIN_KEYCHAIN;
 use vapor_shared::constants::{self, auth, env, service::DAEMON_LABEL};
 
 use crate::scenario::{
-    APP_PATH, CLI_PATH, Ctx, DASHBOARD_SYNC_DETAIL, GuestKind, MAIN_WINDOW, MENU_BAR_ITEM,
+    APP_PATH, CLI_PATH, Ctx, DASHBOARD_SYNC_DETAIL, GuestKind, MAIN_WINDOW, MENU_STATE_ACTION,
     NOTICE_ACTION_FAILURE, NOTICE_SIGN_IN_BUTTON, PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
+use crate::scenarios::app::CLOSE_BUTTON;
+use crate::scenarios::menu::{daemon_reason, expect_item, expect_status};
 use crate::ui::{self, Node, Ui};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -37,7 +39,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V44",
             name: "failed-sign-in-says-why",
-            proves: "a Sign In of the app that fails shows the reason of the CLI under its button and in the menu, and a sign-in that works takes the notice and the reason away",
+            proves: "a Sign In of the app that fails shows the reason of the CLI under its button, the menu says Needs you and leads to that button, and a sign-in that works takes the notice and the reason away",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: failed_sign_in_says_why,
         },
@@ -273,7 +275,7 @@ pub(super) fn restore_keychain(ctx: &Ctx) -> Result<(), Failure> {
 }
 
 /// Adds the Google Drive profile of both scenarios, with no sign-in.
-fn add_drive_profile(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn add_drive_profile(ctx: &Ctx) -> Result<(), Failure> {
     // A package built with no client of Google Drive takes one from the
     // environment.
     ctx.guest.sh_ok(&format!(
@@ -341,26 +343,31 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         Node::is_enabled,
     )?;
     shot_with_no_dialog(ctx, "sign-in-failed")?;
-    // A menu item never wraps, so the sentence takes several.
-    let lead = ctx
-        .copy
-        .get("action_failed_sign_in_format")?
-        .replace("%@", "");
-    ctx.open_menu()?;
-    let first = ctx.app().wait(
-        &format!("title~={}", lead.trim_end()),
-        Some(MENU_BAR_ITEM),
-        PROCESS_TIMEOUT,
-        "the menu to say that the sign-in did not finish",
-        Node::is_on_screen,
+    // A sign-in starts in the window, so the menu says what is missing
+    // and leads there.
+    let reason = daemon_reason(ctx)?;
+    expect_status(
+        ctx,
+        "sync_state_needs_you_label",
+        &reason,
+        "sign-in-failed-menu",
     )?;
-    ensure!(
-        first.text().chars().count() < expected.chars().count(),
-        "the whole sentence is one item of the menu: {}",
-        first.text()
-    );
-    shot_with_no_dialog(ctx, "sign-in-failed-menu")?;
-    ctx.close_menu()?;
+    ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+    ctx.app().wait_gone(MAIN_WINDOW, None)?;
+    let title = ctx
+        .copy
+        .get("menubar_sign_in_format")?
+        .replace("%@", "Google Drive");
+    expect_item(ctx, MENU_STATE_ACTION, &title)?;
+    ctx.click_menu_item(MENU_STATE_ACTION)?;
+    ctx.app().wait(
+        NOTICE_SIGN_IN_BUTTON,
+        Some(MAIN_WINDOW),
+        PROCESS_TIMEOUT,
+        "the action of the menu to open the window at the Sign In button",
+        |node| node.is_on_screen() && node.is_enabled(),
+    )?;
+    shot_with_no_dialog(ctx, "sign-in-from-the-menu")?;
 
     // A sign-in from a terminal is as good as one from the app: the
     // daemon notices it, and then nothing is left to say.

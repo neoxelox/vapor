@@ -29,17 +29,23 @@ public final class AppShellViewModel: ObservableObject {
   /// Puts the main window on the screen. The app sets it, because only
   /// SwiftUI opens the window of a scene.
   public var presentMainWindow: () -> Void = {}
+  /// The same for the Settings window.
+  public var presentSettings: () -> Void = {}
+  /// The sidebar items of this build, by their accessibility
+  /// identifiers. The app sets them, because the panes are its views.
+  public var panes: [String] = []
+  /// The sidebar item that the main window shows, the first one when
+  /// `nil`.
+  @Published public var selectedPane: String?
   var hasScheduledBootstrap = false
-  /// Whether a daemon answered the last read.
-  var daemonAnswers = false
   /// Changes of the start-at-login setting that have not ended.
   var autoLaunchChangesInProgress = 0
   /// The main queue keeps the readings in their order, so an older one
   /// never ends on the screen.
   lazy var healthMonitor = DaemonHealthMonitor(
     manager: daemonLifecycleManager,
-    onReading: { [weak self] reading in
-      DispatchQueue.main.async { self?.apply(reading) }
+    onReading: { [weak self] reading, request in
+      DispatchQueue.main.async { self?.take(reading, request: request) }
     },
     onFailure: { [weak self] error in
       DispatchQueue.main.async { self?.applyFailedReading(error) }
@@ -136,12 +142,52 @@ public final class AppShellViewModel: ObservableObject {
     localization.availableLanguageCodes
   }
 
-  /// The state, and the provider it is about. Before the first answer of
-  /// the daemon there is no state of a provider to speak of.
+  /// The state of the install, and what it is about: the provider, or
+  /// with several profiles in different states, the profile that the
+  /// state comes from.
   public var statusLine: String {
-    let label = localized(state.syncState.labelLocalizationKey)
-    return state.syncState == .checking
-      ? label : localized("status_line_format", label, state.providerName)
+    let label = label(of: state.syncState, blockedFiles: state.blockedFiles)
+    return statusSubject.map { localized("status_line_format", label, $0) } ?? label
+  }
+
+  private var statusSubject: String? {
+    switch state.syncState {
+    case .notSetUp, .turnedOff:
+      // No profile runs, so there is no provider to speak of.
+      return nil
+    case .checking where state.profiles.isEmpty:
+      // Nor is there one before the first answer of the daemon.
+      return nil
+    default:
+      return state.profiles.count > 1
+        ? (state.profilesDiffer ? state.worstProfile?.name : nil) : state.providerName
+    }
+  }
+
+  /// Why the install is in its state: the reason that the daemon or the
+  /// CLI gives, or what the state means when they give none.
+  public var statusReason: String {
+    state.syncDetail ?? localized(state.syncState.detailLocalizationKey)
+  }
+
+  /// The same two texts for one profile.
+  public func stateLabel(of profile: ProfileState) -> String {
+    label(of: profile.syncState, blockedFiles: profile.blockedFiles)
+  }
+
+  public func stateReason(of profile: ProfileState) -> String {
+    profile.reason ?? localized(profile.syncState.detailLocalizationKey)
+  }
+
+  private func label(of syncState: SyncSurfaceState, blockedFiles: UInt64) -> String {
+    switch syncState {
+    case .filesCannotSync where blockedFiles == 1:
+      return localized("sync_state_files_cannot_sync_label_one")
+    case .filesCannotSync:
+      return localized(syncState.labelLocalizationKey, Int64(blockedFiles))
+    default:
+      return localized(syncState.labelLocalizationKey)
+    }
   }
 
   public var versionDisplay: String {

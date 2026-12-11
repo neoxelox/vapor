@@ -48,10 +48,73 @@ final class AppFixture {
   /// to the main queue before it answers here, over the same way.
   func settle() async {
     for queue in [viewModel.signInQueue, viewModel.lifecycleQueue, viewModel.healthMonitor.queue] {
-      await withCheckedContinuation { continuation in
-        // The sign-ins run side by side, and the barrier waits for all.
-        queue.async(flags: .barrier) { DispatchQueue.main.async { continuation.resume() } }
-      }
+      await settle(queue)
     }
+  }
+
+  /// The same for the work of one queue.
+  func settle(_ queue: DispatchQueue) async {
+    await withCheckedContinuation { continuation in
+      // The sign-ins run side by side, and the barrier waits for all.
+      queue.async(flags: .barrier) { DispatchQueue.main.async { continuation.resume() } }
+    }
+  }
+
+  /// From now on, a read that follows another one waits for the test and
+  /// not for its time.
+  func holdFollowUps() -> FollowUps {
+    let followUps = FollowUps()
+    let viewModel = viewModel
+    viewModel.healthMonitor = DaemonHealthMonitor(
+      manager: viewModel.daemonLifecycleManager,
+      queue: followUps.queue,
+      clock: { 0 },
+      schedule: { _, read in followUps.hold(read) },
+      onReading: { [weak viewModel] reading, request in
+        DispatchQueue.main.async { viewModel?.take(reading, request: request) }
+      },
+      onFailure: { _ in }
+    )
+    return followUps
+  }
+
+  /// Starts a read and returns when it waits for the daemon's answer,
+  /// with the start-at-login setting already read. What this returns
+  /// lets the read go on.
+  func readThatWaits() -> () -> Void {
+    let asked = DispatchSemaphore(value: 0)
+    let answered = DispatchSemaphore(value: 0)
+    controller.onOperation = {
+      guard $0 == "status" else {
+        return
+      }
+      asked.signal()
+      answered.wait()
+      // Every read after this one gets its answer at once.
+      answered.signal()
+    }
+    viewModel.healthMonitor.readNow()
+    asked.wait()
+    return { answered.signal() }
+  }
+}
+
+/// The reads that a test holds back. The queue of the monitor guards
+/// them.
+final class FollowUps: @unchecked Sendable {
+  let queue = DispatchQueue(label: "test.daemon-health.held")
+  private var reads: [@Sendable () -> Void] = []
+
+  var count: Int {
+    queue.sync { reads.count }
+  }
+
+  /// On `queue`, as every work of the monitor.
+  func hold(_ read: @escaping @Sendable () -> Void) {
+    reads.append(read)
+  }
+
+  func runNext() {
+    queue.sync { reads.removeFirst()() }
   }
 }
