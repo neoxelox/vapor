@@ -476,6 +476,9 @@ pub(crate) enum ProviderJobKind {
     /// asks for that.
     Download {
         request: DownloadRequest,
+        /// The folder that syncs: the worker writes nothing behind a
+        /// link in it.
+        local_root: Option<PathBuf>,
         /// The highest folder on the way to the destination that is
         /// not there and that the worker makes first, with those under
         /// it. Any other folder that is gone by now fails the download:
@@ -1147,6 +1150,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         },
         ProviderJobKind::Download {
             request,
+            local_root,
             make_folder,
             size,
             displaced,
@@ -1160,9 +1164,15 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             };
             match claim {
                 Err(no_room) => ProviderJobOutcome::NoRoom(no_room),
-                Ok(claim) => match make_folder
-                    .map_or(Ok(()), |top| {
-                        make_folder_of(&request.destination, &top, &mut folders_made_for_nothing)
+                Ok(claim) => match no_link_above(local_root.as_deref(), &request.destination)
+                    .and_then(|()| {
+                        make_folder.map_or(Ok(()), |top| {
+                            make_folder_of(
+                                &request.destination,
+                                &top,
+                                &mut folders_made_for_nothing,
+                            )
+                        })
                     })
                     .and_then(|()| {
                         context
@@ -1241,6 +1251,29 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         folders_made_for_nothing,
         generation,
     }
+}
+
+/// Refuses a download whose folder is behind a link. The download was
+/// checked before it came to this worker, and the claim of its room can
+/// take long: a link made since then would take the folders and the
+/// staged file out of the sync root. The refusal is a failure to begin,
+/// as for a folder that left.
+fn no_link_above(
+    local_root: Option<&Path>,
+    destination: &Path,
+) -> Result<(), (ProviderError, TransferPhase)> {
+    let Some(local_root) = local_root else {
+        return Ok(());
+    };
+    let refused = match vapor_shared::paths::link_above(local_root, destination) {
+        Ok(None) => return Ok(()),
+        Ok(Some(link)) => format!("a link took the name {} on this device", link.display()),
+        Err(error) => format!(
+            "cannot tell whether a link is on the way to {}: {error}",
+            destination.display()
+        ),
+    };
+    Err((ProviderError::transient(refused), TransferPhase::Begin))
 }
 
 /// Makes the folder of `destination`, from `top` down, and none above
@@ -1952,6 +1985,69 @@ mod tests {
         assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
     }
 
+    /// The folder of a download became a link after the last look of the
+    /// tick thread: the worker makes no folder there and writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_behind_a_link_makes_no_folder_and_writes_nothing() {
+        for link_comes in [false, true] {
+            let dir = tempfile::TempDir::new().expect("dir");
+            let [root, outside, cloud] =
+                ["root", "outside", "cloud"].map(|name| dir.path().join(name));
+            for folder in [&root, &outside, &cloud.join("Docs/new")] {
+                std::fs::create_dir_all(folder).expect("folder");
+            }
+            std::fs::write(cloud.join("Docs/new/a.txt"), b"from the cloud").expect("cloud file");
+            let docs = root.join("Docs");
+            if link_comes {
+                std::os::unix::fs::symlink(&outside, &docs).expect("a link");
+            } else {
+                std::fs::create_dir(&docs).expect("the folder");
+            }
+            let provider: Arc<dyn Provider> =
+                Arc::new(vapor_providers::FilesystemProvider::with_root(&cloud).expect("provider"));
+            let mut pool = ProviderJobPool::inline();
+            pool.dispatch(
+                7,
+                context(provider),
+                ProviderJobKind::Download {
+                    request: DownloadRequest {
+                        remote_path: ["Docs", "new", "a.txt"]
+                            .iter()
+                            .fold(RemotePath::root(), |path, name| {
+                                path.join(name).expect("path")
+                            }),
+                        destination: docs.join("new").join("staged"),
+                    },
+                    local_root: Some(root.clone()),
+                    make_folder: Some(docs.join("new")),
+                    size: None,
+                    displaced: None,
+                    cloud_root_if_missing: None,
+                },
+            );
+
+            let completed = pool.harvest();
+            assert_eq!(completed.len(), 1);
+            if link_comes {
+                assert!(matches!(
+                    &completed[0].outcome,
+                    ProviderJobOutcome::TransferFailed { error, phase: TransferPhase::Begin }
+                        if error.kind == vapor_shared::ProviderErrorKind::Transient
+                ));
+                assert!(completed[0].folders_made_for_nothing.is_empty());
+                let mut behind = std::fs::read_dir(&outside).expect("the folder outside");
+                assert!(behind.next().is_none(), "nothing was made behind the link");
+            } else {
+                assert!(matches!(
+                    completed[0].outcome,
+                    ProviderJobOutcome::TransferCompleted { .. }
+                ));
+                assert!(docs.join("new").join("staged").is_file());
+            }
+        }
+    }
+
     #[test]
     fn one_identity_read_serves_every_worker_whose_call_returned_before_it_started() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -2062,6 +2158,7 @@ mod tests {
             folder_ids: Vec::new(),
         };
         let check = crate::local_hash::DisplacedFileCheck {
+            local_root: None,
             local_path: local,
             index: None,
             algorithm: vapor_providers::HashAlgorithm::Sha256,

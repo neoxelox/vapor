@@ -255,6 +255,17 @@ followed it as an address that the user set.
 |---|---|
 | D50 | D50 replaces the last sentence of D42. On macOS the system can name a script address that automatic discovery gave, and Vapor follows it. The address is a discovered one when the system reports discovery as on: it does so only with no script that the user set. A discovered address that cannot be read, or that gives a page that is no script, gives direct requests, no WARNING, and one INFO line for each change of that state. A request waits at most 1 second for the first read after a start or a change of the setting. The read goes on, and a script that arrives late is used from the next request on. No request waits for a later read. A script that the user set keeps its warning and its wait (coordinator, 2026-12-11). |
 
+A link in the local folder is no part of the sync, but the scan went
+into one, and a removal could read a link as the file that had its name.
+The rule "a link is never followed and never synced" needed an answer
+for a link that has the name of something in the cloud.
+
+| # | Decision |
+|---|---|
+| D51 | In `two-way`, a link or a special file here that has the name of a cloud folder asks the `type-mismatch` question, with index rows for the folder or with none. The question offers `keep-both` and `prefer-cloud` only, and its text says what the entry is: a link never goes up, so `prefer-local` would remove the cloud folder and put nothing in its place. While the link is there, nothing under the name is read as removed, and no file leaves the cloud, so a user who moved a folder to a larger disk and left a link to it loses nothing. A user who wants the folder gone from the cloud removes it with no link. A link that takes the name after the question opened makes it another name than the question showed. Then no answer moves anything: the answer is recorded, the question about the link opens at once, and the cloud folder stays (coordinator, 2026-12-11). |
+| D52 | The mirrors ask nothing, and a link counts as the file of their written rule. Nothing goes through it, and it never goes up. In `pull-only` the link itself goes to the trash, then the cloud folder comes down. In `push-only` the cloud folder is removed, and nothing goes up. Both sides are then equal for sync, with no work that repeats (coordinator, 2026-12-11). |
+| D53 | A download never replaces a link. `two-way` asks the question of D51 with its two answers. In `pull-only` the link itself goes to the trash, and the file comes down. In `push-only` the cloud file is removed, as the mirror removes a file that this device does not have (coordinator, 2026-12-11). |
+
 ### Round 13, 2026-12-11
 
 The Mac app gets a pane for the decisions, and it must ask for a

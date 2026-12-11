@@ -41,7 +41,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S12",
             name: "pull-only-mirror",
-            proves: "pull-only materializes cloud content locally and removes a local-only file without ever uploading it",
+            proves: "pull-only materializes cloud content locally and removes a local-only file without ever uploading it; a link that the user makes stays, one that has the name of a cloud folder gives way to the folder, and the folder that it leads to is not touched",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: pull_only_mirror,
@@ -367,10 +367,14 @@ fn pull_only_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     fs::create_dir_all(&home.cloud)?;
     write_file(&home.cloud.join("doc.txt"), "cloud canonical\n")?;
+    #[cfg(unix)]
+    let elsewhere = crate::scenarios::modes::link_to_a_folder_outside(ctx, "linked")?;
     ctx.configure_scope(&home)?;
     ctx.cli().config_set("syncMode", "pull-only")?;
     ctx.start_daemon_confirming_one_way()?;
     ctx.wait_exists(&home.local.join("doc.txt"), CONVERGE_TIMEOUT)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(home.local.join("doc.txt"), home.local.join("latest.txt"))?;
     write_file(&home.local.join("extra.txt"), "local intruder\n")?;
     ctx.cli().reconcile()?;
     ctx.wait_absent(&home.local.join("extra.txt"), CONVERGE_TIMEOUT)?;
@@ -379,6 +383,20 @@ fn pull_only_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
         "pull-only mode uploaded a local file"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
+    #[cfg(unix)]
+    {
+        ensure!(
+            fs::symlink_metadata(home.local.join("latest.txt")).is_ok()
+                && !home.cloud.join("latest.txt").exists(),
+            "a link of the user left the local folder, or reached the cloud"
+        );
+        ensure!(
+            fs::symlink_metadata(home.local.join("linked"))?.is_dir()
+                && read_string(&home.local.join("linked/shared.txt"))? == "of the cloud folder\n",
+            "the cloud folder did not come down in the place of a link"
+        );
+        crate::scenarios::modes::ensure_outside_is_untouched(&elsewhere)?;
+    }
     Ok(())
 }
 

@@ -207,6 +207,11 @@ impl LocalTrash {
         self
     }
 
+    /// The local folder that syncs, when the trash knows it.
+    pub fn sync_root(&self) -> Option<&Path> {
+        self.sync_root.as_deref()
+    }
+
     /// Names the device id of this install, from `vapor.json`. The
     /// trash folder of a volume keeps a folder for each install, named
     /// after its device id. With no device id the trash keeps no
@@ -406,19 +411,18 @@ impl LocalTrash {
         root_is_there: &dyn Fn() -> bool,
     ) -> io::Result<Disposition> {
         // Before the first look at the item: in another root the item
-        // is missing, and "missing" would read as "gone already".
-        let still_the_root = || {
-            if root_is_there() {
-                Ok(())
-            } else {
-                Err(crate::root_identity::not_the_adopted_root())
+        // is missing, and "missing" would read as "gone already". And
+        // again right before each step that takes the item by its path:
+        // the steps before it take time, and a folder above the item
+        // can be a link since.
+        let still_at_its_path = || {
+            if !root_is_there() {
+                return Err(crate::root_identity::not_the_adopted_root());
             }
+            self.refuse_a_link_above(path)
         };
-        still_the_root()?;
+        still_at_its_path()?;
         let metadata = fs::symlink_metadata(path)?;
-        if self.leaves_the_root(path)? {
-            return Err(through_a_link(path));
-        }
         let volume = self.volume_of_the_item(path, &metadata)?;
         if metadata.is_dir() && !on_worker {
             return Err(io::Error::new(
@@ -435,7 +439,7 @@ impl LocalTrash {
             None
         };
         if !self.settings.enabled {
-            still_the_root()?;
+            still_at_its_path()?;
             fs_ops::remove_on_volume(path, &volume)?;
             return Ok(Disposition::Removed);
         }
@@ -446,7 +450,7 @@ impl LocalTrash {
         };
         if self.settings.use_system && recorded == path {
             self.run_before_move();
-            still_the_root()?;
+            still_at_its_path()?;
             match self.system.trash(path) {
                 Ok(landed) => {
                     return match self.look_after_the_move(path, &volume, folder.as_deref(), &landed)
@@ -482,7 +486,7 @@ impl LocalTrash {
         let (id, entry_dir, destination, _filling) =
             self.new_entry(path, recorded, metadata.is_dir(), size_bytes, reason, now)?;
         self.run_before_move();
-        let renamed = still_the_root().and_then(|()| self.rename(path, &destination));
+        let renamed = still_at_its_path().and_then(|()| self.rename(path, &destination));
         let moved = match renamed {
             Ok(()) => {
                 match self.look_after_the_move(path, &volume, folder.as_deref(), &destination) {
@@ -498,7 +502,7 @@ impl LocalTrash {
                     &destination,
                     &volume,
                     folder.as_deref(),
-                    root_is_there,
+                    &still_at_its_path,
                 ),
             Err(error) => Err(MoveError::NothingMoved(error)),
         };
@@ -637,14 +641,12 @@ impl LocalTrash {
         }
     }
 
-    /// Whether a link on the way takes `path` out of the sync root.
-    /// Links are no part of the sync: with a link at `root/a`, the path
-    /// `root/a/x` names an item of another folder, which no discard and
-    /// no restore reaches. The nearest folder above the path that
-    /// exists decides, as a folder that is missing is no link. A trash
-    /// with no sync root, and a path that is not written in the root,
-    /// take the path as it is.
-    fn leaves_the_root(&self, path: &Path) -> io::Result<bool> {
+    /// Whether a folder on the way to `path` in the sync root is a
+    /// link. Links are no part of the sync: with a link at `root/a`, the
+    /// path `root/a/x` names an item of another folder, which no discard
+    /// and no restore reaches. A trash with no sync root, and a path
+    /// that is not written in the root, take the path as it is.
+    fn goes_through_a_link(&self, path: &Path) -> io::Result<bool> {
         let Some(root) = self
             .sync_root
             .as_ref()
@@ -652,11 +654,20 @@ impl LocalTrash {
         else {
             return Ok(false);
         };
-        vapor_shared::paths::leaves_through_a_link(root, path)
+        vapor_shared::paths::link_above(root, path).map(|link| link.is_some())
+    }
+
+    /// Refuses `path` when a folder above it, in the sync root, is a
+    /// link.
+    fn refuse_a_link_above(&self, path: &Path) -> io::Result<()> {
+        if self.goes_through_a_link(path)? {
+            return Err(through_a_link(path));
+        }
+        Ok(())
     }
 
     /// Makes the folder that a restored item goes in. In the sync root,
-    /// a link on the way out of the root is refused, and so is a folder
+    /// a link on the way is refused, and so is a folder
     /// on the way that is on another volume than the root: an item put
     /// on a disk mounted under the root syncs in no direction and
     /// leaves with the disk. A root that is missing (a drive that is
@@ -672,9 +683,7 @@ impl LocalTrash {
         else {
             return fs::create_dir_all(parent);
         };
-        if self.leaves_the_root(target)? {
-            return Err(through_a_link(target));
-        }
+        self.refuse_a_link_above(target)?;
         fs_ops::FolderOnOneVolume::open_or_make(root, relative).map(drop)
     }
 
@@ -772,7 +781,7 @@ impl LocalTrash {
         destination: &Path,
         volume: &fs_ops::VolumeId,
         folder: Option<&Path>,
-        root_is_there: &dyn Fn() -> bool,
+        still_at_its_path: &dyn Fn() -> io::Result<()>,
     ) -> Result<(), MoveError> {
         // The item gets its name in the entry only when it is whole, so
         // a restore never copies a part of it, also with no hold.
@@ -785,11 +794,6 @@ impl LocalTrash {
             fs_ops::copy_on_volume(from, to, volume)
         };
         let (removal, record) = copy_then_remove(path, &filling, volume, copy, |record| {
-            // The copy took time, and the removal goes by path: in
-            // another root it would take another item.
-            if !root_is_there() {
-                return Some(crate::root_identity::not_the_adopted_root());
-            }
             // A disk mounted in the folder while it was copied: the
             // copy did not read it, and the removal would stop at it.
             // The copy goes, and the folder stays whole.
@@ -804,6 +808,11 @@ impl LocalTrash {
                 .parent()
                 .map_or(Ok(()), |entry| set_entry_size(entry, record.copied_bytes()))
                 .and_then(|()| fs_ops::atomic_noclobber_rename(&filling, destination))
+                // The copy took time, and the removal goes by path: in
+                // another root, or through a link, it would take an item
+                // that is no part of the sync. So this look is the last
+                // step before it.
+                .and_then(|()| still_at_its_path())
                 .err()
         })?;
         let kept_an_entry = record.kept_an_entry().is_some();
@@ -965,10 +974,15 @@ impl LocalTrash {
         self.make_the_folder_of(&original)?;
         self.run_before_move();
         let names = [original.as_path(), beside.as_path()];
-        let target = match to_a_free_name(&payload, names, |from, to| self.rename(from, to)) {
+        // Both names are in one folder. It can be a link since it was
+        // made.
+        let still_in_the_root = || self.refuse_a_link_above(&original);
+        let renamed = still_in_the_root()
+            .and_then(|()| to_a_free_name(&payload, names, |from, to| self.rename(from, to)));
+        let target = match renamed {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                copy_back(&payload, names, &entry.id)?
+                copy_back(&payload, names, &entry.id, &still_in_the_root)?
             }
             Err(error) => return Err(error),
         };
@@ -1494,8 +1508,16 @@ fn copy_then_remove(
 /// fails part way leaves nothing in the folder, and an item that took a
 /// name in the meantime stays as it is. Each restore stages under a
 /// name of its own: with no lock, two restores of one entry can copy at
-/// the same time.
-fn copy_back(payload: &Path, names: [&Path; 2], id: &str) -> io::Result<PathBuf> {
+/// the same time. The copy takes time, and `still_in_the_root` looks
+/// again before the copy gets its name: when the folder is a link by
+/// then, nothing more happens where the link leads, and the copy stays
+/// there under the name that sync passes over.
+fn copy_back(
+    payload: &Path,
+    names: [&Path; 2],
+    id: &str,
+    still_in_the_root: &dyn Fn() -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let volume = fs_ops::volume_of(payload)?;
     let node = || {
         fs::symlink_metadata(payload)
@@ -1525,9 +1547,10 @@ fn copy_back(payload: &Path, names: [&Path; 2], id: &str) -> io::Result<PathBuf>
                 format!("trash entry {id} was removed while it was copied back"),
             ));
         }
+        still_in_the_root()?;
         to_a_free_name(&staging, names, fs_ops::atomic_noclobber_rename)
     });
-    if landed.is_err() {
+    if landed.is_err() && still_in_the_root().is_ok() {
         let _ = remove_staging(&staging);
     }
     landed
@@ -1933,7 +1956,7 @@ fn is_an_entry_id(name: &std::ffi::OsStr) -> bool {
 fn through_a_link(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
-        format!("{} leaves the sync root through a link", path.display()),
+        format!("a folder on the way to {} is a link", path.display()),
     )
 }
 
@@ -3349,7 +3372,7 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .flatten()
-                .any(|entry| filling_path(&entry.path().join("notes.txt")).is_file());
+                .any(|entry| payload_path(&entry.path(), "notes.txt").is_file());
             if copied && !saved.replace(true) {
                 let saving = temp.path().join("saving.tmp");
                 fs::write(&saving, b"saved after it").expect("save");
@@ -3808,6 +3831,196 @@ mod tests {
             fs::read(root.join("kept/notes.txt")).expect("back"),
             b"synced"
         );
+    }
+
+    /// The user moves the folder `Docs` out of `root` and leaves a link
+    /// to it: the paths under `Docs` name the same items as before.
+    #[cfg(unix)]
+    fn a_link_takes_the_place_of_docs(root: &Path) {
+        let outside = root.with_file_name("outside");
+        fs::rename(root.join("Docs"), &outside).expect("the folder leaves");
+        std::os::unix::fs::symlink(&outside, root.join("Docs")).expect("a link");
+    }
+
+    #[cfg(unix)]
+    fn a_root_with_docs(temp: &TempDir) -> PathBuf {
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("Docs/inner")).expect("folder");
+        fs::write(root.join("Docs/a.txt"), b"a").expect("file");
+        fs::write(root.join("Docs/inner/b.txt"), b"b").expect("file");
+        root
+    }
+
+    /// A folder above the item can become a link after the first look:
+    /// the walk of a large folder and the copy to another volume take
+    /// time. Each way that an item goes looks again right before it
+    /// takes the item.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_comes_during_a_discard_keeps_the_item() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Way {
+            Removal,
+            TrashOfTheUser,
+            Rename,
+            Copy,
+        }
+        for way in [Way::Removal, Way::TrashOfTheUser, Way::Rename, Way::Copy] {
+            for item in ["a.txt", "inner"] {
+                for link_comes in [false, true] {
+                    let temp = TempDir::new().expect("temp");
+                    let root = a_root_with_docs(&temp);
+                    let mut trash = LocalTrash::new(
+                        "default",
+                        temp.path().join("trash/default"),
+                        TrashSettings {
+                            enabled: way != Way::Removal,
+                            retention: Duration::from_secs(3_600),
+                            use_system: way == Way::TrashOfTheUser,
+                        },
+                        Arc::new(vapor_platform::InMemoryTrashBin::new(
+                            temp.path().join("user-trash"),
+                        )),
+                    )
+                    .with_sync_root(Some(root.clone()));
+                    trash.rename_crosses_devices = way == Way::Copy;
+                    // The first look is before everything, the second one
+                    // before the item moves, and a copy has a third one
+                    // before it removes the item.
+                    let last_look = if way == Way::Copy { 3 } else { 2 };
+                    let looks = std::cell::Cell::new(0);
+                    let done = trash.discard(
+                        &root.join("Docs").join(item),
+                        "cloud-delete",
+                        at(100),
+                        &|| {
+                            looks.set(looks.get() + 1);
+                            if link_comes && looks.get() == last_look {
+                                a_link_takes_the_place_of_docs(&root);
+                            }
+                            true
+                        },
+                    );
+                    let case = format!("{way:?} {item}, a link comes: {link_comes}");
+                    assert_eq!(looks.get(), last_look, "{case}");
+                    if !link_comes {
+                        done.expect(&case);
+                        assert!(!root.join("Docs").join(item).exists(), "{case}");
+                        continue;
+                    }
+                    let error = done.expect_err(&case);
+                    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{case}");
+                    let outside = root.with_file_name("outside");
+                    assert_eq!(fs::read(outside.join("a.txt")).expect(&case), b"a");
+                    assert_eq!(fs::read(outside.join("inner/b.txt")).expect(&case), b"b");
+                    assert!(trash.list().is_empty(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The look at the link is the last step before a copied item is
+    /// removed: the read of the mounts before it takes time too.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_comes_while_the_mounts_are_read_after_a_copy_keeps_the_item() {
+        struct SwapsAtTheSecondRead {
+            root: Option<PathBuf>,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        impl MountTable for SwapsAtTheSecondRead {
+            fn mount_points(&self) -> io::Result<Vec<PathBuf>> {
+                if self.reads.fetch_add(1, Ordering::SeqCst) == 1
+                    && let Some(root) = &self.root
+                {
+                    a_link_takes_the_place_of_docs(root);
+                }
+                Ok(Vec::new())
+            }
+
+            fn covers_every_volume(&self) -> bool {
+                true
+            }
+        }
+        for link_comes in [false, true] {
+            let temp = TempDir::new().expect("temp");
+            let root = a_root_with_docs(&temp);
+            let mounts = Arc::new(SwapsAtTheSecondRead {
+                root: link_comes.then(|| root.clone()),
+                reads: Default::default(),
+            });
+            let mut trash = managed(&temp)
+                .with_sync_root(Some(root.clone()))
+                .with_mounts(mounts.clone());
+            trash.rename_crosses_devices = true;
+            let inner = root.join("Docs/inner");
+
+            let done = trash.discard(&inner, "cloud-delete", at(100), &|| true);
+
+            assert_eq!(mounts.reads.load(Ordering::SeqCst), 2);
+            if link_comes {
+                let error = done.expect_err("the folder is a link");
+                assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+                assert_eq!(fs::read(inner.join("b.txt")).expect("stays"), b"b");
+                assert!(trash.list().is_empty());
+            } else {
+                done.expect("discard");
+                assert!(!inner.exists());
+                assert_eq!(trash.list().len(), 1);
+            }
+        }
+    }
+
+    /// A restore to another volume copies first, and the folder of the
+    /// item can become a link in that time: the item stays in the trash,
+    /// and gets no name where the link leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_comes_during_a_restore_keeps_the_entry() {
+        for crosses_devices in [false, true] {
+            let temp = TempDir::new().expect("temp");
+            let root = a_root_with_docs(&temp);
+            let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+            let inner = root.join("Docs/inner");
+            let Disposition::Managed(id) = trash
+                .discard(&inner, "cloud-delete", at(100), &|| true)
+                .expect("discard")
+            else {
+                panic!("managed");
+            };
+            trash.rename_crosses_devices = crosses_devices;
+            let hook = if crosses_devices {
+                let mut moved = false;
+                let root = root.clone();
+                Some(fs_ops::copy_hook::set(move |destination| {
+                    if destination.ends_with("b.txt") && !std::mem::replace(&mut moved, true) {
+                        a_link_takes_the_place_of_docs(&root);
+                    }
+                }))
+            } else {
+                let root = root.clone();
+                trash.before_move = Some(Arc::new(move || {
+                    a_link_takes_the_place_of_docs(&root);
+                }));
+                None
+            };
+
+            let error = trash.restore(&id).expect_err("the folder is a link");
+            drop(hook);
+
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+            let outside = root.with_file_name("outside");
+            assert!(!outside.join("inner").exists(), "copy: {crosses_devices}");
+            // Nothing is removed behind the link, the copy included.
+            assert_eq!(stagings(&outside, &id).len(), usize::from(crosses_devices));
+            assert!(trash.entry(&id).is_some(), "copy: {crosses_devices}");
+
+            trash.before_move = None;
+            fs::remove_file(root.join("Docs")).expect("the link goes");
+            fs::rename(&outside, root.join("Docs")).expect("the folder is back");
+            assert_eq!(trash.restore(&id).expect("restored"), inner);
+            assert_eq!(fs::read(inner.join("b.txt")).expect("back"), b"b");
+        }
     }
 
     /// The purge takes the folders that the trash made, and nothing

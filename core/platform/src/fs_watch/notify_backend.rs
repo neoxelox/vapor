@@ -64,10 +64,16 @@ impl NativeFsWatcher {
         let (readable_again, readable_again_rx) = std::sync::mpsc::channel();
         let helper_on_error = on_error.clone();
 
-        let mut watcher = notify::recommended_watcher(move |result| {
-            note_a_left_out_folder_that_changed(&callback_left_out, &readable_again, &result);
-            forward_event(&callback_sender, &callback_root, on_error.as_ref(), result);
-        })
+        // A link in the root is no part of the sync, so the folder that
+        // it leads to gets no watch. The root itself has its links
+        // resolved by now.
+        let mut watcher = RecommendedWatcher::new(
+            move |result| {
+                note_a_left_out_folder_that_changed(&callback_left_out, &readable_again, &result);
+                forward_event(&callback_sender, &callback_root, on_error.as_ref(), result);
+            },
+            notify::Config::default().with_follow_symlinks(false),
+        )
         .map_err(|error| FsWatcherError::Backend(Box::new(error)))?;
 
         let mut refused = LeftOut::new(&left_out);
@@ -166,6 +172,11 @@ fn watch_tree(
     folder: &Path,
     refused: &mut LeftOut<'_>,
 ) -> notify::Result<()> {
+    // `notify` follows a link at the path that it is given. A link can
+    // have taken the place of a folder that was left out.
+    if std::fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_symlink()) {
+        return Ok(());
+    }
     let Err(error) = watcher.watch(folder, RecursiveMode::Recursive) else {
         return Ok(());
     };
@@ -454,6 +465,44 @@ mod tests {
                 .expect("canonical")
                 .as_path()
         );
+    }
+
+    /// inotify has one watch for each folder, so a link to a large
+    /// folder would use up the watches of the user for files that never
+    /// sync. A root that is a link is watched where it leads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_folder_behind_a_link_is_watched() {
+        use std::os::unix::fs::symlink;
+        let temp_dir = TempDir::new().expect("temp dir");
+        let base = vapor_shared::paths::canonicalize(temp_dir.path()).expect("canonical");
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        for folder in [&root, &outside.join("sub")] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let link = root.join("link");
+        symlink(&outside, &link).expect("a link in the root");
+        symlink(&root, base.join("alias")).expect("a link to the root");
+
+        let (tx, rx) = mpsc::channel();
+        let watcher = NativeFsWatcher::start(base.join("alias"), tx).expect("start watcher");
+        let left_out = Mutex::default();
+        watch_tree(
+            &mut watcher._watcher.lock().expect("watcher"),
+            &link,
+            &mut LeftOut::new(&left_out),
+        )
+        .expect("a link in the place of a folder that was left out");
+        std::fs::write(outside.join("a.txt"), b"x").expect("a file outside");
+        std::fs::write(outside.join("sub/b.txt"), b"x").expect("a file outside");
+        let last = root.join("last.txt");
+        std::fs::write(&last, b"x").expect("a file in the root");
+
+        // One queue holds the events of every watch, in their order.
+        let event = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("an event");
+        assert_eq!(event.path, last);
     }
 
     #[test]

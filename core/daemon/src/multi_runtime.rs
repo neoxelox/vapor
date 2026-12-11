@@ -8271,7 +8271,7 @@ mod tests {
                     crate::state_db::DecisionScope::Path,
                     Some(&path),
                     "?",
-                    &crate::type_mismatch::options(false, true),
+                    &crate::type_mismatch::options(false),
                     &serde_json::json!({ "local": "file", "cloud": "directory" }),
                     profile.clock.now_system(),
                 )

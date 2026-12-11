@@ -99,7 +99,7 @@ Target modules with heavy coverage expected in `core/daemon`:
   heavy-dir skip.
 - `event_intents.rs`: compaction; deferred markers; bounded caps.
 - `fs_events.rs`: bridge discipline (platform watch events →
-  normalize → filter → recorder); symlink-escape rejection; path
+  normalize → filter → recorder); rejection of a path behind a link; path
   normalization invariants; one real-watcher bridge round-trip.
 
 In `core/shared`:
@@ -187,8 +187,14 @@ Priority scenarios:
   call or from the hook of the trash, with the in-memory mounts: a
   black-box run cannot reach that moment.
 - A link that is made on the way of a path after its work was
-  planned: a download does not land through it, and a rename takes
-  nothing from behind it and puts nothing behind it.
+  planned: a download does not land through it, an upload reads nothing
+  behind it, and a rename takes nothing from behind it and puts nothing
+  behind it.
+- A link at the name of a cloud file and of a cloud folder, in each
+  mode, with and without index rows, to a place in the local root and
+  out of it: the folder that the link leads to never changes. On
+  Windows the test of the walk uses a junction, which needs no
+  privilege; the runtime tests make symbolic links and run on Unix.
 - A removal acts on a look of that moment. A cloud root that goes
   file by file removes nothing on this device, with the feed that
   reports each removal and with a scan that finds a file gone. A

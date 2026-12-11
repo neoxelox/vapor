@@ -2018,6 +2018,41 @@ fn push_only_keeps_the_name_of_this_device_when_both_sides_renamed() {
     assert!(device.local("Pics/a.jpg").exists() && device.local("mine.txt").exists());
 }
 
+/// The cloud moved an entry to a place that is behind a link on this
+/// device. The entry is still at its old place here, so `push-only` moves
+/// the cloud object back, and sends nothing up.
+#[cfg(unix)]
+#[test]
+fn push_only_moves_back_what_the_cloud_put_behind_a_link() {
+    for (moved, to) in [("Photos", "Docs/Photos"), ("report.txt", "Docs/report.txt")] {
+        for link in [false, true] {
+            let mut device = device_with_photos(SyncMode::PushOnly);
+            let synced = files_under(&device.cloud.root);
+            let outside = device.watch_root.with_file_name("outside");
+            std::fs::create_dir(&outside).expect("a folder outside the root");
+            if link {
+                std::os::unix::fs::symlink(&outside, device.local("Docs")).expect("a link");
+            }
+            std::fs::create_dir_all(device.cloud.root.join("Docs")).expect("cloud folder");
+            device.cloud.rename(moved, to);
+            let (uploads, downloads, _, moves) = device.cloud.traffic();
+            device.start();
+            device.converge();
+
+            let case = format!("{moved}, link: {link}");
+            let after = device.cloud.traffic();
+            assert_eq!(
+                after.3[moves.len()..],
+                [(to.to_string(), moved.to_string())],
+                "{case}: the cloud object moves back"
+            );
+            assert_eq!((after.0, after.1), (uploads, downloads), "{case}");
+            assert_eq!(files_under(&device.cloud.root), synced, "{case}");
+            assert!(files_under(&outside).is_empty(), "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_folder_that_this_device_gave_other_capitals_takes_the_cloud_folder_and_not_its_copy() {
     let mut device = device_with_photos(SyncMode::TwoWay);
@@ -7773,7 +7808,7 @@ fn an_answer_does_not_act_on_a_look_at_the_cloud_from_an_earlier_round() {
         let round = runtime.decision_rounds.saturating_sub(2);
         runtime
             .decision_cloud_looks
-            .insert(asked.id, (round, true, old));
+            .insert(asked.id, (round, crate::type_mismatch::Here::Folder, old));
     }
     device.cloud.remove_with_no_feed_entry("next.txt");
     std::fs::create_dir(device.cloud.root.join("next.txt")).expect("cloud folder");

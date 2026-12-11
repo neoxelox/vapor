@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::event_intents::PendingIntentKind;
+use crate::name_collision::folded_path;
 use crate::state_db::{DecisionOption, DurableStateDb, StateDbError};
 
 pub use vapor_shared::constants::decision::{
@@ -35,6 +36,16 @@ pub struct Met {
     pub shown: Vec<Unvouched>,
     /// A deletion keeps these cloud files: the question opens at once,
     /// also while an answer about the name lands.
+    pub kept_by_a_deletion: bool,
+}
+
+/// A link, or a special file, here that has the name of a cloud entry,
+/// for the runtime to ask about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkMet {
+    pub link: PathBuf,
+    pub cloud_is_folder: bool,
+    /// As [`Met::kept_by_a_deletion`].
     pub kept_by_a_deletion: bool,
 }
 
@@ -133,6 +144,44 @@ fn cloud_file_changed(
     row.remote_modified_at.is_some() && !row.matches_remote(remote.size_bytes, remote.modified_at)
 }
 
+/// What has a name on this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Here {
+    File,
+    Folder,
+    /// A link, or a special file. It never syncs.
+    Link,
+}
+
+impl Here {
+    pub fn of(metadata: &std::fs::Metadata) -> Self {
+        if metadata.is_dir() {
+            Self::Folder
+        } else if metadata.is_file() {
+            Self::File
+        } else {
+            Self::Link
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "directory",
+            Self::Link => "link",
+        }
+    }
+
+    /// The side here when Vapor asked, as the evidence of a question
+    /// says it.
+    pub fn from_label(label: Option<&str>) -> Self {
+        [Self::Folder, Self::Link]
+            .into_iter()
+            .find(|here| Some(here.label()) == label)
+            .unwrap_or(Self::File)
+    }
+}
+
 /// The evidence of a question: the kinds of the two sides, and the
 /// cloud files that the index could not vouch for when Vapor asked. An
 /// answer that removes the cloud side acts only while the cloud holds
@@ -151,7 +200,7 @@ pub fn evidence(local_is_dir: bool, shown: &[Unvouched]) -> serde_json::Value {
         })
         .collect::<Vec<_>>();
     serde_json::json!({
-        "local": if local_is_dir { "directory" } else { "file" },
+        "local": if local_is_dir { Here::Folder } else { Here::File }.label(),
         "cloud": if local_is_dir { "file" } else { "directory" },
         "files": files,
     })
@@ -207,24 +256,15 @@ pub fn asked_again(shown: &[Unvouched], now: &[Unvouched]) -> Option<Vec<Unvouch
 /// The question. Its reason is the first file of `shown`, a cloud file
 /// that the index cannot vouch for, when Vapor found one; a cloud file
 /// at the name that never synced needs none, the clash says it.
-/// `trash_enabled` says where the local side goes when the cloud's
-/// wins: to the trash, or away for good when the user turned the trash
-/// off.
-pub fn question(
-    path: &Path,
-    local_is_dir: bool,
-    shown: &[Unvouched],
-    trash_enabled: bool,
-) -> String {
+///
+/// The texts of a question are stored with it, and its answer can come
+/// after the user turned the trash on or off. So they say what an answer
+/// removes, and never where it goes.
+pub fn question(path: &Path, local_is_dir: bool, shown: &[Unvouched]) -> String {
     let (here, there) = if local_is_dir {
         ("a folder", "a file")
     } else {
         ("a file", "a folder")
-    };
-    let loser = if trash_enabled {
-        "the local one goes to the trash"
-    } else {
-        "the local one is deleted, because the trash is turned off"
     };
     let why = shown
         .first()
@@ -249,7 +289,7 @@ pub fn question(
         "{} is {here} on this device and {there} in the cloud.{why} Vapor is leaving both untouched. \
          Keep both (the local one moves to a conflict name and the cloud one comes down under \
          the original name), keep this device's (the cloud one is removed), or keep the cloud's \
-         ({loser})?",
+         (the local one is removed)?",
         path.display()
     )
 }
@@ -259,9 +299,7 @@ pub fn question(
 /// walk that did not list the cloud folder. Read from the text of the
 /// question, with no parse of its evidence.
 pub fn shows_a_file(path: &Path, asked: &str) -> bool {
-    [true, false]
-        .into_iter()
-        .all(|trash_enabled| asked != question(path, false, &[], trash_enabled))
+    asked != question(path, false, &[])
 }
 
 /// Whether the side on this device was a folder when Vapor asked, as
@@ -274,9 +312,9 @@ pub fn local_was_a_folder(evidence: &serde_json::Value) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenQuestion {
     pub path: PathBuf,
-    /// The side here was a folder when Vapor asked; the cloud side was
-    /// a file.
-    pub local_is_dir: bool,
+    /// The side here when Vapor asked. The cloud side was a file against
+    /// a folder, a folder against a file, and either against a link.
+    pub local: Here,
 }
 
 /// The open questions about a file against a folder.
@@ -288,33 +326,40 @@ pub fn open_questions(
         .into_iter()
         .map(|(path, local)| OpenQuestion {
             path,
-            local_is_dir: local.as_deref() == Some("directory"),
+            local: Here::from_label(local.as_deref()),
         })
         .collect())
 }
 
 /// The folder to walk after a change on this device at `path`, when
 /// the change can end a question: the entry at the name of a question
-/// is gone or of the other kind now, or a folder above that name is no
-/// folder now. `now_here` reads what is at `path` (`None`: nothing,
-/// `Some(true)`: a folder); it runs only when a question is at `path`
-/// or under it. A save of a file ends nothing.
+/// is gone or of another kind now, or a folder above that name is no
+/// folder now. `now_here` reads what is at `path` (`None`: nothing); it
+/// runs only when a question is at `path` or under it. A save of a file
+/// ends nothing. The two spellings of one name count as one: a question
+/// about a link has the name as the cloud spells it. Where the volume
+/// keeps them apart, the walk finds nothing to do.
 pub fn walk_for_local_change(
     questions: &[OpenQuestion],
     path: &Path,
-    now_here: impl FnOnce() -> Option<bool>,
+    now_here: impl FnOnce() -> Option<Here>,
 ) -> Option<PathBuf> {
+    if questions.is_empty() {
+        return None;
+    }
+    let changed = folded_path(path);
     let mut at_or_under = questions
         .iter()
-        .filter(|question| question.path.starts_with(path))
+        .map(|question| (folded_path(&question.path), question.local))
+        .filter(|(name, _)| name.starts_with(&changed))
         .peekable();
     at_or_under.peek()?;
     let here = now_here();
     at_or_under
-        .any(|question| {
+        .any(|(name, local)| {
             // A folder above the name was a folder on both sides.
-            let was_a_folder = question.path != path || question.local_is_dir;
-            here != Some(was_a_folder)
+            let was = if name == changed { local } else { Here::Folder };
+            here != Some(was)
         })
         .then(|| path.to_path_buf())
 }
@@ -324,7 +369,8 @@ pub fn walk_for_local_change(
 /// question: a removal at the name of a question or above it, a file
 /// at the name where the cloud had a folder, or an entry under the
 /// name where the cloud had a file. A change of the cloud file of a
-/// question ends nothing.
+/// question ends nothing, and while a link is here, only a removal ends
+/// its question.
 pub fn walk_for_cloud_change(
     questions: &[OpenQuestion],
     path: &Path,
@@ -337,10 +383,10 @@ pub fn walk_for_cloud_change(
             .then(|| path.to_path_buf());
     }
     questions.iter().find_map(|question| {
-        let ends = if question.local_is_dir {
-            path != question.path && path.starts_with(&question.path)
-        } else {
-            path == question.path
+        let ends = match question.local {
+            Here::Folder => path != question.path && path.starts_with(&question.path),
+            Here::File => path == question.path,
+            Here::Link => false,
         };
         ends.then(|| question.path.clone())
     })
@@ -438,7 +484,7 @@ pub fn after_rows_moved(
     Ok(())
 }
 
-pub fn options(local_is_dir: bool, trash_enabled: bool) -> [DecisionOption; 3] {
+pub fn options(local_is_dir: bool) -> [DecisionOption; 3] {
     let local = if local_is_dir { "folder" } else { "file" };
     let cloud = if local_is_dir { "file" } else { "folder" };
     [
@@ -454,13 +500,116 @@ pub fn options(local_is_dir: bool, trash_enabled: bool) -> [DecisionOption; 3] {
         },
         DecisionOption {
             key: OPTION_PREFER_CLOUD.to_string(),
-            label: if trash_enabled {
-                format!("Keep the cloud's {cloud}; move this device's {local} to the trash")
-            } else {
-                format!("Keep the cloud's {cloud}; delete this device's {local} (the trash is off)")
-            },
+            label: format!("Keep the cloud's {cloud}; remove this device's {local}"),
         },
     ]
+}
+
+/// What a link or a special file is called in a question.
+fn link_in_words(is_link: bool) -> &'static str {
+    if is_link { "link" } else { "special file" }
+}
+
+/// The question about a link (`is_link`), or a special file, here that
+/// has the name of a cloud entry. It never syncs, so no answer sends it
+/// to the cloud, and none removes the cloud's side for it.
+pub fn question_about_a_link(path: &Path, is_link: bool, cloud_is_folder: bool) -> String {
+    let here = link_in_words(is_link);
+    let there = if cloud_is_folder { "folder" } else { "file" };
+    format!(
+        "{} is a {here} on this device and a {there} in the cloud. A {here} never syncs, so the \
+         {there} stays in the cloud only, and Vapor is leaving both untouched. Keep both (the \
+         {here} moves to a conflict name and the {there} comes down under the original name), or \
+         keep the cloud's (the {here} is removed)?",
+        path.display()
+    )
+}
+
+pub fn options_about_a_link(is_link: bool, cloud_is_folder: bool) -> [DecisionOption; 2] {
+    let here = link_in_words(is_link);
+    let there = if cloud_is_folder { "folder" } else { "file" };
+    [
+        DecisionOption {
+            key: OPTION_KEEP_BOTH.to_string(),
+            label: format!(
+                "Keep both: move this device's {here} to a conflict name, bring the cloud's {there} down"
+            ),
+        },
+        DecisionOption {
+            key: OPTION_PREFER_CLOUD.to_string(),
+            label: format!("Keep the cloud's {there}; remove this device's {here}"),
+        },
+    ]
+}
+
+/// The evidence of the question about a link here, with the keys of
+/// [`evidence`]. It names no cloud file: no answer removes one.
+pub fn evidence_about_a_link(cloud_is_folder: bool) -> serde_json::Value {
+    serde_json::json!({
+        "local": Here::Link.label(),
+        "cloud": if cloud_is_folder { "directory" } else { "file" },
+    })
+}
+
+/// Whether the question `asked` about the name `path` is one about a
+/// link or a special file. Read from its text, as [`shows_a_file`].
+pub fn is_about_a_link(path: &Path, asked: &str) -> bool {
+    [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .any(|(is_link, cloud_is_folder)| {
+            asked == question_about_a_link(path, is_link, cloud_is_folder)
+        })
+}
+
+/// What a new question holds: its text, its answers, and its evidence.
+pub struct Asking {
+    pub question: String,
+    pub options: Vec<DecisionOption>,
+    pub evidence: serde_json::Value,
+}
+
+impl Asking {
+    /// About a file against a folder, with the cloud files that the
+    /// index cannot vouch for.
+    pub fn about_a_clash(path: &Path, local_is_dir: bool, shown: &[Unvouched]) -> Self {
+        Self {
+            question: question(path, local_is_dir, shown),
+            options: options(local_is_dir).into(),
+            evidence: evidence(local_is_dir, shown),
+        }
+    }
+
+    /// About the link, or the special file, that is here at `path`.
+    pub fn about_a_link(path: &Path, cloud_is_folder: bool) -> Self {
+        let is_link =
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        Self {
+            question: question_about_a_link(path, is_link, cloud_is_folder),
+            options: options_about_a_link(is_link, cloud_is_folder).into(),
+            evidence: evidence_about_a_link(cloud_is_folder),
+        }
+    }
+
+    /// Opens the question about `name`, and ends what an earlier answer
+    /// about it left. Part of the write that closes the question before
+    /// it, when there is one.
+    pub fn open(
+        &self,
+        state_db: &mut DurableStateDb,
+        name: &Path,
+        now: std::time::SystemTime,
+    ) -> Result<i64, StateDbError> {
+        end_earlier_answers(state_db, name)?;
+        state_db.create_decision(
+            DECISION_KIND,
+            crate::state_db::DecisionScope::Path,
+            Some(name),
+            &self.question,
+            &self.options,
+            &self.evidence,
+            now,
+        )
+    }
 }
 
 /// What the look of an answer read of one cloud file.
@@ -487,7 +636,7 @@ pub(crate) fn an_answer_kept_the_side_here(
             crate::state_db::DecisionScope::Path,
             Some(name),
             "which side stays?",
-            &options(false, true),
+            &options(false),
             &evidence(false, &[]),
             at,
         )
@@ -515,20 +664,52 @@ pub(crate) fn an_answer_kept_the_side_here(
 mod tests {
     use super::*;
 
+    /// The user can turn the trash on or off between a question and its
+    /// answer, so a text that names it can be wrong by then.
     #[test]
-    fn the_question_says_where_the_local_side_goes() {
+    fn the_texts_say_what_an_answer_removes_and_not_where_it_goes() {
         let path = Path::new("/sync/notes");
-        let with_trash = question(path, false, &[], true);
-        assert!(with_trash.contains("goes to the trash"), "{with_trash}");
-        let without = question(path, false, &[], false);
-        assert!(without.contains("is deleted"), "{without}");
-        assert!(!without.contains("goes to the trash"), "{without}");
-        assert!(
-            options(false, false)[2]
-                .label
-                .contains("delete this device's file")
-        );
-        assert!(options(true, true)[2].label.contains("to the trash"));
+        for (question, options, kept, removed) in [
+            (
+                question(path, false, &[]),
+                options(false).to_vec(),
+                "folder",
+                "file",
+            ),
+            (
+                question(path, true, &[]),
+                options(true).to_vec(),
+                "file",
+                "folder",
+            ),
+            (
+                question_about_a_link(path, true, true),
+                options_about_a_link(true, true).to_vec(),
+                "folder",
+                "link",
+            ),
+            (
+                question_about_a_link(path, false, false),
+                options_about_a_link(false, false).to_vec(),
+                "file",
+                "special file",
+            ),
+        ] {
+            assert!(question.ends_with("is removed)?"), "{question}");
+            let prefer_cloud = options.last().expect("options");
+            assert_eq!(prefer_cloud.key, OPTION_PREFER_CLOUD);
+            assert_eq!(
+                prefer_cloud.label,
+                format!("Keep the cloud's {kept}; remove this device's {removed}")
+            );
+            for text in options
+                .iter()
+                .map(|option| &option.label)
+                .chain([&question])
+            {
+                assert!(!text.contains("trash"), "{text}");
+            }
+        }
     }
 
     #[test]
@@ -539,47 +720,49 @@ mod tests {
             since,
             version: version(1, None, 1),
         };
-        let new = question(path, false, &[file(Since::NeverSynced)], true);
+        let new = question(path, false, &[file(Since::NeverSynced)]);
         assert!(
             new.contains("holds /sync/Top/new.txt, which this device never synced."),
             "{new}"
         );
-        let changed = question(path, false, &[file(Since::LastSync)], true);
+        let changed = question(path, false, &[file(Since::LastSync)]);
         assert!(
             changed.contains(
                 "holds /sync/Top/new.txt, which changed in the cloud since the last sync."
             ),
             "{changed}"
         );
-        let again = question(path, false, &[file(Since::LastQuestion)], true);
+        let again = question(path, false, &[file(Since::LastQuestion)]);
         assert!(
             again.contains(
                 "holds /sync/Top/new.txt, which changed in the cloud after the last question."
             ),
             "{again}"
         );
-        assert!(!question(path, false, &[], true).contains("holds"));
-        let folder_here = question(path, true, &[file(Since::LastSync)], true);
+        assert!(!question(path, false, &[]).contains("holds"));
+        let folder_here = question(path, true, &[file(Since::LastSync)]);
         assert!(
             folder_here
                 .contains("The cloud file is one that changed in the cloud since the last sync."),
             "{folder_here}"
         );
         assert_eq!(
-            question(path, true, &[file(Since::NeverSynced)], true),
-            question(path, true, &[], true),
+            question(path, true, &[file(Since::NeverSynced)]),
+            question(path, true, &[]),
             "a cloud file that never synced is what the clash says"
         );
-        for trash_enabled in [true, false] {
-            assert!(!shows_a_file(
-                path,
-                &question(path, false, &[], trash_enabled)
-            ));
-            assert!(shows_a_file(
-                path,
-                &question(path, false, &[file(Since::NeverSynced)], trash_enabled)
-            ));
+        assert!(!shows_a_file(path, &question(path, false, &[])));
+        assert!(shows_a_file(
+            path,
+            &question(path, false, &[file(Since::NeverSynced)])
+        ));
+        for about_a_link in [
+            question_about_a_link(path, true, true),
+            question_about_a_link(path, false, false),
+        ] {
+            assert!(is_about_a_link(path, &about_a_link), "{about_a_link}");
         }
+        assert!(!is_about_a_link(path, &question(path, false, &[])));
     }
 
     fn version(size_bytes: u64, hash: Option<&str>, modified_at_ms: u64) -> Version {
@@ -823,17 +1006,21 @@ mod tests {
         }
     }
 
-    fn asked(path: &str, local_is_dir: bool) -> OpenQuestion {
+    fn asked(path: &str, local: Here) -> OpenQuestion {
         OpenQuestion {
             path: PathBuf::from(path),
-            local_is_dir,
+            local,
         }
     }
 
     #[test]
     fn a_change_here_walks_the_name_only_when_its_entry_left_or_changed_kind() {
-        let questions = [asked("/sync/Top", false), asked("/sync/A/B", true)];
-        let walk = |path: &str, here: Option<bool>| {
+        let questions = [
+            asked("/sync/Top", Here::File),
+            asked("/sync/A/B", Here::Folder),
+            asked("/sync/Docs", Here::Link),
+        ];
+        let walk = |path: &str, here: Option<Here>| {
             let mut looked = 0;
             let walk = walk_for_local_change(&questions, Path::new(path), || {
                 looked += 1;
@@ -843,28 +1030,47 @@ mod tests {
         };
         // A save of the file, and a change to a folder that holds the
         // folder of a question.
-        assert_eq!(walk("/sync/Top", Some(false)), (None, 1));
-        assert_eq!(walk("/sync/A/B", Some(true)), (None, 1));
-        assert_eq!(walk("/sync/A", Some(true)), (None, 1));
+        assert_eq!(walk("/sync/Top", Some(Here::File)), (None, 1));
+        assert_eq!(walk("/sync/A/B", Some(Here::Folder)), (None, 1));
+        assert_eq!(walk("/sync/A", Some(Here::Folder)), (None, 1));
         // No question at the path or under it: no look at the path.
         assert_eq!(walk("/sync/other.txt", None), (None, 0));
         assert_eq!(walk("/sync/A/B/inner.txt", None), (None, 0));
-        // Gone, or of the other kind.
-        assert_eq!(walk("/sync/Top", None), (Some("/sync/Top".into()), 1));
-        assert_eq!(walk("/sync/Top", Some(true)), (Some("/sync/Top".into()), 1));
+        assert_eq!(walk("/sync/Docs", Some(Here::Link)), (None, 1));
+        // Gone, or of another kind.
+        for here in [None, Some(Here::File), Some(Here::Folder)] {
+            assert_eq!(walk("/sync/Docs", here), (Some("/sync/Docs".into()), 1));
+            assert_eq!(walk("/sync/docs", here), (Some("/sync/docs".into()), 1));
+        }
         assert_eq!(
-            walk("/sync/A/B", Some(false)),
+            walk("/sync/Top", Some(Here::Link)),
+            (Some("/sync/Top".into()), 1)
+        );
+        assert_eq!(walk("/sync/Top", None), (Some("/sync/Top".into()), 1));
+        assert_eq!(
+            walk("/sync/Top", Some(Here::Folder)),
+            (Some("/sync/Top".into()), 1)
+        );
+        assert_eq!(
+            walk("/sync/A/B", Some(Here::File)),
             (Some("/sync/A/B".into()), 1)
         );
         assert_eq!(walk("/sync/A", None), (Some("/sync/A".into()), 1));
-        assert_eq!(walk("/sync/A", Some(false)), (Some("/sync/A".into()), 1));
+        assert_eq!(
+            walk("/sync/A", Some(Here::File)),
+            (Some("/sync/A".into()), 1)
+        );
     }
 
     #[test]
     fn a_change_of_the_cloud_walks_the_name_only_when_it_can_end_the_question() {
         // A file here against a cloud folder, and a folder here against
         // a cloud file.
-        let questions = [asked("/sync/Top", false), asked("/sync/A/B", true)];
+        let questions = [
+            asked("/sync/Top", Here::File),
+            asked("/sync/A/B", Here::Folder),
+            asked("/sync/Docs", Here::Link),
+        ];
         let walk = |path: &str, removed: bool| {
             walk_for_cloud_change(&questions, Path::new(path), removed)
                 .map(|path| path.display().to_string())
@@ -876,8 +1082,11 @@ mod tests {
         assert_eq!(walk("/sync/Top", false), Some("/sync/Top".into()));
         // A folder where the cloud had the file.
         assert_eq!(walk("/sync/A/B/inner.txt", false), Some("/sync/A/B".into()));
-        // A change of the cloud file, a file added in the cloud folder,
-        // and a removal elsewhere.
+        assert_eq!(walk("/sync/Docs", true), Some("/sync/Docs".into()));
+        // A change of the cloud side of a link, of a cloud file, a file
+        // added in the cloud folder, and a removal elsewhere.
+        assert_eq!(walk("/sync/Docs", false), None);
+        assert_eq!(walk("/sync/Docs/new.txt", false), None);
         assert_eq!(walk("/sync/A/B", false), None);
         assert_eq!(walk("/sync/Top/new.txt", false), None);
         assert_eq!(walk("/sync/Top/new.txt", true), None);

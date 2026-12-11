@@ -108,6 +108,7 @@ struct LocalEntry {
 struct NameSides {
     file_here: bool,
     folder_here: bool,
+    link_here: bool,
     file_there: bool,
     folder_there: bool,
 }
@@ -178,6 +179,9 @@ pub struct ReconcileWalker {
     /// with the cloud file that synced and changed since when the
     /// folder is here; the runtime asks the user about them.
     type_mismatches: Vec<(PathBuf, Vec<crate::type_mismatch::Unvouched>)>,
+    /// Links and special files here that have the name of a cloud entry
+    /// in `two-way`, each with whether that entry is a folder.
+    links_in_the_way: Vec<(PathBuf, bool)>,
     /// The open `type-mismatch` questions, by id, whose name this walk
     /// found no longer a file against a folder; the runtime withdraws
     /// them.
@@ -314,6 +318,7 @@ impl ReconcileWalker {
             download_sizes: Vec::new(),
             pending_set_aside: None,
             type_mismatches: Vec::new(),
+            links_in_the_way: Vec::new(),
             type_mismatches_gone: Vec::new(),
             unsyncable_names: Vec::new(),
             stale_temp_folders: Vec::new(),
@@ -523,6 +528,12 @@ impl ReconcileWalker {
         std::mem::take(&mut self.type_mismatches)
     }
 
+    /// The links and special files here that have the name of a cloud
+    /// entry, each with whether that entry is a folder.
+    pub fn take_links_in_the_way(&mut self) -> Vec<(PathBuf, bool)> {
+        std::mem::take(&mut self.links_in_the_way)
+    }
+
     /// Drains the ids of the open `type-mismatch` questions whose name
     /// is no longer a file against a folder.
     pub fn take_type_mismatches_gone(&mut self) -> Vec<i64> {
@@ -639,7 +650,7 @@ impl ReconcileWalker {
             return Ok(());
         }
         let aside = verdict.file.aside.as_path();
-        let Ok(metadata) = fs::symlink_metadata(aside) else {
+        let Ok(metadata) = crate::executor::entry_here(Some(&self.scope_root), aside) else {
             return Ok(());
         };
         if !metadata.is_file() {
@@ -1702,6 +1713,18 @@ impl ReconcileWalker {
             self.other_volume_dirs.push((directory.to_path_buf(), side));
             return Ok(());
         }
+        // A link is never entered: the listing below would follow it,
+        // and compare the folder that it names with the cloud folder of
+        // another one. The folder itself can be the link, or one above
+        // it (a walk that a cloud change asked for there), and it can
+        // have become one since the walk put it in its queue.
+        if let Ok(Some(link)) = vapor_shared::paths::link_on_the_way(&self.scope_root, directory) {
+            crate::logging::debug(
+                "Reconcile walk did not enter a link",
+                &[("link", link.display().to_string())],
+            );
+            return Ok(());
+        }
         // The names that the provider left out of the cloud listing: a
         // disk is mounted at that folder of the cloud folder. What the
         // folder holds is on the disk, or is hidden by it. Not listed
@@ -1755,9 +1778,9 @@ impl ReconcileWalker {
         };
 
         // The names of entries here that are neither a file nor a
-        // folder: no comparison, but no folder either.
-        let mut not_a_folder_here: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
+        // folder, as this folder reads names: no comparison, but no
+        // folder either.
+        let mut links_here: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let in_the_pass = self.pass_in(directory).is_some();
         match fs::read_dir(directory) {
             Ok(entries) => {
@@ -1907,7 +1930,7 @@ impl ReconcileWalker {
                     // sync contract (the executor refuses them too:
                     // hashing a FIFO would block forever).
                     if !metadata.is_file() && !metadata.is_dir() {
-                        not_a_folder_here.insert(name);
+                        links_here.insert(as_this_folder_reads(&name));
                         continue;
                     }
                     pairs.entry(name).or_default().local = Some(LocalEntry {
@@ -1926,8 +1949,8 @@ impl ReconcileWalker {
                     };
                     // A root that is a file keeps its error: the status
                     // says why nothing syncs. So does a link or a special
-                    // file at the name of the folder: no walk compares
-                    // that with the cloud folder.
+                    // file that took the name since the look above: the
+                    // next walk finds it there.
                     directory != self.scope_root
                         && (is_a_file(directory)
                             || crate::executor::a_file_above(&self.scope_root, directory)
@@ -2046,11 +2069,8 @@ impl ReconcileWalker {
                 found.folder_there |= remote.kind == RemoteEntryKind::Directory;
             }
         }
-        for name in &not_a_folder_here {
-            sides
-                .entry(as_this_folder_reads(name))
-                .or_default()
-                .file_here = true;
+        for name in &links_here {
+            sides.entry(name.clone()).or_default().link_here = true;
         }
 
         let mut batch: Vec<(PathBuf, PendingIntentKind, SystemTime)> = Vec::new();
@@ -2186,7 +2206,9 @@ impl ReconcileWalker {
             }
             let can_hold = sides.get(&wanted).is_some_and(|found| {
                 if path.parent() == Some(directory) {
-                    found.file_here && found.folder_there || found.folder_here && found.file_there
+                    found.file_here && found.folder_there
+                        || found.folder_here && found.file_there
+                        || found.link_here && (found.file_there || found.folder_there)
                 } else {
                     found.folder_here && found.folder_there
                 }
@@ -2457,6 +2479,26 @@ impl ReconcileWalker {
                         }
                     }
                 },
+                // A link or a special file here has the name. It never
+                // syncs, so nothing goes up in its place, and what the
+                // cloud holds has no place to come down to. It is no
+                // sign that this device removed what had the name
+                // before, whatever the index holds. `two-way` asks. A
+                // `pull-only` mirror moves the link itself to the trash,
+                // and the cloud entry comes down when the name is free.
+                (None, Some(remote))
+                    if sync_mode != SyncMode::PushOnly
+                        && !links_here.is_empty()
+                        && links_here.contains(&as_this_folder_reads(&name)) =>
+                {
+                    if sync_mode == SyncMode::TwoWay {
+                        self.links_in_the_way
+                            .push((local_path, remote.kind == RemoteEntryKind::Directory));
+                    } else {
+                        batch.push((local_path, PendingIntentKind::ApplyRemoteDelete, now));
+                        self.stats.mirror_deletes += 1;
+                    }
+                }
                 (None, Some(remote)) => {
                     if sync_mode != SyncMode::PullOnly
                         && set_aside_names.contains(&as_this_folder_reads(&name))
@@ -3879,6 +3921,54 @@ mod tests {
         );
     }
 
+    /// The folder of two files that were set aside becomes a link while
+    /// a worker compares them. What the link leads to is another folder:
+    /// nothing there is renamed, and nothing is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_under_a_set_aside_name_behind_a_link_stays_as_it_is() {
+        let mut fixture = Fixture::new();
+        let docs = fixture.local_root.join("Docs");
+        std::fs::create_dir(&docs).expect("folder");
+        for (name, at_the_name, set_aside) in [
+            ("same.md", &b"identical"[..], &b"identical"[..]),
+            ("plan.md", b"what the download put here", b"an edit"),
+        ] {
+            let path = docs.join(name);
+            std::fs::write(&path, at_the_name).expect("seed");
+            std::fs::write(crate::conflict::aside_path(&path, "dev-1-2"), set_aside).expect("seed");
+        }
+        let before = names_in(&docs);
+        let mode = ProviderCallMode::Threaded { waker: None };
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+        let mut step = |walker: &mut ReconcileWalker| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &mode,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    1,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        };
+        crate::test_wait::until("the comparison of the files", || {
+            assert!(!step(&mut walker), "the walk met the two files");
+            walker.pending_set_aside.is_some()
+        });
+        let comparison = walker.pending_set_aside.as_mut();
+        comparison.expect("the comparison").wait();
+
+        let outside = fixture.local_root.with_file_name("outside");
+        std::fs::rename(&docs, &outside).expect("the folder moves out");
+        std::os::unix::fs::symlink(&outside, &docs).expect("a link");
+        crate::test_wait::until("the end of the walk", || step(&mut walker));
+
+        assert_eq!(names_in(&outside), before);
+    }
+
     #[test]
     fn a_change_made_only_in_the_cloud_is_queued_as_a_download() {
         let mut fixture = Fixture::new();
@@ -4022,56 +4112,54 @@ mod tests {
         }
     }
 
+    /// The walk of the folder above compares a link with the cloud
+    /// folder of its name, so no later walk has to. A link can lead to a
+    /// file, or nowhere, and neither reads as a folder that is gone:
+    /// what had synced under the name stays in the cloud.
     #[cfg(unix)]
     #[test]
-    fn a_link_at_the_name_of_a_cloud_folder_is_walked_again_later() {
-        // No walk compares a link with the cloud folder, so the folder
-        // is not left to one. A link can lead to a file, or nowhere.
-        for (target, kind) in [
-            ("file.txt", std::io::ErrorKind::NotADirectory),
-            ("nowhere", std::io::ErrorKind::NotFound),
-        ] {
+    fn a_link_at_the_name_of_a_cloud_folder_is_compared_and_never_listed() {
+        for target in ["file.txt", "nowhere"] {
             let mut fixture = Fixture::new();
+            let synced = seed_synced_on_both_sides(&mut fixture, "Top/a.txt", b"a");
             std::fs::write(fixture.local_root.join("file.txt"), b"x").expect("a file");
-            std::fs::create_dir(fixture.cloud_root.join("Top")).expect("cloud folder");
+            std::fs::write(fixture.cloud_root.join("file.txt"), b"x").expect("the same");
             std::fs::write(fixture.cloud_root.join("Top/c.txt"), b"ccc").expect("cloud file");
             let link = fixture.local_root.join("Top");
+            std::fs::remove_dir_all(&link).expect("the folder goes");
             std::os::unix::fs::symlink(fixture.local_root.join(target), &link).expect("link");
 
-            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
-            for _ in 0..64 {
-                if walker
-                    .process(
-                        fixture.provider.clone(),
-                        &ProviderCallMode::Inline,
-                        SyncMode::TwoWay,
-                        &mut fixture.state_db,
-                        8,
-                        ts(0),
-                        &|| true,
-                    )
-                    .expect("walk step")
-                {
-                    break;
-                }
-            }
+            let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
 
             assert_eq!(
-                walker.take_unreadable_dirs(),
-                vec![(link, kind)],
-                "{target}"
+                walker.take_links_in_the_way(),
+                [(link.clone(), true)],
+                "{target}: a link in the way"
             );
+            // A folder that cannot be listed gives a warning and goes to
+            // this list, for a later walk.
+            assert_eq!(walker.take_unreadable_dirs(), Vec::new(), "{target}");
             assert_eq!(
                 walker.take_entries_left_out(),
                 Vec::<PathBuf>::new(),
                 "{target}"
             );
-            let downloads = fixture
+            let under_the_name: Vec<_> = fixture
                 .queued_kinds()
                 .into_iter()
-                .filter(|(path, _)| path.ends_with("c.txt"))
-                .count();
-            assert_eq!(downloads, 0, "{target}: nothing comes down through a link");
+                .filter(|(path, _)| path.starts_with(&link))
+                .collect();
+            assert_eq!(
+                under_the_name,
+                Vec::new(),
+                "{target}: nothing comes down, and nothing reads as removed"
+            );
+            let row = fixture.state_db.sync_index(&synced).expect("read");
+            assert!(row.is_some(), "{target}: the row stays");
+            assert!(
+                std::fs::read_link(&link).is_ok(),
+                "{target}: the link stays"
+            );
         }
     }
 
@@ -6339,7 +6427,7 @@ mod tests {
                 crate::state_db::DecisionScope::Path,
                 Some(path),
                 "a file against a folder",
-                &crate::type_mismatch::options(false, true),
+                &crate::type_mismatch::options(false),
                 &serde_json::json!({}),
                 at,
             )
@@ -6439,6 +6527,79 @@ mod tests {
         ask_about(&mut fixture, &root.join("Top"), before_the_walk());
         let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
         assert_eq!(walker.take_type_mismatches_gone(), Vec::<i64>::new());
+    }
+
+    /// A link to a folder: a symbolic link, and on Windows a junction,
+    /// which needs no privilege.
+    fn link_to_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("a symbolic link");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("mklink");
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// The walk never lists the folder that a link leads to, also when
+    /// the walk starts at the link. The local root can be reached
+    /// through a link itself: the files in it sync.
+    #[test]
+    fn a_walk_enters_no_link_below_the_root() {
+        use PendingIntentKind::{ApplyRemoteDelete, Delete, Upload};
+        for root_is_a_link in [false, true] {
+            for (mode, of_the_link, of_the_file) in [
+                (SyncMode::TwoWay, None, Upload),
+                (
+                    SyncMode::PullOnly,
+                    Some(ApplyRemoteDelete),
+                    ApplyRemoteDelete,
+                ),
+                (SyncMode::PushOnly, Some(Delete), Upload),
+            ] {
+                let mut fixture = Fixture::new();
+                let outside = fixture.local_root.with_file_name("outside");
+                std::fs::create_dir(&outside).expect("a folder outside");
+                std::fs::write(outside.join("mine.txt"), b"mine").expect("a file outside");
+                if root_is_a_link {
+                    let alias = fixture.local_root.with_file_name("alias");
+                    link_to_folder(&fixture.local_root, &alias);
+                    fixture.local_root = alias;
+                }
+                let root = fixture.local_root.clone();
+                let docs = root.join("Docs");
+                link_to_folder(&outside, &docs);
+                std::fs::write(root.join("plain.txt"), b"plain").expect("a file here");
+                std::fs::create_dir(fixture.cloud_root.join("Docs")).expect("cloud folder");
+                std::fs::write(fixture.cloud_root.join("Docs").join("cloud.txt"), b"cloud")
+                    .expect("cloud file");
+
+                let case = format!("{mode:?}, the root is a link: {root_is_a_link}");
+                let mut walker = walk_and_keep(&mut fixture, mode, None);
+                let asked = walker.take_links_in_the_way();
+                if mode == SyncMode::TwoWay {
+                    assert_eq!(asked, [(docs.clone(), true)], "{case}");
+                } else {
+                    assert_eq!(asked, [], "{case}");
+                }
+                let mut wanted: Vec<_> = of_the_link
+                    .map(|kind| (docs.clone(), kind))
+                    .into_iter()
+                    .collect();
+                wanted.push((root.join("plain.txt"), of_the_file));
+                assert_eq!(fixture.queued_kinds(), wanted, "{case}");
+
+                let mut at_the_link =
+                    ReconcileWalker::new(&root, &docs, None).with_volumes(fixture.volumes());
+                walk_to_the_end(&mut fixture, &mut at_the_link, mode);
+                assert_eq!(fixture.queued_kinds(), [], "{case}");
+            }
+        }
     }
 
     #[test]

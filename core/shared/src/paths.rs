@@ -95,8 +95,9 @@ fn sync_root_of(path: &Path) -> Option<PathBuf> {
 /// Asks the filesystem for the stored spelling of `path`. A name is
 /// one entry on a volume that folds it, so `report.txt` answers for
 /// `Report.txt` there. Sync state is keyed by the exact spelling and
-/// has to tell the two apart. A symlink at `path` counts as exact: it
-/// is outside the sync contract and is never resolved.
+/// has to tell the two apart. A link or a special file at `path` counts
+/// as exact: it is outside the sync contract, so it is no entry that a
+/// synced name could take the place of, and a link is never resolved.
 ///
 /// Below a declared sync root only the components below that root are
 /// compared. Elsewhere every component is.
@@ -104,7 +105,7 @@ pub fn stored_spelling(path: &Path) -> StoredSpelling {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return StoredSpelling::Absent;
     };
-    if metadata.file_type().is_symlink() {
+    if !metadata.is_dir() && !metadata.is_file() {
         return StoredSpelling::Exact;
     }
     let Ok(stored) = canonicalize(path) else {
@@ -159,35 +160,70 @@ pub fn stored_spelling(path: &Path) -> StoredSpelling {
     }
 }
 
-/// Whether a link on the way takes `path` out of `root`. Links are no
-/// part of a sync: with a link at `root/a`, the path `root/a/x` names
-/// an item of another folder. The nearest entry above the path that
-/// exists decides, with every link on the way to it followed. A folder
-/// that is missing is passed, and so is a name under an entry that is
-/// no folder: a path under a file names no item. A link that leads
-/// nowhere takes the path out too. A root that cannot be read is an
-/// error.
-pub fn leaves_through_a_link(root: &Path, path: &Path) -> io::Result<bool> {
-    let root = canonicalize(root)?;
-    for folder in path.ancestors().skip(1) {
-        match fs::symlink_metadata(folder) {
-            Ok(_) => {
-                return match canonicalize(folder) {
-                    Ok(real) => Ok(!real.starts_with(&root)),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-                    Err(error) => Err(error),
-                };
-            }
+/// The first link on the way from `root` to `path`: an entry below the
+/// root and above the path. Links are no part of a sync: with a link at
+/// `root/a`, the path `root/a/x` names an item of another folder,
+/// wherever the link leads, so no work reads, writes, or removes there.
+/// The item at `path` can be a link itself: that one is an entry of the
+/// folder it is in, and work that does not follow it stays in the root.
+pub fn link_above(root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    match path.parent() {
+        Some(folder) if path != root => link_on_the_way(root, folder),
+        _ => Ok(None),
+    }
+}
+
+/// The first link among the names from `root` to `path`, the last name
+/// included. A junction and a mount point of Windows are links too.
+pub fn link_on_the_way(root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(first_that_is_no_folder(root, path)?
+        .filter(|(_, metadata)| metadata.file_type().is_symlink())
+        .map(|(link, _)| link))
+}
+
+/// The first entry from `root` to `path`, the last name included, that
+/// is no folder, with its metadata. Nothing of `root` is under it. Only
+/// names below `root` count: the root itself can be reached through a
+/// link. The look reads the metadata of each name and no content, and
+/// follows no link. It ends at a name that is missing, as nothing is
+/// under it. A root that cannot be read, and a path that is not written
+/// below the root, are errors.
+pub fn first_that_is_no_folder(
+    root: &Path,
+    path: &Path,
+) -> io::Result<Option<(PathBuf, fs::Metadata)>> {
+    let not_in_the_root = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not in {}", path.display(), root.display()),
+        )
+    };
+    let below = path.strip_prefix(root).map_err(|_| not_in_the_root())?;
+    if below
+        .components()
+        .any(|name| !matches!(name, Component::Normal(_)))
+    {
+        return Err(not_in_the_root());
+    }
+    fs::metadata(root)?;
+    let mut at = root.to_path_buf();
+    for name in below {
+        at.push(name);
+        match fs::symlink_metadata(&at) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(metadata) => return Ok(Some((at, metadata))),
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => {}
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         }
     }
-    // Nothing above the path exists: it is a path of no folder.
-    Ok(true)
+    Ok(None)
 }
 
 /// The canonical form `path` has when it comes to exist: the deepest
@@ -223,10 +259,129 @@ pub fn fold_name(name: &str) -> String {
     name.nfc().flat_map(char::to_lowercase).collect()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A link to a folder: a symbolic link, and on Windows a junction,
+    /// which needs no privilege.
+    fn link_to_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("a symbolic link");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("mklink");
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_below_the_root_is_found_wherever_it_leads_and_one_above_it_is_not() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let base = canonicalize(temp.path()).expect("canonicalize");
+        let root = base.join("root");
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).expect("folders");
+        fs::create_dir_all(base.join("outside").join("sub")).expect("folders outside");
+        fs::write(root.join("file.txt"), b"x").expect("file");
+        link_to_folder(&docs, &root.join("inside"));
+        link_to_folder(&base.join("outside"), &docs.join("away"));
+        // A root on another disk is reached through a link like this.
+        let alias = base.join("alias");
+        link_to_folder(&root, &alias);
+
+        for root in [&root, &alias] {
+            let below = |names: &[&str]| {
+                names
+                    .iter()
+                    .fold(root.clone(), |path, name| path.join(name))
+            };
+            // The names to look at, the first link of them, and whether
+            // that link is above the last name.
+            for (names, link, above) in [
+                (&[][..], None, false),
+                (&["docs", "a.txt"], None, false),
+                (&["not", "there"], None, false),
+                (&["file.txt", "under", "a file"], None, false),
+                (&["inside"], Some(&["inside"][..]), false),
+                (&["inside", "a.txt"], Some(&["inside"]), true),
+                (&["docs", "away"], Some(&["docs", "away"]), false),
+                (
+                    &["docs", "away", "sub", "a.txt"],
+                    Some(&["docs", "away"]),
+                    true,
+                ),
+            ] {
+                let path = below(names);
+                let link = link.map(below);
+                assert_eq!(
+                    link_on_the_way(root, &path).expect("look"),
+                    link,
+                    "{names:?}"
+                );
+                assert_eq!(
+                    link_above(root, &path).expect("look"),
+                    link.filter(|_| above),
+                    "{names:?}"
+                );
+            }
+        }
+        let (first, metadata) = first_that_is_no_folder(&root, &root.join("file.txt").join("a"))
+            .expect("look")
+            .expect("the file is on the way");
+        assert_eq!(first, root.join("file.txt"));
+        assert!(metadata.is_file());
+    }
+
+    /// What does not sync has no spelling that a synced name differs
+    /// from, so no synced name gets another name for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_a_pipe_count_as_spelled_exactly() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let base = canonicalize(temp.path()).expect("canonicalize");
+        fs::write(base.join("File"), b"x").expect("file");
+        if !base.join("FILE").exists() {
+            return;
+        }
+        link_to_folder(&base, &base.join("Link"));
+        let made = std::process::Command::new("mkfifo")
+            .arg(base.join("Pipe"))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        for (name, spelled) in [
+            ("FILE", StoredSpelling::Other(base.join("File"))),
+            ("LINK", StoredSpelling::Exact),
+            ("PIPE", StoredSpelling::Exact),
+        ] {
+            assert_eq!(stored_spelling(&base.join(name)), spelled, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_not_below_a_root_that_is_there_is_an_error() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let root = temp.path().join("root");
+        fs::create_dir(&root).expect("root");
+        for (root, path) in [
+            (&root, temp.path().join("other").join("a.txt")),
+            (&root, root.join("docs").join("..").join("..").join("a.txt")),
+            (
+                &temp.path().join("gone"),
+                temp.path().join("gone").join("a.txt"),
+            ),
+        ] {
+            assert!(link_above(root, &path).is_err(), "{}", path.display());
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn verbatim_prefixes_are_simplified_to_plain_win32_paths() {
         assert_eq!(
@@ -243,6 +398,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn canonicalize_never_returns_a_verbatim_path() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -262,7 +418,7 @@ mod link_tests {
     #[derive(Debug, PartialEq)]
     enum Answer {
         Stays,
-        Leaves,
+        BehindALink,
         Error,
     }
 
@@ -270,15 +426,15 @@ mod link_tests {
         let path = names
             .iter()
             .fold(root.to_path_buf(), |path, name| path.join(name));
-        match leaves_through_a_link(root, &path) {
-            Ok(false) => Answer::Stays,
-            Ok(true) => Answer::Leaves,
+        match link_above(root, &path) {
+            Ok(None) => Answer::Stays,
+            Ok(Some(_)) => Answer::BehindALink,
             Err(_) => Answer::Error,
         }
     }
 
     #[test]
-    fn the_nearest_entry_on_the_way_decides_whether_a_path_leaves_the_root() {
+    fn the_first_entry_that_is_no_folder_decides_whether_a_path_is_behind_a_link() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let base = canonicalize(temp.path()).expect("canonical temp dir");
         let (root, outside) = (base.join("root"), base.join("outside"));
@@ -295,8 +451,9 @@ mod link_tests {
             (&["Top", "f0", "x"], Answer::Stays),
             (&["Top", "g", "h", "x"], Answer::Stays),
             (&["d", "Top", "f0", "x"], Answer::Stays),
-            // A path that names a folder outside the root.
-            (&["..", "outside", "x"], Answer::Leaves),
+            // A path that is not written below the root names nothing
+            // of it, whatever it leads to.
+            (&["..", "outside", "x"], Answer::Error),
         ];
         for (names, expected) in rows {
             assert_eq!(answer(&root, names), expected, "{names:?}");
@@ -319,23 +476,26 @@ mod link_tests {
             symlink(root.join("loop-a"), root.join("loop-b")).expect("link");
 
             let rows: Vec<(&[&str], Answer)> = vec![
-                // A link to a file in the root, one and two levels above.
-                (&["in-file", "x"], Answer::Stays),
-                (&["in-file", "f0", "x"], Answer::Stays),
+                // A link to a file in the root, one and two levels
+                // above: a link is refused wherever it leads, also to
+                // another place in the root.
+                (&["in-file", "x"], Answer::BehindALink),
+                (&["in-file", "f0", "x"], Answer::BehindALink),
                 // A link to a file outside, one and two levels above.
-                (&["out-file", "x"], Answer::Leaves),
-                (&["out-file", "f0", "x"], Answer::Leaves),
+                (&["out-file", "x"], Answer::BehindALink),
+                (&["out-file", "f0", "x"], Answer::BehindALink),
                 // A file reached through a link to a folder outside.
-                (&["out-dir", "Top", "f0", "x"], Answer::Leaves),
+                (&["out-dir", "Top", "f0", "x"], Answer::BehindALink),
                 // A link to a folder outside.
-                (&["out-dir", "x"], Answer::Leaves),
-                (&["out-dir", "new", "x"], Answer::Leaves),
+                (&["out-dir", "x"], Answer::BehindALink),
+                (&["out-dir", "new", "x"], Answer::BehindALink),
                 // A link that leads nowhere.
-                (&["dangling", "x"], Answer::Leaves),
-                (&["dangling", "f0", "x"], Answer::Leaves),
-                // A loop of links.
-                (&["loop-a", "x"], Answer::Error),
-                (&["loop-a", "f0", "x"], Answer::Error),
+                (&["dangling", "x"], Answer::BehindALink),
+                (&["dangling", "f0", "x"], Answer::BehindALink),
+                // A loop of links: the first link decides, and no link
+                // is followed.
+                (&["loop-a", "x"], Answer::BehindALink),
+                (&["loop-a", "f0", "x"], Answer::BehindALink),
             ];
             for (names, expected) in rows {
                 assert_eq!(answer(&root, names), expected, "{names:?}");

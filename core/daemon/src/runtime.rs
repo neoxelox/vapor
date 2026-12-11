@@ -949,11 +949,11 @@ struct CloudSideLook {
 }
 
 /// A look at the cloud side of a `type-mismatch` answer, for the
-/// round of answers that last asked for it, with whether the side here
-/// was a folder when Vapor asked.
+/// round of answers that last asked for it, with the side here when
+/// Vapor asked.
 type DecisionLook = (
     u64,
-    bool,
+    crate::type_mismatch::Here,
     crate::provider_jobs::ProviderCall<Result<CloudSideLook, vapor_providers::ProviderError>>,
 );
 
@@ -961,11 +961,18 @@ type DecisionLook = (
 enum SidesNow {
     /// A side is gone, or of the other kind now.
     Ended,
-    /// Still a file against a folder.
+    /// Still what the question is about.
     Clash {
         /// The side here is the folder.
         local_is_dir: bool,
         cloud: CloudSideLook,
+    },
+    /// A link took the name here after Vapor asked, or something took
+    /// the name of the link that Vapor asked about. The cloud side still
+    /// clashes with it: that is another question.
+    LinkCameOrWent {
+        here: crate::type_mismatch::Here,
+        cloud_is_folder: bool,
     },
 }
 
@@ -1973,6 +1980,14 @@ impl DaemonRuntime {
                     // Only the queue row says when the scan runs again.
                     if let Some(root) = self.app.abort_reconcile(&mut self.scheduler, now) {
                         self.scheduler.discard_pending(&root);
+                        // The cloud can hold a file at the name, which no
+                        // walk can list. The folder above it says so: the
+                        // next try starts there.
+                        if listing_failed.is_some()
+                            && self.sync_scope.local_root.as_ref() != Some(&root)
+                        {
+                            self.give_a_holder_pass(&root);
+                        }
                     }
                     match listing_failed {
                         Some(error) => {
@@ -2000,6 +2015,7 @@ impl DaemonRuntime {
                         self.mirror_revert_count += mirror_reverts as u64;
                         self.mirror_delete_count += mirror_deletes as u64;
                         let mismatches = walker.take_type_mismatches();
+                        let links_in_the_way = walker.take_links_in_the_way();
                         let mismatches_gone = walker.take_type_mismatches_gone();
                         let unsyncable = walker.take_unsyncable_names();
                         self.stale_temp_folders
@@ -2105,6 +2121,9 @@ impl DaemonRuntime {
                         self.queue_walks_of_cloud_dirs_set_aside(unlisted_dirs, now)?;
                         for (path, shown) in mismatches {
                             self.open_type_mismatch_decision(&path, &shown, false, now)?;
+                        }
+                        for (path, cloud_is_folder) in links_in_the_way {
+                            self.ask_about_a_link(&path, cloud_is_folder, false, now)?;
                         }
                         for id in mismatches_gone {
                             self.withdraw_decision(id, now)?;
@@ -2418,6 +2437,9 @@ impl DaemonRuntime {
         for met in &executor_report.files_against_folders {
             self.open_type_mismatch_decision(&met.name, &met.shown, met.kept_by_a_deletion, now)?;
         }
+        for met in &executor_report.links_in_the_way {
+            self.ask_about_a_link(&met.link, met.cloud_is_folder, met.kept_by_a_deletion, now)?;
+        }
         if let Some(message) = &executor_report.authentication_required {
             self.mark_sign_in_required(message, now);
         }
@@ -2539,7 +2561,10 @@ impl DaemonRuntime {
             let Some(original) = decision.path.clone() else {
                 continue;
             };
-            let conflict = match crate::conflict::Conflict::find(&original) {
+            let conflict = match crate::conflict::Conflict::find_in(
+                self.sync_scope.local_root.as_deref(),
+                &original,
+            ) {
                 Ok(found) => found,
                 Err(error) => {
                     // Cannot look (an unplugged drive): the question
@@ -2605,7 +2630,9 @@ impl DaemonRuntime {
                     continue;
                 }
             }
-            let Ok(Some(conflict)) = crate::conflict::Conflict::find(original) else {
+            let Ok(Some(conflict)) =
+                crate::conflict::Conflict::find_in(self.sync_scope.local_root.as_deref(), original)
+            else {
                 continue;
             };
             // With no file under the original name, only a copy that
@@ -2725,12 +2752,18 @@ impl DaemonRuntime {
             return;
         }
         let folders = std::mem::take(&mut self.stale_temp_folders);
+        let local_root = self.sync_scope.local_root.clone();
         self.stale_temp_reap = Some(crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "temp-reap",
             move || {
                 for folder in folders {
-                    vapor_providers::filesystem::remove_stale_temp_folder(&folder, now);
+                    // A folder above it can be a link since the walk.
+                    if local_root.as_deref().is_none_or(|root| {
+                        crate::executor::verify_within_local_root(root, &folder).is_ok()
+                    }) {
+                        vapor_providers::filesystem::remove_stale_temp_folder(&folder, now);
+                    }
                 }
             },
         ));
@@ -7031,10 +7064,10 @@ impl DaemonRuntime {
             let questions = questions.get_or_insert_with(|| self.open_type_questions());
             if let Some(folder) =
                 crate::type_mismatch::walk_for_local_change(questions, &event.path, || {
-                    match std::fs::symlink_metadata(&event.path) {
-                        Ok(metadata) => Some(metadata.is_dir()),
-                        Err(_) => None,
-                    }
+                    std::fs::symlink_metadata(&event.path)
+                        .ok()
+                        .as_ref()
+                        .map(crate::type_mismatch::Here::of)
                 })
             {
                 // The user is asked about this name, and the side here
@@ -7183,6 +7216,16 @@ impl DaemonRuntime {
         let Some(recorder) = self.recorder.clone() else {
             return 0;
         };
+        // The folder can have waited for its ignore rules, and be a link
+        // by now, or be behind one: nothing there is listed.
+        if self.sync_scope.local_root.as_deref().is_some_and(|root| {
+            !matches!(
+                vapor_shared::paths::link_on_the_way(root, directory),
+                Ok(None)
+            )
+        }) {
+            return 0;
+        }
         let filter = self.path_filter.clone();
         let ignored = |path: &Path| {
             filter
@@ -8156,52 +8199,85 @@ impl DaemonRuntime {
         at_once: bool,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        use crate::type_mismatch::{DECISION_KIND, evidence, options, question, shows_a_file};
+        use crate::type_mismatch::{Asking, DECISION_KIND, is_about_a_link, shows_a_file};
         let local_is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-        let trash_enabled = self
-            .trash
-            .as_ref()
-            .is_some_and(|trash| trash.settings().enabled);
         // The evidence of a question can name thousands of files: it is
         // not read here, where each download under a file here can ask.
-        if let Some(open) = self.state_db.open_decision_question(DECISION_KIND, path)? {
+        let open = self.state_db.open_decision_question(DECISION_KIND, path)?;
+        if let Some(open) = &open {
             // A walk asks with no reason when it did not list the cloud
             // folder under a file here. The first plan that finds what
             // the cloud folder holds asks again with it, and the
-            // question with no reason goes in the same write: an answer
-            // to it would act on what it never showed. An answer that
-            // is still to act decides, and nothing replaces it. The read
-            // above and this write are in the one transaction of the
-            // tick, so no answer can land between them.
-            if !open.answered
-                && !local_is_dir
-                && !shown.is_empty()
-                && !shows_a_file(path, &open.question)
-            {
-                let id = self.state_db.in_one_write(|db| {
-                    db.withdraw_decision(open.id, now)?;
-                    crate::type_mismatch::end_earlier_answers(db, path)?;
-                    db.create_decision(
-                        DECISION_KIND,
-                        crate::state_db::DecisionScope::Path,
-                        Some(path),
-                        &question(path, false, shown, trash_enabled),
-                        &options(false, trash_enabled),
-                        &evidence(false, shown),
-                        now,
-                    )
-                })?;
-                self.decision_changes += 1;
-                logging::info(
-                    "A question about a file against a folder now shows what the cloud folder holds",
-                    &[
-                        ("path", path.display().to_string()),
-                        ("withdrawn_decision_id", open.id.to_string()),
-                        ("decision_id", id.to_string()),
-                    ],
-                );
-                self.announce_decisions(&[id], now);
+            // question with no reason goes: an answer to it would act
+            // on what it never showed. A question about a link goes
+            // too, once a file or a folder took the place of the link.
+            let shows_less =
+                !local_is_dir && !shown.is_empty() && !shows_a_file(path, &open.question);
+            if !shows_less && !is_about_a_link(path, &open.question) {
+                return Ok(());
             }
+        }
+        let asking = Asking::about_a_clash(path, local_is_dir, shown);
+        self.ask_about_a_type_mismatch(path, open, &asking, at_once, now)
+    }
+
+    /// Asks about the link, or the special file, here at `path`, which
+    /// has the name of a cloud entry. One time: the open question about
+    /// it stays, and one about a file or a folder that had the name
+    /// before goes.
+    fn ask_about_a_link(
+        &mut self,
+        path: &Path,
+        cloud_is_folder: bool,
+        at_once: bool,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::type_mismatch::{Asking, DECISION_KIND};
+        let asking = Asking::about_a_link(path, cloud_is_folder);
+        let open = self.state_db.open_decision_question(DECISION_KIND, path)?;
+        if open
+            .as_ref()
+            .is_some_and(|open| open.question == asking.question)
+        {
+            return Ok(());
+        }
+        self.ask_about_a_type_mismatch(path, open, &asking, at_once, now)
+    }
+
+    /// Opens a `type-mismatch` question at `path`, in the place of
+    /// `open` when there is one. An answer that is still to act
+    /// decides, and nothing replaces it. `at_once`: see
+    /// [`Self::open_type_mismatch_decision`].
+    fn ask_about_a_type_mismatch(
+        &mut self,
+        path: &Path,
+        open: Option<crate::state_db::QuestionAtPath>,
+        asking: &crate::type_mismatch::Asking,
+        at_once: bool,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::type_mismatch::DECISION_KIND;
+        if let Some(open) = open {
+            if open.answered {
+                return Ok(());
+            }
+            // The read of the open question and this write are in the
+            // one transaction of the tick, so no answer can land between
+            // them.
+            let id = self.state_db.in_one_write(|db| {
+                db.withdraw_decision(open.id, now)?;
+                asking.open(db, path, now)
+            })?;
+            self.decision_changes += 1;
+            logging::info(
+                "A question about a file against a folder now shows what the two sides hold",
+                &[
+                    ("path", path.display().to_string()),
+                    ("withdrawn_decision_id", open.id.to_string()),
+                    ("decision_id", id.to_string()),
+                ],
+            );
+            self.announce_decisions(&[id], now);
             return Ok(());
         }
         // One question at a time: the answer about the files that do
@@ -8223,18 +8299,9 @@ impl DaemonRuntime {
             // again would be noise.
             return Ok(());
         }
-        let id = self.state_db.in_one_write(|db| {
-            crate::type_mismatch::end_earlier_answers(db, path)?;
-            db.create_decision(
-                DECISION_KIND,
-                crate::state_db::DecisionScope::Path,
-                Some(path),
-                &question(path, local_is_dir, shown, trash_enabled),
-                &options(local_is_dir, trash_enabled),
-                &evidence(local_is_dir, shown),
-                now,
-            )
-        })?;
+        let id = self
+            .state_db
+            .in_one_write(|db| asking.open(db, path, now))?;
         logging::warning(
             "Reconcile found a file/directory type mismatch; asking which side wins",
             &[
@@ -8261,7 +8328,9 @@ impl DaemonRuntime {
         choice: &str,
         now: SystemTime,
     ) -> Result<Option<String>, String> {
-        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL};
+        use crate::type_mismatch::{
+            Asking, Here, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL,
+        };
         let path = decision
             .path
             .clone()
@@ -8298,10 +8367,11 @@ impl DaemonRuntime {
                 })?;
         }
         // An answer acts only on what its question was about: a file on
-        // one side and a folder on the other. Once a side is gone or of
-        // the other kind, nothing is left to decide, and the answer
-        // moves and removes nothing. While a worker moves the local
-        // side of this answer to the trash, the sides were read already.
+        // one side and a folder on the other, or a link here. Once a
+        // side is gone or of the other kind, nothing is left to decide,
+        // and the answer moves and removes nothing. While a worker moves
+        // the local side of this answer to the trash, the sides were
+        // read already.
         let mut removes = None;
         if !self.decision_discards.contains_key(&decision.id) {
             match self.sides_still_clash(decision, &path, choice == OPTION_PREFER_LOCAL)? {
@@ -8325,6 +8395,18 @@ impl DaemonRuntime {
                             PreferLocal::AskedAgain(summary) => return Ok(Some(summary)),
                         }
                     }
+                }
+                Some(SidesNow::LinkCameOrWent {
+                    here,
+                    cloud_is_folder,
+                }) => {
+                    let asking = match here {
+                        Here::Link => Asking::about_a_link(&path, cloud_is_folder),
+                        _ => Asking::about_a_clash(&path, here == Here::Folder, &[]),
+                    };
+                    return self
+                        .ask_again(decision.id, &path, "the side on this device", &asking, now)
+                        .map(Some);
                 }
                 Some(SidesNow::Ended) => {
                     // What the user did at the name syncs as it would
@@ -8467,20 +8549,20 @@ impl DaemonRuntime {
         path: &Path,
         files: bool,
     ) -> Result<Option<SidesNow>, String> {
+        use crate::type_mismatch::Here;
         use vapor_providers::RemoteEntryKind;
         // Read once for each look, not in each tick that waits for it.
-        let local_is_dir = match self.decision_cloud_looks.get(&decision.id) {
-            Some((_, local_is_dir, _)) => *local_is_dir,
-            None => {
+        let asked = match self.decision_cloud_looks.get(&decision.id) {
+            Some((_, asked, _)) => *asked,
+            None => Here::from_label(
                 self.state_db
                     .decision_evidence_text(decision.id, "local")
                     .map_err(|error| error.to_string())?
-                    .as_deref()
-                    == Some("directory")
-            }
+                    .as_deref(),
+            ),
         };
         let here = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => Some(metadata.is_dir()),
+            Ok(metadata) => Some(Here::of(&metadata)),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -8491,10 +8573,11 @@ impl DaemonRuntime {
             }
             Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
         };
-        if here != Some(local_is_dir) {
+        let Some(here) = here.filter(|here| *here == asked || [*here, asked].contains(&Here::Link))
+        else {
             self.decision_cloud_looks.remove(&decision.id);
             return Ok(Some(SidesNow::Ended));
-        }
+        };
         let mut look = match self.decision_cloud_looks.remove(&decision.id) {
             Some((_, _, look)) => look,
             None => {
@@ -8532,7 +8615,7 @@ impl DaemonRuntime {
         };
         let Some(looked) = look.take() else {
             self.decision_cloud_looks
-                .insert(decision.id, (self.decision_rounds, local_is_dir, look));
+                .insert(decision.id, (self.decision_rounds, asked, look));
             return Ok(None);
         };
         let cloud = looked?.map_err(|error| {
@@ -8541,21 +8624,27 @@ impl DaemonRuntime {
                 path.display()
             )
         })?;
-        let wanted = if local_is_dir {
-            RemoteEntryKind::File
-        } else {
-            RemoteEntryKind::Directory
+        let Some(there) = cloud.entry.as_ref().map(|entry| entry.kind) else {
+            return Ok(Some(SidesNow::Ended));
         };
-        Ok(Some(
-            if cloud.entry.as_ref().map(|entry| entry.kind) == Some(wanted) {
-                SidesNow::Clash {
-                    local_is_dir,
-                    cloud,
-                }
-            } else {
-                SidesNow::Ended
-            },
-        ))
+        let of_one_kind = match here {
+            Here::File => there == RemoteEntryKind::File,
+            Here::Folder => there == RemoteEntryKind::Directory,
+            Here::Link => false,
+        };
+        Ok(Some(if of_one_kind {
+            SidesNow::Ended
+        } else if here != asked {
+            SidesNow::LinkCameOrWent {
+                here,
+                cloud_is_folder: there == RemoteEntryKind::Directory,
+            }
+        } else {
+            SidesNow::Clash {
+                local_is_dir: here == Here::Folder,
+                cloud,
+            }
+        }))
     }
 
     /// Checks a `prefer-local` answer against what its question showed:
@@ -8572,7 +8661,6 @@ impl DaemonRuntime {
         cloud: &CloudSideLook,
         now: SystemTime,
     ) -> Result<PreferLocal, String> {
-        use crate::type_mismatch::{DECISION_KIND, evidence, options, question};
         let read = |error: crate::state_db::StateDbError| {
             format!("cannot read the index of {}: {error}", path.display())
         };
@@ -8633,38 +8721,42 @@ impl DaemonRuntime {
                 rows,
             });
         };
-        let trash_enabled = self
-            .trash
-            .as_ref()
-            .is_some_and(|trash| trash.settings().enabled);
+        let asking = crate::type_mismatch::Asking::about_a_clash(path, local_is_dir, &files);
+        self.ask_again(decision.id, path, "the cloud side", &asking, now)
+            .map(PreferLocal::AskedAgain)
+    }
+
+    /// `what` is not what a `type-mismatch` question showed any more:
+    /// its answer is recorded as applied with nothing moved, and a
+    /// question about what is there now opens in the same write.
+    fn ask_again(
+        &mut self,
+        answered: i64,
+        path: &Path,
+        what: &str,
+        asking: &crate::type_mismatch::Asking,
+        now: SystemTime,
+    ) -> Result<String, String> {
         let id = self
             .state_db
             .in_one_write(|db| {
-                db.mark_decision_applied(decision.id, now)?;
-                crate::type_mismatch::end_earlier_answers(db, path)?;
-                db.create_decision(
-                    DECISION_KIND,
-                    crate::state_db::DecisionScope::Path,
-                    Some(path),
-                    &question(path, local_is_dir, &files, trash_enabled),
-                    &options(local_is_dir, trash_enabled),
-                    &evidence(local_is_dir, &files),
-                    now,
-                )
+                db.mark_decision_applied(answered, now)?;
+                asking.open(db, path, now)
             })
             .map_err(|error| error.to_string())?;
         logging::warning(
-            "The cloud side of a file against a folder is not what the question showed; nothing moved, and the user is asked again",
+            "A name is not what the question showed; nothing moved, and the user is asked again",
             &[
                 ("path", path.display().to_string()),
-                ("answered_decision_id", decision.id.to_string()),
+                ("changed", what.to_string()),
+                ("answered_decision_id", answered.to_string()),
                 ("decision_id", id.to_string()),
             ],
         );
         self.announce_decisions(&[id], now);
-        Ok(PreferLocal::AskedAgain(format!(
-            "nothing moved: the cloud side is not what the question showed, and decision {id} asks again"
-        )))
+        Ok(format!(
+            "nothing moved: {what} is not what the question showed, and decision {id} asks again"
+        ))
     }
 
     /// Moves the local side of a `prefer-cloud` answer to the trash.
@@ -9562,16 +9654,18 @@ impl DaemonRuntime {
             if let Some(volumes) = &self.volumes {
                 walker = walker.with_volumes(volumes.clone());
             }
-            // A folder that this device synced and no longer has is
-            // compared by its name in the folder that holds it: a walk
-            // into it removes what it held and leaves the folder.
-            let synced_folder_gone_here = running_root != scope_root
-                && !std::fs::symlink_metadata(&running_root)
-                    .is_ok_and(|metadata| metadata.is_dir())
-                && self
-                    .state_db
-                    .sync_index_has_unhidden_rows_under(&running_root)?;
-            if synced_folder_gone_here || self.walks_with_holder_pass.contains(&running_root) {
+            // A name with no folder here is compared in the folder that
+            // holds it. A walk into a folder that this device synced and
+            // no longer has removes what it held and leaves the folder,
+            // and one into a file or a link has nothing to list here.
+            let starts_above = running_root != scope_root
+                && match std::fs::symlink_metadata(&running_root) {
+                    Ok(metadata) => !metadata.is_dir(),
+                    Err(_) => self
+                        .state_db
+                        .sync_index_has_unhidden_rows_under(&running_root)?,
+                };
+            if starts_above || self.walks_with_holder_pass.contains(&running_root) {
                 walker = walker.with_holder_pass();
             }
             if running_root == scope_root && !self.cloud_dirs_set_aside.is_empty() {
@@ -9768,7 +9862,8 @@ impl DaemonRuntime {
     /// otherwise leak their permits for the process lifetime, starving all
     /// other profiles' uploads/hashing/reconciles on the shared workgate.
     pub fn abort_and_release(&mut self, now: SystemTime) {
-        self.staged_executor.abort_all(&mut self.app);
+        self.staged_executor
+            .abort_all(&mut self.app, self.sync_scope.local_root.as_deref());
         self.stop_cloud_only_removals(|_| false);
         if self.running_reconcile_intent_id.take().is_some() {
             self.app.abort_reconcile(&mut self.scheduler, now);
@@ -27324,8 +27419,8 @@ mod tests {
                 crate::type_mismatch::DECISION_KIND,
                 crate::state_db::DecisionScope::Path,
                 Some(&path),
-                &crate::type_mismatch::question(&path, true, &[], true),
-                &crate::type_mismatch::options(true, true),
+                &crate::type_mismatch::question(&path, true, &[]),
+                &crate::type_mismatch::options(true),
                 &serde_json::json!({}),
                 now,
             )
@@ -27354,6 +27449,877 @@ mod tests {
             .expect("read")
             .expect("the question");
         assert!(decision.applied_at.is_none(), "the answer waits");
+    }
+
+    /// The tree under `root` as sync sees it: a folder as `name/`, a
+    /// file as `name=content`, and a link as `name@`, with nothing from
+    /// behind it.
+    #[cfg(unix)]
+    fn tree_with_links(root: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("list").flatten() {
+                let path = entry.path();
+                if vapor_providers::filesystem::is_internal_file_name(
+                    &entry.file_name().to_string_lossy(),
+                ) {
+                    continue;
+                }
+                let name = path.strip_prefix(root).expect("below").display();
+                let kind = entry.file_type().expect("kind");
+                names.push(if kind.is_dir() {
+                    folders.push(path.clone());
+                    format!("{name}/")
+                } else if kind.is_file() {
+                    let content = std::fs::read(&path).expect("read");
+                    format!("{name}={}", String::from_utf8_lossy(&content))
+                } else {
+                    format!("{name}@")
+                });
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// Where a link with the name of a cloud entry leads to, what had
+    /// the name on this device before it, and whether the link has the
+    /// name in other capitals than the cloud.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    struct LinkCase {
+        outside: bool,
+        synced_before: bool,
+        cloud_is_folder: bool,
+        other_capitals: bool,
+    }
+
+    #[cfg(unix)]
+    impl LinkCase {
+        /// Each case, with a folder in the cloud and with a file there.
+        /// Two spellings are one name only where the volume folds them.
+        fn each() -> impl Iterator<Item = Self> {
+            let probe = TempDir::new().expect("dir");
+            let folds = crate::name_collision::folds_case_at(probe.path());
+            (0..if folds { 16 } else { 8 }).map(|case| Self {
+                outside: case & 1 != 0,
+                synced_before: case & 2 != 0,
+                cloud_is_folder: case & 4 != 0,
+                other_capitals: case & 8 != 0,
+            })
+        }
+
+        /// The name of the link, as this device spells it.
+        fn link(self) -> &'static str {
+            if self.other_capitals { "docs" } else { "Docs" }
+        }
+
+        /// What the folder that the link leads to holds, for as long as
+        /// the test runs.
+        const TARGET: [&'static str; 2] = ["both.txt=of the target", "mine.txt=mine"];
+
+        /// A profile in `sync_mode` with the link here, and the entry
+        /// `Docs` in the cloud. Returns it with the folder that
+        /// the link leads to.
+        fn fixture(self, sync_mode: vapor_shared::SyncMode) -> (BidirectionalFixture, PathBuf) {
+            let mut fixture =
+                BidirectionalFixture::new_with_mode(sync_mode).watching_the_local_tree();
+            let trash = fixture._temp.path().join("trash/default");
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                trash,
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+            let here = fixture.watch_root.join("Docs");
+            let mut seeded = vec![fixture.cloud_root.clone()];
+            if self.synced_before {
+                seeded.push(fixture.watch_root.clone());
+            }
+            for root in seeded {
+                let docs = root.join("Docs");
+                if self.cloud_is_folder {
+                    std::fs::create_dir_all(&docs).expect("folder");
+                    std::fs::write(docs.join("cloud.txt"), b"cloud").expect("file");
+                    std::fs::write(docs.join("both.txt"), b"of the cloud").expect("file");
+                } else {
+                    std::fs::write(&docs, b"of the cloud").expect("file");
+                }
+            }
+            // A folder of the root that the link leads to syncs under
+            // its own name.
+            let target = if self.outside {
+                fixture.watch_root.with_file_name("outside")
+            } else {
+                fixture.watch_root.join("real")
+            };
+            let mut targets = vec![target.clone()];
+            if !self.outside {
+                targets.push(fixture.cloud_root.join("real"));
+            }
+            for folder in targets {
+                std::fs::create_dir_all(&folder).expect("folder");
+                std::fs::write(folder.join("mine.txt"), b"mine").expect("file");
+                std::fs::write(folder.join("both.txt"), b"of the target").expect("file");
+            }
+            if self.synced_before {
+                scan_and_settle(&mut fixture);
+                if self.cloud_is_folder {
+                    std::fs::remove_dir_all(&here).expect("the folder leaves");
+                } else {
+                    std::fs::remove_file(&here).expect("the file leaves");
+                }
+            }
+            let leads_to = if self.cloud_is_folder {
+                target.clone()
+            } else {
+                target.join("both.txt")
+            };
+            std::os::unix::fs::symlink(&leads_to, here.with_file_name(self.link()))
+                .expect("a link");
+            (fixture, target)
+        }
+
+        /// Scans, changes the cloud entry behind the name, and scans
+        /// again.
+        fn run(self, fixture: &mut BidirectionalFixture) {
+            scan_and_settle(fixture);
+            let now = timestamp_ms(fixture.now_ms);
+            let cloud = fixture.cloud_root.join("Docs");
+            let changed = if self.cloud_is_folder {
+                std::fs::create_dir_all(&cloud).expect("folder");
+                cloud.join("both.txt")
+            } else {
+                cloud
+            };
+            std::fs::write(&changed, b"of the cloud, changed").expect("a change in the cloud");
+            fixture.feed.emit_modified(changed, now);
+            scan_and_settle(fixture);
+        }
+    }
+
+    fn scan_and_settle(fixture: &mut BidirectionalFixture) {
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("scan");
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        let state_db = fixture.runtime.state_db();
+        assert_eq!(
+            (
+                state_db.queue_depth().expect("queue"),
+                state_db.failed_depth().expect("failed")
+            ),
+            (0, 0),
+            "the work ends: {:?}",
+            state_db.list_queue_intents(8)
+        );
+    }
+
+    /// A change at the name of a question walks that name, and a scan of
+    /// everything that runs first compares it already. The walk of the
+    /// name then finds a file in the cloud, which nothing can list: it
+    /// ends, and does not fail again and again.
+    #[test]
+    fn the_walk_of_a_name_that_is_a_file_in_the_cloud_ends() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::TwoWay)
+            .watching_the_local_tree();
+        let docs = fixture.watch_root.join("Docs");
+        std::fs::create_dir_all(&docs).expect("folder");
+        std::fs::write(docs.join("a.txt"), b"a").expect("file");
+        std::fs::write(fixture.cloud_root.join("Docs"), b"cloud").expect("file");
+        scan_and_settle(&mut fixture);
+        let open = |fixture: &BidirectionalFixture| {
+            let asked = fixture.runtime.state_db().decisions(false);
+            asked.expect("open").len()
+        };
+        assert_eq!(open(&fixture), 1);
+
+        std::fs::remove_dir_all(&docs).expect("the folder goes");
+        scan_and_settle(&mut fixture);
+
+        assert_eq!(open(&fixture), 0);
+        assert_eq!(std::fs::read(&docs).expect("the cloud file"), b"cloud");
+    }
+
+    /// A burst of events asks for the walk of a folder that is a file in
+    /// the cloud. The cloud lists no folder there, and the next try
+    /// compares the name in the folder above it: the walk ends, and the
+    /// question stays.
+    #[test]
+    fn the_walk_of_a_folder_here_that_is_a_file_in_the_cloud_ends() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::TwoWay);
+        let docs = fixture.watch_root.join("Docs");
+        std::fs::create_dir_all(&docs).expect("folder");
+        std::fs::write(docs.join("a.txt"), b"a").expect("file");
+        std::fs::write(fixture.cloud_root.join("Docs"), b"cloud").expect("file");
+        scan_and_settle(&mut fixture);
+        let open = |fixture: &BidirectionalFixture| {
+            let asked = fixture.runtime.state_db().decisions(false);
+            let asked = asked.expect("open");
+            asked.iter().map(|asked| asked.id).collect::<Vec<_>>()
+        };
+        let asked = open(&fixture);
+        assert_eq!(asked.len(), 1);
+
+        fixture
+            .runtime
+            .state_db_mut()
+            .enqueue_intents_coalesced(
+                &[(
+                    docs,
+                    PendingIntentKind::ReconcileSubtree,
+                    timestamp_ms(fixture.now_ms),
+                )],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("a walk of the name");
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+
+        let state_db = fixture.runtime.state_db();
+        assert_eq!(
+            state_db.queue_depth().expect("queue"),
+            0,
+            "the walk ends: {:?}",
+            state_db.list_queue_intents(8)
+        );
+        assert_eq!(open(&fixture), asked);
+    }
+
+    /// In `two-way` a link never takes the place of what the cloud
+    /// holds: nothing goes through it, the cloud keeps its side, and
+    /// the user is asked one time.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_name_of_a_cloud_entry_is_asked_about_in_two_way() {
+        use crate::type_mismatch::{DECISION_KIND, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        for case in LinkCase::each() {
+            let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::TwoWay);
+            case.run(&mut fixture);
+
+            assert_eq!(tree_with_links(&target), LinkCase::TARGET, "{case:?}");
+            let here = tree_with_links(&fixture.watch_root);
+            assert_eq!(
+                here.iter()
+                    .filter(|name| name.to_lowercase().starts_with("docs"))
+                    .collect::<Vec<_>>(),
+                [&format!("{}@", case.link())],
+                "{case:?}"
+            );
+            let cloud = tree_with_links(&fixture.cloud_root);
+            let docs: Vec<&str> = cloud
+                .iter()
+                .map(String::as_str)
+                .filter(|name| name.starts_with("Docs"))
+                .collect();
+            let wanted: &[&str] = if case.cloud_is_folder {
+                &[
+                    "Docs/",
+                    "Docs/both.txt=of the cloud, changed",
+                    "Docs/cloud.txt=cloud",
+                ]
+            } else {
+                &["Docs=of the cloud, changed"]
+            };
+            assert_eq!(docs, wanted, "{case:?}");
+
+            let asked = fixture.runtime.state_db().decisions(false).expect("open");
+            assert_eq!(asked.len(), 1, "{case:?}: {asked:?}");
+            assert_eq!(asked[0].kind, DECISION_KIND);
+            assert_eq!(
+                asked[0].path.as_deref(),
+                Some(fixture.watch_root.join("Docs").as_path())
+            );
+            assert!(
+                asked[0].question.contains("is a link on this device"),
+                "{}",
+                asked[0].question
+            );
+            assert_eq!(
+                asked[0]
+                    .options
+                    .iter()
+                    .map(|option| option.key.as_str())
+                    .collect::<Vec<_>>(),
+                [OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD],
+                "{case:?}"
+            );
+        }
+    }
+
+    /// When the user removes the link, the question closes with no
+    /// answer, and the name syncs as any other: an entry that had synced
+    /// is one that the user removed, and one that never did comes down.
+    #[cfg(unix)]
+    #[test]
+    fn a_question_about_a_link_closes_when_the_link_goes() {
+        for case in LinkCase::each() {
+            let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::TwoWay);
+            scan_and_settle(&mut fixture);
+            let open = |fixture: &BidirectionalFixture| {
+                let asked = fixture.runtime.state_db().decisions(false);
+                asked.expect("open").len()
+            };
+            assert_eq!(open(&fixture), 1, "{case:?}");
+
+            std::fs::remove_file(fixture.watch_root.join("Docs")).expect("the link goes");
+            for _ in 0..40 {
+                fixture.tick(6_000);
+            }
+            assert_eq!(open(&fixture), 0, "{case:?}: the event alone");
+            scan_and_settle(&mut fixture);
+
+            assert_eq!(open(&fixture), 0, "{case:?}");
+            assert_eq!(tree_with_links(&target), LinkCase::TARGET, "{case:?}");
+            let here = tree_with_links(&fixture.watch_root);
+            assert_eq!(here, tree_with_links(&fixture.cloud_root), "{case:?}");
+            assert_eq!(
+                here.iter().any(|name| name.starts_with("Docs")),
+                !case.synced_before,
+                "{case:?}: {here:?}"
+            );
+        }
+    }
+
+    /// Both answers move the link itself, and what the cloud holds
+    /// comes down. The folder that the link leads to stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_about_a_link_moves_the_link_and_brings_the_cloud_entry_down() {
+        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        for case in LinkCase::each() {
+            for choice in [OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD] {
+                let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::TwoWay);
+                scan_and_settle(&mut fixture);
+                let asked = fixture.runtime.state_db().decisions(false).expect("open");
+                assert_eq!(asked.len(), 1, "{case:?} {choice}");
+                let now = timestamp_ms(fixture.now_ms);
+                fixture
+                    .runtime
+                    .state_db_mut()
+                    .resolve_decision(asked[0].id, choice, now)
+                    .expect("answer");
+                for _ in 0..40 {
+                    fixture.tick(6_000);
+                }
+                scan_and_settle(&mut fixture);
+
+                assert_eq!(
+                    tree_with_links(&target),
+                    LinkCase::TARGET,
+                    "{case:?} {choice}"
+                );
+                let here = tree_with_links(&fixture.watch_root);
+                let links = here.iter().filter(|name| name.ends_with('@')).count();
+                assert_eq!(
+                    links,
+                    usize::from(choice == OPTION_KEEP_BOTH),
+                    "{case:?}: {here:?}"
+                );
+                assert_eq!(
+                    here.into_iter()
+                        .filter(|name| !name.ends_with('@'))
+                        .collect::<Vec<_>>(),
+                    tree_with_links(&fixture.cloud_root),
+                    "{case:?} {choice}"
+                );
+                let trash = fixture.runtime.trash.as_ref().expect("trash");
+                assert_eq!(
+                    trash.list().len(),
+                    usize::from(choice == OPTION_PREFER_CLOUD),
+                    "{case:?} {choice}"
+                );
+                assert!(
+                    fixture
+                        .runtime
+                        .state_db()
+                        .decisions(false)
+                        .expect("open")
+                        .is_empty(),
+                    "{case:?} {choice}"
+                );
+            }
+        }
+    }
+
+    /// An answer acts only while the name is what its question showed.
+    /// A link that takes the name of a file or a folder after the
+    /// question, or a file or a folder that takes the name of a link,
+    /// ends that: the answer is recorded and moves nothing, and the
+    /// question about what is there now opens at once.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_moves_nothing_once_a_link_took_the_name_or_left_it() {
+        use crate::type_mismatch::{
+            DECISION_KIND, Here, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL,
+        };
+        for cloud_is_folder in [true, false] {
+            let case = LinkCase {
+                outside: true,
+                synced_before: false,
+                cloud_is_folder,
+                other_capitals: false,
+            };
+            // What has the name here with no link, for a clash.
+            let no_link = if cloud_is_folder {
+                Here::File
+            } else {
+                Here::Folder
+            };
+            for (asked_about, choice) in [
+                (no_link, OPTION_KEEP_BOTH),
+                (no_link, OPTION_PREFER_LOCAL),
+                (no_link, OPTION_PREFER_CLOUD),
+                (Here::Link, OPTION_KEEP_BOTH),
+                (Here::Link, OPTION_PREFER_CLOUD),
+            ] {
+                let title = format!("{case:?} {asked_about:?} {choice}");
+                let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::TwoWay);
+                let docs = fixture.watch_root.join("Docs");
+                let leads_to = std::fs::read_link(&docs).expect("the link");
+                let put = |here: Here| {
+                    if std::fs::symlink_metadata(&docs).is_ok_and(|entry| entry.is_dir()) {
+                        std::fs::remove_dir_all(&docs).expect("the folder leaves");
+                    } else {
+                        std::fs::remove_file(&docs).expect("the entry leaves");
+                    }
+                    match here {
+                        Here::Link => std::os::unix::fs::symlink(&leads_to, &docs).expect("a link"),
+                        Here::File => std::fs::write(&docs, b"here").expect("a file"),
+                        Here::Folder => {
+                            std::fs::create_dir(&docs).expect("a folder");
+                            std::fs::write(docs.join("here.txt"), b"here").expect("a file");
+                        }
+                    }
+                };
+                put(asked_about);
+                scan_and_settle(&mut fixture);
+                let cloud = tree_with_links(&fixture.cloud_root);
+                let open = |fixture: &BidirectionalFixture| {
+                    let mut asked = fixture.runtime.state_db().decisions(false).expect("open");
+                    assert_eq!(asked.len(), 1, "{title}: {asked:?}");
+                    assert_eq!(asked[0].kind, DECISION_KIND, "{title}");
+                    asked.remove(0)
+                };
+                let first = open(&fixture);
+                assert!(
+                    first.options.iter().any(|option| option.key == choice),
+                    "{title}: {first:?}"
+                );
+
+                // The name changes as the user answers: no event
+                // reached a walk yet.
+                let now_here = if asked_about == Here::Link {
+                    no_link
+                } else {
+                    Here::Link
+                };
+                put(now_here);
+                let here = tree_with_links(&fixture.watch_root);
+                let now = timestamp_ms(fixture.now_ms);
+                fixture
+                    .runtime
+                    .state_db_mut()
+                    .resolve_decision(first.id, choice, now)
+                    .expect("answer");
+                // Two ticks: the first one sends the look at the cloud.
+                for _ in 0..2 {
+                    fixture.tick(6_000);
+                }
+                let next = open(&fixture);
+                assert_ne!(next.id, first.id, "{title}");
+                for _ in 0..40 {
+                    fixture.tick(6_000);
+                }
+
+                assert_eq!(open(&fixture).id, next.id, "{title}: asked one time");
+                let answered = fixture.runtime.state_db().decision(first.id);
+                let answered = answered.expect("read").expect("the decision");
+                assert_eq!(answered.choice.as_deref(), Some(choice), "{title}");
+                assert!(answered.applied_at.is_some(), "{title}");
+                assert_eq!(
+                    next.options
+                        .iter()
+                        .any(|option| option.key == OPTION_PREFER_LOCAL),
+                    now_here != Here::Link,
+                    "{title}: {next:?}"
+                );
+                assert_eq!(
+                    next.question.contains("is a link on this device"),
+                    now_here == Here::Link,
+                    "{title}: {next:?}"
+                );
+                assert_eq!(tree_with_links(&fixture.cloud_root), cloud, "{title}");
+                assert_eq!(tree_with_links(&fixture.watch_root), here, "{title}");
+                assert_eq!(tree_with_links(&target), LinkCase::TARGET, "{title}");
+                let trash = fixture.runtime.trash.as_ref().expect("trash");
+                assert!(trash.list().is_empty(), "{title}");
+            }
+        }
+    }
+
+    /// A question that nobody answered follows what has the name here: a
+    /// link in the place of a file, and a file in the place of a link,
+    /// each get their own question, and the one before closes. The event
+    /// of the watcher is enough for that. The event of a link that leads
+    /// out of the root is dropped, and a scan finds that one.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_question_follows_a_link_that_comes_and_goes() {
+        for by_a_scan in [true, false] {
+            let case = LinkCase {
+                outside: by_a_scan,
+                synced_before: false,
+                cloud_is_folder: true,
+                other_capitals: false,
+            };
+            let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::TwoWay);
+            let docs = fixture.watch_root.join("Docs");
+            let cloud = tree_with_links(&fixture.cloud_root);
+            scan_and_settle(&mut fixture);
+            let mut ids = Vec::new();
+            for about_a_link in [false, true, false] {
+                std::fs::remove_file(&docs).expect("the entry leaves");
+                if about_a_link {
+                    std::os::unix::fs::symlink(&target, &docs).expect("a link");
+                } else {
+                    std::fs::write(&docs, b"here").expect("a file");
+                }
+                if by_a_scan {
+                    scan_and_settle(&mut fixture);
+                } else {
+                    for _ in 0..40 {
+                        fixture.tick(6_000);
+                    }
+                }
+                let asked = fixture.runtime.state_db().decisions(false).expect("open");
+                assert_eq!(asked.len(), 1, "by a scan: {by_a_scan}: {asked:?}");
+                assert_eq!(
+                    asked[0].question.contains("is a link on this device"),
+                    about_a_link,
+                    "by a scan: {by_a_scan}: {asked:?}"
+                );
+                ids.push(asked[0].id);
+            }
+            for closed in &ids[..2] {
+                let closed = fixture.runtime.state_db().decision(*closed);
+                let closed = closed.expect("read").expect("the decision");
+                assert_eq!(closed.choice.as_deref(), Some("withdrawn"));
+            }
+            assert_eq!(tree_with_links(&fixture.cloud_root), cloud);
+            assert_eq!(tree_with_links(&target), LinkCase::TARGET);
+        }
+    }
+
+    /// The answer for this device acted, and a link takes the name
+    /// before the removal in the cloud runs: the cloud keeps its side,
+    /// and the question about the link opens at once, with no wait for
+    /// the answer that still lands.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_stops_the_removal_of_an_answer_is_asked_about_at_once() {
+        use crate::type_mismatch::OPTION_PREFER_LOCAL;
+        for cloud_is_folder in [true, false] {
+            let case = LinkCase {
+                outside: true,
+                synced_before: false,
+                cloud_is_folder,
+                other_capitals: false,
+            };
+            let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::TwoWay);
+            let docs = fixture.watch_root.join("Docs");
+            let leads_to = std::fs::read_link(&docs).expect("the link");
+            std::fs::remove_file(&docs).expect("the link leaves");
+            if cloud_is_folder {
+                std::fs::write(&docs, b"here").expect("a file");
+            } else {
+                std::fs::create_dir(&docs).expect("a folder");
+            }
+            scan_and_settle(&mut fixture);
+            let cloud = tree_with_links(&fixture.cloud_root);
+            // An answer about a cloud folder that holds files which its
+            // question did not show asks again, with those files. The
+            // answer to that one acts.
+            let mut answers = 0;
+            loop {
+                let asked = fixture.runtime.state_db().decisions(false).expect("open");
+                let Some(asked) = asked.first() else {
+                    break;
+                };
+                answers += 1;
+                assert!(answers <= 2, "{case:?}: {asked:?}");
+                let now = timestamp_ms(fixture.now_ms);
+                fixture
+                    .runtime
+                    .state_db_mut()
+                    .resolve_decision(asked.id, OPTION_PREFER_LOCAL, now)
+                    .expect("answer");
+                for _ in 0..10 {
+                    let answered = fixture.runtime.state_db().decision(asked.id);
+                    let answered = answered.expect("read").expect("the decision");
+                    if answered.applied_at.is_some() {
+                        break;
+                    }
+                    fixture.tick(50);
+                }
+            }
+            assert!(answers > 0, "{case:?}");
+            assert_eq!(tree_with_links(&fixture.cloud_root), cloud, "{case:?}");
+            if cloud_is_folder {
+                std::fs::remove_file(&docs).expect("the file leaves");
+            } else {
+                std::fs::remove_dir(&docs).expect("the folder leaves");
+            }
+            std::os::unix::fs::symlink(&leads_to, &docs).expect("a link");
+            for _ in 0..10 {
+                fixture.tick(6_000);
+            }
+
+            let next = fixture.runtime.state_db().decisions(false).expect("open");
+            assert_eq!(next.len(), 1, "{case:?}: {next:?}");
+            assert!(
+                next[0].question.contains("is a link on this device"),
+                "{case:?}: {next:?}"
+            );
+            assert_eq!(tree_with_links(&fixture.cloud_root), cloud, "{case:?}");
+            assert_eq!(tree_with_links(&target), LinkCase::TARGET, "{case:?}");
+        }
+    }
+
+    /// A `pull-only` mirror needs the name for what the cloud holds:
+    /// the link itself goes to the trash, and nothing is asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_only_mirror_puts_the_cloud_entry_in_the_place_of_a_link() {
+        for case in LinkCase::each() {
+            let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::PullOnly);
+            case.run(&mut fixture);
+
+            assert_eq!(tree_with_links(&target), LinkCase::TARGET, "{case:?}");
+            let cloud = tree_with_links(&fixture.cloud_root);
+            assert!(
+                cloud.iter().any(|name| name.contains("changed")),
+                "{cloud:?}"
+            );
+            assert_eq!(tree_with_links(&fixture.watch_root), cloud, "{case:?}");
+            let trash = fixture.runtime.trash.as_ref().expect("trash");
+            assert!(
+                trash
+                    .list()
+                    .iter()
+                    .any(|entry| entry.file_name.eq_ignore_ascii_case("Docs")),
+                "{case:?}"
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .state_db()
+                    .decisions(false)
+                    .expect("open")
+                    .is_empty(),
+                "{case:?}"
+            );
+        }
+    }
+
+    /// One scan sees the link, in each spelling that the volume takes
+    /// for the name of the cloud entry, with no change of that entry.
+    #[cfg(unix)]
+    #[test]
+    fn one_scan_finds_a_link_that_has_the_name_of_a_cloud_entry() {
+        use vapor_shared::SyncMode;
+        for case in LinkCase::each() {
+            for sync_mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+                let (mut fixture, _target) = case.fixture(sync_mode);
+                scan_and_settle(&mut fixture);
+
+                let here = tree_with_links(&fixture.watch_root);
+                let asked = fixture.runtime.state_db().decisions(false);
+                let asked = asked.expect("open").len();
+                if sync_mode == SyncMode::TwoWay {
+                    assert_eq!(asked, 1, "{case:?}");
+                    assert!(here.contains(&format!("{}@", case.link())), "{case:?}");
+                } else {
+                    assert_eq!(asked, 0, "{case:?}");
+                    assert_eq!(here, tree_with_links(&fixture.cloud_root), "{case:?}");
+                }
+            }
+        }
+    }
+
+    /// A folder can become a link after the runtime took note of it: a
+    /// new folder that waits for its ignore rules, and the folder of an
+    /// old staging folder. Nothing is listed or removed where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_became_a_link_is_neither_listed_nor_cleaned() {
+        let mut fixture = BidirectionalFixture::new();
+        let staging = format!("{}restore-1", constants::provider::TEMP_FILE_PREFIX);
+        let later = SystemTime::now() + Duration::from_secs(400 * 24 * 3_600);
+        for link_comes in [false, true] {
+            let folder = fixture.watch_root.join(format!("Docs-{link_comes}"));
+            std::fs::create_dir_all(folder.join(&staging)).expect("folders");
+            std::fs::write(folder.join("a.txt"), b"a").expect("file");
+            let mut holds = folder.clone();
+            if link_comes {
+                holds = fixture.watch_root.with_file_name("outside");
+                std::fs::rename(&folder, &holds).expect("out of the root");
+                std::os::unix::fs::symlink(&holds, &folder).expect("a link");
+            }
+
+            let now = timestamp_ms(fixture.now_ms);
+            let reported = fixture.runtime.report_subtree_events(&folder, now);
+            fixture.runtime.stale_temp_folders = vec![folder.join(&staging)];
+            fixture.runtime.reap_stale_temp_folders(later);
+
+            assert_eq!(reported, usize::from(!link_comes), "{link_comes}");
+            assert_eq!(holds.join(&staging).exists(), link_comes);
+        }
+    }
+
+    /// The cloud removed a folder, and a link has its name here. The
+    /// scan finds the files of the folder on neither side, and their
+    /// index rows go. The link stays, and nobody is asked.
+    #[cfg(unix)]
+    #[test]
+    fn the_rows_under_a_link_go_with_the_folder_that_the_cloud_removed() {
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+            vapor_shared::SyncMode::PushOnly,
+        ] {
+            let mut fixture = BidirectionalFixture::new_with_mode(sync_mode);
+            let root = fixture.watch_root.clone();
+            for side in [&fixture.cloud_root, &root] {
+                std::fs::create_dir_all(side.join("Docs/inner")).expect("folders");
+                std::fs::write(side.join("Docs/inner/a.txt"), b"a").expect("file");
+            }
+            scan_and_settle(&mut fixture);
+            let has_rows = |fixture: &BidirectionalFixture| {
+                fixture
+                    .runtime
+                    .state_db()
+                    .sync_index_has_rows_under(&root.join("Docs"))
+                    .expect("rows")
+            };
+            assert!(has_rows(&fixture), "{sync_mode:?}");
+            let outside = root.with_file_name("outside");
+            std::fs::rename(root.join("Docs"), &outside).expect("out of the root");
+            std::os::unix::fs::symlink(&outside, root.join("Docs")).expect("a link");
+            std::fs::remove_dir_all(fixture.cloud_root.join("Docs")).expect("cloud");
+            scan_and_settle(&mut fixture);
+
+            assert!(!has_rows(&fixture), "{sync_mode:?}");
+            assert_eq!(tree_with_links(&root), ["Docs@"], "{sync_mode:?}");
+            assert!(
+                outside.join("inner/a.txt").is_file(),
+                "{sync_mode:?}: what the link leads to went"
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .state_db()
+                    .decisions(false)
+                    .expect("open")
+                    .is_empty(),
+                "{sync_mode:?}"
+            );
+        }
+    }
+
+    /// Both sides gave one folder another place, and the place on this
+    /// device is behind a link, or is a link, before the cloud followed.
+    /// The folder comes down from where the cloud has it, with no whole
+    /// scan between.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_owed_move_ends_at_a_link_comes_down_from_the_cloud() {
+        for the_link in ["Docs", "Docs/Sub"] {
+            let mut fixture = BidirectionalFixture::new();
+            for (folder, file) in [("Albums/Sub", "a.txt"), ("Docs", "keep.txt")] {
+                let folder = fixture.cloud_root.join(folder);
+                std::fs::create_dir_all(&folder).expect("cloud");
+                std::fs::write(folder.join(file), b"a").expect("cloud");
+            }
+            scan_and_settle(&mut fixture);
+            let root = fixture.watch_root.clone();
+            std::fs::rename(root.join("Albums/Sub"), root.join("Docs/Sub")).expect("here");
+            std::fs::create_dir_all(fixture.cloud_root.join("Other")).expect("cloud");
+            std::fs::rename(
+                fixture.cloud_root.join("Albums/Sub"),
+                fixture.cloud_root.join("Other/Sub"),
+            )
+            .expect("moved in the cloud");
+            assert!(
+                crate::remote_move::owe_cloud_move(
+                    &mut fixture.runtime.state_db,
+                    &root,
+                    crate::state_db::NameCarry {
+                        new: root.join("Docs/Sub"),
+                        rows_at: root.join("Albums/Sub"),
+                        cloud_at: root.join("Other/Sub"),
+                    },
+                    None,
+                    timestamp_ms(fixture.now_ms),
+                )
+                .expect("owed")
+            );
+            let outside = root.with_file_name("outside");
+            std::fs::rename(root.join(the_link), &outside).expect("out of the root");
+            std::os::unix::fs::symlink(&outside, root.join(the_link)).expect("a link");
+            for _ in 0..300 {
+                fixture.tick(6_000);
+            }
+
+            assert!(root.join("Other/Sub/a.txt").is_file(), "{the_link}");
+            assert!(
+                fixture.cloud_root.join("Other/Sub/a.txt").is_file(),
+                "{the_link}"
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .state_db()
+                    .name_carries()
+                    .expect("carries")
+                    .is_empty(),
+                "{the_link}"
+            );
+        }
+    }
+
+    /// For a `push-only` mirror this device holds nothing at the name of
+    /// a link: the cloud entry goes, and nothing goes up in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_only_mirror_removes_the_cloud_entry_at_the_name_of_a_link() {
+        for case in LinkCase::each() {
+            let (mut fixture, target) = case.fixture(vapor_shared::SyncMode::PushOnly);
+            case.run(&mut fixture);
+
+            assert_eq!(tree_with_links(&target), LinkCase::TARGET, "{case:?}");
+            let mut here = tree_with_links(&fixture.watch_root);
+            assert!(
+                here.contains(&format!("{}@", case.link())),
+                "{case:?}: {here:?}"
+            );
+            here.retain(|name| !name.ends_with('@'));
+            assert_eq!(tree_with_links(&fixture.cloud_root), here, "{case:?}");
+            assert!(
+                fixture
+                    .runtime
+                    .state_db()
+                    .decisions(false)
+                    .expect("open")
+                    .is_empty(),
+                "{case:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
