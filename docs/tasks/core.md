@@ -403,9 +403,8 @@ is not counted as open work (`README.md`).
 
 - [ ] P-62 Follow the kinds of proxy and the proxy sign-ins that the
       HTTP transport does not: an NTLM, Kerberos, or Digest sign-in; a
-      password that the keychain holds; a SOCKS proxy; a proxy that is
-      itself reached over TLS; and WPAD, where the device finds its
-      proxy script by itself. Today a request goes directly when its
+      password that the keychain holds; a SOCKS proxy; and a proxy that
+      is itself reached over TLS. Today a request goes directly when its
       proxy is of such a kind, and a proxy that asks for such a sign-in
       refuses it (`docs/product/configuration.md`, Network).
 - [ ] CT-3 Audit the current `core/*` test corpus for trivial-test

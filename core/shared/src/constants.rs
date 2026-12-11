@@ -458,6 +458,13 @@ pub mod provider {
     /// The longest proxy auto-configuration script the HTTP transport
     /// reads. A script is a few kilobytes.
     pub const HTTP_PROXY_SCRIPT_MAX_BYTES: u64 = 1024 * 1024;
+    /// How long a request waits for the first read of a script at the
+    /// address that automatic proxy discovery gave, before it goes
+    /// directly. The read goes on, and a script that arrives late is
+    /// used. The system names such an address on a network that has no
+    /// script too, and there a server that never answers would hold the
+    /// first request for the whole read.
+    pub const HTTP_PROXY_DISCOVERY_WAIT_SECONDS: u64 = 1;
     /// How long a request waits for the answer of a proxy
     /// auto-configuration script before it goes directly. The run stays
     /// open, and a late answer is used.

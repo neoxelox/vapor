@@ -351,7 +351,9 @@ and the native bin run the same contract test.
 The HTTPS proxy that the network settings of the system name, for the
 HTTP transport of the providers. `https_proxy()` gives none, a proxy
 with a host and a port, or a proxy auto-configuration script (its
-address or its text), each with the hosts that go around it. The
+address or its text), each with the hosts that go around it. An address
+that automatic proxy discovery gave is a source of its own, because it
+can name a script that is not there. The
 transport asks again each 30 seconds, so a device that moves to
 another network follows. `run_script()` starts a script for one host
 and gives a channel for its answer: the routes that the script names,
@@ -364,7 +366,7 @@ cannot be told to stop one (`docs/product/configuration.md`, Network).
 
 | OS | Mechanism | Status |
 |---|---|---|
-| macOS | `SCDynamicStoreCopyProxies` (System Configuration): the proxies of the current network, as System Settings shows them. `CFNetworkExecuteProxyAutoConfigurationScript` (CFNetwork) runs a script in a process of the system. A thread of its own for each run waits in a run loop mode of its own until the system answers | Shipped. A network that has the device find its script (WPAD) is not followed. |
+| macOS | `SCDynamicStoreCopyProxies` (System Configuration): the proxies of the current network, as System Settings shows them. `CFNetworkExecuteProxyAutoConfigurationScript` (CFNetwork) runs a script in a process of the system. A thread of its own for each run waits in a run loop mode of its own until the system answers | Shipped. With automatic proxy discovery on (WPAD) and no script set, macOS itself finds the address and reports it as any other one, with `ProxyAutoDiscoveryEnable` at 1 next to it. |
 | Windows | WinHTTP proxy settings | Planned. Reports none today, and runs no script. |
 | Linux | none in one place: a desktop keeps it in its own settings store | Reports none. The environment of the service carries the proxy, and the transport reads `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` on every OS before it asks this trait. |
 

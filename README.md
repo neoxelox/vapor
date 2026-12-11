@@ -73,7 +73,7 @@ Available now:
 - 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. A live timeline and a support report with your file names hidden come with it.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
-- 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy, a proxy sign-in other than a user and a password, and a script the device must find by itself (WPAD) are not followed yet.
+- 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
 - 🔑 **Sign-in hold.** An expired cloud sign-in puts sync on hold, and signing in again resumes it where it stopped.
 - 🔕 **Menu bar app.** No window unless you ask, and the mark turns orange only when Vapor needs you.
 

@@ -535,8 +535,19 @@ takes the first route of the answer that it can use: directly, or
 through a proxy that the script names with `PROXY` or `HTTPS`. The
 answer for a host is kept for 30 seconds, and the script is read again
 after 30 seconds. A script that cannot be read, or that fails, gives
-direct requests, with one warning, until the next read. A device that
-must find its script by itself (WPAD) is not followed.
+direct requests, with one warning, until the next read.
+
+With automatic proxy discovery on (WPAD) and no script set, macOS finds
+the address of the script itself: the one that the network announces,
+else `http://wpad/wpad.dat`, also on a network that has no script.
+Vapor follows a script that is there. An address that cannot be read,
+or that gives a page that is no script, is no warning: requests go
+directly, and the log says so in one line. A request waits at most 1
+second for the first read of such an address after Vapor starts or the
+proxy setting changes. The read goes on after that, and a script that
+arrives late is used from the next request on. Vapor reads the address
+again after 30 seconds, and no request waits for that: requests follow
+the last script, or go directly, until the read ends.
 
 The system runs a script in a process of its own, and nothing can stop
 a script there. So Vapor runs one script at a time and waits 5 seconds
