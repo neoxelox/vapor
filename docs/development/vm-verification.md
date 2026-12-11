@@ -83,11 +83,11 @@ the checkmark of an item as its `mark`.
    repo-local `.vapor/vm/`; two small files in the user's temporary
    directory, the empty lock file `vapor-vm.lock` and the list
    `vapor-vm.places.json` of who holds a place for a guest and who
-   waits for one; and in Tart's store the image and the two prepared
-   guests. Only the user can read the list: it names checkout paths.
-   The directory is the one that macOS gives the user (`getconf
-   DARWIN_USER_TEMP_DIR`), so a shell with another `TMPDIR` uses the
-   same two files.
+   waits for one; and in Tart's store the image and the prepared
+   guests: two for each recipe, also of an earlier recipe. Only the
+   user can read the list: it names checkout paths. The directory is
+   the one that macOS gives the user (`getconf DARWIN_USER_TEMP_DIR`),
+   so a shell with another `TMPDIR` uses the same two files.
 9. **No script of the repository runs Homebrew.** The contributor
    installs Tart by hand.
 
@@ -179,7 +179,7 @@ Everything of a run is under `.vapor/vm/run-<id>/`, which
 
 | File | What it is |
 |---|---|
-| `report.json` | Each scenario with its verdict, its reasons, and its notes. |
+| `report.json` | Each scenario with its verdict, its reasons, its notes, and the load of the Mac. |
 | `<scenario>/NN-<step>.png` | A screenshot of the guest's screen at a named step. |
 | `<scenario>/scenario.mov` | With `--video` only: a video of the scenario. A scenario that restarts the guest has `scenario-2.mov` for the time after the restart. |
 | `<scenario>/controls.json` | Every control of the app, written at a failure. |
@@ -197,12 +197,42 @@ keeps them.
 
 ## Guests
 
-- **The prepared guests.** `--setup`, or the first run, makes two: a
-  clone of the image that booted once, accepted the screen capture
-  question of macOS, and was saved to disk. A scenario never runs in
-  one.
+- **The prepared guests.** `--setup`, or the first run that needs one,
+  makes them, one for each place: a clone of the image with an identity
+  of its own that booted once, accepted the screen capture question of
+  macOS, and was saved to disk. A scenario never runs in one. A
+  prepared guest is made in the place that it is for, after a wait for
+  that place, so it never runs next to two other guests. Until it is
+  done it has the name of a guest of its checkout, and
+  `--guest-stop` removes what a killed process left of it.
+- **The screen capture question.** macOS asks whether the guest agent
+  may capture the screen with no picker, and keeps the answer for a
+  month. The question comes late in a guest that has just booted: 12 s
+  after the first capture on a quiet host. The harness waits for it for
+  two minutes. With no answer it makes no prepared guest and the run
+  fails. A guest that is saved with the question open shows it some
+  seconds after the start of each clone. The question then takes the
+  front from the app and closes an open menu, and a scenario fails with
+  no fault in Vapor.
+- **A change to how a prepared guest is made** needs no download and no
+  `--setup`. The name of a prepared guest holds the digest of the image
+  and a number for the way in which the harness makes it
+  (`PREPARED_RECIPE` in `tools/vm/src/runner.rs`). With a new number
+  the next run makes new ones. The earlier ones stay, because a
+  checkout that is not up to date uses them, and `--clean` removes all
+  of them.
+- **No two guests share a machine identifier.** Apple documents
+  undefined behaviour in the guest for two that run at one time with
+  one identifier. Tart copies the identifier into a clone and starts
+  both with no word about it. A saved guest must keep the identifier
+  that it was saved with. So each prepared guest gets its own before
+  its first boot, and a clone runs only in the place of the prepared
+  guest that it came from. macOS keeps some settings for one host, and
+  a guest with another identifier is another host. The image turns the
+  screen saver and the screen lock off this way, so the harness turns
+  them off again in each prepared guest.
 - **The start of a guest** is a clone of a prepared guest, which
-  resumes in about 10 s. A boot takes about 25 s. After the resume the
+  resumes in about 15 s. A boot takes about 25 s. After the resume the
   harness mounts the shared directories again and sets the clock of
   the guest from the host: a guest that was saved keeps the clock and
   the view of the shares of the moment it was saved.
@@ -217,9 +247,12 @@ keeps them.
 - **Two guests at a time.** Apple permits two macOS guests on one
   host. The shared guest and the fresh guests run side by side. Each
   has a prepared guest of its own, because two clones of one saved
-  guest have the same network address and cannot run together. So a
-  Mac has two places for guests, the place of the shared guest and the
-  place of the fresh guests, whatever the number of checkouts.
+  guest have one network address and one machine identifier. So a Mac
+  has two places for guests, the place of the shared guest and the
+  place of the fresh guests, whatever the number of checkouts. A guest
+  of another program or of another user counts for Apple's limit and is
+  not in Tart's list. A start that meets the limit this way fails at
+  once and says so.
 - **A checkout touches its own guests only.** Tart's store is shared
   by every checkout on the machine, so the name of a guest carries a
   tag made from the path of its checkout.
@@ -242,25 +275,47 @@ for one. `tools/vm/src/places.rs` decides who gets a place:
 - **A manual guest and a kept guest hold their place for as long as
   they run**, also after the command that started them ended.
 - **Nobody waits with the lock.** A process that waits for a place
-  takes the lock file for a moment, to read the list and to look at
-  Tart's store, and looks again each second. A run that waits for one
-  place does not keep another run from the place that is free.
-- **One guest starts or stops at a time.** A process keeps the lock
-  while it clones and starts its guest, about 10 seconds, and while it
-  stops and deletes one. Tart fails a start that overlaps another
-  start (see below).
+  takes the lock file for a moment, to read the list, and looks again
+  each second, so it finds a place that a run gives back within a
+  second. Only the process that is next for the place looks at Tart's
+  store, and behind a guest that no run owns it does so each 10
+  seconds. A run that waits for one place does not keep another run
+  from the place that is free.
+- **No look at the store without the lock.** A guest cannot start
+  while something reads its disk image, and a look at the store reads
+  the image of each guest (see "A guest whose disk is in use" below).
+  So a process keeps the lock for each look, and from the clone of its
+  guest until Tart says that the guest is restored, 10 to 15 seconds.
+  It keeps the lock also while it stops and deletes a guest, except in
+  a harness that panics: that can come from work that has the lock,
+  and a stop fails no start of another guest. The lock is free while a
+  guest that started comes up, and while a prepared guest is made
+  ready. A guest that does not say that it is restored, and does not
+  answer, gives the lock back after 60 seconds.
+- **Each call of Tart has a limit**: 30 seconds for a question about
+  one VM or a setting, 60 seconds for a list, a clone, a delete, a
+  rename, or a save, and 45 seconds for a stop. A command in a guest
+  has the limit of the step that runs it. A call over its limit ends
+  with every program that it started, the failure names the call and
+  the limit, and the lock is free. So one call that hangs fails the run
+  that made it and stops no other one. A list reads the disk image of
+  each guest that does not run, one after the other, so each prepared
+  guest of an earlier recipe makes it longer.
 - **How long a wait lasts.** Behind a run of another process the wait
-  has no limit: a run ends on its own. Behind a guest that no run
-  owns (a manual guest, a kept guest, a macOS VM of someone else) the
-  wait ends after 10 minutes as a failure. `--wait <seconds>` on a run
-  or on `--guest` changes the 10 minutes. The line that a waiting
-  process prints, and the failure, name the guest and the path of its
-  checkout, so a person knows where `./scripts/vm.sh --guest-stop`
+  has no limit: a run ends on its own. Behind a guest that no run owns
+  (a manual guest, a kept guest, a macOS VM of someone else) the wait
+  ends after 10 minutes as a failure. `--wait <seconds>` on a run or
+  on `--guest` changes the 10 minutes. A process that is not next
+  waits for the one before it, which has a limit of its own, and its
+  own limit starts when it is next or when the list names the guest.
+  The line that a waiting process prints, and the failure, name the
+  checkout that is in the way by its path, and the guest when no run
+  owns it. So a person knows where `./scripts/vm.sh --guest-stop`
   frees the place. A run whose own guest still runs in the place,
   because it could not stop it, does not wait: the start of its next
-  guest fails at once. A run that got no place for one scenario of
-  the install does not wait again for the ones after it: they are not
-  run, and the report says so.
+  guest fails at once. A run that got no place for one scenario of the
+  install does not wait again for the ones after it: they are not run,
+  and the report says so.
 - **Tart's store has the last word.** A guest that runs in a place
   holds it, whoever started it and whatever the list says. A list that
   does not parse counts as empty, and the harness says so in one line.
@@ -273,36 +328,91 @@ another checkout runs the tier, also between two scenarios of that
 run. When it keeps the prepared guests it says which guest or which
 checkout needs them.
 
-A start can fail inside Tart with the "Internal Virtualization error"
-of Apple's Virtualization framework, while Tart restores the guest
-from its saved state. It was seen two times: for a start in the moment
-that a guest of another checkout stopped, and for the two guests of
-one run that started in the same moment. The same start worked a
-moment later. So the harness starts and stops one guest at a time,
-and it tries a start that still meets the error one more time after
-5 seconds, with a printed line. Four things still stop a guest
-outside that order: a person, `./scripts/clean.sh`, a harness that is
-not up to date, and a run that ends in a panic. A start that fails for
-any other reason, or two times, fails the scenario. When the
-`tart run` of the guest ended, the failure quotes the last lines that
-Tart printed for that try. The cause inside the framework is not known
-(`docs/tasks/macos.md`).
-
 **Next to an older harness.** A checkout that is not up to date with
-this harness writes no list, keeps the lock for its whole wait for a
-place (up to 10 minutes) and for the start of its guest, and looks
-only at guests that run. The two work side by side, with less order:
+this harness can keep the lock for longer: for the 3 minutes in which a
+guest comes up, for the whole making of the prepared guests, and for as
+long as a call of Tart hangs. The newer one says so after a minute and
+goes on when the lock is free. The older harness looks at the guests
+with no lock when a run starts and when it ends, so a start next to it
+can need a second try (see "A guest whose disk is in use"). It makes
+its prepared guests in no place, so it can boot a third guest. Its two
+prepared guests have one machine identifier, and the newer harness
+never clones them. A harness from before the queue also writes no list
+and waits for a place with the lock: its guest holds its place as a
+guest that no run owns, it does not see that a newer run holds a place
+between two guests, and its clean deletes the prepared guests between
+two scenarios of another run.
 
-- A guest of the older harness holds its place for the newer one, as
-  a guest that no run owns: the 10 minutes apply.
-- While the older harness waits with the lock, the newer one cannot
-  look, start a guest, or stop one. It says so after a minute and
-  goes on when the lock is free.
-- The older harness does not see that a newer run holds a place
-  between two guests, and can take it in that moment. The newer run
-  then waits for the place like anyone else.
-- A clean from the older harness still deletes the prepared guests
-  between two scenarios of another run.
+### A guest whose disk is in use
+
+**Nobody types `tart list` or `tart get` on a Mac that runs the tier.**
+They can fail the start of a guest of any checkout. To see which guests
+exist, list the directory of the store:
+
+```
+ls ~/.tart/vms
+```
+
+Both commands run `diskutil image info` to print the size of a disk:
+`tart get` for its guest, and `tart list` for every guest, also with
+`--quiet`. That attaches the disk image and holds a shared lock on the
+file for about 0.75 seconds. A start takes an exclusive lock on the
+disk image of its guest one time, about 0.5 seconds after `tart run`.
+When the two meet, the start fails, and Tart prints "Internal
+Virtualization error" and nothing about the disk. Once a guest runs it
+has the lock, and a look at it does no harm: Tart prints no size for
+it. `tart list --source oci` lists the images only and opens no guest.
+
+The log of macOS names the cause, "Cannot acquire exclusive lock, errno
+35", from the process of the VM:
+
+```
+/usr/bin/log show --last 5m --predicate 'process == "com.apple.Virtualization.VirtualMachine" AND eventMessage CONTAINS "exclusive lock"'
+```
+
+This was measured on 2026-12-11 with Tart 2.42 and macOS 27.2. Of 7
+guests that started with a read of their image at a set moment, the 2
+whose read held the lock at that point failed. A read that ended 37
+milliseconds earlier did no harm, and 7 starts with no read worked. In
+the log of that Mac for 30 hours, 3 of 153 starts did not get the lock,
+and no start failed for another reason. In 12 pairs of guests nothing
+else failed a start: not two starts in one moment, not a start in the
+moment of a stop, and not one machine identifier for both.
+
+The harness keeps to the rule by itself: each of its looks at the
+guests has the lock of the tier, its check for the image asks for
+images only, and `scripts/clean.sh` and `in-guest.sh` read the names in
+the directory. A command that a person types is outside the lock. So a
+guest that does not start gets one more try after 2 seconds, with a
+printed line, but only when the log names the refused lock. Nothing of
+Vapor is in the guest at that point. The harness asks the log for the
+process of the VM and for the time since that start, and it keeps the
+one line that matches. The last line of a run counts these tries, and
+`second_tries` in `report.json` has the guest and the line for each. A
+second refusal fails the scenario and names the reason. A start that
+fails for another reason, or with a log that cannot be read, gets no
+second try, and the failure quotes the last lines that Tart printed.
+
+### The load of the Mac
+
+The guests share the processors of the Mac with everything else that
+runs on it. On a Mac with more work than cores a guest gets little
+time, and the daemon in it gets the least, because its launchd job is a
+background job. A scenario can then fail on a wait, such as 30 seconds
+for the daemon to answer, with no fault of the product. The harness
+does not wait longer for that and does not run a scenario again. It
+says what the load was:
+
+- A run that starts with a load above the number of cores prints a
+  warning. The load is the average of the last minute, the first
+  number of `uptime`. The run goes on.
+- `report.json` has the load and the cores at the start of the run
+  (`load_at_start`), and at the start and the end of each scenario
+  (`load_at_start` and `load_at_end`), also of one that passed.
+- The line of a `FAIL` ends with the load, as in `(host load 61 on 12
+  cores)`. A scenario that did not run, because its guest did not come
+  up, has such a line too. The verdict stays `FAIL`. Run the suite
+  again when the Mac has less to do, and report both runs.
 
 ## Manual guest
 

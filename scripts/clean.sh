@@ -51,12 +51,16 @@ if command -v tart >/dev/null 2>&1 && command -v shasum >/dev/null 2>&1; then
   # that folds case.
   checkout_path="$(realpath "$ROOT_DIR" 2>/dev/null || echo "$ROOT_DIR_PHYSICAL")"
   checkout_tag="$(printf '%s' "$checkout_path" | shasum -a 256 | cut -c1-8)"
-  while IFS= read -r vm; do
-    [[ "$vm" == "vapor-vm-$checkout_tag-"* ]] || continue
+  # The names come from the directory of the store. `tart list` opens
+  # the disk of every VM, which can fail a guest of another checkout
+  # that starts in that moment.
+  for vm_path in "${TART_HOME:-$HOME/.tart}/vms/vapor-vm-$checkout_tag-"*; do
+    [[ -d "$vm_path" ]] || continue
+    vm="${vm_path##*/}"
     echo "[clean] deleting the test guest $vm"
     tart stop "$vm" >/dev/null 2>&1 || true
     tart delete "$vm" >/dev/null 2>&1 || true
-  done < <(tart list --source local --quiet 2>/dev/null || true)
+  done
 fi
 
 paths=(

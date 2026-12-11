@@ -52,6 +52,11 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
   guests of this checkout and no other VM. Never stop or delete a VM
   by hand with `tart`: it can belong to the contributor, or to a run
   of another checkout.
+- Never type `tart list` or `tart get`. They open the disk images of
+  the guests, and a guest of any checkout cannot start while its disk
+  image is open. Use `ls ~/.tart/vms` to see which guests exist. The
+  process doc has the measurements, under "A guest whose disk is in
+  use".
 - Stop what you started: `./scripts/vm.sh --guest-stop` deletes every
   guest of this checkout (a manual guest, a guest that `--keep` left,
   a guest of a run that was killed). `./scripts/clean.sh` does the
@@ -88,10 +93,11 @@ install, the later scenarios of the install are not run.
 
 A run or a `--guest` that finds its place taken prints one line that
 starts with `` `<guest>` waits: `` and names who has the place: the
-guest and the path of its checkout. That is a queue, not a fault. The
-process that asked first gets the place first, and the run goes on by
-itself. One guest starts or stops at a time on the Mac, so a start
-can also wait a few seconds for the start of another guest.
+path of the checkout, and the guest when no run owns it. That is a
+queue, not a fault. The process that asked first gets the place first,
+and the run goes on by itself. One guest starts or stops at a time on
+the Mac, so a start can also wait a few seconds for the start of
+another guest.
 
 - Behind a run of another checkout the wait has no limit: that run
   ends.
@@ -102,6 +108,20 @@ can also wait a few seconds for the start of another guest.
 - `./scripts/vm.sh --clean` deletes the prepared guests only when no
   other checkout needs them, so it is safe next to a run of another
   checkout.
+- The first run after a change to how the harness makes a prepared
+  guest makes new ones, each in its place, in a minute or two. It
+  downloads nothing.
+
+Each call of Tart has a limit. A failure such as ``tart could not clone
+a VM: `tart clone ...` did not end within 60s`` is a Tart that hangs
+and no fault of the app. Run the scenario again, and report the call
+when it comes back.
+
+A `FAIL` line ends with the load of the host, as in `(host load 61 on
+12 cores)`. With more load than cores a guest gets little time on the
+processors, and a wait for the daemon can end too early. The verdict
+stays `FAIL`: run the suite again when the Mac has less to do, and
+report both runs and their loads.
 
 The rules are in `docs/development/vm-verification.md`, "Places and
 the queue".

@@ -86,6 +86,17 @@ colour while something waits for the user.
 - [ ] M3-14 Ignored paths: show the count that `vapor status --json`
       gives for each profile (`ignoredPaths`) and the list from `vapor
       ignored --json`, with the rule that hides each path.
+- [ ] M3-25 The first "Open Vapor" on a busy Mac can leave the main
+      window behind another app. `V11` of a Tier VM run found it (run
+      1796972857-63954, a load of 25 to 32 on 12 cores): the window
+      opened behind a Finder window, and the Finder was the active app
+      in both pictures, 24 seconds apart. The cause is not proved. The
+      suspect is `setDockVisible`, which asks macOS for the front in
+      the same turn as it makes the app a Dock app. To make it show:
+      load the CPUs inside a guest, press "Open Vapor" one time, and
+      read which app macOS says is in front. The second press did not
+      ask for the front at all. That was a fault of its own, and it is
+      fixed.
 - [ ] M3-19 "Start Vapor at login" set to off stops sync at once. On
       macOS the removal of a launchd job ends its process, so the
       toggle stops the daemon while the app stays open, and
@@ -284,32 +295,6 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       editor and the language picker of Settings, the action Sync now,
       and the login item approval hint. The upgrade
       and the removal scenarios belong to M5-3 and M5-5.
-- [ ] MT-9 Work with the lock of Tier VM that has no time limit. The
-      harness calls `tart list`, `clone`, `stop`, and `delete` with no
-      limit, and it calls them with the lock that every checkout on
-      the Mac shares. One call that hangs stops every run and every
-      `--guest`, and only a line after a minute says that the lock
-      is slow. A guest that does not come up keeps the lock for the 3
-      minutes that its start waits. A run that has to make the
-      prepared guests keeps the lock for that whole time too, and it
-      boots a guest for each one, also when two guests of other
-      checkouts run, which is over Apple's limit. Give each call a
-      limit, as `tart exec` has, and make a prepared guest only when a
-      place is free.
-- [ ] MT-10 The cause of Tart's "Internal Virtualization error". A
-      start that meets it is tried one more time (`start_guest` in
-      `tools/vm/src/runner.rs`), and the harness starts and stops one
-      guest at a time for it. It was seen for a start in the moment
-      that a guest of another checkout stopped, and on 2026-11-29 for
-      the two guests of one run that started in the same moment: Tart
-      2.42 printed `restoring VM state from a snapshot...` and then
-      `VZErrorDomain Code=1 ... Internal Virtualization error`. The
-      cause inside Apple's framework is not known. Start two guests of
-      one checkout in the same moment many times, and find what the
-      framework cannot do at one time. Then the second try can go, or
-      the lock can be shorter than a whole start. `./scripts/clean.sh`
-      still stops the guests of its checkout with `tart` and with no
-      lock, and so does a run that ends in a panic.
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg

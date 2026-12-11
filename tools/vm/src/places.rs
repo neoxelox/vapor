@@ -8,12 +8,22 @@
 //! Who holds a place and who waits for one is in a list in the user's
 //! temporary directory, next to the lock file. A process waits for a
 //! place with no lock. It takes the lock to read the list and to look
-//! at the store, and it keeps it while it starts or stops a guest: one
-//! guest of the tier starts or stops at a time, because Tart fails a
-//! start that overlaps another one. A run holds its place from its
-//! first guest to the end of its scenarios for that place, also while
-//! no guest exists. Among the processes that wait for a place, the one
+//! at the store, and it keeps it for the moment in which a guest starts
+//! or stops. It does not keep the lock while a guest that started comes
+//! up. Everything that runs under the lock has a limit, so a process
+//! that hangs stops no other one. A run holds its place from its first
+//! guest to the end of its scenarios for that place, also while no
+//! guest exists. Among the processes that wait for a place, the one
 //! that asked first gets it.
+//!
+//! A look at the store opens the disk image of every guest that does
+//! not run, and a guest cannot start while something has its disk image
+//! open. So each look has the lock, and only the process that is next
+//! for a place looks at the store. The others read the list.
+//!
+//! A prepared guest, which the others are cloned from, is made in its
+//! own place like any other guest, so it waits for its turn too, and it
+//! counts for Apple's limit.
 //!
 //! The store has the last word. A guest that runs in a place holds it,
 //! whoever started it and whatever the list says, so a harness that
@@ -31,6 +41,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use vapor_e2e::Failure;
 
+use crate::host::{self, Printed, ThisMac};
 use crate::tart::{MAX_MACOS_GUESTS, Store, VM_PREFIX, Vm};
 
 /// How long a wait lasts behind a guest that no run owns, unless the
@@ -48,14 +59,22 @@ pub fn is_no_place(failure: &Failure) -> bool {
     failure.message.starts_with(NO_PLACE)
 }
 
-/// How often a process that waits looks again.
-const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a process that waits looks again behind a run, where the
+/// list says that the place is free.
+const LIST_INTERVAL: Duration = Duration::from_secs(1);
+/// The same where only the store can say it, behind a guest that no
+/// run owns. Tart attaches each disk image that it reads, which takes
+/// most of a second for each guest.
+const STORE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A look takes the lock for a moment, and a start or a stop of a
 /// guest for some seconds. A process that cannot get the lock for
-/// this long says so, one time: something else keeps it.
+/// this long says so, one time.
 const LOCK_QUIET: Duration = Duration::from_secs(60);
 const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+/// How long `ps` gets. It runs under the lock.
+const PS_LIMIT: Duration = Duration::from_secs(30);
 
 /// The file that every process of the tier locks. It stays empty.
 const LOCK_FILE: &str = "vapor-vm.lock";
@@ -64,9 +83,10 @@ const LOCK_FILE: &str = "vapor-vm.lock";
 const LIST_FILE: &str = "vapor-vm.places.json";
 
 /// The two places a guest can start in. A clone resumes with the
-/// network address of the prepared guest it came from, and two VMs
-/// with one address cannot run together, so each place has a prepared
-/// guest of its own and holds one clone at a time.
+/// network address and the machine identifier of the prepared guest it
+/// came from. Two VMs with one address cannot run together, and two
+/// with one identifier must not, so each place has a prepared guest of
+/// its own and holds one clone at a time.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Place {
@@ -152,13 +172,16 @@ impl Processes for Ps {
         // `ps` prints the start time in the language and the time zone
         // of its caller. Two processes of the harness must read one
         // text for one process, so both are fixed.
-        let output = Command::new("ps")
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC")
-            .args(["-o", "pid=,lstart=", "-p", &list.join(",")])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
+        let output = host::output_within(
+            Command::new("ps")
+                .env("LC_ALL", "C")
+                .env("TZ", "UTC")
+                .args(["-o", "pid=,lstart=", "-p", &list.join(",")]),
+            Printed::Kept,
+            PS_LIMIT,
+            &ThisMac,
+        )
+        .ok()??;
         Some(parse_ps(&String::from_utf8_lossy(&output.stdout)))
     }
 }
@@ -231,7 +254,7 @@ struct List {
 /// Where the lock file and the list are.
 #[derive(Clone, Debug)]
 pub struct Files {
-    lock: PathBuf,
+    pub(crate) lock: PathBuf,
     list: PathBuf,
 }
 
@@ -268,12 +291,21 @@ fn user_temp_dir() -> PathBuf {
 
 /// The lock, and the list as it was read under it.
 struct Locked<'a> {
-    _lock: File,
+    lock: File,
     files: &'a Files,
     list: List,
     /// The list as the file had it, or `None` when the file was
     /// damaged and must be written again.
     read: Option<List>,
+}
+
+impl Drop for Locked<'_> {
+    /// Gives the lock back in so many words. A program that another
+    /// thread starts in this moment has a copy of every open file until
+    /// it runs, so the close of this one alone can come too early.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Locked<'_> {
@@ -412,6 +444,11 @@ impl<S: Store, P: Processes> Places<S, P> {
         })
     }
 
+    /// The store that the places are in.
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
     fn lock(&self) -> Result<Locked<'_>, Failure> {
         let path = &self.files.lock;
         let file = File::options()
@@ -424,7 +461,7 @@ impl<S: Store, P: Processes> Places<S, P> {
             .map_err(|error| Failure::new(format!("cannot lock {}: {error}", path.display())))?;
         let read = read_list(&self.files.list);
         Ok(Locked {
-            _lock: file,
+            lock: file,
             files: &self.files,
             list: read.clone().unwrap_or_default(),
             read,
@@ -433,9 +470,9 @@ impl<S: Store, P: Processes> Places<S, P> {
 
     /// Takes the lock, and says so when that is slow. This harness
     /// holds the lock for seconds, in another process or in the other
-    /// thread of this one, so a long wait has another cause, and a
-    /// person who looks at a silent run needs to know which ones there
-    /// are.
+    /// thread of this one, and no longer than its limits when Tart
+    /// hangs. A person who looks at a silent run needs to know what
+    /// else there is.
     fn take(&self, lock: &File) -> std::io::Result<()> {
         let started = Instant::now();
         while started.elapsed() < LOCK_QUIET {
@@ -447,7 +484,7 @@ impl<S: Store, P: Processes> Places<S, P> {
         }
         if !self.said_lock_is_slow.swap(true, Ordering::Relaxed) {
             println!(
-                "[vm] the lock of Tart's store is taken for more than {}s. A start or a stop of a guest takes seconds. A setup that prepares guests, a guest that does not come up, or the harness of a checkout that is not up to date, which keeps the lock while it waits for a place, takes longer. The wait goes on until the lock is free",
+                "[vm] the lock of Tart's store is taken for more than {}s. A start or a stop of a guest takes seconds. Longer is a call of Tart that hangs, which has a limit, or the harness of a checkout that is not up to date, which keeps the lock while it waits for a place. The wait goes on until the lock is free",
                 LOCK_QUIET.as_secs()
             );
         }
@@ -455,9 +492,10 @@ impl<S: Store, P: Processes> Places<S, P> {
     }
 
     /// Runs `work` while no other process of the tier looks at the
-    /// store, or starts or stops a guest. `work` must not ask this
-    /// type for anything: a second lock by the same process never
-    /// comes.
+    /// store, or starts or stops a guest. Every other process waits
+    /// for it, so `work` does only what has a limit, and it does not
+    /// wait for a guest to come up. It must not ask this type for
+    /// anything: a second lock by the same process never comes.
     pub fn locked<T>(&self, work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
         let _locked = self.lock()?;
         work()
@@ -489,9 +527,6 @@ impl<S: Store, P: Processes> Places<S, P> {
 
     fn ask_at(&self, place: Place, asked: u64) -> Result<Claim<'_, S, P>, Failure> {
         let mut locked = self.lock()?;
-        let vms = self.store.list()?;
-        let alive = self.alive(&locked.list);
-        drop_the_gone(&mut locked.list, &vms, &alive);
         self.entry(&mut locked.list, place, asked);
         locked.save()?;
         Ok(Claim {
@@ -523,18 +558,17 @@ impl<S: Store, P: Processes> Places<S, P> {
         &mut list.entries[index]
     }
 
-    /// One look, under the lock: clones `name` from `source` when
-    /// `place` is free for this process, or says what is in the way.
-    /// The lock comes back with a clone, so that the caller starts the
-    /// guest before another process starts or stops one.
-    fn try_clone(
-        &self,
-        place: Place,
-        asked: u64,
-        source: &str,
-        name: &str,
-    ) -> Result<Result<Locked<'_>, Blocker>, Failure> {
+    /// One look: takes the lock and gives it to the caller when `place`
+    /// is free for this process, or says what is in the way. It looks
+    /// at the store only when the list has nobody before this process.
+    fn look(&self, place: Place, asked: u64) -> Result<Result<Locked<'_>, Blocker>, Failure> {
         let mut locked = self.lock()?;
+        let alive = self.alive(&locked.list);
+        self.entry(&mut locked.list, place, asked);
+        if let Some(blocker) = blocked_in_list(&locked.list, &alive, &self.me, place) {
+            locked.save()?;
+            return Ok(Err(blocker));
+        }
         let vms = match self.store.list() {
             Ok(vms) => vms,
             // With no view of the store nothing is known to be free.
@@ -546,24 +580,38 @@ impl<S: Store, P: Processes> Places<S, P> {
                 }));
             }
         };
-        let alive = self.alive(&locked.list);
         drop_the_gone(&mut locked.list, &vms, &alive);
-        self.entry(&mut locked.list, place, asked);
         let macos = |name: &str| self.store.is_macos(name);
-        if let Some(blocker) = blocker(&locked.list, &vms, &alive, &macos, &self.me, place) {
-            locked.save()?;
-            return Ok(Err(blocker));
-        }
-        self.store.clone_vm(source, name)?;
-        let entry = self.entry(&mut locked.list, place, asked);
-        entry.holds = true;
-        entry.guest = Some(name.to_string());
-        if let Err(failure) = locked.save() {
-            // A clone that the list does not know must not stay.
+        let blocker = blocked_in_store(&locked.list, &vms, &alive, &macos, &self.me, place);
+        locked.save()?;
+        Ok(match blocker {
+            Some(blocker) => Err(blocker),
+            None => Ok(locked),
+        })
+    }
+
+    /// Clones `name` from `source` in `place`, which a look found free.
+    /// The list has the guest before it starts.
+    fn clone_in(
+        &self,
+        locked: &mut Locked<'_>,
+        place: Place,
+        asked: u64,
+        source: &str,
+        name: &str,
+    ) -> Result<(), Failure> {
+        let cloned = self.store.clone_vm(source, name).and_then(|()| {
+            let entry = self.entry(&mut locked.list, place, asked);
+            entry.holds = true;
+            entry.guest = Some(name.to_string());
+            locked.save()
+        });
+        if cloned.is_err() {
+            // A clone that Tart did not finish, or that the list does
+            // not know, must not stay.
             let _ = self.store.delete(name);
-            return Err(failure);
         }
-        Ok(Ok(locked))
+        cloned
     }
 
     fn give_back(&self, place: Place) -> Result<(), Failure> {
@@ -645,9 +693,80 @@ fn checkout_of(list: &List, guest: &str) -> String {
     format!("a checkout with the tag `{tag}`, whose harness does not list its path")
 }
 
-/// What keeps `me` from a guest in `place` now, or `None` when the
-/// place is free for it.
-fn blocker(
+/// How `me` gets past an entry of the list. A run ends on its own, so a
+/// wait behind one needs no limit. That holds only for a process that
+/// is known to run.
+fn ends(entry: &Entry, alive: &Alive, me: &Owner) -> Ends {
+    if entry.owner == *me {
+        Ends::Never
+    } else if alive.surely(&entry.owner) {
+        Ends::Alone
+    } else {
+        Ends::WithHelp
+    }
+}
+
+/// A guest that runs in `place` after the process that started it
+/// ended, or that no list ever had.
+fn left_guest(list: &List, guest: &str, place: Place) -> Blocker {
+    Blocker {
+        text: format!(
+            "the guest `{guest}` of {} runs in the place of the {} guests, and no run owns it. A manual guest or a kept guest stays until `./scripts/vm.sh --guest-stop` in that checkout",
+            checkout_of(list, guest),
+            place.label()
+        ),
+        ends: Ends::WithHelp,
+    }
+}
+
+/// Who is before `me` in `place` by the list alone: a process that
+/// holds the place, or one that asked for it first. `None` says that
+/// `me` is next, and then the store decides.
+fn blocked_in_list(list: &List, alive: &Alive, me: &Owner, place: Place) -> Option<Blocker> {
+    let in_place = || list.entries.iter().filter(|entry| entry.place == place);
+    let others = || in_place().filter(|entry| entry.owner != *me && alive.maybe(&entry.owner));
+    let label = place.label();
+    if let Some(entry) = others().find(|entry| entry.holds) {
+        return Some(Blocker {
+            text: format!(
+                "a run of the checkout `{}` holds the place of the {label} guests",
+                entry.owner.checkout
+            ),
+            ends: ends(entry, alive, me),
+        });
+    }
+
+    let mine = in_place().find(|entry| entry.owner == *me);
+    if mine.is_some_and(|entry| entry.holds) {
+        return None;
+    }
+    let my_turn = mine.map_or((u64::MAX, me.pid, place), Entry::order);
+    let ahead = || others().filter(|entry| entry.order() < my_turn);
+    let first = ahead().min_by_key(|entry| entry.order())?;
+    // Both wait behind a guest that outlived its process. The one that
+    // is next drops the entry of that guest when the guest is gone.
+    if let Some(guest) = in_place()
+        .filter(|entry| !alive.maybe(&entry.owner))
+        .find_map(|entry| entry.guest.as_deref())
+    {
+        return Some(left_guest(list, guest, place));
+    }
+    let more = match ahead().count() - 1 {
+        0 => String::new(),
+        more => format!(", and {more} more"),
+    };
+    Some(Blocker {
+        text: format!(
+            "the checkout `{}` asked for the place of the {label} guests first{more}",
+            first.owner.checkout
+        ),
+        ends: ends(first, alive, me),
+    })
+}
+
+/// What keeps `me`, which is next for `place`, from a guest in it now,
+/// or `None` when the place is free.
+fn blocked_in_store(
     list: &List,
     vms: &[Vm],
     alive: &Alive,
@@ -655,98 +774,27 @@ fn blocker(
     me: &Owner,
     place: Place,
 ) -> Option<Blocker> {
-    let mine = list
-        .entries
-        .iter()
-        .find(|entry| entry.owner == *me && entry.place == place);
-    let holds = mine.is_some_and(|entry| entry.holds);
-    let my_turn = mine.map_or((u64::MAX, me.pid, place), Entry::order);
-    let of_a_run = |entry: &Entry| entry.owner != *me && alive.maybe(&entry.owner);
-    // A run ends on its own, so a wait behind one needs no limit. That
-    // holds only for a process that is known to run.
-    let ends = |entry: &Entry| {
-        if entry.owner == *me {
-            Ends::Never
-        } else if alive.surely(&entry.owner) {
-            Ends::Alone
-        } else {
-            Ends::WithHelp
-        }
-    };
     let owner_of = |guest: &str| {
         list.entries
             .iter()
             .find(|entry| entry.guest.as_deref() == Some(guest))
     };
-    let label = place.label();
-
-    // The store first: a guest that runs in the place holds it.
+    // A guest that runs in the place holds it.
     if let Some(vm) = vms
         .iter()
         .find(|vm| vm.is_ours() && vm.is_running() && Place::of(&vm.name) == Some(place))
     {
-        let owner = owner_of(&vm.name);
-        let in_a_run = owner.is_some_and(of_a_run);
-        let text = if owner.is_some_and(|entry| entry.owner == *me) {
-            format!(
-                "the guest `{}` of this run still runs in the place of the {label} guests",
-                vm.name
-            )
-        } else if in_a_run {
-            format!(
-                "the guest `{}` runs in the place of the {label} guests, in a run of {}",
-                vm.name,
-                checkout_of(list, &vm.name)
-            )
-        } else {
-            format!(
-                "the guest `{}` of {} runs in the place of the {label} guests, and no run owns it. A manual guest or a kept guest stays until `./scripts/vm.sh --guest-stop` in that checkout",
-                vm.name,
-                checkout_of(list, &vm.name)
-            )
-        };
-        return Some(Blocker {
-            text,
-            ends: owner.map_or(Ends::WithHelp, ends),
-        });
-    }
-
-    if let Some(entry) = list
-        .entries
-        .iter()
-        .find(|entry| entry.place == place && entry.holds && of_a_run(entry))
-    {
+        if owner_of(&vm.name).is_none_or(|entry| entry.owner != *me) {
+            return Some(left_guest(list, &vm.name, place));
+        }
         return Some(Blocker {
             text: format!(
-                "a run of the checkout `{}` holds the place of the {label} guests between two of its guests",
-                entry.owner.checkout
+                "the guest `{}` of this run still runs in the place of the {} guests",
+                vm.name,
+                place.label()
             ),
-            ends: ends(entry),
+            ends: Ends::Never,
         });
-    }
-
-    if !holds {
-        let mut ahead: Vec<&Entry> = list
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.place == place && !entry.holds && of_a_run(entry) && entry.order() < my_turn
-            })
-            .collect();
-        ahead.sort_by_key(|entry| entry.order());
-        if let Some(first) = ahead.first() {
-            let more = match ahead.len() - 1 {
-                0 => String::new(),
-                more => format!(", and {more} more"),
-            };
-            return Some(Blocker {
-                text: format!(
-                    "the checkout `{}` asked for the place of the {label} guests first{more}",
-                    first.owner.checkout
-                ),
-                ends: ends(first),
-            });
-        }
     }
 
     // Apple's limit counts every macOS guest, also one that is not of
@@ -756,6 +804,12 @@ fn blocker(
         .iter()
         .filter(|vm| vm.is_running() && (vm.is_ours() || macos(&vm.name)))
         .collect();
+    let mine = list
+        .entries
+        .iter()
+        .find(|entry| entry.owner == *me && entry.place == place);
+    let holds = mine.is_some_and(|entry| entry.holds);
+    let my_turn = mine.map_or((u64::MAX, me.pid, place), Entry::order);
     let other = place.other();
     let other_runs = running
         .iter()
@@ -805,7 +859,7 @@ fn blocker(
         // One guest that no run owns gives the whole wait its limit.
         ends: if running
             .iter()
-            .all(|vm| owner_of(&vm.name).is_some_and(|entry| ends(entry) == Ends::Alone))
+            .all(|vm| owner_of(&vm.name).is_some_and(|entry| ends(entry, alive, me) == Ends::Alone))
         {
             Ends::Alone
         } else {
@@ -886,31 +940,24 @@ impl<S: Store, P: Processes> Claim<'_, S, P> {
         self.place
     }
 
-    /// Clones `name` from `source` in the place of the claim and runs
-    /// `start`, which starts the clone, after waiting until the place
-    /// is free and it is the turn of this process.
+    pub fn places(&self) -> &Places<S, P> {
+        self.places
+    }
+
+    /// Waits until the place is free and it is the turn of this
+    /// process, and takes the lock then. `name` is the guest that the
+    /// place is for.
     ///
     /// The wait takes no lock. Behind a run of another process it has
     /// no limit; behind a guest that no run owns it ends as a failure
     /// that names the guest and its checkout. A guest of this process
     /// that still runs in the place fails the call at once.
-    ///
-    /// The clone and `start` run under the lock, so one guest of the
-    /// tier starts at a time. `start` deletes the clone when it fails.
-    pub fn start<T>(
-        &self,
-        source: &str,
-        name: &str,
-        start: impl FnOnce() -> Result<T, Failure>,
-    ) -> Result<T, Failure> {
+    fn wait_for_place(&self, name: &str) -> Result<Locked<'_>, Failure> {
         let mut patience = Patience::new(self.places.wait);
         let mut said: Option<String> = None;
         loop {
-            let blocker = match self
-                .places
-                .try_clone(self.place, self.asked, source, name)?
-            {
-                Ok(_lock) => return start(),
+            let blocker = match self.places.look(self.place, self.asked)? {
+                Ok(locked) => return Ok(locked),
                 Err(blocker) => blocker,
             };
             if blocker.ends == Ends::Never {
@@ -935,8 +982,48 @@ impl<S: Store, P: Processes> Claim<'_, S, P> {
                 println!("[vm] `{name}` waits: {}. {limit}", blocker.text);
                 said = Some(blocker.text);
             }
-            thread::sleep(LOOK_INTERVAL);
+            thread::sleep(if blocker.ends == Ends::Alone {
+                LIST_INTERVAL
+            } else {
+                STORE_INTERVAL.min(self.places.wait)
+            });
         }
+    }
+
+    /// Whether a look finds the place free for this process.
+    #[cfg(all(test, unix))]
+    pub(crate) fn is_free(&self) -> Result<bool, Failure> {
+        Ok(self.places.look(self.place, self.asked)?.is_ok())
+    }
+
+    /// Takes the place for the guest `name`, after a wait for it, and
+    /// starts nothing. The claim then has the place until it is
+    /// dropped.
+    pub fn hold(&self, name: &str) -> Result<(), Failure> {
+        let mut locked = self.wait_for_place(name)?;
+        self.places
+            .entry(&mut locked.list, self.place, self.asked)
+            .holds = true;
+        locked.save()
+    }
+
+    /// Clones `name` from `source` in the place of the claim, after a
+    /// wait for the place, and runs `start`, which starts the clone.
+    ///
+    /// The clone and `start` run under the lock, so one guest of the
+    /// tier starts at a time. `start` deletes the clone when it fails,
+    /// and it returns when the moment of the start is over: the caller
+    /// waits for the guest to come up after this call, with no lock.
+    pub fn start<T>(
+        &self,
+        source: &str,
+        name: &str,
+        start: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let mut locked = self.wait_for_place(name)?;
+        self.places
+            .clone_in(&mut locked, self.place, self.asked, source, name)?;
+        start()
     }
 
     /// Ends the claim and leaves its entry in the list, for a guest
@@ -961,7 +1048,7 @@ impl<S: Store, P: Processes> Drop for Claim<'_, S, P> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -972,6 +1059,8 @@ mod tests {
         linux: RefCell<Vec<String>>,
         /// Whether `tart list` fails now.
         blind: RefCell<bool>,
+        /// How often someone looked at the store.
+        looks: Cell<usize>,
     }
 
     impl Store0 {
@@ -999,6 +1088,7 @@ mod tests {
 
     impl Store for Store0 {
         fn list(&self) -> Result<Vec<Vm>, Failure> {
+            self.looks.set(self.looks.get() + 1);
             if *self.blind.borrow() {
                 return Err(Failure::new("tart could not list its VMs"));
             }
@@ -1104,12 +1194,14 @@ mod tests {
 
     /// One look of a process, which gives the lock back at once.
     fn look(claim: &Claim<'_, &Store0, &Running>, name: &str) -> Look {
-        match claim
-            .places
-            .try_clone(claim.place, claim.asked, SOURCE, name)
-            .expect("a look")
-        {
-            Ok(_lock) => Look::Cloned,
+        match claim.places.look(claim.place, claim.asked).expect("a look") {
+            Ok(mut locked) => {
+                claim
+                    .places
+                    .clone_in(&mut locked, claim.place, claim.asked, SOURCE, name)
+                    .expect("the clone");
+                Look::Cloned
+            }
             Err(blocker) => Look::Wait(blocker),
         }
     }
@@ -1170,12 +1262,7 @@ mod tests {
         let third = c.ask_at(Place::Fresh, 30).expect("c asks");
         let fourth = d.ask_at(Place::Fresh, 40).expect("d asks");
         let waiting = look(&fourth, "vapor-vm-dddddddd-manual2-1-4");
-        assert!(
-            waits(&waiting)
-                .text
-                .contains("vapor-vm-bbbbbbbb-run-1-2-v01")
-        );
-        assert!(waits(&waiting).text.contains("/work/b"));
+        assert!(waits(&waiting).text.contains("`/work/b` holds"));
 
         // b ends. d looks first, and the place still goes to c.
         mac.store
@@ -1196,6 +1283,53 @@ mod tests {
                 "vapor-vm-cccccccc-run-1-3-v01"
             ]
         );
+    }
+
+    #[test]
+    fn only_the_process_that_is_next_looks_at_the_store() {
+        let mac = Mac::new();
+        let (a, b, c) = (
+            mac.process(1, "/work/a"),
+            mac.process(2, "/work/b"),
+            mac.process(3, "/work/c"),
+        );
+        let held = a.ask_at(Place::Fresh, 10).expect("a asks");
+        let next = b.ask_at(Place::Fresh, 20).expect("b asks");
+        let last = c.ask_at(Place::Fresh, 30).expect("c asks");
+        let (of_b, of_c) = (
+            "vapor-vm-bbbbbbbb-run-1-2-v01",
+            "vapor-vm-cccccccc-run-1-3-v01",
+        );
+        assert_eq!(look(&held, "vapor-vm-aaaaaaaa-manual2-1-1"), Look::Cloned);
+        mac.store.set("vapor-vm-aaaaaaaa-manual2-1-1", "running");
+
+        // Behind a process that runs, the list is enough for both.
+        let before = mac.store.looks.get();
+        assert_eq!(waits(&look(&next, of_b)).ends, Ends::Alone);
+        assert_eq!(waits(&look(&last, of_c)).ends, Ends::Alone);
+        assert_eq!(mac.store.looks.get(), before);
+
+        // The process ends and its guest stays. The wait has its limit
+        // for both, and one of them looks at the store for the end of
+        // the guest.
+        held.leave_guest();
+        mac.ends(1);
+        for (claim, name, looks) in [(&last, of_c, before), (&next, of_b, before + 1)] {
+            let waiting = look(claim, name);
+            assert_eq!(waits(&waiting).ends, Ends::WithHelp);
+            assert!(
+                waits(&waiting)
+                    .text
+                    .contains("vapor-vm-aaaaaaaa-manual2-1-1")
+            );
+            assert_eq!(mac.store.looks.get(), looks);
+        }
+        mac.store
+            .delete("vapor-vm-aaaaaaaa-manual2-1-1")
+            .expect("deleted");
+        assert_eq!(look(&next, of_b), Look::Cloned);
+        let waiting = look(&last, of_c);
+        assert!(waits(&waiting).text.contains("`/work/b` holds"));
     }
 
     #[test]
@@ -1372,6 +1506,23 @@ mod tests {
             b"",
             "the lock file stays empty"
         );
+    }
+
+    #[test]
+    fn the_lock_is_free_at_once_also_when_a_copy_of_its_file_is_open() {
+        let mac = Mac::new();
+        let run = mac.process(1, "/work/a");
+        let locked = run.lock().expect("takes the lock");
+        // As a program has it that another thread starts now.
+        let copy = locked.lock.try_clone().expect("the file has a copy");
+        drop(locked);
+        File::options()
+            .write(true)
+            .open(mac.files().lock)
+            .expect("the lock file exists")
+            .try_lock()
+            .expect("the lock is free");
+        drop(copy);
     }
 
     #[test]
@@ -1693,12 +1844,7 @@ mod tests {
         .expect("the process is listed");
         let claim = blind.ask_at(Place::Shared, 20).expect("asks");
         let blocker = blind
-            .try_clone(
-                claim.place,
-                claim.asked,
-                SOURCE,
-                "vapor-vm-bbbbbbbb-run-1-7-shared",
-            )
+            .look(claim.place, claim.asked)
             .expect("a look")
             .err()
             .expect("a wait");
