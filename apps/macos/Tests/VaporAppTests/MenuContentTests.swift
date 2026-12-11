@@ -226,29 +226,33 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
   // The action of the state leads to the profile that the state is of,
   // and to the place that answers it.
   let sidebar = AccessibilityID.Sidebar.self
-  app.viewModel.panes = [sidebar.dashboard, sidebar.decisions, sidebar.diagnostics]
+  app.viewModel.panes = [sidebar.overview, sidebar.decisions, sidebar.diagnostics]
   app.viewModel.selectedPane = sidebar.diagnostics
   app.viewModel.apply(
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
       status: .sample(profiles: [.sample(id: "home"), .sample(id: "work", decisions: 1)]),
+      profiles: [
+        SyncProfile(id: "home", name: "Home", providerKind: "gdrive"),
+        SyncProfile(id: "work", name: "Work", providerKind: "gdrive"),
+      ],
       questions: nil))
   app.viewModel.choose(.stateAction)
   #expect(opened == ["window"])
-  #expect(app.viewModel.selectedProfileID == "work")
+  #expect(app.viewModel.selectedProfile?.id == "work")
   #expect(app.viewModel.selectedPane == sidebar.decisions)
   // In a build with no such pane, the state says what the question is.
-  app.viewModel.panes = [sidebar.dashboard, sidebar.diagnostics]
+  app.viewModel.panes = [sidebar.overview, sidebar.diagnostics]
   app.viewModel.selectedPane = sidebar.diagnostics
   app.viewModel.choose(.stateAction)
-  #expect(app.viewModel.selectedPane == sidebar.dashboard)
+  #expect(app.viewModel.selectedPane == sidebar.overview)
   app.viewModel.selectedPane = sidebar.diagnostics
   // The state itself leads to where the window explains it.
   app.viewModel.openMainWindow(onProfile: "home")
   app.viewModel.choose(.status)
   #expect(opened == ["window", "window", "window", "window"])
-  #expect(app.viewModel.selectedProfileID == "work")
-  #expect(app.viewModel.selectedPane == sidebar.dashboard)
+  #expect(app.viewModel.selectedProfile?.id == "work")
+  #expect(app.viewModel.selectedPane == sidebar.overview)
 
   app.viewModel.apply(
     DaemonReading(
@@ -258,7 +262,7 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
         signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])))
   app.viewModel.selectedPane = sidebar.diagnostics
   app.viewModel.choose(.stateAction)
-  #expect(app.viewModel.selectedPane == sidebar.dashboard, "the Sign In button is there")
+  #expect(app.viewModel.selectedPane == sidebar.overview, "the Sign In button is there")
 
   // A state that every profile shares is about none of them.
   app.viewModel.apply(
@@ -267,7 +271,7 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
       status: .sample(profiles: [.sample(id: "home"), .sample(id: "work")])))
   app.viewModel.openMainWindow(onProfile: "work")
   app.viewModel.choose(.status)
-  #expect(app.viewModel.selectedProfileID == "work")
+  #expect(app.viewModel.selectedProfile?.id == "work")
 
   app.viewModel.apply(
     DaemonReading(

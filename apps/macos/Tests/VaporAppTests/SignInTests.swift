@@ -96,6 +96,8 @@ func aSignInThatIsStoredBringsTheAppBackAndReadsTheDaemon() async throws {
   let app = try await appThatAsks(for: [home])
   var windowsShown = 0
   app.viewModel.presentMainWindow = { windowsShown += 1 }
+  app.viewModel.panes = [AccessibilityID.Sidebar.overview, AccessibilityID.Sidebar.diagnostics]
+  app.viewModel.selectedPane = AccessibilityID.Sidebar.diagnostics
   app.viewModel.signIn(profile: "home")
   app.controller.waitForSignIn()
   #expect(windowsShown == 0)
@@ -105,6 +107,9 @@ func aSignInThatIsStoredBringsTheAppBackAndReadsTheDaemon() async throws {
   await app.settle()
 
   #expect(windowsShown == 1)
+  #expect(
+    app.viewModel.selectedPane == AccessibilityID.Sidebar.overview,
+    "the window says there that the sign-in is stored")
   #expect(app.controller.operations == ["sign-in(home)", "service-status", "status"])
   #expect(app.viewModel.state.signInRequired.isEmpty)
   #expect(app.viewModel.state.signIns.isEmpty)

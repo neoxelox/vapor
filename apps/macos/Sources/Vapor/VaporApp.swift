@@ -18,6 +18,7 @@ struct VaporApp: App {
     _viewModel = StateObject(wrappedValue: viewModel)
     logger.info("Vapor app launched")
     appDelegate.viewModel = viewModel
+    viewModel.panes = SidebarItem.all.map(\.id)
     viewModel.configureAppRuntimeControllerIfNeeded(MacAppRuntimeController())
     viewModel.prepareMenubarOnlyStartupSurface()
     viewModel.bootstrapDaemonLifecycleIfNeeded()
@@ -47,6 +48,8 @@ struct VaporApp: App {
     // window presentation, so this is the declarative fix.
     .defaultLaunchBehavior(.suppressed)
     .restorationBehavior(.disabled)
+    // Tall enough for the Overview of two profiles.
+    .defaultSize(width: 900, height: 640)
 
     Settings {
       SettingsView(viewModel: viewModel)

@@ -192,13 +192,21 @@ func theReasonOfTheInstallIsTheOneOfItsWorstProfile() {
 
 @Test
 func anInstallWithNoProfileToSyncSaysWhy() {
-  func empty(_ runState: String, _ reason: String, isOff: Bool = false) -> State {
-    install(.sample(runState: runState, runReason: reason, profiles: []), everyProfileIsOff: isOff)
+  func empty(_ runState: String, _ reason: String, enabled: Bool...) -> State {
+    install(
+      .sample(runState: runState, runReason: reason, profiles: []),
+      profiles: enabled.map {
+        SyncProfile(id: "home", name: "Home", providerKind: "gdrive", isEnabled: $0)
+      })
   }
   #expect(empty("unconfigured", "no sync profile yet") == .init(.notSetUp, "no sync profile yet"))
   #expect(
-    empty("unconfigured", "every profile is disabled (home)", isOff: true)
+    empty("unconfigured", "every profile is disabled (home)", enabled: false)
       == .init(.turnedOff, "every profile is disabled (home)"))
+  #expect(
+    empty("unconfigured", "every profile is disabled (home)", enabled: false, true)
+      == .init(.checking, nil),
+    "the daemon has not taken the profile that was just switched on")
   #expect(
     empty("error", "vapor.json: expected a value") == .init(.error, "vapor.json: expected a value"))
   #expect(
@@ -268,12 +276,12 @@ private func install(_ reading: DaemonReading) -> State {
 }
 
 private func install(
-  _ status: DaemonStatusSnapshot, questions: [OpenQuestion] = [], everyProfileIsOff: Bool = false
+  _ status: DaemonStatusSnapshot, questions: [OpenQuestion] = [], profiles: [SyncProfile] = []
 ) -> State {
   install(
     DaemonReading(
       service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: status,
-      questions: OpenQuestionList(questions: questions), everyProfileIsOff: everyProfileIsOff))
+      profiles: profiles, questions: OpenQuestionList(questions: questions)))
 }
 
 private func reading(

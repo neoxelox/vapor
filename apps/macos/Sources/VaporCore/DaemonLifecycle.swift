@@ -255,7 +255,8 @@ public protocol LaunchAgentControlling {
   /// the daemon is not running.
   func daemonStatus() throws -> DaemonStatusSnapshot
   /// The profiles that `vapor.json` names, also the disabled ones and
-  /// also with no daemon (`vapor profiles list --json`).
+  /// also with no daemon (`vapor profiles list --json`). Throws when
+  /// the file cannot be read.
   func profiles() throws -> [SyncProfile]
   /// The user's on-demand sync (`vapor reconcile --json`): a scan of
   /// both roots that does not wait for an idle moment, plus a short

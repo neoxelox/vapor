@@ -1,7 +1,7 @@
 //! What a scenario sees and does on the screen of a guest, through the
 //! driver. A control is named by a selector, `<attribute>=<text>`; a
 //! scenario uses the accessibility identifiers of the app
-//! (`id=dashboard.sync-now`) so that a change of copy or of language
+//! (`id=overview.sync-now`) so that a change of copy or of language
 //! does not break it.
 
 use std::time::Duration;
@@ -348,8 +348,8 @@ mod tests {
     fn a_node_reads_what_the_user_reads() {
         let nodes: Vec<Node> = serde_json::from_str(
             r#"[
-              {"depth":2,"role":"AXStaticText","id":"dashboard.status","value":"Idle · filesystem","frame":[509,368,91,19]},
-              {"depth":2,"role":"AXCheckBox","id":"dashboard.autolaunch","desc":"Start Vapor at login","value":"1","enabled":true},
+              {"depth":2,"role":"AXStaticText","id":"overview.status","value":"Idle · filesystem","frame":[509,368,91,19]},
+              {"depth":2,"role":"AXCheckBox","id":"overview.autolaunch","desc":"Start Vapor at login","value":"1","enabled":true},
               {"depth":3,"role":"AXMenuItem","title":"Sync now","enabled":false,"frame":[0,900,0,0]}
             ]"#,
         )

@@ -29,7 +29,7 @@ public enum VaporCLIServiceError: Error, Equatable {
   case cliExecutableMissing(path: String)
   case commandFailed(arguments: [String], exitCode: Int32, standardError: String)
   case malformedResponse(arguments: [String], detail: String)
-  /// The daemon got the request and said no, with its reason.
+  /// The command ran and said no, with its reason.
   case refused(arguments: [String], reason: String)
   case timedOut(arguments: [String], seconds: Int)
 }
@@ -255,6 +255,12 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let arguments = ["profiles", "list", "--json"]
     let data = try runExpectingSuccess(arguments: arguments)
     let response: ProfilesListResponse = try decode(data: data, arguments: arguments)
+    // No profile and a reason for it is a file that names none because
+    // it cannot be read, which is not an install with no profile.
+    guard !response.profiles.isEmpty || response.problems.isEmpty else {
+      throw VaporCLIServiceError.refused(
+        arguments: arguments, reason: response.problems.joined(separator: "; "))
+    }
     return response.profiles.map {
       SyncProfile(
         id: $0.id, name: $0.name, providerKind: $0.provider, localRoot: $0.localRoot,
@@ -513,6 +519,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
 
     let profiles: [Profile]
+    let problems: [String]
   }
 
   private func actionCommand(_ action: String) throws -> DaemonLifecycleActionResult {

@@ -426,7 +426,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V23 `state-paused` | shared | After `vapor pause` the app shows Paused. |
 | V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows Needs you with the question, and the action of the menu opens the window at it. |
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
-| V42 `state-checking` | shared | Until the daemon answers, an app that starts says Checking in the menu and on the Dashboard, with no provider. With a daemon that is up it shows the daemon's state right after its start. |
+| V42 `state-checking` | shared | Until the daemon answers, an app that starts says Checking in the menu and on the Overview, with no provider. With a daemon that is up it shows the daemon's state right after its start. |
 | V43 `state-after-an-action` | shared | A click that switches the background service off and one that switches it on each show the new state of the daemon at once, both inside the time between two reads of the timer. |
 | V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause. The app shows Needs you, also after Quit Vapor and a new start, says why nothing starts, and offers no restart. Acknowledge and resume ends the pause and starts the daemon. |
 | V47 `menu-folder-not-found` | shared | A local folder that is gone shows in the menu as Sync folder not found, with the start of the daemon's question, and Show the question opens the window, which has the whole question. |
@@ -441,11 +441,17 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V56 `menu-two-profiles` | shared | With two profiles in different states the menu names the one that is worse off, and a click on the state opens the window at it. With both in one state the menu names none. |
 | V57 `menu-failed-click` | shared | A click on Pause sync that the daemon does not answer shows why under that item, in a row that has room for it, and the item stays on for another try. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
-| V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Dashboard names its folder and says why. |
-| V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Dashboard says so while it waits, and the file syncs once its writes stop. |
+| V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Overview names its folder and says why. |
+| V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Overview says so while it waits, and the file syncs once its writes stop. |
+| V59 `profile-switcher` | shared | With two profiles the switcher at the top of the sidebar lists both, and a click on the other one makes the app select it and the window name it. |
+| V60 `overview-profiles` | shared | The Overview shows every profile with its provider, its two folders, and its state, whatever profile is selected. A disabled one says so and has no pause. |
+| V61 `last-selected-profile` | shared | The window opens on the profile that the user selected last, also after a new start of the app, which keeps the selection in a file that only the user can read. |
+| V62 `profile-that-needs-you` | shared | The window opens on the profile that needs the user and not on the last selected one, and the switcher marks it with its state, which goes from the open menu too when the profile needs nobody any more. |
+| V63 `pause-one-profile` | shared | The pause of a profile on the Overview holds that profile alone, and its Resume starts it again. |
+| V64 `no-profile` | shared | With no profile the switcher is there and says so, and the Overview says so too. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
-| V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Dashboard says why under it. |
+| V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Overview says why under it. |
 | V45 `first-start-writes-no-default` | fresh | After the first start `vapor.json` holds the start-at-login choice and the identity of the device and no other setting, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
 | V32 `a-sandbox-never-changes-the-real-service` | fresh | No `vapor service` or `vapor config set autoLaunch` run with another `VAPOR_DIR` or another `HOME` removes, replaces, or stops the service of the real install. |
 | V39 `no-keychain-sign-in` | shared | With no login keychain in its home directory, a write of the secret store ends at once with the reason, `vapor auth login` gives the reason before it reads a token or opens the browser, `vapor auth status` says signed-out, and no keychain dialog opens. |

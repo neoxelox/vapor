@@ -1,0 +1,60 @@
+import Foundation
+import Testing
+
+@testable import VaporCore
+
+private final class MemoryFixture {
+  let directoryURL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-app-memory-\(UUID().uuidString)", isDirectory: true)
+  var store: AppMemoryStore { AppMemoryStore(vaporDirectoryURL: directoryURL) }
+  var fileURL: URL { VaporPaths.appMemoryFileURL(vaporDirectoryURL: directoryURL) }
+  var stateURL: URL { VaporPaths.stateDirectoryURL(vaporDirectoryURL: directoryURL) }
+
+  init(withStateDirectory: Bool = true) throws {
+    if withStateDirectory {
+      try FileManager.default.createDirectory(at: stateURL, withIntermediateDirectories: true)
+    }
+  }
+
+  deinit {
+    try? FileManager.default.removeItem(at: directoryURL)
+  }
+}
+
+@Test
+func theSelectedProfileOutlivesTheAppInAFileForTheUserAlone() throws {
+  let fixture = try MemoryFixture()
+  #expect(fixture.store.load() == AppMemory(), "an app that starts for the first time")
+
+  fixture.store.save(AppMemory(selectedProfile: "home"))
+  fixture.store.save(AppMemory(selectedProfile: "work"))
+
+  #expect(fixture.store.load() == AppMemory(selectedProfile: "work"))
+  let attributes = try FileManager.default.attributesOfItem(atPath: fixture.fileURL.path)
+  #expect(attributes[.posixPermissions] as? Int == 0o600)
+  #expect(
+    try FileManager.default.contentsOfDirectory(atPath: fixture.stateURL.path) == ["app.json"],
+    "a write leaves no other file")
+}
+
+@Test
+func aDamagedFileIsAnAppThatRemembersNothing() throws {
+  let fixture = try MemoryFixture()
+  for damaged in ["", "{", "[]", #"{"selectedProfile":7}"#] {
+    try Data(damaged.utf8).write(to: fixture.fileURL)
+    #expect(fixture.store.load() == AppMemory(), "\(damaged)")
+  }
+
+  fixture.store.save(AppMemory(selectedProfile: "work"))
+  #expect(fixture.store.load() == AppMemory(selectedProfile: "work"))
+}
+
+@Test
+func theAppMakesNoDirectoryForItsMemory() throws {
+  let fixture = try MemoryFixture(withStateDirectory: false)
+
+  fixture.store.save(AppMemory(selectedProfile: "work"))
+
+  #expect(!FileManager.default.fileExists(atPath: fixture.directoryURL.path))
+  #expect(fixture.store.load() == AppMemory())
+}

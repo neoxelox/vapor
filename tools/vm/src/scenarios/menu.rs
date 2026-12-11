@@ -11,12 +11,12 @@ use vapor_shared::constants::service::DAEMON_LABEL;
 
 use super::keychain::{add_drive_profile, restore_keychain};
 use super::states::wait_run_state;
+use super::window::wait_switcher;
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, DASHBOARD_STATUS, DASHBOARD_SYNC_DETAIL, DIAGNOSTICS_RESTART, GuestKind,
-    LOCAL_ROOT, MAIN_WINDOW, MENU_BAR_ITEM, MENU_PAUSE, MENU_RESUME, MENU_SETTINGS,
-    MENU_START_AT_LOGIN, MENU_STATE_ACTION, MENU_STATUS, MENU_SYNC_NOW, NOTICE_DECISIONS,
-    NOTICE_SIGN_IN_BUTTON, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS,
-    STATUS_TIMEOUT, Scenario, Start,
+    CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_BAR_ITEM,
+    MENU_PAUSE, MENU_RESUME, MENU_SETTINGS, MENU_START_AT_LOGIN, MENU_STATE_ACTION, MENU_STATUS,
+    MENU_SYNC_NOW, NOTICE_DECISIONS, NOTICE_SIGN_IN_BUTTON, OVERVIEW_STATUS, OVERVIEW_SYNC_DETAIL,
+    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
@@ -91,7 +91,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V56",
             name: "menu-two-profiles",
-            proves: "with two profiles in different states the menu names the profile that is worse off, and a click on it opens the window at that state. With both in the same state it names none",
+            proves: "with two profiles in different states the menu names the profile that is worse off, and a click on it opens the window at that state and on that profile. With both in the same state it names none",
             guest: GuestKind::Shared(Start::Profile),
             run: two_profiles,
         },
@@ -245,7 +245,7 @@ fn folder_not_found(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.click_menu_item(MENU_STATE_ACTION)?;
     ctx.app().wait_for(NOTICE_DECISIONS, Some(MAIN_WINDOW))?;
     ctx.app().wait(
-        DASHBOARD_SYNC_DETAIL,
+        OVERVIEW_SYNC_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
         "the window to show the whole question",
@@ -561,12 +561,13 @@ fn two_profiles(ctx: &mut Ctx) -> Result<(), Failure> {
     // A click on the state opens the window that explains it.
     ctx.click_menu_item(MENU_STATUS)?;
     ctx.app().wait(
-        DASHBOARD_STATUS,
+        OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
         &format!("the window to open and to say \"{label}\""),
         |node| node.is_on_screen() && node.text() == label,
     )?;
+    wait_switcher(ctx, "Work")?;
     ctx.shot("the-state-in-the-window")?;
 
     ctx.vapor_ok("pause")?;

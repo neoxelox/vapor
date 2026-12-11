@@ -58,7 +58,10 @@
 - Closing the main window does not stop `vapord` and does not remove
   menubar status/control.
 - Reopening from menubar focuses the existing main window when present, or
-  restores it when closed.
+  restores it when closed. Everything that leads to the window goes
+  through `AppShellViewModel.openMainWindow(onProfile:pane:)`. The window
+  stays on its pane when the caller names none, also after a close. A
+  pane that the build does not have gives the Overview.
 - A browser sign-in that the user started from the app and that ends well
   does the same, so the app is in front of the browser again.
 - A start of Vapor while it runs (Finder, Spotlight) opens the main
@@ -90,13 +93,45 @@
   [--json]`. See `docs/operations/macos/launchagent-policy.md` for the
   full backoff schedule, plist policy, and validation scenarios.
 
+## The profile that the window shows
+
+One profile of the install is selected,
+`AppShellViewModel.selectedProfile`, and a pane about a single profile
+shows that one. The user selects it in the switcher at the top of the
+sidebar. The Overview shows every profile, whatever is selected, and
+Diagnostics is about the whole install.
+
+A window that opens picks the profile in this order
+(`ProfileSelection`):
+
+1. The profile that the caller names, such as the menu with the action
+   of the state that it shows.
+2. The profile in the worst state that needs the user.
+3. The profile that the user selected last, also among several that are
+   in an equal state.
+4. The first enabled profile of `vapor.json`.
+
+A daemon that is still between two states, as after its start, can come
+to a profile that needs the user a moment later. So a window that opened
+by this rule follows it until the daemon is ready, for 23 seconds at
+most, or until the user selects a profile. From then on the window stays
+on its profile, also when another one starts to need the user. The
+switcher marks that one with its state.
+
+The app keeps the last selection of the user between two starts in
+`<vapor_dir>/state/app.json`, which no other part of Vapor reads. It
+writes the file when the selection changes, through a temporary file
+with the mode `0600` and a rename, and it makes no directory for it. A
+file that is missing, damaged, or about a profile that is gone means
+that there is no last selection.
+
 ## When the app reads the daemon
 
 One read is `vapor service status --json` and, when the daemon runs,
 `vapor status --json`. `DaemonHealthMonitor` owns the moments:
 
 - **At the start of the app**, once its launchd job is registered.
-  Until the first answer the menu and the Dashboard show `Checking`,
+  Until the first answer the menu and the Overview show `Checking`,
   with no provider, because nothing is known yet.
 - **After each action** that the app starts: Sync now, Pause sync,
   Resume sync, Start sync, Restart sync, Sign In, the start-at-login
@@ -108,12 +143,20 @@ One read is `vapor service status --json` and, when the daemon runs,
   that came from elsewhere: a terminal, an edit of `vapor.json`, the
   supervisor.
 
-The status counts the open questions and does not hold them, and it
-has no row for a profile that is switched off. So a read also asks for
-`vapor decisions list --json` when the counts of the questions changed,
-and for `vapor profiles list --json` while the daemon runs no profile.
-Both are asked again when the menu or the window opens. The timer finds
-no change on a quiet device, and its read stays at two processes.
+The status counts the open questions and does not hold them. So a read
+also asks for `vapor decisions list --json` when the counts changed, and
+when the menu or the window opens.
+
+The status has no row for a disabled profile, and no row at all while
+the daemon is stopped. So a read also has the list of the profiles
+(`vapor profiles list --json`), which depends on `vapor.json` alone:
+the command runs again only when that file is another one or changed
+(`SyncProfileReader`). A read at rest looks at the file and starts no
+process for the list. A command that failed for a reason outside the
+file, such as its time limit, runs again at the next read.
+
+The timer finds no change on a quiet device, and its read stays at two
+processes.
 
 The first read after an action can come too early: a daemon that just
 started does not answer yet. The monitor then reads again after 1, 2,

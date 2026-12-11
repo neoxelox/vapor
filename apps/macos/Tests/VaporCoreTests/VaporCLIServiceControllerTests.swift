@@ -146,7 +146,8 @@ func profilesDecodeInTheirOrderWithTheOnesThatDoNotRun() throws {
            "cloudRoot": "Work", "syncMode": "two-way", "enabled": true},
           {"id": "photos", "name": "Photos", "provider": "filesystem", "syncMode": "pull-only",
            "enabled": false, "problem": "its local folder is not set"}
-        ]
+        ],
+        "problems": ["two profiles have the id `work`; the second one is skipped"]
       }
       """
   )
@@ -161,8 +162,18 @@ func profilesDecodeInTheirOrderWithTheOnesThatDoNotRun() throws {
     ])
   #expect(runner.invocations == [["profiles", "list", "--json"]])
 
-  runner.standardOutput = #"{"profiles":[]}"#
+  runner.standardOutput = #"{"profiles":[],"problems":[]}"#
   #expect(try controller.profiles().isEmpty)
+
+  // A file that cannot be read names no profile, and the install can
+  // have some all the same.
+  runner.standardOutput = #"{"profiles":[],"problems":["vapor.json cannot be read"]}"#
+  #expect(
+    throws: VaporCLIServiceError.refused(
+      arguments: ["profiles", "list", "--json"], reason: "vapor.json cannot be read")
+  ) {
+    try controller.profiles()
+  }
 }
 
 @Test

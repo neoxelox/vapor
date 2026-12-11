@@ -2,7 +2,7 @@ import Foundation
 
 public enum VaporPaths {
   private static let privateDirectoryPermissions = 0o700
-  private static let privateFilePermissions = 0o600
+  static let privateFilePermissions = 0o600
 
   public static let directoryEnvironmentKey = VaporConstants.Environment.vaporDirectory
   public static let environmentKey = VaporConstants.Environment.vaporEnvironment
@@ -70,6 +70,11 @@ public enum VaporPaths {
 
   public static func configurationFileURL(vaporDirectoryURL: URL) -> URL {
     vaporDirectoryURL.appendingPathComponent(configurationFileName, isDirectory: false)
+  }
+
+  public static func appMemoryFileURL(vaporDirectoryURL: URL) -> URL {
+    stateDirectoryURL(vaporDirectoryURL: vaporDirectoryURL)
+      .appendingPathComponent(VaporConstants.Runtime.appMemoryFileName, isDirectory: false)
   }
 
   public static func sqliteDatabaseURL(vaporDirectoryURL: URL) -> URL {

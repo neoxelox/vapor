@@ -37,6 +37,11 @@ final class AppFixture {
     VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL)
   }
 
+  /// What another program, such as the CLI, writes to `vapor.json`.
+  func writeConfiguration(_ text: String) throws {
+    try Data(text.utf8).write(to: configurationURL, options: .atomic)
+  }
+
   /// The keys that `vapor.json` holds.
   func writtenKeys() throws -> [String] {
     let written = try JSONSerialization.jsonObject(with: Data(contentsOf: configurationURL))
@@ -65,11 +70,13 @@ final class AppFixture {
   func holdFollowUps() -> FollowUps {
     let followUps = FollowUps()
     let viewModel = viewModel
+    let controller = controller
     viewModel.healthMonitor = DaemonHealthMonitor(
       manager: viewModel.daemonLifecycleManager,
       queue: followUps.queue,
       clock: { 0 },
       schedule: { _, read in followUps.hold(read) },
+      readProfiles: { try? controller.profiles() },
       onReading: { [weak viewModel] reading, request in
         DispatchQueue.main.async { viewModel?.take(reading, request: request) }
       },

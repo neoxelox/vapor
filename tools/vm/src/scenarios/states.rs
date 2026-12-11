@@ -1,6 +1,6 @@
 //! What the app shows for each state of the daemon. The daemon is put
 //! into the state through the CLI and the two sync folders, and the
-//! scenario reads the menu and the Dashboard. For a change that the app
+//! scenario reads the menu and the Overview. For a change that the app
 //! did not start, the next read is the timer's, so an assertion waits
 //! for it.
 
@@ -12,10 +12,10 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::HEALTH_TICK_INTERVAL_SECONDS;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_OTHER_VOLUME, DASHBOARD_STATUS,
-    DASHBOARD_STILL_WRITTEN, DASHBOARD_SYNC_DETAIL, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT,
-    MAIN_WINDOW, MENU_QUIT, MENU_STATE_ACTION, NOTICE_ACTION_FAILURE, NOTICE_DECISIONS,
-    NOTICE_RESTART_REQUIRED, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS,
+    CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_QUIT,
+    MENU_STATE_ACTION, NOTICE_ACTION_FAILURE, NOTICE_DECISIONS, NOTICE_RESTART_REQUIRED,
+    OVERVIEW_AUTO_LAUNCH, OVERVIEW_OTHER_VOLUME, OVERVIEW_STATUS, OVERVIEW_STILL_WRITTEN,
+    OVERVIEW_SYNC_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW,
     STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::menu::{daemon_reason, expect_status, open_question};
@@ -33,7 +33,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V21",
             name: "state-idle",
-            proves: "with a profile and nothing to do the app shows Idle in the menu and on the Dashboard",
+            proves: "with a profile and nothing to do the app shows Idle in the menu and on the Overview",
             guest: GuestKind::Shared(Start::Profile),
             run: idle,
         },
@@ -75,21 +75,21 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V37",
             name: "state-folder-on-another-disk",
-            proves: "a disk mounted inside the local folder does not sync, and the Dashboard names its folder and says why",
+            proves: "a disk mounted inside the local folder does not sync, and the Overview names its folder and says why",
             guest: GuestKind::Shared(Start::Profile),
             run: folder_on_another_disk,
         },
         Scenario {
             id: "V38",
             name: "state-file-still-written",
-            proves: "a file whose writes never pause waits for its writer, the Dashboard says so while it waits, and the file syncs once its writes stop",
+            proves: "a file whose writes never pause waits for its writer, the Overview says so while it waits, and the file syncs once its writes stop",
             guest: GuestKind::Shared(Start::Profile),
             run: file_still_written,
         },
         Scenario {
             id: "V42",
             name: "state-checking",
-            proves: "until the daemon answers, an app that starts says Checking in the menu and on the Dashboard, with no provider; with a daemon that is up it shows the daemon's state right after its start and not at the next 30-second read",
+            proves: "until the daemon answers, an app that starts says Checking in the menu and on the Overview, with no provider; with a daemon that is up it shows the daemon's state right after its start and not at the next 30-second read",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: checking,
         },
@@ -110,10 +110,10 @@ pub fn scenarios() -> Vec<Scenario> {
     ]
 }
 
-/// The status line of the menu and of the Dashboard both show `key`.
+/// The status line of the menu and of the Overview both show `key`.
 fn expect_state(ctx: &mut Ctx, key: &str, step: &str) -> Result<(), Failure> {
     ctx.open_main_window()?;
-    ctx.wait_text(DASHBOARD_STATUS, Some(MAIN_WINDOW), key, STATUS_TIMEOUT)?;
+    ctx.wait_text(OVERVIEW_STATUS, Some(MAIN_WINDOW), key, STATUS_TIMEOUT)?;
     ctx.shot(step)?;
     expect_status(ctx, key, "", &format!("{step}-menu"))?;
     ctx.close_menu()
@@ -138,13 +138,13 @@ fn unconfigured(ctx: &mut Ctx) -> Result<(), Failure> {
     let reason = daemon_reason(ctx)?;
     expect_state(ctx, "sync_state_not_set_up_label", "unconfigured")?;
     let detail = ctx.app().wait(
-        DASHBOARD_SYNC_DETAIL,
+        OVERVIEW_SYNC_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Dashboard to show the daemon's reason",
+        "the Overview to show the daemon's reason",
         |node| node.text() == reason,
     )?;
-    ctx.note(format!("the Dashboard shows the reason: {}", detail.text()));
+    ctx.note(format!("the Overview shows the reason: {}", detail.text()));
     Ok(())
 }
 
@@ -154,14 +154,14 @@ fn idle(ctx: &mut Ctx) -> Result<(), Failure> {
     // The line under the status comes from the daemon only, so its
     // text proves that the state on the screen is one the daemon gave.
     let detail = ctx.app().wait(
-        DASHBOARD_SYNC_DETAIL,
+        OVERVIEW_SYNC_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Dashboard to show the daemon's own line under the status",
+        "the Overview to show the daemon's own line under the status",
         |node| !node.text().is_empty(),
     )?;
     ctx.note(format!(
-        "under the status the Dashboard shows: {}",
+        "under the status the Overview shows: {}",
         detail.text()
     ));
     expect_state(ctx, "sync_state_idle_label", "idle")
@@ -204,7 +204,7 @@ impl Person {
     /// Clicks when a click is due, and notes the daemon's reason.
     fn act(&mut self, ctx: &Ctx) -> Result<(), Failure> {
         if self.clicked.is_none_or(|at| at.elapsed() >= CLICK_EVERY) {
-            ctx.app().click(SIDEBAR_DASHBOARD, Some(MAIN_WINDOW))?;
+            ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
             self.clicked = Some(Instant::now());
         }
         if let Some((_, reason)) = ctx.throttle() {
@@ -270,14 +270,14 @@ fn syncing(ctx: &mut Ctx) -> Result<(), Failure> {
 
     let seen = ctx
         .wait_text(
-            DASHBOARD_STATUS,
+            OVERVIEW_STATUS,
             Some(MAIN_WINDOW),
             "sync_state_syncing_label",
             STATUS_TIMEOUT,
         )
         .map_err(|failure| with_pace(ctx, failure))?;
     ctx.note(format!(
-        "while the files synced the Dashboard showed: {}",
+        "while the files synced the Overview showed: {}",
         seen.text()
     ));
     ctx.shot("syncing")?;
@@ -295,7 +295,7 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
     let mut last: Option<Node> = None;
     let seen = wait_for(
         STATUS_TIMEOUT,
-        "the Dashboard to show the work as Throttled while clicks arrive",
+        "the Overview to show the work as Throttled while clicks arrive",
         || {
             // A click that fails ends the wait with its own reason.
             if let Err(failure) = person.act(ctx) {
@@ -303,7 +303,7 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
             }
             last = ctx
                 .app()
-                .find(DASHBOARD_STATUS, Some(MAIN_WINDOW))
+                .find(OVERVIEW_STATUS, Some(MAIN_WINDOW))
                 .ok()
                 .flatten();
             last.clone()
@@ -315,11 +315,11 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
         let read = last.as_ref().map(Node::text).unwrap_or_default();
         with_pace(
             ctx,
-            Failure::new(format!("{failure}; the Dashboard last read \"{read}\"")),
+            Failure::new(format!("{failure}; the Overview last read \"{read}\"")),
         )
     })??;
     ctx.note(format!(
-        "while the files synced and clicks arrived the Dashboard showed: {}",
+        "while the files synced and clicks arrived the Overview showed: {}",
         seen.text()
     ));
     ctx.shot("throttled")?;
@@ -378,15 +378,15 @@ fn needs_answer(ctx: &mut Ctx) -> Result<(), Failure> {
 
     expect_state(ctx, "sync_state_needs_you_label", "needs-answer")?;
     ctx.open_main_window()?;
-    // Under the status the Dashboard gives the question itself, which
+    // Under the status the Overview gives the question itself, which
     // says what the user must confirm.
     let question =
         open_question(ctx).ok_or_else(|| Failure::new("the CLI lists no question".to_string()))?;
     ctx.app().wait(
-        DASHBOARD_SYNC_DETAIL,
+        OVERVIEW_SYNC_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Dashboard to show the question",
+        "the Overview to show the question",
         |node| node.text() == question,
     )?;
     ctx.wait_text(
@@ -416,7 +416,7 @@ fn restart_required(ctx: &mut Ctx) -> Result<(), Failure> {
         NOTICE_RESTART_REQUIRED,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Dashboard to show the restart notice",
+        "the Overview to show the restart notice",
         |node| !node.text().is_empty(),
     )?;
     ctx.note(format!("the notice reads: {}", notice.text()));
@@ -479,13 +479,13 @@ fn folder_on_another_disk_steps(ctx: &mut Ctx) -> Result<(), Failure> {
         .get("other_volume_one_format")?
         .replace("%@", &format!("~/{folder}"));
     let line = ctx.app().wait(
-        DASHBOARD_OTHER_VOLUME,
+        OVERVIEW_OTHER_VOLUME,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        &format!("the Dashboard to show \"{expected}\""),
+        &format!("the Overview to show \"{expected}\""),
         |node| node.text() == expected,
     )?;
-    ctx.note(format!("the Dashboard shows: {}", line.text()));
+    ctx.note(format!("the Overview shows: {}", line.text()));
     ctx.shot("folder-on-another-disk")?;
 
     let ignored = ctx.vapor_ok("ignored --json")?;
@@ -565,13 +565,13 @@ fn file_still_written_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.open_main_window()?;
     let line = ctx.wait_text(
-        DASHBOARD_STILL_WRITTEN,
+        OVERVIEW_STILL_WRITTEN,
         Some(MAIN_WINDOW),
         "still_written_one",
         STATUS_TIMEOUT,
     )?;
     ctx.note(format!(
-        "while the writes went on the Dashboard showed: {}",
+        "while the writes went on the Overview showed: {}",
         line.text()
     ));
     ctx.shot("file-still-written")?;
@@ -597,8 +597,8 @@ fn file_still_written_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     wait_until(
         STATUS_TIMEOUT,
-        "the Dashboard to stop saying that a file is still being written",
-        || ctx.app().lacks(DASHBOARD_STILL_WRITTEN, Some(MAIN_WINDOW)),
+        "the Overview to stop saying that a file is still being written",
+        || ctx.app().lacks(OVERVIEW_STILL_WRITTEN, Some(MAIN_WINDOW)),
     )?;
     ctx.shot("file-written")
 }
@@ -628,14 +628,14 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.open_main_window()?;
     let line = ctx.wait_text(
-        DASHBOARD_STATUS,
+        OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         "sync_state_checking_label",
         READ_TIMEOUT,
     )?;
     ensure!(
         line.text() == label,
-        "before the daemon answers, the Dashboard must say \"{label}\" and no more: \"{}\"",
+        "before the daemon answers, the Overview must say \"{label}\" and no more: \"{}\"",
         line.text()
     );
     ctx.shot("checking")?;
@@ -649,13 +649,13 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     let started = Instant::now();
     ctx.open_main_window()?;
     ctx.wait_text(
-        DASHBOARD_STATUS,
+        OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         "sync_state_not_set_up_label",
         READ_TIMEOUT,
     )?;
     ctx.note(format!(
-        "the state of the daemon was on the Dashboard {:.1} s after the menu bar item appeared",
+        "the state of the daemon was on the Overview {:.1} s after the menu bar item appeared",
         started.elapsed().as_secs_f64()
     ));
     ctx.shot("first-answer")
@@ -670,16 +670,16 @@ fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
     // come from the reads that follow the clicks.
     let interval = Duration::from_secs(HEALTH_TICK_INTERVAL_SECONDS);
     let started = Instant::now();
-    ctx.app().click(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().click(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
     ctx.wait_text(
-        DASHBOARD_STATUS,
+        OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         "sync_state_stopped_label",
         READ_TIMEOUT,
     )?;
     let off = started.elapsed();
     ctx.shot("service-off")?;
-    ctx.app().click(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().click(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
     let shown = wait_started_daemon_shown(ctx)?;
     let both = started.elapsed();
     ensure!(
@@ -688,7 +688,7 @@ fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
         both.as_secs_f64()
     );
     ctx.note(format!(
-        "Stopped was on the Dashboard {:.1} s after the first click, and \"{}\" {:.1} s after it",
+        "Stopped was on the Overview {:.1} s after the first click, and \"{}\" {:.1} s after it",
         off.as_secs_f64(),
         shown.text(),
         both.as_secs_f64()
@@ -697,7 +697,7 @@ fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")
 }
 
-/// Waits for the Dashboard to show the state of a daemon that a click
+/// Waits for the Overview to show the state of a daemon that a click
 /// started. The click is input, so that daemon can say Throttled.
 fn wait_started_daemon_shown(ctx: &Ctx) -> Result<Node, Failure> {
     let up = [
@@ -705,10 +705,10 @@ fn wait_started_daemon_shown(ctx: &Ctx) -> Result<Node, Failure> {
         ctx.copy.get("sync_state_throttled_label")?,
     ];
     ctx.app().wait(
-        DASHBOARD_STATUS,
+        OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
-        "the Dashboard to show the state of the daemon that started",
+        "the Overview to show the state of the daemon that started",
         |node| up.iter().any(|label| node.text().starts_with(label)),
     )
 }
@@ -740,7 +740,7 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.note(format!("the pause came after {kills} kills of the daemon"));
     ctx.open_main_window()?;
     ctx.wait_text(
-        DASHBOARD_STATUS,
+        OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         "sync_state_needs_you_label",
         STATUS_TIMEOUT,
@@ -757,7 +757,7 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.launch_app()?;
     ctx.open_main_window()?;
     ctx.wait_text(
-        DASHBOARD_STATUS,
+        OVERVIEW_STATUS,
         Some(MAIN_WINDOW),
         "sync_state_needs_you_label",
         READ_TIMEOUT,
@@ -768,7 +768,7 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
         "menubar_acknowledge_crash_loop_pause",
         READ_TIMEOUT,
     )?;
-    ctx.note(format!("the Dashboard says why: {}", reason.text()));
+    ctx.note(format!("the Overview says why: {}", reason.text()));
     ctx.shot("paused-after-a-new-start")?;
     ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
     let restart = ctx.app().wait_for(DIAGNOSTICS_RESTART, Some(MAIN_WINDOW))?;
@@ -776,12 +776,12 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
         !restart.is_enabled(),
         "in the pause no restart works, and Diagnostics offers one"
     );
-    ctx.app().click(SIDEBAR_DASHBOARD, Some(MAIN_WINDOW))?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
 
     ctx.click_menu_item(MENU_STATE_ACTION)?;
     let shown = wait_started_daemon_shown(ctx)?;
     ctx.note(format!(
-        "after the acknowledgement the Dashboard shows: {}",
+        "after the acknowledgement the Overview shows: {}",
         shown.text()
     ));
     wait_run_state(ctx, "running")?;

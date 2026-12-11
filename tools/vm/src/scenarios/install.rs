@@ -13,8 +13,8 @@ use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
 use crate::guest::{guest_results, guest_stage};
 use crate::scenario::{
-    APP_MENU_SETTINGS, APP_PATH, CLI_PATH, Ctx, DASHBOARD_AUTO_LAUNCH, GuestKind, MAIN_WINDOW,
-    NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT, SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT, Scenario,
+    APP_MENU_SETTINGS, APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, NOTICE_ACTION_FAILURE,
+    OVERVIEW_AUTO_LAUNCH, PROCESS_TIMEOUT, SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT, Scenario,
 };
 use crate::service_contract::{PROGRAM, PointResult, Report};
 use crate::ui::{self, Node};
@@ -72,7 +72,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V31",
             name: "auto-launch-follows-the-key",
-            proves: "`vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and after a refused toggle the switch shows the key and the Dashboard says why under it",
+            proves: "`vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and after a refused toggle the switch shows the key and the Overview says why under it",
             guest: GuestKind::Fresh,
             run: auto_launch_follows_the_key,
         },
@@ -482,7 +482,7 @@ fn auto_launch_key(ctx: &Ctx) -> Result<String, Failure> {
 
 fn switch_shows(ctx: &Ctx, on: bool) -> Result<Node, Failure> {
     ctx.app().wait(
-        DASHBOARD_AUTO_LAUNCH,
+        OVERVIEW_AUTO_LAUNCH,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
         &format!(
@@ -575,7 +575,7 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.restart_app()?;
     ctx.open_main_window()?;
     switch_shows(ctx, false)?;
-    ctx.app().click(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.app().click(OVERVIEW_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
     // The app says so under the switch, in the words of the CLI.
     let lead = ctx
         .copy
@@ -585,7 +585,7 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         NOTICE_ACTION_FAILURE,
         Some(MAIN_WINDOW),
         PROCESS_TIMEOUT,
-        "the Dashboard to show why the toggle was refused",
+        "the Overview to show why the toggle was refused",
         |node| {
             let text = node.text();
             text.starts_with(&lead)

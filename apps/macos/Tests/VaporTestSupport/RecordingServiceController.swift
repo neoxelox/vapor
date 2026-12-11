@@ -21,7 +21,6 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var skippedProfiles: [String] = []
     var autoLaunchEnabled = true
     var profiles: [SyncProfile] = []
-    var profileLists = 0
   }
 
   private let lock = NSLock()
@@ -94,12 +93,6 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     set { lock.withLock { answers.profiles = newValue } }
   }
 
-  /// How many times the profiles were listed. Not one of `operations`:
-  /// a list is no action, and no part of each read.
-  public var profileLists: Int {
-    lock.withLock { answers.profileLists }
-  }
-
   private func record(_ operation: String) throws {
     let failure = lock.withLock {
       answers.operations.append(operation)
@@ -163,7 +156,6 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 
   public func profiles() throws -> [SyncProfile] {
     try lock.withLock {
-      answers.profileLists += 1
       if let failure = answers.failures["profiles"] {
         throw failure
       }

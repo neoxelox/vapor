@@ -178,6 +178,9 @@ struct InstallState: Equatable {
       return worst.syncState == .idle && profiles.count > 1
         ? (.idle, status.throttleReason) : (worst.syncState, worst.reason)
     }
+    if reading.daemonIsBehindTheFile {
+      return (.checking, nil)
+    }
     switch status.runState {
     case VaporConstants.RunState.unconfigured:
       return (reading.everyProfileIsOff ? .turnedOff : .notSetUp, status.runReason)
@@ -203,6 +206,9 @@ extension AppShellState {
     }
     let install = InstallState(reading, profiles: answered ?? [], copy: copy)
     profiles = answered ?? profiles.map { $0.unanswered(in: install.syncState) }
+    // Next to profiles that the daemon runs, one that it does not name
+    // is its to take.
+    unnamedProfileState = answered?.isEmpty == false ? .checking : install.syncState
 
     // A configuration issue owns the Error state until it is fixed;
     // otherwise the daemon's own status drives the surface.

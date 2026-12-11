@@ -80,7 +80,13 @@ or durable state in Swift.
 ## 4) App component model and lifecycle semantics
 
 - **Main window** (`Window` single-instance scene): primary configuration and
-  diagnostics UI; Dock-visible while open.
+  diagnostics UI; Dock-visible while open. A sidebar with a profile
+  switcher at its top, always there, and the places below it in a fixed
+  order: Overview, Activity, Decisions, Trash, Diagnostics. A place is
+  in the sidebar once its pane exists. The Overview shows every profile;
+  every other place shows the selected one. Both follow the Human
+  Interface Guidelines: a pop-up button for one choice out of a flat
+  list, and a system symbol for each item of a sidebar.
 - **Menubar** (`NSStatusItem` with a native `NSMenu`): always-on quick
   status and control surface while the app process is running; owns
   `Open Vapor` and `Quit Vapor`.
