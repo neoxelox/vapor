@@ -740,8 +740,18 @@ list is `OS_FOLDER_FILES` in `core/shared/src/constants.rs`) is asked
 about like an empty one. When the cloud has no such folder, those
 files go to the trash and the folder is removed. They go only when
 nothing else stays in the folder: a folder with any other entry (an
-ignored build tree, a file that is not synced yet) is not changed. The
-same holds when the cloud removed the folder, because the device
+ignored build tree, a file that is not synced yet) is not changed.
+Where the way of those files to the trash is a copy (the volume of the
+folder refuses a trash folder), one job of a worker takes them: each
+file of an OS in the folder and in the folders under it that hold
+nothing else, each by a copy of its own, and then each folder once it
+is empty. The job reads each entry without following a link. A file or
+a link of any other kind in a folder, also one that came after the
+plan read the folder, stops the job before anything more moves, and
+so does a folder that is not empty at its removal. The removal then
+waits with no attempt spent and is planned again, and what came stays.
+A folder of such files under a folder that stays gets a removal of its
+own. The same holds when the cloud removed the folder, because the device
 cannot tell a folder that was renamed away from one that was removed.
 First-class folder
 sync was evaluated and rejected (project-owner decision, 2026-07-07):

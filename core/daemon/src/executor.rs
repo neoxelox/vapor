@@ -762,10 +762,12 @@ enum ActiveStage {
     /// volume. `mirror_delete` says whether the removal counts as one
     /// of a strict mirror, and `cloud_folder_waits` that the cloud
     /// holds a folder under the name, to be compared once the item is
-    /// gone.
+    /// gone. `only_os_files` says that the worker takes only the files
+    /// that an OS wrote in a folder, and the folders that they leave.
     DiscardRunning {
         mirror_delete: bool,
         cloud_folder_waits: bool,
+        only_os_files: bool,
     },
     WaitingForDownload {
         plan: TransferPlan,
@@ -911,8 +913,14 @@ enum PlanOutcome {
     /// the trash of the runtime directory on another volume. A copy
     /// reads the file, so a worker makes it. `cloud_folder_waits` says
     /// that the cloud holds a folder under the name: its files come
-    /// down when the name is free here.
-    DiscardOnWorker { cloud_folder_waits: bool },
+    /// down when the name is free here. `only_os_files` says that the
+    /// item is a folder of `two-way` in which only files that an OS
+    /// writes by itself are left: the worker takes those files and
+    /// the folders that they leave empty, and nothing else.
+    DiscardOnWorker {
+        cloud_folder_waits: bool,
+        only_os_files: bool,
+    },
     /// A cloud deletion is about to remove a local file, and the cloud
     /// root is not known to be the folder the profile adopted. The
     /// intent goes back to the queue, and the runtime checks the root
@@ -1940,7 +1948,10 @@ impl StagedExecutor {
                 report.retried += 1;
                 Ok(None)
             }
-            PlanOutcome::DiscardOnWorker { cloud_folder_waits } => {
+            PlanOutcome::DiscardOnWorker {
+                cloud_folder_waits,
+                only_os_files,
+            } => {
                 if self.discard_copy_must_wait(app, state_db, &intent, now, report)? {
                     return Ok(None);
                 }
@@ -1949,8 +1960,11 @@ impl StagedExecutor {
                     state_db,
                     env,
                     intent,
-                    false,
-                    cloud_folder_waits,
+                    DiscardKind {
+                        mirror_delete: false,
+                        cloud_folder_waits,
+                        only_os_files,
+                    },
                     now_inst,
                 )
             }
@@ -2686,12 +2700,23 @@ impl StagedExecutor {
             ActiveStage::DiscardRunning {
                 mirror_delete,
                 cloud_folder_waits,
+                only_os_files,
             } => match outcome {
                 ProviderJobOutcome::LocalWork(Ok(())) => {
                     // What an inline discard does after the move.
                     let _ = env.tags.remove(&intent.path);
                     env.local_echoes.record_delete(path_key(&intent.path), now);
                     forget_deleted_path(state_db, &intent.path);
+                    // The folders under it went too, and on one volume
+                    // the walk forgets each one that it removes.
+                    if only_os_files
+                        && let Err(error) = state_db.remove_sync_index_tree(&intent.path)
+                    {
+                        crate::logging::warning(
+                            "Could not clear sync index entry after delete",
+                            &[("error", error.to_string())],
+                        );
+                    }
                     ask_about_emptied_folder(env, state_db, &intent.path, now);
                     if cloud_folder_waits {
                         state_db.enqueue_intents_coalesced(
@@ -3405,7 +3430,10 @@ impl StagedExecutor {
         match apply_remote_delete_locally(env, state_db, &intent.path, &LocalHashes::default(), now)
         {
             PlanOutcome::AppliedLocally => report.mirror_deletes += 1,
-            PlanOutcome::DiscardOnWorker { cloud_folder_waits } => {
+            PlanOutcome::DiscardOnWorker {
+                cloud_folder_waits,
+                only_os_files,
+            } => {
                 if self.discard_copy_must_wait(app, state_db, intent, now, report)? {
                     return Ok(None);
                 }
@@ -3415,8 +3443,11 @@ impl StagedExecutor {
                     state_db,
                     env,
                     intent.clone(),
-                    true,
-                    cloud_folder_waits,
+                    DiscardKind {
+                        mirror_delete: true,
+                        cloud_folder_waits,
+                        only_os_files,
+                    },
                     now_inst,
                 );
             }
@@ -4105,15 +4136,13 @@ impl StagedExecutor {
     /// adopted for the local root, and reads the marker of the root
     /// itself before it moves or removes: the job can wait for a
     /// worker, and the root can be another folder by then.
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_discard(
         &mut self,
         app: &mut DaemonApp,
         state_db: &DurableStateDb,
         env: &ExecutionEnv<'_>,
         intent: DurableIntentRecord,
-        mirror_delete: bool,
-        cloud_folder_waits: bool,
+        kind: DiscardKind,
         now_inst: Instant,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
         let adopted = match env.local_root {
@@ -4136,21 +4165,32 @@ impl StagedExecutor {
             intent.id,
             job_context(app, env, &self.clock, &self.root_identity),
             ProviderJobKind::LocalWork(Box::new(move || {
-                discard_on_worker(
-                    trash.as_deref(),
-                    &path,
-                    judged,
-                    reason,
-                    at,
-                    adopted.as_ref(),
-                )
+                if kind.only_os_files {
+                    discard_os_files_on_worker(
+                        trash.as_deref(),
+                        &path,
+                        reason,
+                        at,
+                        adopted.as_ref(),
+                    )
+                } else {
+                    discard_on_worker(
+                        trash.as_deref(),
+                        &path,
+                        judged,
+                        reason,
+                        at,
+                        adopted.as_ref(),
+                    )
+                }
             })),
         );
         Ok(Some(ActiveExecution {
             intent,
             stage: ActiveStage::DiscardRunning {
-                mirror_delete,
-                cloud_folder_waits,
+                mirror_delete: kind.mirror_delete,
+                cloud_folder_waits: kind.cloud_folder_waits,
+                only_os_files: kind.only_os_files,
             },
             stage_started_inst: now_inst,
         }))
@@ -7954,8 +7994,9 @@ fn continue_apply_remote_delete(
     let cloud_holds_a_folder = the_probe_found_a_cloud_folder(probe);
     let outcome =
         match apply_remote_delete_locally(env, state_db, &intent.path, &probe.local_hashes, now) {
-            PlanOutcome::DiscardOnWorker { .. } => PlanOutcome::DiscardOnWorker {
+            PlanOutcome::DiscardOnWorker { only_os_files, .. } => PlanOutcome::DiscardOnWorker {
                 cloud_folder_waits: cloud_holds_a_folder,
+                only_os_files,
             },
             other => other,
         };
@@ -8199,8 +8240,9 @@ fn continue_mirror_remote_delete(
         &LocalHashes::default(),
         now,
     ) {
-        PlanOutcome::DiscardOnWorker { .. } => PlanOutcome::DiscardOnWorker {
+        PlanOutcome::DiscardOnWorker { only_os_files, .. } => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: cloud_holds_a_folder,
+            only_os_files,
         },
         other => other,
     };
@@ -9303,6 +9345,17 @@ fn local_root_is_in_doubt(env: &ExecutionEnv<'_>, state_db: &DurableStateDb) -> 
         .is_some_and(|root| !crate::root_identity::local_root_is_adopted(state_db, root))
 }
 
+/// What a discard on a worker is: whether it counts as a removal of a
+/// strict mirror, whether the cloud holds a folder under the name
+/// (see [`PlanOutcome::DiscardOnWorker`]), and whether only the files
+/// that an OS wrote are left to take.
+#[derive(Clone, Copy)]
+struct DiscardKind {
+    mirror_delete: bool,
+    cloud_folder_waits: bool,
+    only_os_files: bool,
+}
+
 /// What a worker does for the discard of `path`: the move to the
 /// trash, or the removal when there is no trash. A file that changed
 /// since the planner judged it (`judged`) stays, and waits for the file
@@ -9342,6 +9395,16 @@ fn discard_on_worker(
         // mounted in the folder.
         None => (fs_ops::remove_on_one_volume(path), "cannot remove"),
     };
+    discard_outcome(done, failed, path)
+}
+
+/// The answer of a worker for the discard of `path` that ended with
+/// `done`; `failed` names the step in the message of a failure.
+fn discard_outcome(
+    done: std::io::Result<()>,
+    failed: &str,
+    path: &Path,
+) -> Result<(), LocalWorkError> {
     match done {
         Ok(()) => Ok(()),
         Err(error) if crate::root_identity::is_not_the_adopted_root(&error) => {
@@ -9376,6 +9439,184 @@ fn discard_on_worker(
             path.display()
         ))),
     }
+}
+
+/// What a worker does for a folder of `two-way` that the cloud removed
+/// and in which the planner found only files that an OS writes into a
+/// folder by itself, whose discard needs a copy. Each such file goes
+/// to the trash on its own, as on one volume, and each folder goes
+/// once it is empty, the deepest first. The folder itself goes to no
+/// entry of the trash.
+///
+/// A folder that holds anything else now (a file of the user, a link,
+/// a folder of another volume) stops the walk: nothing more moves in
+/// it, and the removal is planned again. So the worker removes only a
+/// file with the name of an OS file that it copied, and only a folder
+/// that is empty. `root` is checked as [`discard_on_worker`] checks it.
+fn discard_os_files_on_worker(
+    trash: Option<&crate::trash::LocalTrash>,
+    path: &Path,
+    reason: &str,
+    at: SystemTime,
+    root: Option<&crate::root_identity::AdoptedLocalRoot>,
+) -> Result<(), LocalWorkError> {
+    let root_is_there = || root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there);
+    if !root_is_there() {
+        return Err(LocalWorkError::NotTheAdoptedRoot);
+    }
+    let Some(above) = path.parent() else {
+        return Err(LocalWorkError::Failed(format!(
+            "{} has no folder above it",
+            path.display()
+        )));
+    };
+    let volume = fs_ops::volume_of(above).map_err(|error| {
+        LocalWorkError::Failed(format!(
+            "cannot read the volume of {}: {error}",
+            above.display()
+        ))
+    })?;
+    let walk = OsFileWalk {
+        trash,
+        volume: &volume,
+        reason,
+        at,
+        root_is_there: &root_is_there,
+    };
+    walk.discard(path)
+}
+
+/// One walk of [`discard_os_files_on_worker`].
+struct OsFileWalk<'a> {
+    trash: Option<&'a crate::trash::LocalTrash>,
+    /// The volume of the folder above the removed one. A folder of
+    /// another volume is a disk mounted there since the plan.
+    volume: &'a fs_ops::VolumeId,
+    reason: &'a str,
+    at: SystemTime,
+    root_is_there: &'a dyn Fn() -> bool,
+}
+
+impl OsFileWalk<'_> {
+    fn discard(&self, folder: &Path) -> Result<(), LocalWorkError> {
+        // The folder that the plan read, and never a link that took its
+        // name since: what a link names is no content of the folder.
+        match fs::symlink_metadata(folder) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(LocalWorkError::ChangedWhileCopied(format!(
+                    "{} stays: it is no folder now",
+                    folder.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(LocalWorkError::Failed(format!(
+                    "cannot read {}: {error}",
+                    folder.display()
+                )));
+            }
+        }
+        match fs_ops::volume_of(folder) {
+            Ok(volume) if volume == *self.volume => {}
+            Ok(_) => return Err(LocalWorkError::OnAnotherVolume),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(LocalWorkError::Failed(format!(
+                    "cannot read the volume of {}: {error}",
+                    folder.display()
+                )));
+            }
+        }
+        let entries = match fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(LocalWorkError::Failed(format!(
+                    "cannot read {}: {error}",
+                    folder.display()
+                )));
+            }
+        };
+        let mut folders = Vec::new();
+        let mut os_files = Vec::new();
+        for entry in entries {
+            let child = entry
+                .map_err(|error| {
+                    LocalWorkError::Failed(format!("cannot read {}: {error}", folder.display()))
+                })?
+                .path();
+            // A link is read as a link, never followed: it is no OS
+            // file and no folder, so it stays, and the folder with it.
+            match fs::symlink_metadata(&child) {
+                Ok(metadata) if metadata.is_dir() => folders.push(child),
+                Ok(metadata) if is_os_folder_file(&child, &metadata) => os_files.push(child),
+                Ok(_) => return Err(holds_more_than_os_files(folder, &child)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(LocalWorkError::Failed(format!(
+                        "cannot read {}: {error}",
+                        child.display()
+                    )));
+                }
+            }
+        }
+        for child in folders {
+            self.discard(&child)?;
+        }
+        for file in os_files {
+            let (done, failed) = match self.trash {
+                Some(trash) => (
+                    trash
+                        .discard(&file, self.reason, self.at, self.root_is_there)
+                        .map(|_| ()),
+                    "cannot move to the trash",
+                ),
+                None => (
+                    if (self.root_is_there)() {
+                        fs_ops::remove_on_one_volume(&file)
+                    } else {
+                        Err(crate::root_identity::not_the_adopted_root())
+                    },
+                    "cannot remove",
+                ),
+            };
+            discard_outcome(done, failed, &file)?;
+        }
+        if !(self.root_is_there)() {
+            return Err(LocalWorkError::NotTheAdoptedRoot);
+        }
+        match fs::remove_dir(folder) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // Something came into the folder after it was read.
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                Err(holds_more_than_os_files(folder, folder))
+            }
+            Err(error) => Err(LocalWorkError::Failed(format!(
+                "cannot remove {}: {error}",
+                folder.display()
+            ))),
+        }
+    }
+}
+
+/// The answer of a worker that found `what` in `folder`, where the
+/// planner found only files that an OS wrote: the removal waits, with
+/// no attempt spent, and is planned again, which keeps what came.
+fn holds_more_than_os_files(folder: &Path, what: &Path) -> LocalWorkError {
+    LocalWorkError::ChangedWhileCopied(if what == folder {
+        format!(
+            "{} stays: something came into it while its files went to the trash",
+            folder.display()
+        )
+    } else {
+        format!(
+            "{} stays: it holds {}, which is not a file that an OS wrote",
+            folder.display(),
+            what.display()
+        )
+    })
 }
 
 /// Why an intent waits while the move of its folder waits for the
@@ -9486,6 +9727,7 @@ fn apply_remote_delete_locally(
                 // for a disk mounted in the folder since this look.
                 return PlanOutcome::DiscardOnWorker {
                     cloud_folder_waits: false,
+                    only_os_files: false,
                 };
             }
             match discard_local(env, path, now) {
@@ -9502,6 +9744,7 @@ fn apply_remote_delete_locally(
                 Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                     PlanOutcome::DiscardOnWorker {
                         cloud_folder_waits: false,
+                        only_os_files: false,
                     }
                 }
                 Err(error) => PlanOutcome::Fail {
@@ -9554,8 +9797,9 @@ fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::i
 
 /// Two-way guarded recursive delete of a remotely-removed directory.
 /// Returns `AppliedLocally` when the whole subtree (including the root
-/// directory) was removed, or a `Noop` describing the preservation when
-/// at least one entry was kept.
+/// directory) was removed, a `Noop` describing the preservation when
+/// at least one entry was kept, or `DiscardOnWorker` when only files
+/// that an OS wrote are left and their way to the trash is a copy.
 fn guarded_remove_dir(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
@@ -9564,7 +9808,7 @@ fn guarded_remove_dir(
     now: SystemTime,
 ) -> PlanOutcome {
     match remove_dir_preserving_unsynced(env, state_db, dir, local_hashes, now) {
-        Ok(true) => match fs::remove_dir(dir) {
+        Ok(Left::Nothing) => match fs::remove_dir(dir) {
             Ok(()) => {
                 let _ = env.tags.remove(dir);
                 env.local_echoes.record_delete(path_key(dir), now);
@@ -9579,9 +9823,13 @@ fn guarded_remove_dir(
                 "preserved local content that reappeared under a deleted directory",
             ),
         },
-        Ok(false) => {
+        Ok(Left::Kept) => {
             PlanOutcome::Noop("preserved unsynced local content under a remotely-deleted directory")
         }
+        Ok(Left::OsFilesThatNeedACopy) => PlanOutcome::DiscardOnWorker {
+            cloud_folder_waits: false,
+            only_os_files: true,
+        },
         Err(message) => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
             message,
@@ -9589,21 +9837,37 @@ fn guarded_remove_dir(
     }
 }
 
-/// Depth-first guarded delete. Returns `true` when everything inside the
-/// directory was removed, `false` when at least one entry was preserved.
-/// A synced-and-unchanged file is removed; an unsynced, locally-modified,
-/// or unknown-provenance file (or any symlink/special node) is preserved
-/// and its Upload re-enqueued so the remote is restored.
+/// What a guarded walk left in a folder that the cloud removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// Nothing: the folder is empty.
+    Nothing,
+    /// Something that stays: content of the user, a link, a disk.
+    Kept,
+    /// Only files that an OS wrote into a folder by itself, in it or in
+    /// folders under it that hold nothing else, and the way of those
+    /// files to the trash is a copy, which a worker makes.
+    OsFilesThatNeedACopy,
+}
+
+/// Depth-first guarded delete. Returns what is left inside the
+/// directory. A synced-and-unchanged file is removed; an unsynced,
+/// locally-modified, or unknown-provenance file (or any symlink/special
+/// node) is preserved and its Upload re-enqueued so the remote is
+/// restored.
 fn remove_dir_preserving_unsynced(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
     dir: &Path,
     local_hashes: &LocalHashes,
     now: SystemTime,
-) -> Result<bool, String> {
+) -> Result<Left, String> {
     let entries = fs::read_dir(dir)
         .map_err(|error| format!("cannot read directory for remote-delete apply: {error}"))?;
-    let mut all_removed = true;
+    let mut kept = false;
+    // The folders in this one that hold only files of an OS, whose way
+    // to the trash is a copy.
+    let mut left_by_the_os = Vec::new();
     // The files that an OS wrote into this folder by itself. They are
     // not synced, so no index row vouches for them, and they are no
     // content of the user either: they go with the folder, to the
@@ -9624,7 +9888,7 @@ fn remove_dir_preserving_unsynced(
             .as_ref()
             .is_some_and(|volumes| volumes.entry_is_outside(&child, &metadata))
         {
-            all_removed = false;
+            kept = true;
             continue;
         }
         if is_os_folder_file(&child, &metadata) && matches!(state_db.sync_index(&child), Ok(None)) {
@@ -9632,18 +9896,18 @@ fn remove_dir_preserving_unsynced(
             continue;
         }
         if metadata.is_dir() {
-            if remove_dir_preserving_unsynced(env, state_db, &child, local_hashes, now)? {
-                match fs::remove_dir(&child) {
+            match remove_dir_preserving_unsynced(env, state_db, &child, local_hashes, now)? {
+                Left::Nothing => match fs::remove_dir(&child) {
                     Ok(()) => {
                         let _ = env.tags.remove(&child);
                         env.local_echoes.record_delete(path_key(&child), now);
                         forget_deleted_path(state_db, &child);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => all_removed = false,
-                }
-            } else {
-                all_removed = false;
+                    Err(_) => kept = true,
+                },
+                Left::Kept => kept = true,
+                Left::OsFilesThatNeedACopy => left_by_the_os.push(child),
             }
         } else if metadata.is_file() {
             if child_delete_is_safe(state_db, &child, &metadata, local_hashes)? {
@@ -9656,21 +9920,13 @@ fn remove_dir_preserving_unsynced(
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     // A file of a disk mounted here since the look at
                     // the entry: it is no content of the folder.
-                    Err(error) if fs_ops::is_on_another_volume(&error) => all_removed = false,
+                    Err(error) if fs_ops::is_on_another_volume(&error) => kept = true,
                     Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                         // This file needs a copy to reach the trash. It
                         // gets a removal of its own, which a worker
                         // carries out; the folder goes when it is empty.
-                        all_removed = false;
-                        if let Err(error) = state_db.enqueue_intents_coalesced(
-                            &[(child.clone(), PendingIntentKind::ApplyRemoteDelete, now)],
-                            crate::safeguards::IntentSource::Fresh,
-                        ) {
-                            return Err(format!(
-                                "cannot queue the removal of {}: {error}",
-                                child.display()
-                            ));
-                        }
+                        kept = true;
+                        queue_removal_on_a_worker(state_db, &child, now)?;
                     }
                     Err(error) => {
                         return Err(format!("cannot delete {}: {error}", child.display()));
@@ -9683,9 +9939,9 @@ fn remove_dir_preserving_unsynced(
                 // A file that an ignore rule hides is kept, and it is
                 // not sent: an ignored name never syncs. An upload of
                 // it would put the folder back in the cloud.
-                all_removed = false;
+                kept = true;
             } else {
-                all_removed = false;
+                kept = true;
                 if let Err(error) = state_db.enqueue_intents_coalesced(
                     &[(child.clone(), PendingIntentKind::Upload, now)],
                     crate::safeguards::IntentSource::Fresh,
@@ -9702,24 +9958,60 @@ fn remove_dir_preserving_unsynced(
         } else {
             // Symlinks and special files are outside the sync contract;
             // never follow or delete them.
-            all_removed = false;
+            kept = true;
         }
     }
-    if !all_removed {
-        // Something else stays, so the folder stays as it is.
-        return Ok(false);
-    }
-    for os_file in os_files {
-        match discard_local(env, &os_file, now) {
-            Ok(()) => env.local_echoes.record_delete(path_key(&os_file), now),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            // The trash is on another volume and takes a copy, which a
-            // worker makes: the file stays for now, and the folder
-            // with it.
-            Err(_) => all_removed = false,
+    let mut need_a_copy = !left_by_the_os.is_empty();
+    if !kept {
+        for os_file in os_files {
+            match discard_local(env, &os_file, now) {
+                Ok(()) => env.local_echoes.record_delete(path_key(&os_file), now),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // The trash is on another volume and takes a copy. The
+                // other files of an OS here go the same way, so none is
+                // tried here: a worker takes them all.
+                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                    need_a_copy = true;
+                    break;
+                }
+                Err(_) => kept = true,
+            }
         }
     }
-    Ok(all_removed)
+    if kept {
+        // Something else stays, so the folder stays as it is. A folder
+        // in it that holds only files of an OS gets a removal of its
+        // own, which a worker carries out.
+        for folder in &left_by_the_os {
+            queue_removal_on_a_worker(state_db, folder, now)?;
+        }
+        return Ok(Left::Kept);
+    }
+    Ok(if need_a_copy {
+        Left::OsFilesThatNeedACopy
+    } else {
+        Left::Nothing
+    })
+}
+
+/// Queues a removal of its own for `path`, which the cloud removed and
+/// whose way to the trash is a copy: its plan hands it to a worker.
+fn queue_removal_on_a_worker(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    now: SystemTime,
+) -> Result<(), String> {
+    state_db
+        .enqueue_intents_coalesced(
+            &[(
+                path.to_path_buf(),
+                PendingIntentKind::ApplyRemoteDelete,
+                now,
+            )],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .map(|_| ())
+        .map_err(|error| format!("cannot queue the removal of {}: {error}", path.display()))
 }
 
 /// Whether a file under a remotely-deleted directory is safe to remove:
@@ -14093,6 +14385,328 @@ mod tests {
         assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
     }
 
+    /// A trash on another volume than the local folder: each move into
+    /// it is a copy, which only a worker makes.
+    fn a_trash_on_another_volume(fixture: &Fixture) -> crate::trash::LocalTrash {
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            fixture.local_root.with_file_name("trash"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        trash.rename_crosses_devices = true;
+        trash
+    }
+
+    fn names_in_the_trash(fixture: &Fixture) -> Vec<String> {
+        let mut names: Vec<String> = fixture
+            .trash
+            .as_ref()
+            .expect("trash")
+            .list()
+            .into_iter()
+            .map(|entry| entry.file_name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The removal waits for what came into its folder, with no attempt
+    /// spent, as for a file that changed while it was copied.
+    fn assert_the_removal_waits_for_what_came(fixture: &Fixture) {
+        let waiting = fixture.state_db.list_queue_intents(8).expect("queue");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].attempt_count, 0, "no attempt is spent");
+        assert!(
+            waiting[0].last_error.as_deref().is_some_and(
+                |reason| reason.starts_with(constants::engine::SOURCE_CHANGED_WAIT_PREFIX)
+            ),
+            "{:?}",
+            waiting[0].last_error
+        );
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
+    /// The cloud removed a folder that holds a synced file and a file
+    /// that the OS wrote. The trash is on another volume, so each goes
+    /// to it by a copy on a worker: the synced file, then the folder
+    /// with the file of the OS.
+    #[test]
+    fn a_folder_left_with_only_a_file_of_an_os_goes_when_the_trash_takes_a_copy() {
+        let mut fixture = Fixture::new();
+        fixture.trash = Some(Arc::new(a_trash_on_another_volume(&fixture)));
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(&inbox).expect("local folder");
+        std::fs::write(inbox.join("a.txt"), b"synced").expect("local file");
+        seed_synced_index(&mut fixture, &inbox.join("a.txt"), b"synced");
+        std::fs::write(inbox.join(".DS_Store"), b"a view").expect("file of the OS");
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        fixture.run_to_quiescence(16);
+        run_the_queue(&mut fixture);
+        // The removal of the synced file asks about its folder, and that
+        // question waits as a young cloud removal waits.
+        let settle = Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS);
+        run_the_queue_at(&mut fixture, fixture_now() + settle * 2);
+
+        assert!(!inbox.exists(), "the folder goes with the file of the OS");
+        assert_eq!(names_in_the_trash(&fixture), vec![".DS_Store", "a.txt"]);
+        assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
+    /// Folders in the removed folder that hold only files of an OS go
+    /// with it in one job of a worker, with no look at the cloud for
+    /// each level. Their rows go with them.
+    #[test]
+    fn nested_folders_of_files_of_an_os_go_in_one_job_of_a_worker() {
+        let mut fixture = Fixture::new();
+        fixture.trash = Some(Arc::new(a_trash_on_another_volume(&fixture)));
+        let inbox = fixture.local_root.join("Inbox");
+        let photos = inbox.join("Photos");
+        let year = photos.join("2025");
+        std::fs::create_dir_all(&year).expect("local folders");
+        for (folder, name, id) in [
+            (&inbox, ".DS_Store", "id-inbox"),
+            (&photos, "Thumbs.db", "id-photos"),
+            (&year, "desktop.ini", "id-2025"),
+        ] {
+            std::fs::write(folder.join(name), b"a view").expect("file of the OS");
+            fixture
+                .state_db
+                .record_synced_folder(folder, id, timestamp_ms(0))
+                .expect("folder row");
+        }
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        let report = fixture.run_to_quiescence(16);
+
+        assert_eq!((report.completed, report.failed, report.retried), (1, 0, 0));
+        assert!(!inbox.exists());
+        assert_eq!(
+            names_in_the_trash(&fixture),
+            vec![".DS_Store", "Thumbs.db", "desktop.ini"]
+        );
+        assert_eq!(
+            fixture.state_db.queue_depth().expect("queue"),
+            0,
+            "no folder needs a removal of its own"
+        );
+        for folder in [&inbox, &photos, &year] {
+            assert_eq!(
+                fixture.state_db.synced_folder_id(folder).expect("read"),
+                None,
+                "{}",
+                folder.display()
+            );
+        }
+    }
+
+    /// A file of the user comes into the folder after the plan read it
+    /// and before the worker reads it. The worker moves nothing, and
+    /// the removal is planned again: the file stays and goes up.
+    #[test]
+    fn a_file_that_comes_before_the_worker_keeps_a_folder_of_files_of_an_os() {
+        let mut fixture = Fixture::new();
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(&inbox).expect("local folder");
+        std::fs::write(inbox.join(".DS_Store"), b"a view").expect("file of the OS");
+        let mut trash = a_trash_on_another_volume(&fixture);
+        // The first move into the trash is the try of the plan, after
+        // its read of the folder.
+        let arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        trash.before_move = Some(Arc::new({
+            let (inbox, arrived) = (inbox.clone(), arrived.clone());
+            move || {
+                if !arrived.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::fs::write(inbox.join("notes.txt"), b"of the user")
+                        .expect("a file of the user");
+                }
+            }
+        }));
+        fixture.trash = Some(Arc::new(trash));
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        let report = fixture.run_to_quiescence(16);
+
+        assert!(arrived.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(names_in(&inbox), vec![".DS_Store", "notes.txt"]);
+        assert!(names_in_the_trash(&fixture).is_empty(), "nothing moved");
+        assert_the_removal_waits_for_what_came(&fixture);
+
+        run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(60));
+        assert_eq!(
+            names_in(&inbox),
+            vec![".DS_Store", "notes.txt"],
+            "the folder stays"
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Inbox/notes.txt")).expect("in the cloud"),
+            b"of the user"
+        );
+        assert!(names_in_the_trash(&fixture).is_empty());
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
+    /// A file of the user comes into the folder while the worker copies
+    /// a file of the OS to the trash. The file of the OS goes, and the
+    /// folder, which is not empty now, stays with the new file.
+    #[test]
+    fn a_file_that_comes_during_the_copy_keeps_a_folder_of_files_of_an_os() {
+        let mut fixture = Fixture::new();
+        fixture.trash = Some(Arc::new(a_trash_on_another_volume(&fixture)));
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(&inbox).expect("local folder");
+        std::fs::write(inbox.join(".DS_Store"), b"a view").expect("file of the OS");
+        let _hook = {
+            let notes = inbox.join("notes.txt");
+            vapor_platform::fs_ops::copy_hook::set(move |_| {
+                if !notes.exists() {
+                    std::fs::write(&notes, b"of the user").expect("a file of the user");
+                }
+            })
+        };
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        let report = fixture.run_to_quiescence(16);
+
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(names_in(&inbox), vec!["notes.txt"]);
+        assert_eq!(names_in_the_trash(&fixture), vec![".DS_Store"]);
+        assert_the_removal_waits_for_what_came(&fixture);
+    }
+
+    /// A link that comes into the folder after the plan read it is no
+    /// file of an OS, also with the name of one, and the worker never
+    /// follows it: nothing moves, and the removal is planned again. So
+    /// is a link that takes the name of the folder itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_comes_before_the_worker_is_never_followed() {
+        let mut fixture = Fixture::new();
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(&inbox).expect("local folder");
+        std::fs::write(inbox.join(".DS_Store"), b"a view").expect("file of the OS");
+        let elsewhere = fixture.local_root.with_file_name("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("a folder elsewhere");
+        std::fs::write(elsewhere.join(".DS_Store"), b"elsewhere").expect("a file elsewhere");
+        let mut trash = a_trash_on_another_volume(&fixture);
+        let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        trash.before_move = Some(Arc::new({
+            let (inbox, elsewhere, swapped) = (inbox.clone(), elsewhere.clone(), swapped.clone());
+            let aside = inbox.with_file_name("Inbox-aside");
+            move || {
+                if !swapped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::fs::rename(&inbox, &aside).expect("the folder moves away");
+                    std::os::unix::fs::symlink(&elsewhere, &inbox).expect("a link");
+                }
+            }
+        }));
+        fixture.trash = Some(Arc::new(trash));
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        let report = fixture.run_to_quiescence(16);
+
+        assert!(swapped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        assert_eq!(
+            names_in(&elsewhere),
+            vec![".DS_Store"],
+            "what the link names stays"
+        );
+        assert!(names_in_the_trash(&fixture).is_empty(), "nothing moved");
+        assert_the_removal_waits_for_what_came(&fixture);
+
+        for link_name in ["Thumbs.db", "Photos"] {
+            let mut fixture = Fixture::new();
+            let inbox = fixture.local_root.join("Inbox");
+            std::fs::create_dir_all(&inbox).expect("local folder");
+            std::fs::write(inbox.join(".DS_Store"), b"a view").expect("file of the OS");
+            // What the link names: a file of an OS, or a folder that
+            // holds one.
+            let outside = fixture.local_root.with_file_name("outside");
+            std::fs::create_dir_all(&outside).expect("a folder elsewhere");
+            std::fs::write(outside.join("Thumbs.db"), b"elsewhere").expect("a file elsewhere");
+            let target = if link_name == "Photos" {
+                outside.clone()
+            } else {
+                outside.join("Thumbs.db")
+            };
+            let mut trash = a_trash_on_another_volume(&fixture);
+            let linked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            trash.before_move = Some(Arc::new({
+                let (link, linked) = (inbox.join(link_name), linked.clone());
+                move || {
+                    if !linked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        std::os::unix::fs::symlink(&target, &link).expect("a link");
+                    }
+                }
+            }));
+            fixture.trash = Some(Arc::new(trash));
+
+            let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+
+            assert!(linked.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                (report.completed, report.failed, report.retried),
+                (0, 0, 1),
+                "{link_name}"
+            );
+            assert_eq!(names_in(&inbox), vec![".DS_Store", link_name]);
+            assert!(
+                std::fs::symlink_metadata(inbox.join(link_name))
+                    .expect("the link")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                names_in(&outside),
+                vec!["Thumbs.db"],
+                "what the link names stays"
+            );
+            assert!(names_in_the_trash(&fixture).is_empty(), "nothing moved");
+            assert_the_removal_waits_for_what_came(&fixture);
+        }
+    }
+
+    /// The removed folder keeps a file of the user, and a folder in it
+    /// holds only a file of an OS. That folder gets a removal of its
+    /// own, which a worker carries out, as the walk removes such a
+    /// folder on one volume. The folder of the user stays, and its file
+    /// goes up.
+    #[test]
+    fn a_folder_of_files_of_an_os_in_a_kept_folder_goes_on_its_own() {
+        let mut fixture = Fixture::new();
+        fixture.trash = Some(Arc::new(a_trash_on_another_volume(&fixture)));
+        let inbox = fixture.local_root.join("Inbox");
+        let photos = inbox.join("Photos");
+        std::fs::create_dir_all(&photos).expect("local folders");
+        std::fs::write(inbox.join("notes.txt"), b"of the user").expect("a file of the user");
+        std::fs::write(photos.join(".DS_Store"), b"a view").expect("file of the OS");
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        fixture.run_to_quiescence(16);
+        run_the_queue(&mut fixture);
+
+        assert_eq!(names_in(&inbox), vec!["notes.txt"]);
+        assert_eq!(names_in_the_trash(&fixture), vec![".DS_Store"]);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Inbox/notes.txt")).expect("in the cloud"),
+            b"of the user"
+        );
+        assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
     /// A mirror removes a folder of more entries than one copy to the
     /// trash of another volume reads. Each pass moves a part, and the
     /// work goes on in the next pass with no attempt spent, until the
@@ -14102,13 +14716,7 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
         keep_vapor_files_out(&mut fixture);
-        let mut trash = crate::trash::LocalTrash::new(
-            "default",
-            fixture.local_root.with_file_name("trash"),
-            crate::trash::TrashSettings::default(),
-            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
-        );
-        trash.rename_crosses_devices = true;
+        let mut trash = a_trash_on_another_volume(&fixture);
         // The folder and one file in each copy.
         trash.copy_room = Some(2);
         fixture.trash = Some(Arc::new(trash));

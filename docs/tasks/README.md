@@ -106,18 +106,6 @@ decides the order; this is the order by what a user loses.
   `macos.md` MT-9 (work with the lock of the tier that has no time
   limit), MT-10 (the cause of Tart's internal error).
 
-### Before the next wave: left open by the rename in one step, 2026-11-25
-
-Status: open. A file or a folder that gets another name or place in
-the cloud is one rename on the device
-(`docs/specs/2026-11-25-cloud-folder-rename.md`). What the change found
-and did not build, by what a user loses:
-
-- A name that both sides changed and that can still end as two
-  folders: P-56 in the backlog (the `filesystem` provider, for a
-  rename made while the daemon is stopped).
-- The rest: `core.md` E-50.
-
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
 
 Status: open. A folder that this device renames or moves is one move

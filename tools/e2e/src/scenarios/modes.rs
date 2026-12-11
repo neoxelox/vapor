@@ -262,6 +262,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: trash_on_the_sync_root_volume,
         },
         Scenario {
+            id: "S193",
+            name: "os-files-go-with-a-folder-by-a-copy",
+            proves: "a folder that the cloud removed, and that holds only a file that the OS wrote (.DS_Store), goes with that file when the volume of the sync root refuses a trash folder: a worker copies each file to the trash of the runtime directory, vapor trash list shows both, and nothing is made at the top of the volume",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: os_files_go_with_a_folder_by_a_copy,
+        },
+        Scenario {
             id: "S33",
             name: "case-collision-conflict-copy",
             proves: "two cloud files whose names differ only by case both materialize on a case-insensitive local filesystem, the second as a conflict copy",
@@ -2274,6 +2282,72 @@ fn trash_on_the_sync_root_volume(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         after["entries"].as_array().is_some_and(Vec::is_empty),
         "a restored entry must leave the trash: {after}"
+    );
+    ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+fn os_files_go_with_a_folder_by_a_copy(ctx: &mut Ctx) -> Result<(), Failure> {
+    let mut home = ctx.primary.clone();
+    // The local root is a folder on a volume of its own. A file holds
+    // the name of the folder of Vapor at the top of that volume, so the
+    // volume refuses a trash folder, and each discard is a copy to the
+    // trash of the runtime directory, which only a worker makes.
+    let image = DiskImage::create(&ctx.sandbox.root, "local-volume", 64, ImageFs::Apfs)?;
+    let refused = image
+        .mount_point
+        .join(vapor_shared::constants::runtime::VAPOR_DIRECTORY_NAME);
+    write_file(&refused, "not a folder\n")?;
+    home.local = image.mount_point.join("local");
+    fs::create_dir_all(&home.local)?;
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    ctx.allow_warning("refused a trash directory");
+    ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+
+    let inbox = home.local.join("Inbox");
+    let mark = ctx.mark();
+    write_file(&inbox.join("a.txt"), "synced before the cloud removed it\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Inbox/a.txt"), CONVERGE_TIMEOUT)?;
+    // The view of the folder, as Finder writes it. Its name never syncs.
+    write_file(&inbox.join(".DS_Store"), "a view\n")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    fs::remove_dir_all(home.cloud.join("Inbox"))?;
+    ctx.wait_absent(&inbox, Duration::from_secs(90))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let listed = ctx.cli().json(&["trash", "list", "--json"])?;
+    let entries = listed["entries"].as_array().cloned().unwrap_or_default();
+    let mut names: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| {
+            Path::new(entry["originalPath"].as_str()?)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    ensure!(
+        names == [".DS_Store", "a.txt"],
+        "the trash must hold the synced file and the file of the OS: {listed}"
+    );
+    let copies = home
+        .dir
+        .join(vapor_shared::constants::runtime::TRASH_DIRECTORY_NAME)
+        .join(vapor_shared::constants::profile::DEFAULT_PROFILE_ID);
+    for entry in &entries {
+        let id = entry["id"].as_str().unwrap_or_default();
+        ensure!(
+            copies.join(id).is_dir(),
+            "entry {id} must be a copy in the trash of the runtime directory"
+        );
+    }
+    ensure!(
+        refused.is_file(),
+        "nothing may be made at the top of the volume"
     );
     ctx.keep_alive(Box::new(image));
     Ok(())
