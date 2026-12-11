@@ -2154,8 +2154,21 @@ fn cloud_rename_of_a_folder_under_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // copy is what was synced: they go to the trash, and the files
     // under the new name stay on both sides.
     image.detach();
+    // The daemon sees the copies when the volume leaves, which can be
+    // before `hdiutil` returns: a copy is at its place or in the trash.
+    let first = albums.join("first.txt");
+    let in_the_trash = || -> Result<bool, Failure> {
+        let trash = cli.json(&["trash", "list", "--location", "device", "--json"])?;
+        Ok(trash["entries"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["originalPath"]
+                    .as_str()
+                    .is_some_and(|path| std::path::Path::new(path).ends_with("albums/first.txt"))
+            })
+        }))
+    };
     ensure!(
-        albums.join("first.txt").is_file(),
+        first.is_file() || in_the_trash()?,
         "the folder under the mount is not back"
     );
     cli.ok(&["reconcile"])?;
