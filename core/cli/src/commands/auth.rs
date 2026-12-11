@@ -497,23 +497,20 @@ fn wait_for_redirect(
             .nth(1)
             .and_then(|path| path.split('?').nth(1))
             .unwrap_or("");
-        let mut stream = &stream;
         if query_param(query, "state").as_deref() != Some(state) {
-            let _ = write_redirect_response(&mut stream, "This request was not recognized.");
+            let _ = write_redirect_response(&stream, "This request was not recognized.");
             continue;
         }
         if let Some(error) = query_param(query, "error") {
-            let _ = write_redirect_response(&mut stream, "Authorization was denied.");
+            let _ = write_redirect_response(&stream, "Authorization was denied.");
             return Err(RedirectError::Denied(error));
         }
         // Google authorization codes contain '/' ("4/0A..."), which arrives
         // percent-encoded; decode before exchange (re-encoding a still-
         // encoded value yields invalid_grant).
         if let Some(code) = query_param(query, "code").filter(|code| !code.is_empty()) {
-            let _ = write_redirect_response(
-                &mut stream,
-                "Vapor is authorized. You can close this tab.",
-            );
+            let _ =
+                write_redirect_response(&stream, "Vapor is authorized. You can close this tab.");
             return Ok(code);
         }
     }
@@ -575,32 +572,36 @@ fn answer_with_expired_page(
         // The request is read before the answer goes out: a browser
         // shows an answer that comes before its request as an error.
         let _ = read_request_line(&stream);
-        let _ = write_redirect_response(&mut &stream, EXPIRED_SIGN_IN_PAGE);
+        let _ = write_redirect_response(&stream, EXPIRED_SIGN_IN_PAGE);
     }
     Ok(())
 }
 
-/// The first line of a request on the redirect address: 8 KiB of it
-/// at most, and ten seconds for it at most. One connection at a time
-/// is served, so a client that sends a byte now and then, or a line
-/// with no end, must not hold the listener or grow the line.
+/// Reads a request on the redirect address to the end of its headers
+/// and returns its first line: 8 KiB at most, and twelve seconds at
+/// most, ten and the last read. One connection at a time is served, so
+/// a client that sends a byte now and then, or a line with no end, must
+/// not hold the listener or grow the line.
 fn read_request_line(stream: &std::net::TcpStream) -> String {
     use std::io::Read;
     const MOST_BYTES: usize = 8 * 1024;
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let mut line: Vec<u8> = Vec::new();
+    let mut request: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
     let mut reader = stream;
-    while line.len() < MOST_BYTES && !line.contains(&b'\n') && std::time::Instant::now() < end {
+    while request.len() < MOST_BYTES
+        && !request.windows(4).any(|bytes| bytes == b"\r\n\r\n")
+        && std::time::Instant::now() < end
+    {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
-            Ok(read) => line.extend_from_slice(&chunk[..read]),
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
         }
     }
-    let line = match line.iter().position(|byte| *byte == b'\n') {
-        Some(end_of_line) => &line[..end_of_line],
-        None => &line[..],
+    let line = match request.iter().position(|byte| *byte == b'\n') {
+        Some(end_of_line) => &request[..end_of_line],
+        None => &request[..],
     };
     String::from_utf8_lossy(line).into_owned()
 }
@@ -614,15 +615,29 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         .map(|(_, value)| percent_decode(value))
 }
 
-/// Writes a minimal HTML response body to the redirect connection.
-fn write_redirect_response(stream: &mut impl std::io::Write, message: &str) -> std::io::Result<()> {
+/// Answers the redirect connection with a minimal page and ends it.
+/// A close with a part of the request unread resets the connection, and
+/// the browser shows an error in place of the page. So only this side
+/// ends, and the rest of the request is read and dropped until the
+/// browser ends its side, for two seconds at most.
+fn write_redirect_response(mut stream: &std::net::TcpStream, message: &str) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    const ONE_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
     let body = format!("<html><body>{message}</body></html>");
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
-    )
+    )?;
+    // Before the end of this side: macOS takes no option of a socket
+    // whose two sides have ended.
+    stream.set_read_timeout(Some(ONE_SECOND))?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let end = std::time::Instant::now() + ONE_SECOND;
+    let mut rest = [0u8; 4096];
+    while std::time::Instant::now() < end && stream.read(&mut rest)? > 0 {}
+    Ok(())
 }
 
 /// Decodes `application/x-www-form-urlencoded` query values (`%XX` and
@@ -667,13 +682,21 @@ mod tests {
         (listener, address)
     }
 
-    /// Sends one request line and returns what the listener answers.
+    /// Sends a request as a browser does and returns the whole answer.
+    /// The headers are long: cookies belong to a host and not to a
+    /// port, so those of every local web server come along. After a
+    /// reset a browser shows an error, so the connection must end well.
     fn request(address: std::net::SocketAddr, line: &str) -> String {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(address).expect("connect");
-        stream.write_all(line.as_bytes()).expect("send");
+        let cookies = "c".repeat(16 * 1024);
+        stream
+            .write_all(format!("{line}\r\nHost: {address}\r\nCookie: {cookies}\r\n\r\n").as_bytes())
+            .expect("send");
         let mut answer = String::new();
-        let _ = stream.read_to_string(&mut answer);
+        stream
+            .read_to_string(&mut answer)
+            .expect("the whole answer, with no reset");
         answer
     }
 
@@ -702,14 +725,33 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_never_stops_sending_does_not_hold_the_redirect_address() {
+        use std::io::Write;
+        let (listener, address) = loopback();
+        let mut client = std::net::TcpStream::connect(address).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        std::thread::spawn(move || while client.write_all(&[b'a'; 4096]).is_ok() {});
+
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = read_request_line(&server);
+            let _ = write_redirect_response(&server, "page");
+            let _ = ended.send(());
+        });
+
+        end.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the answer ends with the client still sending");
+    }
+
+    #[test]
     fn the_redirect_wait_takes_the_code_with_our_state_and_ignores_the_rest() {
         let (listener, address) = loopback();
         let browser = std::thread::spawn(move || {
             // A probe that sends nothing, a request with a state that
             // is not ours, then the redirect.
             drop(std::net::TcpStream::connect(address).expect("probe"));
-            let stranger = request(address, "GET /?code=stolen&state=other HTTP/1.1\r\n\r\n");
-            let ours = request(address, "GET /?code=4%2F0Aabc&state=ours HTTP/1.1\r\n\r\n");
+            let stranger = request(address, "GET /?code=stolen&state=other HTTP/1.1");
+            let ours = request(address, "GET /?code=4%2F0Aabc&state=ours HTTP/1.1");
             (stranger, ours)
         });
         let code = wait_for_redirect(
@@ -727,10 +769,7 @@ mod tests {
     fn a_refused_consent_ends_the_wait_and_a_deadline_that_passed_is_a_timeout() {
         let (listener, address) = loopback();
         let browser = std::thread::spawn(move || {
-            request(
-                address,
-                "GET /?error=access_denied&state=ours HTTP/1.1\r\n\r\n",
-            )
+            request(address, "GET /?error=access_denied&state=ours HTTP/1.1")
         });
         let denied = wait_for_redirect(
             &listener,
@@ -761,7 +800,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
             )
         });
-        let late = request(address, "GET /?code=late&state=ours HTTP/1.1\r\n\r\n");
+        let late = request(address, "GET /?code=late&state=ours HTTP/1.1");
         assert!(late.starts_with("HTTP/1.1 200 OK"), "{late}");
         assert!(late.contains("vapor auth login"), "{late}");
         drop(server);
