@@ -191,12 +191,13 @@ decide() {
       file="$line"
     fi
     case "$(class_of "$file" "$status")" in
-      core) core=$((core + 1)) ;;
       docs) docs=$((docs + 1)) ;;
       apps) shared=$((shared + 1)) ;;
       macos) need_macos=$((need_macos + 1)) ;;
       windows) need_windows=$((need_windows + 1)) ;;
       linux) need_linux=$((need_linux + 1)) ;;
+      # `core`, and a file whose class did not come back.
+      *) core=$((core + 1)) ;;
     esac
   done <<<"$files"
 
@@ -344,12 +345,16 @@ say() {
   fi
 }
 
+# An answer with no text is no answer, whatever its status: the bash of
+# Git for Windows can end a `$( )` early with status 0. The job then runs
+# in full, so it never skips its work for such an answer.
 MODE="$(decide)"
+[[ -n "$MODE" ]] || MODE=full
 RECORD=""
 if [[ "$MODE" == full ]] && reuses_a_pass; then
-  if CODE="$(code_of_change)"; then
+  if CODE="$(code_of_change)" && [[ -n "$CODE" ]]; then
     RECORD="vapor-$WORKFLOW-passed-$OS-$CODE"
-    if PASS="$(passed_before "$RECORD")"; then
+    if PASS="$(passed_before "$RECORD")" && [[ -n "$PASS" ]]; then
       MODE=passed
       RUN="${PASS%%"$TAB"*}"
       HEAD="${PASS#*"$TAB"}"
