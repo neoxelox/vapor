@@ -246,6 +246,9 @@ pub struct ReconcileWalker {
     /// The renames that this walk found and that wait for work, until
     /// the runtime takes them.
     renames_to_wait_for: Vec<WaitingRename>,
+    /// The folders that this walk found in the cloud, each with the time
+    /// at which its listing was asked for, until the runtime takes them.
+    found_in_the_cloud: Vec<(PathBuf, SystemTime)>,
     /// Cloud folders that earlier walks set aside. Each one that this
     /// walk lists with no error moves to `set_aside_dirs_listed`.
     set_aside_before: std::collections::BTreeSet<PathBuf>,
@@ -352,6 +355,7 @@ impl ReconcileWalker {
             spelling_waits_here: Vec::new(),
             spelling_verdicts: Vec::new(),
             waiting_renames: Vec::new(),
+            found_in_the_cloud: Vec::new(),
             renames_to_wait_for: Vec::new(),
             set_aside_before: std::collections::BTreeSet::new(),
             set_aside_dirs_listed: Vec::new(),
@@ -640,6 +644,12 @@ impl ReconcileWalker {
     /// the folder.
     pub(crate) fn take_renames_to_wait_for(&mut self) -> Vec<WaitingRename> {
         std::mem::take(&mut self.renames_to_wait_for)
+    }
+
+    /// The folders that this walk found in the cloud since the last
+    /// call, each with the time at which its listing was asked for.
+    pub(crate) fn take_found_in_the_cloud(&mut self) -> Vec<(PathBuf, SystemTime)> {
+        std::mem::take(&mut self.found_in_the_cloud)
     }
 
     /// The cloud folders that earlier walks set aside and this walk
@@ -1517,6 +1527,11 @@ impl ReconcileWalker {
             }
             if let Some(folder) = self.set_aside_before.take(&directory) {
                 self.set_aside_dirs_listed.push(folder);
+            }
+            // An empty listing can stand for no folder.
+            if !listing.entries.is_empty() {
+                self.found_in_the_cloud
+                    .push((directory.clone(), requested_at));
             }
             self.compare_directory(
                 sync_mode,

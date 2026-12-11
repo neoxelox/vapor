@@ -947,6 +947,42 @@ fn the_removal_of_the_folder_above_waits_for_the_rename_out_of_it() {
 }
 
 #[test]
+fn a_file_that_holds_the_name_of_the_new_place_leaves_before_the_rename() {
+    let mut files = DOCS.to_vec();
+    files.push(("notes", b"a file of this name"));
+    let mut device = device_with(&files);
+    let waker = with_workers(&mut device);
+    let landed = OpenAtTheEnd(device.cloud.book().landed.clone());
+    landed.hold();
+    let passes = landed.passes();
+    std::fs::write(device.local("docs/big.bin"), b"a large file").expect("new file");
+    tick_until_it_holds_what_is_left(&mut device, &waker, &landed, passes);
+    let before = device.cloud.traffic();
+    device
+        .cloud
+        .remove_seen_at("notes", timestamp_ms(device.now_ms));
+    device.cloud.rename("docs", "notes/docs");
+    tick_with_workers_until(&mut device, &waker, |device| {
+        waiting(device).contains_key("notes/docs")
+    });
+    for _ in 0..90 {
+        device.tick(1_000);
+    }
+    landed.release();
+    rest(&mut device, &waker);
+    let expected: &[(&str, &[u8])] = &[
+        ("notes/docs/a.txt", b"page a"),
+        ("notes/docs/b.txt", b"page b"),
+        ("notes/docs/big.bin", b"a large file"),
+        ("notes/docs/c.txt", b"page c"),
+        ("notes/docs/deep/d.txt", b"page d"),
+    ];
+    assert_both_hold(&device, expected, "after the rename");
+    let (_, downloads, deletes, moves) = traffic_since(&device, &before);
+    assert_eq!((downloads, deletes, moves), (0, 0, Vec::new()));
+}
+
+#[test]
 fn a_rename_that_waits_is_made_while_a_poll_of_an_earlier_runtime_is_out() {
     let mut device = device_with_docs(SyncMode::TwoWay);
     let waker = with_workers(&mut device);
@@ -994,6 +1030,51 @@ fn a_feed_that_does_not_answer_ends_no_wait() {
 
     device.cloud.book().feed_is_down = false;
     device.converge_in_steps_of(1_000);
+    assert_one_folder(&device, AFTER_THE_ACTS);
+}
+
+#[test]
+fn a_feed_that_lost_its_history_leaves_the_wait_to_the_scan_that_follows() {
+    let mut device = device_with_docs(SyncMode::TwoWay);
+    device.cloud.rename_with_no_feed_entry("docs", "papers");
+    device.cloud.book().feed_is_down = true;
+    acts_before_the_report(&device);
+    for _ in 0..LONGEST.as_secs() + 30 {
+        device.tick(1_000);
+    }
+    device.cloud.lose_the_feed_history();
+    device.cloud.book().feed_is_down = false;
+    device.converge_in_steps_of(1_000);
+    assert_one_folder(&device, AFTER_THE_ACTS);
+}
+
+#[test]
+fn an_answer_that_was_read_before_the_rename_ends_no_wait() {
+    // The answer waits for the end of a pause, longer than the wait
+    // for news lasts.
+    let mut device = device_with_docs(SyncMode::TwoWay);
+    let waker = with_workers(&mut device);
+    let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+    device.running().runtime.attach_control(control.clone());
+    let polling = OpenAtTheEnd(device.cloud.book().polling.clone());
+    polling.hold();
+    let passes = polling.passes();
+    tick_with_workers_until(&mut device, &waker, |_| polling.passes() > passes);
+    device.cloud.rename_with_no_feed_entry("docs", "papers");
+    acts_before_the_report(&device);
+    tick_with_workers_until(&mut device, &waker, |device| {
+        waiting(device).contains_key("docs/a.txt")
+    });
+    control.request_pause();
+    device.tick(1_000);
+    polling.release();
+    for _ in 0..LONGEST.as_secs() + 30 {
+        device.tick(1_000);
+    }
+    control.request_resume();
+    device.tick(1_000);
+    device.cloud.announce("docs", "papers");
+    rest(&mut device, &waker);
     assert_one_folder(&device, AFTER_THE_ACTS);
 }
 
@@ -1059,6 +1140,32 @@ fn a_folder_that_came_back_to_the_cloud_is_not_made_again_after_its_next_rename(
     }
     assert!(all_wait(&device, &["docs/a.txt"], FOLDER_NEWS_WAIT_REASON));
     assert!(!device.cloud.root.join("docs").exists(), "made again");
+}
+
+#[test]
+fn a_folder_that_came_back_before_its_files_left_here_has_the_guard_again() {
+    let mut device = device_with_docs(SyncMode::TwoWay);
+    let before = device.cloud.traffic();
+    let parked = device.temp.path().join("parked");
+    std::fs::rename(device.cloud.root.join("docs"), &parked).expect("removed");
+    device
+        .cloud
+        .announce_removal("docs", None, timestamp_ms(device.now_ms));
+    device.tick(1_000);
+    std::fs::rename(&parked, device.cloud.root.join("docs")).expect("restored");
+    device.cloud.book().forget("docs");
+    device.cloud.announce_folder("docs");
+    device.converge_in_steps_of(1_000);
+    assert!(device.local("docs/a.txt").exists());
+    assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
+
+    device.cloud.rename_with_no_feed_entry("docs", "papers");
+    std::fs::write(device.local("docs/a.txt"), b"page a, changed").expect("save");
+    for _ in 0..20 {
+        device.tick(1_000);
+    }
+    assert!(!device.cloud.root.join("docs").exists(), "made again");
+    assert!(all_wait(&device, &["docs/a.txt"], FOLDER_NEWS_WAIT_REASON));
 }
 
 #[test]

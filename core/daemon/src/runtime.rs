@@ -9654,10 +9654,10 @@ impl DaemonRuntime {
             now,
             report,
         )?;
-        let feed_answers = self.remote_poller.feed_reads().answered;
+        let feed_read = self.remote_poller.feed_reads().complete_from;
         for folder in self
             .folder_waits
-            .end_old_waits(&self.state_db, feed_answers, now)?
+            .end_old_waits(&self.state_db, feed_read, now)?
         {
             self.state_db.end_folder_waits_under(&folder, now)?;
         }
@@ -9820,6 +9820,9 @@ impl DaemonRuntime {
         );
         self.remote_poller
             .note_cloud_sizes(walker.take_download_sizes());
+        for (folder, listed_at) in walker.take_found_in_the_cloud() {
+            self.folder_waits.seen_since(&folder, listed_at);
+        }
         done
     }
 

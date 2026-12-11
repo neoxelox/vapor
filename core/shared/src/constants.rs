@@ -1592,9 +1592,9 @@ pub mod engine {
     /// longer has at its path, while the changes feed has not said what
     /// became of the folder. A write there would make a second folder
     /// when the folder has another name or place. The wait ends when
-    /// the feed says what became of the folder, at the first answer of
-    /// the feed `RENAME_HALF_WAIT_MAX_SECONDS` or more after it began,
-    /// or with a scan that compared the folder. It counts no try.
+    /// the feed says what became of the folder, with a read of the feed
+    /// that began `RENAME_HALF_WAIT_MAX_SECONDS` or more after it, or
+    /// with a scan that compared the folder. It counts no try.
     /// A row with this reason, or with the next one, takes the places
     /// of the planner that other due work leaves.
     pub const FOLDER_NEWS_WAIT_REASON: &str =

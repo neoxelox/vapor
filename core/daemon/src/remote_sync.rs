@@ -219,8 +219,11 @@ pub struct RemotePoller {
     cloud_sizes: CloudSizes,
     /// How far the reads of the feed came.
     reads: FeedReads,
-    /// The number of the read in flight.
-    in_flight_read: u64,
+    /// The number of the read in flight, and when it began.
+    in_flight_read: Option<(u64, SystemTime)>,
+    /// A page before the last one of this answer asked for a scan of
+    /// every folder.
+    pages_ask_for_a_scan: bool,
 }
 
 /// How far the reads of the changes feed came in this run: how many
@@ -231,6 +234,11 @@ pub struct RemotePoller {
 pub struct FeedReads {
     pub started: u64,
     pub answered: u64,
+    /// When the last read began that answered for every change before
+    /// it. An answer that asks for a scan of every folder does not (the
+    /// feed lost its place, a new baseline, a change of the root): what
+    /// it does not name is found by that scan.
+    pub complete_from: Option<SystemTime>,
 }
 
 /// The cloud size of each file that a download was queued for, by
@@ -336,7 +344,8 @@ impl RemotePoller {
             removals_taken: std::collections::HashMap::new(),
             cloud_sizes: CloudSizes::default(),
             reads: FeedReads::default(),
-            in_flight_read: 0,
+            in_flight_read: None,
+            pages_ask_for_a_scan: false,
         }
     }
 
@@ -584,7 +593,7 @@ impl RemotePoller {
             self.in_flight = None;
             let kept = self.in_flight_cadence.take();
             let settles = std::mem::take(&mut self.in_flight_settles);
-            let read = std::mem::take(&mut self.in_flight_read);
+            let read = self.in_flight_read.take().unwrap_or((0, now));
             if self.discard_history {
                 // Started before the recovery: whatever it carries is
                 // the outage's history.
@@ -655,7 +664,7 @@ impl RemotePoller {
         self.page_landed = Arc::default();
         let page_landed = Arc::clone(&self.page_landed);
         self.reads.started += 1;
-        let read = self.reads.started;
+        let read = (self.reads.started, now);
         let mut call = ProviderCall::start(mode, "poll-changes", move || {
             let page = provider.poll_changes(
                 cursor.as_deref(),
@@ -668,7 +677,7 @@ impl RemotePoller {
             self.in_flight = Some(call);
             self.in_flight_cadence = Some(cadence);
             self.in_flight_settles = settles;
-            self.in_flight_read = read;
+            self.in_flight_read = Some(read);
             return Ok(report);
         };
         report.polled = true;
@@ -684,15 +693,15 @@ impl RemotePoller {
         Ok(report)
     }
 
-    /// Works the answer of a poll. `read` is the number of the poll,
-    /// and `settles` says that it was the read that the feed owes after
-    /// the quiet of a removal. `landed` is when the answer landed, and
-    /// the cadence that its poll kept.
+    /// Works the answer of a poll. `read` is the number of the poll and
+    /// when it began, and `settles` says that it was the read that the
+    /// feed owes after the quiet of a removal. `landed` is when the
+    /// answer landed, and the cadence that its poll kept.
     #[allow(clippy::too_many_arguments)]
     fn take_answer(
         &mut self,
         result: Result<Result<ChangesPoll, ProviderError>, String>,
-        (read, settles): (u64, bool),
+        ((read, began), settles): ((u64, SystemTime), bool),
         state_db: &mut DurableStateDb,
         env: &mut PollEnv<'_>,
         now: SystemTime,
@@ -711,9 +720,12 @@ impl RemotePoller {
         let Some(poll) = poll else {
             return Ok(());
         };
-        self.apply_poll(poll, state_db, env, now, landed, report)?;
+        self.pages_ask_for_a_scan |= self.apply_poll(poll, state_db, env, now, landed, report)?;
         if !self.more_pages {
             self.reads.answered = self.reads.answered.max(read);
+            if !std::mem::take(&mut self.pages_ask_for_a_scan) {
+                self.reads.complete_from = Some(began);
+            }
         }
         Ok(())
     }
@@ -774,8 +786,10 @@ impl RemotePoller {
         }
     }
 
-    /// Works one answer of the feed. `landed` is when it landed, and
-    /// the cadence that its poll kept.
+    /// Works one page of an answer of the feed. `landed` is when it
+    /// landed, and the cadence that its poll kept. Returns whether the
+    /// page leaves changes that it does not name to a scan of every
+    /// folder.
     fn apply_poll(
         &mut self,
         poll: ChangesPoll,
@@ -784,15 +798,18 @@ impl RemotePoller {
         now: SystemTime,
         landed: (Instant, Option<Duration>),
         report: &mut RemotePollReport,
-    ) -> Result<(), StateDbError> {
+    ) -> Result<bool, StateDbError> {
         let Some(local_root) = env.local_root else {
-            return Ok(());
+            return Ok(true);
         };
         let (landed_at, kept) = landed;
         let landed = kept.map(|kept| (landed_at, kept));
         let (path_filter, sync_mode) = (env.path_filter, env.sync_mode);
         let first_poll = !self.first_poll_done;
         self.first_poll_done = true;
+        // A baseline says where the feed goes on from, and nothing of
+        // what came before.
+        let mut asks_for_a_scan = self.cursor.is_none();
         match poll {
             ChangesPoll::CursorExpired if self.cursor.is_none() => {
                 // A poll with no cursor asks for a baseline, which
@@ -805,6 +822,7 @@ impl RemotePoller {
                 );
             }
             ChangesPoll::CursorExpired => {
+                asks_for_a_scan = true;
                 report.cursor_expired = true;
                 if first_poll {
                     logging::info(
@@ -1199,6 +1217,9 @@ impl RemotePoller {
                     &mut batch,
                     report,
                 )?;
+                asks_for_a_scan |= batch.iter().any(|(path, kind, _)| {
+                    path == local_root && *kind == PendingIntentKind::ReconcileSubtree
+                });
                 enqueue_remote_changes(state_db, &mut batch, report)?;
                 // The intents and the cursor are written in one
                 // transaction of the tick: both are saved, or neither.
@@ -1236,7 +1257,7 @@ impl RemotePoller {
             }
         }
 
-        Ok(())
+        Ok(asks_for_a_scan)
     }
 }
 

@@ -13,15 +13,17 @@
 //! waits.
 //!
 //! Each wait has an end. The first one ends when the feed says what
-//! became of the folder, or at the first answer of the feed that comes
-//! [`LONGEST`] or more after the wait began. An answer is a read that
-//! ended with no error, also one that names nothing about the folder,
-//! and also a new baseline. When the feed never answers, a scan that
-//! compared the folder ends the wait too: it listed the folder above it
-//! in the cloud with no error, so it read the cloud itself. The second
-//! wait ends with the rename, or [`LONGEST`] after the end of the work
-//! that ran at the report. After an end with no rename, the two paths
-//! are worked file by file.
+//! became of the folder, or with a read of the feed that began
+//! [`LONGEST`] or more after the wait and that ended with no error,
+//! also one that names nothing about the folder. An answer that asks
+//! for a scan of every folder (the feed lost its place, or a new
+//! baseline) does not end the wait: that scan does. A scan that
+//! compared the folder ends each wait that began before it, also when
+//! the feed never answers: it listed the folder above it in the cloud
+//! with no error, so it read the cloud itself. The second wait ends
+//! with the rename, or [`LONGEST`] after the end of the work that ran
+//! at the report. After an end with no rename, the two paths are worked
+//! file by file.
 //!
 //! The records are in memory. After a start, a scan compares every
 //! folder, and where the cloud has ids it pairs a folder that has
@@ -39,9 +41,9 @@ use vapor_shared::constants::engine;
 use crate::event_intents::PendingIntentKind;
 use crate::state_db::{DurableStateDb, StateDbError};
 
-/// How long a wait for news lasts before an answer of the feed that
-/// names nothing ends it, and how long a rename waits after the end of
-/// the work that ran at its report.
+/// How long a wait for news lasts before a read of the feed that names
+/// nothing can end it, and how long a rename waits after the end of the
+/// work that ran at its report.
 pub(crate) const LONGEST: Duration = Duration::from_secs(engine::RENAME_HALF_WAIT_MAX_SECONDS);
 
 /// How long a look at the index stands for the folders that wait.
@@ -99,8 +101,6 @@ pub struct FolderWaits {
     told: BTreeMap<PathBuf, SystemTime>,
     /// The renames that wait, in the order of their reports.
     moves: Vec<WaitingMove>,
-    /// How many times the feed had answered at the last look.
-    feed_answers: u64,
     /// When the last look read the index.
     index_looked_at: Option<SystemTime>,
     /// When the scan of every folder that runs began.
@@ -114,7 +114,9 @@ impl FolderWaits {
     /// change that the feed did not report. A removal that the cloud
     /// asked for waits for no news either, because it is news. The
     /// removal of a folder above a rename waits for that rename: the
-    /// files that the rename takes out of the folder are still in it.
+    /// files that the rename takes out of the folder are still in it. A
+    /// file above the new path does not wait: it leaves first, because
+    /// the cloud has a folder under its name now.
     pub(crate) fn hold(
         &self,
         path: &Path,
@@ -122,11 +124,12 @@ impl FolderWaits {
         now: SystemTime,
     ) -> Option<Hold> {
         let removes = kind == PendingIntentKind::ApplyRemoteDelete;
-        if let Some(waiting) = self
-            .moves
-            .iter()
-            .find(|waiting| waiting.holds(path) || (removes && waiting.meets(path)))
-        {
+        if let Some(waiting) = self.moves.iter().find(|waiting| {
+            waiting.holds(path)
+                || (removes
+                    && waiting.meets(path)
+                    && std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir()))
+        }) {
             return Some(Hold {
                 delay: delay(waiting.reported, now),
                 reason: if kind == PendingIntentKind::ReconcileSubtree {
@@ -241,9 +244,10 @@ impl FolderWaits {
     }
 
     /// Ends the waits for news that are over, and returns their folders.
-    /// `feed_answers` counts the answers of the feed in this run. An
-    /// answer that comes [`LONGEST`] or more after a wait began ends that
-    /// wait, whatever it names. A feed that does not answer ends none.
+    /// `feed_read` is when the last read of the feed began that answered
+    /// for every change before it. One that began [`LONGEST`] or more
+    /// after a wait ends that wait, whatever it names. A feed that does
+    /// not answer ends none.
     ///
     /// A folder that the index no longer knows waits for nothing. That
     /// look reads the index for each folder, so it is made once in
@@ -251,11 +255,11 @@ impl FolderWaits {
     pub(crate) fn end_old_waits(
         &mut self,
         state_db: &DurableStateDb,
-        feed_answers: u64,
+        feed_read: Option<SystemTime>,
         now: SystemTime,
     ) -> Result<Vec<PathBuf>, StateDbError> {
-        let answered = self.feed_answers != feed_answers;
-        self.feed_answers = feed_answers;
+        // A time past now is from before the clock went back.
+        let feed_read = feed_read.filter(|began| *began <= now);
         if self.gone.is_empty() {
             return Ok(Vec::new());
         }
@@ -270,7 +274,9 @@ impl FolderWaits {
         for (folder, since) in &mut self.gone {
             // After a clock that went back, the wait counts from now.
             *since = (*since).min(now);
-            let no_news = answered && now.duration_since(*since).unwrap_or_default() >= LONGEST;
+            let no_news = feed_read
+                .and_then(|began| began.duration_since(*since).ok())
+                .is_some_and(|after| after >= LONGEST);
             if no_news {
                 crate::logging::info(
                     "The feed said nothing of a folder that left its path in the cloud; the work under it goes on file by file",
@@ -293,11 +299,12 @@ impl FolderWaits {
     }
 
     /// The scan that began last ended. It read the cloud itself: a folder
-    /// that it found under another path has its rename by now, and one
-    /// that it did not find is not there. So it ends the waits for news
-    /// that began before it, also when the feed never answers. Returns
-    /// their folders. A folder at or under one of `not_compared` waits
-    /// on: the scan did not look at it.
+    /// that it found at its path or under another one waits no more by
+    /// now. So it ends the other waits for news that began before it,
+    /// also when the feed never answers. Returns their folders. A folder
+    /// at or under one of `not_compared` waits on: the scan did not look
+    /// at it. A folder that went into one of them in the cloud does not:
+    /// the scan did not find it, and this wait needs an end.
     pub(crate) fn scan_ended(&mut self, not_compared: &[PathBuf], now: SystemTime) -> Vec<PathBuf> {
         let Some(began) = self.scan_began.take() else {
             return Vec::new();
@@ -446,9 +453,9 @@ mod tests {
                 .map(|folder| folder.as_str().to_string())
         }
 
-        fn ended(&mut self, feed_answers: u64, now: SystemTime) -> Vec<PathBuf> {
+        fn ended(&mut self, feed_read: Option<SystemTime>, now: SystemTime) -> Vec<PathBuf> {
             self.waits
-                .end_old_waits(&self.state_db, feed_answers, now)
+                .end_old_waits(&self.state_db, feed_read, now)
                 .expect("end")
         }
     }
@@ -516,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_for_news_ends_at_the_first_answer_after_its_longest_time() {
+    fn a_wait_for_news_ends_with_a_read_that_began_after_its_longest_time() {
         let mut fixture = Fixture::new();
         let save = fixture.docs().join("a.txt");
         fixture.waits.found_gone(&fixture.docs(), at(0));
@@ -524,16 +531,21 @@ mod tests {
         fixture.waits.found_gone(&fixture.docs(), at(100));
         let longest = LONGEST.as_secs();
 
-        assert!(fixture.ended(1, at(longest - 1)).is_empty());
-        // No answer came since, however long it is.
-        assert!(fixture.ended(1, at(longest * 10)).is_empty());
+        // No read, a read from too early, and one from before the clock
+        // went back, however long the wait is.
+        for read in [None, Some(at(longest - 1)), Some(at(longest * 11))] {
+            assert!(fixture.ended(read, at(longest * 10)).is_empty());
+        }
         assert!(
             fixture
                 .waits
                 .hold(&save, UPLOAD, at(longest * 10))
                 .is_some()
         );
-        assert_eq!(fixture.ended(2, at(longest * 10)), [fixture.docs()]);
+        assert_eq!(
+            fixture.ended(Some(at(longest)), at(longest * 10)),
+            [fixture.docs()]
+        );
         assert_eq!(fixture.waits.hold(&save, UPLOAD, at(longest * 10)), None);
         assert_eq!(fixture.kept_above(&save, SyncMode::TwoWay), None);
         assert!(fixture.waits.is_empty());
@@ -578,15 +590,15 @@ mod tests {
     fn a_wait_ends_when_the_index_no_longer_knows_the_folder() {
         let mut fixture = Fixture::new();
         fixture.waits.found_gone(&fixture.docs(), at(0));
-        assert!(fixture.ended(0, at(0)).is_empty());
+        assert!(fixture.ended(None, at(0)).is_empty());
         fixture
             .state_db
             .remove_sync_index_tree(&fixture.docs())
             .expect("forget");
         // The index is not read at each look.
         let next = INDEX_LOOKS_EVERY.as_secs();
-        assert!(fixture.ended(0, at(next - 1)).is_empty());
-        assert_eq!(fixture.ended(0, at(next)), [fixture.docs()]);
+        assert!(fixture.ended(None, at(next - 1)).is_empty());
+        assert_eq!(fixture.ended(None, at(next)), [fixture.docs()]);
     }
 
     #[test]
@@ -637,8 +649,13 @@ mod tests {
         assert_eq!(fixture.waits.hold(&other, UPLOAD, at(1)), None);
         // The removal of the folder above would take the files that the
         // rename takes out of it. Other work there goes on.
+        // A file there holds the name of the folder, and leaves first.
         let root = fixture.root.clone();
         let removal = PendingIntentKind::ApplyRemoteDelete;
+        std::fs::write(&root, b"a file").expect("a file");
+        assert_eq!(fixture.waits.hold(&root, removal, at(1)), None);
+        std::fs::remove_file(&root).expect("remove");
+        std::fs::create_dir(&root).expect("a folder");
         assert!(fixture.waits.hold(&root, removal, at(1)).is_some());
         assert_eq!(fixture.waits.hold(&root, UPLOAD, at(1)), None);
         // A later rename that touches one of the two goes after it.

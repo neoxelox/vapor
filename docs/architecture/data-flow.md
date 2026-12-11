@@ -1508,7 +1508,8 @@ stays one folder on both sides. Two waits build that, and
    the old and the new path waits (`FOLDER_RENAME_WAIT_REASON`), and a
    scan leaves out both paths. The removal of a folder above one of the
    two waits too: the files that the rename takes out of that folder are
-   still in it. A file that the cloud moves into the folder that waits
+   still in it. The removal of a file above the new path does not wait,
+   because the cloud has a folder under that name now. A file that the cloud moves into the folder that waits
    is not renamed on its own, because that would make a folder at the
    new path. The comparison that follows the rename brings it. When no
    work is left, the tick renames the folder in one step, with its index
@@ -1519,27 +1520,44 @@ stays one folder on both sides. Two waits build that, and
    still the entry when the queue holds the deletion of each indexed
    file that is gone from it, up to the first one that is there. It is
    not when the queue holds the deletion of the folder itself, or when
-   this device has the folder under another path.
+   the folder can be at another path on this device. One of its first
+   files there is enough for that, with the size and the time of its
+   row, so a copy of the folder counts too. The paths are then worked
+   file by file.
 
 | Wait | `two-way` | `pull-only` | `push-only` | It ends |
 | --- | --- | --- | --- | --- |
-| For news of the folder | Yes | No: nothing goes up | No: a save makes the folder again at once, as the tree of this device says | When the feed reports the rename or the removal of the folder, or of one above it, or when the cloud is seen to have the folder there again; else at the first answer of the feed 5 minutes or more after the wait began, or with a scan that compared the folder |
+| For news of the folder | Yes | No: nothing goes up | No: a save makes the folder again at once, as the tree of this device says | When the feed reports the rename or the removal of the folder, or of one above it, or when the cloud is seen to have the folder there again; else with a read of the feed that began 5 minutes or more after the wait, or with a scan that compared the folder |
 | For the work under the folder | Yes | Yes | No: the cloud object is moved back | With the rename; else 5 minutes after the end of the work that ran at the report |
 
-An answer of the feed is a read that ended with no error, also one that
-names nothing about the folder, and also a new baseline. Before the 5
-minutes are over, an answer that names nothing about the folder ends no
-wait. A feed that does not answer ends none at any time, so a device
-that was asleep or offline hears of the rename before it makes the
-folder. A scan of the whole scope ends a wait that began before it,
-except for a folder that it did not look at: it listed the folder above
-in the cloud with no error, and a folder that it found under another
-path has its rename by then. After a wait that ends with no rename, the
-two paths are worked file by file, and a save makes the folder. A save that waits is on this device
-the whole time, so the wait costs time and no data. When the feed
-reports the removal of the folder, a save in it makes the folder
-again, because keeping data wins; a walk then compares the folder, and
-the files that did not change leave this device with the removal.
+A read of the feed ends a wait when it ended with no error, also when it
+names nothing about the folder. It must begin 5 minutes or more after
+the wait: one that began before can miss the rename, however late its
+answer comes. An answer that asks for a scan of every folder ends no
+wait, because it does not name what it missed: the feed lost its place,
+or it is a new baseline. That scan ends the wait. A feed that does not
+answer ends none at any time, so a device that was asleep or offline
+hears of the rename before it makes the folder. A scan of the whole
+scope ends a wait that began before it, except for a folder that it did
+not look at: it listed the folder above in the cloud with no error, and
+a folder that it found under another path has its rename by then. A scan
+that lists the folder at its path in the cloud says that the folder is
+back, so the next rename of it has the guard again. After a wait that
+ends with no rename, the two paths are worked file by file, and a save
+makes the folder. A save that waits is on this device the whole time, so
+the wait costs time and no data. When the feed reports the removal of
+the folder, a save in it makes the folder again, because keeping data
+wins; a walk then compares the folder, and the files that did not change
+leave this device with the removal.
+
+*What stays, by decision.* A scan ends the wait also when it could not
+list the folder that the renamed folder went into. A wait that stayed
+for each incomplete scan could have no end, where the feed never
+answers. It needs both at the same time: a feed that is silent, and a
+cloud folder that cannot be listed. The user can then see two folders in
+the cloud. The one with the old name holds the files that were saved in
+that time, and the one with the new name holds the other files and the
+earlier version of the saved ones. No file is lost.
 
 The waits count no try, they are never in the count of blocked work,
 and `vapor status` shows the reason of each. A later report that

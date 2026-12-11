@@ -633,17 +633,6 @@ pub(crate) fn moved_on_this_device(
     if fs::symlink_metadata(gone).is_ok() {
         return Ok(None);
     }
-    new_place_on_this_device(state_db, volumes, local_root, gone, is_folder)
-}
-
-/// The look of [`moved_on_this_device`], whatever is at `gone` now.
-fn new_place_on_this_device(
-    state_db: &DurableStateDb,
-    volumes: Option<&crate::volumes::VolumeBoundary>,
-    local_root: &Path,
-    gone: &Path,
-    is_folder: bool,
-) -> Result<Option<PathBuf>, StateDbError> {
     let rows = if is_folder {
         let rows = state_db.sync_index_first_rows_under(gone, TWIN_EVIDENCE_ROWS)?;
         if rows.is_empty() {
@@ -655,26 +644,7 @@ fn new_place_on_this_device(
     } else {
         Vec::new()
     };
-    let mut candidates = std::collections::BTreeSet::new();
-    for kind in [
-        PendingIntentKind::Upload,
-        PendingIntentKind::Rename,
-        PendingIntentKind::ReconcileSubtree,
-    ] {
-        for queued in state_db.queued_paths_of_kind(kind)? {
-            // A folder that holds `gone` is not the entry, and nor is
-            // a folder above it.
-            let mut at = Some(queued.as_path());
-            while let Some(path) = at.filter(|path| {
-                *path != local_root && path.starts_with(local_root) && !gone.starts_with(path)
-            }) {
-                if !path.starts_with(gone) {
-                    candidates.insert(path.to_path_buf());
-                }
-                at = if is_folder { path.parent() } else { None };
-            }
-        }
-    }
+    let candidates = places_in_the_queue(state_db, local_root, gone, is_folder)?;
     let volumes = volumes.map(crate::volumes::VolumeBoundary::look);
     let mut twin = None;
     for (looked, candidate) in candidates.into_iter().enumerate() {
@@ -702,6 +672,38 @@ fn new_place_on_this_device(
         }
     }
     Ok(twin)
+}
+
+/// The paths of the queued uploads, renames, and scans, and for a
+/// folder also each folder above them. The entry at `gone`, what is in
+/// it, and the folders that hold it are left out.
+fn places_in_the_queue(
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    gone: &Path,
+    is_folder: bool,
+) -> Result<std::collections::BTreeSet<PathBuf>, StateDbError> {
+    let mut candidates = std::collections::BTreeSet::new();
+    for kind in [
+        PendingIntentKind::Upload,
+        PendingIntentKind::Rename,
+        PendingIntentKind::ReconcileSubtree,
+    ] {
+        for queued in state_db.queued_paths_of_kind(kind)? {
+            // A folder that holds `gone` is not the entry, and nor is
+            // a folder above it.
+            let mut at = Some(queued.as_path());
+            while let Some(path) = at.filter(|path| {
+                *path != local_root && path.starts_with(local_root) && !gone.starts_with(path)
+            }) {
+                if !path.starts_with(gone) {
+                    candidates.insert(path.to_path_buf());
+                }
+                at = if is_folder { path.parent() } else { None };
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 /// Why a move is not owed to the cloud: another one has a name in its
@@ -886,8 +888,8 @@ fn folder_still_holds_its_rows(
 ///
 /// A folder that the user moved away has its deletions in the queue
 /// too, and another one can be at its path by now. So none of this holds
-/// when the deletion of the folder itself is queued, or when an entry on
-/// this device is the folder under another path.
+/// when the deletion of the folder itself is queued, or when the folder
+/// can be at another path on this device ([`can_be_at_another_place`]).
 fn the_user_emptied_the_folder(
     state_db: &DurableStateDb,
     volumes: Option<&crate::volumes::VolumeBoundary>,
@@ -931,10 +933,88 @@ fn the_user_emptied_the_folder(
             }
         }
     }
-    Ok(
-        renamed_next_to(state_db, volumes, local_root, folder, true)?.is_none()
-            && new_place_on_this_device(state_db, volumes, local_root, folder, true)?.is_none(),
-    )
+    Ok(!can_be_at_another_place(
+        state_db, volumes, local_root, folder,
+    )?)
+}
+
+/// Whether the folder that the index holds at `folder` can be at
+/// another path on this device. One of its first files is enough: with
+/// the size and the time of its row, at the same place under a folder
+/// next to this one, under a place in the queue, or under a folder that
+/// synced the same file. A copy answers `true` too, and so does a look
+/// that could not read everything: only the clear "no" counts.
+fn can_be_at_another_place(
+    state_db: &DurableStateDb,
+    volumes: Option<&crate::volumes::VolumeBoundary>,
+    local_root: &Path,
+    folder: &Path,
+) -> Result<bool, StateDbError> {
+    if crate::executor::verify_within_local_root(local_root, folder).is_err() {
+        return Ok(true);
+    }
+    let Some(entries) = folder.parent().and_then(|parent| fs::read_dir(parent).ok()) else {
+        return Ok(true);
+    };
+    let mut places = places_in_the_queue(state_db, local_root, folder, true)?;
+    let rows = state_db.sync_index_first_rows_under(folder, TWIN_EVIDENCE_ROWS)?;
+    for row in &rows {
+        let Ok(below) = row.path.strip_prefix(folder) else {
+            continue;
+        };
+        places.extend(
+            state_db
+                .sync_index_by_content_and_name(
+                    &row.content_hash,
+                    row.size_bytes,
+                    below,
+                    TWIN_SEARCH_ENTRIES,
+                )?
+                .iter()
+                .filter_map(|path| path.ancestors().nth(below.components().count()))
+                .map(Path::to_path_buf),
+        );
+    }
+    for (read, entry) in entries.enumerate() {
+        let Ok(entry) = entry else {
+            return Ok(true);
+        };
+        if read >= TWIN_SEARCH_ENTRIES {
+            return Ok(true);
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            places.insert(entry.path());
+        }
+    }
+    places.retain(|place| !place.starts_with(folder));
+    if places.len() > TWIN_SEARCH_ENTRIES {
+        return Ok(true);
+    }
+    let volumes = volumes.map(crate::volumes::VolumeBoundary::look);
+    Ok(places.iter().any(|place| {
+        !volumes
+            .as_ref()
+            .is_some_and(|volumes| volumes.path_is_outside(place))
+            && crate::executor::verify_within_local_root(local_root, place).is_ok()
+            && holds_a_file_of_the_rows(place, folder, &rows)
+    }))
+}
+
+/// Whether one file of `rows`, index rows under `rows_at`, is at the
+/// same place under `candidate`, with its size and its time.
+fn holds_a_file_of_the_rows(
+    candidate: &Path,
+    rows_at: &Path,
+    rows: &[crate::state_db::SyncIndexEntry],
+) -> bool {
+    let mut folders_on_the_way = std::collections::BTreeSet::new();
+    rows.iter().any(|row| {
+        row.path.strip_prefix(rows_at).is_ok_and(|below| {
+            let file = candidate.join(below);
+            is_reached_in(candidate, &file, &mut folders_on_the_way)
+                && file_is_what_its_row_holds(&file, row)
+        })
+    })
 }
 
 /// How many index rows [`the_user_emptied_the_folder`] reads at most,
@@ -1435,21 +1515,30 @@ mod tests {
             let path = self.root.join(name);
             fs::create_dir_all(path.parent().expect("parent")).expect("folders");
             fs::write(&path, body).expect("seed");
-            let modified = fs::metadata(&path)
-                .and_then(|metadata| metadata.modified())
-                .ok();
+            self.record(&path);
+            path
+        }
+
+        /// The index row of the file at `path`, as a sync leaves it.
+        fn record(&mut self, path: &Path) {
+            let metadata = fs::metadata(path).expect("a file");
             self.state_db
                 .set_sync_index(
-                    &path,
+                    path,
                     "hash",
-                    body.len() as u64,
-                    modified,
+                    metadata.len(),
+                    metadata.modified().ok(),
                     None,
                     "op",
                     now(),
                 )
                 .expect("index");
-            path
+        }
+
+        fn queue(&mut self, path: &Path, kind: PendingIntentKind) {
+            self.state_db
+                .enqueue_intent(path, kind, now())
+                .expect("queue");
         }
 
         fn renames(&mut self, sync_mode: SyncMode) -> DeviceRenames<'_> {
@@ -1481,6 +1570,114 @@ mod tests {
                 cloud_at: cloud_at.to_path_buf(),
             };
             owe_cloud_move(&mut self.state_db, &self.root, owed, None, now()).expect("owe")
+        }
+    }
+
+    /// The user moved the synced folder and made another one at its
+    /// path, and the cloud then renames the old one. The new folder is
+    /// not the synced one, also while nothing proves where that one is:
+    /// a file of it has synced there, or all of them, the user removed
+    /// one of them, or it has a copy.
+    #[test]
+    fn a_new_folder_at_the_path_of_one_that_moved_here_is_not_the_synced_one() {
+        #[derive(Clone, Copy, Debug)]
+        enum Why {
+            OneSynced,
+            AllSyncedInAnotherFolder,
+            OneRemoved,
+            Copied,
+        }
+        for why in [
+            Why::OneSynced,
+            Why::AllSyncedInAnotherFolder,
+            Why::OneRemoved,
+            Why::Copied,
+        ] {
+            let mut fixture = Fixture::new();
+            let root = fixture.root.clone();
+            let names: Vec<String> = (0..20).map(|n| format!("{n:02}.txt")).collect();
+            for name in &names {
+                fixture.synced(&format!("docs/{name}"), name.as_bytes());
+            }
+            let docs = root.join("docs");
+            let archive = match why {
+                Why::AllSyncedInAnotherFolder => root.join("old").join("archive"),
+                _ => root.join("archive"),
+            };
+            fs::create_dir_all(archive.parent().expect("parent")).expect("its folder");
+            fs::rename(&docs, &archive).expect("another place");
+            fs::create_dir(&docs).expect("a new folder");
+            fs::write(docs.join("new.txt"), b"mine").expect("a new file");
+            for name in &names {
+                fixture.queue(&docs.join(name), PendingIntentKind::Delete);
+                match why {
+                    Why::AllSyncedInAnotherFolder => {
+                        fixture.record(&archive.join(name));
+                    }
+                    _ => fixture.queue(&archive.join(name), PendingIntentKind::Upload),
+                }
+            }
+            match why {
+                Why::OneSynced => fixture.record(&archive.join("05.txt")),
+                Why::AllSyncedInAnotherFolder => {}
+                Why::OneRemoved => fs::remove_file(archive.join("05.txt")).expect("remove"),
+                Why::Copied => {
+                    let copy = root.join("copy");
+                    fs::create_dir(&copy).expect("a copy");
+                    for name in &names {
+                        let modified = fs::metadata(archive.join(name))
+                            .and_then(|metadata| metadata.modified())
+                            .expect("time");
+                        fs::copy(archive.join(name), copy.join(name)).expect("copy");
+                        fs::File::options()
+                            .write(true)
+                            .open(copy.join(name))
+                            .and_then(|file| file.set_modified(modified))
+                            .expect("its time");
+                    }
+                }
+            }
+
+            let settled = fixture
+                .renames(SyncMode::TwoWay)
+                .settle(&docs, &root.join("papers"), true, None)
+                .expect("settle");
+
+            assert!(
+                matches!(settled, CloudMove::FileByFile(_)),
+                "{why:?}: {settled:?}"
+            );
+            assert!(docs.join("new.txt").is_file(), "{why:?}");
+        }
+    }
+
+    /// The first files of the folder are gone here, and the queue does
+    /// not say that the user removed them in this folder.
+    #[test]
+    fn a_folder_whose_files_are_gone_with_no_deletion_of_each_is_not_the_synced_one() {
+        for folder_is_queued in [false, true] {
+            let mut fixture = Fixture::new();
+            let docs = fixture.root.join("docs");
+            for n in 0..20 {
+                let path = fixture.synced(&format!("docs/{n:02}.txt"), b"page");
+                fs::remove_file(&path).expect("remove");
+                if folder_is_queued || n > 0 {
+                    fixture.queue(&path, PendingIntentKind::Delete);
+                }
+            }
+            fs::write(docs.join("new.txt"), b"mine").expect("a new file");
+            if folder_is_queued {
+                fixture.queue(&docs, PendingIntentKind::Delete);
+            }
+            let to = fixture.root.join("papers");
+            let settled = fixture
+                .renames(SyncMode::TwoWay)
+                .settle(&docs, &to, true, None)
+                .expect("settle");
+            assert!(
+                matches!(settled, CloudMove::FileByFile(_)),
+                "{folder_is_queued}: {settled:?}"
+            );
         }
     }
 
