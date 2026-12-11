@@ -265,6 +265,18 @@ and a label only, so the app would have had to guess the danger.
 |---|---|
 | D54 | Each option of a question says what it loses: `none`, `trash` (an undo exists), or `permanent`. The core computes the value when the question is read, from the settings of that moment, and stores none. A surface asks for a confirmation before an option that loses data for good (coordinator, 2026-12-11). |
 
+### Round 14, 2026-12-11
+
+The Mac app gets a pane for the trash, and it calls `vapor trash` with
+`--json`. A disk that was away left its place out with no word. An
+empty could remove items that came after the list that the user saw. A
+refused restore gave a text of the system, and no cause that an app
+can name.
+
+| # | Decision |
+|---|---|
+| D55 | `vapor trash list` names each place that it could not read, with its profile, its folder, a code (`away` or `unreadable`), and the reason, and still succeeds. A folder with no marker is `away`, and so is a local folder that a profile adopted and that is not there. The reason says only what is known: the disk may not be connected. The list gives a count, a size, and a mark for each profile and place. `vapor trash empty --yes --mark` removes the set that has the mark, or refuses with the code `trash-changed` and removes nothing. With no mark, `empty` does what it did, but leaves a file whose name no list can show. A refused `vapor trash restore` gives a code too, and a code names a cause only where Vapor checked that cause itself: `trash-in-use`, `trash-gone`, `trash-blocked`, and `trash-restore-failed` for the rest, with the text of before (coordinator, 2026-12-11). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

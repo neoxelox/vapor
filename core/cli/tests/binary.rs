@@ -822,7 +822,10 @@ fn decisions_and_trash_are_empty_and_well_formed_on_a_fresh_home() {
 
     let trash = vapor(home.path(), &["trash", "list", "--json"]);
     assert!(trash.status.success(), "{}", stderr(&trash));
-    assert_eq!(json(&trash)["entries"], serde_json::json!([]));
+    assert_eq!(
+        json(&trash),
+        serde_json::json!({ "entries": [], "places": [], "unread": [] })
+    );
 
     let missing = vapor(
         home.path(),
@@ -846,6 +849,82 @@ fn decisions_and_trash_are_empty_and_well_formed_on_a_fresh_home() {
     let missing = vapor(home.path(), &["trash", "restore", "nope"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr(&missing).contains("nope"), "{}", stderr(&missing));
+}
+
+/// A refused trash command is an answer that is a no: with `--json` it
+/// goes to stdout alone, with a code, and else to stderr alone.
+#[test]
+fn a_refused_trash_command_gives_a_code_on_stdout_with_json() {
+    let home = TempDir::new().expect("home");
+    let restore: &[&str] = &["trash", "restore", "nope"];
+    let empty: &[&str] = &[
+        "trash",
+        "empty",
+        "--yes",
+        "--profile",
+        "default",
+        "--location",
+        "device",
+        "--mark",
+        "0123456789abcdef",
+    ];
+    for (args, code, message) in [
+        (restore, "trash-gone", "no trash holds entry nope"),
+        (
+            empty,
+            "trash-changed",
+            "the trash of profile default on this device holds other items than the list with \
+             this mark, or it cannot be read; nothing was removed. List it again with `vapor \
+             trash list`",
+        ),
+    ] {
+        let text = vapor(home.path(), args);
+        assert_eq!(text.status.code(), Some(1), "{args:?}");
+        assert!(stdout(&text).is_empty(), "{args:?}");
+        assert_eq!(stderr(&text), format!("vapor: {message}\n"));
+
+        let answer = vapor(home.path(), &[args, &["--json"]].concat());
+        assert_eq!(answer.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&answer).is_empty(), "{}", stderr(&answer));
+        assert_eq!(
+            json(&answer),
+            serde_json::json!({ "code": code, "message": message })
+        );
+    }
+
+    // With no `vapor.json` to read, no one knows every place.
+    std::fs::write(home.path().join("vapor.json"), "{").expect("damage");
+    let answer = vapor(home.path(), &["trash", "restore", "nope", "--json"]);
+    assert_eq!(answer.status.code(), Some(1));
+    assert_eq!(json(&answer)["code"], "trash-restore-failed");
+}
+
+/// A mark is the one of one profile and one place, and an empty that
+/// takes it asks nothing.
+#[test]
+fn a_mark_needs_yes_and_the_profile_and_the_place() {
+    let home = TempDir::new().expect("home");
+    let partners: [&[&str]; 3] = [
+        &["--yes"],
+        &["--profile", "default"],
+        &["--location", "cloud"],
+    ];
+    for missing in 0..partners.len() {
+        let mut args = vec!["trash", "empty", "--mark", "0123456789abcdef", "--json"];
+        for (index, partner) in partners.iter().enumerate() {
+            if index != missing {
+                args.extend_from_slice(partner);
+            }
+        }
+        let output = vapor(home.path(), &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stdout(&output).is_empty(), "{args:?}");
+        assert!(
+            stderr(&output).contains(partners[missing][0]),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
 }
 
 /// Each option says what it loses, by the settings of the moment when

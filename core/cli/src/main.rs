@@ -297,6 +297,11 @@ enum TrashAction {
         /// Do not ask for a confirmation.
         #[arg(long)]
         yes: bool,
+        /// Remove only the set of items that had this mark in `vapor
+        /// trash list --json`. When the place holds another set now,
+        /// nothing is removed.
+        #[arg(long, value_name = "MARK", requires_all = ["yes", "profile", "location"])]
+        mark: Option<String>,
         /// Print JSON. Needs `--yes`.
         #[arg(long)]
         json: bool,
@@ -1294,6 +1299,20 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
     }
 }
 
+/// The end of a trash command that was refused. With `--json` the
+/// refusal is an answer, as the one of `pause --json` is: it goes to
+/// stdout, and stderr stays empty. The exit code is 1 in both forms.
+fn refuse(refusal: trash_cmd::Refusal, json: bool) -> Result<ExitCode, String> {
+    if !json {
+        return Err(refusal.message);
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&refusal).map_err(|e| e.to_string())?
+    );
+    Ok(ExitCode::from(1))
+}
+
 fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
     let config_path = resolve_configuration_path();
     let loaded = vapor_shared::config::load_from(&config_path);
@@ -1332,13 +1351,18 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
         } => {
             let report = trash_cmd::restore(
                 &loaded.config,
+                !loaded.unreadable,
                 &trash_root,
                 &device_id,
                 &state_directory,
                 &id,
                 profile.as_deref(),
                 location,
-            )?;
+            );
+            let report = match report {
+                Ok(report) => report,
+                Err(refusal) => return refuse(refusal, json),
+            };
             if json {
                 println!(
                     "{}",
@@ -1353,6 +1377,7 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
             profile,
             location,
             yes,
+            mark,
             json,
         } => {
             // The trash can be the last copy of a file. Emptying it is
@@ -1376,6 +1401,12 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
                 profile.as_deref(),
                 location,
             );
+            if let (Some(mark), Some(profile), Some(location)) = (&mark, &profile, location)
+                && let Err(refusal) =
+                    trash_cmd::refuse_another_set(&places, profile, location, mark)
+            {
+                return refuse(refusal, json);
+            }
             if places.is_empty() && !json {
                 println!("The trash is empty.");
                 return Ok(ExitCode::SUCCESS);

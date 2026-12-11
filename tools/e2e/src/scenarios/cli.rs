@@ -174,6 +174,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: trash_commands_reach_the_cloud_trash,
         },
+        Scenario {
+            id: "S201",
+            name: "trash-list-names-a-disk-that-is-away",
+            proves: "vapor trash list --json gives a count, a size, and a mark for each profile and place, and the same mark for the same items after their disk was connected again; empty --yes --mark removes the set that has the mark, and refuses with the code trash-changed and removes nothing when an item came since; with the disk away, the list names both places as away with exit code 0, and its text does not say that the trash is empty; a refused restore --json gives a code",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: trash_list_names_a_disk_that_is_away,
+        },
     ]
 }
 
@@ -1846,6 +1854,153 @@ fn held_throttle_state_keeps_its_reason(ctx: &mut Ctx) -> Result<(), Failure> {
             .any(|(state, reason)| state == "throttled" && reason == USER_ACTIVITY_HELD_REASON),
         "vapor status never said that the state was held; it read {seen:?}"
     );
+    Ok(())
+}
+
+fn trash_list_names_a_disk_that_is_away(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Both folders of the profile are on a disk of their own. The
+    // runtime directory stays on the volume of the sandbox.
+    let mut disk = DiskImage::create(&ctx.sandbox.root, "trash-disk", 64, ImageFs::Apfs)?;
+    let mut home = ctx.primary.clone();
+    home.local = disk.mount_point.join("local");
+    home.cloud = disk.mount_point.join("cloud");
+    fs::create_dir_all(&home.local)?;
+    fs::create_dir_all(&home.cloud)?;
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    let daemon = ctx.start_daemon()?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+    for name in names {
+        write_file(&home.local.join("docs").join(name), format!("{name}\n"))?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, CONVERGE_TIMEOUT)?;
+    for name in names {
+        ctx.wait_exists(&home.cloud.join("docs").join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let listed = || cli.json(&["trash", "list", "--json"]);
+    let place = |location: &str| -> Result<serde_json::Value, Failure> {
+        let listed = listed()?;
+        Ok(listed["places"]
+            .as_array()
+            .and_then(|places| places.iter().find(|place| place["location"] == location))
+            .cloned()
+            .unwrap_or_default())
+    };
+    let holds = |location: &str, count: u64| {
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            &format!("{count} item(s) in the trash, in the place {location}"),
+            || place(location).is_ok_and(|place| place["count"] == count),
+        )
+    };
+    let empty = |location: &str, mark: &serde_json::Value| {
+        cli.run(&[
+            "trash",
+            "empty",
+            "--yes",
+            "--profile",
+            vapor_shared::constants::profile::DEFAULT_PROFILE_ID,
+            "--location",
+            location,
+            "--mark",
+            mark.as_str().unwrap_or("no mark in the list"),
+            "--json",
+        ])
+    };
+
+    // One item in each place, then a second one after the caller read
+    // the marks: both empties refuse, and nothing goes.
+    fs::remove_file(home.local.join("docs/a.txt"))?;
+    fs::remove_file(home.cloud.join("docs/b.txt"))?;
+    holds("cloud", 1)?;
+    holds("device", 1)?;
+    let before = (place("cloud")?, place("device")?);
+    fs::remove_file(home.local.join("docs/c.txt"))?;
+    fs::remove_file(home.cloud.join("docs/d.txt"))?;
+    holds("cloud", 2)?;
+    holds("device", 2)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for (location, old) in [("cloud", &before.0), ("device", &before.1)] {
+        let refused = empty(location, &old["mark"])?;
+        let answer: serde_json::Value = serde_json::from_str(&refused.stdout)
+            .map_err(|error| Failure::new(format!("{error}: {}", refused.combined())))?;
+        ensure!(
+            refused.code == Some(1)
+                && answer["code"] == "trash-changed"
+                && refused.stderr.is_empty(),
+            "an old mark must be refused with a code, on stdout alone: {refused:?}"
+        );
+        let held = place(location)?;
+        ensure!(
+            held["count"] == 2 && held["sizeBytes"] == 2 * "a.txt\n".len(),
+            "a refused empty removed an item: {}",
+            listed()?
+        );
+    }
+
+    // The disk goes. Both places are named, and the command succeeds.
+    ctx.stop_daemon(daemon)?;
+    let connected = listed()?;
+    ensure!(
+        connected["unread"].as_array().is_some_and(Vec::is_empty),
+        "every place is there to read: {connected}"
+    );
+    disk.disconnect();
+    let away = listed()?;
+    let rows: Vec<(&str, &str)> = away["unread"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((row["location"].as_str()?, row["code"].as_str()?)))
+        .collect();
+    ensure!(
+        rows == [("device", "away"), ("cloud", "away")],
+        "the list must name both places of the disk that is away: {away}"
+    );
+    let text = cli.ok(&["trash", "list"])?;
+    ensure!(
+        !text.contains("The trash is empty.") && text.matches("Not read: ").count() == 2,
+        "the text must name the places that were not read: {text}"
+    );
+    let lost = cli.run(&["trash", "restore", "nope", "--json"])?;
+    ensure!(
+        lost.code == Some(1) && lost.stdout.contains("\"trash-restore-failed\""),
+        "an item can be on the disk that is away: {lost:?}"
+    );
+
+    // The same disk again: the same marks, and each removes its set.
+    disk.connect()?;
+    let again = listed()?;
+    ensure!(
+        again == connected,
+        "the list must be the same after the disk came back: {connected}, then {again}"
+    );
+    let gone = cli.run(&["trash", "restore", "nope", "--json"])?;
+    ensure!(
+        gone.code == Some(1) && gone.stdout.contains("\"trash-gone\""),
+        "every place was read: {gone:?}"
+    );
+    for location in ["cloud", "device"] {
+        let emptied = empty(location, &place(location)?["mark"])?;
+        let answer: serde_json::Value = serde_json::from_str(&emptied.stdout)
+            .map_err(|error| Failure::new(format!("{error}: {}", emptied.combined())))?;
+        ensure!(
+            emptied.code == Some(0) && answer["removed"] == 2 && answer[location] == 2,
+            "the mark of the list must remove its set: {emptied:?}"
+        );
+    }
+    ensure!(
+        listed()?["entries"].as_array().is_some_and(Vec::is_empty),
+        "both places were emptied"
+    );
+
+    ctx.start_daemon()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(disk));
     Ok(())
 }
 

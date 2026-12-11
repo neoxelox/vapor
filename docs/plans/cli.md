@@ -162,6 +162,12 @@ profile without it.
   if no daemon is running; never hang. `reconcile` is the user's own
   request for a whole-scope scan: it runs under any throttle state but
   `suspended`, and `--json` returns the daemon's ack for the app shim.
+- `trash`: acts on the files of both places itself, with or without a
+  daemon (`docs/architecture/data-flow.md` §Remote to local). `list`
+  names each place that it could not read, next to what it read, and
+  ends with exit code 0. `empty --mark` binds a removal to the set of
+  items that a caller showed to the user. The fields and the codes of
+  a refusal are in `core/cli/README.md`.
 - `doctor`: reports platform-specific sanity checks: inotify watch limits on
   Linux, Task Scheduler task presence on Windows, LaunchAgent plist presence
   on macOS, `VAPOR_DIR` permissions, daemon binary location + version, and

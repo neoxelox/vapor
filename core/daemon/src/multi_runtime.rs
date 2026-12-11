@@ -2727,7 +2727,12 @@ fn purge_cloud_trashes(
     profiles
         .iter()
         .filter_map(|(cloud_folder, database)| {
-            let identity = crate::root_identity::stored_cloud_identity(database)?;
+            // With no answer from the database, the trash stays whole.
+            let identity = crate::root_identity::stored_identity(
+                database,
+                crate::root_identity::RootSide::Cloud,
+            )
+            .ok()??;
             Some(vapor_providers::filesystem::purge_trash_of_stored(
                 cloud_folder,
                 &identity,

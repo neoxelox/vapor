@@ -1418,6 +1418,50 @@ pub struct NodeId {
     inode: u64,
 }
 
+impl NodeId {
+    /// The number of the entry on its volume. The number of the volume
+    /// is no part of it: a disk can get another one each time that it
+    /// is connected.
+    pub fn number_on_the_volume(self) -> u64 {
+        self.inode
+    }
+}
+
+/// The first failure of a read of many folders that goes on past it. An
+/// entry that went between two looks is none: what was there is gone.
+#[derive(Debug, Default)]
+pub struct FirstFailure(Option<String>);
+
+impl FirstFailure {
+    /// The value of `read`, a read of `path`, or `None` when it failed.
+    pub fn note<T>(&mut self, path: &Path, read: io::Result<T>) -> Option<T> {
+        match read {
+            Ok(value) => Some(value),
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound && self.0.is_none() {
+                    self.0 = Some(format!("cannot read {}: {error}", path.display()));
+                }
+                None
+            }
+        }
+    }
+
+    /// The entries of `folder`. A folder that cannot be listed has none.
+    pub fn entries(&mut self, folder: &Path) -> Vec<std::fs::DirEntry> {
+        let Some(entries) = self.note(folder, std::fs::read_dir(folder)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| self.note(folder, entry))
+            .collect()
+    }
+
+    /// The text of the failure, with the path.
+    pub fn into_text(self) -> Option<String> {
+        self.0
+    }
+}
+
 #[cfg(unix)]
 fn node_in_metadata(metadata: &std::fs::Metadata) -> Option<NodeId> {
     use std::os::unix::fs::MetadataExt;

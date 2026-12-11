@@ -103,33 +103,53 @@ impl DiskImage {
                 String::from_utf8_lossy(&create.stderr)
             )));
         }
+        let mut image = Self {
+            image_path,
+            mount_point,
+            device: None,
+            attached: false,
+        };
+        if let Err(failure) = image.connect() {
+            let _ = std::fs::remove_file(&image.image_path);
+            return Err(failure);
+        }
+        Ok(image)
+    }
+
+    /// Mounts the image at its mount point, as a disk that the user
+    /// connects.
+    pub fn connect(&mut self) -> Result<(), Failure> {
+        std::fs::create_dir_all(&self.mount_point)?;
         // Not quiet: the output names the device of the image.
         let attach = Command::new("hdiutil")
             .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
-            .arg(&mount_point)
-            .arg(&image_path)
+            .arg(&self.mount_point)
+            .arg(&self.image_path)
             .output()?;
         if !attach.status.success() {
-            let _ = std::fs::remove_file(&image_path);
             return Err(Failure::new(format!(
                 "hdiutil attach failed: {}",
                 String::from_utf8_lossy(&attach.stderr)
             )));
         }
-        let device = String::from_utf8_lossy(&attach.stdout)
+        self.device = String::from_utf8_lossy(&attach.stdout)
             .lines()
             .filter_map(|line| line.split_whitespace().next())
             .find(|word| word.starts_with("/dev/disk"))
             .map(str::to_owned);
-        Ok(Self {
-            image_path,
-            mount_point,
-            device,
-            attached: true,
-        })
+        self.attached = true;
+        Ok(())
     }
 
+    /// Detaches the image and deletes it.
     pub fn detach(&mut self) {
+        self.disconnect();
+        let _ = std::fs::remove_file(&self.image_path);
+    }
+
+    /// Detaches the image and keeps it, so that [`Self::connect`] mounts
+    /// the same disk again.
+    pub fn disconnect(&mut self) {
         if !self.attached {
             return;
         }
@@ -165,7 +185,6 @@ impl DiskImage {
         }
         self.attached = false;
         let _ = std::fs::remove_dir(&self.mount_point);
-        let _ = std::fs::remove_file(&self.image_path);
     }
 }
 
