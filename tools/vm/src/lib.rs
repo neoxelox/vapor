@@ -11,6 +11,7 @@
 //!
 //! Process doc: `docs/development/vm-verification.md`.
 
+pub mod app_contract;
 pub mod guest;
 pub mod host;
 pub mod inspecting_proxy;

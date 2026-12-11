@@ -69,6 +69,7 @@ vapor diagnostics [--json]              # per-intent "why is this stuck"
 vapor logs [--tail N]
 vapor doctor [--json]                   # sanity checks, exit 1 on failure
 vapor report [--output DIR] [--keep-paths] [--json]  # support report; names replaced by codes
+vapor uninstall [--empty-trash] [--dry-run] [--yes] [--dialog] [--json]  # removes Vapor, never a synced folder
 vapor run                               # run the daemon in the foreground
 vapor version
 ```
@@ -183,6 +184,14 @@ profile without it.
   ends with exit code 0. `empty --mark` binds a removal to the set of
   items that a caller showed to the user. The fields and the codes of
   a refusal are in `core/cli/README.md`.
+- `uninstall`: looks at everything and gives each refusal before the
+  first change, then removes one step after the other and stops at the
+  first that fails. A second run does what is left. With another
+  runtime directory than the default one it removes that directory
+  only. The whole install goes only for the CLI of the installed app,
+  run by the account itself, so a build in a checkout or a sandbox
+  cannot reach it. The steps and the codes are in
+  `core/cli/README.md`.
 - `doctor`: reports platform-specific sanity checks: inotify watch limits on
   Linux, Task Scheduler task presence on Windows, LaunchAgent plist presence
   on macOS, `VAPOR_DIR` permissions, daemon binary location + version, and

@@ -249,8 +249,18 @@ pub enum SecretAccess {
 /// the directory is not the default one
 /// ([`vapor_shared::runtime_paths::secrets_scope`]).
 pub fn open_store(access: SecretAccess) -> Result<Box<dyn SecretStore>, SecretStoreError> {
+    open_store_behind(CommandSecretStore::from_environment(), access)
+}
+
+/// [`open_store`] with `command`, the secrets program that another
+/// process of this runtime directory uses, in place of the one that the
+/// environment of this process names. `None` is the native store.
+pub fn open_store_behind(
+    command: Option<CommandSecretStore>,
+    access: SecretAccess,
+) -> Result<Box<dyn SecretStore>, SecretStoreError> {
     open_store_from(
-        CommandSecretStore::from_environment(),
+        command,
         access,
         vapor_shared::runtime_paths::secrets_scope(),
         COMMANDS_HAVE_A_TIME_LIMIT

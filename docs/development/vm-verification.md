@@ -564,6 +564,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V63 `pause-one-profile` | shared | The pause of a profile on the Overview holds that profile alone, and its Resume starts it again. |
 | V64 `no-profile` | shared | With no profile the switcher is there and says so, and the Overview says so too. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
+| V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |
+| V90 `uninstall-in-a-terminal` | fresh | `vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the sign-in, the settings, the preferences, the record of the installer, the command, and the app. The synced folders and the trash stay as they were, and after a restart nothing of Vapor runs. A copy of the CLI, another `HOME`, and `sudo`, also with the `HOME` of root, are refused before that, with nothing changed. |
+| V91 `uninstall-with-the-dialog` | fresh | `vapor uninstall --dialog` asks for the password in one dialog of macOS that names `vapor`. A locked login keychain stops it before the dialog, and Don’t Allow in the dialog ends it, each with a code of its own and nothing changed. With the password, and with `--empty-trash`, everything of Vapor goes and the synced folders stay. |
+| V92 `jobs-name-the-app` | fresh | Both job files name the app as the owner of the job, launchd runs both jobs with that key, and the next start of the app writes it into job files of an older version. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 | V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Overview says why under it. |
 | V45 `first-start-writes-no-default` | fresh | After the first start `vapor.json` holds the start-at-login choice and the identity of the device and no other setting, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
@@ -622,11 +626,28 @@ checks that each one is gone. Then it removes its file from the Trash.
 A step of this cleanup that fails does not stop the others. The
 windows that the guest had before stay.
 
-### The contract of `ServiceInstaller`
+### The removal
 
-`V28` runs the contract body of the trait
+`V90` and `V91` run the whole `vapor uninstall`, which no other tier
+does: it removes the installed app, and it needs the password of an
+administrator. The account of the image gets `sudo` with no password,
+so `V90` first writes a rule in the guest that makes `sudo` ask, and
+gives the password through `expect` on a real terminal. `V91` types it
+into the dialog of macOS, with the verb `type` of the driver, and takes
+a screenshot of that dialog. A local build is signed ad hoc, so the
+dialog has a line that Apple could not verify `vapor`.
+
+No scenario can prove how a signed build looks: the dialog with no such
+line, and the two jobs under Vapor in Login Items & Extensions. Both
+wait for the Developer ID (`docs/tasks/macos.md`).
+
+### The contracts of `ServiceInstaller` and `AppInstall`
+
+`V28` runs the contract body of `ServiceInstaller`
 (`core/platform/src/service/contract.rs`) against the native installer
-and the launchd of a fresh guest. The program that does it,
+and the launchd of a fresh guest, and `V97` runs the one of
+`AppInstall` (`core/platform/src/app_install/contract.rs`) against the
+app that the real installer put there. The program that does it,
 `vapor-service-contract`, is a second binary of the `vapor-vm` crate.
 `./scripts/vm.sh` builds it with the harness, and the runner stages it
 next to the installer. The scenario copies it into the guest, runs it,
@@ -634,24 +655,25 @@ and notes one line for each point of the contract. It fails on a point
 that failed, on a point that is missing, and on a job of the contract
 that launchd still has after the run.
 
-Each point installs a job of its own, with a label under
+Each point of `V28` installs a job of its own, with a label under
 `sh.arn.vapor.contract.`, never a label of the product, and removes it
 at its end. Each job runs a copy of the program. The copy writes its
 id, its arguments, and its variables to a file that only its owner
 can read, holds a lock on a file next to it while it lives, and waits
 to be ended.
 
-The program registers real jobs, so it refuses to run unless the
-kernel reports a hypervisor (`kern.hv_vmm_present` is 1) and the
-hardware is a virtual Mac (`hw.model` starts with `VirtualMac`). It
-reads these two values before anything reaches launchd, a read of
-launchd included, and the copy that runs as a job passes the same
-check. A contributor's Mac reads 0 and a model such as
-`Mac14,9`, so a run by hand ends with a refusal that names
-`./scripts/vm.sh --only V28`. A hosted macOS runner of CI is a virtual
-machine and passes the guard too. That is acceptable: a runner is
-disposable, as for Tier E2E `--full`, and no script or workflow runs
-the program there. Tier 1 runs the body against the fake only.
+The program registers real jobs and removes the installed app, so it
+refuses to run unless the kernel reports a hypervisor
+(`kern.hv_vmm_present` is 1) and the hardware is a virtual Mac
+(`hw.model` starts with `VirtualMac`). It reads these two values before
+anything reaches launchd or the app, a read included, and the copy that
+runs as a job passes the same check. A contributor's Mac reads 0 and a
+model such as `Mac14,9`, so a run by hand ends with a refusal that
+names `./scripts/vm.sh --only V28,V97`. A hosted macOS runner of CI is
+a virtual machine and passes the guard too. That is acceptable: a
+runner is disposable, as for Tier E2E `--full`, and no script or
+workflow runs the program there. Tier 1 runs the bodies against the
+fakes only.
 
 The waits leave room for a slow guest: 90 seconds for launchd to do
 what it was asked, and a watch of 15 seconds for what must not happen,
@@ -779,7 +801,7 @@ pace that the daemon reports.
   stand-in. A manual guest with `--internet` can.
 - **Gatekeeper and notarization.** The image has Gatekeeper and System
   Integrity Protection off, and a local build is signed ad hoc.
-- **An upgrade** from an older release, and what a removal leaves.
+- **An upgrade** from an older release.
 - **The idle pace on real inputs.** A daemon that reads the guest
   itself gives `throttled` for causes that no scenario controls, so
   the scenario of the idle pace gives it neutral inputs (see "The pace

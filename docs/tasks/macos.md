@@ -152,26 +152,42 @@ Exit gate:
       installer of release N-1 in a fresh guest, then the one of N,
       then the one of N-1 again, which is a rollback.
       It needs the older installer as an input of the run.
-- [ ] M5-5 What a removal leaves behind. An installer has no
-      uninstaller: after the user moves `Vapor.app` to the Trash, the
-      link at `/usr/local/bin/vapor` points at nothing, and the two
-      LaunchAgents point at binaries that are gone.
-      `docs/product/install.md` gives the removal by hand today, as
-      six commands. Decide between a `vapor` command that removes the
-      install and a menu item in the app. Check also what macOS itself
-      keeps after the app is gone: the login item of the app and the
-      privacy answers. A fresh guest of Tier VM
-      (`docs/development/vm-verification.md`) is the Mac to check it
-      on, and the scenario that proves the removal belongs there.
-- [ ] M5-7 Three notifications at the first start, and how macOS lists
-      Vapor's background items. The first start gives "Login Item
-      Added" for the app, and one "App Background Activity" each for
-      `vapor` and `vapord`, named by their executables. In Login Items
-      & Extensions the two jobs are items of an unknown developer, not
-      of Vapor. Check what a signed build shows. Then decide whether
-      the app should register the two jobs through `SMAppService`, so
-      that they belong to Vapor and the user sees one item; the CLI
-      must still install the service with no app.
+- [ ] M5-5 "Uninstall Vapor…" in Settings (D17 of
+      `docs/specs/2026-11-29-mac-app-ux.md`). The command is there:
+      `vapor uninstall`, with `--dialog` for a caller that has no
+      terminal. The app part is left:
+      - One alert says what goes and what stays, as `vapor uninstall
+        --dry-run --json` reports it, with a box for the trash
+        (`--empty-trash`). Then the app runs the command with
+        `--dialog --yes --json` and ends itself.
+      - The app removes its login item before the command, because
+        macOS lets no other program do it, and registers it again when
+        the command ends with any code but `step-failed`. With every
+        other code nothing changed.
+      - The app writes no log line once the command runs: one line
+        makes `~/.vapor` again.
+      - The app gives the command more than its usual 30 seconds. A
+        person types a password in that time.
+      - After `vapor uninstall` in a terminal, macOS still shows Vapor
+        under "Open at Login", and the text of the command says how to
+        remove the line. A mode of the app binary that removes the
+        login item and ends with no window closes that: the command
+        calls it one time, before it removes the app.
+- [ ] M5-7 What a signed build shows for the background items. The
+      first start gives "Login Item Added" for the app, and one "App
+      Background Activity" each for `vapor` and `vapord`. In Login
+      Items & Extensions the two jobs are items of an unknown
+      developer. Both job files name the app now
+      (`AssociatedBundleIdentifiers`, D18 of
+      `docs/specs/2026-11-29-mac-app-ux.md`). On an unsigned build that
+      changes nothing on the screen. Check with the Developer ID that
+      macOS lists both jobs under Vapor, and count the notifications of
+      the first start. Check on the same build that the administrator
+      dialog of `vapor uninstall --dialog` has no line that Apple could
+      not verify `vapor`: an unsigned build has that line. Check too
+      that `vapor uninstall` removes that app from a terminal that has
+      no permission for App Management. macOS protects a notarized app
+      with it, and whether it stops root is not known.
 
 Exit gate:
 

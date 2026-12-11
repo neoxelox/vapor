@@ -13,6 +13,7 @@ pub mod menu;
 pub mod sign_in;
 pub mod states;
 pub mod trash;
+pub mod uninstall;
 pub mod window;
 
 pub fn all() -> Vec<Scenario> {
@@ -27,6 +28,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(finder::scenarios());
     list.extend(keychain::scenarios());
     list.extend(sign_in::scenarios());
+    list.extend(uninstall::scenarios());
     list.sort_by_key(|scenario| scenario.id);
     list
 }

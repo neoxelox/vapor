@@ -450,7 +450,9 @@ pub fn secret_key(profile_id: &str, provider: &str, item: &str) -> String {
 /// The profile id, the provider, and the item that a name of
 /// [`secret_key`] holds. `None` for a name that it did not make.
 pub fn secret_key_parts(name: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = name.strip_prefix("auth.")?.split('.');
+    let mut parts = name
+        .strip_prefix(constants::secrets::SIGN_IN_PREFIX)?
+        .split('.');
     let (profile_id, provider, item) = (parts.next()?, parts.next()?, parts.next()?);
     (parts.next().is_none() && is_valid_profile_id(profile_id))
         .then_some((profile_id, provider, item))
