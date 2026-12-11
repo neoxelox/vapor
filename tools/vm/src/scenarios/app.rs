@@ -10,16 +10,13 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS};
 
 use crate::scenario::{
-    Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_STATUS, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT,
-    MAIN_WINDOW, MENU_AUTO_LAUNCH, MENU_BAR_ITEM, MENU_OPEN, MENU_QUIT, MENU_RESTART,
-    MENU_SYNC_NOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
+    APP_MENU_SETTINGS, Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_STATUS, DIAGNOSTICS_VERSION,
+    GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_AUTO_LAUNCH, MENU_BAR_ITEM, MENU_OPEN, MENU_QUIT,
+    MENU_RESTART, MENU_SYNC_NOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
     SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
-/// The Settings item of the app menu. SwiftUI adds it and gives it no
-/// identifier; its title is the system's own.
-const APP_MENU_SETTINGS: &str = "title=Settings…";
 /// The close button of a window, a control of macOS.
 const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
 /// The provider line of the Diagnostics page.
@@ -96,9 +93,15 @@ fn menu(ctx: &mut Ctx) -> Result<(), Failure> {
     // The status line joins the state and the provider with the
     // separator of the catalog.
     let separator = ctx.copy.get("status_line_format")?.replace("%@", "");
-    let status = ctx
-        .app()
-        .wait_for(&format!("title~={separator}"), Some(MENU_BAR_ITEM))?;
+    // The app that just started says Checking, with no provider, until
+    // the daemon answers it too.
+    let status = ctx.app().wait(
+        &format!("title~={separator}"),
+        Some(MENU_BAR_ITEM),
+        STATUS_TIMEOUT,
+        "the status line of the menu to name the state and the provider",
+        Node::is_on_screen,
+    )?;
     ensure!(
         !status.is_enabled(),
         "the status line `{}` must not be an action",

@@ -359,7 +359,8 @@ file, so it holds the profile instead of failing work
   paused (`docs/tasks/core.md`). In the macOS app the menu bar mark turns orange, and
   the Dashboard and the menu show the notice with a Sign In button,
   which runs `vapor auth login --profile <id> --browser` from
-  the bundled CLI.
+  the bundled CLI. When that command fails, its reason shows under the
+  button and in the menu, such as a login keychain that is locked.
 - **Recovery.** `vapor auth login` replaces the stored token set. The
   provider dropped its cached tokens when Google refused them, so the
   daemon's next root check (every 15 seconds) reads the secret store

@@ -3,8 +3,8 @@ import Testing
 
 @testable import VaporCore
 
-// Contract tests for the `vapor service … --json` subprocess bridge
-//. The JSON fixtures mirror the Rust renderer in
+// Contract tests for the `vapor service … --json` subprocess bridge.
+// The JSON fixtures mirror the Rust renderer in
 // `core/cli/src/commands/service.rs`
 // (`json_contract_*` tests lock the same shapes on that side).
 
@@ -20,19 +20,19 @@ func bootstrapRunsServiceBootstrapWithJSONFlagAndDecodesStarted() throws {
 }
 
 @Test
-func installAndStartAndStopComposeExpectedArguments() throws {
+func installAndRestartAndStopComposeExpectedArguments() throws {
   let runner = ScriptedCLIRunner(standardOutput: #"{"result":"started"}"#)
   let controller = VaporCLIServiceController(runner: runner)
 
   _ = try controller.installAndEnable()
-  _ = try controller.startDaemon()
+  _ = try controller.restartDaemon()
   runner.standardOutput = #"{"result":"stopped"}"#
   try controller.stopDaemon()
 
   #expect(
     runner.invocations == [
       ["service", "install", "--json"],
-      ["service", "start", "--json"],
+      ["service", "restart", "--json"],
       ["service", "stop", "--json"],
     ]
   )
@@ -67,7 +67,7 @@ func deferredStartDecodesRemainingSeconds() throws {
   )
   let controller = VaporCLIServiceController(runner: runner)
 
-  let result = try controller.startDaemon()
+  let result = try controller.bootstrap()
 
   #expect(result == .relaunchDeferred(1.5))
 }
@@ -77,18 +77,19 @@ func crashLoopPausedActionDecodesToInfiniteDeferral() throws {
   let runner = ScriptedCLIRunner(standardOutput: #"{"result":"crash-loop-paused"}"#)
   let controller = VaporCLIServiceController(runner: runner)
 
-  let result = try controller.startDaemon()
+  let result = try controller.bootstrap()
 
   #expect(result == .relaunchDeferred(.infinity))
 }
 
 @Test
-func statusDecodesTheFullReport() throws {
+func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: """
       {
         "status": "crash-loop-paused",
         "label": "sh.arn.vapor.daemon",
+        "health": "crash-loop-paused",
         "autoLaunch": true,
         "crashLoop": {
           "paused": true,
@@ -101,49 +102,32 @@ func statusDecodesTheFullReport() throws {
   )
   let controller = VaporCLIServiceController(runner: runner)
 
-  let snapshot = try controller.status()
+  #expect(
+    try controller.status()
+      == ServiceStatusSnapshot(health: .crashLoopPaused, autoLaunchEnabled: true))
 
-  #expect(runner.invocations == [["service", "status", "--json"]])
-  #expect(snapshot.status == "crash-loop-paused")
-  #expect(snapshot.label == "sh.arn.vapor.daemon")
-  #expect(snapshot.autoLaunchEnabled)
-  #expect(snapshot.crashLoopPaused)
-  #expect(snapshot.consecutiveCrashes == 5)
-}
-
-@Test
-func healthIsReadFromStatusAndNeverThroughCheck() throws {
-  // The keys of a status report that the health read uses; the report
-  // carries more, which the decoder ignores.
-  let runner = ScriptedCLIRunner(standardOutput: #"{"status":"running","health":"running"}"#)
-  let controller = VaporCLIServiceController(runner: runner)
-
-  #expect(try controller.checkDaemonHealth() == .running)
-
-  runner.standardOutput = #"{"status":"not-installed","health":"not-installed"}"#
-  #expect(try controller.checkDaemonHealth() == .notInstalled)
-
+  func health(_ report: String) throws -> ServiceHealthOutcome {
+    runner.standardOutput = report
+    return try controller.status().health
+  }
+  #expect(try health(#"{"health":"running","autoLaunch":false}"#) == .running)
+  #expect(try health(#"{"health":"not-installed","autoLaunch":false}"#) == .notInstalled)
   // A service manager out of reach has no job of this install.
-  runner.standardOutput = #"{"status":"not-reached","health":"not-reached"}"#
-  #expect(try controller.checkDaemonHealth() == .notInstalled)
-
-  runner.standardOutput = #"{"status":"stopped","health":"stopped-expected"}"#
-  #expect(try controller.checkDaemonHealth() == .stoppedExpected)
-
-  runner.standardOutput =
-    #"{"status":"stopped","health":"restart-deferred","remainingSeconds":2.0}"#
-  #expect(try controller.checkDaemonHealth() == .restartDeferred(2.0))
-
-  runner.standardOutput = #"{"status":"crash-loop-paused","health":"crash-loop-paused"}"#
-  #expect(try controller.checkDaemonHealth() == .crashLoopPaused)
+  #expect(try health(#"{"health":"not-reached","autoLaunch":false}"#) == .notInstalled)
+  #expect(try health(#"{"health":"stopped-expected","autoLaunch":false}"#) == .stoppedExpected)
+  #expect(
+    try health(#"{"health":"restart-deferred","remainingSeconds":2.0,"autoLaunch":false}"#)
+      == .restartDeferred(2.0))
+  #expect(try !controller.status().autoLaunchEnabled)
 
   // `check` restarts a daemon, and the supervisor job is its one
   // caller. The app only reads.
   #expect(runner.invocations.allSatisfy { $0 == ["service", "status", "--json"] })
 
   // A value the read cannot give is refused, not guessed.
-  runner.standardOutput = #"{"status":"running","health":"restarted-after-crash"}"#
-  #expect(throws: (any Error).self) { try controller.checkDaemonHealth() }
+  #expect(throws: VaporCLIServiceError.self) {
+    try health(#"{"health":"restarted-after-crash","autoLaunch":false}"#)
+  }
 }
 
 @Test
@@ -166,7 +150,7 @@ func nonZeroExitCodeSurfacesAsCommandFailed() {
   let controller = VaporCLIServiceController(runner: runner)
 
   #expect(throws: VaporCLIServiceError.self) {
-    try controller.startDaemon()
+    try controller.bootstrap()
   }
 }
 
@@ -176,7 +160,7 @@ func malformedJSONSurfacesAsMalformedResponse() {
   let controller = VaporCLIServiceController(runner: runner)
 
   #expect(throws: VaporCLIServiceError.self) {
-    try controller.startDaemon()
+    try controller.bootstrap()
   }
 }
 
@@ -186,7 +170,7 @@ func unknownResultValueSurfacesAsMalformedResponse() {
   let controller = VaporCLIServiceController(runner: runner)
 
   #expect(throws: VaporCLIServiceError.self) {
-    try controller.startDaemon()
+    try controller.bootstrap()
   }
 }
 
@@ -318,11 +302,11 @@ func daemonStatusDecodesTheScanStateAndReconcileDrivesTheCLI() throws {
   // A refusal exits non-zero; the daemon's note still reaches the error.
   runner.exitCode = 1
   runner.standardOutput = #"{"schemaVersion":4,"accepted":false,"note":"profile is paused"}"#
-  do {
+  #expect(
+    throws: VaporCLIServiceError.refused(
+      arguments: ["reconcile", "--json"], reason: "profile is paused")
+  ) {
     try controller.reconcile()
-    Issue.record("a refusal must throw")
-  } catch {
-    #expect(String(describing: error).contains("profile is paused"))
   }
 }
 

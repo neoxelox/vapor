@@ -32,6 +32,8 @@ public enum VaporCLIServiceError: Error, Equatable {
   case cliExecutableMissing(path: String)
   case commandFailed(arguments: [String], exitCode: Int32, standardError: String)
   case malformedResponse(arguments: [String], detail: String)
+  /// The daemon got the request and said no, with its reason.
+  case refused(arguments: [String], reason: String)
   case timedOut(arguments: [String], seconds: Int)
 }
 
@@ -171,33 +173,25 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return try decodeAction(data: runExpectingSuccess(arguments: arguments), arguments: arguments)
   }
 
-  public func startDaemon() throws -> DaemonLifecycleActionResult {
-    try actionCommand("start")
-  }
-
   public func stopDaemon() throws {
     _ = try actionCommand("stop")
   }
 
   public func status() throws -> ServiceStatusSnapshot {
-    let arguments = ["service", "status", "--json"]
-    let data = try runExpectingSuccess(arguments: arguments)
-    let response: StatusResponse = try decode(data: data, arguments: arguments)
-    return ServiceStatusSnapshot(
-      status: response.status,
-      label: response.label,
-      autoLaunchEnabled: response.autoLaunch,
-      crashLoopPaused: response.crashLoop.paused,
-      consecutiveCrashes: response.crashLoop.consecutiveCrashes
-    )
-  }
-
-  public func checkDaemonHealth() throws -> ServiceHealthOutcome {
     // `status` reads; `check` restarts, and that is the supervisor
     // job's to run. Two callers of `check` could count one exit twice.
     let arguments = ["service", "status", "--json"]
     let data = try runExpectingSuccess(arguments: arguments)
-    let response: HealthResponse = try decode(data: data, arguments: arguments)
+    let response: StatusResponse = try decode(data: data, arguments: arguments)
+    return ServiceStatusSnapshot(
+      health: try health(of: response, arguments: arguments),
+      autoLaunchEnabled: response.autoLaunch
+    )
+  }
+
+  private func health(
+    of response: StatusResponse, arguments: [String]
+  ) throws -> ServiceHealthOutcome {
     switch response.health {
     case VaporConstants.ServiceHealth.running:
       return .running
@@ -274,10 +268,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
     let response: AckResponse = try decode(data: data, arguments: arguments)
     guard response.accepted else {
-      throw VaporCLIServiceError.malformedResponse(
-        arguments: arguments,
-        detail: "daemon refused the reconcile: \(response.note ?? "")"
-      )
+      throw VaporCLIServiceError.refused(arguments: arguments, reason: response.note ?? "")
     }
   }
 
@@ -308,23 +299,10 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let note: String?
   }
 
-  private struct HealthResponse: Decodable {
+  private struct StatusResponse: Decodable {
     let health: String
     let remainingSeconds: Double?
-  }
-
-  private struct StatusResponse: Decodable {
-    struct CrashLoop: Decodable {
-      let paused: Bool
-      let consecutiveCrashes: Int
-      let lastCrashAtMs: UInt64?
-      let awaitingRestart: Bool
-    }
-
-    let status: String
-    let label: String
     let autoLaunch: Bool
-    let crashLoop: CrashLoop
   }
 
   /// Mirrors `core/ipc/src/protocol.rs::StatusResponse` (the fields the
@@ -444,15 +422,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       } else {
         try runner.run(arguments: arguments)
       }
+    // Not logged here: the error holds all of it, and each caller logs
+    // it with what it means there.
     guard result.exitCode == 0 else {
-      logger.error(
-        "vapor CLI command failed",
-        metadata: [
-          "arguments": arguments.joined(separator: " "),
-          "exit_code": String(result.exitCode),
-          "stderr": result.standardError,
-        ]
-      )
       throw VaporCLIServiceError.commandFailed(
         arguments: arguments,
         exitCode: result.exitCode,

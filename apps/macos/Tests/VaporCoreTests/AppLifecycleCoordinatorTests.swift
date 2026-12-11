@@ -1,12 +1,13 @@
 import Foundation
 import Testing
+import VaporTestSupport
 
 @testable import VaporCore
 
 @MainActor
 @Test
 func closingMainWindowKeepsDaemonRunning() {
-  let launchAgent = OrderedRecordingServiceController()
+  let launchAgent = RecordingServiceController()
   let runtime = RecordingAppRuntimeController()
   let manager = DaemonLifecycleManager(launchAgentController: launchAgent)
   let coordinator = AppLifecycleCoordinator(
@@ -23,7 +24,7 @@ func closingMainWindowKeepsDaemonRunning() {
 @MainActor
 @Test
 func openFromMenubarRestoresDockPresence() {
-  let launchAgent = OrderedRecordingServiceController()
+  let launchAgent = RecordingServiceController()
   let runtime = RecordingAppRuntimeController()
   let manager = DaemonLifecycleManager(launchAgentController: launchAgent)
   let coordinator = AppLifecycleCoordinator(
@@ -41,7 +42,8 @@ func openFromMenubarRestoresDockPresence() {
 @Test
 func quittingFromMenubarStopsDaemonBeforeAppTermination() async {
   let events = EventRecorder()
-  let launchAgent = OrderedRecordingServiceController(eventRecorder: events)
+  let launchAgent = RecordingServiceController()
+  launchAgent.onOperation = { events.append("daemon.\($0)") }
   let runtime = RecordingAppRuntimeController(eventRecorder: events)
   let manager = DaemonLifecycleManager(launchAgentController: launchAgent)
   let coordinator = AppLifecycleCoordinator(
@@ -59,7 +61,7 @@ func quittingFromMenubarStopsDaemonBeforeAppTermination() async {
 @MainActor
 @Test
 func cleanShutdownFromMenubarLeavesLaunchAgentPassive() async {
-  let launchAgent = OrderedRecordingServiceController()
+  let launchAgent = RecordingServiceController()
   let runtime = RecordingAppRuntimeController()
   let manager = DaemonLifecycleManager(launchAgentController: launchAgent)
   let coordinator = AppLifecycleCoordinator(
@@ -88,77 +90,6 @@ private final class EventRecorder {
   func append(_ event: String) {
     events.append(event)
   }
-}
-
-private final class OrderedRecordingServiceController: LaunchAgentControlling {
-  var operations: [String] = []
-  private let eventRecorder: EventRecorder?
-
-  init(eventRecorder: EventRecorder? = nil) {
-    self.eventRecorder = eventRecorder
-  }
-
-  func bootstrap() throws -> DaemonLifecycleActionResult {
-    operations.append("bootstrap")
-    eventRecorder?.append("daemon.bootstrap")
-    return .started
-  }
-
-  func installAndEnable() throws -> DaemonLifecycleActionResult {
-    operations.append("install")
-    eventRecorder?.append("daemon.install")
-    return .started
-  }
-
-  func disableAndUninstall(stopDaemonNow: Bool) throws -> DaemonLifecycleActionResult {
-    operations.append("disable")
-    eventRecorder?.append("daemon.disable")
-    return stopDaemonNow ? .stopped : .unchanged
-  }
-
-  func startDaemon() throws -> DaemonLifecycleActionResult {
-    operations.append("start")
-    eventRecorder?.append("daemon.start")
-    return .started
-  }
-
-  func stopDaemon() throws {
-    operations.append("stop")
-    eventRecorder?.append("daemon.stop")
-  }
-
-  func status() throws -> ServiceStatusSnapshot {
-    ServiceStatusSnapshot(
-      status: "running",
-      label: VaporConstants.Daemon.launchAgentLabel,
-      autoLaunchEnabled: true,
-      crashLoopPaused: false,
-      consecutiveCrashes: 0
-    )
-  }
-
-  func checkDaemonHealth() throws -> ServiceHealthOutcome {
-    operations.append("check")
-    return .running
-  }
-
-  func acknowledgeCrashLoopPause() throws {
-    operations.append("acknowledge")
-  }
-
-  func restartDaemon() throws -> DaemonLifecycleActionResult {
-    operations.append("restart")
-    return .started
-  }
-
-  func daemonStatus() throws -> DaemonStatusSnapshot {
-    DaemonStatusSnapshot(
-      runState: "running", throttleState: "idle", throttleReason: "",
-      provider: "filesystem", queued: 0, failed: 0)
-  }
-  func reconcile() throws {}
-
-  func signIn(profile _: String) throws {}
 }
 
 @MainActor

@@ -1,4 +1,7 @@
 public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
+  /// No daemon has answered yet: the app just started, or the daemon
+  /// did.
+  case checking = "Checking"
   case idle = "Idle"
   case queued = "Queued"
   case syncing = "Syncing"
@@ -10,6 +13,8 @@ public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
 
   public var labelLocalizationKey: String {
     switch self {
+    case .checking:
+      return "sync_state_checking_label"
     case .idle:
       return "sync_state_idle_label"
     case .queued:
@@ -31,6 +36,8 @@ public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
 
   public var detailLocalizationKey: String {
     switch self {
+    case .checking:
+      return "sync_state_checking_detail"
     case .idle:
       return "sync_state_idle_detail"
     case .queued:
@@ -50,23 +57,21 @@ public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
     }
   }
 
-  /// Maps one health read (and the daemon's own status when it was
-  /// running) onto the surface state. Order matters: a daemon in
-  /// `Error` or `Paused` says so before any queue or throttle detail.
-  public static func from(
-    health: ServiceHealthOutcome,
-    status: DaemonStatusSnapshot?
-  ) -> SyncSurfaceState {
-    switch health {
+  /// Maps one read of the daemon onto the surface state. Order matters:
+  /// a daemon in `Error` or `Paused` says so before any queue or
+  /// throttle detail. A daemon that gave no answer is still `Checking`
+  /// while another read follows, and `Stopped` after the last one.
+  public static func from(_ reading: DaemonReading) -> SyncSurfaceState {
+    switch reading.service.health {
     case .crashLoopPaused:
       return .error
-    case .notInstalled, .stoppedExpected, .restartDeferred:
+    case .notInstalled, .stoppedExpected:
       return .stopped
-    case .running:
+    case .restartDeferred, .running:
       break
     }
-    guard let status else {
-      return .stopped
+    guard let status = reading.status else {
+      return reading.isFollowedUp ? .checking : .stopped
     }
     switch status.runState {
     case VaporConstants.RunState.error:
@@ -135,6 +140,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// Files that wait for their writer: each syncs when its writes
   /// pause.
   public var filesStillWritten: UInt64
+  /// Why the last action did not work, until another one starts. The
+  /// views show it at the control of that action.
+  public var actionFailure: ActionFailure?
 
   public init(
     syncState: SyncSurfaceState,
@@ -159,7 +167,8 @@ public struct AppShellState: Equatable, Codable, Sendable {
     signInRequired: [SignInRequest] = [],
     signInInProgress: Bool = false,
     otherVolumeFolders: OtherVolumeFolders = .none,
-    filesStillWritten: UInt64 = 0
+    filesStillWritten: UInt64 = 0,
+    actionFailure: ActionFailure? = nil
   ) {
     self.syncState = syncState
     self.configurationIssuePath = configurationIssuePath
@@ -184,6 +193,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
     self.signInInProgress = signInInProgress
     self.otherVolumeFolders = otherVolumeFolders
     self.filesStillWritten = filesStillWritten
+    self.actionFailure = actionFailure
   }
 
   /// The one line under the status label. Under Error or Paused the
@@ -216,7 +226,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
   }
 
   public static let initial = AppShellState(
-    syncState: .idle,
+    syncState: .checking,
     configurationIssuePath: nil,
     configurationIssueReason: nil,
     autoLaunchEnabled: true,
@@ -246,7 +256,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
   /// talks to it (Sync now) has someone to talk to.
   public var daemonIsReachable: Bool {
     switch syncState {
-    case .stopped:
+    case .checking, .stopped:
       return false
     case .idle, .queued, .syncing, .throttled, .suspended, .paused, .error:
       return !crashLoopPaused

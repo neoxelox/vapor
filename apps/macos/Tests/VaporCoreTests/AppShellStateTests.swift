@@ -1,4 +1,5 @@
 import Testing
+import VaporTestSupport
 
 @testable import VaporCore
 
@@ -39,73 +40,40 @@ func providerKindFallsBackToTheFirstEnabledProfileWhenTheTopLevelHasNone() {
 }
 
 @Test
-func initialStateUsesSafeDefaults() {
+func theAppStartsWithNoStateOfTheDaemon() {
   let state = AppShellState.initial
-  #expect(state.syncState == .idle)
-  #expect(state.configurationIssuePath == nil)
-  #expect(state.configurationIssueReason == nil)
-  #expect(!state.hasConfigurationIssue)
-  #expect(state.autoLaunchEnabled)
-  #expect(state.useGitignore)
-  #expect(state.useVaporignore)
-  #expect(
-    VaporConfiguration.rules(fromEditorText: state.preIgnoreRules)
-      == VaporConfiguration.defaultPreIgnoreRules)
-  #expect(state.postIgnoreRules.isEmpty)
-  #expect(state.language == "en")
-  #expect(state.effectiveLanguageCode == "en")
-  #expect(state.providerName == "Filesystem")
-  #expect(!state.vaporDirectoryPath.isEmpty)
-}
-
-@Test
-func configurationIssueFlagReflectsPresenceOfDiagnosticPath() {
-  let state = AppShellState(
-    syncState: .error,
-    configurationIssuePath: "/tmp/.vapor/vapor.json",
-    configurationIssueReason: "invalid JSON",
-    autoLaunchEnabled: true,
-    useGitignore: true,
-    useVaporignore: true,
-    preIgnoreRules: "",
-    postIgnoreRules: "",
-    language: "en",
-    effectiveLanguageCode: "en",
-    providerName: "Google Drive",
-    vaporDirectoryPath: "~/.vapor"
-  )
-
-  #expect(state.hasConfigurationIssue)
+  #expect(state.syncState == .checking)
+  #expect(!state.daemonIsReachable, "there is nobody to ask for a sync yet")
+  #expect(!state.needsUserAction)
 }
 
 @Test
 func surfaceStateFollowsTheDaemonStatusWhenRunning() {
-  func status(
-    run: String = "running", throttle: String = "idle", queue: UInt64 = 0,
-    failed: UInt64 = 0
-  ) -> DaemonStatusSnapshot {
-    DaemonStatusSnapshot(
-      runState: run, throttleState: throttle, throttleReason: "", provider: "filesystem",
-      queued: queue, failed: failed)
+  func surface(_ status: DaemonStatusSnapshot) -> SyncSurfaceState {
+    .from(reading(.running, status))
   }
-  #expect(SyncSurfaceState.from(health: .running, status: status()) == .idle)
-  #expect(SyncSurfaceState.from(health: .running, status: status(queue: 3)) == .syncing)
-  #expect(
-    SyncSurfaceState.from(health: .running, status: status(throttle: "throttled", queue: 3))
-      == .throttled)
-  #expect(
-    SyncSurfaceState.from(health: .running, status: status(throttle: "suspended", queue: 3))
-      == .suspended)
-  #expect(SyncSurfaceState.from(health: .running, status: status(run: "paused")) == .paused)
-  #expect(SyncSurfaceState.from(health: .running, status: status(run: "unconfigured")) == .paused)
-  #expect(SyncSurfaceState.from(health: .running, status: status(run: "error")) == .error)
-  #expect(SyncSurfaceState.from(health: .running, status: status(failed: 2)) == .error)
-  // No status while the tick says running: the endpoint did not answer.
-  #expect(SyncSurfaceState.from(health: .running, status: nil) == .stopped)
-  #expect(SyncSurfaceState.from(health: .stoppedExpected, status: nil) == .stopped)
-  #expect(SyncSurfaceState.from(health: .notInstalled, status: nil) == .stopped)
-  #expect(SyncSurfaceState.from(health: .restartDeferred(30), status: nil) == .stopped)
-  #expect(SyncSurfaceState.from(health: .crashLoopPaused, status: nil) == .error)
+  #expect(surface(.sample()) == .idle)
+  #expect(surface(.sample(queued: 3)) == .syncing)
+  #expect(surface(.sample(throttleState: "throttled", queued: 3)) == .throttled)
+  #expect(surface(.sample(throttleState: "suspended", queued: 3)) == .suspended)
+  #expect(surface(.sample(runState: "paused")) == .paused)
+  #expect(surface(.sample(runState: "unconfigured")) == .paused)
+  #expect(surface(.sample(runState: "error")) == .error)
+  #expect(surface(.sample(failed: 2)) == .error)
+}
+
+@Test
+func aDaemonWithNoAnswerIsCheckedOnlyWhileAnotherReadFollows() {
+  for health in [ServiceHealthOutcome.running, .restartDeferred(30)] {
+    #expect(SyncSurfaceState.from(reading(health, nil, isFollowedUp: true)) == .checking)
+    #expect(SyncSurfaceState.from(reading(health, nil)) == .stopped)
+  }
+  // An answer counts from the first read, whatever follows.
+  #expect(SyncSurfaceState.from(reading(.running, .sample(), isFollowedUp: true)) == .idle)
+  // With no daemon to wait for, there is nothing to check.
+  #expect(SyncSurfaceState.from(reading(.stoppedExpected, nil)) == .stopped)
+  #expect(SyncSurfaceState.from(reading(.notInstalled, nil)) == .stopped)
+  #expect(SyncSurfaceState.from(reading(.crashLoopPaused, nil)) == .error)
 }
 
 @Test
@@ -195,6 +163,7 @@ func syncDetailPrefersTheReasonTheUserCanActOn() {
 @Test
 func daemonIsReachableOnlyWhileTheDaemonAnswers() {
   var state = AppShellState.initial
+  state.syncState = .idle
   #expect(state.daemonIsReachable)
   state.syncState = .stopped
   #expect(!state.daemonIsReachable)
@@ -202,4 +171,12 @@ func daemonIsReachableOnlyWhileTheDaemonAnswers() {
   #expect(state.daemonIsReachable)
   state.crashLoopPaused = true
   #expect(!state.daemonIsReachable)
+}
+
+private func reading(
+  _ health: ServiceHealthOutcome, _ status: DaemonStatusSnapshot?, isFollowedUp: Bool = false
+) -> DaemonReading {
+  DaemonReading(
+    service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: true), status: status,
+    isFollowedUp: isFollowedUp)
 }

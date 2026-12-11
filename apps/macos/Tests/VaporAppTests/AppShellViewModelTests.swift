@@ -83,7 +83,7 @@ func startupPreservesUserSelectedLanguageCodeEvenWhenCatalogFallsBackToEnglish()
     environment: ["VAPOR_DIR": rootURL.path]
   )
   let configuration = VaporConfiguration(language: "zz-unavailable-locale")
-  try configurationStore.save(configuration, keys: VaporConfiguration.modelledKeys)
+  try configurationStore.save(configuration, keys: [VaporConstants.ConfigKeys.language])
 
   let viewModel = AppShellViewModel(
     daemonLifecycleManager: .placeholder(),
@@ -229,6 +229,65 @@ func startupPreservesMalformedConfigurationAndSurfacesDiagnosticState() throws {
   #expect(viewModel.state.configurationIssuePath == configurationURL.path)
   #expect(viewModel.state.configurationIssueReason?.isEmpty == false)
   #expect((try Data(contentsOf: configurationURL)) == malformedContents)
+}
+
+@MainActor
+@Test
+func aChangeOfOneSettingWritesThatSettingAlone() throws {
+  let app = try AppFixture()
+
+  // The button saves both lists, and the user changed one.
+  app.viewModel.updatePostIgnoreRulesDraft("build/")
+  app.viewModel.saveIgnoreRuleSettings()
+  #expect(try app.writtenKeys() == ["postIgnoreRules"])
+
+  app.viewModel.setUseVaporignore(false)
+  #expect(try app.writtenKeys() == ["postIgnoreRules", "useVaporignore"])
+
+  // A save with nothing to change is none.
+  let before = try Data(contentsOf: app.configurationURL)
+  app.viewModel.saveIgnoreRuleSettings()
+  #expect(try Data(contentsOf: app.configurationURL) == before)
+}
+
+@MainActor
+@Test
+func aSettingThatCannotBeWrittenStaysAndSaysWhy() throws {
+  let app = try AppFixture()
+  // Someone breaks the file while the app runs.
+  let broken = Data("{ \"provider\": ".utf8)
+  try broken.write(to: app.configurationURL)
+
+  app.viewModel.setUseGitignore(false)
+
+  #expect(app.viewModel.state.useGitignore)
+  #expect(app.viewModel.state.actionFailure?.action == .ignoreFiles)
+  #expect(
+    app.viewModel.state.actionFailure?.reason.contains(app.configurationURL.path) == true)
+  #expect(try Data(contentsOf: app.configurationURL) == broken)
+
+  // The same click works once the file is whole again.
+  try Data("{}".utf8).write(to: app.configurationURL)
+  app.viewModel.setUseGitignore(false)
+  #expect(!app.viewModel.state.useGitignore)
+  #expect(app.viewModel.state.actionFailure == nil)
+}
+
+@MainActor
+@Test
+func aConfigurationThatIsWholeAgainShowsWhatTheDaemonDoes() async throws {
+  let app = try AppFixture(vaporJSON: #"{"useGitignore": "yes"}"#)
+  #expect(app.viewModel.state.syncState == .error)
+  #expect(app.viewModel.state.hasConfigurationIssue)
+  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
+  await app.settle()
+  #expect(app.viewModel.state.syncState == .error, "the issue stays in front of the daemon")
+
+  app.viewModel.setUseGitignore(false)
+  #expect(!app.viewModel.state.hasConfigurationIssue)
+  #expect(app.viewModel.state.syncState == .checking)
+  await app.settle()
+  #expect(app.viewModel.state.syncState == .idle)
 }
 
 private func makeTemporaryRoot(fileManager: FileManager) -> URL {

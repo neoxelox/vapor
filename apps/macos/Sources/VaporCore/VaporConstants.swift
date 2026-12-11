@@ -195,6 +195,20 @@ public enum VaporConstants {
     /// Mirrors `core/shared/src/constants.rs::service::HEALTH_TICK_INTERVAL_SECONDS`
     /// per AGENTS.md §8.6.
     public static let healthTickIntervalSeconds: TimeInterval = 30
+    /// After an action the app reads the daemon at once, and again while
+    /// the daemon is between two states (it starts, it scans, it has not
+    /// noticed the new sign-in). Each read is two `vapor` processes, so
+    /// both the number of those further reads and the time they may
+    /// take are bounded; the health tick goes on from there. They cover
+    /// the daemon's check of a cloud folder that waits for a sign-in,
+    /// which comes every 15 seconds
+    /// (`core/shared/src/constants.rs::engine::ROOT_CHECK_INTERVAL_SECONDS`).
+    public static let followUpReadsMax = 5
+    public static let followUpWindowSeconds: TimeInterval = 25
+    /// The wait before the first further read. It doubles for each one
+    /// after it, up to the longest wait.
+    public static let followUpFirstDelaySeconds: TimeInterval = 1
+    public static let followUpLongestDelaySeconds: TimeInterval = 8
   }
 
   /// Top-level keys recognized in `vapor.json`. Mirrors
@@ -251,14 +265,6 @@ public enum VaporConstants {
     public static let idle = "idle"
     public static let waiting = "waiting"
     public static let running = "running"
-  }
-
-  public enum ServiceStatus {
-    public static let notInstalled = "not-installed"
-    public static let stopped = "stopped"
-    public static let running = "running"
-    public static let crashLoopPaused = "crash-loop-paused"
-    public static let notReached = "not-reached"
   }
 
   public enum ServiceResult {

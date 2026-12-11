@@ -29,9 +29,15 @@ pub const INSTALLER: &str = "Vapor-macos-arm64.pkg";
 pub const LOCAL_ROOT: &str = "VaporTest/local";
 pub const CLOUD_ROOT: &str = "VaporTest/cloud";
 
-/// The app reads the daemon's state on a 30-second timer, so a change
-/// in the daemon reaches the screen within one tick plus a margin.
+/// The app reads the daemon's state at its start, after each action of
+/// the user, and on a 30-second timer. So a change that the app did not
+/// start itself reaches the screen within one tick plus a margin.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// How long the app takes to show the answer of a daemon that is up,
+/// after its start or after an action of the user. It is well inside
+/// one tick, so a pass is never the timer's.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long the app, the daemon, or a job gets to start or to stop.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -316,6 +322,15 @@ impl<'a> Ctx<'a> {
             .map(drop)
     }
 
+    /// Ends the app and starts it again. The daemon keeps running.
+    pub fn restart_app(&self) -> Result<(), Failure> {
+        self.guest.sh_ok("pkill -x Vapor; true")?;
+        wait_until(PROCESS_TIMEOUT, "the app to end", || {
+            !self.process_runs("Vapor")
+        })?;
+        self.launch_app()
+    }
+
     /// Runs the installed `vapor` CLI in the guest.
     pub fn vapor(&self, arguments: &str) -> Result<Output, Failure> {
         self.guest.sh(&format!("'{CLI_PATH}' {arguments}"))
@@ -555,6 +570,9 @@ pub const MENU_AUTO_LAUNCH: &str = "menubar_toggle_auto_launch";
 pub const MENU_SYNC_NOW: &str = "menubar_sync_now";
 pub const MENU_RESTART: &str = "menubar_restart_daemon";
 pub const MENU_QUIT: &str = "menubar_quit_vapor";
+/// The Settings item of the app menu. SwiftUI adds it and gives it no
+/// identifier; its title is the system's own.
+pub const APP_MENU_SETTINGS: &str = "title=Settings…";
 pub const MAIN_WINDOW: &str = "id=main-window";
 pub const SIDEBAR_DASHBOARD: &str = "id=sidebar.dashboard";
 pub const SIDEBAR_DIAGNOSTICS: &str = "id=sidebar.diagnostics";
@@ -568,6 +586,9 @@ pub const DASHBOARD_STILL_WRITTEN: &str = "id=dashboard.still-written";
 pub const DIAGNOSTICS_VERSION: &str = "id=diagnostics.version";
 pub const NOTICE_RESTART_REQUIRED: &str = "id=notice.restart-required";
 pub const NOTICE_DECISIONS: &str = "id=notice.decisions";
+pub const NOTICE_SIGN_IN_BUTTON: &str = "id=notice.sign-in-button";
+/// Why the last action did not work, next to its control.
+pub const NOTICE_ACTION_FAILURE: &str = "id=notice.action-failure";
 pub const SETTINGS_USE_GITIGNORE: &str = "id=settings.use-gitignore";
 pub const SETTINGS_AUTO_LAUNCH: &str = "id=settings.auto-launch";
 

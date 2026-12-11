@@ -13,10 +13,10 @@ use vapor_platform::secrets::LOCKED_LOGIN_KEYCHAIN;
 use vapor_shared::constants::{self, auth, env, service::DAEMON_LABEL};
 
 use crate::scenario::{
-    APP_PATH, CLI_PATH, Ctx, DASHBOARD_SYNC_DETAIL, GuestKind, MAIN_WINDOW, STATUS_TIMEOUT,
-    Scenario, Start,
+    APP_PATH, CLI_PATH, Ctx, DASHBOARD_SYNC_DETAIL, GuestKind, MAIN_WINDOW, MENU_BAR_ITEM,
+    NOTICE_ACTION_FAILURE, NOTICE_SIGN_IN_BUTTON, PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::ui::{self, Ui};
+use crate::ui::{self, Node, Ui};
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -33,6 +33,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "with the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names the daemon and the CLI of the app; another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again; over an item that another program made, a sign-in fails with what to do and keeps the item; on a locked keychain a sign-in says how to unlock before it reads a token or opens the browser and removes nothing, and the daemon waits with that reason, which the app shows, and reads the sign-in once the keychain is unlocked",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: keychain_sign_in,
+        },
+        Scenario {
+            id: "V44",
+            name: "failed-sign-in-says-why",
+            proves: "a Sign In of the app that fails shows the reason of the CLI under its button and in the menu, and a sign-in that works takes the notice and the reason away",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: failed_sign_in_says_why,
         },
     ]
 }
@@ -240,6 +247,12 @@ fn keychain_dialogs(ctx: &Ctx) -> Result<Vec<String>, Failure> {
 
 fn keychain_sign_in(ctx: &mut Ctx) -> Result<(), Failure> {
     let result = sign_in_restart_sign_out(ctx);
+    let restored = restore_keychain(ctx);
+    result.and(restored)
+}
+
+/// Leaves the shared guest as the sign-ins found it.
+fn restore_keychain(ctx: &Ctx) -> Result<(), Failure> {
     // The guest is shared: no sign-in waits and no dialog stays, the
     // keychain is unlocked again, the sign-in is removed from it, the
     // copy from its disk, and the client from the environment of the
@@ -256,10 +269,11 @@ fn keychain_sign_in(ctx: &mut Ctx) -> Result<(), Failure> {
         env::VAPOR_GDRIVE_CLIENT_ID,
         env::VAPOR_GDRIVE_CLIENT_SECRET
     ));
-    result.and(closed)
+    closed
 }
 
-fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
+/// Adds the Google Drive profile of both scenarios, with no sign-in.
+fn add_drive_profile(ctx: &Ctx) -> Result<(), Failure> {
     // A package built with no client of Google Drive takes one from the
     // environment.
     ctx.guest.sh_ok(&format!(
@@ -270,8 +284,111 @@ fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     ))?;
     ctx.vapor_ok(&format!(
         "profiles add --provider gdrive --local \"$HOME/{DRIVE_ROOT}\" --cloud /VaporTest"
-    ))?;
+    ))
+    .map(drop)
+}
 
+fn failed_sign_in_says_why(ctx: &mut Ctx) -> Result<(), Failure> {
+    let result = sign_in_from_the_app_on_a_locked_keychain(ctx);
+    let restored = restore_keychain(ctx);
+    result.and(restored)
+}
+
+fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failure> {
+    add_drive_profile(ctx)?;
+    restart_daemon(ctx)?;
+    let asks = wait_until(
+        Duration::from_secs(120),
+        "the daemon to ask for a sign-in",
+        || first_profile(ctx).is_some_and(|profile| profile["signInRequired"] == true),
+    );
+    note_profile_on_failure(ctx, &asks);
+    asks?;
+    ctx.open_main_window()?;
+    ctx.app().wait(
+        NOTICE_SIGN_IN_BUTTON,
+        Some(MAIN_WINDOW),
+        STATUS_TIMEOUT,
+        "the Dashboard to offer Sign In",
+        Node::is_enabled,
+    )?;
+    shot_with_no_dialog(ctx, "sign-in-required")?;
+
+    // The CLI looks at the store before it opens the browser, so a
+    // locked keychain ends the sign-in at once, with no Internet.
+    ctx.guest
+        .sh_ok(&format!("security lock-keychain {LOGIN_KEYCHAIN}"))?;
+    ctx.app().click(NOTICE_SIGN_IN_BUTTON, Some(MAIN_WINDOW))?;
+    let expected = ctx.copy.get("action_failed_sign_in_format")?.replace(
+        "%@",
+        &format!(
+            "the sign-in of profile 'default' cannot be stored now: {LOCKED_LOGIN_KEYCHAIN}, then sign in again"
+        ),
+    );
+    let shown = ctx.app().wait(
+        NOTICE_ACTION_FAILURE,
+        Some(MAIN_WINDOW),
+        PROCESS_TIMEOUT,
+        &format!("the Dashboard to show \"{expected}\""),
+        |node| node.text() == expected,
+    )?;
+    ctx.note(format!("under the button: {}", shown.text()));
+    ctx.app().wait(
+        NOTICE_SIGN_IN_BUTTON,
+        Some(MAIN_WINDOW),
+        PROCESS_TIMEOUT,
+        "the Dashboard to offer Sign In again",
+        Node::is_enabled,
+    )?;
+    shot_with_no_dialog(ctx, "sign-in-failed")?;
+    // A menu item never wraps, so the sentence takes several.
+    let lead = ctx
+        .copy
+        .get("action_failed_sign_in_format")?
+        .replace("%@", "");
+    ctx.open_menu()?;
+    let first = ctx.app().wait(
+        &format!("title~={}", lead.trim_end()),
+        Some(MENU_BAR_ITEM),
+        PROCESS_TIMEOUT,
+        "the menu to say that the sign-in did not finish",
+        Node::is_on_screen,
+    )?;
+    ensure!(
+        first.text().chars().count() < expected.chars().count(),
+        "the whole sentence is one item of the menu: {}",
+        first.text()
+    );
+    shot_with_no_dialog(ctx, "sign-in-failed-menu")?;
+    ctx.close_menu()?;
+
+    // A sign-in from a terminal is as good as one from the app: the
+    // daemon notices it, and then nothing is left to say.
+    ctx.guest.sh_ok(&format!(
+        "security unlock-keychain -p {GUEST_PASSWORD} {LOGIN_KEYCHAIN}"
+    ))?;
+    let (code, output) = sign_in(ctx, CLI_PATH)?;
+    ensure!(code == Some(0), "`vapor auth login` failed: {output}");
+    let noticed = wait_until(
+        Duration::from_secs(150),
+        "the daemon to read the sign-in",
+        || first_profile(ctx).is_some_and(|profile| reads_the_sign_in(&profile)),
+    );
+    note_profile_on_failure(ctx, &noticed);
+    noticed?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the notice of the sign-in and its reason to go",
+        || {
+            ctx.app().lacks(NOTICE_SIGN_IN_BUTTON, Some(MAIN_WINDOW))
+                && ctx.app().lacks(NOTICE_ACTION_FAILURE, Some(MAIN_WINDOW))
+        },
+    )?;
+    shot_with_no_dialog(ctx, "signed-in-from-a-terminal")
+}
+
+fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
+    add_drive_profile(ctx)?;
     let (code, output) = sign_in(ctx, CLI_PATH)?;
     shot_with_no_dialog(ctx, "signed-in")?;
     ensure!(code == Some(0), "`vapor auth login` failed: {output}");
@@ -528,12 +645,12 @@ fn restart_daemon(ctx: &Ctx) -> Result<(), Failure> {
 }
 
 /// Whether the profile has read its sign-in: it asks for none, and it
-/// waits for the cloud folder, with no reason from the secret store.
+/// tried the cloud folder, which a guest cannot reach.
 fn reads_the_sign_in(profile: &serde_json::Value) -> bool {
-    let reason = run_reason(profile);
     profile["signInRequired"] == false
-        && reason.starts_with("cloud root /VaporTest")
-        && !reason.contains("cannot be read now")
+        && run_reason(profile).starts_with(
+            "checking the cloud folder /VaporTest: it cannot be reached now (Drive API unreachable",
+        )
 }
 
 fn run_reason(profile: &serde_json::Value) -> &str {

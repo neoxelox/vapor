@@ -17,7 +17,11 @@ let package = Package(
       ]
     ),
     .executableTarget(name: "Vapor", dependencies: ["VaporCore"]),
-    .testTarget(name: "VaporCoreTests", dependencies: ["VaporCore"]),
-    .testTarget(name: "VaporAppTests", dependencies: ["Vapor", "VaporCore"]),
+    // The fakes that both test targets use. No product holds it.
+    .target(
+      name: "VaporTestSupport", dependencies: ["VaporCore"], path: "Tests/VaporTestSupport"),
+    .testTarget(name: "VaporCoreTests", dependencies: ["VaporCore", "VaporTestSupport"]),
+    .testTarget(
+      name: "VaporAppTests", dependencies: ["Vapor", "VaporCore", "VaporTestSupport"]),
   ]
 )
