@@ -432,10 +432,11 @@ is not for users, and the artifacts of a workflow run expire.
 
 Two checks stand behind this:
 
-- **The installer.** `apps/macos/scripts/verify-package.sh` runs on
-  every installer that CI builds, on a pull request and in a release.
-  It proves that the installer has no version check. With one, macOS
-  keeps a newer app and does not install the older one.
+- **The installer.** `apps/macos/scripts/verify-package.sh --install`
+  runs on every installer that CI builds, on a pull request and in a
+  release. On the runner it installs a copy of the app with a higher
+  version, then the installer, and proves that the app and the CLI of
+  the installer are back.
 - **The published releases.** `./scripts/rollback.sh` runs in release
   preflight, before the gates, and by hand with `gh`. For each
   published release it proves that `Checksums.txt` names at least one
@@ -444,10 +445,13 @@ Two checks stand behind this:
   the file. It reads, and changes nothing. With no published release it
   passes and says so.
 
-Neither check installs an older version over a newer one, and the
-second cannot see a release that a person deleted. So the rules are:
+The second check cannot see a release that a person deleted, and it
+passes when a person replaced an installer and `Checksums.txt`
+together. So the rules are:
 
-- Do not delete a published release, and do not replace its assets.
+- Do not delete a published release, and do not change its assets. The
+  one exception is the repair of a damaged release
+  (`release-incident-playbook.md`, scenario 8).
 - Do not move or rewrite release tags.
 - If a release is broken:
   - Keep the failing draft for audit context.

@@ -73,10 +73,16 @@ same way as an update. Each release on the
 file. That puts back the app, the CLI, and the daemon of that version
 together.
 
-The install does not touch your settings or your synced folders. When
-the older version cannot read the sync state of the newer one, it sets
-that state aside and compares both sides again, and it deletes nothing
-on either side for it.
+The install does not touch your settings or your synced folders. The
+older version can refuse the sync state of the newer one. It then sets
+that state aside and compares both sides again:
+
+- A `two-way` profile deletes nothing for it. A file that you deleted
+  on one side shortly before can come back from the other side.
+- A `pull-only` or `push-only` profile waits and asks you to confirm
+  its mode again. Read the question before you answer. After the
+  confirmation `pull-only` removes the files that only this device has,
+  and `push-only` the files that only the cloud folder has.
 
 ## Remove
 

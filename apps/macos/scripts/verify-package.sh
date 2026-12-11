@@ -2,7 +2,8 @@
 # Checks the installer that package.sh wrote.
 #
 #   verify-package.sh [package]            what is inside it
-#   verify-package.sh [package] --install  and what it leaves on the host
+#   verify-package.sh [package] --install  and what it leaves on the host,
+#                                          also when a newer Vapor is there
 #
 # The install needs root and changes the host: it puts Vapor.app in
 # /Applications and a link in /usr/local/bin. It is for a disposable
@@ -49,7 +50,7 @@ if ! grep -q 'relocatable="false"' "$work/expanded/Vapor.pkg/PackageInfo" \
   fail "the app bundle is relocatable"
 fi
 # A rollback is the install of an older installer. With a version check
-# on the app bundle, Installer leaves the newer app where it is.
+# on the app bundle, Installer leaves a newer app where it is.
 if grep -q "<bundle-version>" "$work/expanded/Vapor.pkg/PackageInfo"; then
   fail "the app bundle has a version check, so an older installer does not replace a newer app"
 fi
@@ -95,3 +96,31 @@ daemon="$(VAPOR_DIR="$work/runtime" "$link" doctor --json |
   || fail "through the link the CLI does not find the daemon in the app: ${daemon:-no answer}"
 
 echo "[verify-package] installed: $link -> $(readlink "$link"), $installed_version"
+
+# A rollback, as a user does it: a newer Vapor is on the Mac, and this
+# installer goes over it. The newer one is this app with a higher
+# version and a CLI that says so.
+plist="$app/Contents/Info.plist"
+app_version="$(plutil -extract CFBundleShortVersionString raw "$plist")"
+newer_app="$work/newer/Applications/Vapor.app"
+mkdir -p "$work/newer/Applications"
+ditto "$app" "$newer_app"
+plutil -replace CFBundleShortVersionString -string 999.0.0 "$newer_app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string 999.0.0 "$newer_app/Contents/Info.plist"
+printf '#!/bin/sh\necho "vapor 999.0.0"\n' >"$newer_app/Contents/Helpers/vapor"
+pkgbuild --analyze --root "$work/newer" "$work/newer.plist" >/dev/null
+plutil -replace 0.BundleIsRelocatable -bool false "$work/newer.plist"
+pkgbuild --root "$work/newer" --component-plist "$work/newer.plist" \
+  --identifier sh.arn.vapor.pkg --version 999.0.0 --install-location / \
+  "$work/newer.pkg" >/dev/null
+
+sudo installer -pkg "$work/newer.pkg" -target /
+[[ "$("$link" version)" == "vapor 999.0.0" ]] \
+  || fail "the rollback check did not get its newer Vapor installed"
+sudo installer -pkg "$PACKAGE" -target /
+[[ "$("$link" version)" == "$installed_version" ]] \
+  || fail "after a rollback vapor version says '$("$link" version)', expected '$installed_version'"
+[[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$app_version" ]] \
+  || fail "a rollback left the newer app in place"
+
+echo "[verify-package] went back from 999.0.0 to $app_version"

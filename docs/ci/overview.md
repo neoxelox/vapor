@@ -19,7 +19,7 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   (`apps/macos/scripts/verify-package.sh --install`), so a break in the
   packaging shows at the pull request and not at a release. The package
   build fails when an executable has an entitlement, and the check of
-  the installer fails when it would leave a newer app in place.
+  the installer also installs it over a newer app.
 - `perf.yml`: Tier 2, a release gate and on demand, never a PR gate:
   the property tests at 4 000 cases each, then one soak cell against
   the release profile with the SLO checks

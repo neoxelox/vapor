@@ -75,10 +75,14 @@ release still holds that file, are in `../release-process.md`
 The macOS part is the installer. With a version check on the app
 bundle, Installer does not replace a newer app with an older one.
 `package.sh` turns the version check off, and
-`apps/macos/scripts/verify-package.sh` fails when an installer has it.
-The `build` and `release` workflows run it on every installer they
-make. It reads the installer. It does not install an older version over
-a newer one.
+`apps/macos/scripts/verify-package.sh` fails when an installer has it
+(in `PackageInfo`). With `--install` the script also goes back for
+real: it installs a copy of the app with a higher version, then the
+installer under test, and checks that the app and the CLI are those of
+the installer. The `build` and `release` workflows do this on their
+runners with every installer they make. The app and the daemon do not
+run there, so it proves what is on the disk and not how a running
+Vapor takes the change.
 
 ## Implementation requirements
 
@@ -140,9 +144,9 @@ to the Google Drive OAuth client (`VAPOR_GDRIVE_CLIENT_ID`,
   (`apps/macos/scripts/verify-entitlements.sh`, in every package
   build).
 - The installer replaces a newer app
-  (`apps/macos/scripts/verify-package.sh`), and each published release
-  still holds its installer (`scripts/rollback.sh`, in release
-  preflight).
+  (`apps/macos/scripts/verify-package.sh --install`, on a runner), and
+  each published release still holds its installer
+  (`scripts/rollback.sh`, in release preflight).
 
 ## Ownership and updates
 

@@ -157,10 +157,10 @@ Ordered steps:
 11. When `VAPOR_NOTARY_PROFILE` is set: notarize the installer, staple
     it, and check it (`stapler validate`, `spctl -t install`).
 
-`apps/macos/scripts/verify-package.sh` checks what is in the installer,
-and that it replaces a newer app.
+`apps/macos/scripts/verify-package.sh` checks what is in the installer.
 With `--install`, on a CI runner only, it installs it and checks the
-app, the link, and that the CLI finds the daemon through the link.
+app, the link, and that the CLI finds the daemon through the link, then
+that it replaces a newer app.
 
 The app name, the executable name, and the bundle identifier are fixed
 in the script (`AGENTS.md` §2.2). Environment inputs:

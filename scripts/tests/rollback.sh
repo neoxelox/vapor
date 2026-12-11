@@ -30,7 +30,11 @@ for argument in "$@"; do
 done
 path="${*: -1}"
 case "$path" in
-  */releases\?*) file="$FAKE_GITHUB/releases.json" ;;
+  # Without the two flags GitHub answers with the first page only.
+  */releases\?*)
+    [[ " $* " == *" --paginate --slurp "* ]] || { echo "one page only: $*" >&2; exit 1; }
+    file="$FAKE_GITHUB/releases.json"
+    ;;
   */releases/assets/*) file="$FAKE_GITHUB/asset-${path##*/}" ;;
   *) file="" ;;
 esac
