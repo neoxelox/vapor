@@ -197,10 +197,10 @@ pub struct ReconcileWalker {
     /// local file (`(wanted local path, existing local path)`); left
     /// untouched on both sides and surfaced on the timeline.
     name_collisions: Vec<(PathBuf, PathBuf)>,
-    /// Local entries this walk renamed, as (old path, new path): the
-    /// cloud gave the entry another name or place, or another spelling
-    /// of its name.
-    renamed: Vec<(PathBuf, PathBuf)>,
+    /// Local entries this walk renamed, as (old path, new path, whether
+    /// it is a folder): the cloud gave the entry another name or place,
+    /// or another spelling of its name.
+    renamed: Vec<(PathBuf, PathBuf, bool)>,
     /// The store of the op-id tags on this device. A tag that is a
     /// file next to its file has to follow a renamed file.
     tags: Option<vapor_providers::tags::OpIdTagStore>,
@@ -598,8 +598,8 @@ impl ReconcileWalker {
     }
 
     /// The renames this walk made on this device since the last call,
-    /// as (old path, new path).
-    pub fn take_renamed(&mut self) -> Vec<(PathBuf, PathBuf)> {
+    /// as (old path, new path, whether it is a folder).
+    pub fn take_renamed(&mut self) -> Vec<(PathBuf, PathBuf, bool)> {
         std::mem::take(&mut self.renamed)
     }
 
@@ -972,7 +972,7 @@ impl ReconcileWalker {
                 local.path = cloud_spelled.clone();
                 pairs.entry(remote_name.clone()).or_default().local = Some(local);
             }
-            self.renamed.push((local_path, cloud_spelled));
+            self.renamed.push((local_path, cloud_spelled, is_dir));
         }
         Ok(rows_kept)
     }
@@ -1268,7 +1268,8 @@ impl ReconcileWalker {
                     );
                 }
             }
-            self.renamed.append(&mut renamed);
+            self.renamed
+                .extend(renamed.into_iter().map(|(old, new)| (old, new, is_folder)));
         }
         Ok(())
     }
@@ -5390,8 +5391,8 @@ mod tests {
         assert_eq!(
             renamed,
             vec![
-                (root.join("Photos"), root.join("Pictures")),
-                (root.join("report.txt"), root.join("final.txt")),
+                (root.join("Photos"), root.join("Pictures"), true),
+                (root.join("report.txt"), root.join("final.txt"), false),
             ]
         );
         assert!(

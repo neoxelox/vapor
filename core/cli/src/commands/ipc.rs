@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use vapor_ipc::{
     AckResponse, Client, ClientError, DiagnosticsResponse, FrameError, StatusResponse,
-    TimelineResponse, TransportError,
+    TimelineEntry, TimelineResponse, TransportError,
 };
 use vapor_shared::{constants, runtime_paths};
 
@@ -352,6 +352,52 @@ pub fn render_diagnostics(diagnostics: &DiagnosticsResponse) -> String {
         ));
     }
     rendered
+}
+
+/// Whether a timeline entry is the row of a file that synced.
+pub fn is_synced_file(entry: &TimelineEntry) -> bool {
+    entry.kind == constants::timeline::KIND_FILE
+}
+
+/// Render a [`TimelineResponse`] as human-readable lines, oldest first.
+/// The profile of an entry is named when the timeline is of more than
+/// one.
+pub fn render_timeline(timeline: &TimelineResponse) -> String {
+    if timeline.entries.is_empty() {
+        return "(nothing recorded yet)".to_string();
+    }
+    let mut lines = Vec::with_capacity(timeline.entries.len() + 2);
+    if timeline.truncated {
+        lines.push(
+            "(older entries are left out: the timeline is too long for one answer)".to_string(),
+        );
+    }
+    if timeline.older_files > 0 && timeline.entries.iter().any(is_synced_file) {
+        lines.push(format!(
+            "({} synced file(s) before these are no longer listed)",
+            timeline.older_files
+        ));
+    }
+    let profiles: std::collections::BTreeSet<&str> = timeline
+        .entries
+        .iter()
+        .map(|entry| entry.profile_id.as_str())
+        .filter(|id| *id != constants::timeline::INSTALL_PROFILE_ID)
+        .collect();
+    for entry in &timeline.entries {
+        let profile = if profiles.len() > 1 {
+            format!(" ({})", entry.profile_id)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "[{}] {}{profile}: {}",
+            super::when::clock(entry.timestamp_ms),
+            entry.kind,
+            entry.message
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Tail the daemon log file at `<vapor_dir>/logs/vapord.log`.
@@ -1064,13 +1110,43 @@ mod tests {
     fn timeline_json_shape_is_stable() {
         let timeline = TimelineResponse {
             schema_version: 5,
-            entries: vec![vapor_ipc::TimelineEntry {
-                timestamp_ms: 1_700_000_000_000,
-                kind: "throttle".to_string(),
-                message: "idle: idle, plugged in, and cool".to_string(),
-                profile_id: "default".to_string(),
-            }],
+            entries: vec![
+                TimelineEntry {
+                    sequence: 41,
+                    timestamp_ms: 1_700_000_000_000,
+                    kind: "throttle".to_string(),
+                    message: "idle: idle, plugged in, and cool".to_string(),
+                    profile_id: "default".to_string(),
+                    ..TimelineEntry::default()
+                },
+                TimelineEntry {
+                    sequence: 42,
+                    timestamp_ms: 1_700_000_000_250,
+                    kind: constants::timeline::KIND_FILE.to_string(),
+                    message: "uploaded docs/report.pdf".to_string(),
+                    profile_id: "default".to_string(),
+                    path: Some("docs/report.pdf".to_string()),
+                    direction: Some(constants::timeline::DIRECTION_UP.to_string()),
+                    action: Some(constants::timeline::ACTION_CHANGED.to_string()),
+                    size: Some(48_213),
+                    ..TimelineEntry::default()
+                },
+                TimelineEntry {
+                    sequence: 43,
+                    timestamp_ms: 1_700_000_000_500,
+                    kind: constants::timeline::KIND_FILE.to_string(),
+                    message: "renamed photos to pictures on this device".to_string(),
+                    profile_id: "default".to_string(),
+                    path: Some("pictures".to_string()),
+                    old_path: Some("photos".to_string()),
+                    direction: Some(constants::timeline::DIRECTION_DOWN.to_string()),
+                    action: Some(constants::timeline::ACTION_MOVED.to_string()),
+                    size: None,
+                    folder: true,
+                },
+            ],
             truncated: false,
+            older_files: 4,
         };
         let rendered = serde_json::to_string_pretty(&timeline).expect("serialize");
         assert_eq!(
@@ -1079,14 +1155,84 @@ mod tests {
   "schemaVersion": 5,
   "entries": [
     {
+      "sequence": 41,
       "timestampMs": 1700000000000,
       "kind": "throttle",
       "message": "idle: idle, plugged in, and cool",
       "profileId": "default"
+    },
+    {
+      "sequence": 42,
+      "timestampMs": 1700000000250,
+      "kind": "file",
+      "message": "uploaded docs/report.pdf",
+      "profileId": "default",
+      "path": "docs/report.pdf",
+      "direction": "up",
+      "action": "changed",
+      "size": 48213
+    },
+    {
+      "sequence": 43,
+      "timestampMs": 1700000000500,
+      "kind": "file",
+      "message": "renamed photos to pictures on this device",
+      "profileId": "default",
+      "path": "pictures",
+      "oldPath": "photos",
+      "direction": "down",
+      "action": "moved",
+      "folder": true
     }
   ],
-  "truncated": false
+  "truncated": false,
+  "olderFiles": 4
 }"#
+        );
+    }
+
+    #[test]
+    fn the_timeline_names_the_profile_of_an_entry_when_it_is_of_more_than_one() {
+        let entry = |kind: &str, profile_id: &str, message: &str| TimelineEntry {
+            kind: kind.to_string(),
+            message: message.to_string(),
+            profile_id: profile_id.to_string(),
+            ..TimelineEntry::default()
+        };
+        let mut timeline = TimelineResponse {
+            schema_version: 5,
+            entries: vec![
+                entry("config", "daemon", "applied live settings: timelineLimit"),
+                entry("file", "home", "uploaded a.txt"),
+            ],
+            truncated: false,
+            older_files: 0,
+        };
+        let texts = |timeline: &TimelineResponse| -> Vec<String> {
+            render_timeline(timeline)
+                .lines()
+                .map(|line| line.split_once("] ").map_or(line, |(_, text)| text).into())
+                .collect()
+        };
+        assert_eq!(
+            texts(&timeline),
+            [
+                "config: applied live settings: timelineLimit",
+                "file: uploaded a.txt"
+            ]
+        );
+        timeline
+            .entries
+            .push(entry("conflict", "work", "kept both versions of b.txt"));
+        timeline.older_files = 7;
+        assert_eq!(
+            texts(&timeline),
+            [
+                "(7 synced file(s) before these are no longer listed)",
+                "config (daemon): applied live settings: timelineLimit",
+                "file (home): uploaded a.txt",
+                "conflict (work): kept both versions of b.txt",
+            ]
         );
     }
 }

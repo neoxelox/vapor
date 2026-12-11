@@ -35,6 +35,7 @@ use crate::provider_jobs::{ProviderCall, ProviderCallMode, order_ticket};
 use crate::remote_move::{CloudMove, DeviceRenames};
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableStateDb, StateDbError};
+use crate::timeline::{FileDirection, SyncedFile};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RemotePollReport {
@@ -65,6 +66,8 @@ pub struct RemotePollReport {
     /// Files and folders that got another name or place in the cloud
     /// and were renamed on this device in one step this poll.
     pub renamed_on_device: usize,
+    /// The same entries, for the timeline.
+    pub renames: Vec<SyncedFile>,
     /// The page holds a change that can move the cloud root
     /// ([`vapor_providers::RemoteChangesPage::root_changed`]).
     pub root_changed: bool,
@@ -1618,6 +1621,12 @@ fn settle_entry(
     .settle(from_local, to_local, is_folder, change.id.as_deref())?;
     for (old_path, new_path) in renamed {
         env.local_echoes.record_rename(&old_path, &new_path, now);
+        report.renames.push(SyncedFile::moved(
+            &old_path,
+            &new_path,
+            FileDirection::Down,
+            is_folder,
+        ));
     }
     if work_waited && settled == CloudMove::RenamedOnDevice {
         report.enqueued_intents += state_db.enqueue_intents_coalesced(

@@ -173,8 +173,15 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
-    /// Show recent daemon activity.
+    /// Show recent daemon activity: what happened, and each file that
+    /// synced.
     Timeline {
+        /// Show only the files that synced.
+        #[arg(long, conflicts_with = "events")]
+        files: bool,
+        /// Show only the other events.
+        #[arg(long)]
+        events: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -793,7 +800,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Reconcile { profile, json } => {
             dispatch_ack_json("reconcile", ipc_cmd::reconcile(profile.as_deref()), json)
         }
-        Command::Timeline { json } => dispatch_timeline(json),
+        Command::Timeline {
+            files,
+            events,
+            json,
+        } => dispatch_timeline(files, events, json),
         Command::Diagnostics { json } => dispatch_diagnostics(json),
         Command::Logs { tail } => dispatch_logs(tail),
         Command::Auth { action } => dispatch_auth(action),
@@ -1643,25 +1654,18 @@ fn dispatch_ack(
     }
 }
 
-fn dispatch_timeline(json: bool) -> Result<ExitCode, String> {
-    let timeline = ipc_cmd::timeline().map_err(|e| e.to_string())?;
+fn dispatch_timeline(files: bool, events: bool, json: bool) -> Result<ExitCode, String> {
+    let mut timeline = ipc_cmd::timeline().map_err(|e| e.to_string())?;
+    if files || events {
+        timeline
+            .entries
+            .retain(|entry| ipc_cmd::is_synced_file(entry) == files);
+    }
     if json {
         let serialized = serde_json::to_string_pretty(&timeline).map_err(|e| e.to_string())?;
         println!("{serialized}");
-    } else if timeline.entries.is_empty() {
-        println!("(no timeline events recorded yet)");
     } else {
-        if timeline.truncated {
-            println!("(older events are left out: the timeline is too long for one answer)");
-        }
-        for entry in &timeline.entries {
-            println!(
-                "[{}] {}: {}",
-                vapor_cli::commands::when::clock(entry.timestamp_ms),
-                entry.kind,
-                entry.message
-            );
-        }
+        println!("{}", ipc_cmd::render_timeline(&timeline));
     }
     Ok(ExitCode::SUCCESS)
 }

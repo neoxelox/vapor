@@ -114,13 +114,27 @@ impl vapor_ipc::Service for Scripted {
             .push("timeline".to_string());
         TimelineResponse {
             schema_version: daemon_supported_versions().0,
-            entries: vec![TimelineEntry {
-                timestamp_ms: 1_795_000_000_000,
-                kind: "profile".to_string(),
-                message: "profile composed from the new configuration".to_string(),
-                profile_id: "home".to_string(),
-            }],
+            entries: vec![
+                TimelineEntry {
+                    sequence: 1,
+                    timestamp_ms: 1_795_000_000_000,
+                    kind: "profile".to_string(),
+                    message: "profile composed from the new configuration".to_string(),
+                    profile_id: "home".to_string(),
+                    ..TimelineEntry::default()
+                },
+                TimelineEntry {
+                    sequence: 2,
+                    timestamp_ms: 1_795_000_000_000,
+                    kind: "file".to_string(),
+                    message: "uploaded a.txt".to_string(),
+                    profile_id: "home".to_string(),
+                    path: Some("a.txt".to_string()),
+                    ..TimelineEntry::default()
+                },
+            ],
             truncated: false,
+            older_files: 0,
         }
     }
 }
@@ -273,12 +287,22 @@ fn every_ipc_command_asks_the_daemon_and_prints_its_answer() {
     let diagnostics = daemon.vapor(&["diagnostics", "--json"]);
     assert!(diagnostics.status.success(), "{}", stderr(&diagnostics));
     assert_eq!(json(&diagnostics)["droppedEvents"], 4);
-    let timeline = daemon.vapor(&["timeline", "--json"]);
-    assert!(timeline.status.success(), "{}", stderr(&timeline));
-    assert_eq!(
-        json(&timeline)["entries"][0]["message"],
-        "profile composed from the new configuration"
-    );
+    for (flag, kinds) in [
+        (None, vec!["profile", "file"]),
+        (Some("--files"), vec!["file"]),
+        (Some("--events"), vec!["profile"]),
+    ] {
+        let args: Vec<&str> = ["timeline", "--json"].into_iter().chain(flag).collect();
+        let timeline = daemon.vapor(&args);
+        assert!(timeline.status.success(), "{}", stderr(&timeline));
+        let given: Vec<String> = json(&timeline)["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["kind"].as_str().expect("kind").to_string())
+            .collect();
+        assert_eq!(given, kinds, "{flag:?}");
+    }
 
     assert_eq!(
         daemon.asked(),
@@ -289,6 +313,8 @@ fn every_ipc_command_asks_the_daemon_and_prints_its_answer() {
             "resume work",
             "reconcile home",
             "diagnostics",
+            "timeline",
+            "timeline",
             "timeline",
         ],
         "each command is one request, with the profile it names"

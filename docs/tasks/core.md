@@ -671,11 +671,13 @@ is not counted as open work (`README.md`).
 - [ ] P-72 Say when the timeline has dropped events. The buffer drops
       the oldest one over `timelineLimit`, and three quarters of them
       when Vapor is over its share of the memory. The answer does not
-      say so: `truncated` is only for an answer that is too long for
-      one frame. So `vapor timeline` and the Activity pane of the Mac
-      app show a list that looks whole, and a quiet profile next to a
-      busy one can look as if nothing happened in it. The idea: the
-      answer says it when the buffer no longer has its first event.
+      say so: `olderFiles` counts the synced files alone, and
+      `truncated` is only for an answer that is too long for one frame.
+      So `vapor timeline` and the Activity pane of the Mac app show
+      events that look whole, and a quiet profile next to a busy one can
+      look as if nothing happened in it. The pane does not show
+      `olderFiles` either. The idea: the answer says it when the buffer
+      no longer has its first event, and the pane shows both.
       Found by the review of the Activity pane, 2026-12-11.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
@@ -874,3 +876,9 @@ is not counted as open work (`README.md`).
       others, as a temporary directory does. Found by the review of
       the pull request that gives each install its own trash folder on
       another disk, 2026-12-07.
+- [ ] P-75 The list of synced files survives a restart of the daemon.
+      The list is in memory, so it is empty after a restart, and a file
+      that is the same on both sides gives no row at the start scan.
+      The sync index has `updated_at_ms` for each file, so a later stage
+      could fill the list at the start, with no direction and no
+      removals.
