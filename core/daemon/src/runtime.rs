@@ -6882,6 +6882,12 @@ impl DaemonRuntime {
         } else {
             self.debounce.run_tick_for_recorder(&recorder, now)
         };
+        self.staged_executor.record_removals_of_workers(
+            &self.tags,
+            &mut self.local_echoes,
+            &mut self.state_db,
+            now,
+        );
         let mut accepted = 0;
         let mut suppressed = 0;
         // The open questions about a file against a folder, read once,
@@ -23412,6 +23418,85 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].path, file.display().to_string());
         assert_eq!(diagnostics[0].action, "upload");
+    }
+
+    /// A worker removed a folder of files of an OS, and still works on
+    /// the folder above it. The watcher's report of the folder that went
+    /// is judged in that time, by a tick or by the flush of a stop. It
+    /// is no deletion of the user: that one would go to the cloud, and
+    /// take an empty folder that another device made under the name.
+    #[test]
+    fn the_report_of_a_folder_that_a_worker_removed_is_no_deletion_while_it_works() {
+        for at_a_stop in [false, true] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.runtime.staged_executor.enable_worker_threads(None);
+            let inbox = fixture.watch_root.join("Inbox");
+            let photos = inbox.join("Photos");
+            std::fs::create_dir_all(&photos).expect("local folders");
+            for folder in [&inbox, &photos] {
+                std::fs::write(folder.join(".DS_Store"), b"a view").expect("file of the OS");
+            }
+            let mut trash = crate::trash::LocalTrash::new(
+                "default",
+                fixture.watch_root.with_file_name("trash"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            );
+            trash.rename_crosses_devices = true;
+            // The worker takes the folder in `Inbox` first, and waits
+            // before the file of `Inbox` itself.
+            let (waits, worker_waits) = std::sync::mpsc::channel::<()>();
+            let (go_on, wait) = std::sync::mpsc::channel::<()>();
+            let wait = std::sync::Mutex::new(wait);
+            trash.before_move = Some(Arc::new({
+                let photos = photos.clone();
+                move || {
+                    if !photos.exists() {
+                        let _ = waits.send(());
+                        let _ = wait.lock().expect("the wait").recv();
+                    }
+                }
+            }));
+            fixture.runtime.trash = Some(Arc::new(trash));
+            fixture
+                .runtime
+                .state_db
+                .enqueue_intent(
+                    &inbox,
+                    PendingIntentKind::ApplyRemoteDelete,
+                    timestamp_ms(fixture.now_ms),
+                )
+                .expect("enqueue");
+            // Time stands still once the folder is gone: a worker that
+            // a busy host holds back there must not outlast the record.
+            crate::test_wait::until("the worker to wait in the middle", || {
+                fixture.tick(if photos.exists() { 6_000 } else { 0 });
+                worker_waits.try_recv().is_ok()
+            });
+
+            fixture.record_local_event(&photos, FsEventKind::Removed, fixture.now_ms);
+            if at_a_stop {
+                fixture
+                    .runtime
+                    .flush_for_shutdown(timestamp_ms(fixture.now_ms + 20))
+                    .expect("flush");
+            } else {
+                fixture.tick(6_000);
+            }
+
+            let queued = fixture
+                .runtime
+                .state_db()
+                .list_queue_intents(8)
+                .expect("queue");
+            drop(go_on);
+            assert!(
+                queued
+                    .iter()
+                    .all(|intent| intent.kind != PendingIntentKind::Delete),
+                "at a stop: {at_a_stop}, {queued:?}"
+            );
+        }
     }
 
     #[test]

@@ -762,12 +762,13 @@ enum ActiveStage {
     /// volume. `mirror_delete` says whether the removal counts as one
     /// of a strict mirror, and `cloud_folder_waits` that the cloud
     /// holds a folder under the name, to be compared once the item is
-    /// gone. `only_os_files` says that the worker takes only the files
-    /// that an OS wrote in a folder, and the folders that they leave.
+    /// gone. `os_files` is there when the worker takes only the files
+    /// that an OS wrote in a folder, and the folders that they leave:
+    /// what it removed and no tick recorded yet.
     DiscardRunning {
         mirror_delete: bool,
         cloud_folder_waits: bool,
-        only_os_files: bool,
+        os_files: Option<RemovedByWorker>,
     },
     WaitingForDownload {
         plan: TransferPlan,
@@ -990,6 +991,24 @@ impl StagedExecutor {
                 constants::engine::PROVIDER_JOB_WORKERS_MAX,
             );
         self.jobs = crate::provider_jobs::ProviderJobPool::threaded(worker_cap, waker);
+    }
+
+    /// Records what the workers of discards removed on this device
+    /// until now, also while their jobs run. The runtime asks for it
+    /// before it judges the events of the watcher, which reports such a
+    /// removal as any other.
+    pub fn record_removals_of_workers(
+        &self,
+        tags: &OpIdTagStore,
+        local_echoes: &mut SelfWriteCache,
+        state_db: &mut DurableStateDb,
+        now: SystemTime,
+    ) {
+        for execution in self.active.values() {
+            execution
+                .stage
+                .record_what_a_worker_removed(tags, local_echoes, state_db, now);
+        }
     }
 
     /// Holds two kinds of work until [`Self::release_after_save`]: the
@@ -2038,6 +2057,8 @@ impl StagedExecutor {
             stage,
             stage_started_inst,
         } = execution;
+        // Also for a job that stopped: what it removed is gone.
+        stage.record_what_a_worker_removed(env.tags, env.local_echoes, state_db, now);
         match stage {
             ActiveStage::HashRunning { permit, plan } => self.apply_hash_outcome(
                 app,
@@ -2700,23 +2721,13 @@ impl StagedExecutor {
             ActiveStage::DiscardRunning {
                 mirror_delete,
                 cloud_folder_waits,
-                only_os_files,
+                os_files: _,
             } => match outcome {
                 ProviderJobOutcome::LocalWork(Ok(())) => {
                     // What an inline discard does after the move.
                     let _ = env.tags.remove(&intent.path);
                     env.local_echoes.record_delete(path_key(&intent.path), now);
                     forget_deleted_path(state_db, &intent.path);
-                    // The folders under it went too, and on one volume
-                    // the walk forgets each one that it removes.
-                    if only_os_files
-                        && let Err(error) = state_db.remove_sync_index_tree(&intent.path)
-                    {
-                        crate::logging::warning(
-                            "Could not clear sync index entry after delete",
-                            &[("error", error.to_string())],
-                        );
-                    }
                     ask_about_emptied_folder(env, state_db, &intent.path, now);
                     if cloud_folder_waits {
                         state_db.enqueue_intents_coalesced(
@@ -4161,28 +4172,28 @@ impl StagedExecutor {
             constants::trash::REASON_MIRROR_DELETE
         };
         let at = self.clock.now_system();
+        let os_files = kind.only_os_files.then(RemovedByWorker::default);
+        let removed = os_files.clone();
         self.jobs.dispatch(
             intent.id,
             job_context(app, env, &self.clock, &self.root_identity),
-            ProviderJobKind::LocalWork(Box::new(move || {
-                if kind.only_os_files {
-                    discard_os_files_on_worker(
-                        trash.as_deref(),
-                        &path,
-                        reason,
-                        at,
-                        adopted.as_ref(),
-                    )
-                } else {
-                    discard_on_worker(
-                        trash.as_deref(),
-                        &path,
-                        judged,
-                        reason,
-                        at,
-                        adopted.as_ref(),
-                    )
-                }
+            ProviderJobKind::LocalWork(Box::new(move || match removed {
+                Some(removed) => discard_os_files_on_worker(
+                    trash.as_deref(),
+                    &path,
+                    reason,
+                    at,
+                    adopted.as_ref(),
+                    &removed,
+                ),
+                None => discard_on_worker(
+                    trash.as_deref(),
+                    &path,
+                    judged,
+                    reason,
+                    at,
+                    adopted.as_ref(),
+                ),
             })),
         );
         Ok(Some(ActiveExecution {
@@ -4190,7 +4201,7 @@ impl StagedExecutor {
             stage: ActiveStage::DiscardRunning {
                 mirror_delete: kind.mirror_delete,
                 cloud_folder_waits: kind.cloud_folder_waits,
-                only_os_files: kind.only_os_files,
+                os_files,
             },
             stage_started_inst: now_inst,
         }))
@@ -4981,6 +4992,25 @@ impl StagedExecutor {
 impl Default for StagedExecutor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl ActiveStage {
+    /// Records what the worker of a discard removed since the last look.
+    fn record_what_a_worker_removed(
+        &self,
+        tags: &OpIdTagStore,
+        local_echoes: &mut SelfWriteCache,
+        state_db: &mut DurableStateDb,
+        now: SystemTime,
+    ) {
+        if let Self::DiscardRunning {
+            os_files: Some(removed),
+            ..
+        } = self
+        {
+            removed.record(tags, local_echoes, state_db, now);
+        }
     }
 }
 
@@ -9356,6 +9386,45 @@ struct DiscardKind {
     only_os_files: bool,
 }
 
+/// The files and the folders that a worker removed on this device, one
+/// by one, until the tick thread records them. A record suppresses the
+/// report of the watcher: with none, the removal reads as one of the
+/// user and goes to the cloud, where another device may have made the
+/// folder again.
+#[derive(Clone, Default)]
+struct RemovedByWorker(Arc<std::sync::Mutex<Vec<PathBuf>>>);
+
+impl RemovedByWorker {
+    fn add(&self, path: &Path) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(path.to_path_buf());
+    }
+
+    /// Records each removal that no tick recorded yet, as the planner
+    /// records one that it makes itself.
+    fn record(
+        &self,
+        tags: &OpIdTagStore,
+        local_echoes: &mut SelfWriteCache,
+        state_db: &mut DurableStateDb,
+        now: SystemTime,
+    ) {
+        let removed = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for path in removed {
+            let _ = tags.remove(&path);
+            local_echoes.record_delete(path_key(&path), now);
+            forget_deleted_path(state_db, &path);
+        }
+    }
+}
+
 /// What a worker does for the discard of `path`: the move to the
 /// trash, or the removal when there is no trash. A file that changed
 /// since the planner judged it (`judged`) stays, and waits for the file
@@ -9453,12 +9522,14 @@ fn discard_outcome(
 /// it, and the removal is planned again. So the worker removes only a
 /// file with the name of an OS file that it copied, and only a folder
 /// that is empty. `root` is checked as [`discard_on_worker`] checks it.
+/// Each removal goes into `removed` when it is made.
 fn discard_os_files_on_worker(
     trash: Option<&crate::trash::LocalTrash>,
     path: &Path,
     reason: &str,
     at: SystemTime,
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
+    removed: &RemovedByWorker,
 ) -> Result<(), LocalWorkError> {
     let root_is_there = || root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there);
     if !root_is_there() {
@@ -9482,6 +9553,7 @@ fn discard_os_files_on_worker(
         reason,
         at,
         root_is_there: &root_is_there,
+        removed,
     };
     walk.discard(path)
 }
@@ -9495,6 +9567,7 @@ struct OsFileWalk<'a> {
     reason: &'a str,
     at: SystemTime,
     root_is_there: &'a dyn Fn() -> bool,
+    removed: &'a RemovedByWorker,
 }
 
 impl OsFileWalk<'_> {
@@ -9582,12 +9655,16 @@ impl OsFileWalk<'_> {
                 ),
             };
             discard_outcome(done, failed, &file)?;
+            self.removed.add(&file);
         }
         if !(self.root_is_there)() {
             return Err(LocalWorkError::NotTheAdoptedRoot);
         }
         match fs::remove_dir(folder) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.removed.add(folder);
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             // Something came into the folder after it was read.
             Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
@@ -11044,7 +11121,7 @@ mod tests {
                     tags: &self.tags,
                     local_echoes: &mut self.local_echoes,
                     remote_echoes: &mut self.remote_echoes,
-                    trash: None,
+                    trash: self.trash.as_ref(),
                     device_room: None,
                     local_changes_pending: false,
                     walk_running: false,
@@ -14502,6 +14579,205 @@ mod tests {
                 folder.display()
             );
         }
+    }
+
+    /// `Inbox` with the folders `a` and `b`, each with a file of an OS
+    /// and a row of its own.
+    fn two_folders_of_files_of_an_os(fixture: &mut Fixture) -> (PathBuf, [PathBuf; 2]) {
+        let inbox = fixture.local_root.join("Inbox");
+        let folders = [inbox.join("a"), inbox.join("b")];
+        for (folder, id) in folders.iter().zip(["id-a", "id-b"]) {
+            std::fs::create_dir_all(folder).expect("local folder");
+            std::fs::write(folder.join(".DS_Store"), b"a view").expect("file of the OS");
+            fixture
+                .state_db
+                .record_synced_folder(folder, id, timestamp_ms(0))
+                .expect("folder row");
+        }
+        (inbox, folders)
+    }
+
+    /// The worker removed one folder, and a file of the user stopped it
+    /// in the next one. The removal that was made is recorded as one of
+    /// Vapor, so that the report of the watcher is no deletion of the
+    /// user: that one would go to the cloud, and take an empty folder
+    /// that another device made under the name.
+    #[test]
+    fn what_a_worker_removed_before_it_stopped_is_a_removal_of_vapor() {
+        for stops in [true, false] {
+            let mut fixture = Fixture::new();
+            fixture.trash = Some(Arc::new(a_trash_on_another_volume(&fixture)));
+            let (inbox, folders) = two_folders_of_files_of_an_os(&mut fixture);
+            let _hook = {
+                let folders = folders.clone();
+                let copies = std::cell::Cell::new(0);
+                vapor_platform::fs_ops::copy_hook::set(move |_| {
+                    copies.set(copies.get() + 1);
+                    if stops && copies.get() == 2 {
+                        let left = folders
+                            .iter()
+                            .find(|folder| folder.exists())
+                            .expect("the folder of the second copy");
+                        std::fs::write(left.join("notes.txt"), b"of the user")
+                            .expect("a file of the user");
+                    }
+                })
+            };
+
+            let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+
+            let (completed, retried, removed) = if stops { (0, 1, 1) } else { (1, 0, 2) };
+            assert_eq!((report.completed, report.retried), (completed, retried));
+            let (gone, here): (Vec<_>, Vec<_>) =
+                folders.iter().partition(|folder| !folder.exists());
+            assert_eq!(gone.len(), removed);
+            for folder in gone {
+                for path in [folder.clone(), folder.join(".DS_Store")] {
+                    assert!(
+                        fixture
+                            .local_echoes
+                            .matches_delete(&path_key(&path), fixture_now()),
+                        "{}",
+                        path.display()
+                    );
+                }
+                assert_eq!(
+                    fixture.state_db.synced_folder_id(folder).expect("read"),
+                    None
+                );
+            }
+            for folder in here {
+                assert!(
+                    !fixture
+                        .local_echoes
+                        .matches_delete(&path_key(folder), fixture_now()),
+                    "a folder that stays was not removed"
+                );
+                assert!(
+                    fixture
+                        .state_db
+                        .synced_folder_id(folder)
+                        .expect("read")
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    /// The user moved a synced file out of the folder, and the upload
+    /// of its new name is not planned yet. The worker did not remove
+    /// that file, so its row stays: the row pairs the two names, and
+    /// without it the file goes up as a second object.
+    #[test]
+    fn a_worker_keeps_the_row_of_a_file_that_it_did_not_remove() {
+        let mut fixture = Fixture::new();
+        fixture.trash = Some(Arc::new(a_trash_on_another_volume(&fixture)));
+        let (inbox, folders) = two_folders_of_files_of_an_os(&mut fixture);
+        let moved_out = [inbox.join("a.txt"), folders[0].join("b.txt")];
+        for file in &moved_out {
+            seed_synced_index(&mut fixture, file, b"synced");
+        }
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        let report = fixture.run_to_quiescence(16);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(!inbox.exists());
+        for file in &moved_out {
+            assert!(
+                fixture.state_db.sync_index(file).expect("read").is_some(),
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    /// The walk of the worker looks at the volume and at the root by
+    /// itself, also where no file goes to the trash: an empty folder
+    /// stays when it is on another volume now, or when the root is
+    /// another folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_removes_no_empty_folder_of_another_volume_or_another_root() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let folder = temp.path().join("Inbox");
+        std::fs::create_dir(&folder).expect("folder");
+        let here = fs_ops::volume_of(&folder).expect("volume");
+        let elsewhere = fs_ops::volume_of(Path::new("/dev")).expect("volume");
+        assert_ne!(here, elsewhere, "the devices are a volume of their own");
+
+        for (volume, root_is_there, answer) in [
+            (&elsewhere, true, Err(LocalWorkError::OnAnotherVolume)),
+            (&here, false, Err(LocalWorkError::NotTheAdoptedRoot)),
+            (&here, true, Ok(())),
+        ] {
+            let removed = RemovedByWorker::default();
+            let walk = OsFileWalk {
+                trash: None,
+                volume,
+                reason: "test",
+                at: SystemTime::UNIX_EPOCH,
+                root_is_there: &|| root_is_there,
+                removed: &removed,
+            };
+            assert_eq!(walk.discard(&folder), answer);
+            assert_eq!(folder.exists(), answer.is_err());
+            assert_eq!(
+                removed.0.lock().expect("removed").is_empty(),
+                answer.is_err()
+            );
+        }
+    }
+
+    /// The watcher reports a folder while the worker still copies the
+    /// files of the next one, so the record does not wait for the end.
+    #[test]
+    fn what_a_worker_removed_is_recorded_while_it_still_runs() {
+        let mut fixture = Fixture::new();
+        fixture.executor.enable_worker_threads(None);
+        let (inbox, folders) = two_folders_of_files_of_an_os(&mut fixture);
+        let mut trash = a_trash_on_another_volume(&fixture);
+        // The worker waits before it moves the file of the second folder.
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        trash.before_move = Some(Arc::new({
+            let folders = folders.clone();
+            move || {
+                if folders.iter().any(|folder| !folder.exists()) {
+                    let _ = wait.lock().expect("the wait").recv();
+                }
+            }
+        }));
+        fixture.trash = Some(Arc::new(trash));
+
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        fixture.run_on_worker_threads_until(|_| folders.iter().any(|folder| !folder.exists()));
+        let gone = folders
+            .iter()
+            .find(|folder| !folder.exists())
+            .expect("one folder went");
+        crate::test_wait::until("the record of the folder that went", || {
+            fixture.executor.record_removals_of_workers(
+                &fixture.tags,
+                &mut fixture.local_echoes,
+                &mut fixture.state_db,
+                fixture_now(),
+            );
+            fixture
+                .local_echoes
+                .matches_delete(&path_key(gone), fixture_now())
+        });
+        assert_eq!(fixture.executor.snapshot().active_total, 1, "the job runs");
+        assert_eq!(fixture.state_db.synced_folder_id(gone).expect("read"), None);
+
+        drop(go_on);
+        let report = fixture.run_on_worker_threads();
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(!inbox.exists());
     }
 
     /// A file of the user comes into the folder after the plan read it

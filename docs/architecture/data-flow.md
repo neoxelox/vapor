@@ -750,9 +750,16 @@ a link of any other kind in a folder, also one that came after the
 plan read the folder, stops the job before anything more moves, and
 so does a folder that is not empty at its removal. The removal then
 waits with no attempt spent and is planned again, and what came stays.
-A folder of such files under a folder that stays gets a removal of its
-own. The same holds when the cloud removed the folder, because the device
-cannot tell a folder that was renamed away from one that was removed.
+A file that this user may not read cannot be copied: the removal fails
+and is tried again, as for a synced file whose discard is a copy.
+Each file and each folder that the job removed is recorded as a
+removal of Vapor, also while the job runs and when it stops, and before
+the events of the watcher are judged: the report of it is no deletion of
+the user. The index rows of other files stay: such a file can have
+another place on this device, and its row pairs the two names. A folder
+of such files under a folder that stays gets a removal of its own. The
+same holds when the cloud removed the folder, because the device cannot
+tell a folder that was renamed away from one that was removed.
 First-class folder
 sync was evaluated and rejected (project-owner decision, 2026-07-07):
 keeping every synced object content-shaped is what keeps the conflict,
