@@ -35,10 +35,18 @@ bash "$ROOT_DIR/scripts/tests/version.sh"
 bash "$ROOT_DIR/scripts/tests/dotenv.sh"
 bash "$ROOT_DIR/scripts/tests/notes.sh"
 bash "$ROOT_DIR/scripts/tests/scope.sh"
-# The installer's script is a macOS matter; its links mean nothing to
-# the filesystem of a Windows runner.
+# The fake `gh` of this test is a shell script, which Python cannot
+# start on Windows.
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *) bash "$ROOT_DIR/scripts/tests/rollback.sh" ;;
+esac
+# The installer's script and the checks of a package build are a macOS
+# matter: they need codesign and pkgbuild, and the links of the script
+# mean nothing to the filesystem of a Windows runner.
 if [[ "$is_macos" == true ]]; then
   bash "$ROOT_DIR/scripts/tests/installer.sh"
+  bash "$ROOT_DIR/scripts/tests/package.sh"
 fi
 
 # Tier 1 budget (AGENTS.md §9.1): CI sets VAPOR_TEST_MAX_SECONDS so a suite

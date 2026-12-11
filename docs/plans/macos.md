@@ -140,9 +140,10 @@ Ordered steps:
    `CFBundleIconFile`, after checking every slot is present at its pixel
    size.
 7. Sign (ad-hoc default; Developer ID + hardened runtime when
-   `VAPOR_SIGN_IDENTITY` is set; optional entitlements via
-   `VAPOR_ENTITLEMENTS`).
-8. Validate (`plutil`, `codesign --verify`).
+   `VAPOR_SIGN_IDENTITY` is set), with no entitlement on any
+   executable.
+8. Validate (`plutil`, `codesign --verify`, and
+   `verify-entitlements.sh`, which fails on an entitlement).
 9. When `VAPOR_NOTARY_PROFILE` is set: notarize the app, read Apple's
    answer, staple, and check the stapled app (`stapler validate`,
    `spctl`).
@@ -158,7 +159,8 @@ Ordered steps:
 
 `apps/macos/scripts/verify-package.sh` checks what is in the installer.
 With `--install`, on a CI runner only, it installs it and checks the
-app, the link, and that the CLI finds the daemon through the link.
+app, the link, and that the CLI finds the daemon through the link, then
+that it replaces a newer app.
 
 The app name, the executable name, and the bundle identifier are fixed
 in the script (`AGENTS.md` §2.2). Environment inputs:
@@ -170,7 +172,6 @@ in the script (`AGENTS.md` §2.2). Environment inputs:
 - `VAPOR_SIGN_IDENTITY` (optional; Developer ID Application)
 - `VAPOR_INSTALLER_SIGN_IDENTITY` (optional; Developer ID Installer;
   set with `VAPOR_SIGN_IDENTITY` or not at all)
-- `VAPOR_ENTITLEMENTS` (optional)
 - `VAPOR_NOTARY_PROFILE` (optional; presence enables notarization)
 
 ### 5.3 Distribution trust chain (macOS)
@@ -181,7 +182,7 @@ Full policy in `docs/operations/macos/distribution-trust-chain.md`.
   and (Developer ID Installer) for the installer.
 - Hardened runtime enabled for distributable binaries.
 - Notarization + staple required for release artifacts.
-- Entitlement review for least-privilege access.
+- No entitlement on any executable; every package build checks it.
 - GitHub Environment `release-macos` holds signing/notarization secrets.
 
 ### 5.4 Build-script and CI integration
@@ -248,7 +249,7 @@ than duplicating the Rust policy tests.
 - `docs/operations/macos/launchagent-policy.md`: plist policy + crash-loop
   interaction + validation scenarios.
 - `docs/operations/macos/distribution-trust-chain.md`: signing + notarization
-  + entitlement review.
+  + entitlements + rollback.
 - `apps/macos/README.md`: local build/package/signed/notarized commands.
 
 ## 9) Items moved to the core plan

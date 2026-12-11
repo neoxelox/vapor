@@ -113,6 +113,13 @@ jobs:
           PY
         shell: bash
 
+      # When this release is bad, a user goes back to an earlier one, so
+      # its installer has to be there before this one ships. Reads only.
+      - name: Verify the published releases can be installed again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/rollback.sh
+
   lint:
     needs: preflight
     uses: ./.github/workflows/lint.yml
@@ -349,7 +356,6 @@ jobs:
           VAPOR_SIGN_IDENTITY: ${{ secrets.VAPOR_SIGN_IDENTITY }}
           VAPOR_INSTALLER_SIGN_IDENTITY: ${{ secrets.VAPOR_INSTALLER_SIGN_IDENTITY }}
           VAPOR_NOTARY_PROFILE: ${{ secrets.VAPOR_NOTARY_PROFILE }}
-          VAPOR_ENTITLEMENTS: ${{ vars.VAPOR_ENTITLEMENTS }}
           VAPOR_GDRIVE_CLIENT_ID: ${{ secrets.VAPOR_GDRIVE_CLIENT_ID }}
           VAPOR_GDRIVE_CLIENT_SECRET: ${{ secrets.VAPOR_GDRIVE_CLIENT_SECRET }}
         run: ./scripts/build.sh package

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# The checks that a package build runs on its own output, against small
+# bundles and installers that stand in for Vapor's. Nothing here is
+# installed or opened.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
+SCRIPTS="$ROOT_DIR/apps/macos/scripts"
+EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
+ENTITLEMENT="com.apple.security.cs.disable-library-validation"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+# Runs a command. Sets `said` and `status`.
+check() {
+  said="$("$@" 2>&1)" && status=0 || status=$?
+}
+
+expect() {
+  [[ "$status" == "$1" ]] || fail "exit $status, expected $1: $said"
+  [[ "$said" == *"$2"* ]] || fail "expected '$2' in: $said"
+}
+
+# An app bundle at $1, its executables signed ad hoc with no
+# entitlement. Each is a copy of a system tool that never runs.
+make_app() {
+  local app="$1" executable
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
+  cat >"$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>sh.arn.vapor.test</string>
+  <key>CFBundleExecutable</key><string>Vapor</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+</dict></plist>
+PLIST
+  for executable in "${EXECUTABLES[@]}"; do
+    cp /usr/bin/true "$app/$executable"
+    codesign --force --sign - "$app/$executable"
+  done
+}
+
+# The form of a release build (the hardened runtime) and the form of a
+# build with no certificate both pass.
+no_entitlement_passes() {
+  local app="$TEST_ROOT/plain/Vapor.app"
+  make_app "$app"
+  check "$SCRIPTS/verify-entitlements.sh" "$app"
+  expect 0 "3 executables"
+
+  codesign --force --options runtime --sign - "$app/Contents/MacOS/vapord"
+  check "$SCRIPTS/verify-entitlements.sh" "$app"
+  expect 0 "3 executables"
+}
+
+# In each executable, and in one that the bundle does not have today.
+an_entitlement_fails() {
+  local app="$TEST_ROOT/entitled/Vapor.app" plist="$TEST_ROOT/entitlements.plist" executable
+  make_app "$app"
+  plutil -create xml1 "$plist"
+  plutil -insert "${ENTITLEMENT//./\\.}" -bool true "$plist"
+  mkdir -p "$app/Contents/PlugIns"
+  cp /usr/bin/true "$app/Contents/PlugIns/another"
+  codesign --force --sign - "$app/Contents/PlugIns/another"
+  for executable in "${EXECUTABLES[@]}" Contents/PlugIns/another; do
+    codesign --force --options runtime --entitlements "$plist" --sign - "$app/$executable"
+    check "$SCRIPTS/verify-entitlements.sh" "$app"
+    expect 1 "$executable is signed with entitlements"
+    expect 1 "$ENTITLEMENT"
+    codesign --force --sign - "$app/$executable"
+  done
+  check "$SCRIPTS/verify-entitlements.sh" "$app"
+  expect 0 "4 executables"
+}
+
+# What the check cannot read is not a pass.
+an_unreadable_signature_fails() {
+  local app="$TEST_ROOT/unsigned/Vapor.app"
+  make_app "$app"
+  codesign --remove-signature "$app/Contents/Helpers/vapor"
+  check "$SCRIPTS/verify-entitlements.sh" "$app"
+  expect 1 "cannot read the signature of Contents/Helpers/vapor"
+
+  check "$SCRIPTS/verify-entitlements.sh" "$TEST_ROOT/missing/Vapor.app"
+  expect 1 "no app bundle"
+  mkdir -p "$TEST_ROOT/empty/Vapor.app/Contents"
+  check "$SCRIPTS/verify-entitlements.sh" "$TEST_ROOT/empty/Vapor.app"
+  expect 1 "holds no executable"
+}
+
+# An installer with a version check on the app leaves a newer app where
+# it is. The host's pkgbuild writes both packages, so a new form of
+# PackageInfo that hides the version check from verify-package.sh fails
+# here.
+an_installer_that_refuses_a_rollback_fails() {
+  local work="$TEST_ROOT/installer" version_checked
+  make_app "$work/root/Applications/Vapor.app"
+  mkdir -p "$work/packages"
+  pkgbuild --analyze --root "$work/root" "$work/component.plist" >/dev/null
+  plutil -replace 0.BundleIsRelocatable -bool false "$work/component.plist"
+  cat >"$work/distribution.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <options customize="never" hostArchitectures="arm64"/>
+  <choices-outline><line choice="vapor"/></choices-outline>
+  <choice id="vapor"><pkg-ref id="sh.arn.vapor.test.pkg"/></choice>
+  <pkg-ref id="sh.arn.vapor.test.pkg">Vapor.pkg</pkg-ref>
+</installer-gui-script>
+XML
+  for version_checked in true false; do
+    plutil -replace 0.BundleIsVersionChecked -bool "$version_checked" "$work/component.plist"
+    pkgbuild --root "$work/root" --component-plist "$work/component.plist" \
+      --identifier sh.arn.vapor.test.pkg --version 1.0 --install-location / \
+      --scripts "$SCRIPTS/installer" "$work/packages/Vapor.pkg" >/dev/null
+    productbuild --distribution "$work/distribution.xml" --package-path "$work/packages" \
+      "$work/$version_checked.pkg" >/dev/null
+  done
+  check "$SCRIPTS/verify-package.sh" "$work/true.pkg"
+  expect 1 "an older installer does not replace a newer app"
+  check "$SCRIPTS/verify-package.sh" "$work/false.pkg"
+  expect 0 "holds the app, the daemon, and the CLI"
+}
+
+run_cases package-test "$TEST_ROOT" \
+  no_entitlement_passes \
+  an_entitlement_fails \
+  an_unreadable_signature_fails \
+  an_installer_that_refuses_a_rollback_fails
+
+echo "[package-test] OK"

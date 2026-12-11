@@ -65,6 +65,25 @@ with the new one. Quit and open the app again to get the new app
 window. Vapor has no update check yet: a new release is on the
 [releases page](https://github.com/neoxelox/vapor/releases).
 
+## Go back to an earlier version
+
+When a new version is bad for you, install the older file over it, the
+same way as an update. Each release on the
+[releases page](https://github.com/neoxelox/vapor/releases) keeps its
+file. That puts back the app, the CLI, and the daemon of that version
+together.
+
+The install does not touch your settings or your synced folders. The
+older version can refuse the sync state of the newer one. It then sets
+that state aside and compares both sides again:
+
+- A `two-way` profile deletes nothing for it. A file that you deleted
+  on one side shortly before can come back from the other side.
+- A `pull-only` or `push-only` profile waits and asks you to confirm
+  its mode again. Read the question before you answer. After the
+  confirmation `pull-only` removes the files that only this device has,
+  and `push-only` the files that only the cloud folder has.
+
 ## Remove
 
 The installer has no uninstaller, so a removal is by hand. Quit Vapor

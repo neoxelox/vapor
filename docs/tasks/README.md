@@ -173,13 +173,14 @@ chose is the wrong first impression.
 
 Status: pending. The installer is in place: `Vapor-macos-arm64.pkg`
 holds the app, the daemon, and the CLI, and links `vapor` onto the
-`PATH`.
+`PATH`. Every package build checks that no executable has an
+entitlement, and every release checks that the published releases
+still hold their installers.
 
-- `macos.md` M5-1 … M5-5: signed + notarized end-to-end verification
-  of the app and the installer on a clean macOS host every release
-  cycle, entitlements drift check, LaunchAgent/login-item stability
-  across upgrades (N-1 → N), rollback artifact preservation, and what
-  a removal leaves behind.
+- `macos.md` M5-1, M5-3, and M5-5: signed + notarized end-to-end
+  verification of the app and the installer on a clean macOS host every
+  release cycle, LaunchAgent/login-item stability across upgrades
+  (N-1 → N), and what a removal leaves behind.
 
 ### Wave 11: Headless and server use
 

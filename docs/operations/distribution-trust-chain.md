@@ -42,7 +42,11 @@ concrete policy for each platform lives in the per-platform doc below.
   every platform when no material is configured, and signed when it is.
   The same check, in the same place, on every platform: the first step
   of the platform's `package` matrix entry.
-- Rollback artifacts are preserved per platform for every release.
+- A user goes back to an earlier version by the install of its older
+  package. The published GitHub release keeps that file, for every
+  platform, and release preflight checks that it is still there
+  (`docs/operations/release-process.md`, "Rollback and corrective
+  release policy").
 - Trust chain incidents follow the platform-specific incident playbook
   (starting point: `docs/operations/release-incident-playbook.md`, which
   links into per-platform sections as they land).

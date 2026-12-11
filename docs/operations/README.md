@@ -34,7 +34,7 @@ incident scenarios) live in per-platform subdirectories.
   environment gating, publication flow.
 - `release-incident-playbook.md`: detection / mitigation / verification
   steps for common release-time failures (signing, notarization,
-  publishing).
+  publishing, a published release that lost its installer).
 - `incident-runbooks.md`: the runtime incidents: a daemon crash loop,
   a refused sign-in, a provider rate-limit storm, a state database
   that was set aside, and a backlog that does not converge. Each one
@@ -54,7 +54,7 @@ incident scenarios) live in per-platform subdirectories.
 
 - `macos/`: macOS LaunchAgent plist policy and crash-loop interaction,
   macOS-specific distribution trust chain (Developer ID, hardened runtime,
-  notarization, entitlement review).
+  notarization, the entitlements check, the macOS part of a rollback).
 - (`windows/` and `linux/` subdirectories will be added when those app
   surfaces start: signed installer policy, service install mechanics,
   per-OS incident playbooks.)
