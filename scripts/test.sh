@@ -31,15 +31,22 @@ else
 fi
 
 bash "$ROOT_DIR/scripts/tests/failures.sh"
-bash "$ROOT_DIR/scripts/tests/version.sh"
 bash "$ROOT_DIR/scripts/tests/dotenv.sh"
 bash "$ROOT_DIR/scripts/tests/notes.sh"
-bash "$ROOT_DIR/scripts/tests/scope.sh"
-# The fake `gh` of this test is a shell script, which Python cannot
-# start on Windows.
+# The bash of Git for Windows emulates `fork`, and it can run the body of
+# a `$( )` twice at the same time, so a test fails with no fault in the
+# script. Each process that a test starts is one more chance, and the
+# tests of version.sh and scope.sh start thousands. The fake `gh` of the
+# rollback test is a shell script, which Python cannot start on Windows.
 case "$(uname -s 2>/dev/null || echo unknown)" in
-  MINGW* | MSYS* | CYGWIN*) ;;
-  *) bash "$ROOT_DIR/scripts/tests/rollback.sh" ;;
+  MINGW* | MSYS* | CYGWIN*)
+    echo "[test] Host is Windows. Skipping the script tests of version.sh, scope.sh, and rollback.sh."
+    ;;
+  *)
+    bash "$ROOT_DIR/scripts/tests/version.sh"
+    bash "$ROOT_DIR/scripts/tests/scope.sh"
+    bash "$ROOT_DIR/scripts/tests/rollback.sh"
+    ;;
 esac
 # The installer's script and the checks of a package build are a macOS
 # matter: they need codesign and pkgbuild, and the links of the script

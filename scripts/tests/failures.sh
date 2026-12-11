@@ -33,11 +33,14 @@ case_assertion() {
 case_silent_pipeline() {
   sh -c 'exit 7' | grep x
 }
+case_early_end() {
+  exit 0
+}
 case_green() {
   if silent; then echo "not reached"; fi
   echo "a green case"
 }
-run_cases sample "$2" case_silent_command case_silent_substitution case_assertion case_silent_pipeline case_green
+run_cases sample "$2" case_silent_command case_silent_substitution case_assertion case_silent_pipeline case_early_end case_green
 SAMPLE
 
 if bash "$fixture/sample.sh" "$ROOT_DIR/scripts/tests/cases.sh" "$fixture" >"$fixture/said" 2>&1; then
@@ -70,6 +73,8 @@ FAIL: the two differ
 expect "[sample] case_silent_pipeline failed with status 1:
 status 1 from: grep x (statuses of the pipeline: 7 1)
   at sample.sh:"
+expect "[sample] case_early_end failed with status 0:
+the case ended before its last step"
 [[ "$said" != *green* && "$said" != *"not reached"* ]] || fail "more than the cases that fail: $said"
 
 echo "[failures-test] OK"
