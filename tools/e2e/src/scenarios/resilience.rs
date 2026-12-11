@@ -16,7 +16,7 @@ use crate::oracle::sha256_of;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string, write_file,
 };
-use crate::scenarios::sync::start_primary;
+use crate::scenarios::sync::{set_mode, start_primary};
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -149,6 +149,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: local_root_missing_at_start,
+        },
+        Scenario {
+            id: "S192",
+            name: "first-local-root-refused",
+            proves: "a first local folder that the system refuses to make holds the profile with no question: the status names the folder and the cause, the log gets one line, and the profile starts and syncs with no restart when the permission is there",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: first_local_root_refused,
         },
         Scenario {
             id: "S45",
@@ -1355,6 +1363,66 @@ fn local_root_missing_at_start(ctx: &mut Ctx) -> Result<(), Failure> {
         "the question is withdrawn once the root is back: {open:?}"
     );
     ctx.allow_warning("Local root is missing");
+    Ok(())
+}
+
+fn first_local_root_refused(ctx: &mut Ctx) -> Result<(), Failure> {
+    const HOLD_LINE: &str = "Cannot make the local root";
+    let locked = ctx.sandbox.root.join("locked");
+    fs::create_dir_all(&locked)?;
+    let mut home = ctx.primary.clone();
+    home.local = locked.join("sync");
+    ctx.primary = home.clone();
+    ctx.register_home(home.clone());
+    write_file(&home.cloud.join("from-cloud.txt"), "from the cloud\n")?;
+    ctx.configure_scope(&home)?;
+    set_mode(&locked, 0o555)?;
+
+    // The daemon comes up serving status with the profile on hold, so
+    // Running is not what to wait for here.
+    ctx.start_daemon_in(&home, DaemonKind::CliRun, false)?;
+    let cli = ctx.cli();
+    cli.wait_run_state("error", Duration::from_secs(30))?;
+    let reason = cli
+        .status()
+        .and_then(|status| {
+            status
+                .profiles
+                .first()
+                .map(|profile| profile.run.reason.clone())
+        })
+        .unwrap_or_default();
+    ensure!(
+        reason.contains(&home.local.display().to_string()) && reason.contains("permission denied"),
+        "the status must name the folder and why it is not made: {reason:?}"
+    );
+    // Longer than the time between two tries.
+    std::thread::sleep(Duration::from_secs(
+        constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 3,
+    ));
+    let open = crate::scenarios::modes::open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "a folder that Vapor makes itself is no question: {open:?}"
+    );
+    let lines = fs::read_to_string(home.daemon_log())?
+        .lines()
+        .filter(|line| line.contains(HOLD_LINE))
+        .count();
+    ensure!(
+        lines == 1,
+        "the hold gets one line in the log, whatever the number of tries: {lines}"
+    );
+
+    set_mode(&locked, 0o755)?;
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    ctx.wait_exists(&home.local.join("from-cloud.txt"), CONVERGE_TIMEOUT)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("after.txt"), "after the permission\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning(HOLD_LINE);
     Ok(())
 }
 

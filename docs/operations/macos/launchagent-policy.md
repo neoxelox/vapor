@@ -22,7 +22,7 @@ surface produced by `core/platform/service::macos`.
 ### Execution policy
 
 - `RunAtLoad = true`: the LaunchAgent starts the daemon on user login and
-  after `SMAppService` registration.
+  when an install loads the job (`launchctl bootstrap`).
 - `KeepAlive = false`: `launchd` does NOT auto-restart the daemon on exit.
   Restart decisions are owned by (a) the app's lifecycle coordinator
   (reopen + deliberate restart) and (b) the Rust-backed crash-loop guard

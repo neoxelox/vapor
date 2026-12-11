@@ -2027,11 +2027,12 @@ running.
 | Condition | Effect | Way out |
 |---|---|---|
 | A sync root is missing (a volume unplugged, a folder deleted or moved). A cloud folder path that the user set for the profile and that names no folder is not this: it is made, except in `pull-only` | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), another folder or another mode for the profile, or `recreate` (not for the cloud root of a `pull-only` profile or the local root of a `push-only` one) |
+| The system refuses to make the local folder of a first contact (no write permission above it, a disk that is not connected) | profile holds with no question; the status reason names the folder and the cause, and one log line marks the start of the hold | the folder can be made, or is there: each root check (15 seconds) tries again, and the profile starts with no restart (a `push-only` one then asks for its confirmation again) |
 | A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back (the hold lifts on its own), or `reattach` (merge, no deletions) |
 | The cloud is unreachable | profile waits and retries with backoff; intents keep accumulating durably | connectivity |
 | This device has no room for a download (§Room on this device) | that download waits with no try spent; uploads, deletions, and the downloads that fit go on; the status reason (`downloads wait: …`) and a `device-full` timeline entry say so, and the queue row records the wait, so a daemon that restarts still says it | free room on the volume of the local folder; a read each 15 seconds sees it and the downloads come down, and `vapor reconcile` (the app's Sync now) tries them at once; a download whose write found no room (a quota) tries again on a wait that doubles up to 15 minutes, or at once on `vapor reconcile` |
 | The cloud storage is full (a cloud folder on a disk first takes room from the oldest days of its trash, §Room in a cloud folder on a disk) | uploads wait and are tried again each 15 minutes without spending an attempt; downloads and deletions continue; the status reason and a `cloud-full` timeline entry say so. The queue row of each upload records the wait, so a daemon that restarts still says it, and the state ends when no upload and no transfer that the provider still owes waits for room any more | free space in the cloud; the next try sends the uploads, and `vapor reconcile` (the app's Sync now) tries them at once, after a restart too; a file that changes while its upload waits, as a smaller version, is tried at once, and so is one that changes while its upload runs |
-| No usable configuration (no `vapor.json`, a file that does not parse, no valid profile) | the daemon stays up, syncs nothing, and creates no folder; the run state is `unconfigured` and the reason says what to fix | `vapor init` (or `vapor profiles add` for the profile alone), or a fix to the file; the first profile composes live |
+| No usable configuration (no `vapor.json`, a file that does not parse, no valid profile) | the daemon stays up, syncs nothing, and creates no folder, and the reason says what to do; the run state is `unconfigured` with no profile set or every profile disabled, and `error` with a problem in the file | `vapor init` (or `vapor profiles add` for the profile alone), `vapor profiles enable <id>`, or a fix to the file; the first profile composes live |
 | A one-way profile whose warning is not acknowledged | profile holds; a `one-way-mode` decision is open | `enable`, a confirmation on the terminal by `vapor profiles add`, or a change of `syncMode` |
 | A profile that cannot be composed | that profile is suspended and listed with its reason; a provider that is unknown and two folders that overlap are found before the local folder is made, so such a profile leaves no folder behind; the others keep syncing | the configuration is fixed (the daemon reads it again), or a restart |
 | A profile whose state database cannot be opened, or whose runtime cannot be built (a disk that is full, a file that another process holds) | that profile is suspended and listed with its reason; the others keep syncing; the runtime tries it again after 1, 5, and 30 minutes, then each 30 minutes | the cause goes away; the next try composes it |
@@ -2223,9 +2224,13 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the identity is recorded. Vapor creates a sync root on its own only
   on a first contact: this one, and a cloud folder path that the user
   set later (below). It happens only for a profile whose two roots the
-  user set: neither root has a default. A local root that is a
-  symlink is followed to the folder it names. Two adopters that find
-  no marker at the same moment (two profiles of one daemon on one
+  user set: neither root has a default. A local root that the system
+  refuses to make is no question: the profile holds, its status names
+  the folder and the cause, and each root check tries again. A
+  `recreate` answer that the system refuses for a parked profile goes
+  the same way: the answer stays, and no second question opens. A
+  local root that is a symlink is followed to the folder it names. Two
+  adopters that find no marker at the same moment (two profiles of one daemon on one
   cloud folder, two devices on a shared one) end with one identity:
   the marker is published with a hard link, which fails when the name
   is taken, so the first marker stays and the other adopter reads it.
@@ -2283,7 +2288,8 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   before the comparison, so its paths have one spelling.
 - **Checks.** At every start and every 15 seconds afterwards
   (`ROOT_CHECK_INTERVAL_SECONDS`), each root through a worker: the
-  tick thread reads no marker and makes no folder. A provider whose
+  tick thread reads no marker and makes no folder, except the local
+  one of a first contact when the profile starts. A provider whose
   changes feed reports each change that can move the cloud root
   (`changes_feed_reports_the_root`, Google Drive) has its root checked
   by the feed instead. A page with such a change starts a check in
@@ -2526,6 +2532,11 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   | `two-way` | `recreate` | `recreate` |
   | `pull-only` | `recreate` (the cloud fills it) | no option |
   | `push-only` | no option | `recreate` (the device fills it) |
+
+  The local folder of a first contact that the system refused is the
+  same case: Vapor makes it later, and empty. So the refusal ends the
+  confirmation of a `push-only` profile, and the mirror asks again
+  once the folder is there.
 
   With no option the profile waits for the folder, and the question
   says what the user can do: put the folder back, or give the profile

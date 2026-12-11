@@ -776,6 +776,48 @@ pub fn look_at_the_configured_local_root(
     }
 }
 
+/// Makes the folder of a local root, with the folders above it. A
+/// folder that is there stays as it is. The error is the cause, in
+/// words for the user.
+pub fn make_local_root(root: &Path) -> Result<(), String> {
+    if std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(root).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            format!("permission denied; {}", constants::FOLDER_ACCESS_HINT)
+        } else {
+            error.to_string()
+        }
+    })?;
+    crate::logging::info(
+        "Created missing local root",
+        &[("path", root.display().to_string())],
+    );
+    Ok(())
+}
+
+/// Why a profile waits while its local root cannot be made: the folder
+/// of a first contact, or the one that a `recreate` answer asks for. A
+/// path on a disk that is not connected is refused as a permission.
+pub fn cannot_make_reason(root: &Path, cause: &str) -> String {
+    format!(
+        "cannot make the local root {}: {cause}. If the folder is on a disk, connect the disk. \
+         Vapor tries again on its own, and starts when the folder is there",
+        root.display()
+    )
+}
+
+/// Why a profile waits after a `recreate` answer made its local root,
+/// when the profile could not take the folder.
+pub fn cannot_take_reason(root: &Path, cause: &str) -> String {
+    format!(
+        "the local root {} is there, but Vapor cannot use it yet: {cause}. \
+         Vapor tries again on its own",
+        root.display()
+    )
+}
+
 /// Reads, makes, and adopts the local root, on a worker: every read and
 /// write of its marker's content is here. Writes nothing to the state
 /// database; the tick records what this found. A marker that the
@@ -791,16 +833,7 @@ pub fn look_at_local_root(
     // Through a symbolic link: a root that is a link to a folder is
     // that folder.
     let present = || std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
-    let make = || match std::fs::create_dir_all(root) {
-        Ok(()) => {
-            crate::logging::info(
-                "Created missing local root",
-                &[("path", root.display().to_string())],
-            );
-            Ok(())
-        }
-        Err(error) => Err(LocalRootLook::CannotMake(error.to_string())),
-    };
+    let make = || make_local_root(root).map_err(LocalRootLook::CannotMake);
     // Adopts the folder with the marker that it carries, or a fresh one
     // that the first of two adopters publishes. Only a marker that
     // cannot be written leaves the folder with no identity. A read after
@@ -1040,21 +1073,12 @@ pub fn local_root_at_start(
     let present = std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
     match recorded_identity(state_db, RootSide::Local)? {
         None => {
-            if !present {
-                if let Err(error) = std::fs::create_dir_all(root) {
-                    crate::logging::error(
-                        "Failed to create missing local root",
-                        &[
-                            ("path", root.display().to_string()),
-                            ("error", error.to_string()),
-                        ],
-                    );
-                    return Ok(Some(RootStatus::Missing));
-                }
-                crate::logging::info(
-                    "Created missing local root",
-                    &[("path", root.display().to_string())],
+            if let Err(error) = make_local_root(root) {
+                crate::logging::error(
+                    "Failed to create missing local root",
+                    &[("path", root.display().to_string()), ("error", error)],
                 );
+                return Ok(Some(RootStatus::Missing));
             }
             Ok(None)
         }

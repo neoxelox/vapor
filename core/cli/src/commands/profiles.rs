@@ -600,6 +600,12 @@ fn plan(
     if existing.iter().any(|profile| profile.id == id) {
         return invalid(format!("a profile with the id '{id}' exists already"));
     }
+    let name = request
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .map(checked_name)
+        .transpose()?;
     // The entry gets the provider and the mode it is given, or the
     // compiled defaults: a value at the top level is the default of an
     // entry that sets none, and the entry that `add` writes sets both.
@@ -672,7 +678,7 @@ fn plan(
     }
     Ok(PlannedProfile {
         id,
-        name: request.name.clone().filter(|name| !name.trim().is_empty()),
+        name,
         provider,
         local,
         cloud,
@@ -680,6 +686,17 @@ fn plan(
         local_resolved,
         cloud_resolved: scope.cloud_root,
     })
+}
+
+/// `name` trimmed, when it can stand in a row of a list.
+fn checked_name(name: &str) -> Result<String, ProfilesError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(ProfilesError::Invalid(
+            "a profile name has one or more characters, on one line".to_string(),
+        ));
+    }
+    Ok(name.to_string())
 }
 
 /// Whether a one-way profile still waits for the answer to its
@@ -804,9 +821,10 @@ fn profile_entry(profile: &PlannedProfile) -> Value {
 
 /// Writes the planned profile into the document. The first profile of
 /// an install goes into the top-level keys (the implicit `default`
-/// profile); a profile next to others goes into the `profiles` list,
-/// and an implicit profile moves into the list with it, so it stays a
-/// profile.
+/// profile), unless it has a name: those keys hold none, so it goes
+/// into the `profiles` list. A profile next to others goes into the
+/// list too, and an implicit profile moves into the list with it, so it
+/// stays a profile.
 fn write_profile(
     document: &mut Map<String, Value>,
     config: &VaporConfig,
@@ -816,7 +834,11 @@ fn write_profile(
     let has_list = !config.profiles.is_empty();
     let implicit_exists = !has_list
         && (config.configured_local_root().is_some() || config.configured_cloud_root().is_some());
-    if !has_list && !implicit_exists && profile.id == constants::profile::DEFAULT_PROFILE_ID {
+    if !has_list
+        && !implicit_exists
+        && profile.name.is_none()
+        && profile.id == constants::profile::DEFAULT_PROFILE_ID
+    {
         document.insert(keys::KEY_PROVIDER.to_string(), json!(profile.provider));
         document.insert(keys::KEY_LOCAL_ROOT.to_string(), json!(profile.local));
         document.insert(keys::KEY_CLOUD_ROOT.to_string(), json!(profile.cloud));
@@ -1258,15 +1280,7 @@ pub fn change(
 ) -> Result<ChangeOutcome, ProfilesError> {
     use constants::profile as keys;
     let new_name = match change {
-        Change::Rename(name) => {
-            let name = name.trim();
-            if name.is_empty() || name.chars().any(char::is_control) {
-                return Err(ProfilesError::Invalid(
-                    "a profile name has one or more characters, on one line".to_string(),
-                ));
-            }
-            Some(name.to_string())
-        }
+        Change::Rename(name) => Some(checked_name(name)?),
         Change::Enable | Change::Disable | Change::Set(_) => None,
     };
     let settings = match change {
@@ -1875,6 +1889,43 @@ mod tests {
             !temp.path().join("home-local").exists(),
             "adding a profile creates no folder; the daemon adopts the roots"
         );
+    }
+
+    #[test]
+    fn the_first_add_keeps_the_name_it_is_given() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        let first = AddRequest {
+            name: Some("Work files".to_string()),
+            ..request(&temp, "home")
+        };
+        let outcome = add(&path, &storage(&temp), &first, None, now()).expect("add");
+        assert_eq!(outcome.profile.id, "default");
+        assert_eq!(outcome.profile.name, "Work files");
+
+        let listed = list(&path);
+        assert_eq!(listed.profiles.len(), 1, "{listed:?}");
+        assert_eq!(
+            listed.profiles[0], outcome.profile,
+            "the daemon reads the profile that add reported"
+        );
+    }
+
+    #[test]
+    fn add_refuses_a_name_of_two_lines_as_rename_does() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        let named = |name: &str| AddRequest {
+            name: Some(name.to_string()),
+            ..request(&temp, "home")
+        };
+        let refused =
+            add(&path, &storage(&temp), &named("Work\nfiles"), None, now()).expect_err("refused");
+        assert!(refused.to_string().contains("on one line"), "{refused}");
+        assert!(!path.exists(), "a refused profile writes nothing");
+
+        let added = add(&path, &storage(&temp), &named("  Work "), None, now()).expect("add");
+        assert_eq!(added.profile.name, "Work");
     }
 
     #[test]
