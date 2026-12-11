@@ -155,11 +155,16 @@ struct InstallState: Equatable {
   private static func state(
     of reading: DaemonReading, profiles: [ProfileState], copy: VaporLocalizedCatalog
   ) -> (SyncSurfaceState, String?) {
+    let stopped = (
+      SyncSurfaceState.stopped,
+      reading.service.autoLaunchEnabled
+        ? nil : copy.text("sync_state_stopped_start_at_login_off_detail")
+    )
     switch reading.service.health {
     case .crashLoopPaused:
       return (.needsYou, copy.text("crash_loop_paused_detail"))
     case .notInstalled, .stoppedExpected:
-      return (.stopped, nil)
+      return stopped
     case .restartDeferred(let seconds) where seconds > 0:
       return (
         .checking,
@@ -171,7 +176,16 @@ struct InstallState: Equatable {
     // A daemon that gave no answer is still checked while another read
     // follows, and stopped after the last one.
     guard let status = reading.status else {
-      return (reading.isFollowedUp ? .checking : .stopped, nil)
+      return reading.isFollowedUp ? (.checking, nil) : stopped
+    }
+    // The daemon skips an entry of `profiles` that it cannot use. The
+    // entry has no row, so the state of the install alone speaks of it.
+    // A profile that explains an error goes first.
+    let isInError = status.runState == VaporConstants.RunState.error
+    if isInError, !profiles.contains(where: { $0.syncState == .error }),
+      !status.profiles.contains(where: { $0.runState == status.runState })
+    {
+      return (.error, status.runReason)
     }
     if let worst = ProfileState.worst(of: profiles) {
       // Every profile is at rest, so no single one is the reason.
@@ -184,8 +198,6 @@ struct InstallState: Equatable {
     switch status.runState {
     case VaporConstants.RunState.unconfigured:
       return (reading.everyProfileIsOff ? .turnedOff : .notSetUp, status.runReason)
-    case VaporConstants.RunState.error:
-      return (.error, status.runReason)
     default:
       // A profile that takes new settings has no row for a moment.
       return (.checking, status.runReason)

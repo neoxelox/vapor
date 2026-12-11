@@ -172,12 +172,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     try actionCommand("install")
   }
 
-  public func disableAndUninstall(stopDaemonNow: Bool) throws -> DaemonLifecycleActionResult {
-    var arguments = ["service", "uninstall", "--json"]
-    if !stopDaemonNow {
-      arguments.append("--keep-running")
-    }
-    return try decodeAction(data: runExpectingSuccess(arguments: arguments), arguments: arguments)
+  public func disableAndUninstall() throws -> DaemonLifecycleActionResult {
+    try actionCommand("uninstall")
   }
 
   public func stopDaemon() throws {

@@ -33,6 +33,8 @@ extension AppShellViewModel {
       // user started in the meantime.
       signInCancellations.removeValue(forKey: profile)?.cancel()
       state.signIns[profile] = .stored
+      logger.info(
+        "A sign-in is stored; opening the main window", metadata: ["profile": profile])
       // The window says there that the sign-in is stored.
       openMainWindow(onProfile: profile, pane: AccessibilityID.Sidebar.overview)
       // The daemon takes it at its next check of the cloud folder.
@@ -64,6 +66,19 @@ extension AppShellViewModel {
       cancellation.cancel()
     }
     signInCancellations = [:]
+  }
+
+  /// Ends each stored sign-in when no daemon runs, which would make
+  /// "Sync starts again within a few seconds" false. Its profile asks for
+  /// nothing more: the next daemon finds the sign-in in the store. While
+  /// another read follows, a daemon may still be on its way.
+  func endStoredSignIns(isFollowedUp: Bool) {
+    guard !isFollowedUp else {
+      return
+    }
+    let stored = state.signIns.filter { $0.value == .stored }
+    state.signInRequired.removeAll { stored[$0.profileId] != nil }
+    state.signIns = state.signIns.filter { stored[$0.key] == nil }
   }
 
   /// Takes what the daemon says about the sign-ins. While another read

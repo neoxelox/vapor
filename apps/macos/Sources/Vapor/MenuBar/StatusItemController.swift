@@ -14,7 +14,7 @@ import VaporShell
 final class StatusItemController: NSObject, NSMenuDelegate {
   /// The items from top to bottom, with a separator between two groups.
   static let groups: [[AccessibilityID.MenuItem]] = [
-    [.status, .stateAction],
+    [.status, .stateAction, .notice],
     [.pause, .resume, .syncNow],
     [.openVapor, .settings],
     [.startAtLogin],

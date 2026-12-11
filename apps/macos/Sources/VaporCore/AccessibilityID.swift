@@ -15,6 +15,8 @@ public enum AccessibilityID {
     case status = "menu.status"
     /// What the state needs from the user, with a title for each.
     case stateAction = "menu.state-action"
+    /// What else waits for the user, with a title for each.
+    case notice = "menu.notice"
     case pause = "menu.pause"
     case resume = "menu.resume"
     case syncNow = "menu.sync-now"
@@ -124,7 +126,6 @@ public enum AccessibilityID {
     public static let postIgnoreRules = "settings.post-ignore-rules"
     public static let saveIgnoreRules = "settings.save-ignore-rules"
     public static let language = "settings.language"
-    public static let stopNow = "settings.stop-now"
   }
 
   /// Notices that the Overview, Diagnostics, and Settings share.
@@ -140,6 +141,7 @@ public enum AccessibilityID {
       "notice.sign-in-profile.\(profileId)"
     }
     public static let decisions = "notice.decisions"
+    public static let startAtLoginOff = "notice.start-at-login-off"
     public static let loginItemApproval = "notice.login-item-approval"
     public static let openLoginItemSettings = "notice.open-login-item-settings"
     public static let actionFailure = "notice.action-failure"

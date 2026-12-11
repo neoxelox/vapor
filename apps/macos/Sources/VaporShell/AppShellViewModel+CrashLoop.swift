@@ -11,14 +11,14 @@ extension AppShellViewModel {
     logger.warning("Acknowledging the crash-loop pause from the app")
     perform(.acknowledgeCrashLoop) { manager in
       try manager.acknowledgeCrashLoopPause()
-      return Result { try Self.bootstrap(manager) }
+      return Result { try manager.bootstrapIfNeeded() }
     } completion: { [weak self] outcome in
       guard let self, case .success(let start) = outcome else {
         return
       }
       switch start {
-      case .success(let bootstrap):
-        self.show(bootstrap)
+      case .success(let result):
+        self.show(result)
       case .failure(let error):
         // The pause is over, so this is a start that failed.
         self.report(error, of: .bootstrap)

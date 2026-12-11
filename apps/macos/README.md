@@ -28,7 +28,7 @@ Current implementation notes:
 - The daemon creates a sync folder only on a profile's first contact with it, and a profile exists only when the user set its two folders. With no profile, or with every profile switched off, the daemon stays up and reports the run state `unconfigured`. The app shows the first as Not set up and the second as Turned off, each with the daemon's reason. It tells them apart by the list of `vapor profiles list`. A `vapor.json` that the daemon cannot read gives the run state `error`, which the app shows as Error with the reason. `vapor init` in a terminal sets the install up; the installer puts `vapor` on the `PATH`.
 - The Overview and the menu show the state of the install that the last read found, with the daemon's reason: see [The states](#the-states).
 - An action that the CLI refuses shows the CLI's message where the user started it: under the button or the toggle, or as the second line of the menu item. `AppShellViewModel.perform` runs each action on a background queue, reports its failure as an `ActionFailure`, and asks for a read. The text comes from the last `vapor: ...` line that the command wrote to stderr.
-- The menu bar mark has two faces. AppKit tints the template mark for the menu bar appearance; while `AppShellState.needsUserAction` holds (a profile that needs a new sign-in to its provider, a parked question, an unresolved conflict, a crash-loop pause, a blocked login item, a restart-required setting, an unreadable config file, a daemon that did not start with the app, or the Error state the status text labels "Action required") the app shows the same mark filled with the brand colour (`VaporConstants.Brand`, Aerospace International Orange) as a non-template image. `MenuBarIcon.attention(from:)` rasterises that face once per scale from the template at launch.
+- The menu bar mark has two faces. AppKit tints the template mark for the menu bar appearance; while `AppShellState.needsUserAction` holds (a profile that needs a new sign-in to its provider, a parked question, an unresolved conflict, a crash-loop pause, a blocked login item, a restart-required setting, an unreadable config file, a daemon that did not start with the app, or the Error state the status text labels "Action required") the app shows the same mark filled with the brand colour (`VaporConstants.Brand`, Aerospace International Orange) as a non-template image. While sync is stopped, a question and a sign-in that waited before do not count: the state says Stopped, and the next daemon asks again. `MenuBarIcon.attention(from:)` rasterises that face once per scale from the template at launch.
 - The switcher at the top of the sidebar selects one profile, `AppShellViewModel.selectedProfile`, which is the one that a pane about a single profile shows. The Overview shows every profile instead, and Diagnostics is about the whole install. The Overview has for each profile: its provider, its two folders, its state with the reason, and a pause that holds that profile alone (`vapor pause --profile`). The profiles come from `vapor profiles list --json`, because the status has no row for a disabled profile. Which profile the window opens on, and what the app keeps of the last selection: `docs/architecture/macos/app-lifecycle.md`.
 - `Sync now`, in the menu and on the Overview, runs `vapor reconcile --json`: a whole-scope scan is queued at once and deferred work is released. The button keeps the label Sync now; `reconcile` is the command behind it. While sync is suspended, the Overview adds one line that says when a waiting scan starts. The Overview shows the control only while the daemon answers, and the menu item is off while no daemon answers or no profile runs.
 - `Pause sync` and `Resume sync` in the menu run `vapor pause --json` and `vapor resume --json`, for every profile. `AppShellViewModel.pauseSync(profile:)` takes one profile too. The menu shows Resume sync while a profile is paused, and Pause sync otherwise. A daemon takes the request a moment after it accepted it, so the app reads until the status shows it, within the bounds of the reads after an action.
@@ -82,16 +82,22 @@ inside each group a state that needs the user is worse. The status line
 names the provider. When the profiles differ it names the profile that
 the state is of.
 
+The daemon skips an entry of `profiles` in `vapor.json` that it cannot
+use, such as one with the id of another. That entry has no row in the
+status, and only the run state of the install says `error`. The app
+then shows Error for the install with the reason of the daemon, and no
+profile next to it, while each profile keeps its own state.
+
 Four states are of the install alone: Not set up, Turned off, Stopped
 (no daemon answers, and none is on its way), and Needs you for the
 pause after repeated crashes.
 
 The status only counts the questions, and it has no row for a profile
 that is switched off. So the app also reads `vapor decisions list` when
-the status first counts a question, and `vapor profiles list` while the
-daemon runs no profile. It reads each list again when what the status
-says about it changes, and when the menu or the window opens. Between
-those moments the last answer stands, and a read is two processes.
+the status first counts a question, again when that count changes, and
+when the menu or the window opens. It reads `vapor profiles list` when
+`vapor.json` changed. Between those moments the last answer stands, and
+a read is two processes.
 
 ## The menu
 
@@ -114,16 +120,39 @@ it is open, and a logic test covers it without AppKit.
    | a sign-in is needed | Sign in to the provider, which opens the window at the Sign In button |
    | the pause after repeated crashes | Acknowledge and resume |
    | Stopped, with Start Vapor at login on | Start sync |
+   | Stopped, with Start Vapor at login off | Turn on Start Vapor at login |
 
-3. Pause sync or Resume sync, and Sync now.
-4. Open Vapor, and Settings.
-5. Start Vapor at login, with a checkmark while it is on.
-6. Quit Vapor.
+3. What else waits for the user, while sync goes on and the state says
+   Idle or Syncing. The item is the action that ends it, with the cause
+   as its second line. One shows at a time, the first of these:
+
+   | Cause | Action |
+   |---|---|
+   | a changed setting needs a restart | Restart sync |
+   | macOS blocks the login item | Open Login Items Settings |
+
+   Each read of the daemon looks at the login item too, because a user
+   approves or blocks it in System Settings and macOS does not tell the
+   app.
+
+4. Pause sync or Resume sync, and Sync now.
+5. Open Vapor, and Settings.
+6. Start Vapor at login, with a checkmark while it is on.
+7. Quit Vapor.
+
+Start Vapor at login is the one control for the background service.
+Off removes the job, and launchd ends the daemon with it, so sync stops
+at once. The tooltip of the switch says so, and so does a line under it
+while it is off. Nothing starts sync until the setting is on again: not
+a new start of the app, and not Restart sync. A change from a terminal
+shows the same way.
 
 A click that did not work shows the CLI's reason as the second line of
 its item. That item stays on, also while no daemon answers: macOS dims
-the text of an item that is off, and a click tries again. The menu
-follows the Human Interface Guidelines for
+the text of an item that is off, and a click tries again. A Restart
+sync that leaves no daemon takes its item away, so its reason is the
+second line of the state. The menu follows the Human Interface
+Guidelines for
 [the menu bar](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar)
 and for [menus](https://developer.apple.com/design/human-interface-guidelines/menus):
 a menu and not a popover, an item that cannot work now is off and stays

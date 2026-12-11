@@ -14,7 +14,6 @@ public final class AppShellViewModel: ObservableObject {
   /// The Trash pane.
   @Published public internal(set) var trash = TrashPane()
   var daemonLifecycleManager: DaemonLifecycleManager
-  let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore
   let memoryStore: AppMemoryStore
@@ -64,19 +63,12 @@ public final class AppShellViewModel: ObservableObject {
     let configurationLoadResult = configurationStore.loadResult()
     let configuration = configurationLoadResult.configuration
     let localizationStore = VaporLocalizationStore()
-    // Lifecycle policy lives in the Rust core behind the bundled
-    // `vapor` CLI; the manager is configuration-independent: the
-    // factory stays for tests and future launch-relevant settings.
-    let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager = { _ in
-      AppShellViewModel.makeDefaultLifecycleManager()
-    }
     self.init(
-      daemonLifecycleManager: lifecycleManagerFactory(configuration),
+      daemonLifecycleManager: AppShellViewModel.makeDefaultLifecycleManager(),
       configurationStore: configurationStore,
       localizationStore: localizationStore,
       configuration: configuration,
-      configurationLoadIssue: configurationLoadResult.issue,
-      lifecycleManagerFactory: lifecycleManagerFactory
+      configurationLoadIssue: configurationLoadResult.issue
     )
   }
 
@@ -85,15 +77,13 @@ public final class AppShellViewModel: ObservableObject {
     configurationStore: VaporConfigurationStore = VaporConfigurationStore(),
     localizationStore: VaporLocalizationStore = VaporLocalizationStore(),
     configuration: VaporConfiguration? = nil,
-    configurationLoadIssue: VaporConfigurationLoadIssue? = nil,
-    lifecycleManagerFactory: ((VaporConfiguration) -> DaemonLifecycleManager)? = nil
+    configurationLoadIssue: VaporConfigurationLoadIssue? = nil
   ) {
     let configurationLoadResult = configuration == nil ? configurationStore.loadResult() : nil
     let resolvedConfiguration = configuration ?? configurationLoadResult!.configuration
     let resolvedConfigurationLoadIssue = configurationLoadIssue ?? configurationLoadResult?.issue
 
     self.daemonLifecycleManager = daemonLifecycleManager
-    self.lifecycleManagerFactory = lifecycleManagerFactory ?? { _ in daemonLifecycleManager }
     self.configurationStore = configurationStore
     self.localizationStore = localizationStore
     self.memoryStore = AppMemoryStore(
@@ -169,8 +159,7 @@ public final class AppShellViewModel: ObservableObject {
       // Nor is there one before the first answer of the daemon.
       return nil
     default:
-      return state.profiles.count > 1
-        ? (state.profilesDiffer ? state.worstProfile?.name : nil) : state.providerName
+      return state.profiles.count > 1 ? state.profileOfTheState?.name : state.providerName
     }
   }
 

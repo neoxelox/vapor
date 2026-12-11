@@ -160,6 +160,32 @@ func aStoredSignInWaitsForTheDaemonAndAsksAgainWhenTheCloudRefusesIt() async thr
 
 @MainActor
 @Test
+func aStoredSignInSaysNothingMoreWhenNoDaemonRuns() async throws {
+  let app = try await appThatAsks(for: [home, work])
+  app.viewModel.signIn(profile: "home")
+  app.controller.waitForSignIn()
+
+  // The user turned off the start at login while the browser was open.
+  app.controller.healths = [.notInstalled]
+  app.controller.finishSignIn(of: "home")
+  await app.settle()
+
+  #expect(app.viewModel.state.signIns.isEmpty, "nothing starts sync again in a few seconds")
+  #expect(app.viewModel.state.signInRequired == [work], "and the other profile still asks")
+
+  // A daemon that is on its way takes the sign-in when it is there.
+  app.viewModel.state.signInRequired = [home]
+  app.viewModel.state.signIns = ["home": .stored]
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: nil,
+      isFollowedUp: true))
+  #expect(app.viewModel.state.signIns == ["home": .stored])
+  #expect(app.viewModel.state.signInRequired == [home])
+}
+
+@MainActor
+@Test
 func anActionAfterAStoredSignInAddsNoReadsForIt() async throws {
   let app = try await appThatAsks(for: [home])
   let followUps = app.holdFollowUps()

@@ -76,9 +76,76 @@ func theMenuOffersWhatTheStateNeeds() throws {
       == "Sign in to Google Drive…")
   #expect(action(nil, .crashLoopPaused) == "Acknowledge and resume")
   #expect(action(nil, .stoppedExpected) == "Start sync")
+  #expect(action(nil, .notInstalled) == "Start sync", "the start installs the service again")
   // No start works with the setting off.
-  #expect(action(nil, .stoppedExpected, autoLaunch: false) == nil)
-  #expect(action(nil, .notInstalled, autoLaunch: false) == nil)
+  #expect(action(nil, .stoppedExpected, autoLaunch: false) == "Turn on Start Vapor at login")
+  #expect(action(nil, .notInstalled, autoLaunch: false) == "Turn on Start Vapor at login")
+}
+
+/// The mark in the menu bar says that Vapor needs the user, and the
+/// menu is where the user looks for the reason.
+@MainActor
+@Test
+func theMenuNamesEachCauseOfTheMarkThatTheStateDoesNotSpeakOf() throws {
+  let app = try AppFixture()
+  func notice(
+    _ restartRequired: String?, loginItemIsBlocked: Bool = false, autoLaunch: Bool = true
+  ) -> MenuContent.Item? {
+    var status = DaemonStatusSnapshot.sample()
+    status.restartRequired = restartRequired
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: autoLaunch),
+        status: status, loginItemIsBlocked: loginItemIsBlocked))
+    let items = app.viewModel.menuContent.items
+    #expect(app.viewModel.state.syncState == .idle, "sync goes on")
+    #expect(items[.stateAction] == nil)
+    #expect(app.viewModel.state.needsUserAction == (items[.notice] != nil))
+    return items[.notice]
+  }
+
+  #expect(notice(nil) == nil)
+  #expect(notice("deviceId changed")?.title == "Restart sync")
+  #expect(notice("deviceId changed")?.detail == "Restart needed: deviceId changed")
+  let login = notice(nil, loginItemIsBlocked: true)
+  #expect(login?.title == "Open Login Items Settings…")
+  #expect(login?.detail == "macOS does not let Vapor start at login.")
+  app.viewModel.state.actionFailure = ActionFailure(action: .restart, reason: "launchd said no")
+  #expect(notice("deviceId changed")?.detail == "Sync did not restart: launchd said no")
+  app.viewModel.state.actionFailure = nil
+  // One at a time, and the daemon works with the old setting until then.
+  #expect(notice("deviceId changed", loginItemIsBlocked: true)?.title == "Restart sync")
+  // The app cannot restart a daemon that the user runs by hand with the
+  // setting off, so the mark does not ask. The window still says it.
+  #expect(notice("deviceId changed", autoLaunch: false) == nil)
+  #expect(!app.viewModel.state.needsUserAction)
+  #expect(app.viewModel.state.restartRequired == "deviceId changed")
+}
+
+/// With no daemon nobody can say that a question still waits.
+@MainActor
+@Test
+func whatWaitedBeforeAStopCountsAgainWhenSyncRuns() throws {
+  let app = try AppFixture()
+  func says(_ status: DaemonStatusSnapshot?) -> String? {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(
+          health: status == nil ? .stoppedExpected : .running, autoLaunchEnabled: true),
+        status: status))
+    return app.viewModel.menuContent.items[.status]?.title
+  }
+
+  var asking = DaemonStatusSnapshot.sample(
+    provider: "gdrive",
+    signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")])
+  asking.decisions = 1
+  #expect(says(asking) == "Needs you · Google Drive")
+  #expect(app.viewModel.state.needsUserAction)
+  #expect(says(nil) == "Stopped · Google Drive")
+  #expect(!app.viewModel.state.needsUserAction)
+  #expect(says(asking) == "Needs you · Google Drive")
+  #expect(app.viewModel.state.needsUserAction)
 }
 
 @MainActor
@@ -169,8 +236,8 @@ func theMenuSaysWhyTheLastClickDidNotWorkUnderTheItemOfTheClick() throws {
       service: ServiceStatusSnapshot(health: .crashLoopPaused, autoLaunchEnabled: true),
       status: nil))
   let items: [ShellAction: AccessibilityID.MenuItem] = [
-    .bootstrap: .status, .acknowledgeCrashLoop: .stateAction, .pause: .pause, .resume: .pause,
-    .syncNow: .syncNow, .startAtLogin: .startAtLogin,
+    .bootstrap: .status, .restart: .status, .acknowledgeCrashLoop: .stateAction, .pause: .pause,
+    .resume: .pause, .syncNow: .syncNow, .startAtLogin: .startAtLogin,
   ]
   for action in ShellAction.allCases {
     app.viewModel.state.actionFailure = ActionFailure(action: action, reason: "launchd said no")
@@ -192,6 +259,15 @@ func theMenuSaysWhyTheLastClickDidNotWorkUnderTheItemOfTheClick() throws {
   app.viewModel.state.actionFailure = ActionFailure(action: .bootstrap, reason: long)
   #expect(app.viewModel.menuContent.items[.stateAction]?.detail?.hasSuffix(long) == true)
   #expect(app.viewModel.menuContent.items[.status]?.detail?.contains("launchd") == false)
+
+  // So does the setting that could not be turned on.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .notInstalled, autoLaunchEnabled: false),
+      status: nil))
+  app.viewModel.state.actionFailure = ActionFailure(action: .startAtLogin, reason: long)
+  #expect(app.viewModel.menuContent.items[.stateAction]?.detail?.hasSuffix(long) == true)
+  #expect(app.viewModel.menuContent.items[.startAtLogin]?.detail == nil, "said one time")
 
   // The Overview shows the failure of one profile.
   app.viewModel.state.actionFailure = ActionFailure(
@@ -217,7 +293,7 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
   #expect(await operation(of: .pause) == "pause(all)")
   #expect(await operation(of: .resume) == "resume(all)")
   #expect(await operation(of: .syncNow) == "reconcile")
-  #expect(await operation(of: .startAtLogin) == "uninstall(keep-running)")
+  #expect(await operation(of: .startAtLogin) == "uninstall")
   app.viewModel.choose(.openVapor)
   app.viewModel.choose(.settings)
   #expect(opened == ["window", "settings"])
@@ -278,4 +354,16 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
       service: ServiceStatusSnapshot(health: .stoppedExpected, autoLaunchEnabled: true),
       status: nil))
   #expect(await operation(of: .stateAction) == "bootstrap")
+
+  var status = DaemonStatusSnapshot.sample()
+  status.restartRequired = "deviceId changed"
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: status))
+  #expect(await operation(of: .notice) == "restart")
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .notInstalled, autoLaunchEnabled: false),
+      status: nil))
+  #expect(await operation(of: .stateAction) == "install", "the setting starts sync again")
 }

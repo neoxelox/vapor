@@ -8,7 +8,6 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   /// failure there. The menu shows it as the reason of the state.
   case bootstrap
   case startAtLogin
-  case stopNow
   case acknowledgeCrashLoop
   case pause
   case resume
@@ -29,8 +28,6 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_bootstrap_format"
     case .startAtLogin:
       return "action_failed_start_at_login_format"
-    case .stopNow:
-      return "action_failed_stop_now_format"
     case .acknowledgeCrashLoop:
       return "action_failed_acknowledge_format"
     case .pause:

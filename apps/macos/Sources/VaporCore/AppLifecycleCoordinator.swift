@@ -38,7 +38,7 @@ public final class AppLifecycleCoordinator {
 
   public func handleOpenFromMenuBar() {
     runtimeController.setDockVisible(true)
-    logger.info("Open Vapor requested from menubar")
+    logger.info("Main window opens; Vapor shows in the Dock")
   }
 
   /// Stops the daemon and then terminates the app. The stop runs on

@@ -8,7 +8,8 @@ struct SettingsView: View {
   var body: some View {
     Form {
       ConfigurationIssueSection(viewModel: viewModel)
-      StartAtLoginSettings(viewModel: viewModel)
+      StartAtLoginSettings(
+        viewModel: viewModel, identifier: AccessibilityID.Settings.autoLaunch)
       IgnoreSettings(viewModel: viewModel)
       LanguageSettings(viewModel: viewModel)
       BackgroundServiceSettings(viewModel: viewModel)

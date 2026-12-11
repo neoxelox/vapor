@@ -9,14 +9,16 @@ use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::DAEMON_LABEL;
 
+use super::app::CLOSE_BUTTON;
 use super::keychain::{add_drive_profile, restore_keychain};
 use super::states::wait_run_state;
 use super::window::wait_switcher;
 use crate::scenario::{
     CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_BAR_ITEM,
-    MENU_PAUSE, MENU_RESUME, MENU_SETTINGS, MENU_START_AT_LOGIN, MENU_STATE_ACTION, MENU_STATUS,
-    MENU_SYNC_NOW, NOTICE_DECISIONS, NOTICE_SIGN_IN_BUTTON, OVERVIEW_STATUS, OVERVIEW_SYNC_DETAIL,
-    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
+    MENU_NOTICE, MENU_PAUSE, MENU_RESUME, MENU_SETTINGS, MENU_START_AT_LOGIN, MENU_STATE_ACTION,
+    MENU_STATUS, MENU_SYNC_NOW, NOTICE_DECISIONS, NOTICE_SIGN_IN_BUTTON, NOTICE_START_AT_LOGIN_OFF,
+    OVERVIEW_STATUS, OVERVIEW_SYNC_DETAIL, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH,
+    SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
@@ -101,6 +103,20 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "a click on Pause sync that the daemon does not answer shows why under that item of the menu, in a row that has room for it, and the item stays on for another try",
             guest: GuestKind::Shared(Start::Profile),
             run: failed_click,
+        },
+        Scenario {
+            id: "V98",
+            name: "menu-start-at-login-off",
+            proves: "Start Vapor at login off ends the daemon, the menu says Stopped and why, a new start of the app starts no sync, the Overview and Settings say under the switch what off does, and the one action of the menu turns the setting on and starts sync again",
+            guest: GuestKind::Shared(Start::Profile),
+            run: start_at_login_off,
+        },
+        Scenario {
+            id: "V99",
+            name: "menu-restart-needed",
+            proves: "a setting that needs a restart shows in the menu under Idle with the reason of the daemon, and a click on it restarts the daemon and ends it",
+            guest: GuestKind::Shared(Start::Profile),
+            run: restart_needed,
         },
     ]
 }
@@ -406,6 +422,98 @@ fn start_at_login(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.close_menu()?;
     ctx.vapor_ok("config set autoLaunch false")?;
     expect_checkmark(ctx, false)?;
+    ctx.close_menu()
+}
+
+fn start_at_login_off(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "running")?;
+    ctx.click_menu_item(MENU_START_AT_LOGIN)?;
+    wait_until(PROCESS_TIMEOUT, "the daemon to stop", || {
+        !ctx.process_runs("vapord")
+    })?;
+    let reason = ctx
+        .copy
+        .get("sync_state_stopped_start_at_login_off_detail")?
+        .to_string();
+    let title = ctx.copy.get("menubar_turn_on_start_at_login")?.to_string();
+    expect_status(ctx, "sync_state_stopped_label", &reason, "stopped")?;
+    expect_item(ctx, MENU_STATE_ACTION, &title)?;
+    ctx.close_menu()?;
+
+    ctx.restart_app()?;
+    expect_status(ctx, "sync_state_stopped_label", &reason, "after-a-start")?;
+    hold_for(
+        Duration::from_secs(5),
+        "no daemon runs while the setting is off",
+        || !ctx.process_runs("vapord"),
+    )?;
+
+    ctx.open_main_window()?;
+    ctx.wait_text(
+        NOTICE_START_AT_LOGIN_OFF,
+        Some(MAIN_WINDOW),
+        "start_at_login_off_hint",
+        STATUS_TIMEOUT,
+    )?;
+    ctx.shot("overview")?;
+    ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+    ctx.app().wait_gone(MAIN_WINDOW, None)?;
+
+    ctx.click_menu_item(MENU_SETTINGS)?;
+    ctx.wait_text(
+        NOTICE_START_AT_LOGIN_OFF,
+        None,
+        "start_at_login_off_hint",
+        STATUS_TIMEOUT,
+    )?;
+    ctx.shot("settings")?;
+
+    ctx.click_menu_item(MENU_STATE_ACTION)?;
+    expect_setting(ctx, "true")?;
+    wait_until(PROCESS_TIMEOUT, "the daemon to run again", || {
+        ctx.job_runs(DAEMON_LABEL)
+    })?;
+    wait_run_state(ctx, "running")?;
+    expect_checkmark(ctx, true)?;
+    expect_no_item(ctx, MENU_STATE_ACTION)?;
+    ctx.close_menu()
+}
+
+fn restart_needed(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "running")?;
+    expect_no_item(ctx, MENU_NOTICE)?;
+    ctx.close_menu()?;
+    let before = daemon_process(ctx)
+        .ok_or_else(|| Failure::new("no daemon runs before the restart".to_string()))?;
+    // The daemon reads the name of the device at its start only.
+    ctx.vapor_ok("config set deviceId vm-other-device")?;
+    let title = ctx.copy.get("settings_restart_daemon")?.to_string();
+    let lead = ctx
+        .copy
+        .get("settings_restart_required_format")?
+        .replace("%@", "deviceId");
+    let node = wait_item(
+        ctx,
+        MENU_NOTICE,
+        &format!("the menu to offer \"{title}\" and to say \"{lead}\""),
+        |node| node.text().starts_with(&title) && node.text().contains(&lead) && node.is_enabled(),
+    )?;
+    ctx.note(format!("the menu says: {}", node.text()));
+    expect_status(ctx, "sync_state_idle_label", "", "restart-needed")?;
+
+    ctx.click_menu_item(MENU_NOTICE)?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "another process of the daemon to run",
+        || daemon_process(ctx).is_some_and(|now| now != before),
+    )?;
+    wait_run_state(ctx, "running")?;
+    // The state is Idle before the restart too, so the item says when
+    // the app has read the new daemon.
+    wait_until(STATUS_TIMEOUT, "the item of the restart to go away", || {
+        expect_no_item(ctx, MENU_NOTICE).is_ok()
+    })?;
+    expect_status(ctx, "sync_state_idle_label", "", "restarted")?;
     ctx.close_menu()
 }
 

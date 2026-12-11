@@ -749,12 +749,11 @@ pub struct AutoLaunchOutcome {
 /// written: the jobs are in place then.
 ///
 /// `false` removes the supervisor job and then the daemon job of this
-/// install, and stops the daemon when `stop_now` is set. With no job of
-/// this install it reaches no service manager at all: a daemon started
-/// by hand keeps running.
+/// install, and stops the daemon of that job. With no job of this
+/// install it reaches no service manager at all: a daemon started by
+/// hand keeps running.
 pub fn set_auto_launch(
     wanted: bool,
-    stop_now: bool,
     door: AutoLaunchDoor,
     service: &Service,
     running_build: Option<&str>,
@@ -814,7 +813,7 @@ pub fn set_auto_launch(
                 jobs.supervisor.disable_and_uninstall()?;
             }
             let action = if of_this_install || daemon == JobOwner::Nobody {
-                manager.unregister_for_auto_launch(stop_now && of_this_install)?
+                manager.unregister_for_auto_launch(of_this_install)?
             } else {
                 DaemonLifecycleActionResult::Unchanged
             };
@@ -1601,7 +1600,6 @@ mod tests {
         let doors = doors(Some(false));
         let outcome = set_auto_launch(
             true,
-            false,
             AutoLaunchDoor::Key,
             &doors.service,
             None,
@@ -1619,43 +1617,22 @@ mod tests {
     fn false_removes_the_supervisor_then_the_daemon_job_and_then_writes_the_key() {
         // The removal ends the process of the job (launchd boots it out,
         // systemd stops the unit), so the stop that follows finds no job
-        // and reaches no service manager. `--keep-running` asks for no
-        // stop at all.
-        for (stop_now, action) in [
-            (true, DaemonLifecycleActionResult::Stopped),
-            (false, DaemonLifecycleActionResult::Unchanged),
-        ] {
-            let doors = doors(Some(true));
-            let now = Instant::now();
-            set_auto_launch(
-                true,
-                false,
-                AutoLaunchDoor::Service,
-                &doors.service,
-                None,
-                now,
-            )
-            .expect("true");
-            let outcome = set_auto_launch(
-                false,
-                stop_now,
-                AutoLaunchDoor::Service,
-                &doors.service,
-                None,
-                now,
-            )
+        // and reaches no service manager.
+        let doors = doors(Some(true));
+        let now = Instant::now();
+        set_auto_launch(true, AutoLaunchDoor::Service, &doors.service, None, now).expect("true");
+        let outcome = set_auto_launch(false, AutoLaunchDoor::Service, &doors.service, None, now)
             .expect("false");
-            assert_eq!(outcome.action, action);
-            assert_eq!(
-                doors.daemon.operations(),
-                vec!["install", "start", "uninstall"]
-            );
-            assert_eq!(
-                doors.supervisor.operations(),
-                vec!["install", "start", "uninstall"]
-            );
-            assert_eq!(doors.settings.read().expect("read"), Some(false));
-        }
+        assert_eq!(outcome.action, DaemonLifecycleActionResult::Stopped);
+        assert_eq!(
+            doors.daemon.operations(),
+            vec!["install", "start", "uninstall"]
+        );
+        assert_eq!(
+            doors.supervisor.operations(),
+            vec!["install", "start", "uninstall"]
+        );
+        assert_eq!(doors.settings.read().expect("read"), Some(false));
     }
 
     /// No job of this install, and a daemon that a person started by
@@ -1665,7 +1642,6 @@ mod tests {
         let doors = doors(Some(true));
         let outcome = set_auto_launch(
             false,
-            true,
             AutoLaunchDoor::Key,
             &doors.service,
             None,
@@ -1688,15 +1664,8 @@ mod tests {
     fn the_jobs_of_another_install_stay_whatever_the_door() {
         let real = doors(Some(true));
         let now = Instant::now();
-        set_auto_launch(
-            true,
-            false,
-            AutoLaunchDoor::Service,
-            &real.service,
-            None,
-            now,
-        )
-        .expect("the real install");
+        set_auto_launch(true, AutoLaunchDoor::Service, &real.service, None, now)
+            .expect("the real install");
         let operations = (real.daemon.operations(), real.supervisor.operations());
 
         // The sandbox runs over the same two jobs.
@@ -1720,7 +1689,7 @@ mod tests {
         // line that names the install the jobs serve.
         let (settings, service) = sandbox(Some(true));
         let outcome =
-            set_auto_launch(false, true, AutoLaunchDoor::Key, &service, None, now).expect("false");
+            set_auto_launch(false, AutoLaunchDoor::Key, &service, None, now).expect("false");
         assert_eq!(
             outcome.notes,
             vec![
@@ -1737,7 +1706,7 @@ mod tests {
             (true, AutoLaunchDoor::Key),
         ] {
             let (settings, service) = sandbox(Some(false));
-            let reason = refusal(set_auto_launch(wanted, true, door, &service, None, now));
+            let reason = refusal(set_auto_launch(wanted, door, &service, None, now));
             assert!(
                 reason.contains("belongs to the install at /home/ada/.vapor"),
                 "{reason}"
@@ -1760,7 +1729,7 @@ mod tests {
         let now = Instant::now();
         let (settings, service) = unreached(Some(true));
         let outcome =
-            set_auto_launch(false, true, AutoLaunchDoor::Key, &service, None, now).expect("false");
+            set_auto_launch(false, AutoLaunchDoor::Key, &service, None, now).expect("false");
         assert_eq!(outcome.action, DaemonLifecycleActionResult::Unchanged);
         assert!(
             outcome.notes[0].contains("was not reached")
@@ -1776,7 +1745,7 @@ mod tests {
             (true, AutoLaunchDoor::Key),
         ] {
             let (settings, service) = unreached(Some(false));
-            let reason = refusal(set_auto_launch(wanted, true, door, &service, None, now));
+            let reason = refusal(set_auto_launch(wanted, door, &service, None, now));
             assert!(reason.contains("was not reached"), "{reason}");
             assert_eq!(settings.read().expect("read"), Some(false));
         }
@@ -1798,7 +1767,6 @@ mod tests {
         }
         let reason = refusal(set_auto_launch(
             true,
-            false,
             AutoLaunchDoor::Key,
             &doors.service,
             None,
@@ -1823,7 +1791,7 @@ mod tests {
                 .register_unexpected_daemon_exit(t0)
                 .expect("crash");
         }
-        let outcome = set_auto_launch(true, false, AutoLaunchDoor::Key, &doors.service, None, t0)
+        let outcome = set_auto_launch(true, AutoLaunchDoor::Key, &doors.service, None, t0)
             .expect("registered already");
         assert_eq!(
             outcome.action,
@@ -1884,7 +1852,6 @@ mod tests {
         let doors = doors_with(Some(false), INSTALL, Some(Arc::new(RefusesInstall)));
         let error = set_auto_launch(
             true,
-            false,
             AutoLaunchDoor::Key,
             &doors.service,
             None,
@@ -1948,7 +1915,6 @@ mod tests {
         let doors = doors_over(RefusesWrites::after(0, Some(false)), INSTALL, None);
         let error = set_auto_launch(
             true,
-            false,
             AutoLaunchDoor::Key,
             &doors.service,
             None,
@@ -1977,7 +1943,7 @@ mod tests {
                 .register_unexpected_daemon_exit(t0)
                 .expect("crash");
         }
-        set_auto_launch(true, false, AutoLaunchDoor::Key, &doors.service, None, t0)
+        set_auto_launch(true, AutoLaunchDoor::Key, &doors.service, None, t0)
             .expect_err("the key is not written");
         assert_eq!(
             doors.supervisor.operations(),
@@ -2028,7 +1994,7 @@ mod tests {
     }
 
     fn set_false(doors: &Doors, now: Instant) -> Result<AutoLaunchOutcome, ServiceCommandError> {
-        set_auto_launch(false, true, AutoLaunchDoor::Key, &doors.service, None, now)
+        set_auto_launch(false, AutoLaunchDoor::Key, &doors.service, None, now)
     }
 
     #[test]
@@ -2638,7 +2604,6 @@ mod tests {
         let doors = doors(None);
         set_auto_launch(
             true,
-            false,
             AutoLaunchDoor::Service,
             &doors.service,
             Some("vapord/0.0.0-older"),

@@ -42,7 +42,7 @@ func bootstrapWithAutoLaunchOffRemovesTheLoginItem() throws {
 
   #expect(result == .unchanged)
   #expect(loginItem.operations == ["unregister"])
-  #expect(manager.lastLoginItemRegistrationOutcome() == .unavailable)
+  #expect(!manager.loginItemIsBlocked())
 }
 
 @Test
@@ -80,7 +80,7 @@ func enablingAutoLaunchDelegatesInstallAndRegistersLoginItem() throws {
 }
 
 @Test
-func disablingAutoLaunchWithoutStopRequestsKeepRunningUninstall() throws {
+func disablingAutoLaunchDelegatesUninstallAndRemovesTheLoginItem() throws {
   let controller = RecordingServiceController()
   let loginItem = RecordingLoginItemController()
   let manager = DaemonLifecycleManager(
@@ -88,23 +88,11 @@ func disablingAutoLaunchWithoutStopRequestsKeepRunningUninstall() throws {
     loginItemController: loginItem
   )
 
-  let result = try manager.setAutoLaunchEnabled(false, stopDaemonNow: false)
-
-  #expect(result == .unchanged)
-  #expect(controller.operations == ["uninstall(keep-running)"])
-  #expect(loginItem.operations == ["unregister"])
-}
-
-@Test
-func disablingAutoLaunchWithStopRequestsStoppingUninstall() throws {
-  let controller = RecordingServiceController()
-  controller.uninstallResult = .stopped
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-
-  let result = try manager.setAutoLaunchEnabled(false, stopDaemonNow: true)
+  let result = try manager.setAutoLaunchEnabled(false)
 
   #expect(result == .stopped)
-  #expect(controller.operations == ["uninstall(stop-now)"])
+  #expect(controller.operations == ["uninstall"])
+  #expect(loginItem.operations == ["unregister"])
 }
 
 @Test
@@ -122,7 +110,7 @@ func loginItemRegistrationFailureDoesNotBlockDaemonLifecycle() throws {
 }
 
 @Test
-func blockedLoginItemRegistrationSurfacesRequiresApproval() throws {
+func theLoginItemIsBlockedUntilTheUserApprovesIt() throws {
   let controller = RecordingServiceController()
   let loginItem = RecordingLoginItemController()
   loginItem.registrationOutcome = .requiresApproval
@@ -133,7 +121,13 @@ func blockedLoginItemRegistrationSurfacesRequiresApproval() throws {
 
   try manager.setAutoLaunchEnabled(true)
 
-  #expect(manager.lastLoginItemRegistrationOutcome() == .requiresApproval)
+  #expect(manager.loginItemIsBlocked())
+
+  // The user changes it in System Settings while the app runs.
+  loginItem.registrationOutcome = .registered
+  #expect(!manager.loginItemIsBlocked())
+  loginItem.registrationOutcome = .requiresApproval
+  #expect(manager.loginItemIsBlocked())
 }
 
 @Test
@@ -146,14 +140,11 @@ func throwingLoginItemRegistrationSurfacesFailureInsteadOfSilentSuccess() throws
 
   try manager.setAutoLaunchEnabled(true)
 
-  guard case .failed = manager.lastLoginItemRegistrationOutcome() else {
-    Issue.record("a throwing registration must surface as .failed")
-    return
-  }
+  #expect(manager.loginItemIsBlocked(), "macOS has no item to look at, and the setting is on")
 }
 
 @Test
-func disablingAutoLaunchClearsTheLoginItemOutcome() throws {
+func aLoginItemIsNotBlockedWithTheSettingOff() throws {
   let controller = RecordingServiceController()
   let loginItem = RecordingLoginItemController()
   loginItem.registrationOutcome = .requiresApproval
@@ -165,7 +156,7 @@ func disablingAutoLaunchClearsTheLoginItemOutcome() throws {
   try manager.setAutoLaunchEnabled(true)
   try manager.setAutoLaunchEnabled(false)
 
-  #expect(manager.lastLoginItemRegistrationOutcome() == .unavailable)
+  #expect(!manager.loginItemIsBlocked())
 }
 
 @Test
@@ -191,7 +182,7 @@ func aRefusedChangeLeavesTheLoginItemAlone() {
 
 // MARK: - Fakes
 
-private final class RecordingLoginItemController: LoginItemControlling {
+final class RecordingLoginItemController: LoginItemControlling {
   var operations: [String] = []
   var registrationOutcome: LoginItemRegistrationOutcome = .registered
 
@@ -200,6 +191,8 @@ private final class RecordingLoginItemController: LoginItemControlling {
     operations.append("register")
     return registrationOutcome
   }
+
+  func currentOutcome() -> LoginItemRegistrationOutcome? { registrationOutcome }
 
   func unregister() {
     operations.append("unregister")
@@ -217,6 +210,8 @@ private final class ThrowingLoginItemController: LoginItemControlling {
   func register() throws -> LoginItemRegistrationOutcome {
     throw LoginItemError()
   }
+
+  func currentOutcome() -> LoginItemRegistrationOutcome? { nil }
 
   func unregister() throws {
     throw LoginItemError()

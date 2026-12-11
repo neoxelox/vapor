@@ -46,7 +46,9 @@ extension AppShellViewModel {
     // A start that failed shows at the item that starts sync. The one
     // with the app was nobody's click, and not every state has that item.
     let failedStart = failureSentence(of: [.bootstrap])
-    let reason = (action == .start ? nil : failedStart) ?? statusReason
+    // A restart that left no daemon took the item of its click with it.
+    let failedRestart = state.daemonIsReachable ? nil : failureSentence(of: [.restart])
+    let reason = (action == .start ? nil : failedStart) ?? failedRestart ?? statusReason
     let shortReason = MenuContent.short(reason)
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
       // macOS dims an item that is off, and this is the one to read.
@@ -57,17 +59,35 @@ extension AppShellViewModel {
       .settings: .init(title: localized("menubar_settings")),
       .startAtLogin: .init(
         title: localized("settings_start_at_login"),
-        detail: failureSentence(of: [.startAtLogin]), isChecked: state.autoLaunchEnabled),
+        detail: action == .turnOnStartAtLogin ? nil : failureSentence(of: [.startAtLogin]),
+        hint: state.autoLaunchEnabled ? localized("start_at_login_off_hint") : nil,
+        isChecked: state.autoLaunchEnabled),
       .quit: .init(title: localized("menubar_quit_vapor")),
     ]
     if let action {
-      items[.stateAction] = .init(
-        title: title(of: action),
-        detail: action == .start ? failedStart : failureSentence(of: [.acknowledgeCrashLoop]))
+      items[.stateAction] = .init(title: title(of: action), detail: failure(of: action))
     }
+    items[.notice] = state.menuNotice.map(item)
     items[state.isPaused ? .resume : .pause] = syncItem(
       state.isPaused ? "menubar_resume" : "menubar_pause", [.pause, .resume])
     return MenuContent(items: items)
+  }
+
+  /// What waits for the user next to the state: the title is what ends
+  /// it, and the second line says why.
+  private func item(for notice: MenuNotice) -> MenuContent.Item {
+    switch notice {
+    case .restartRequired(let setting):
+      let reason = localized("settings_restart_required_format", setting)
+      return .init(
+        title: localized("settings_restart_daemon"),
+        detail: failureSentence(of: [.restart]) ?? MenuContent.short(reason), hint: reason)
+    case .loginItemBlocked:
+      return .init(
+        title: localized("login_item_open_settings"),
+        detail: localized("menubar_login_item_blocked_detail"),
+        hint: localized("login_item_requires_approval_detail"))
+    }
   }
 
   /// An item that needs a daemon with a profile. It is on without one
@@ -87,10 +107,12 @@ extension AppShellViewModel {
     switch item {
     case .status:
       openMainWindow(
-        onProfile: state.profilesDiffer ? state.worstProfile?.id : nil,
+        onProfile: state.profileOfTheState?.id,
         pane: AccessibilityID.Sidebar.overview)
     case .stateAction:
       state.stateAction.map(act)
+    case .notice:
+      state.menuNotice.map(act)
     case .pause:
       pauseSync()
     case .resume:
@@ -120,6 +142,17 @@ extension AppShellViewModel {
       acknowledgeCrashLoopPause()
     case .start:
       startSync()
+    case .turnOnStartAtLogin:
+      toggleAutoLaunch()
+    }
+  }
+
+  private func act(on notice: MenuNotice) {
+    switch notice {
+    case .restartRequired:
+      restartDaemon()
+    case .loginItemBlocked:
+      openLoginItemSettings()
     }
   }
 
@@ -134,6 +167,22 @@ extension AppShellViewModel {
       return localized("menubar_acknowledge_crash_loop_pause")
     case .start:
       return localized("menubar_start_sync")
+    case .turnOnStartAtLogin:
+      return localized("menubar_turn_on_start_at_login")
+    }
+  }
+
+  /// Why the last click on the action of the state did not work.
+  private func failure(of action: StateAction) -> String? {
+    switch action {
+    case .showQuestion, .signIn:
+      return nil
+    case .acknowledgeCrashLoop:
+      return failureSentence(of: [.acknowledgeCrashLoop])
+    case .start:
+      return failureSentence(of: [.bootstrap])
+    case .turnOnStartAtLogin:
+      return failureSentence(of: [.startAtLogin])
     }
   }
 
