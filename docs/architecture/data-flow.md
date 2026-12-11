@@ -1778,10 +1778,31 @@ A burst that takes longer, or a device that was away, leaves pairs that are olde
 
 **A create that left no record.** A daemon that is killed in the tick of a create has stored no record of it. A new file has no index row, so `Provider::note_unrecorded_write` has no base to give. The record of the upload tells the engine instead (§Conflict handling): the engine wrote it before the upload went out. When the engine looks at a path with no index row and with such a record, for an upload or after a download of the path, it tells the provider the path and, for each upload in the record, its hash and its op-id (`Provider::note_unrecorded_create`). The record decides, and not the object that the path names: the path can name the object that another device made first, with the object of this device next to it. The Drive provider owes the check of a create from that call, and the engine stores its record in that tick. The call makes no request. When the provider does not hold the id of the folder, the poll reads it first. An upload that the provider knows from its own run has its check already and gets no second one. The row that follows the look takes the record of the uploads with it, so the engine tells of an upload one time; a look that runs again before that row tells again, and the provider starts nothing new. The cost is one read of the name for all the uploads of that name, one time. When the name holds no object with the tag of such an upload, the check reads the trash under that name one time too: a removal that a stop cut can have left the own object there, and the check finishes it as for any other record. An upload that made no object ends its check at those two reads.
 
+**The cloud root.** The walk to the cloud root makes each folder of the path that is missing (`Provider::ensure_cloud_root`). Two devices that start one profile at the same moment both find the path free, and both make it. After its creates the walk reads the path again and takes what the path names: the folder that Drive made first, when Drive shows it by then. The walk leaves one follow-up record for the folders that it made: the folder above the highest one, the names, the ids, the time, and one random token that each of these folders carries (`vaporMade`). The check of the record runs at the first poll after the walk, and again when the changes feed shows a folder at the place of one of these folders. It reads each of them from the highest one down, and stops at the first one that Drive made later than another folder of its name. That folder merges into the other one, as two folders do above, and a folder of the walk inside it merges into the folder of its name there. The other folder must be one that Vapor made (it carries `vaporMade`), at most 10 minutes (`TWIN_GRACE`) before the own one. A file there, a folder that a person made, and a folder from another time end the check, and the path asks about them as for any other folder. The same rule holds for each folder of the walk below the one that merges: where the folder made first holds an object of its name that is no such folder, the merge stops. The check only starts the merge. The merge acts from the next poll or call on, when the engine has stored its record, so a stop after any of its requests leaves the record.
+
+The first device has a record too. Its check reads each of its folders, because the device that made the highest one first can have made a lower one second. The record ends when each folder keeps its name and the later folder shows next to the highest one. It also ends when no check is due and the feed shows that later folder in the trash with the mark of a later twin.
+
+- The walk took the folder made first (the common case). The folders of the walk hold nothing. The merge lists them, and the highest one goes to the trash of Drive with the `vaporTwin` mark only after that listing showed it empty. The engine has no part in it: the cloud root that the profile adopted is the folder made first.
+- The walk took its own folder, because the read after its creates did not show the other one yet (the rare case). The profile adopted the later folder, and files went into it. The provider moves nothing out of that folder on its own: it reports a change of the cloud root, and the check of the root finds another folder at the path. The engine holds the profile while the provider merges the folder, and then takes the folder made first as the cloud root (§Root identity, "Two cloud roots of one path").
+
+A child of the later folder moves when its name is free in the folder made first. A file whose name a file there holds goes to the trash with the folder only when this device made it and it still holds what this device sent, whatever the other file holds: the device has that content, and with no index row the scan after the switch keeps both versions. While the record of the walk lives, the records of the creates in its folders wait for it, so the merge knows what this device sent. Anything else stops the merge, and nothing goes to the trash: a file that another device or a person made or changed, a folder that this device did not make, a folder of the walk that has no twin there, a file against a folder, and a folder that holds more than one page of a listing (1 000 children). Both folders then stay, and the profile of the later one asks `root-replaced`, as for any other folder at the path. No child gets the name of a conflict copy.
+
+The folder made first is read again before each round of moves, and the merge stops when it left its place. A listing of Drive can be behind: when the listings do not show a folder of the walk, the merge reads it by its id before the highest one goes to the trash, and waits when it is still there.
+
+A child that comes into the later folder while it goes to the trash is found by the listing after that request, as for any merge: it moves into the folder made first at a free name, or the folder comes back out of the trash and the merge ends. A folder that comes back loses the `vaporTwin` mark in the same request, and the cloud root that went to the trash inside it loses its own after that.
+
+The record lives 20 minutes (`ROOT_RECORD_LIFE`, two times `TWIN_GRACE` of 10 minutes): 10 minutes for a check to find the other folder, and 10 more for the merge that it starts. A check that finds no other folder in the first 10 minutes ends the record, and so does a merge that ends or stops. A folder that an upload of this device still writes into waits for it within that time. A merge spends at most 64 requests in a poll or in a call of the engine, and at most 3 more for its end. They are no part of the 8 requests that a poll has for the checks of files and folders: one pass over a path of four new folders takes more than those.
+
+A merge whose time is over gets one last step. When its folder is in the trash and holds nothing that moved nowhere, the merge is done. In every other case the folder stays, or comes back out of the trash, and the merge ends with no switch. A last step that Google Drive does not answer keeps the record and runs again at the next poll or call, with one INFO line the first time: a folder with files that moved nowhere never stays in the trash because of an outage.
+
+The engine stores the record with the tick, and the record says which folder merges into which. A merge that a stop cut goes on from what Drive holds at the next start, whatever its age: a record whose time passed while the daemon was off gets its last step.
+
 **What the check cannot do.**
 
 - A folder that an upload makes on its way has a record in the provider only, and the engine records the uploads of files. A daemon that is killed in the tick in which such a folder is made has stored no record of it. A pair of folders that this create made stays, and the listing asks about the name after the 10 minutes (`docs/tasks/core.md`).
-- The cloud root itself is made with no record: two devices that make it at the same moment make two.
+- Two cloud roots of one path that cannot merge (a child that cannot go, more than one page of children, a folder of the path that has no twin there) both stay, and the profile of the later one asks `root-replaced`.
+- Two devices with two cloud roots in one new folder (`/Shared/A` and `/Shared/B`) can both make that folder. The path of the later one then names the folder made first, which does not hold the rest of that path, so its profile asks `root-missing`. The two folders do not merge while the question is open: the engine polls no changes for such a profile. Nothing is lost. The answer that makes the folder again makes it in the folder made first, and the files of the device go there.
+- A file that a writer puts into the later cloud root after its record ended stays in the trash of Drive with the folder, for 30 days. In the rare case such a write is a request that a transfer of this device sent before the engine stopped it: the device still has the file, and the scan after the switch sends it to the folder made first.
 - A create that the engine tells of is not checked in three cases. In each of them a second object of the same name stays when another device made the name in the same moment, and nothing is lost.
   - The file is in a folder that this device made as the later one of two, or below it. The record that the engine gives holds the path, and the path names the folder that Drive made first. The check reads the name there, finds no object of this device, and ends. The merge of the two folders has no record for the file, so the later folder stays with it, and the listing asks about the name of the folder.
   - The path still has its index row: the cloud lost the object, this device changed the file, and the upload made a new object. The engine tells of a create only for a path with no row.
@@ -2308,7 +2329,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   folder and writes the marker; the tick that harvests it applies what
   it found. A missing root holds the profile and opens a
   `root-missing` decision; a present root without the recorded
-  identity holds the profile and opens a `root-replaced` decision.
+  identity holds the profile and opens a `root-replaced` decision,
+  unless the provider merges the adopted root into it (below, "Two
+  cloud roots of one path").
   Each root has its own hold, so a root that comes back lifts its own
   hold only. While held, nothing is leased, the status reason names
   the decision, and ingest keeps capturing intent durably. A profile
@@ -2321,6 +2344,77 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   watcher gives for the local root itself, of any kind, starts a check
   of the root at once and is never a transfer: a root that went away
   can be reported as made or changed.
+- **Two cloud roots of one path.** On Google Drive two devices that
+  make one new cloud root at the same moment make two folders of that
+  path (§The check after a Google Drive create, "The cloud root"). A
+  device that adopted the later folder finds another folder at the
+  path at its next check. That is the one exception to the
+  `root-replaced` question (owner, 2026-12-06): the probe first asks
+  the provider whether the adopted root merges into the folder at the
+  path (`Provider::root_merge`). The state in Drive is the record, so
+  the answer holds after a restart too.
+  - `UnderWay`: the profile holds with no question. Nothing is
+    leased, a removal of files that do not sync stops, and an open
+    question about the cloud root is withdrawn. The status shows the
+    profile as starting, with the reason "merging two cloud folders
+    named ... into one; sync waits until the merge ends". The daemon
+    logs one INFO line when the hold starts and one when it ends. No
+    try is counted.
+  - `Done`: what the adopted root held is in the folder at the path,
+    or in the trash with the adopted root. The probe adopts the folder
+    at the path, as an answer that adopts a folder does: the sync
+    index goes, the outage is forgotten, and a whole-scope reconcile
+    runs with the merge flag.
+  - `None`: the merge cannot go on, or it is not one. The profile asks
+    `root-replaced`, as for any other folder at the path, and the
+    INFO line that ends the hold says so.
+
+  The provider moves files out of the adopted root, and puts it or a
+  folder that holds it in the trash, only when the probe says that it
+  may: the profile holds for the merge, the user did not pause sync,
+  the throttle state is not `Suspended`, and no work of the profile
+  runs (no transfer, scan, or removal, and no poll of the changes
+  feed). A pause that outlasts the time of the record ends the merge,
+  and the profile asks. Work that still runs 120
+  seconds after the hold began (`ROOT_MERGE_DRAIN_SECONDS`) is
+  stopped, and its rows go back to the queue at once. A worker that is
+  at a request ends that request first, and the provider has no leave
+  before it did: a deletion and a poll can take an object back out of
+  the trash, and an object that comes back into a folder in the trash
+  would stay there. So no work of the profile is in flight across the
+  switch. A request that a stopped transfer sent and that got no
+  answer can still land in the adopted root: the provider reads the
+  folder again after its moves, and moves what came in.
+
+  The end of a profile (a stop of the daemon, a change of its
+  configuration, a suspension) waits for a probe that merges, as it
+  waits for the compared deletions, and stores its record. A stop that
+  cannot wait longer leaves the merge to the next start. A root whose
+  path the user changed since the adoption has no twin at the new
+  path: the provider is not asked, and the profile asks about the
+  folder there.
+
+  The merge itself ends within 20 minutes of the walk that made the
+  folders (`ROOT_RECORD_LIFE`), and only a cloud that does not answer
+  makes it longer. After that the provider answers from what Drive
+  holds: `Done` when the adopted root carries the mark of a later twin
+  of the folder at the path and it, or a folder above it, is in the
+  trash, and `None` in every other case. A folder that a person took
+  back out of the trash is no end of a merge, and the profile asks
+  about it.
+
+  A one-way profile keeps its confirmation across the switch. It names
+  the two paths, and the folder at the cloud path is the one that the
+  profile would have adopted if Drive had shown it at the first
+  contact. In `push-only` the mirror then makes the folder made first
+  an exact copy of the device: what only that folder holds goes to the
+  trash of Drive, and a file that differs is overwritten. A
+  `pull-only` profile sends nothing, so its later folder is empty, and
+  the mirror then makes the device folder a copy of the folder made
+  first.
+  The default of `root_merge` answers `None`: on a backend whose
+  folder holds one object under a name, another folder at the path is
+  never a twin.
 - **The provider takes the root it was checked to be.** A provider
   works in the cloud folder that it took last. Two calls take a root:
   `Provider::ensure_cloud_root` makes a folder that is missing, and is

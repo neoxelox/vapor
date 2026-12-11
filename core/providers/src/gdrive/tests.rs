@@ -9,6 +9,7 @@ use vapor_shared::ProviderErrorKind;
 
 mod deletions;
 mod echoes;
+mod root_twins;
 mod twins;
 
 fn provider_with(transport: Arc<dyn HttpTransport>) -> GoogleDriveProvider {

@@ -71,6 +71,9 @@ const OWN_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 
+/// The property that the product puts on each folder that it makes.
+const MADE_BY_VAPOR: &str = "vaporMade";
+
 const ACCESS_TOKEN: &str = "accessToken";
 const REFRESH_TOKEN: &str = "refreshToken";
 const EXPIRES_AT_MS: &str = "expiresAtMs";
@@ -377,6 +380,8 @@ pub struct ObjectState {
     pub trashed: bool,
     /// The folders that hold it, by id.
     pub parents: Vec<String>,
+    /// When Drive made it, as the API writes the time (RFC 3339).
+    pub created_time: String,
 }
 
 /// The Drive side of one run.
@@ -891,7 +896,10 @@ impl DriveRun {
     pub fn object_state(&self, id: &str) -> Result<Option<ObjectState>, Failure> {
         let (status, body) = self.send_to_drive_patiently(
             "GET",
-            &format!("/files/{}?fields=trashed,parents", oauth::url_encode(id)),
+            &format!(
+                "/files/{}?fields=trashed,parents,createdTime",
+                oauth::url_encode(id)
+            ),
             None,
         )?;
         if status == 404 {
@@ -911,6 +919,10 @@ impl DriveRun {
                 .flatten()
                 .filter_map(|parent| parent.as_str().map(str::to_string))
                 .collect(),
+            created_time: value["createdTime"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
         }))
     }
 
@@ -948,6 +960,35 @@ impl DriveRun {
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| Failure::new("Google Drive made a document with no id"))
+    }
+
+    /// Makes an empty folder named `name` in the folder `folder_id`, as
+    /// Vapor on another device made it at `created_time` (RFC 3339):
+    /// with the mark that Vapor puts on each folder that it makes, and
+    /// with that time, which Drive takes as the time of the create. One
+    /// request; it is not sent again, since a create that went twice
+    /// makes two folders. The id of the new folder.
+    pub fn make_folder_of_another_device(
+        &self,
+        folder_id: &str,
+        name: &str,
+        created_time: &str,
+    ) -> Result<String, Failure> {
+        let made = self.ask_drive(
+            "POST",
+            "/files?fields=id",
+            Some(serde_json::json!({
+                "name": name,
+                "mimeType": FOLDER_MIME_TYPE,
+                "parents": [folder_id],
+                "createdTime": created_time,
+                "appProperties": { MADE_BY_VAPOR: "another-device" },
+            })),
+        )?;
+        made["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Failure::new("Google Drive made a folder with no id"))
     }
 
     /// The id of the folder at `path` (a path from the top of the

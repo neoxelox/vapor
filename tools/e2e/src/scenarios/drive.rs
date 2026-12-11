@@ -54,6 +54,12 @@ const LARGE_UPLOAD: Duration = Duration::from_secs(55);
 /// From a new sign-in to a profile that syncs again: the daemon looks
 /// at its cloud folder each 15 seconds.
 const SIGN_IN_TAKES_EFFECT: Duration = Duration::from_secs(35);
+/// From a second folder at the path of the cloud root, which Drive
+/// made first, to the end of the merge: the changes feed reports the
+/// folder, the daemon holds the profile, and a check of the root 15
+/// seconds later lets the provider move the files. A first figure, two
+/// times [`FROM_THE_CLOUD`], until runs give samples.
+const TWO_ROOTS_MERGED: Duration = Duration::from_secs(110);
 /// How often a wait asks the cloud. Each question is a request or two
 /// to an account that other runs use too, so it is slower than the
 /// polls of this machine.
@@ -247,6 +253,14 @@ pub fn scenarios() -> Vec<Scenario> {
                     ctx,
                 ))
             },
+        },
+        Scenario {
+            id: "S183",
+            name: "drive-cloud-root-made-twice-is-merged",
+            proves: "with Google Drive, a cloud folder that this device made at its first contact and filled, while another device made the same folder and Drive made that one first, is merged into the first one with no question: the profile holds while it runs and syncs with the first folder after, the files of this device move there, a file that both sent is there one time, the file of the other device comes down, the later folder is in the trash of Drive, and nothing goes to the trash of this device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_root_made_twice_is_merged(ctx)),
         },
         Scenario {
             id: "S191",
@@ -2408,6 +2422,135 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
         "no question is open: a document that changed would have one"
     );
     ctx.settle(TO_THE_CLOUD)?;
+    Ok(())
+}
+
+fn cloud_root_made_twice_is_merged(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    const HELD: &str = "holding the profile while the provider merges it into the first one";
+    const ENDED: &str = "The merge of the two cloud folders of the cloud root ended";
+
+    let (home, _) = drive_profile(ctx)?;
+    let drive = ctx.drive()?;
+    let cloud_root = home.cloud.to_string_lossy().into_owned();
+    let root = home
+        .cloud
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| Failure::new("the cloud folder has no name"))?;
+    let run_path = format!("/{}", drive.folder());
+    let run_folder = drive.cloud_side(&run_path, &ctx.sandbox.root.join("run-folder-side"))?;
+    let run_folder_id = drive
+        .folder_id(&run_path)?
+        .ok_or_else(|| Failure::new("the folder of the run has no id"))?;
+    // The harness made the cloud folder of the scenario. It goes, so
+    // that the daemon makes the cloud root itself at its first contact.
+    // Its time stays: a moment before the folder of the daemon.
+    let a_moment_before = drive
+        .folder_id(&cloud_root)?
+        .map(|id| drive.object_state(&id))
+        .transpose()?
+        .flatten()
+        .map(|state| state.created_time)
+        .filter(|time| !time.is_empty())
+        .ok_or_else(|| Failure::new("the cloud folder of the scenario has no time"))?;
+    run_folder.remove(&root)?;
+
+    write_file(&home.local.join("mine.txt"), document("mine"))?;
+    write_file(&home.local.join("notes/inner.txt"), document("inner"))?;
+    write_file(&home.local.join("both.txt"), document("both"))?;
+    let sign_in = drive.sign_in()?;
+    ctx.drive_sign_in(&home, &sign_in.document())?;
+    start(ctx, &home)?;
+    let own = drive
+        .folder_id(&cloud_root)?
+        .ok_or_else(|| Failure::new("the daemon made no cloud folder at its first contact"))?;
+    let started = Instant::now();
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "the files of this device in the cloud folder that it made",
+        || {
+            let children = drive.children(&own)?;
+            let Some(notes) = children.iter().find(|child| child.folder) else {
+                return Ok(false);
+            };
+            Ok(children.len() == 3 && drive.children(&notes.id)?.len() == 1)
+        },
+    )?;
+    measured(ctx, "a new cloud root filled", started);
+
+    // The other device made the same folder in the same moment, and
+    // Drive made its folder first: it carries an earlier time. It holds
+    // a file of its own, and the file that both sent.
+    let first = drive.make_folder_of_another_device(&run_folder_id, &root, &a_moment_before)?;
+    let other =
+        Arc::new(drive.cloud_side(&cloud_root, &ctx.sandbox.root.join("first-folder-side"))?);
+    ensure!(
+        drive.folder_id(&cloud_root)?.as_deref() == Some(first.as_str()),
+        "the path of the cloud folder does not name the folder that Drive made first"
+    );
+    other.write("theirs.txt", &document("theirs"))?;
+    other.write("both.txt", &document("both"))?;
+
+    let started = Instant::now();
+    let log = home.daemon_log();
+    ctx.wait_until(
+        TWO_ROOTS_MERGED,
+        "the hold for the merge, in the daemon log",
+        || crate::logs::last_line_containing(&log, HELD).is_some(),
+    )?;
+    ctx.wait_until(
+        TWO_ROOTS_MERGED,
+        "the end of the merge, in the daemon log",
+        || crate::logs::last_line_containing(&log, ENDED).is_some(),
+    )?;
+    let cli = ctx.cli_for(&home);
+    cli.wait_run_state(constants::run_state::RUNNING, FROM_THE_CLOUD)?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the file of the other device on this device",
+        || file_holds(&home.local.join("theirs.txt"), &document("theirs")),
+    )?;
+    measured(ctx, "two cloud roots of one path merged", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    ensure!(
+        drive.folder_id(&cloud_root)?.as_deref() == Some(first.as_str()),
+        "the path of the cloud folder names another folder than the one that Drive made first"
+    );
+    ensure!(
+        drive.object_state(&own)?.is_some_and(|state| state.trashed),
+        "the cloud folder that this device made later is not in the trash of Google Drive"
+    );
+    let mut names: Vec<String> = drive
+        .children(&first)?
+        .into_iter()
+        .map(|child| child.name)
+        .collect();
+    names.sort();
+    ensure!(
+        names == ["both.txt", "mine.txt", "notes", "theirs.txt"],
+        "the folder that Drive made first holds {names:?}"
+    );
+    let open = open_decisions(&cli)?;
+    ensure!(open.is_empty(), "the merge left a question: {open:?}");
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "the merge put something in the trash of this device"
+    );
+    for (path, label) in [
+        ("mine.txt", "mine"),
+        ("notes/inner.txt", "inner"),
+        ("both.txt", "both"),
+    ] {
+        ensure!(
+            file_holds(&home.local.join(path), &document(label)),
+            "{path} changed on this device"
+        );
+    }
+    // The oracle compares the device with the folder that it syncs now.
+    ctx.replace_cloud_side(&home, other);
     Ok(())
 }
 

@@ -2566,6 +2566,10 @@ fn suspend_profile(
                 still.removals.to_string(),
             ),
             ("provider_jobs", still.jobs.to_string()),
+            (
+                "merges_of_the_cloud_root",
+                u8::from(still.root_merge).to_string(),
+            ),
         ],
     );
     let waker = waker.clone();

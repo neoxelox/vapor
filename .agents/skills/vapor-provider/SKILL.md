@@ -177,7 +177,14 @@ Full checklist with acceptance criteria:
   exact, never a best guess. A backend with folder ids also reports
   the ids of the folders on the way to the root (`root_ancestry`,
   from memory): the daemon holds one of two profiles on one local
-  folder whose cloud roots hold each other. A backend that keeps a
+  folder whose cloud roots hold each other. A backend where two
+  folders in one folder can have one name answers `root_merge`: the
+  device of a cloud root that the backend made later than another one
+  of its path moves what it holds into the first one. It moves nothing
+  out of the adopted root, and puts neither it nor a folder that holds
+  it in the trash, while the engine passes no `may_act`. `UnderWay` is
+  for a bounded time, and a step that fails is an error. The
+  default answers `None`. A backend that keeps a
   trash for Vapor takes its retention through `set_deleted_retention`. Every transfer outcome carries the remote
   mtime when the backend has one.
 - **Errors.** Map every failure to `ProviderErrorKind` (`Transient`,

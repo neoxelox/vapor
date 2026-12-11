@@ -140,6 +140,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: a folder that gets another name in the cloud is one rename on this device also when it came to this device after the last full scan, sent from it or brought to it. A folder synced before this version waits for the next full scan. A rename made on this device no longer moves another object that took the old name in the cloud.
 - Google Drive: a folder that another device makes, or that moves into the synced folder, reaches this device also when the feed names none of its files. A folder that moves costs a listing of that folder, not of everything next to it, and two long scans no longer start again in turn. A large folder removed at once on this device now leaves the cloud too, not only its files.
 - The trash on another disk keeps every version: a file saved during a copy there stays, links are kept, and two installs never share a folder. Devices that sync one cloud folder on a disk no longer remove a version that another still compares. `vapor trash empty` removes only what its question counted. Breaking: a disk's old `.vapor/trash` is no longer read.
+- Google Drive: two devices that make the same new sync folder in the cloud at the same moment no longer end with two folders and a question. The device of the later folder moves what it put there into the first one and syncs with it.
 
 ### Docs
 

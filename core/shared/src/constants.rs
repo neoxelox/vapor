@@ -1450,6 +1450,12 @@ pub mod engine {
     /// How often a running daemon re-checks both sync roots (present,
     /// and carrying the identity the profile adopted).
     pub const ROOT_CHECK_INTERVAL_SECONDS: u64 = 15;
+    /// How long a profile that holds while the provider merges two
+    /// cloud folders of the root's name waits for its running work to
+    /// end. The files of the root move only while no work of the
+    /// profile runs; work that runs longer is stopped, and its rows go
+    /// back to the queue.
+    pub const ROOT_MERGE_DRAIN_SECONDS: u64 = 120;
     /// How often the cloud root is checked while the changes feed of
     /// its provider reports each change that can move the root and
     /// polls with no gap. The feed asks for a check when the root

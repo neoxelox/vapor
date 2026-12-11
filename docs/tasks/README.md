@@ -101,11 +101,6 @@ decides the order; this is the order by what a user loses.
   Windows host).
 - Left by the review of the profile change with no restart
   (2026-11-29): `core.md` C6-14 (`vapor run` on Windows).
-- Left by the change of a profile's folders (2026-11-29): `core.md`
-  P-25 (two devices that make one new Google Drive folder at the same
-  moment).
-- Left by the Drive check after a create (2026-11-29): `core.md`
-  P-25 says what the check changed for two cloud root folders.
 - Real providers in a guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
   `macos.md` MT-9 (work with the lock of the tier that has no time

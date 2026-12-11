@@ -372,6 +372,14 @@ impl RemotePoller {
         self.in_flight.is_some() || self.more_pages
     }
 
+    /// Whether a poll is out on its thread. Asks with no wait, and
+    /// keeps the answer of a poll that ended for the tick that takes it.
+    pub(crate) fn poll_is_out(&mut self) -> bool {
+        self.in_flight
+            .as_mut()
+            .is_some_and(|call| !call.wait_until(Instant::now()))
+    }
+
     /// The poll that is out on its thread, for a runtime that ends. Its
     /// answer is not taken: the feed hands the same changes over again.
     pub(crate) fn take_poll_in_flight(&mut self) -> Option<EarlierPoll> {

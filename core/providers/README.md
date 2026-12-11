@@ -124,6 +124,15 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   volume that folds case), and follows a cloud root whose name gets
   other capitals while it runs, to a folder with the identity of the
   root that it took and to no other.
+- The Google Drive provider merges a cloud root that two devices made
+  at the same moment (`root_merge`). The walk to the root leaves a
+  record of the folders that it made, and the device of the later
+  folder moves what it put there into the folder made first and puts
+  its own folder in the trash. Only a folder that Vapor made in the
+  same 10 minutes is the first one of two. While the profile works in
+  its own folder, it moves nothing until the engine holds the profile
+  and no work of it runs. The other providers answer that no merge
+  runs.
 - `SuspendedProvider` refuses every call. It is not selectable from
   configuration; the daemon gives it to a profile that cannot run, so
   nothing that profile queued can read as done.
