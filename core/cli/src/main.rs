@@ -1994,6 +1994,11 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
                 if let service_cmd::ServiceCommandOutcome::Action(result) = &outcome {
                     service_cmd::confirm_started(command, result, &daemon_answers_within)?;
                 }
+                if let Some(note) =
+                    service_cmd::start_that_does_not_follow(&outcome, &service.manager)
+                {
+                    eprintln!("vapor: {note}");
+                }
                 outcome
             }
         };

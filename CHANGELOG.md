@@ -31,6 +31,7 @@ in its pull request and in the documents under `docs/`.
 - The `vapor` command line: `init`, `status`, `pause`, `resume`, `reconcile`, `profiles`, `decisions`, `ignored`, `trash`, `config`, `auth`, `service`, `timeline`, `diagnostics`, `logs`, `doctor`, `report`, `run`, `version`. Most take `--json`.
 - `vapor report` writes a support report with file and folder names replaced by codes. `--keep-paths` keeps the names.
 - Start at login, crash-loop protection that survives a restart, and a supervisor on every install that restarts a crashed daemon, with the app open or closed.
+- With `autoLaunch` set to `false` by an edit of `vapor.json`, nothing restarts a daemon that crashed, also not after the pause for repeated crashes is acknowledged.
 - `vapor init` sets Vapor up in one command, and the Mac release is one installer, `Vapor-macos-arm64.pkg`, that puts the app, the daemon, and `vapor` on the `PATH`. It replaces `Vapor.zip`, and `vapor service install --supervise` is gone: every install restarts a crashed daemon.
 - A cloud sign-in that expired or was revoked puts the profile on hold. `vapor auth login`, or Sign In in the app, resumes it where it stopped.
 - Sign In in the Mac app works again while an earlier sign-in waits for the browser, so a closed page costs one click. Each profile has its own button, the app waits 30 minutes for the browser as `vapor auth login` does, and it comes to the front when you accept. Open Vapor also brings a window that is open behind another app to the front.

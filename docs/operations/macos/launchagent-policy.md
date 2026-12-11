@@ -243,6 +243,13 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   hand edit of `vapor.json` changes no job; `vapor service status` and
   the `auto-launch` row of `vapor doctor` say when the key and the jobs
   disagree.
+- With the key off and the jobs still there, the supervisor starts
+  nothing: not after a crash, and not after the acknowledgement of a
+  pause. It counts no crash then, and `vapor service status` gives the
+  health `stopped-expected`. The first check with the key on again
+  counts the exit and does the start. A key that is missing or cannot
+  be read is not off. `vapor service acknowledge`, and a start that the
+  backoff holds, say on stderr that no start follows.
 - The login item of the app is an `SMAppService` item, and only the app
   can remove it. After `false` from a terminal, the app opens one more
   time at the next login, removes its login item, and starts no daemon.
