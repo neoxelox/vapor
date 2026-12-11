@@ -104,15 +104,18 @@ Exit gate:
       account. The create flow is the onboarding sequence re-entered
       from Settings (O-3); the others drive `vapor profiles enable`,
       `disable`, `rename`, and `remove`, and a running daemon takes
-      each but `remove` with no restart.
+      each with no restart.
 - [ ] M4-2 Settings UI for profile-scoped override knobs (sync roots,
       ignore rules, resource ceilings, idle-boost, and the per-profile
       `syncMode` selector: `two-way` / `pull-only` / `push-only`). Surface
       each profile's effective mode and its mirror-driven revert/delete
       counts.
-- [ ] M4-3 Safe profile disconnect/delete flows that leave other profiles
-      untouched (`vapor profiles remove --json`: it keeps the trash and
-      names its folder).
+- [ ] M4-3 The delete flow of a profile in the app: one alert that says
+      what goes and what stays, then `vapor profiles remove --yes --json`,
+      which runs with the daemon up and leaves the other profiles alone.
+      The app shows the trash folders that the answer names, and a
+      removal that is not over with what it waits for
+      (`core/cli/README.md`).
 - [ ] M4-4 UI flows for multi-provider fan-out (same local root → multiple
       providers/accounts). The runtime allows two profiles on one local
       folder and refuses local folders that lie one inside the other

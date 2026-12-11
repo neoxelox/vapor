@@ -89,7 +89,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S63",
             name: "profiles-command-sets-an-install-up",
-            proves: "vapor profiles add sets a fresh install up with one command and no restart, under the name it is given, and refuses when no terminal can ask and a folder is left out; it refuses a cloud folder inside the local folder, a local folder inside the one of another profile, and a pull-only profile on the folder of another profile; remove refuses while the daemon runs, then forgets the sync state and leaves the files on both sides",
+            proves: "vapor profiles add sets a fresh install up with one command and no restart, under the name it is given, and refuses when no terminal can ask and a folder is left out; it refuses a cloud folder inside the local folder, a local folder inside the one of another profile, and a pull-only profile on the folder of another profile; remove with no daemon forgets the sync state and leaves the files on both sides",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: profiles_command_sets_an_install_up,
@@ -702,17 +702,13 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
         "a refused profile must change nothing"
     );
 
-    // The daemon holds the profile's state: remove waits for a stop.
-    let refused = cli.run(&["profiles", "remove", "default", "--yes"])?;
-    ensure!(
-        !refused.success() && refused.stderr.contains("vapor service stop"),
-        "remove must refuse while the daemon runs: {}",
-        refused.combined()
-    );
+    // With no daemon the command deletes the state itself.
     ctx.stop_daemon(daemon)?;
     let removed = cli.json(&["profiles", "remove", "default", "--yes", "--json"])?;
     ensure!(
-        removed["removed"] == "default" && removed["localRoot"] == local.as_str(),
+        removed["removed"] == "default"
+            && removed["localRoot"] == local.as_str()
+            && removed["ending"] == false,
         "remove reports the profile and its folders: {removed}"
     );
     for root in [&home.local, &home.cloud] {

@@ -117,7 +117,7 @@ In flight and coming next:
 | `vapor profiles disable <id>` | `--json` | Stops syncing a profile and keeps its sync state, its sign-in, and the files. The other profiles go on. |
 | `vapor profiles rename <id> <name>` | `--json` | Sets the name that `vapor status` and the app show. The id stays. |
 | `vapor profiles set <id>` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, one flag for each limit (`--resource-limits-cpu-percent <percent>`, `--idle-boost-enabled <on\|off>`, and the rest under [Configuration](#configuration)), `--json` | Changes the folders, the cloud, the direction, or the limits of one profile. What you leave out stays. A running daemon starts that profile again within seconds for new folders, another cloud, or another direction, and applies new limits while the profile runs. No restart. |
-| `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay. Needs the daemon stopped. |
+| `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay, and the other profiles go on. No restart. |
 | `vapor ignored` | `--profile <id>`, `--json` | Lists what does not sync: each path that the ignore rules keep out, with its rule, and each folder on another disk inside a sync folder. |
 | `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you, with what each answer loses: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
 | `vapor decisions show <id>` | `--profile <id>`, `--json` | Shows one question with its options, what each option loses, and the evidence. |
@@ -166,7 +166,7 @@ The Applies column says when a change takes effect: **live** within a few second
 | `timelineLimit` | `1000` | live | How many entries `vapor timeline` keeps, at most `10000`. |
 | `language` | `"en"` | app | The app's language. |
 | `deviceId` | the host name plus four random characters | restart | This device's name in conflict copies, and what its trash folder on another disk is named after. Written once on the first run. |
-| `profiles` | none: one profile named `default` | live | Several sync pairs at once, each with its own state. A profile that is added, enabled, disabled, or renamed applies at once. Other folders, another provider, or another mode start that profile again within seconds; the others go on. See below. |
+| `profiles` | none: one profile named `default` | live | Several sync pairs at once, each with its own state. A profile that is added, enabled, disabled, renamed, or removed applies at once. Other folders, another provider, or another mode start that profile again within seconds; the others go on. See below. |
 | `resourceLimits.cpuPercent` | `15` | live | CPU ceiling, as a share of the whole device. |
 | `resourceLimits.memoryPercent` | `10` | live | Memory ceiling, as a share of physical memory. |
 | `resourceLimits.bandwidthPercent` | `25` | live | Network ceiling, as a share of what the link carries, which Vapor measures. |

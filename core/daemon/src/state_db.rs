@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use vapor_shared::{constants, logging::sanitize_diagnostic_text, runtime_paths};
 
 use crate::decision_loss::Loss;
@@ -404,8 +404,28 @@ impl DurableStateDb {
         let path = path.as_ref().to_path_buf();
         runtime_paths::ensure_private_file(&path)?;
 
-        let mut connection = Connection::open(&path)?;
+        let connection = Connection::open(&path)?;
         runtime_paths::ensure_private_file(&path)?;
+        Self::over(path, connection)
+    }
+
+    /// [`Self::open`] for a caller that asks about a profile: `None` when
+    /// it has no database. The file is never made, also when a removal of
+    /// the profile deletes it at the same moment.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, StateDbError> {
+        let path = path.as_ref().to_path_buf();
+        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+        let opened = Connection::open_with_flags(&path, flags)
+            .map_err(StateDbError::from)
+            .and_then(|connection| Self::over(path.clone(), connection));
+        match opened {
+            Ok(database) => Ok(Some(database)),
+            Err(_) if matches!(path.try_exists(), Ok(false)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn over(path: PathBuf, mut connection: Connection) -> Result<Self, StateDbError> {
         configure_connection(&mut connection)?;
         ensure_schema(&mut connection)?;
         let batch_guard = guard_the_batch(&mut connection)?;
@@ -8937,6 +8957,27 @@ mod tests {
                 .expect("under")
         );
         assert_eq!(database.sync_index_count().expect("count"), 5);
+    }
+
+    #[test]
+    fn an_open_of_an_existing_database_makes_none() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.sqlite");
+        let found = |path: &Path| DurableStateDb::open_existing(path).expect("an answer");
+        assert!(found(&path).is_none());
+        assert!(found(&temp.path().join("gone/vapor.sqlite")).is_none());
+        assert_eq!(std::fs::read_dir(temp.path()).expect("folder").count(), 0);
+
+        let mut made = DurableStateDb::open(&path).expect("made");
+        made.set_state("key", "value", SystemTime::UNIX_EPOCH)
+            .expect("stored");
+        let stored = found(&path).expect("there").state("key").expect("read");
+        assert_eq!(stored.map(|entry| entry.value).as_deref(), Some("value"));
+
+        // A file that is there and is no database is an error.
+        let damaged = temp.path().join("damaged.sqlite");
+        std::fs::write(&damaged, [b'x'; 8192]).expect("damage");
+        assert!(DurableStateDb::open_existing(&damaged).is_err());
     }
 
     #[test]

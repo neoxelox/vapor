@@ -279,7 +279,7 @@ pub fn scenarios() -> Vec<Scenario> {
 /// of the assumed link capacity the transfer takes several seconds.
 const LARGE_PAYLOAD_BYTES: usize = 6 * 1024 * 1024;
 
-fn large_payload(seed: u8) -> Vec<u8> {
+pub(super) fn large_payload(seed: u8) -> Vec<u8> {
     (0..LARGE_PAYLOAD_BYTES)
         .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
         .collect()
@@ -299,7 +299,7 @@ fn temp_file_present(directory: &Path) -> bool {
 }
 
 /// The bytes that the upload in flight has staged in `directory`.
-fn staged_bytes(directory: &Path) -> u64 {
+pub(super) fn staged_bytes(directory: &Path) -> u64 {
     fs::read_dir(directory)
         .into_iter()
         .flatten()

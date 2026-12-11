@@ -453,7 +453,7 @@ how to read a red run: the `vapor-validate` skill.
 - Runtime artifacts must live under a single vapor directory root (`vapor_dir`): config, logs, and durable state.
 - Configuration file path is `vapor_dir/vapor.json`.
 - Logs are written under `vapor_dir/logs/`.
-- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `lifecycle.json` for crash-loop state, `app.json` for the profile that the user selected last in the Mac app).
+- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `app.json` for the profile that the user selected last in the Mac app).
 - Runtime directory selection is code-defined and env-overridable only; it is not a user-configurable `vapor.json` field.
 - Runtime directory resolution order is:
   1. `VAPOR_DIR` environment variable (explicit override)

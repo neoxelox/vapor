@@ -467,6 +467,9 @@ pub struct VaporConfigLoadResult {
     /// The file exists and holds nothing. The next write repairs it, so
     /// it is not [`Self::unreadable`].
     pub empty: bool,
+    /// There is no file: a fresh install, or one whose file is gone at
+    /// this moment.
+    pub missing: bool,
 }
 
 impl VaporConfigLoadResult {
@@ -496,7 +499,10 @@ pub fn load_from(path: &Path) -> VaporConfigLoadResult {
     let contents = match crate::runtime_paths::read_config_text(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return VaporConfigLoadResult::default();
+            return VaporConfigLoadResult {
+                missing: true,
+                ..VaporConfigLoadResult::default()
+            };
         }
         Err(error) => {
             return VaporConfigLoadResult::unreadable(format!(
@@ -713,6 +719,7 @@ fn config_from_object(map: &serde_json::Map<String, serde_json::Value>) -> Vapor
         invalid_keys: invalid,
         unreadable: false,
         empty: false,
+        missing: false,
     }
 }
 

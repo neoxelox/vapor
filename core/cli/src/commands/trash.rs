@@ -22,7 +22,9 @@ use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::root_identity::{RootSide, stored_identity};
 use vapor_daemon::trash::{LocalTrash, RestoreRefusal, TrashEntry, mark_of, restore_refusal};
 use vapor_platform::fs_ops::FirstFailure;
-use vapor_providers::filesystem::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash};
+use vapor_providers::filesystem::{
+    CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, cloud_trash_root,
+};
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::trash as codes;
 use vapor_shared::paths::stored_name;
@@ -80,6 +82,7 @@ pub struct UnreadPlaceJson {
     pub profile_id: String,
     pub location: Location,
     /// The folder of the profile, or the trash folder of this device.
+    #[serde(serialize_with = "lossy")]
     pub path: PathBuf,
     pub code: UnreadCode,
     pub reason: String,
@@ -127,6 +130,128 @@ fn to_json(entry: TrashEntry) -> TrashEntryJson {
         discarded_at_ms: entry.discarded_at_ms,
         size_bytes: entry.size_bytes,
     }
+}
+
+/// A folder on disk that holds files of the trash of one profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TrashFolder {
+    pub location: Location,
+    #[serde(serialize_with = "lossy")]
+    pub path: PathBuf,
+}
+
+/// A path as JSON can hold it, whatever its bytes are.
+fn lossy<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+/// The trash of one profile: the folders that hold files, and the places
+/// that could not be read, where files can be too.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TrashOfProfile {
+    pub folders: Vec<TrashFolder>,
+    pub unread: Vec<UnreadPlaceJson>,
+}
+
+/// Looks for the trash of `profile` on this device and in its cloud
+/// folder on a disk, each on a thread of its own. A disk that does not
+/// answer within `limit` gives a place that could not be read.
+pub fn of_profile(
+    config_path: &Path,
+    config: &VaporConfig,
+    storage: &super::profiles::ProfileStorage,
+    profile: &super::profiles::ProfileRow,
+    limit: std::time::Duration,
+) -> TrashOfProfile {
+    let device_id = vapor_shared::device_id::persisted(config_path).unwrap_or_default();
+    let end = std::time::Instant::now() + limit;
+    let looks = [
+        (Location::Device, profile.local_root.as_deref(), {
+            let (config, storage, id) = (config.clone(), storage.clone(), profile.id.clone());
+            answer_of(move || {
+                let look = device_trashes(
+                    &config,
+                    &storage.trash,
+                    &device_id,
+                    &storage.state,
+                    Some(&id),
+                );
+                let full = look
+                    .trashes
+                    .iter()
+                    .filter(|trash| !trash.entries.is_empty());
+                TrashOfProfile {
+                    folders: full
+                        .map(|trash| TrashFolder {
+                            location: Location::Device,
+                            path: trash.trash.root().to_path_buf(),
+                        })
+                        .collect(),
+                    unread: look.unread,
+                }
+            })
+        }),
+        (Location::Cloud, profile.cloud_root.as_deref(), {
+            let (config, storage, id) = (config.clone(), storage.clone(), profile.id.clone());
+            answer_of(move || {
+                let look = cloud_trashes(&config, &storage.state, Some(&id));
+                let full = look
+                    .trashes
+                    .iter()
+                    .filter(|trash| !trash.trash.file_keys().is_empty());
+                TrashOfProfile {
+                    folders: full
+                        .map(|trash| TrashFolder {
+                            location: Location::Cloud,
+                            path: cloud_trash_root(&trash.cloud_root),
+                        })
+                        .collect(),
+                    unread: look.unread,
+                }
+            })
+        }),
+    ];
+    answers_until(end, &profile.id, looks)
+}
+
+/// The answers that come before `end`, with a place that could not be
+/// read for each look that gives none.
+fn answers_until<const LOOKS: usize>(
+    end: std::time::Instant,
+    profile_id: &str,
+    looks: [(Location, Option<&str>, TrashAnswer); LOOKS],
+) -> TrashOfProfile {
+    let mut found = TrashOfProfile::default();
+    for (location, folder, answer) in looks {
+        match answer.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+            Ok(look) => {
+                found.folders.extend(look.folders);
+                found.unread.extend(look.unread);
+            }
+            Err(_) => found.unread.push(UnreadPlaceJson {
+                profile_id: profile_id.to_string(),
+                location,
+                path: folder.map(PathBuf::from).unwrap_or_default(),
+                code: UnreadCode::Unreadable,
+                reason: "the disk does not answer".to_string(),
+            }),
+        }
+    }
+    found
+}
+
+type TrashAnswer = std::sync::mpsc::Receiver<TrashOfProfile>;
+
+/// What `look` gives, from a thread of its own. The channel closes with
+/// no answer when there is no such thread.
+fn answer_of(look: impl FnOnce() -> TrashOfProfile + Send + 'static) -> TrashAnswer {
+    let (found, answer) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("vapor-trash-look".to_string())
+        .spawn(move || {
+            let _ = found.send(look());
+        });
+    answer
 }
 
 /// The trash of the cloud folder of one profile whose cloud folder is
@@ -1230,6 +1355,96 @@ mod tests {
             std::fs::read(&replaced).expect("the new file"),
             b"another deletion"
         );
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_in_time_is_a_place_that_could_not_be_read() {
+        let (_silent, no_answer) = std::sync::mpsc::channel();
+        let there = TrashFolder {
+            location: Location::Cloud,
+            path: "/cloud/.vapor/cloud-trash".into(),
+        };
+        let look = TrashOfProfile {
+            folders: vec![there.clone()],
+            unread: Vec::new(),
+        };
+        let (answers, in_time) = std::sync::mpsc::channel();
+        answers.send(look).expect("sent");
+        let found = answers_until(
+            std::time::Instant::now(),
+            "work",
+            [
+                (Location::Device, Some("/local"), no_answer),
+                (Location::Cloud, Some("/cloud"), in_time),
+            ],
+        );
+        assert_eq!(found.folders, [there], "one disk does not hide the other");
+        assert_eq!(found.unread.len(), 1);
+        let place = &found.unread[0];
+        assert_eq!(
+            (
+                place.profile_id.as_str(),
+                place.location,
+                place.path.as_path()
+            ),
+            ("work", Location::Device, Path::new("/local"))
+        );
+    }
+
+    #[test]
+    fn the_trash_of_one_profile_names_its_folders_and_a_folder_that_is_away() {
+        let disks = DiskProfiles::new(&["disk", "other"]);
+        disks.discarded("disk", "2026-12-06/a.txt", b"a");
+        disks.discarded("other", "2026-12-06/b.txt", b"b");
+        let config_path = disks.temp.path().join("vapor.json");
+        let storage = super::super::profiles::ProfileStorage {
+            state: disks.state.clone(),
+            trash: disks.trash_root.clone(),
+        };
+        let profile = super::super::profiles::ProfileRow {
+            id: "disk".to_string(),
+            name: "disk".to_string(),
+            provider: vapor_shared::constants::provider::FILESYSTEM.to_string(),
+            local_root: Some(disks.local("disk").display().to_string()),
+            cloud_root: Some(disks.cloud("disk").display().to_string()),
+            sync_mode: "two-way".to_string(),
+            enabled: true,
+            resource_limits: None,
+            idle_boost: None,
+            problem: None,
+        };
+        let look = || {
+            let limit = std::time::Duration::from_secs(30);
+            of_profile(&config_path, &disks.config, &storage, &profile, limit)
+        };
+        let there = TrashFolder {
+            location: Location::Cloud,
+            path: cloud_trash_root(&disks.cloud("disk")),
+        };
+        let found = look();
+        assert_eq!((found.folders, found.unread), (vec![there], vec![]));
+
+        let away = disks.temp.path().join("unmounted");
+        std::fs::rename(disks.cloud("disk"), away).expect("away");
+        let found = look();
+        assert_eq!(found.folders, []);
+        assert_eq!(found.unread.len(), 1, "{found:?}");
+        assert_eq!(found.unread[0].code, UnreadCode::Away);
+        assert_eq!(found.unread[0].path, disks.cloud("disk"));
+    }
+
+    /// The profile is gone from `vapor.json` when this answer is
+    /// written, so no name of a folder may fail it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_name_is_not_text_has_a_row_in_the_answer() {
+        use std::os::unix::ffi::OsStringExt;
+        let folder = TrashFolder {
+            location: Location::Device,
+            path: std::ffi::OsString::from_vec(b"/disk\xff/trash".to_vec()).into(),
+        };
+        let row = serde_json::to_value(&folder).expect("json");
+        assert_eq!(row["path"], "/disk\u{fffd}/trash");
     }
 
     /// A file whose name no list can show is in no question and in no

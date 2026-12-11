@@ -359,92 +359,15 @@ pub fn is_valid_profile_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// Deletes what Vapor keeps about a profile: its sync state and its
-/// credentials. The user's folders and the profile's trash are never
-/// touched. The daemon must not be running: it holds the state open.
-///
-/// A named profile owns the directory `state/profiles/<id>/`. The
-/// `default` profile's database sits in `state/` itself, next to files
-/// that belong to no profile, so only the database and the files
-/// derived from its name go.
-pub fn forget_profile(
-    state_directory: &std::path::Path,
-    profile_id: &str,
-    secret_store: Option<&dyn vapor_platform::SecretStore>,
-) -> std::io::Result<()> {
-    if !is_valid_profile_id(profile_id) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("'{profile_id}' is not a profile id"),
-        ));
-    }
-
-    let database =
-        vapor_shared::runtime_paths::profile_database_path_in(state_directory, profile_id);
-    if profile_id == constants::profile::DEFAULT_PROFILE_ID {
-        remove_database_files(&database)?;
-    } else if let Some(profile_directory) = database.parent() {
-        match std::fs::remove_dir_all(profile_directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    let prefix = format!("auth.{profile_id}.");
-    if let Some(secret_store) = secret_store
-        && let Ok(names) = secret_store.list()
-    {
-        for name in names {
-            if name.starts_with(&prefix)
-                && let Err(error) = secret_store.delete(&name)
-            {
-                logging::warning(
-                    "Could not delete a profile's secret",
-                    &[("name", name.clone()), ("error", error.to_string())],
-                );
-            }
-        }
-    }
-    logging::info(
-        "Deleted a profile's sync state and credentials",
-        &[("profile_id", profile_id.to_string())],
-    );
-    Ok(())
-}
-
-/// Removes a database and every file named after it: the write-ahead
-/// log, the shared-memory file, and the copies set aside after a
-/// corruption or a schema change.
-fn remove_database_files(database: &std::path::Path) -> std::io::Result<()> {
-    let (Some(directory), Some(name)) = (
-        database.parent(),
-        database.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return Ok(());
-    };
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let is_database_file = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|file| file.starts_with(name));
-        if is_database_file && entry.file_type()?.is_file() {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
+/// What the name of every secret of the profile starts with.
+pub(crate) fn secrets_prefix(profile_id: &str) -> String {
+    format!("auth.{profile_id}.")
 }
 
 /// The secret-store namespace for a profile's provider credentials
 ///: `auth.{profile_id}.{provider}.{item}`.
 pub fn secret_key(profile_id: &str, provider: &str, item: &str) -> String {
-    format!("auth.{profile_id}.{provider}.{item}")
+    format!("{}{provider}.{item}", secrets_prefix(profile_id))
 }
 
 /// The profile id, the provider, and the item that a name of
@@ -813,57 +736,6 @@ mod tests {
         assert_eq!(set.profiles.len(), 1);
         assert_eq!(set.profiles[0].invalid, None);
         assert!(set.problems.is_empty());
-    }
-
-    #[test]
-    fn forgetting_a_profile_takes_its_state_and_secrets_and_leaves_the_others() {
-        use vapor_platform::SecretStore;
-        let temp = tempfile::TempDir::new().expect("temp");
-        let state = temp.path();
-        let store = vapor_platform::InMemorySecretStore::new();
-        for profile in ["work", "home", "default"] {
-            store
-                .set(&secret_key(profile, "gdrive", "token"), "secret")
-                .expect("seed");
-            let database = vapor_shared::runtime_paths::profile_database_path_in(state, profile);
-            std::fs::create_dir_all(database.parent().expect("parent")).expect("dir");
-            for suffix in ["", "-wal", ".corrupt-1000"] {
-                let mut name = database.clone().into_os_string();
-                name.push(suffix);
-                std::fs::write(name, b"x").expect("seed");
-            }
-        }
-        std::fs::write(state.join("lifecycle.json"), b"{}").expect("seed");
-        let has_state = |profile: &str| {
-            vapor_shared::runtime_paths::profile_database_path_in(state, profile).exists()
-        };
-        let signed_in = |profile: &str| store.get(&secret_key(profile, "gdrive", "token")).is_ok();
-
-        forget_profile(state, "work", Some(&store)).expect("forget");
-        assert!(!has_state("work") && !signed_in("work"));
-        assert!(!state.join("profiles").join("work").exists());
-        assert!(has_state("home") && signed_in("home"));
-        assert!(has_state("default") && signed_in("default"));
-
-        // The default profile's database sits next to files that belong
-        // to no profile: only what is named after the database goes.
-        forget_profile(state, "default", Some(&store)).expect("forget");
-        assert!(!has_state("default") && !signed_in("default"));
-        let mut left: Vec<String> = std::fs::read_dir(state)
-            .expect("read")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        left.sort();
-        assert_eq!(left, vec!["lifecycle.json", "profiles"]);
-        assert!(has_state("home") && signed_in("home"));
-
-        assert!(forget_profile(state, "Not Valid!", Some(&store)).is_err());
     }
 
     #[test]

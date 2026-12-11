@@ -104,8 +104,10 @@ pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(cannot_read(&error)),
     }
-    DurableStateDb::open(database)
-        .and_then(|state_db| recorded_identity(&state_db, side))
+    DurableStateDb::open_existing(database)
+        .and_then(|state_db| {
+            state_db.map_or(Ok(None), |state_db| recorded_identity(&state_db, side))
+        })
         .map_err(|error| cannot_read(&error))
 }
 

@@ -35,6 +35,7 @@ mod feed;
 mod trash_room;
 
 pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, purge_trash_of_stored};
+pub use deletions::end_comparisons_of_removed;
 pub use feed::ManualFeedHandle;
 
 use std::fs;
@@ -2434,7 +2435,8 @@ impl Provider for FilesystemProvider {
         self.feed
             .watch_root(&root, self.feed_mode == FeedMode::Native)?;
         self.settle_deletion_checks(&root);
-        self.sweep_comparing(&root);
+        // It logs what stays there, and the poll goes on.
+        let _ = self.sweep_comparing(&root);
         let edge = self.volume_edge(&root);
         self.feed
             .poll_within(&root, &self.tags, &edge, cursor, max_changes)

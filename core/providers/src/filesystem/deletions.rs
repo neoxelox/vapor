@@ -306,24 +306,26 @@ impl FilesystemProvider {
     /// it. It comes back with no op-id, as a file that is new in the
     /// cloud. The first changes poll of the provider calls it, on a
     /// worker, while the provider holds the root it took; the folders of
-    /// other installs and other profiles are never read.
-    pub(super) fn sweep_comparing(&self, root: &Path) {
+    /// other installs and other profiles are never read. The error is of
+    /// the last entry that could not go back, which waits there.
+    pub(super) fn sweep_comparing(&self, root: &Path) -> io::Result<()> {
         if !self.holds_the_root_it_took(root) || !self.comparing.sweep_is_due() {
-            return;
+            return Ok(());
         }
         let entries = match self.comparing.entries_of_earlier_runs(root) {
             Ok(entries) => entries,
             Err(error) => {
                 crate::logging::warning(
-                    "Could not read the comparing area of the cloud trash; what a stop left there waits for the next start",
+                    "Could not read the comparing area of the cloud trash; what a stop left there waits for the next start of the profile",
                     &[
                         ("folder", self.comparing.folder(root).display().to_string()),
                         ("error", error.to_string()),
                     ],
                 );
-                return;
+                return Err(error);
             }
         };
+        let mut swept = Ok(());
         let day = cloud_trash_day(SystemTime::now());
         for entry in entries {
             if self.an_open_record_names(root, &entry) {
@@ -342,14 +344,16 @@ impl FilesystemProvider {
             }
             if let Err(error) = result {
                 crate::logging::warning(
-                    "Could not put back a cloud object that a stopped deletion left in the comparing area of the cloud trash; the next start tries again",
+                    "Could not put back a cloud object that a stopped deletion left in the comparing area of the cloud trash; the next start of the profile tries again",
                     &[
                         ("entry", entry.display().to_string()),
                         ("error", error.to_string()),
                     ],
                 );
+                swept = Err(error);
             }
         }
+        swept
     }
 
     /// Whether an open record of a deletion in `root` has its object in
@@ -530,6 +534,41 @@ impl FilesystemProvider {
         self.comparing.remove_empty_folders(root, &in_the_trash);
         Ok(())
     }
+}
+
+/// Puts back what a deletion of the profile `profile_id`, which is
+/// gone for good, took out of the cloud folder `cloud_root` to compare,
+/// as [`FilesystemProvider::sweep_comparing`] does at a start: no run of
+/// the profile comes after this one. It acts only in the folder whose
+/// marker holds `adopted_identity`, and not while a provider of the
+/// profile still lives in this process. The error says why something
+/// that waits there stays there.
+pub fn end_comparisons_of_removed(
+    profile_id: &str,
+    cloud_root: &str,
+    adopted_identity: &str,
+) -> Result<(), ProviderError> {
+    put_back_what_was_taken(
+        &FilesystemProvider::for_profile(profile_id),
+        cloud_root,
+        adopted_identity,
+    )
+}
+
+fn put_back_what_was_taken(
+    provider: &FilesystemProvider,
+    cloud_root: &str,
+    adopted_identity: &str,
+) -> Result<(), ProviderError> {
+    let found = crate::Provider::take_cloud_root(provider, cloud_root, Some(adopted_identity))?;
+    if found.as_deref() != Some(adopted_identity) {
+        return Err(ProviderError::cloud_root_unavailable(format!(
+            "the folder at {cloud_root} is not the cloud folder that the profile synced"
+        )));
+    }
+    provider
+        .sweep_comparing(&provider.canonical_root()?)
+        .map_err(|error| ProviderError::permanent(error.to_string()))
 }
 
 /// The one line for a record that did not note where its object went:
@@ -1585,6 +1624,38 @@ mod tests {
 
         let later = run_of(&cloud, "device-a", true);
         poll(&later);
+        assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
+        assert!(in_the_comparing_area(&cloud).is_empty());
+    }
+
+    /// A removed profile has no next run. Its removal puts the object
+    /// back, in the cloud folder that the profile adopted and in no
+    /// other one.
+    #[test]
+    fn the_removal_of_a_profile_puts_back_what_a_stopped_deletion_took_out() {
+        let cloud = cloud(true);
+        write(&cloud, "a.txt", b"a", 1_000);
+        let ending = run_of(&cloud, "device-a", true);
+        take_out_by(&ending, &cloud, "a.txt", &seen(&cloud, "a.txt"), false);
+        drop(ending);
+        let provider = || provider_on(&cloud.root).of_install("device-a", true, "default");
+        let remove = |identity: &str| {
+            put_back_what_was_taken(&provider(), &cloud.root.to_string_lossy(), identity)
+        };
+
+        remove("another-folder").expect_err("not the folder of the profile");
+        assert_eq!(in_the_comparing_area(&cloud), vec![b"a".to_vec()]);
+
+        // Its folder there cannot be read: the caller hears of it.
+        let folder = provider().comparing.folder(&cloud.root);
+        let aside = cloud.root.join(".vapor").join("aside");
+        fs::rename(&folder, &aside).expect("aside");
+        fs::write(&folder, b"no folder").expect("a file in its place");
+        remove(&cloud.identity).expect_err("the entry stays there");
+        fs::remove_file(&folder).expect("the file");
+        fs::rename(&aside, &folder).expect("back");
+
+        remove(&cloud.identity).expect("put back");
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
         assert!(in_the_comparing_area(&cloud).is_empty());
     }

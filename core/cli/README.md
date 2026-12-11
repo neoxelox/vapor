@@ -46,7 +46,8 @@ stored. A sign-in in the browser writes the address to open and how
 long it waits on stderr, also with `--json`. `auth status --json` has
 the sign-ins of the profiles in `profiles` (`profileId`, `provider`,
 `state`) and the ones that wait for their profile in `pending`
-(`profileId`, `provider`). On a host with no secret store it has the
+(`profileId`, `provider`). The sign-in of a profile whose removal is
+not over is in neither: the removal deletes it. On a host with no secret store it has the
 reason in `problem`, and no sign-in can be made. A refusal of the two
 is `{"code", "message"}` with `--json`:
 
@@ -58,7 +59,8 @@ is `{"code", "message"}` with `--json`:
 | `store-failed` | The secret store refused the read or the write. |
 | `sign-in-denied` | The user said no in the browser. |
 | `sign-in-timed-out` | No answer came from the browser in 30 minutes. |
-| `sign-in-failed` | Any other cause; the `message` has it. |
+| `removal-open` | `auth login`: a profile with this id was removed, and the removal is not over. |
+| `sign-in-failed` | Any other cause; the `message` has it. The removal of the profile while the sign-in ran is one. |
 | `configuration-unreadable` | `vapor.json` cannot be read; the `message` has the reason. |
 
 `init --json` gives `initialized`, the `steps` (`step`, `state`, and a
@@ -118,6 +120,28 @@ on macOS cannot say which one it means. Two such items in the trash of
 a cloud folder cannot be restored by their ids: move the file out of
 `.vapor/cloud-trash` by hand.
 
+`profiles remove <id> --yes --json` gives `removed`, `localRoot`,
+`cloudRoot`, `ending`, `waitsFor`, `trash`, and `unreadTrash`. The exit
+code is 0 once the profile is out of `vapor.json`, for good. `ending` is
+true while its sync state or its sign-in is still there, and `waitsFor`
+then has a `message` and a `code`: `work` (the daemon has not ended the
+last work of the profile), `state` (its state files cannot be deleted),
+or `sign-in` (the secret store does not delete its sign-in). `trash` has
+the `location` (`device` or `cloud`) and the `path` of each folder that
+still holds files of its trash, and `unreadTrash` has a row for each
+place that could not be read, with the fields of `unread` in `trash
+list`. `profiles list --json` has every removal that is not over in
+`removals`, with its `id` and `waitsFor`.
+A refusal is `{"code", "message"}` with `--json`:
+
+| `code` | Meaning |
+|---|---|
+| `removal-unconfirmed` | `profiles remove`: no `--yes`, and no terminal to ask on. |
+| `profile-unknown` | `profiles remove`: no profile has this id, and Vapor keeps nothing about one. |
+| `configuration-unreadable` | `profiles remove`, `profiles add`: `vapor.json` cannot be read, so nobody knows which profiles it names. An empty file stops `remove` too; `add` repairs it. |
+| `removal-not-written` | `profiles remove`: the removal could not be written, or `vapor.json` changed while the question was open. The profile stays. |
+| `removal-open` | `profiles add`, `init`, and `auth login` (above): a profile with this id was removed, and the removal is not over. |
+
 Every command that reports state takes `--json`: keys are camelCase and
 values kebab-case, the same shape the daemon's IPC status uses. The
 shapes are locked by assertion tests in each command module. `vapor
@@ -131,7 +155,7 @@ code first and the output second.
 | Code | Meaning | Output |
 |---|---|---|
 | `0` | The command did what it was asked. "Nothing to do" counts: an empty list, a profile that is enabled already. | The result on stdout. |
-| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, `trash empty`, or `auth login`, and a command that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr, where a sign-in in the browser still has its address. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
+| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, `trash empty`, `auth login`, or `profiles remove`, an id that `profiles add` or `init` cannot use yet, and a command that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr, where a sign-in in the browser still has its address. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
 | `2` | The command line is wrong: an unknown command, an unknown option, a missing value. | The usage message on stderr. |
 
 A command that needs the daemon exits with `1` within seconds when no

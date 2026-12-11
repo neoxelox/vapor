@@ -9,25 +9,31 @@
 //! it knows, roots that do not overlap.
 //!
 //! Every write goes through the configuration lock. A running daemon
-//! takes a profile that was added, enabled, disabled, renamed, or set
-//! within a few seconds, with no restart. `remove` deletes the sync
-//! state of a profile, so the daemon has to be stopped for it.
+//! takes a profile that was added, enabled, disabled, renamed, set, or
+//! removed within a few seconds, with no restart. `remove` also deletes
+//! the sync state and the sign-in of the profile. The daemon does that
+//! when it runs, and the command when it does not
+//! ([`vapor_daemon::profile_removal`]).
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use vapor_daemon::profile_removal::{self, OpenSecrets, RemovalOrder, WaitsFor};
 use vapor_daemon::profiles::{
     ProfileSet, ResolvedProfile, is_valid_profile_id, profile_id_problem, resolve_entry,
 };
 use vapor_daemon::resource_budget::LimitsInEffect;
+use vapor_daemon::singleton::{SingletonLock, SingletonLockError};
 use vapor_shared::config::{IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig};
 use vapor_shared::{SyncMode, constants};
 
 use super::mirror::Mirror;
+use super::refusal::Refusal;
+use super::trash::{Location, TrashFolder, TrashOfProfile, UnreadPlaceJson};
 
 #[derive(Debug)]
 pub enum ProfilesError {
@@ -40,10 +46,29 @@ pub enum ProfilesError {
         requested: String,
         known: Vec<String>,
     },
-    /// The daemon holds the profile's state; it has to stop first.
-    DaemonRunning,
+    /// A profile with this id was removed, and the removal is not over.
+    RemovalOpen(String),
+    /// The removal could not be written. The profile is whole.
+    RemovalNotWritten(String),
     /// The user answered no to a confirmation.
     Declined,
+}
+
+impl ProfilesError {
+    /// The refusal as `--json` prints it, for an error that has a code.
+    pub fn refusal(&self) -> Option<Refusal> {
+        let code = match self {
+            Self::UnreadableConfig(_) => constants::config::REFUSAL_UNREADABLE,
+            Self::UnknownProfile { .. } => constants::profile::REFUSED_UNKNOWN,
+            Self::RemovalOpen(_) => constants::profile::REFUSED_REMOVAL_OPEN,
+            Self::RemovalNotWritten(_) => constants::profile::REFUSED_NOT_WRITTEN,
+            Self::Io(_) | Self::Invalid(_) | Self::Declined => return None,
+        };
+        Some(Refusal {
+            code,
+            message: self.to_string(),
+        })
+    }
 }
 
 impl From<io::Error> for ProfilesError {
@@ -69,11 +94,12 @@ impl std::fmt::Display for ProfilesError {
                 "no profile '{requested}' (profiles: {})",
                 known.join(", ")
             ),
-            Self::DaemonRunning => write!(
-                f,
-                "the daemon is running and holds the profile's sync state; stop it first \
-                 (vapor service stop), remove the profile, then start it again"
-            ),
+            Self::RemovalOpen(profile) => {
+                f.write_str(&profile_removal::removal_open_message(profile))
+            }
+            Self::RemovalNotWritten(reason) => {
+                write!(f, "{reason}. Nothing was removed; run the command again")
+            }
             Self::Declined => write!(f, "nothing was changed"),
         }
     }
@@ -131,10 +157,22 @@ pub struct ProfilesListReport {
     pub profiles: Vec<ProfileRow>,
     /// What stops `vapor.json` from giving the profiles it means to.
     pub problems: Vec<String>,
+    /// The removals that are not over. Their profiles left `vapor.json`:
+    /// a profile of the list above with such an id is another one, which
+    /// waits for the end of the removal.
+    pub removals: Vec<OpenRemoval>,
     /// The limits that the daemon applies, merged from the global
     /// groups and those of the enabled profiles, as the daemon merges
     /// them, each with the profile it comes from.
     pub in_effect: LimitsInEffect,
+}
+
+/// A profile that was removed, and of which something is still here.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenRemoval {
+    pub id: String,
+    pub waits_for: WaitsFor,
 }
 
 /// Where a limit in effect comes from, in words.
@@ -207,6 +245,12 @@ impl ProfilesListReport {
         }
         for problem in &self.problems {
             out.push_str(&format!("problem: {problem}\n"));
+        }
+        for removal in &self.removals {
+            out.push_str(&format!(
+                "{}  was removed, and the removal is not over: {}\n",
+                removal.id, removal.waits_for.message
+            ));
         }
         // With no limit of a profile in the merge, the lines would only
         // repeat the global values.
@@ -312,8 +356,9 @@ fn set_fields<T: Serialize>(group: &T) -> Option<Map<String, Value>> {
 }
 
 /// `vapor profiles list`.
-pub fn list(config_path: &Path) -> ProfilesListReport {
+pub fn list(config_path: &Path, storage: &ProfileStorage) -> ProfilesListReport {
     let load = vapor_shared::config::load_from(config_path);
+    let removals = profile_removal::open_removals(&storage.state, &load);
     let ProfileSet {
         profiles,
         mut problems,
@@ -329,6 +374,13 @@ pub fn list(config_path: &Path) -> ProfilesListReport {
             .map(|profile| row(profile, &load.config))
             .collect(),
         problems,
+        removals: removals
+            .into_iter()
+            .map(|order| OpenRemoval {
+                id: order.profile_id,
+                waits_for: order.waits_for.unwrap_or_else(WaitsFor::work),
+            })
+            .collect(),
         in_effect: LimitsInEffect::of(&load.config),
     }
 }
@@ -452,7 +504,8 @@ impl Prompter for TerminalPrompter {
 
 /// The ids of the profiles that `vapor.json` names now.
 pub fn profile_ids(config_path: &Path) -> Vec<String> {
-    list(config_path)
+    let load = vapor_shared::config::load_from(config_path);
+    vapor_daemon::profiles::resolve_profile_set(&load)
         .profiles
         .into_iter()
         .map(|profile| profile.id)
@@ -760,9 +813,14 @@ pub struct Preview {
 /// Plans a request and writes nothing. It refuses what [`add`] refuses,
 /// so a setup that asks more questions after the folders learns of a
 /// bad folder before it asks them.
-pub fn preview(config_path: &Path, request: &AddRequest) -> Result<Preview, ProfilesError> {
+pub fn preview(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    request: &AddRequest,
+) -> Result<Preview, ProfilesError> {
     use vapor_shared::runtime_paths::with_config_lock;
-    let planned = with_config_lock(config_path, || plan_on_disk(config_path, request))?.planned;
+    let planned =
+        with_config_lock(config_path, || plan_on_disk(config_path, storage, request))?.planned;
     Ok(Preview {
         id: planned.id,
         provider: planned.provider,
@@ -782,7 +840,11 @@ struct PlanOnDisk {
 
 /// Plans the request against the file on disk. The caller holds the
 /// configuration lock.
-fn plan_on_disk(config_path: &Path, request: &AddRequest) -> Result<PlanOnDisk, ProfilesError> {
+fn plan_on_disk(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    request: &AddRequest,
+) -> Result<PlanOnDisk, ProfilesError> {
     let document = read_document(config_path)?;
     let load = vapor_shared::config::load_from(config_path);
     // A file the daemon refuses stays refused with one more profile in
@@ -793,6 +855,11 @@ fn plan_on_disk(config_path: &Path, request: &AddRequest) -> Result<PlanOnDisk, 
     }
     let existing = vapor_daemon::profiles::resolve_profiles(&load.config);
     let planned = plan(&existing, request)?;
+    // The removal would delete the state and the sign-in of the profile
+    // that takes the id.
+    if profile_removal::is_open(&storage.state, &load, &planned.id) {
+        return Err(ProfilesError::RemovalOpen(planned.id));
+    }
     Ok(PlanOnDisk {
         planned,
         document,
@@ -920,7 +987,8 @@ pub fn add(
     // same file, and each would wait for the answer.
     let mut confirmed = None;
     if let Some(prompter) = prompter {
-        let planned = with_config_lock(config_path, || plan_on_disk(config_path, request))?.planned;
+        let planned =
+            with_config_lock(config_path, || plan_on_disk(config_path, storage, request))?.planned;
         if let Some(mirror) = planned.mirror() {
             if !prompter.confirm(&mirror.question())? {
                 return Err(ProfilesError::Declined);
@@ -934,7 +1002,7 @@ pub fn add(
             mut document,
             config,
             ..
-        } = plan_on_disk(config_path, request)?;
+        } = plan_on_disk(config_path, storage, request)?;
         if confirmed.as_ref().is_some_and(|asked| *asked != planned) {
             // The answer was about another mirror than the file gives now.
             return Err(ProfilesError::Invalid(
@@ -1589,6 +1657,8 @@ fn checked_settings(settings: &Settings) -> Result<CheckedSettings, ProfilesErro
     Ok(checked)
 }
 
+/// What `vapor profiles remove` did. The profile is out of `vapor.json`,
+/// for good, whether or not the removal is over.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoveOutcome {
@@ -1596,27 +1666,63 @@ pub struct RemoveOutcome {
     /// The folders stay where they are; this names them.
     pub local_root: Option<String>,
     pub cloud_root: Option<String>,
-    /// Where the files Vapor removed for this profile still are, when
-    /// its trash holds any. The daemon deletes each one when its
-    /// retention time ends, as it does for a profile that runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trash: Option<String>,
+    /// Whether the sync state or the sign-in is still here. The daemon
+    /// ends the removal, and so does the same command later.
+    pub ending: bool,
+    /// What the end of the removal waits for.
+    pub waits_for: Option<WaitsFor>,
+    /// The folders where files that Vapor removed for this profile
+    /// still are. The removal takes none of them.
+    pub trash: Vec<TrashFolder>,
+    /// The places of its trash that could not be read, where such files
+    /// can be too.
+    pub unread_trash: Vec<UnreadPlaceJson>,
 }
 
 impl RemoveOutcome {
-    pub fn render_text(&self) -> String {
-        let mut out = format!(
-            "Removed profile {}. Vapor forgot its sync state and its sign-in. \
-             The files stay: {} and {}.\n",
-            self.removed,
+    /// `trash_at_home` is the trash of the runtime directory: the one
+    /// that the daemon purges for every profile id.
+    pub fn render_text(&self, trash_at_home: &Path) -> String {
+        let id = &self.removed;
+        let mut out = match &self.waits_for {
+            None => format!("Removed profile {id}. Vapor forgot its sync state and its sign-in.\n"),
+            Some(waits_for) if waits_for.code == constants::profile::REMOVAL_WAITS_FOR_WORK => {
+                format!(
+                    "Removed profile {id} from vapor.json. Its last work is not over; the daemon \
+                     then deletes its sync state and its sign-in.\n"
+                )
+            }
+            Some(waits_for) => format!(
+                "Removed profile {id} from vapor.json, but something of it is still here: {}. \
+                 Vapor tries again at the next start of the daemon, and when you run \
+                 `vapor profiles remove {id}` again.\n",
+                waits_for.message
+            ),
+        };
+        out.push_str(&format!(
+            "The files stay: {} and {}.\n",
             self.local_root.as_deref().unwrap_or("(no local folder)"),
             self.cloud_root.as_deref().unwrap_or("(no cloud folder)"),
-        );
-        if let Some(trash) = &self.trash {
+        ));
+        for folder in &self.trash {
             out.push_str(&format!(
-                "Files that Vapor removed for this profile are still in {trash}. \
-                 Vapor deletes each one when its trash retention time ends; \
-                 copy out what you still need.\n"
+                "Files that Vapor removed for this profile are still in {}. {}\n",
+                folder.path.display(),
+                if folder.location == Location::Device && folder.path.starts_with(trash_at_home) {
+                    "While the trash is on, Vapor deletes each one when its retention time ends; \
+                     copy out what you still need."
+                } else {
+                    "They stay there until you delete them. While another profile uses that disk, \
+                     Vapor can delete each one when its retention time ends."
+                }
+            ));
+        }
+        for place in &self.unread_trash {
+            out.push_str(&format!(
+                "The trash of this profile at {} could not be read ({}). Files that Vapor removed \
+                 can still be there.\n",
+                place.path.display(),
+                place.reason
             ));
         }
         out
@@ -1647,9 +1753,6 @@ const LEFT_THE_CONFIGURATION: &str = "not in vapor.json; only its sync state is 
 /// The profile `profile_id` when `vapor.json` no longer names it and
 /// its state is still on disk: what a hand edit of the file leaves.
 fn leftover_profile(storage: &ProfileStorage, profile_id: &str) -> Option<ProfileRow> {
-    if !is_valid_profile_id(profile_id) {
-        return None;
-    }
     let database =
         vapor_shared::runtime_paths::profile_database_path_in(&storage.state, profile_id);
     let state_is_there = if profile_id == constants::profile::DEFAULT_PROFILE_ID {
@@ -1657,7 +1760,12 @@ fn leftover_profile(storage: &ProfileStorage, profile_id: &str) -> Option<Profil
     } else {
         database.parent().is_some_and(Path::exists)
     };
-    state_is_there.then(|| ProfileRow {
+    state_is_there.then(|| left_the_configuration(profile_id))
+}
+
+/// The row of a profile that `vapor.json` no longer names.
+fn left_the_configuration(profile_id: &str) -> ProfileRow {
+    ProfileRow {
         id: profile_id.to_string(),
         name: profile_id.to_string(),
         provider: String::new(),
@@ -1668,107 +1776,284 @@ fn leftover_profile(storage: &ProfileStorage, profile_id: &str) -> Option<Profil
         resource_limits: None,
         idle_boost: None,
         problem: Some(LEFT_THE_CONFIGURATION.to_string()),
-    })
+    }
 }
 
-/// `vapor profiles remove`: takes the profile out of `vapor.json` and
-/// deletes its sync state and its credentials. The user's folders are
-/// never touched. The daemon has to be stopped: it holds the state.
+/// The profile `profile_id` as a removal finds it, in this order: in
+/// `vapor.json`, in the order of a removal that is not over, and in the
+/// state that a hand edit of the file left.
+fn removable_profile(
+    config: &VaporConfig,
+    storage: &ProfileStorage,
+    profile_id: &str,
+) -> Option<ProfileRow> {
+    if !is_valid_profile_id(profile_id) {
+        return None;
+    }
+    vapor_daemon::profiles::resolve_profiles(config)
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .map(|profile| row(profile, config))
+        // An entry whose id no profile can have is in the file too.
+        .or_else(|| {
+            written_entry(config, profile_id)
+                .map(|entry| row(&resolve_entry(config, entry), config))
+        })
+        .or_else(|| {
+            let order = profile_removal::read_order(&storage.state, profile_id)?;
+            Some(ProfileRow {
+                provider: order.provider.unwrap_or_default(),
+                cloud_root: order.cloud_root,
+                ..left_the_configuration(profile_id)
+            })
+        })
+        .or_else(|| leftover_profile(storage, profile_id))
+}
+
+/// What a removal needs from the host. A test gives its own.
+pub struct RemovalHost<'a> {
+    /// Asks the person whether the profile goes.
+    pub confirm: &'a mut dyn FnMut(&ProfileRow) -> io::Result<bool>,
+    /// Takes the lock that a daemon holds for its whole life, so that
+    /// none starts during the removal.
+    pub keep_the_daemon_out: &'a dyn Fn() -> Result<SingletonLock, SingletonLockError>,
+    pub open_secrets: Arc<OpenSecrets>,
+    pub now: &'a dyn Fn() -> Instant,
+    pub wait: &'a mut dyn FnMut(Duration),
+}
+
+/// `vapor profiles remove`: takes the profile out of `vapor.json`, and
+/// has its sync state and its sign-in deleted: by the daemon when one
+/// runs, and else here. No file of the user is touched and no trash.
 ///
 /// A profile that `vapor.json` no longer names, with its state still on
-/// disk, is removed the same way: there is nothing to take out of the
-/// file, and the state and the credentials go.
-///
-/// `open_secrets` is called only when the profile can own a credential:
-/// its provider has an account, or the provider is not known any more.
+/// disk or its removal not over, is removed the same way: there is
+/// nothing to take out of the file.
 pub fn remove(
     config_path: &Path,
     storage: &ProfileStorage,
     profile_id: &str,
-    daemon_running: bool,
-    open_secrets: &dyn Fn() -> Arc<dyn vapor_platform::SecretStore>,
-    confirm: &mut dyn FnMut(&ProfileRow) -> io::Result<bool>,
+    host: RemovalHost<'_>,
 ) -> Result<RemoveOutcome, ProfilesError> {
-    use constants::config as keys;
-    // With a file that cannot name profiles, "the profile is not in
-    // vapor.json" is not known, and its state must not go as a leftover.
-    let load = vapor_shared::config::load_from(config_path);
-    let problems = vapor_daemon::profiles::unusable_configuration(&load);
-    if !problems.is_empty() {
-        return Err(ProfilesError::UnreadableConfig(problems.join("; ")));
-    }
-    let report = list(config_path);
-    let configured = report
-        .profiles
-        .iter()
-        .find(|profile| profile.id == profile_id)
-        .cloned()
-        // An entry whose id no profile can have is in the file too.
-        .or_else(|| {
-            written_entry(&load.config, profile_id)
-                .filter(|_| is_valid_profile_id(profile_id))
-                .map(|entry| row(&resolve_entry(&load.config, entry), &load.config))
-        });
-    let in_configuration = configured.is_some();
-    let Some(profile) = configured.or_else(|| leftover_profile(storage, profile_id)) else {
-        return Err(ProfilesError::UnknownProfile {
-            requested: profile_id.to_string(),
-            known: report.profiles.iter().map(|p| p.id.clone()).collect(),
-        });
-    };
-    if daemon_running {
-        return Err(ProfilesError::DaemonRunning);
-    }
-    if !confirm(&profile)? {
+    let (config, profile) = find_removable(config_path, storage, profile_id)?;
+    if !(host.confirm)(&profile)? {
         return Err(ProfilesError::Declined);
     }
-    if in_configuration {
-        vapor_shared::runtime_paths::with_config_lock(config_path, || {
-            let mut document = read_document(config_path)?;
-            let list_entries = match document.get(keys::KEY_PROFILES) {
-                Some(Value::Array(list)) => list.clone(),
-                _ => Vec::new(),
-            };
-            if list_entries.is_empty() {
-                // The implicit profile: its two roots are what make it one.
-                document.remove(keys::KEY_LOCAL_ROOT);
-                document.remove(keys::KEY_CLOUD_ROOT);
-                document.remove(keys::KEY_SYNC_MODE);
-            } else {
-                let kept: Vec<Value> = list_entries
-                    .into_iter()
-                    .filter(|entry| {
-                        entry[constants::profile::KEY_ID].as_str().map(str::trim)
-                            != Some(profile_id)
-                    })
-                    .collect();
-                if kept.is_empty() {
-                    document.remove(keys::KEY_PROFILES);
-                } else {
-                    document.insert(keys::KEY_PROFILES.to_string(), Value::Array(kept));
-                }
-            }
-            vapor_shared::runtime_paths::write_config_document(
-                config_path,
-                &Value::Object(document),
-            )
-            .map_err(ProfilesError::Io)
-        })?;
-    }
-    let may_hold_a_credential = !in_configuration
-        || constants::provider::SIGN_IN_REQUIRED.contains(&profile.provider.as_str());
-    let secrets = may_hold_a_credential.then(open_secrets);
-    vapor_daemon::profiles::forget_profile(&storage.state, profile_id, secrets.as_deref())?;
-    let trash = storage.trash.join(profile_id);
-    let trash_holds_files = std::fs::read_dir(&trash)
-        .map(|mut entries| entries.next().is_some())
-        .unwrap_or(false);
+    let began = (host.now)();
+    // Only `vapor.json` and the state name these folders.
+    let TrashOfProfile { folders, unread } = super::trash::of_profile(
+        config_path,
+        &config,
+        storage,
+        &profile,
+        Duration::from_secs(constants::profile::REMOVAL_DISK_WAIT_SECONDS),
+    );
+    order_the_removal(config_path, storage, &profile).map_err(|error| match error {
+        ProfilesError::Io(error) => ProfilesError::RemovalNotWritten(error.to_string()),
+        error => error,
+    })?;
+    let waits_for = end_the_removal(storage, profile_id, host, began);
     Ok(RemoveOutcome {
         removed: profile.id,
         local_root: profile.local_root,
         cloud_root: profile.cloud_root,
-        trash: trash_holds_files.then(|| trash.display().to_string()),
+        ending: waits_for.is_some(),
+        waits_for,
+        trash: folders,
+        unread_trash: unread,
     })
+}
+
+fn find_removable(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    profile_id: &str,
+) -> Result<(VaporConfig, ProfileRow), ProfilesError> {
+    // With a file that cannot name profiles, "the profile is not in
+    // vapor.json" is not known, and its state must not go as a leftover.
+    let load = vapor_shared::config::load_from(config_path);
+    let problems = super::refusal::configuration_problems(&load);
+    if !problems.is_empty() {
+        return Err(ProfilesError::UnreadableConfig(problems.join("; ")));
+    }
+    match removable_profile(&load.config, storage, profile_id) {
+        Some(profile) => Ok((load.config, profile)),
+        None => Err(ProfilesError::UnknownProfile {
+            requested: profile_id.to_string(),
+            known: vapor_daemon::profiles::resolve_profiles(&load.config)
+                .into_iter()
+                .map(|profile| profile.id)
+                .collect(),
+        }),
+    }
+}
+
+/// Writes the order for the removal of `profile`, then takes the profile
+/// out of `vapor.json`. The second write is the commit, and the order
+/// then says so. One lock covers all of it, so a daemon that finds the
+/// order meanwhile waits for it.
+fn order_the_removal(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    profile: &ProfileRow,
+) -> Result<(), ProfilesError> {
+    vapor_shared::runtime_paths::with_config_lock(config_path, || {
+        let (config, now) = find_removable(config_path, storage, &profile.id)?;
+        if now != *profile {
+            // The answer was about another profile than the file gives now.
+            return Err(ProfilesError::RemovalNotWritten(
+                "vapor.json changed while the question was open".to_string(),
+            ));
+        }
+        let is_in_the_file = profile_removal::is_in_the_configuration(&config, &profile.id);
+        // An earlier removal of the id that is not over still stands.
+        let stands = profile_removal::read_order(&storage.state, &profile.id)
+            .is_some_and(|order| order.committed);
+        let mut order = RemovalOrder {
+            profile_id: profile.id.clone(),
+            provider: Some(profile.provider.clone()).filter(|provider| !provider.is_empty()),
+            cloud_root: profile.cloud_root.clone(),
+            committed: stands || !is_in_the_file,
+            waits_for: None,
+        };
+        profile_removal::write_order(&storage.state, &order)?;
+        if !is_in_the_file {
+            return Ok(());
+        }
+        let written = read_document(config_path).and_then(|mut document| {
+            take_profile_out(&mut document, &profile.id);
+            Ok(vapor_shared::runtime_paths::write_config_document(
+                config_path,
+                &Value::Object(document),
+            )?)
+        });
+        match &written {
+            // Who takes the order up writes this too, so a failure here
+            // changes nothing while the file does not name the id again.
+            Ok(()) => {
+                order.committed = true;
+                let _ = profile_removal::write_order(&storage.state, &order);
+            }
+            // An order that is not committed, and whose profile is in the
+            // file, orders nothing, so one that stays here does no harm.
+            Err(_) if !stands => {
+                let _ = profile_removal::delete_order(&storage.state, &profile.id);
+            }
+            Err(_) => {}
+        }
+        written
+    })
+}
+
+fn take_profile_out(document: &mut Map<String, Value>, profile_id: &str) {
+    use constants::config as keys;
+    let entries = match document.get(keys::KEY_PROFILES) {
+        Some(Value::Array(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+    if entries.is_empty() {
+        // The implicit profile: its two roots are what make it one.
+        document.remove(keys::KEY_LOCAL_ROOT);
+        document.remove(keys::KEY_CLOUD_ROOT);
+        document.remove(keys::KEY_SYNC_MODE);
+        return;
+    }
+    let kept: Vec<Value> = entries
+        .into_iter()
+        .filter(|entry| {
+            entry[constants::profile::KEY_ID].as_str().map(str::trim) != Some(profile_id)
+        })
+        .collect();
+    if kept.is_empty() {
+        document.remove(keys::KEY_PROFILES);
+        // With no list, these two would make a profile that nobody
+        // asked for.
+        document.remove(keys::KEY_LOCAL_ROOT);
+        document.remove(keys::KEY_CLOUD_ROOT);
+    } else {
+        document.insert(keys::KEY_PROFILES.to_string(), Value::Array(kept));
+    }
+}
+
+/// Waits until the daemon carried the order out, or carries it out here
+/// when no daemon runs. Returns what the removal still waits for when it
+/// is not over. The command `began` before its look at the trash, and
+/// every limit counts from there.
+///
+/// A daemon that dies meanwhile leaves the order behind. Its service
+/// starts the next one at once, so the lock is asked for once a second
+/// and not at each look.
+fn end_the_removal(
+    storage: &ProfileStorage,
+    profile_id: &str,
+    host: RemovalHost<'_>,
+    began: Instant,
+) -> Option<WaitsFor> {
+    let mut asks_for_the_lock_at = began;
+    loop {
+        let now = (host.now)();
+        let mut lock = None;
+        if now >= asks_for_the_lock_at {
+            asks_for_the_lock_at = now + Duration::from_secs(1);
+            match (host.keep_the_daemon_out)() {
+                Ok(taken) => lock = Some(taken),
+                Err(SingletonLockError::AlreadyRunning(_)) => {}
+                Err(error) => return Some(WaitsFor::state(&error)),
+            }
+        }
+        // Read with the lock held: a daemon that just ended can have
+        // carried it out.
+        let order = profile_removal::read_order(&storage.state, profile_id)?;
+        if let Some(waits_for) = order.waits_for {
+            return Some(waits_for);
+        }
+        let elapsed = now.saturating_duration_since(began);
+        if let Some(lock) = lock {
+            let left = Duration::from_secs(constants::profile::REMOVAL_ANSWER_SECONDS)
+                .saturating_sub(elapsed);
+            return carry_out_here(&storage.state, order, host.open_secrets, lock, left);
+        }
+        if elapsed >= Duration::from_secs(constants::profile::REMOVAL_WAIT_SECONDS) {
+            return Some(WaitsFor::work());
+        }
+        (host.wait)(Duration::from_millis(
+            constants::profile::REMOVAL_LOOK_MILLIS,
+        ));
+    }
+}
+
+/// Carries `order` out on a thread that holds the lock of the daemon: a
+/// disk or a secret store can take longer than `limit`. Such a thread
+/// ends with the command, and the order stays for the next daemon.
+fn carry_out_here(
+    state_directory: &Path,
+    order: RemovalOrder,
+    open_secrets: Arc<OpenSecrets>,
+    lock: SingletonLock,
+    limit: Duration,
+) -> Option<WaitsFor> {
+    let (done, ended) = mpsc::channel();
+    let profile_id = order.profile_id.clone();
+    let state = state_directory.to_path_buf();
+    let worker = std::thread::Builder::new()
+        .name("vapor-profile-removal".to_string())
+        .spawn(move || {
+            let outcome = profile_removal::carry_out(&state, &order, &*open_secrets);
+            drop(lock);
+            let _ = done.send(outcome);
+        });
+    if let Err(error) = worker {
+        return Some(WaitsFor::state(&error));
+    }
+    match ended.recv_timeout(limit) {
+        Ok(outcome) => outcome.err().map(|failed| failed.waits_for),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Some(WaitsFor::longer(state_directory, &profile_id))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Some(WaitsFor::state(&"the removal stopped with a fault"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1787,9 +2072,112 @@ mod tests {
         }
     }
 
-    /// The secret store of a profile that must have none.
-    fn no_secrets() -> Arc<dyn vapor_platform::SecretStore> {
-        panic!("a profile whose provider has no account must not open the secret store")
+    /// [`super::list`] for the install of `path`.
+    fn list(path: &Path) -> ProfilesListReport {
+        let install = path.parent().expect("a folder");
+        super::list(
+            path,
+            &ProfileStorage {
+                state: install.join("state"),
+                trash: install.join("trash"),
+            },
+        )
+    }
+
+    /// An install whose profiles are removed, with a secret store of its
+    /// own.
+    struct Removing {
+        temp: TempDir,
+        secrets: Arc<vapor_platform::InMemorySecretStore>,
+        /// The questions that were asked.
+        asked: std::cell::RefCell<Vec<String>>,
+        answer: std::cell::Cell<bool>,
+    }
+
+    impl Removing {
+        fn new() -> Self {
+            Self {
+                temp: TempDir::new().expect("temp"),
+                secrets: Arc::new(vapor_platform::InMemorySecretStore::new()),
+                asked: std::cell::RefCell::default(),
+                answer: std::cell::Cell::new(true),
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            config_path(&self.temp)
+        }
+
+        fn state(&self) -> PathBuf {
+            storage(&self.temp).state
+        }
+
+        /// The lock that a daemon holds for its whole life.
+        fn daemon_lock(&self) -> Result<SingletonLock, SingletonLockError> {
+            SingletonLock::acquire(self.temp.path().join("vapord.lock"))
+        }
+
+        fn sign_in(&self, profile: &str) {
+            use vapor_platform::SecretStore as _;
+            self.secrets
+                .set(
+                    &vapor_daemon::profiles::secret_key(profile, "gdrive", "token"),
+                    "ya29.test",
+                )
+                .expect("sign in");
+        }
+
+        /// The profiles that are signed in.
+        fn signed_in(&self) -> Vec<String> {
+            use vapor_platform::SecretStore as _;
+            self.secrets.list().expect("names")
+        }
+
+        fn write_state(&self, profile: &str) -> PathBuf {
+            let state = self.state().join("profiles").join(profile);
+            std::fs::create_dir_all(&state).expect("state");
+            std::fs::write(state.join("vapor.sqlite"), b"state").expect("state");
+            state
+        }
+
+        /// Removes `profile` with no daemon.
+        fn remove(&self, profile: &str) -> Result<RemoveOutcome, ProfilesError> {
+            self.remove_while(profile, &mut |_| {
+                panic!("no daemon runs, so nothing is waited for")
+            })
+        }
+
+        /// Removes `profile`; `wait` stands for the time between two
+        /// looks.
+        fn remove_while(
+            &self,
+            profile: &str,
+            wait: &mut dyn FnMut(Duration),
+        ) -> Result<RemoveOutcome, ProfilesError> {
+            let secrets = self.secrets.clone();
+            let began = Instant::now();
+            let waited = std::cell::Cell::new(Duration::ZERO);
+            remove(
+                &self.path(),
+                &storage(&self.temp),
+                profile,
+                RemovalHost {
+                    confirm: &mut |row| {
+                        self.asked.borrow_mut().push(remove_question(row));
+                        Ok(self.answer.get())
+                    },
+                    keep_the_daemon_out: &|| self.daemon_lock(),
+                    open_secrets: Arc::new(move || {
+                        Ok(secrets.clone() as Arc<dyn vapor_platform::SecretStore>)
+                    }),
+                    now: &|| began + waited.get(),
+                    wait: &mut |time| {
+                        waited.set(waited.get() + time);
+                        wait(time);
+                    },
+                },
+            )
+        }
     }
 
     fn now() -> SystemTime {
@@ -2421,18 +2809,15 @@ mod tests {
 
     #[test]
     fn a_file_the_daemon_refuses_is_neither_added_to_nor_removed_from() {
-        let temp = TempDir::new().expect("temp");
-        let path = config_path(&temp);
-        let work_state = storage(&temp).state.join("profiles").join("work");
-        std::fs::create_dir_all(&work_state).expect("state");
-        std::fs::write(work_state.join("vapor.sqlite"), b"state").expect("state");
-        let mut yes = |_: &ProfileRow| Ok(true);
+        let install = Removing::new();
+        let (temp, path) = (&install.temp, install.path());
+        let work_state = install.write_state("work");
         let wrong_shape = r#"{ "profiles": { "id": "work", "localRoot": "/tmp/vapor-test-w" } }"#;
         let not_json = r#"{ "profiles": [ { "id": "work", "#;
 
         for contents in [wrong_shape, not_json] {
             std::fs::write(&path, contents).expect("write");
-            let refused = add(&path, &storage(&temp), &request(&temp, "home"), None, now())
+            let refused = add(&path, &storage(temp), &request(temp, "home"), None, now())
                 .expect_err("the file names no profile the daemon would run");
             assert!(
                 matches!(refused, ProfilesError::UnreadableConfig(_)),
@@ -2446,7 +2831,8 @@ mod tests {
 
             // `work` may still be in the file. Its state is not a
             // leftover, and nothing of it goes.
-            let refused = remove(&path, &storage(&temp), "work", false, &no_secrets, &mut yes)
+            let refused = install
+                .remove("work")
                 .expect_err("the file cannot say whether it names the profile");
             assert!(
                 matches!(refused, ProfilesError::UnreadableConfig(_)),
@@ -2454,6 +2840,19 @@ mod tests {
             );
             assert!(work_state.join("vapor.sqlite").exists());
         }
+
+        // An empty file lost the profiles that it held. `add` repairs
+        // it, and then `work` is known to be a leftover.
+        std::fs::write(&path, "").expect("write");
+        let refused = install.remove("work").expect_err("the file is empty");
+        assert!(
+            matches!(refused, ProfilesError::UnreadableConfig(_)),
+            "{refused}"
+        );
+        assert!(work_state.join("vapor.sqlite").exists());
+        add(&path, &storage(temp), &request(temp, "home"), None, now()).expect("repaired");
+        install.remove("work").expect("the leftover goes");
+        assert!(!work_state.exists());
     }
 
     #[test]
@@ -2504,14 +2903,13 @@ mod tests {
 
     #[test]
     fn remove_takes_the_profile_out_and_never_touches_the_folders() {
-        use vapor_platform::SecretStore;
-        let temp = TempDir::new().expect("temp");
-        let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        let install = Removing::new();
+        let (temp, path) = (&install.temp, install.path());
+        add(&path, &storage(temp), &request(temp, "home"), None, now()).expect("first");
         let work_local = temp.path().join("work-local");
         add(
             &path,
-            &storage(&temp),
+            &storage(temp),
             &AddRequest {
                 id: Some("work".to_string()),
                 provider: Some("gdrive".to_string()),
@@ -2526,100 +2924,60 @@ mod tests {
         std::fs::create_dir_all(&work_local).expect("folder");
         std::fs::write(work_local.join("keep.txt"), b"mine").expect("file");
 
-        // What Vapor keeps about the two profiles, and a sign-in under
-        // the default profile's name that this install does not own.
-        let secrets = Arc::new(vapor_platform::InMemorySecretStore::new());
         for profile in ["work", "default"] {
-            secrets
-                .set(
-                    &vapor_daemon::profiles::secret_key(profile, "gdrive", "token"),
-                    "ya29.test",
-                )
-                .expect("seed");
+            install.sign_in(profile);
         }
-        let open_secrets = || -> Arc<dyn SecretStore> { secrets.clone() };
-        let work_state = storage(&temp).state.join("profiles").join("work");
-        std::fs::create_dir_all(&work_state).expect("state");
-        std::fs::write(work_state.join("vapor.sqlite"), b"state").expect("state");
-        let work_trash = storage(&temp).trash.join("work");
-        std::fs::create_dir_all(work_trash.join("entry-1")).expect("trash");
-        let mut yes = |_: &ProfileRow| Ok(true);
-        let mut no = |_: &ProfileRow| Ok(false);
+        let work_state = install.write_state("work");
+        let work_trash = storage(temp).trash.join("work");
+        let discarded = work_local.join("old.txt");
+        std::fs::write(&discarded, b"old").expect("file");
+        vapor_daemon::trash::LocalTrash::open("work", work_trash.clone())
+            .discard(&discarded, "cloud-delete", SystemTime::now(), &|| true)
+            .expect("in the trash");
 
-        let running = remove(
-            &path,
-            &storage(&temp),
-            "work",
-            true,
-            &open_secrets,
-            &mut yes,
-        )
-        .expect_err("daemon runs");
-        assert!(matches!(running, ProfilesError::DaemonRunning));
-        let unknown = remove(
-            &path,
-            &storage(&temp),
-            "play",
-            false,
-            &open_secrets,
-            &mut yes,
-        )
-        .expect_err("unknown");
+        let unknown = install.remove("play").expect_err("unknown");
         assert!(unknown.to_string().contains("default, work"), "{unknown}");
+        install.answer.set(false);
         assert!(matches!(
-            remove(
-                &path,
-                &storage(&temp),
-                "work",
-                false,
-                &open_secrets,
-                &mut no
-            ),
+            install.remove("work"),
             Err(ProfilesError::Declined)
         ));
         assert_eq!(list(&path).profiles.len(), 2, "a no changes nothing");
         assert!(work_state.exists(), "a no changes nothing");
+        assert!(!install.state().join("removals").exists());
 
-        let outcome = remove(
-            &path,
-            &storage(&temp),
-            "work",
-            false,
-            &open_secrets,
-            &mut yes,
-        )
-        .expect("remove");
+        install.answer.set(true);
+        let outcome = install.remove("work").expect("remove");
         assert_eq!(outcome.removed, "work");
+        assert!(!outcome.ending, "{outcome:?}");
         assert!(work_local.join("keep.txt").exists(), "the files stay");
         assert!(!work_state.exists(), "the sync state goes");
         assert_eq!(
-            secrets.list().expect("list"),
-            vec![vapor_daemon::profiles::secret_key(
+            install.signed_in(),
+            [vapor_daemon::profiles::secret_key(
                 "default", "gdrive", "token"
             )],
             "the profile's sign-in goes; another profile's stays"
         );
         assert_eq!(
-            outcome.trash.as_deref(),
-            Some(work_trash.display().to_string().as_str()),
+            outcome.trash,
+            [TrashFolder {
+                location: Location::Device,
+                path: work_trash.clone(),
+            }],
             "the trash stays and the outcome names it"
         );
-        assert!(work_trash.join("entry-1").exists());
+        assert!(work_trash.exists());
+        let text = outcome.render_text(&storage(temp).trash);
+        assert!(text.contains("retention time ends"), "{text}");
         let ids: Vec<String> = list(&path).profiles.into_iter().map(|p| p.id).collect();
         assert_eq!(ids, vec!["default"]);
 
-        // The default profile syncs with a plain folder: it has no
-        // sign-in, so the secret store is not opened at all.
-        let outcome = remove(
-            &path,
-            &storage(&temp),
-            "default",
-            false,
-            &no_secrets,
-            &mut yes,
-        )
-        .expect("remove the last one");
-        assert_eq!(outcome.trash, None);
+        // The default profile syncs with a plain folder now. A sign-in
+        // from a provider that it had before goes with it.
+        let outcome = install.remove("default").expect("remove the last one");
+        assert_eq!(outcome.trash, []);
+        assert!(install.signed_in().is_empty());
         let report = list(&path);
         assert!(
             report.profiles.is_empty() && report.problems.is_empty(),
@@ -2629,47 +2987,31 @@ mod tests {
 
     #[test]
     fn a_profile_that_left_the_file_by_hand_can_still_be_removed() {
-        use vapor_platform::SecretStore;
-        let temp = TempDir::new().expect("temp");
-        let path = config_path(&temp);
-        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        let install = Removing::new();
+        let path = install.path();
+        add(
+            &path,
+            &storage(&install.temp),
+            &request(&install.temp, "home"),
+            None,
+            now(),
+        )
+        .expect("first");
         // What a hand edit leaves: state and a sign-in for a profile
         // that the file no longer names.
-        let old_state = storage(&temp).state.join("profiles").join("old");
-        std::fs::create_dir_all(&old_state).expect("state");
-        std::fs::write(old_state.join("vapor.sqlite"), b"state").expect("state");
-        let secrets = Arc::new(vapor_platform::InMemorySecretStore::new());
-        secrets
-            .set(
-                &vapor_daemon::profiles::secret_key("old", "gdrive", "token"),
-                "ya29.test",
-            )
-            .expect("seed");
-        let open_secrets = || -> Arc<dyn SecretStore> { secrets.clone() };
+        let old_state = install.write_state("old");
+        install.sign_in("old");
         let before = std::fs::read_to_string(&path).expect("config");
 
-        let asked = std::cell::RefCell::new(Vec::new());
-        let mut yes = |profile: &ProfileRow| {
-            asked.borrow_mut().push(remove_question(profile));
-            Ok(true)
-        };
-        let outcome = remove(
-            &path,
-            &storage(&temp),
-            "old",
-            false,
-            &open_secrets,
-            &mut yes,
-        )
-        .expect("remove the leftover");
+        let outcome = install.remove("old").expect("remove the leftover");
         assert_eq!(outcome.removed, "old");
         assert!(
-            asked.borrow()[0].contains("not in vapor.json any more"),
+            install.asked.borrow()[0].contains("not in vapor.json any more"),
             "{:?}",
-            asked.borrow()
+            install.asked.borrow()
         );
         assert!(!old_state.exists(), "the state goes");
-        assert!(secrets.list().expect("list").is_empty(), "the sign-in goes");
+        assert!(install.signed_in().is_empty(), "the sign-in goes");
         assert_eq!(
             std::fs::read_to_string(&path).expect("config"),
             before,
@@ -2677,54 +3019,33 @@ mod tests {
         );
 
         // A name with nothing behind it is still unknown.
-        let unknown = remove(
-            &path,
-            &storage(&temp),
-            "never",
-            false,
-            &open_secrets,
-            &mut yes,
-        )
-        .expect_err("unknown");
+        let unknown = install.remove("never").expect_err("unknown");
         assert!(matches!(unknown, ProfilesError::UnknownProfile { .. }));
     }
 
     #[test]
     fn a_profile_whose_id_is_taken_by_vapor_can_still_be_removed() {
-        let temp = TempDir::new().expect("temp");
-        let path = config_path(&temp);
+        let install = Removing::new();
+        let (temp, path) = (&install.temp, install.path());
         for id in ["work", "old"] {
             let request = AddRequest {
                 id: Some(id.to_string()),
-                ..request(&temp, id)
+                ..request(temp, id)
             };
-            add(&path, &storage(&temp), &request, None, now()).expect("add");
+            add(&path, &storage(temp), &request, None, now()).expect("add");
         }
         // An install from before the id was taken.
         let taken = constants::timeline::INSTALL_PROFILE_ID;
         let mut before = document(&path);
         before["profiles"][1]["id"] = json!(taken);
         std::fs::write(&path, before.to_string()).expect("write");
-        let state = storage(&temp).state.join("profiles").join(taken);
-        std::fs::create_dir_all(&state).expect("state");
+        let state = install.write_state(taken);
 
-        let asked = std::cell::RefCell::new(String::new());
-        let outcome = remove(
-            &path,
-            &storage(&temp),
-            taken,
-            false,
-            &no_secrets,
-            &mut |profile| {
-                *asked.borrow_mut() = remove_question(profile);
-                Ok(true)
-            },
-        )
-        .expect("remove");
+        let outcome = install.remove(taken).expect("remove");
+        let asked = install.asked.borrow()[0].clone();
         assert!(
-            asked.borrow().contains("Vapor stops syncing") && asked.borrow().contains("old-local"),
-            "{}",
-            asked.borrow()
+            asked.contains("Vapor stops syncing") && asked.contains("old-local"),
+            "{asked}"
         );
         assert_eq!(outcome.removed, taken);
         assert!(!state.exists(), "the state goes");
@@ -2732,6 +3053,292 @@ mod tests {
         assert!(report.problems.is_empty(), "{report:?}");
         assert_eq!(report.profiles.len(), 1);
         assert_eq!(report.profiles[0].id, "work");
+    }
+
+    /// An install with one profile, `work`, that has state and a
+    /// sign-in, and a second one.
+    fn one_to_remove() -> Removing {
+        let install = Removing::new();
+        for id in ["work", "home"] {
+            let request = AddRequest {
+                id: Some(id.to_string()),
+                provider: Some("gdrive".to_string()),
+                cloud: Some(format!("/{id}")),
+                ..request(&install.temp, id)
+            };
+            add(
+                &install.path(),
+                &storage(&install.temp),
+                &request,
+                None,
+                now(),
+            )
+            .expect("add");
+            install.write_state(id);
+            install.sign_in(id);
+        }
+        install
+    }
+
+    #[test]
+    fn a_daemon_that_runs_carries_the_removal_out_and_the_command_waits_for_it() {
+        let install = one_to_remove();
+        let daemon = install.daemon_lock().expect("the lock");
+        let mut waited = Duration::ZERO;
+        let outcome = install
+            .remove_while("work", &mut |time| {
+                waited += time;
+                assert_eq!(list(&install.path()).profiles.len(), 1);
+                assert!(install.state().join("profiles/work").exists());
+                if waited >= Duration::from_secs(2) {
+                    profile_removal::delete_order(&install.state(), "work").expect("the daemon");
+                }
+            })
+            .expect("remove");
+        assert!(
+            !outcome.ending && outcome.waits_for.is_none(),
+            "{outcome:?}"
+        );
+        assert_eq!(waited, Duration::from_secs(2), "no longer than it takes");
+        drop(daemon);
+    }
+
+    #[test]
+    fn the_command_ends_a_removal_itself_when_the_daemon_dies_meanwhile() {
+        let install = one_to_remove();
+        let mut daemon = Some(install.daemon_lock().expect("the lock"));
+        let mut looks = 0;
+        let outcome = install
+            .remove_while("work", &mut |_| {
+                looks += 1;
+                if looks == 5 {
+                    daemon.take();
+                }
+            })
+            .expect("remove");
+        assert!(!outcome.ending, "{outcome:?}");
+        assert_eq!(looks, 10, "the lock is asked for once a second");
+        assert!(!install.state().join("profiles/work").exists());
+        assert_eq!(install.signed_in().len(), 1);
+    }
+
+    #[test]
+    fn the_command_answers_after_its_limit_and_the_removal_stays_open() {
+        let install = one_to_remove();
+        let daemon = install.daemon_lock().expect("the lock");
+        let mut waited = Duration::ZERO;
+        let outcome = install
+            .remove_while("work", &mut |time| waited += time)
+            .expect("remove");
+        assert_eq!(
+            waited,
+            Duration::from_secs(constants::profile::REMOVAL_WAIT_SECONDS)
+        );
+        assert!(outcome.ending);
+        assert_eq!(outcome.waits_for, Some(WaitsFor::work()));
+        let text = outcome.render_text(Path::new("/trash"));
+        assert!(text.contains("Its last work is not over"), "{text}");
+        let removals = list(&install.path()).removals;
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].id, "work");
+        let order = profile_removal::read_order(&install.state(), "work").expect("the order");
+        assert!(order.committed, "{order:?}");
+        assert!(
+            list(&install.path())
+                .render_text()
+                .contains("work  was removed, and the removal is not over"),
+        );
+
+        // Its id is not free yet, for a profile and for `vapor init`.
+        let again = AddRequest {
+            id: Some("work".to_string()),
+            ..request(&install.temp, "again")
+        };
+        let (path, storage) = (install.path(), storage(&install.temp));
+        for refused in [
+            add(&path, &storage, &again, None, now()).map(|_| ()),
+            preview(&path, &storage, &again).map(|_| ()),
+        ] {
+            let refusal = refused.expect_err("refused").refusal().expect("a code");
+            assert_eq!(refusal.code, constants::profile::REFUSED_REMOVAL_OPEN);
+        }
+
+        // The daemon that could not end it says why, and that ends the
+        // wait of the next command at once.
+        let outcome = install
+            .remove_while("work", &mut |_| {
+                let mut order =
+                    profile_removal::read_order(&install.state(), "work").expect("the order");
+                order.waits_for = Some(WaitsFor {
+                    code: constants::profile::REMOVAL_WAITS_FOR_SIGN_IN.to_string(),
+                    message: "the keychain is locked".to_string(),
+                });
+                profile_removal::write_order(&install.state(), &order).expect("the daemon");
+            })
+            .expect("remove");
+        let text = outcome.render_text(Path::new("/trash"));
+        assert!(text.contains("the keychain is locked"), "{text}");
+        assert_eq!(
+            list(&install.path()).removals[0].waits_for.message,
+            "the keychain is locked"
+        );
+
+        // With no daemon the command ends it.
+        drop(daemon);
+        assert!(!install.remove("work").expect("remove").ending);
+        assert!(list(&install.path()).removals.is_empty());
+        add(&path, &storage, &again, None, now()).expect("the id is free");
+    }
+
+    #[test]
+    fn a_profile_that_takes_the_id_of_an_open_removal_can_be_removed_too() {
+        let install = one_to_remove();
+        let path = install.path();
+        let entry = document(&path)["profiles"][0].clone();
+        assert_eq!(entry["id"], "work");
+        let daemon = install.daemon_lock().expect("the lock");
+        assert!(
+            install
+                .remove_while("work", &mut |_| {})
+                .expect("remove")
+                .ending
+        );
+
+        // An edit by hand knows of no open removal.
+        let mut edited = document(&path);
+        edited["profiles"]
+            .as_array_mut()
+            .expect("a list")
+            .push(entry);
+        std::fs::write(&path, edited.to_string()).expect("write");
+        let report = list(&path);
+        assert_eq!(report.profiles.len(), 2);
+        assert_eq!(report.removals.len(), 1, "the removal still stands");
+
+        drop(daemon);
+        assert!(!install.remove("work").expect("remove").ending);
+        let report = list(&path);
+        assert_eq!(report.profiles.len(), 1);
+        assert_eq!(report.profiles[0].id, "home");
+        assert!(report.removals.is_empty());
+        assert!(!install.state().join("profiles/work").exists());
+    }
+
+    #[test]
+    fn the_last_profile_leaves_no_folders_that_make_another_one() {
+        let install = one_to_remove();
+        let path = install.path();
+        let mut edited = document(&path);
+        edited["profiles"].as_array_mut().expect("a list").pop();
+        edited["localRoot"] = json!("/somewhere");
+        edited["cloudRoot"] = json!("/Somewhere");
+        edited["syncMode"] = json!("two-way");
+        std::fs::write(&path, edited.to_string()).expect("write");
+        assert_eq!(list(&path).profiles.len(), 1);
+
+        assert!(!install.remove("work").expect("remove").ending);
+        let report = list(&path);
+        assert!(report.profiles.is_empty(), "{report:?}");
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(
+            document(&path)["syncMode"],
+            "two-way",
+            "a default of the next profile stays"
+        );
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_asked_for_is_no_daemon_that_runs() {
+        let install = one_to_remove();
+        // A folder where the file of the lock would be.
+        std::fs::create_dir(install.temp.path().join("vapord.lock")).expect("in the way");
+        let outcome = install.remove("work").expect("remove");
+        let waits_for = outcome.waits_for.expect("not over");
+        assert_eq!(waits_for.code, constants::profile::REMOVAL_WAITS_FOR_STATE);
+        assert!(waits_for.message.contains("lock"), "{waits_for:?}");
+    }
+
+    #[test]
+    fn a_store_that_does_not_answer_does_not_hold_the_command() {
+        let install = one_to_remove();
+        let state = install.state();
+        let order = RemovalOrder {
+            profile_id: "work".to_string(),
+            provider: Some("gdrive".to_string()),
+            committed: true,
+            ..RemovalOrder::default()
+        };
+        profile_removal::write_order(&state, &order).expect("order");
+        assert_eq!(
+            WaitsFor::longer(&state, "work").code,
+            constants::profile::REMOVAL_WAITS_FOR_STATE
+        );
+        std::fs::remove_dir_all(state.join("profiles/work")).expect("the state went");
+
+        let (asked, is_asked) = mpsc::channel();
+        let (_silent, silence) = mpsc::channel::<()>();
+        let silence = std::sync::Mutex::new(silence);
+        let waits_for = carry_out_here(
+            &state,
+            order,
+            Arc::new(move || {
+                asked.send(()).expect("asked");
+                let _ = silence.lock().expect("lock").recv();
+                panic!("nobody waits for the answer");
+            }),
+            install.daemon_lock().expect("the lock"),
+            Duration::ZERO,
+        )
+        .expect("not over");
+        assert_eq!(
+            waits_for.code,
+            constants::profile::REMOVAL_WAITS_FOR_SIGN_IN
+        );
+        is_asked.recv().expect("the store was asked");
+        assert!(
+            install.daemon_lock().is_err(),
+            "no daemon starts while the thread still works"
+        );
+        assert!(profile_removal::read_order(&state, "work").is_some());
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_written_leaves_the_profile_whole() {
+        let install = one_to_remove();
+        let before = std::fs::read_to_string(install.path()).expect("config");
+        // A file where the directory of the orders would be.
+        std::fs::write(install.state().join("removals"), b"").expect("in the way");
+        let refused = install.remove("work").expect_err("refused");
+        let refusal = refused.refusal().expect("a code");
+        assert_eq!(refusal.code, constants::profile::REFUSED_NOT_WRITTEN);
+        assert_eq!(
+            std::fs::read_to_string(install.path()).expect("config"),
+            before
+        );
+        assert!(install.state().join("profiles/work").exists());
+        assert_eq!(install.signed_in().len(), 2);
+
+        // The file changed while the question was open.
+        std::fs::remove_file(install.state().join("removals")).expect("out of the way");
+        let refused = remove(
+            &install.path(),
+            &storage(&install.temp),
+            "work",
+            RemovalHost {
+                confirm: &mut |_| {
+                    change(&install.path(), "work", &Change::Disable).expect("another command");
+                    Ok(true)
+                },
+                keep_the_daemon_out: &|| panic!("nothing was ordered"),
+                open_secrets: Arc::new(|| panic!("nothing was ordered")),
+                now: &Instant::now,
+                wait: &mut |_| panic!("nothing was ordered"),
+            },
+        )
+        .expect_err("refused");
+        assert!(refused.to_string().contains("changed while"), "{refused}");
+        assert_eq!(list(&install.path()).profiles.len(), 2);
+        assert!(!install.state().join("removals").exists());
     }
 
     fn document(path: &Path) -> Value {
@@ -3671,6 +4278,7 @@ mod tests {
                     "enabled": true
                 }],
                 "problems": [],
+                "removals": [],
                 "inEffect": in_effect(&[])
             })
         );
@@ -3727,6 +4335,7 @@ mod tests {
             json!({
                 "profiles": [with_limits],
                 "problems": [],
+                "removals": [],
                 "inEffect": in_effect(&[
                     ("resourceLimits.cpuPercent", json!(5), Some("default")),
                     ("resourceLimits.concurrentTransfers", json!(2), Some("default")),
@@ -3735,27 +4344,125 @@ mod tests {
                 ])
             })
         );
-        let mut yes = |_: &ProfileRow| Ok(true);
+        let lock = temp.path().join("vapord.lock");
+        let remove = || {
+            let began = Instant::now();
+            let waited = std::cell::Cell::new(Duration::ZERO);
+            let outcome = remove(
+                &path,
+                &storage(&temp),
+                "default",
+                RemovalHost {
+                    confirm: &mut |_| Ok(true),
+                    keep_the_daemon_out: &|| SingletonLock::acquire(&lock),
+                    open_secrets: Arc::new(|| {
+                        Ok(Arc::new(vapor_platform::InMemorySecretStore::new()))
+                    }),
+                    now: &|| began + waited.get(),
+                    wait: &mut |time| waited.set(waited.get() + time),
+                },
+            );
+            serde_json::to_value(outcome.expect("remove")).expect("json")
+        };
+        let waits_for = json!({
+            "code": "work",
+            "message": "the last work of the profile is not over"
+        });
+        let daemon = SingletonLock::acquire(&lock).expect("the lock");
         assert_eq!(
-            serde_json::to_value(
-                remove(
-                    &path,
-                    &storage(&temp),
-                    "default",
-                    false,
-                    &|| -> Arc<dyn vapor_platform::SecretStore> {
-                        Arc::new(vapor_platform::InMemorySecretStore::new())
-                    },
-                    &mut yes
-                )
-                .expect("remove")
-            )
-            .expect("json"),
+            remove(),
             json!({
                 "removed": "default",
                 "localRoot": local,
-                "cloudRoot": "/Shape"
+                "cloudRoot": "/Shape",
+                "ending": true,
+                "waitsFor": waits_for,
+                "trash": [],
+                "unreadTrash": []
             })
+        );
+        drop(daemon);
+        assert_eq!(
+            serde_json::to_value(list(&path)).expect("json"),
+            json!({
+                "profiles": [],
+                "problems": [],
+                "removals": [{ "id": "default", "waitsFor": waits_for }],
+                "inEffect": in_effect(&[])
+            })
+        );
+        // Asked for again, it ends here. Only `vapor.json` named the
+        // local folder.
+        assert_eq!(
+            remove(),
+            json!({
+                "removed": "default",
+                "localRoot": null,
+                "cloudRoot": "/Shape",
+                "ending": false,
+                "waitsFor": null,
+                "trash": [],
+                "unreadTrash": []
+            })
+        );
+        assert_eq!(
+            serde_json::to_value([
+                TrashFolder {
+                    location: Location::Device,
+                    path: "/trash/default".into(),
+                },
+                TrashFolder {
+                    location: Location::Cloud,
+                    path: "/cloud/.vapor/cloud-trash".into(),
+                },
+            ])
+            .expect("json"),
+            json!([
+                { "location": "device", "path": "/trash/default" },
+                { "location": "cloud", "path": "/cloud/.vapor/cloud-trash" },
+            ])
+        );
+        assert_eq!(
+            serde_json::to_value(UnreadPlaceJson {
+                profile_id: "default".to_string(),
+                location: Location::Cloud,
+                path: "/cloud".into(),
+                code: super::super::trash::UnreadCode::Away,
+                reason: "the folder is not there".to_string(),
+            })
+            .expect("json"),
+            json!({
+                "profileId": "default",
+                "location": "cloud",
+                "path": "/cloud",
+                "code": "away",
+                "reason": "the folder is not there"
+            })
+        );
+        // Each refusal that has a code.
+        let refused = |error: ProfilesError| {
+            let refusal = serde_json::to_value(error.refusal().expect("a code")).expect("json");
+            assert_eq!(refusal["message"], json!(error.to_string()));
+            refusal["code"].clone()
+        };
+        assert_eq!(
+            refused(ProfilesError::UnknownProfile {
+                requested: "work".to_string(),
+                known: Vec::new(),
+            }),
+            "profile-unknown"
+        );
+        assert_eq!(
+            refused(ProfilesError::UnreadableConfig("it is empty".to_string())),
+            "configuration-unreadable"
+        );
+        assert_eq!(
+            refused(ProfilesError::RemovalNotWritten("no space".to_string())),
+            "removal-not-written"
+        );
+        assert_eq!(
+            refused(ProfilesError::RemovalOpen("work".to_string())),
+            "removal-open"
         );
     }
 }
