@@ -68,8 +68,10 @@ pub struct RemotePollReport {
     /// The page holds a change that can move the cloud root
     /// ([`vapor_providers::RemoteChangesPage::root_changed`]).
     pub root_changed: bool,
-    /// The folders that moved in the cloud and that this poll queued a
-    /// walk for. The walk of each starts with the holder pass
+    /// The folders that moved in the cloud, and the names of questions
+    /// about a file against a folder that a change can end, that this
+    /// poll queued a walk for. The walk of each starts with the holder
+    /// pass
     /// ([`crate::reconcile_walk::ReconcileWalker::with_holder_pass`]).
     pub walks_with_holder_pass: Vec<PathBuf>,
     /// The folder of the walk under way, when this poll asks for its
@@ -865,9 +867,9 @@ impl RemotePoller {
                 // in the length of the page.
                 let more_pages = page.has_more;
                 let mut batch = Vec::new();
-                // The folders that moved, each with the time of its
-                // change: their walks are chosen when the whole page is
-                // read.
+                // The folders that moved, and the names of questions that
+                // a change can end, each with the time of its change:
+                // their walks are chosen when the whole page is read.
                 let mut moved_folders: Vec<MovedFolder> = Vec::new();
                 let mut changes: std::collections::VecDeque<RemoteChange> =
                     std::mem::take(&mut page.changes).into();
@@ -880,6 +882,9 @@ impl RemotePoller {
                     0 => order_ticket(),
                     ticket => ticket,
                 };
+                // The open questions about a file against a folder, read
+                // once, for a page with a change that can end one.
+                let mut questions = None;
                 while let Some(change) = changes.pop_front() {
                     let change = &change;
                     if let RemoteChangeKind::Moved { from, entry_kind } = &change.kind {
@@ -1065,6 +1070,14 @@ impl RemotePoller {
                                 }
                                 continue;
                             }
+                            walk_to_end_a_question(
+                                state_db,
+                                &mut questions,
+                                &mut moved_folders,
+                                (local_root, &local_target),
+                                false,
+                                event_time,
+                            )?;
                             self.cloud_sizes.note(&local_target, change.size_bytes);
                             batch.push((local_target, PendingIntentKind::Download, event_time));
                         }
@@ -1125,6 +1138,14 @@ impl RemotePoller {
                                 }
                                 continue;
                             }
+                            walk_to_end_a_question(
+                                state_db,
+                                &mut questions,
+                                &mut moved_folders,
+                                (local_root, &local_target),
+                                true,
+                                event_time,
+                            )?;
                             // The index rows under an entry that
                             // this page renamed on this device are new
                             // at their path from `now` on. A removal
@@ -1224,6 +1245,42 @@ struct MovedFolder {
     event_time: SystemTime,
     /// The id that the provider has for the folder.
     id: Option<String>,
+}
+
+/// Adds a walk of the name of a question about a file against a folder
+/// to `moved`, when the change of the cloud at `local_target` can end
+/// the question. The walk starts with the holder pass: it compares the
+/// name in the folder that holds it, then walks the name. `questions`
+/// is read at the first change of a page that asks.
+fn walk_to_end_a_question(
+    state_db: &DurableStateDb,
+    questions: &mut Option<Vec<crate::type_mismatch::OpenQuestion>>,
+    moved: &mut Vec<MovedFolder>,
+    (local_root, local_target): (&Path, &Path),
+    removed: bool,
+    event_time: SystemTime,
+) -> Result<(), StateDbError> {
+    if local_target == local_root {
+        return Ok(());
+    }
+    let questions = match questions {
+        Some(questions) => questions,
+        None => questions.insert(crate::type_mismatch::open_questions(state_db)?),
+    };
+    if let Some(folder) =
+        crate::type_mismatch::walk_for_cloud_change(questions, local_target, removed)
+    {
+        crate::logging::info(
+            "A name that the user is asked about changed in the cloud; walking it",
+            &[("path", folder.display().to_string())],
+        );
+        moved.push(MovedFolder {
+            folder,
+            event_time,
+            id: None,
+        });
+    }
+    Ok(())
 }
 
 /// Moves each folder of `moved` that is at or under `from` to the same

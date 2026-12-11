@@ -863,6 +863,51 @@ enum MovedOut {
     FolderStays(String),
 }
 
+/// What the look of a `type-mismatch` answer read in the cloud: the
+/// entry at the name, and for a cloud folder that a `prefer-local`
+/// answer removes, all that the folder holds.
+struct CloudSideLook {
+    entry: Option<vapor_providers::RemoteEntry>,
+    subtree: Option<crate::provider_jobs::SubtreeListing>,
+}
+
+/// A look at the cloud side of a `type-mismatch` answer, for the
+/// round of answers that last asked for it, with whether the side here
+/// was a folder when Vapor asked.
+type DecisionLook = (
+    u64,
+    bool,
+    crate::provider_jobs::ProviderCall<Result<CloudSideLook, vapor_providers::ProviderError>>,
+);
+
+/// The two sides of a `type-mismatch` question when its answer acts.
+enum SidesNow {
+    /// A side is gone, or of the other kind now.
+    Ended,
+    /// Still a file against a folder.
+    Clash {
+        /// The side here is the folder.
+        local_is_dir: bool,
+        cloud: CloudSideLook,
+    },
+}
+
+/// What a `prefer-local` answer removes, checked against what its
+/// question showed.
+enum PreferLocal {
+    /// The rows that the removal rests on: each cloud file that the
+    /// index cannot vouch for, by its path here, as the look read it.
+    /// With a folder here, the rows at the name and under it go first:
+    /// they are of a folder that the cloud no longer has.
+    Removes {
+        forget_the_folder: bool,
+        rows: Vec<(PathBuf, vapor_providers::RemoteEntry)>,
+    },
+    /// The cloud side is not what the question showed: nothing moves,
+    /// and a new question asks again. The answer is recorded as applied.
+    AskedAgain(String),
+}
+
 /// The retry state of an answer that could not be applied.
 #[derive(Debug)]
 struct DecisionRetry {
@@ -1304,6 +1349,16 @@ pub struct DaemonRuntime {
     /// file.
     #[cfg(test)]
     before_each_unlisted_object: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs on the worker of each look at the cloud side of a
+    /// `type-mismatch` answer, after the look read the cloud.
+    #[cfg(test)]
+    after_each_decision_look: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The looks at the cloud side of `type-mismatch` questions that
+    /// answers wait for, by decision id: what the cloud holds at the
+    /// path, read on a worker.
+    decision_cloud_looks: std::collections::HashMap<i64, DecisionLook>,
+    /// The rounds of answers so far, one for each tick.
+    decision_rounds: u64,
     /// Deadline of the reconcile boost (monotonic). `vapor reconcile`
     /// starts it; while it runs, deferred reconciles release at once,
     /// whatever their not-before time.
@@ -1960,8 +2015,8 @@ impl DaemonRuntime {
                             report.moves += 1;
                         }
                         self.queue_walks_of_cloud_dirs_set_aside(unlisted_dirs, now)?;
-                        for path in mismatches {
-                            self.open_type_mismatch_decision(&path, None, now)?;
+                        for (path, shown) in mismatches {
+                            self.open_type_mismatch_decision(&path, &shown, false, now)?;
                         }
                         for id in mismatches_gone {
                             self.withdraw_decision(id, now)?;
@@ -2271,8 +2326,8 @@ impl DaemonRuntime {
         self.clear_cloud_full_if_over(now)?;
         self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
         self.tell_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now);
-        for (path, unvouched) in &executor_report.files_against_folders {
-            self.open_type_mismatch_decision(path, Some(unvouched), now)?;
+        for met in &executor_report.files_against_folders {
+            self.open_type_mismatch_decision(&met.name, &met.shown, met.kept_by_a_deletion, now)?;
         }
         if let Some(message) = &executor_report.authentication_required {
             self.mark_sign_in_required(message, now);
@@ -3186,6 +3241,10 @@ impl DaemonRuntime {
             unsaved_follow_ups: Vec::new(),
             #[cfg(test)]
             before_each_unlisted_object: None,
+            #[cfg(test)]
+            after_each_decision_look: None,
+            decision_cloud_looks: std::collections::HashMap::new(),
+            decision_rounds: 0,
             reconcile_boost_until_inst: None,
         };
         if cloud_root_is_another_folder {
@@ -6570,6 +6629,9 @@ impl DaemonRuntime {
         };
         let mut accepted = 0;
         let mut suppressed = 0;
+        // The open questions about a file against a folder, read once,
+        // for a tick with events.
+        let mut questions: Option<Vec<crate::type_mismatch::OpenQuestion>> = None;
         for mut event in stabilized {
             // The watcher bridge let this event through under the rules
             // of its moment; the rules in force now decide.
@@ -6657,6 +6719,29 @@ impl DaemonRuntime {
                 accepted += 1;
                 continue;
             }
+            let questions = questions.get_or_insert_with(|| self.open_type_questions());
+            if let Some(folder) =
+                crate::type_mismatch::walk_for_local_change(questions, &event.path, || {
+                    match std::fs::symlink_metadata(&event.path) {
+                        Ok(metadata) => Some(metadata.is_dir()),
+                        Err(_) => None,
+                    }
+                })
+            {
+                // The user is asked about this name, and the side here
+                // left or changed kind: a walk of the name ends the
+                // question now, not at the next walk of everything.
+                logging::info(
+                    "A name that the user is asked about changed on this device; walking it",
+                    &[("path", folder.display().to_string())],
+                );
+                self.give_a_holder_pass(&folder);
+                self.scheduler.upsert_intent(
+                    folder,
+                    PendingIntentKind::ReconcileSubtree,
+                    event.last_observed_at,
+                );
+            }
             if intent_kind != PendingIntentKind::Delete
                 && std::fs::symlink_metadata(&event.path).is_ok_and(|metadata| metadata.is_dir())
             {
@@ -6717,6 +6802,28 @@ impl DaemonRuntime {
             accepted += 1;
         }
         (accepted, suppressed)
+    }
+
+    /// The open questions about a file against a folder. A read that
+    /// fails gives none: the next walk of the name ends what it can.
+    fn open_type_questions(&self) -> Vec<crate::type_mismatch::OpenQuestion> {
+        crate::type_mismatch::open_questions(&self.state_db).unwrap_or_else(|error| {
+            logging::warning(
+                "Could not read the open questions about a file against a folder",
+                &[("error", error.to_string())],
+            );
+            Vec::new()
+        })
+    }
+
+    /// Lets the next walk of `folder` start with the holder pass: it
+    /// compares the name of the folder in the folder that holds it,
+    /// then walks the folder.
+    fn give_a_holder_pass(&mut self, folder: &Path) {
+        // Past the bound, a walk goes without its holder pass.
+        if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
+            self.walks_with_holder_pass.insert(folder.to_path_buf());
+        }
     }
 
     /// Reports the files under a directory that just appeared, as the
@@ -7461,6 +7568,13 @@ impl DaemonRuntime {
         self.decision_discards
             .retain(|id, _| resolved.iter().any(|decision| decision.id == *id));
         self.stop_cloud_only_removals(|id| resolved.iter().any(|decision| decision.id == id));
+        // A look that the round before did not ask for waited while its
+        // answer was held (a root hold): what it read can be old now.
+        self.decision_rounds += 1;
+        let round = self.decision_rounds;
+        self.decision_cloud_looks.retain(|id, (asked, _, _)| {
+            *asked + 1 == round && resolved.iter().any(|decision| decision.id == *id)
+        });
         for decision in resolved {
             if self
                 .decision_retries
@@ -7472,11 +7586,7 @@ impl DaemonRuntime {
             // An answer about a sync root, earlier in this list, can
             // have closed this one: it drops every question about a
             // path of the folder before.
-            if self
-                .state_db
-                .decision(decision.id)?
-                .is_none_or(|current| current.applied_at.is_some())
-            {
+            if !self.state_db.decision_waits_to_be_applied(decision.id)? {
                 continue;
             }
             // An answer about one path acts on that path. While the
@@ -7524,9 +7634,13 @@ impl DaemonRuntime {
             let summary = match (decision.kind.as_str(), choice.as_str()) {
                 (crate::type_mismatch::DECISION_KIND, choice) => {
                     match self.apply_type_mismatch(&decision, choice, now) {
-                        Ok(Some(summary)) => summary,
-                        // A worker moves the local side: a later tick
-                        // takes its answer.
+                        // Recorded as applied in the write that acted.
+                        Ok(Some(summary)) => {
+                            self.note_applied_decision(&decision, &summary, now);
+                            continue;
+                        }
+                        // A worker looks at the cloud side or moves the
+                        // local side: a later tick takes its answer.
                         Ok(None) => continue,
                         Err(message) => {
                             self.retry_decision_later(&decision, message, now);
@@ -7700,31 +7814,62 @@ impl DaemonRuntime {
 
     /// A path that is a file on one side and a directory on the other
     /// gets a `type-mismatch` decision, once; both sides stay untouched
-    /// until it is answered. `unvouched` names a file in the cloud
-    /// folder that the index cannot vouch for, when that is why it asks.
+    /// until it is answered. `shown` holds the cloud files that the
+    /// index cannot vouch for, when that is why it asks. `at_once`: a
+    /// deletion kept these files, and the question opens also while
+    /// an answer about the name lands.
     fn open_type_mismatch_decision(
         &mut self,
         path: &Path,
-        unvouched: Option<&crate::type_mismatch::Unvouched>,
+        shown: &[crate::type_mismatch::Unvouched],
+        at_once: bool,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        use crate::type_mismatch::{DECISION_KIND, options, question};
+        use crate::type_mismatch::{DECISION_KIND, evidence, options, question, shows_a_file};
         let local_is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
         let trash_enabled = self
             .trash
             .as_ref()
             .is_some_and(|trash| trash.settings().enabled);
-        if let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(path))? {
-            // A walk asks with no reason when the index has no row left
-            // under the folder. The first look that finds what the cloud
-            // folder holds puts it in the question.
-            if let Some(unvouched) = unvouched
-                && open.question == question(path, local_is_dir, None, trash_enabled)
+        // The evidence of a question can name thousands of files: it is
+        // not read here, where each download under a file here can ask.
+        if let Some(open) = self.state_db.open_decision_question(DECISION_KIND, path)? {
+            // A walk asks with no reason when it did not list the cloud
+            // folder under a file here. The first plan that finds what
+            // the cloud folder holds asks again with it, and the
+            // question with no reason goes in the same write: an answer
+            // to it would act on what it never showed. An answer that
+            // is still to act decides, and nothing replaces it. The read
+            // above and this write are in the one transaction of the
+            // tick, so no answer can land between them.
+            if !open.answered
+                && !local_is_dir
+                && !shown.is_empty()
+                && !shows_a_file(path, &open.question)
             {
-                self.state_db.set_open_decision_question(
-                    open.id,
-                    &question(path, local_is_dir, Some(unvouched), trash_enabled),
-                )?;
+                let id = self.state_db.in_one_write(|db| {
+                    db.withdraw_decision(open.id, now)?;
+                    crate::type_mismatch::end_earlier_answers(db, path)?;
+                    db.create_decision(
+                        DECISION_KIND,
+                        crate::state_db::DecisionScope::Path,
+                        Some(path),
+                        &question(path, false, shown, trash_enabled),
+                        &options(false, trash_enabled),
+                        &evidence(false, shown),
+                        now,
+                    )
+                })?;
+                self.decision_changes += 1;
+                logging::info(
+                    "A question about a file against a folder now shows what the cloud folder holds",
+                    &[
+                        ("path", path.display().to_string()),
+                        ("withdrawn_decision_id", open.id.to_string()),
+                        ("decision_id", id.to_string()),
+                    ],
+                );
+                self.announce_decisions(&[id], now);
             }
             return Ok(());
         }
@@ -7734,29 +7879,31 @@ impl DaemonRuntime {
             return Ok(());
         }
         let grace = Duration::from_secs(constants::engine::DECISION_APPLY_GRACE_SECONDS);
-        if self.state_db.decision_applied_since(
-            DECISION_KIND,
-            path,
-            now.checked_sub(grace)
-                .filter(|since| *since > SystemTime::UNIX_EPOCH)
-                .unwrap_or(SystemTime::UNIX_EPOCH),
-        )? {
+        if !at_once
+            && self.state_db.decision_applied_since(
+                DECISION_KIND,
+                path,
+                now.checked_sub(grace)
+                    .filter(|since| *since > SystemTime::UNIX_EPOCH)
+                    .unwrap_or(SystemTime::UNIX_EPOCH),
+            )?
+        {
             // An answer is still landing (a delete in flight); asking
             // again would be noise.
             return Ok(());
         }
-        let id = self.state_db.create_decision(
-            DECISION_KIND,
-            crate::state_db::DecisionScope::Path,
-            Some(path),
-            &question(path, local_is_dir, unvouched, trash_enabled),
-            &options(local_is_dir, trash_enabled),
-            &serde_json::json!({
-                "local": if local_is_dir { "directory" } else { "file" },
-                "cloud": if local_is_dir { "file" } else { "directory" },
-            }),
-            now,
-        )?;
+        let id = self.state_db.in_one_write(|db| {
+            crate::type_mismatch::end_earlier_answers(db, path)?;
+            db.create_decision(
+                DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(path),
+                &question(path, local_is_dir, shown, trash_enabled),
+                &options(local_is_dir, trash_enabled),
+                &evidence(local_is_dir, shown),
+                now,
+            )
+        })?;
         logging::warning(
             "Reconcile found a file/directory type mismatch; asking which side wins",
             &[
@@ -7774,7 +7921,9 @@ impl DaemonRuntime {
     /// removes the cloud side and lets the local side go up. The
     /// local move is echo-suppressed so the watcher's `Removed` never
     /// turns into a delete of the cloud side. `Ok(None)` says that a
-    /// worker still moves the local side to the trash.
+    /// worker still looks at the cloud side or moves the local side to
+    /// the trash. `Ok(Some(..))` says what the answer did, and the
+    /// answer is recorded as applied.
     fn apply_type_mismatch(
         &mut self,
         decision: &crate::state_db::DecisionRecord,
@@ -7791,6 +7940,18 @@ impl DaemonRuntime {
         if let Some(root) = self.sync_scope.local_root.as_deref() {
             crate::executor::verify_within_local_root(root, &path)?;
         }
+        // The answer looks at the cloud before it acts, and its removals
+        // go to the cloud: it waits as a deletion waits, in a pause,
+        // while the cloud root is not ready or in question, and under
+        // `Suspended`. A look or a move already under way is taken.
+        if !self.decision_cloud_looks.contains_key(&decision.id)
+            && !self.decision_discards.contains_key(&decision.id)
+            && (self.admits_no_work()
+                || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended)
+        {
+            return Ok(None);
+        }
+        let written = |error: crate::state_db::StateDbError| error.to_string();
         // An answer that keeps the cloud side takes the local side away.
         // The index rows at the path and under it describe what synced
         // before the clash: left in place, with no file here, they read
@@ -7804,6 +7965,60 @@ impl DaemonRuntime {
                 .map_err(|error| {
                     format!("cannot forget the rows of {}: {error}", path.display())
                 })?;
+        }
+        // An answer acts only on what its question was about: a file on
+        // one side and a folder on the other. Once a side is gone or of
+        // the other kind, nothing is left to decide, and the answer
+        // moves and removes nothing. While a worker moves the local
+        // side of this answer to the trash, the sides were read already.
+        let mut removes = None;
+        if !self.decision_discards.contains_key(&decision.id) {
+            match self.sides_still_clash(decision, &path, choice == OPTION_PREFER_LOCAL)? {
+                None => return Ok(None),
+                Some(SidesNow::Clash {
+                    local_is_dir,
+                    cloud,
+                }) => {
+                    if choice == OPTION_PREFER_LOCAL {
+                        match self.what_prefer_local_removes(
+                            decision,
+                            &path,
+                            local_is_dir,
+                            &cloud,
+                            now,
+                        )? {
+                            PreferLocal::Removes {
+                                forget_the_folder,
+                                rows,
+                            } => removes = Some((forget_the_folder, rows)),
+                            PreferLocal::AskedAgain(summary) => return Ok(Some(summary)),
+                        }
+                    }
+                }
+                Some(SidesNow::Ended) => {
+                    // What the user did at the name syncs as it would
+                    // with no question: a walk compares the name in the
+                    // folder that holds it, then walks the name. After
+                    // keep both or keep the cloud's, the rows at the
+                    // name are gone already: a side that the user
+                    // removed here is no removal for the cloud, and the
+                    // cloud side comes down.
+                    self.state_db
+                        .in_one_write(|db| {
+                            db.wake_retries_under(&path, now)?;
+                            db.enqueue_intents_coalesced(
+                                &[(path.clone(), PendingIntentKind::ReconcileSubtree, now)],
+                                crate::safeguards::IntentSource::Fresh,
+                            )?;
+                            db.mark_decision_applied(decision.id, now)
+                        })
+                        .map_err(written)?;
+                    self.give_a_holder_pass(&path);
+                    return Ok(Some(
+                        "nothing to do: the name is no longer a file against a folder".to_string(),
+                    ));
+                }
+            }
         }
         let summary = match choice {
             OPTION_KEEP_BOTH => {
@@ -7824,7 +8039,7 @@ impl DaemonRuntime {
                                 &[(copy.clone(), PendingIntentKind::Upload, now)],
                                 crate::safeguards::IntentSource::Fresh,
                             )
-                            .map_err(|error| error.to_string())?;
+                            .map_err(written)?;
                         format!(
                             "kept both: the local side moved to {}; the cloud side comes down under the original name",
                             copy.display()
@@ -7853,34 +8068,272 @@ impl DaemonRuntime {
                     .to_string()
             }
             OPTION_PREFER_LOCAL => {
-                // A Delete for the path removes the cloud side whatever
-                // it is (a directory expands into guarded per-entry
-                // deletes); a local file then uploads through the
-                // reconcile below, and a local directory through the
-                // subtree reconcile the completed delete enqueues.
-                // Approved: the cloud side was never synced here, so
-                // no index row vouches for it; the answer does.
+                // The removal rests on the rows of what the look read:
+                // a Delete for the path compares the cloud side with
+                // them (a folder expands into one guarded Delete for
+                // each entry), and keeps what changed since the look.
+                // A local file then uploads through the reconcile below,
+                // and a local folder through the subtree reconcile that
+                // the completed Delete queues. The rows, the Delete, and
+                // the record that the answer acted go in one write.
+                let (forget_the_folder, rows) = removes
+                    .take()
+                    .ok_or_else(|| "internal error: no look before the removal".to_string())?;
+                let local_root = self.sync_scope.local_root.clone();
                 self.state_db
-                    .enqueue_intents_coalesced_with(
-                        &[(path.clone(), PendingIntentKind::Delete, now)],
-                        crate::safeguards::IntentSource::Fresh,
-                        crate::state_db::Approval::NamedPath,
-                    )
-                    .map_err(|error| error.to_string())?;
+                    .in_one_write(|db| {
+                        if forget_the_folder {
+                            db.remove_sync_index_tree(&path)?;
+                        }
+                        for (here, entry) in &rows {
+                            db.set_sync_index_from_a_look(
+                                here,
+                                entry.size_bytes,
+                                entry.modified_at,
+                                entry.content_hash.as_deref(),
+                                entry.op_id.as_deref(),
+                                entry.id.as_deref(),
+                                now,
+                            )?;
+                        }
+                        db.enqueue_intents_coalesced_with(
+                            &[(path.clone(), PendingIntentKind::Delete, now)],
+                            crate::safeguards::IntentSource::Fresh,
+                            crate::state_db::Approval::Guards,
+                        )?;
+                        record_an_answer(db, &path, local_root.as_deref(), decision.id, now)
+                    })
+                    .map_err(written)?;
                 "preferred the local side: the cloud side is being removed; the local side goes up"
                     .to_string()
             }
             other => return Err(format!("no applier for choice {other:?}")),
         };
-        // The reconcile that follows materializes the winning side, and
-        // the work that failed at the clash is tried now, not at the
-        // end of its backoff.
-        self.state_db
-            .wake_retries_under(&path, now)
-            .map_err(|error| error.to_string())?;
-        self.enqueue_startup_reconstruction_reconcile(now)
-            .map_err(|error| format!("{error:?}"))?;
+        if choice != OPTION_PREFER_LOCAL {
+            let local_root = self.sync_scope.local_root.clone();
+            self.state_db
+                .in_one_write(|db| {
+                    record_an_answer(db, &path, local_root.as_deref(), decision.id, now)
+                })
+                .map_err(written)?;
+        }
+        if self.sync_scope.local_root.is_some() {
+            // A walk that kept its place read the sides before the
+            // answer.
+            self.forget_the_walk();
+            self.hold_other_work_behind_the_scan();
+        }
         Ok(Some(summary))
+    }
+
+    /// Whether the two sides of a `type-mismatch` question still have
+    /// the kinds that it asked about. The local side is read here; the
+    /// cloud side on a worker, which gives `Ok(None)` until it answers.
+    /// With `files`, the look also lists a cloud folder to the end.
+    fn sides_still_clash(
+        &mut self,
+        decision: &crate::state_db::DecisionRecord,
+        path: &Path,
+        files: bool,
+    ) -> Result<Option<SidesNow>, String> {
+        use vapor_providers::RemoteEntryKind;
+        // Read once for each look, not in each tick that waits for it.
+        let local_is_dir = match self.decision_cloud_looks.get(&decision.id) {
+            Some((_, local_is_dir, _)) => *local_is_dir,
+            None => {
+                self.state_db
+                    .decision_evidence_text(decision.id, "local")
+                    .map_err(|error| error.to_string())?
+                    .as_deref()
+                    == Some("directory")
+            }
+        };
+        let here = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Some(metadata.is_dir()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        if here != Some(local_is_dir) {
+            self.decision_cloud_looks.remove(&decision.id);
+            return Ok(Some(SidesNow::Ended));
+        }
+        let mut look = match self.decision_cloud_looks.remove(&decision.id) {
+            Some((_, _, look)) => look,
+            None => {
+                let remote = crate::executor::remote_path_of(
+                    &self.state_db,
+                    self.sync_scope.local_root.as_deref(),
+                    path,
+                )
+                .ok_or_else(|| format!("{} has no cloud path", path.display()))?;
+                let provider = self.app.provider_handle();
+                #[cfg(test)]
+                let hook = self.after_each_decision_look.clone();
+                crate::provider_jobs::ProviderCall::start(
+                    &self.provider_call_mode,
+                    "type-mismatch-look",
+                    move || {
+                        let entry = provider.stat(&remote)?;
+                        let subtree = match &entry {
+                            Some(entry) if files && entry.kind == RemoteEntryKind::Directory => {
+                                Some(crate::provider_jobs::list_subtree(
+                                    provider.as_ref(),
+                                    &remote,
+                                )?)
+                            }
+                            _ => None,
+                        };
+                        #[cfg(test)]
+                        if let Some(hook) = &hook {
+                            hook();
+                        }
+                        Ok(CloudSideLook { entry, subtree })
+                    },
+                )
+            }
+        };
+        let Some(looked) = look.take() else {
+            self.decision_cloud_looks
+                .insert(decision.id, (self.decision_rounds, local_is_dir, look));
+            return Ok(None);
+        };
+        let cloud = looked?.map_err(|error| {
+            format!(
+                "cannot look at the cloud side of {}: {error}",
+                path.display()
+            )
+        })?;
+        let wanted = if local_is_dir {
+            RemoteEntryKind::File
+        } else {
+            RemoteEntryKind::Directory
+        };
+        Ok(Some(
+            if cloud.entry.as_ref().map(|entry| entry.kind) == Some(wanted) {
+                SidesNow::Clash {
+                    local_is_dir,
+                    cloud,
+                }
+            } else {
+                SidesNow::Ended
+            },
+        ))
+    }
+
+    /// Checks a `prefer-local` answer against what its question showed:
+    /// the cloud files that the index could not vouch for. While the
+    /// cloud holds no other such file, and each one is the version
+    /// shown, the removal rests on rows of what the look read. Else
+    /// nothing moves: a new question asks again with what the cloud
+    /// holds, and the answer is recorded as applied in the same write.
+    fn what_prefer_local_removes(
+        &mut self,
+        decision: &crate::state_db::DecisionRecord,
+        path: &Path,
+        local_is_dir: bool,
+        cloud: &CloudSideLook,
+        now: SystemTime,
+    ) -> Result<PreferLocal, String> {
+        use crate::type_mismatch::{DECISION_KIND, evidence, options, question};
+        let read = |error: crate::state_db::StateDbError| {
+            format!("cannot read the index of {}: {error}", path.display())
+        };
+        let entry = cloud
+            .entry
+            .as_ref()
+            .ok_or_else(|| format!("{} has no cloud side", path.display()))?;
+        let (now_unvouched, rows) = if local_is_dir {
+            // The cloud file at the name: its row comes from the look,
+            // whether or not the index vouched for it.
+            let row = self.state_db.sync_index(path).map_err(read)?;
+            let unvouched = crate::type_mismatch::cloud_file_at_the_name(row.as_ref(), path, entry)
+                .into_iter()
+                .collect::<Vec<_>>();
+            (unvouched, vec![(path.to_path_buf(), entry.clone())])
+        } else {
+            let subtree = match &cloud.subtree {
+                Some(crate::provider_jobs::SubtreeListing::Settled(entries)) => entries,
+                _ => {
+                    return Err(format!(
+                        "the cloud folder {} changed while Vapor listed it",
+                        entry.path
+                    ));
+                }
+            };
+            let unvouched = crate::executor::files_the_index_cannot_vouch_for(
+                &self.state_db,
+                path,
+                &entry.path,
+                subtree,
+            )
+            .map_err(read)?;
+            // The other files of the cloud folder keep their rows, and
+            // their deletion compares each one with its row.
+            let named: std::collections::HashSet<&Path> =
+                unvouched.iter().map(|file| file.path.as_path()).collect();
+            let rows = subtree
+                .iter()
+                .filter(|listed| listed.kind == vapor_providers::RemoteEntryKind::File)
+                .filter_map(|listed| {
+                    let here = crate::executor::path_here_under(path, &entry.path, &listed.path)?;
+                    named
+                        .contains(here.as_path())
+                        .then(|| (here, listed.clone()))
+                })
+                .collect();
+            (unvouched, rows)
+        };
+        // Read in the tick that acts, not in each tick that waits.
+        let evidence_shown = self
+            .state_db
+            .decision_evidence(decision.id)
+            .map_err(|error| error.to_string())?;
+        let shown = crate::type_mismatch::shown(&evidence_shown);
+        let Some(files) = crate::type_mismatch::asked_again(&shown, &now_unvouched) else {
+            return Ok(PreferLocal::Removes {
+                forget_the_folder: local_is_dir,
+                rows,
+            });
+        };
+        let trash_enabled = self
+            .trash
+            .as_ref()
+            .is_some_and(|trash| trash.settings().enabled);
+        let id = self
+            .state_db
+            .in_one_write(|db| {
+                db.mark_decision_applied(decision.id, now)?;
+                crate::type_mismatch::end_earlier_answers(db, path)?;
+                db.create_decision(
+                    DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(path),
+                    &question(path, local_is_dir, &files, trash_enabled),
+                    &options(local_is_dir, trash_enabled),
+                    &evidence(local_is_dir, &files),
+                    now,
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        logging::warning(
+            "The cloud side of a file against a folder is not what the question showed; nothing moved, and the user is asked again",
+            &[
+                ("path", path.display().to_string()),
+                ("answered_decision_id", decision.id.to_string()),
+                ("decision_id", id.to_string()),
+            ],
+        );
+        self.announce_decisions(&[id], now);
+        Ok(PreferLocal::AskedAgain(format!(
+            "nothing moved: the cloud side is not what the question showed, and decision {id} asks again"
+        )))
     }
 
     /// Moves the local side of a `prefer-cloud` answer to the trash.
@@ -8411,6 +8864,7 @@ impl DaemonRuntime {
             dropped += self.scheduler.discard_pending_of_kind(kind);
             dropped += self.state_db.discard_queued_of_kind(kind)?;
         }
+        crate::type_mismatch::after_every_deletion_went(&mut self.state_db)?;
         if dropped > 0 {
             logging::info(
                 "Dropped deletions queued while the sync root was missing",
@@ -9321,6 +9775,25 @@ fn listings_in_flight(state: vapor_shared::ThrottleState) -> usize {
         ThrottleState::Light => constants::engine::RECONCILE_LISTINGS_IN_FLIGHT / 2,
         ThrottleState::Throttled | ThrottleState::Suspended => 1,
     }
+}
+
+/// The writes that record an applied answer about a file against a
+/// folder at `path`: the work that failed at the clash is tried now,
+/// not at the end of its backoff, and the whole-scope scan that brings
+/// the side that stays to the other side is queued. In one write with
+/// the record, so no answer is recorded as applied without its scan.
+fn record_an_answer(
+    db: &mut DurableStateDb,
+    path: &Path,
+    local_root: Option<&Path>,
+    decision_id: i64,
+    now: SystemTime,
+) -> Result<(), crate::state_db::StateDbError> {
+    db.wake_retries_under(path, now)?;
+    if let Some(root) = local_root {
+        db.enqueue_startup_reconcile_intent(root, now)?;
+    }
+    db.mark_decision_applied(decision_id, now)
 }
 
 /// The reason of a requeue at admission, which is no try. A row that
@@ -25941,7 +26414,7 @@ mod tests {
                 crate::type_mismatch::DECISION_KIND,
                 crate::state_db::DecisionScope::Path,
                 Some(&path),
-                &crate::type_mismatch::question(&path, true, None, true),
+                &crate::type_mismatch::question(&path, true, &[], true),
                 &crate::type_mismatch::options(true, true),
                 &serde_json::json!({}),
                 now,

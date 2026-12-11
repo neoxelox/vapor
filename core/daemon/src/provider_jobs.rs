@@ -1413,7 +1413,7 @@ fn run_probe(
 
 /// Lists every entry under `root`, parents before children, stopping
 /// at [`SUBTREE_LISTING_CAP`] entries.
-fn list_subtree(
+pub(crate) fn list_subtree(
     provider: &dyn vapor_providers::Provider,
     root: &RemotePath,
 ) -> Result<SubtreeListing, ProviderError> {

@@ -1273,6 +1273,7 @@ pub fn merge_after_an_answer(
     ] {
         state_db.discard_queued_of_kind(kind)?;
     }
+    crate::type_mismatch::after_every_deletion_went(state_db)?;
     Ok(paths + mirror)
 }
 
@@ -2237,7 +2238,7 @@ mod tests {
                 crate::type_mismatch::DECISION_KIND,
                 crate::state_db::DecisionScope::Path,
                 Some(&file),
-                &crate::type_mismatch::question(&file, false, None, true),
+                &crate::type_mismatch::question(&file, false, &[], true),
                 &crate::type_mismatch::options(false, true),
                 &serde_json::json!({}),
                 at(0),
