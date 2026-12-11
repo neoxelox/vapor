@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import VaporTestSupport
 
 @testable import VaporCore
 
@@ -107,93 +108,6 @@ func disablingAutoLaunchWithStopRequestsStoppingUninstall() throws {
 }
 
 @Test
-func startDaemonIfAllowedSurfacesDeferredOutcomeWithoutRetrying() throws {
-  let controller = RecordingServiceController()
-  controller.startResult = .relaunchDeferred(4)
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-
-  let result = try manager.startDaemonIfAllowed()
-
-  #expect(result == .relaunchDeferred(4))
-  #expect(controller.operations == ["start"])
-}
-
-@Test
-func stopDaemonForTerminationDelegatesToStop() throws {
-  let controller = RecordingServiceController()
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-
-  try manager.stopDaemonForTermination()
-
-  #expect(controller.operations == ["stop"])
-}
-
-@Test
-func autoLaunchEnabledReflectsCLIStatusReport() {
-  let controller = RecordingServiceController()
-  controller.statusSnapshot.autoLaunchEnabled = false
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-
-  #expect(manager.autoLaunchEnabled == false)
-}
-
-@Test
-func autoLaunchEnabledFallsBackToDefaultWhenCLIIsUnreachable() {
-  let manager = DaemonLifecycleManager(launchAgentController: ThrowingServiceController())
-
-  #expect(manager.autoLaunchEnabled == VaporConstants.Defaults.autoLaunch)
-}
-
-@Test
-func crashLoopPauseStateReflectsCLIStatusReport() throws {
-  let controller = RecordingServiceController()
-  controller.statusSnapshot.crashLoopPaused = true
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-
-  #expect(try manager.crashLoopPauseState())
-}
-
-@Test
-func acknowledgeCrashLoopPauseDelegatesToController() throws {
-  let controller = RecordingServiceController()
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-
-  try manager.acknowledgeCrashLoopPause()
-
-  #expect(controller.operations == ["acknowledge"])
-}
-
-@Test
-func acknowledgeCrashLoopPausePropagatesCLIFailure() {
-  let manager = DaemonLifecycleManager(launchAgentController: ThrowingServiceController())
-
-  #expect(throws: (any Error).self) {
-    try manager.acknowledgeCrashLoopPause()
-  }
-}
-
-@Test
-func crashLoopPauseStatePropagatesCLIFailureInsteadOfReportingHealthy() {
-  let manager = DaemonLifecycleManager(launchAgentController: ThrowingServiceController())
-
-  #expect(throws: (any Error).self) {
-    _ = try manager.crashLoopPauseState()
-  }
-}
-
-@Test
-func checkDaemonHealthDelegatesToController() throws {
-  let controller = RecordingServiceController()
-  controller.healthOutcome = .restartDeferred(2)
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-
-  let outcome = try manager.checkDaemonHealth()
-
-  #expect(outcome == .restartDeferred(2))
-  #expect(controller.operations == ["check"])
-}
-
-@Test
 func loginItemRegistrationFailureDoesNotBlockDaemonLifecycle() throws {
   let controller = RecordingServiceController()
   let manager = DaemonLifecycleManager(
@@ -205,121 +119,6 @@ func loginItemRegistrationFailureDoesNotBlockDaemonLifecycle() throws {
 
   #expect(result == .started)
   #expect(controller.operations == ["bootstrap"])
-}
-
-@Test
-func restartDelegatesToTheControllerOnTheLifecycleQueue() throws {
-  let controller = RecordingServiceController()
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
-  let result = try manager.restartDaemon()
-  #expect(result == .started)
-  #expect(controller.operations == ["restart"])
-}
-
-// MARK: - Fakes
-
-final class RecordingServiceController: LaunchAgentControlling {
-  var operations: [String] = []
-  var bootstrapResult: DaemonLifecycleActionResult = .started
-  var installResult: DaemonLifecycleActionResult = .started
-  var uninstallResult: DaemonLifecycleActionResult = .unchanged
-  var startResult: DaemonLifecycleActionResult = .started
-  var healthOutcome: ServiceHealthOutcome = .running
-  var liveStatus = DaemonStatusSnapshot(
-    runState: "running",
-    throttleState: "idle",
-    throttleReason: "idle and cool",
-    provider: "filesystem",
-    queued: 0,
-    failed: 0
-  )
-  var statusSnapshot = ServiceStatusSnapshot(
-    status: "running",
-    label: VaporConstants.Daemon.launchAgentLabel,
-    autoLaunchEnabled: true,
-    crashLoopPaused: false,
-    consecutiveCrashes: 0
-  )
-
-  func bootstrap() throws -> DaemonLifecycleActionResult {
-    operations.append("bootstrap")
-    return bootstrapResult
-  }
-
-  func installAndEnable() throws -> DaemonLifecycleActionResult {
-    operations.append("install")
-    return installResult
-  }
-
-  func disableAndUninstall(stopDaemonNow: Bool) throws -> DaemonLifecycleActionResult {
-    operations.append(stopDaemonNow ? "uninstall(stop-now)" : "uninstall(keep-running)")
-    return uninstallResult
-  }
-
-  func startDaemon() throws -> DaemonLifecycleActionResult {
-    operations.append("start")
-    return startResult
-  }
-
-  func stopDaemon() throws {
-    operations.append("stop")
-  }
-
-  func status() throws -> ServiceStatusSnapshot {
-    statusSnapshot
-  }
-
-  func checkDaemonHealth() throws -> ServiceHealthOutcome {
-    operations.append("check")
-    return healthOutcome
-  }
-
-  func acknowledgeCrashLoopPause() throws {
-    operations.append("acknowledge")
-    statusSnapshot.crashLoopPaused = false
-  }
-
-  func restartDaemon() throws -> DaemonLifecycleActionResult {
-    operations.append("restart")
-    return startResult
-  }
-
-  func daemonStatus() throws -> DaemonStatusSnapshot {
-    operations.append("status")
-    return liveStatus
-  }
-  func reconcile() throws {}
-
-  func signIn(profile _: String) throws {}
-}
-
-private struct ThrowingServiceController: LaunchAgentControlling {
-  struct ControllerError: Error {}
-
-  func bootstrap() throws -> DaemonLifecycleActionResult { throw ControllerError() }
-
-  func installAndEnable() throws -> DaemonLifecycleActionResult { throw ControllerError() }
-
-  func disableAndUninstall(stopDaemonNow _: Bool) throws -> DaemonLifecycleActionResult {
-    throw ControllerError()
-  }
-
-  func startDaemon() throws -> DaemonLifecycleActionResult { throw ControllerError() }
-
-  func stopDaemon() throws { throw ControllerError() }
-
-  func status() throws -> ServiceStatusSnapshot { throw ControllerError() }
-
-  func checkDaemonHealth() throws -> ServiceHealthOutcome { throw ControllerError() }
-
-  func acknowledgeCrashLoopPause() throws { throw ControllerError() }
-
-  func restartDaemon() throws -> DaemonLifecycleActionResult { throw ControllerError() }
-
-  func daemonStatus() throws -> DaemonStatusSnapshot { throw ControllerError() }
-  func reconcile() throws { throw ControllerError() }
-
-  func signIn(profile _: String) throws { throw ControllerError() }
 }
 
 @Test
@@ -368,6 +167,29 @@ func disablingAutoLaunchClearsTheLoginItemOutcome() throws {
 
   #expect(manager.lastLoginItemRegistrationOutcome() == .unavailable)
 }
+
+@Test
+func aRefusedChangeLeavesTheLoginItemAlone() {
+  let controller = RecordingServiceController()
+  controller.failure = RecordingServiceController.Failure()
+  let loginItem = RecordingLoginItemController()
+  let manager = DaemonLifecycleManager(
+    launchAgentController: controller,
+    loginItemController: loginItem
+  )
+
+  #expect(throws: RecordingServiceController.Failure.self) {
+    try manager.setAutoLaunchEnabled(true)
+  }
+  #expect(throws: RecordingServiceController.Failure.self) {
+    try manager.setAutoLaunchEnabled(false)
+  }
+
+  // The app starts at login exactly when the daemon does.
+  #expect(loginItem.operations.isEmpty)
+}
+
+// MARK: - Fakes
 
 private final class RecordingLoginItemController: LoginItemControlling {
   var operations: [String] = []

@@ -34,7 +34,8 @@ contributor holds nothing of a test.
 - **The driver**: `tools/vm/driver`, a small Swift tool that runs
   inside the guest only. It reads the controls of the app through the
   accessibility API of macOS and sends pointer clicks, the way a
-  user's hand does.
+  user's hand does. It opens a menu with the accessibility press; see
+  [How the harness clicks](#how-the-harness-clicks).
 - **A scenario** proves one behaviour. It acts through the driver and
   through the installed `vapor` CLI in the guest, and it keeps a
   screenshot of each step.
@@ -414,7 +415,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V02 `first-start` | fresh | The first start registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
 | V03 `start-at-login` | fresh | After a restart of the Mac the app, the daemon, and the supervisor run again, and no window opens. |
 | V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |
-| V10 `menu` | shared | A click on the menu bar item opens a menu with a status line and every action; a second click closes it. |
+| V10 `menu` | shared | A press of the pointer on the menu bar item opens a menu, which has a status line and every action; a click on the item closes it. |
 | V11 `main-window` | shared | Open Vapor shows the main window, a second Open Vapor focuses it, and closing it leaves the menu bar item and the daemon. |
 | V12 `settings` | shared | A setting changed in the Settings window reaches `vapor.json`. |
 | V13 `quit` | shared | Quit Vapor stops the daemon and ends the app, and nothing starts them again. |
@@ -424,19 +425,27 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V23 `state-paused` | shared | After `vapor pause` the app shows Paused. |
 | V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows Error, the reason, and that one question waits. |
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
+| V42 `state-checking` | shared | Until the daemon answers, an app that starts says Checking in the menu and on the Dashboard, with no provider. With a daemon that is up it shows the daemon's state right after its start. |
+| V43 `state-after-an-action` | shared | A click that switches the background service off and one that switches it on each show the new state of the daemon at once, both inside the time between two reads of the timer. |
+| V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause. The app still shows the pause after Quit Vapor and a new start, says why nothing starts, and offers no restart. Acknowledge and resume ends the pause and starts the daemon. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
 | V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Dashboard names its folder and says why. |
 | V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Dashboard says so while it waits, and the file syncs once its writes stop. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
-| V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key. |
+| V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Dashboard says why under it. |
+| V45 `first-start-writes-no-default` | fresh | After the first start `vapor.json` holds the start-at-login choice and the identity of the device and no other setting, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
 | V32 `a-sandbox-never-changes-the-real-service` | fresh | No `vapor service` or `vapor config set autoLaunch` run with another `VAPOR_DIR` or another `HOME` removes, replaces, or stops the service of the real install. |
 | V39 `no-keychain-sign-in` | shared | With no login keychain in its home directory, a write of the secret store ends at once with the reason, `vapor auth login` gives the reason before it reads a token or opens the browser, `vapor auth status` says signed-out, and no keychain dialog opens. |
 | V40 `keychain-sign-in` | shared | With the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names only the daemon and the CLI of the app. Another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again. Over an item that another program made, a sign-in fails with what to do in Keychain Access, never says that it signed in, and keeps the item. On a locked keychain a sign-in says how to unlock it before it reads a token or opens the browser, and removes nothing; a daemon that starts then waits with that reason, which the app shows under its status, asks for no sign-in, and reads the sign-in once the keychain is unlocked. |
+| V44 `failed-sign-in-says-why` | shared | A Sign In of the app that fails shows the reason of the CLI under its button and in the menu, and a sign-in that works takes the notice and the reason away. |
 | V41 `finder-puts-back-a-trashed-file` | shared | With `trash.useSystem` on (the default trash is Vapor's own folder), a file that a deletion in the cloud folder sends to the trash of macOS has Put Back in Finder, and the file that Put Back returns reaches the cloud folder again, with nothing else changed. |
+| V71 `menu-on-a-slow-mac` | shared | The steps of the harness reach the app also when every click is a press of 900 ms, as on a Mac that stands still in the middle of a click: the menu opens, its item acts, a control of the window acts, and the menu closes. |
 
-The app reads the daemon's state on a 30-second timer, so a scenario
-that waits for a state on the screen waits up to one read.
+The app reads the daemon's state when it starts, after each action in
+the app, and on a 30-second timer. A scenario that changes the state
+from outside the app, through the CLI or a file, waits up to one read
+of the timer for the screen.
 
 ### The service of another install
 
@@ -505,6 +514,42 @@ what it was asked, and a watch of 15 seconds for what must not happen,
 which is longer than the 10 seconds after which launchd starts a job
 that is kept alive again. Each line says how long its point took, and
 a point that failed because a wait ran out says so.
+
+### How the harness clicks
+
+A pointer click is two events, the press and the release of the
+button. The driver sends them 60 ms apart. A guest on a loaded Mac can
+stand still between the two, so a click can last longer. Measured on
+2026-12-11 in a manual guest:
+
+- macOS keeps a menu open after a press of up to 430 ms, and closes it
+  at the release after a press of 590 ms or more. Event times that the
+  driver sets itself change nothing.
+- On a Mac that compiled at the same time, one click of 60 ms lasted
+  306 ms, and the driver stood still for 1.2 seconds once, in 45
+  starts of the app.
+- The accessibility press opened the menu in 50 of 50 starts of the
+  app, 25 of them with 12 busy processes in the guest, and also while
+  the app was stopped for 4 seconds.
+- An item of the open menu, a row of the sidebar, and the click that
+  closes the menu act after a press of 900 ms: a control acts at the
+  release.
+
+So `ctx.open_menu()` uses the accessibility press, which has no length
+that a loaded Mac could stretch. `ctx.app().click()` is a pointer
+click, because it is what a user does, and for every other control its
+length does not matter. A scenario opens the menu with
+`ctx.open_menu()` or `ctx.click_menu_item()`, never with a click on the
+menu bar item.
+
+Two scenarios keep this true. `V10` proves that the pointer opens the
+menu: it holds the button down until the menu is on the screen, so the
+length of the press does not matter there either. `V71` makes every
+click last 900 ms.
+
+The message of a failure about the menu says how long the click was, or
+whether the app answered the accessibility press. An app does not
+answer the press that opens its menu.
 
 ### The pace of the daemon in a guest
 

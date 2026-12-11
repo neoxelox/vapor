@@ -77,10 +77,6 @@ public struct VaporConfiguration: Codable, Equatable, Sendable {
   /// costs the rest of the configuration. Not written back.
   public var invalidKeys: [String] = []
 
-  /// Every key the app models and may write. `deviceId` is the daemon's.
-  public static let modelledKeys: Set<String> = Set(
-    CodingKeys.allCases.map(\.stringValue).filter { $0 != VaporConstants.ConfigKeys.deviceId })
-
   /// The configured provider kind. The app does not model `provider`
   /// as a first-class field (it lives in `additionalKeys` so app-side
   /// saves preserve it verbatim); this read-only view feeds the UI.
@@ -286,14 +282,14 @@ public final class VaporConfigurationStore {
   }
 
   public func loadResult() -> VaporConfigurationLoadResult {
-    let vaporDirectoryURL = resolveVaporDirectoryURL()
-    let configurationURL = VaporPaths.configurationFileURL(vaporDirectoryURL: vaporDirectoryURL)
+    let configurationURL = VaporPaths.configurationFileURL(
+      vaporDirectoryURL: resolveVaporDirectoryURL())
 
+    // A read writes nothing. A value in the file wins over a default,
+    // so a default that is written down would hide the better one of a
+    // later build.
     guard fileManager.fileExists(atPath: configurationURL.path) else {
-      return persistDefaultConfiguration(
-        at: configurationURL,
-        vaporDirectoryURL: vaporDirectoryURL
-      )
+      return VaporConfigurationLoadResult(configuration: VaporConfiguration(), issue: nil)
     }
 
     do {
@@ -328,50 +324,6 @@ public final class VaporConfigurationStore {
       )
       return VaporConfigurationLoadResult(
         configuration: VaporConfiguration(),
-        issue: VaporConfigurationLoadIssue(
-          configPath: configurationURL.path,
-          reason: String(describing: error)
-        )
-      )
-    }
-  }
-
-  /// Seeds the default configuration on first launch with an *exclusive*
-  /// create (no fileExists→write TOCTOU): if a concurrently-starting
-  /// daemon wins the create race, adopt the file it wrote rather than
-  /// clobbering its `deviceId`/runtime-owned keys; a genuine write failure
-  /// (read-only, full disk) is surfaced as a load issue instead of being
-  /// swallowed by `try?` and reported as a clean, persisted config.
-  private func persistDefaultConfiguration(
-    at configurationURL: URL,
-    vaporDirectoryURL: URL
-  ) -> VaporConfigurationLoadResult {
-    let defaultConfiguration = VaporConfiguration()
-    do {
-      try VaporPaths.prepareRuntimeDirectories(
-        vaporDirectoryURL: vaporDirectoryURL,
-        fileManager: fileManager
-      )
-      let data = try encoder.encode(defaultConfiguration)
-      try data.write(to: configurationURL, options: .withoutOverwriting)
-      try VaporPaths.ensurePrivateFile(at: configurationURL, fileManager: fileManager)
-      return VaporConfigurationLoadResult(configuration: defaultConfiguration, issue: nil)
-    } catch let error as CocoaError where error.code == .fileWriteFileExists {
-      // Lost the exclusive-create race: adopt the winner's file.
-      if let onDisk = decodeOnDisk(at: configurationURL) {
-        return VaporConfigurationLoadResult(configuration: onDisk, issue: nil)
-      }
-      return VaporConfigurationLoadResult(configuration: defaultConfiguration, issue: nil)
-    } catch {
-      logger.error(
-        "Failed to seed default vapor configuration on first launch",
-        metadata: [
-          "config_path": configurationURL.path,
-          "error": String(describing: error),
-        ]
-      )
-      return VaporConfigurationLoadResult(
-        configuration: defaultConfiguration,
         issue: VaporConfigurationLoadIssue(
           configPath: configurationURL.path,
           reason: String(describing: error)
@@ -449,16 +401,6 @@ public final class VaporConfigurationStore {
   private static func isBlank(_ data: Data) -> Bool {
     String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
       .isEmpty
-  }
-
-  /// Best-effort decode of the current on-disk configuration (nil on a
-  /// missing, unreadable, or corrupt file), used to adopt the file a
-  /// concurrently starting daemon wrote first.
-  private func decodeOnDisk(at configurationURL: URL) -> VaporConfiguration? {
-    guard let data = try? Data(contentsOf: configurationURL) else {
-      return nil
-    }
-    return try? decoder.decode(VaporConfiguration.self, from: data)
   }
 
   public func resolveVaporDirectoryURL() -> URL {

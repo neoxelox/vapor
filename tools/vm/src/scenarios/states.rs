@@ -1,18 +1,22 @@
 //! What the app shows for each state of the daemon. The daemon is put
 //! into the state through the CLI and the two sync folders, and the
-//! scenario reads the menu and the Dashboard. The app reads the daemon
-//! on a timer, so each assertion waits for the next read.
+//! scenario reads the menu and the Dashboard. For a change that the app
+//! did not start, the next read is the timer's, so an assertion waits
+//! for it.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::service::HEALTH_TICK_INTERVAL_SECONDS;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, DASHBOARD_OTHER_VOLUME, DASHBOARD_STATUS, DASHBOARD_STILL_WRITTEN,
-    DASHBOARD_SYNC_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_DECISIONS,
-    NOTICE_RESTART_REQUIRED, PROCESS_TIMEOUT, SIDEBAR_DASHBOARD, STATUS_TIMEOUT, Scenario, Start,
+    CLOUD_ROOT, Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_OTHER_VOLUME, DASHBOARD_STATUS,
+    DASHBOARD_STILL_WRITTEN, DASHBOARD_SYNC_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW,
+    MENU_ACKNOWLEDGE, MENU_BAR_ITEM, MENU_QUIT, MENU_RESTART, NOTICE_ACTION_FAILURE,
+    NOTICE_DECISIONS, NOTICE_RESTART_REQUIRED, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DASHBOARD,
+    STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
@@ -81,6 +85,27 @@ pub fn scenarios() -> Vec<Scenario> {
             guest: GuestKind::Shared(Start::Profile),
             run: file_still_written,
         },
+        Scenario {
+            id: "V42",
+            name: "state-checking",
+            proves: "until the daemon answers, an app that starts says Checking in the menu and on the Dashboard, with no provider; with a daemon that is up it shows the daemon's state right after its start and not at the next 30-second read",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: checking,
+        },
+        Scenario {
+            id: "V43",
+            name: "state-after-an-action",
+            proves: "a click that switches the background service off and one that switches it on each show the new state of the daemon at once: both inside the time between two reads of the 30-second timer",
+            guest: GuestKind::Shared(Start::Profile),
+            run: after_an_action,
+        },
+        Scenario {
+            id: "V46",
+            name: "state-crash-loop-pause",
+            proves: "a daemon that crashes again and again ends in the crash-loop pause, which the app still shows after Quit Vapor and a new start, with no restart on offer; Acknowledge and resume ends the pause and starts the daemon",
+            guest: GuestKind::Shared(Start::Profile),
+            run: crash_loop_pause,
+        },
     ]
 }
 
@@ -136,7 +161,6 @@ fn unconfigured(ctx: &mut Ctx) -> Result<(), Failure> {
 fn idle(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
     ctx.open_main_window()?;
-    // Before its first read of the daemon the app already says Idle.
     // The line under the status comes from the daemon only, so its
     // text proves that the state on the screen is one the daemon gave.
     let detail = ctx.app().wait(
@@ -590,4 +614,196 @@ fn file_still_written_steps(ctx: &mut Ctx) -> Result<(), Failure> {
         || ctx.app().lacks(DASHBOARD_STILL_WRITTEN, Some(MAIN_WINDOW)),
     )?;
     ctx.shot("file-written")
+}
+
+fn checking(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "unconfigured")?;
+    let outcome = checking_steps(ctx);
+    // A process that is stopped does not take the signal that ends it,
+    // so the reset before the next scenario needs it to run.
+    let resumed = ctx.guest.sh_ok("pkill -CONT -x vapord");
+    outcome.and(resumed.map(drop))
+}
+
+fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
+    // A daemon that is stopped in its tracks keeps its socket and gives
+    // no answer, as one that has just started does for a moment.
+    ctx.guest.sh_ok("pkill -STOP -x vapord")?;
+    ctx.restart_app()?;
+
+    let label = ctx.copy.get("sync_state_checking_label")?.to_string();
+    let line = ctx.wait_menu_text("sync_state_checking_label")?;
+    ensure!(
+        line.text() == label,
+        "before the daemon answers, the menu must say \"{label}\" and no more: \"{}\"",
+        line.text()
+    );
+    ctx.shot("checking-menu")?;
+    ctx.open_main_window()?;
+    let line = ctx.wait_text(
+        DASHBOARD_STATUS,
+        Some(MAIN_WINDOW),
+        "sync_state_checking_label",
+        READ_TIMEOUT,
+    )?;
+    ensure!(
+        line.text() == label,
+        "before the daemon answers, the Dashboard must say \"{label}\" and no more: \"{}\"",
+        line.text()
+    );
+    ctx.shot("checking")?;
+
+    // The daemon answers again, and the app starts next to a daemon
+    // that is up. A daemon with no profile is Paused, a state that the
+    // app can only have from its first read.
+    ctx.guest.sh_ok("pkill -CONT -x vapord")?;
+    wait_run_state(ctx, "unconfigured")?;
+    ctx.restart_app()?;
+    let started = Instant::now();
+    ctx.open_main_window()?;
+    ctx.wait_text(
+        DASHBOARD_STATUS,
+        Some(MAIN_WINDOW),
+        "sync_state_paused_label",
+        READ_TIMEOUT,
+    )?;
+    ctx.note(format!(
+        "the state of the daemon was on the Dashboard {:.1} s after the menu bar item appeared",
+        started.elapsed().as_secs_f64()
+    ));
+    ctx.shot("first-answer")
+}
+
+fn after_an_action(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "running")?;
+    expect_state(ctx, "sync_state_idle_label", "before")?;
+
+    // Two states that only two reads can show. The timer needs a whole
+    // interval between two of its reads, so both within one interval
+    // come from the reads that follow the clicks.
+    let interval = Duration::from_secs(HEALTH_TICK_INTERVAL_SECONDS);
+    let started = Instant::now();
+    ctx.app().click(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    ctx.wait_text(
+        DASHBOARD_STATUS,
+        Some(MAIN_WINDOW),
+        "sync_state_stopped_label",
+        READ_TIMEOUT,
+    )?;
+    let off = started.elapsed();
+    ctx.shot("service-off")?;
+    ctx.app().click(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    let shown = wait_started_daemon_shown(ctx)?;
+    let both = started.elapsed();
+    ensure!(
+        both < interval,
+        "the two states took {:.1} s, so the timer can have shown one of them",
+        both.as_secs_f64()
+    );
+    ctx.note(format!(
+        "Stopped was on the Dashboard {:.1} s after the first click, and \"{}\" {:.1} s after it",
+        off.as_secs_f64(),
+        shown.text(),
+        both.as_secs_f64()
+    ));
+    ctx.shot("service-on-again")?;
+    wait_run_state(ctx, "running")
+}
+
+/// Waits for the Dashboard to show the state of a daemon that a click
+/// started. The click is input, so that daemon can say Throttled.
+fn wait_started_daemon_shown(ctx: &Ctx) -> Result<Node, Failure> {
+    let up = [
+        ctx.copy.get("sync_state_idle_label")?,
+        ctx.copy.get("sync_state_throttled_label")?,
+    ];
+    ctx.app().wait(
+        DASHBOARD_STATUS,
+        Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        "the Dashboard to show the state of the daemon that started",
+        |node| up.iter().any(|label| node.text().starts_with(label)),
+    )
+}
+
+/// How long the kills take that end in the pause. The guard lets the
+/// first restart through at once and waits longer before each later one,
+/// and the supervisor takes a few seconds to see each exit.
+const CRASH_LOOP_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn service_status(ctx: &Ctx) -> Result<serde_json::Value, Failure> {
+    Ok(serde_json::from_str(
+        &ctx.vapor_ok("service status --json")?,
+    )?)
+}
+
+fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "running")?;
+    let mut kills = 0;
+    wait_until(
+        CRASH_LOOP_TIMEOUT,
+        "the crash-loop guard to pause the daemon that crashes",
+        || {
+            if ctx.guest.succeeds("pkill -KILL -x vapord") {
+                kills += 1;
+            }
+            service_status(ctx).is_ok_and(|status| status["crashLoop"]["paused"] == true)
+        },
+    )?;
+    ctx.note(format!("the pause came after {kills} kills of the daemon"));
+    ctx.open_main_window()?;
+    ctx.wait_text(
+        DASHBOARD_STATUS,
+        Some(MAIN_WINDOW),
+        "sync_state_error_label",
+        STATUS_TIMEOUT,
+    )?;
+    ctx.wait_menu_text("crash_loop_paused_title")?;
+    ctx.shot("paused")?;
+
+    // Quit Vapor stops the daemon on purpose. The pause outlives that,
+    // and no start works before the user ends it.
+    ctx.click_menu_item(MENU_QUIT)?;
+    wait_until(PROCESS_TIMEOUT, "the app to end", || {
+        !ctx.process_runs("Vapor")
+    })?;
+    ctx.launch_app()?;
+    ctx.open_main_window()?;
+    ctx.wait_text(
+        DASHBOARD_STATUS,
+        Some(MAIN_WINDOW),
+        "sync_state_error_label",
+        READ_TIMEOUT,
+    )?;
+    let reason = ctx.wait_text(
+        NOTICE_ACTION_FAILURE,
+        Some(MAIN_WINDOW),
+        MENU_ACKNOWLEDGE,
+        READ_TIMEOUT,
+    )?;
+    ctx.note(format!("the Dashboard says why: {}", reason.text()));
+    ctx.shot("paused-after-a-new-start")?;
+    ctx.wait_menu_text("crash_loop_paused_title")?;
+    let restart = ctx
+        .app()
+        .wait_for(&ctx.menu_item(MENU_RESTART)?, Some(MENU_BAR_ITEM))?;
+    ensure!(
+        !restart.is_enabled(),
+        "in the pause no restart works, and the menu offers one"
+    );
+    ctx.shot("paused-after-a-new-start-menu")?;
+
+    ctx.click_menu_item(MENU_ACKNOWLEDGE)?;
+    let shown = wait_started_daemon_shown(ctx)?;
+    ctx.note(format!(
+        "after the acknowledgement the Dashboard shows: {}",
+        shown.text()
+    ));
+    wait_run_state(ctx, "running")?;
+    let status = service_status(ctx)?;
+    ensure!(
+        status["crashLoop"]["paused"] == false && status["health"] == "running",
+        "the service did not leave the pause: {status}"
+    );
+    ctx.shot("resumed")
 }

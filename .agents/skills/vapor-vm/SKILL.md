@@ -119,9 +119,10 @@ transition, a state that changes while you look); for a screen that
 does not move, the screenshots are the evidence, and a video of it is
 a still picture.
 
-The app reads the daemon's state on a 30-second timer. A scenario that
-waits for a state on the screen can take that long; that is not a
-hang.
+The app reads the daemon's state at its start, after each action in
+the app, and on a 30-second timer. A scenario that changes the state
+from outside the app waits for the timer, so it can take that long;
+that is not a hang.
 
 ## Mode 3: manual guest
 

@@ -1,0 +1,105 @@
+import Foundation
+
+/// What the app does through the `vapor` CLI or in `vapor.json`, named
+/// so that a failure shows at the control of its action.
+public enum ShellAction: String, CaseIterable, Codable, Sendable {
+  /// The start of the daemon together with the app. The start-at-login
+  /// setting is what asks for it, so a failure shows there.
+  case bootstrap
+  case startAtLogin
+  case stopNow
+  case acknowledgeCrashLoop
+  case syncNow
+  case restart
+  case signIn
+  case ignoreFiles
+  case ignoreRules
+  case language
+
+  /// The catalog key of the sentence that says what did not happen. Its
+  /// one argument is the reason.
+  public var failureLocalizationKey: String {
+    switch self {
+    case .bootstrap:
+      return "action_failed_bootstrap_format"
+    case .startAtLogin:
+      return "action_failed_start_at_login_format"
+    case .stopNow:
+      return "action_failed_stop_now_format"
+    case .acknowledgeCrashLoop:
+      return "action_failed_acknowledge_format"
+    case .syncNow:
+      return "action_failed_sync_now_format"
+    case .restart:
+      return "action_failed_restart_format"
+    case .signIn:
+      return "action_failed_sign_in_format"
+    case .ignoreFiles, .ignoreRules, .language:
+      return "action_failed_setting_format"
+    }
+  }
+}
+
+/// An action that did not work, and why.
+public struct ActionFailure: Equatable, Codable, Sendable {
+  public var action: ShellAction
+  public var reason: String
+
+  public init(action: ShellAction, reason: String) {
+    self.action = action
+    self.reason = reason
+  }
+}
+
+extension VaporLocalizedCatalog {
+  /// Why an action failed, for a person: the words of the CLI when it
+  /// gave any, and the app's own when it could not.
+  public func reason(for error: any Error) -> String {
+    if let held = error as? DaemonStartHeldBack {
+      return held.seconds.isFinite
+        ? formatted("failure_reason_start_held_back_format", Int64(held.seconds.rounded(.up)))
+        : formatted(
+          "failure_reason_crash_loop_paused_format", text("menubar_acknowledge_crash_loop_pause"))
+    }
+    guard let error = error as? VaporCLIServiceError else {
+      return (error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription
+    }
+    switch error {
+    case .refused(_, let reason) where !reason.isEmpty:
+      return reason
+    case .commandFailed(_, let exitCode, let standardError):
+      return VaporCLIServiceError.message(in: standardError)
+        ?? formatted("failure_reason_exit_code_format", Int64(exitCode))
+    case .timedOut(_, let seconds):
+      return formatted("failure_reason_timed_out_format", Int64(seconds))
+    case .cliExecutableMissing:
+      return text("failure_reason_cli_missing")
+    case .malformedResponse, .refused:
+      return text("failure_reason_unreadable")
+    }
+  }
+}
+
+extension VaporCLIServiceError {
+  /// What `vapor` puts before each message on its standard error.
+  private static let messagePrefix = "vapor: "
+  /// Messages that are no reason: the command went on after them.
+  private static let asidePrefixes = ["warning: ", "note: "]
+
+  /// The error that ended the command: the last message on its standard
+  /// error, which can be longer than a line. `nil` when there is none.
+  /// What comes before it (a warning, the address of a sign-in page) is
+  /// not the reason.
+  static func message(in standardError: String) -> String? {
+    let lines = standardError.components(separatedBy: .newlines)
+    guard let start = lines.lastIndex(where: { $0.hasPrefix(messagePrefix) }) else {
+      return nil
+    }
+    let message = lines[start...].joined(separator: "\n").dropFirst(messagePrefix.count)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !message.isEmpty, !asidePrefixes.contains(where: message.hasPrefix) else {
+      return nil
+    }
+    return message
+  }
+}

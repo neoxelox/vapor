@@ -4,81 +4,51 @@ import Testing
 @testable import VaporCore
 
 @Test
-func loadCreatesDefaultConfigurationAndRuntimeDirectories() throws {
+func aLoadWithNoFileGivesTheDefaultsAndWritesNothing() throws {
   let fileManager = FileManager.default
   let rootURL = fileManager.temporaryDirectory
     .appendingPathComponent("vapor-config-tests")
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? fileManager.removeItem(at: rootURL) }
   let store = VaporConfigurationStore(
     fileManager: fileManager,
     environment: ["VAPOR_DIR": rootURL.path]
   )
 
-  let configuration = store.load()
+  let result = store.loadResult()
 
-  #expect(configuration.autoLaunch == true)
-  #expect(configuration.useGitignore == true)
-  #expect(configuration.useVaporignore == true)
-  #expect(configuration.localRoot == nil, "a root exists only when the user set it")
-  #expect(configuration.cloudRoot == nil)
-  #expect(configuration.preIgnoreRules == VaporConfiguration.defaultPreIgnoreRules)
-  #expect(configuration.postIgnoreRules == VaporConfiguration.defaultPostIgnoreRules)
-  #expect(configuration.language == VaporConfiguration.defaultLanguage)
-  #expect(configuration.timelineLimit == 1000)
-  #expect(
-    fileManager.fileExists(atPath: VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL).path)
-  )
-  #expect(
-    fileManager.fileExists(atPath: VaporPaths.logsDirectoryURL(vaporDirectoryURL: rootURL).path))
-  #expect(
-    fileManager.fileExists(atPath: VaporPaths.stateDirectoryURL(vaporDirectoryURL: rootURL).path))
-  // One root with no other is half a profile, which the daemon reads
-  // as an error. The file the app seeds holds neither.
-  let seeded = try String(
-    contentsOf: VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL), encoding: .utf8)
-  #expect(!seeded.contains("localRoot"))
-  #expect(!seeded.contains("cloudRoot"))
-
-  try fileManager.removeItem(at: rootURL)
+  #expect(result.configuration == VaporConfiguration())
+  #expect(result.configuration.localRoot == nil, "a root exists only when the user set it")
+  #expect(result.issue == nil)
+  #expect(!fileManager.fileExists(atPath: rootURL.path))
 }
 
 @Test
-func savePersistsConfigurationInResolvedRuntimeDirectory() throws {
+func aSaveIntoNoFileWritesTheChangedKeyAlone() throws {
   let fileManager = FileManager.default
   let rootURL = fileManager.temporaryDirectory
     .appendingPathComponent("vapor-config-tests")
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? fileManager.removeItem(at: rootURL) }
   let store = VaporConfigurationStore(
     fileManager: fileManager,
     environment: ["VAPOR_DIR": rootURL.path]
   )
+  var configuration = store.load()
 
-  let configuration = VaporConfiguration(
-    autoLaunch: false,
-    useGitignore: false,
-    useVaporignore: false,
-    localRoot: "~/Desktop/Vapor",
-    cloudRoot: "/RemoteVapor",
-    preIgnoreRules: [],
-    postIgnoreRules: ["*.bak"],
-    language: "en",
-    timelineLimit: 1500
-  )
+  configuration.useGitignore = false
+  try store.save(configuration, keys: [VaporConstants.ConfigKeys.useGitignore])
 
-  try store.save(configuration, keys: VaporConfiguration.modelledKeys)
-  let loaded = store.load()
-
-  #expect(loaded.autoLaunch == false)
-  #expect(loaded.useGitignore == false)
-  #expect(loaded.useVaporignore == false)
-  #expect(loaded.localRoot == "~/Desktop/Vapor")
-  #expect(loaded.cloudRoot == "/RemoteVapor")
-  #expect(loaded.preIgnoreRules.isEmpty)
-  #expect(loaded.postIgnoreRules == ["*.bak"])
-  #expect(loaded.language == "en")
-  #expect(loaded.timelineLimit == 1500)
-
-  try fileManager.removeItem(at: rootURL)
+  let written =
+    try JSONSerialization.jsonObject(
+      with: Data(
+        contentsOf: VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL))
+    ) as! [String: Any]
+  #expect(written.keys.sorted() == ["useGitignore"])
+  #expect(written["useGitignore"] as? Bool == false)
+  // Every other setting keeps its default, which a later build can
+  // change.
+  #expect(store.load().preIgnoreRules == VaporConfiguration.defaultPreIgnoreRules)
 }
 
 // The `autoLaunch` key in `vapor.json` is owned by the Rust lifecycle
@@ -264,17 +234,6 @@ func loadSaveRoundTripPreservesRuntimeOwnedKeysAndDeviceId() throws {
   #expect((reloaded["idleBoost"] as? [String: Any])?["enabled"] as? Bool == false)
 
   try fileManager.removeItem(at: rootURL)
-}
-
-@Test
-func absentDeviceIdIsNotInventedByTheApp() throws {
-  let configuration = VaporConfiguration()
-  #expect(configuration.deviceId == nil)
-
-  let encoder = JSONEncoder()
-  let data = try encoder.encode(configuration)
-  let object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-  #expect(object["deviceId"] == nil, "the daemon owns device-id generation")
 }
 
 @Test

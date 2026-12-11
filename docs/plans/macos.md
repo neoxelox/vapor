@@ -230,8 +230,9 @@ Logic tests only. The full policy lives in `AGENTS.md §9` and
   mapping, localization fallback, `StructuredLogger` redaction,
   `VaporPaths` resolution, `VaporBundleLayout` validation, the Swift shim
   over `core/lifecycle` (`VaporCLIServiceController` JSON decoding, the
-  `DaemonLifecycleManager` facade, `DaemonHealthMonitor` outcome
-  routing).
+  `DaemonLifecycleManager` facade, the reads of `DaemonHealthMonitor`
+  on an injected clock), and what each action of the user asks of the
+  CLI and shows when the CLI refuses.
 - **Not tested**: SwiftUI view rendering, menubar layout, Dock
   transitions, window focus, keyboard handling, animation timing,
   accessibility audit. No unit test covers them: Tier VM proves what

@@ -70,14 +70,60 @@
   that every install registers runs `vapor service check` every 30
   seconds, so unexpected daemon exits are detected and routed through
   the guard with the app open or closed. The app's
-  `DaemonHealthMonitor` reads the result on the same cadence
-  (`VaporConstants.Daemon.healthTickIntervalSeconds`) with `vapor
-  service status`, and restarts nothing. After 5
+  `DaemonHealthMonitor` reads the result with `vapor service status`
+  (the section below), and restarts nothing. After 5
   consecutive unclean exits within 10 minutes the guard enters a
   durable `CrashLoopPaused` state, stops attempting auto-restart, and
   the app surfaces a reasoned diagnostic to the menubar; the user must
-  acknowledge (the menubar action invokes `vapor service acknowledge`)
-  before automatic restarts resume. Pause and crash counters are
+  acknowledge before automatic restarts resume. The menubar action
+  invokes `vapor service acknowledge` and then `vapor service
+  bootstrap`, the start that the pause held back. The pause outlives
+  Quit Vapor: an app that starts again shows it, and the supervisor
+  never starts a daemon that was stopped on purpose. Pause and crash counters are
   reported by `vapor service status [--json]`. See
   `docs/operations/macos/launchagent-policy.md` for the full backoff
   schedule, plist policy, and validation scenarios.
+
+## When the app reads the daemon
+
+One read is `vapor service status --json` and, when the daemon runs,
+`vapor status --json`. `DaemonHealthMonitor` owns the moments:
+
+- **At the start of the app**, once its launchd job is registered.
+  Until the first answer the menu and the Dashboard show `Checking`,
+  with no provider, because nothing is known yet.
+- **After each action** that the app starts: Sync now, Restart sync,
+  Sign In, the start-at-login toggle, and the acknowledge action of a
+  crash loop.
+- **On a timer**, 30 seconds after the last read
+  (`VaporConstants.Daemon.healthTickIntervalSeconds`), for a change
+  that came from elsewhere: a terminal, an edit of `vapor.json`, the
+  supervisor.
+
+The first read after an action can come too early: a daemon that just
+started does not answer yet. The monitor then reads again after 1, 2,
+4, 8, and 8 seconds, and stops as soon as the daemon shows where it
+arrived. Two bounds end it: five more reads, and 25 seconds
+(`followUpReadsMax`, `followUpWindowSeconds`). A newer action takes
+the place of the reads that still wait.
+
+An action that the CLI refuses shows the CLI's own message at the
+place of the action: under its button or toggle, and in the menu. A
+start or a restart that the crash-loop guard holds back is a failure
+too, although the command ends with no error. The state itself always
+comes from a read of the daemon, never from the failure of an action.
+
+The message goes when the user starts another action. It also goes
+when a read shows that what failed has happened after all:
+
+| Failed action | The read that ends its message |
+|---|---|
+| the start of the daemon with the app | a daemon answers |
+| Restart sync | a daemon answers again after a read with no answer |
+| Start Vapor at login, Disable auto-launch and stop now | the setting changed |
+| Acknowledge and resume | the pause is over |
+| Sync now | a scan runs |
+| Sign In | no profile waits for a sign-in |
+
+A setting that could not be written keeps its message until the next
+action, because no read of the daemon speaks of it.

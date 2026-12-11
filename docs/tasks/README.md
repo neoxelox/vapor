@@ -113,11 +113,8 @@ Status: pending and unblocked.
 - `macos.md` M3-2 … M3-19: the menubar state model, the diagnostics
   panel, the per-item "why stuck" view, the live timeline tab, the
   decisions pane (conflicts included), the trash pane, the root-state
-  display, notifications, the ignored-paths view, the state before
-  the first read of the daemon, late answers to an action, and the
-  two controls for auto-launch.
-- `macos.md` M3-23: the reason of a failed action (Sign In, the
-  start-at-login toggle), shown where the user started it.
+  display, notifications, the ignored-paths view, and the two controls
+  for auto-launch.
 - `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
   disable, and delete flows; profile-scoped settings (including the
   per-profile `syncMode` selector and its one-way question); safe

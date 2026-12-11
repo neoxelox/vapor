@@ -7,16 +7,16 @@ import Foundation
 /// SwiftPM's generated `Bundle.module` traps when the bundle is not at the
 /// path it expects, and the packaged `Vapor.app`, `swift run`, and
 /// `swift test` each place it somewhere else. The bundle is found instead by
-/// asking every loaded bundle, then searching the directories around them,
-/// for a marker file the caller names.
+/// searching the directories around the code of the app for a marker file
+/// the caller names.
 public enum VaporResourceBundle {
   static let swiftPackageBundleName = "Vapor_VaporCore.bundle"
 
   /// Anchors the search on the bundle that holds this code (the app, a test
   /// bundle, or a bare executable), the same anchor SwiftPM's generated
-  /// accessor uses. `Bundle.allBundles` and `Bundle.allFrameworks` return an
-  /// incomplete snapshot the first time a process asks for them, so they
-  /// cannot be the only source of search roots.
+  /// accessor uses. `Bundle.allBundles` is no source of the search: it
+  /// holds every bundle that any code of the process ever opened, so what
+  /// it answers depends on what else runs.
   private final class BundleFinder {}
 
   /// Returns the first bundle `marker` accepts, or the main bundle when none
@@ -25,20 +25,14 @@ public enum VaporResourceBundle {
     containing marker: (Bundle) -> Bool,
     fileManager: FileManager = .default
   ) -> Bundle {
-    let candidates = loadedBundleCandidates()
-    if let loaded = candidates.first(where: marker) {
-      return loaded
-    }
-
-    if let discovered = discover(
-      searchRoots: resourceSearchRoots(for: candidates),
-      containing: marker,
-      fileManager: fileManager
-    ) {
-      return discovered
-    }
-
-    return Bundle.main
+    let anchors = [Bundle.main, Bundle(for: BundleFinder.self)]
+    return anchors.first(where: marker)
+      ?? discover(
+        searchRoots: anchors.flatMap(searchRoots(around:)),
+        containing: marker,
+        fileManager: fileManager
+      )
+      ?? Bundle.main
   }
 
   static func discover(
@@ -78,30 +72,6 @@ public enum VaporResourceBundle {
     return nil
   }
 
-  private static func loadedBundleCandidates() -> [Bundle] {
-    [Bundle.main, Bundle(for: BundleFinder.self)] + Bundle.allBundles + Bundle.allFrameworks
-  }
-
-  private static func resourceSearchRoots(for bundles: [Bundle]) -> [URL] {
-    bundles.flatMap { bundle in
-      searchRoots(around: bundle)
-    }
-  }
-
-  /// Foundation keeps every `Bundle` ever created in `allBundles`, and one
-  /// whose directory has since been deleted answers `bundleURL` with nothing,
-  /// which traps when bridged to the non-optional `URL`. The path string
-  /// bridges a missing value to an empty string instead, so it is the safe
-  /// way to ask.
-  private static func directory(of bundle: Bundle) -> URL? {
-    let path = bundle.bundlePath
-    guard !path.isEmpty else {
-      return nil
-    }
-
-    return URL(fileURLWithPath: path, isDirectory: true)
-  }
-
   private static func uniqueSearchRoots(_ searchRoots: [URL]) -> [URL] {
     var seenPaths = Set<String>()
     return searchRoots.filter { root in
@@ -110,11 +80,7 @@ public enum VaporResourceBundle {
   }
 
   private static func searchRoots(around bundle: Bundle) -> [URL] {
-    guard let bundleURL = directory(of: bundle) else {
-      return []
-    }
-
-    return [bundleURL, bundle.resourceURL, bundle.executableURL?.deletingLastPathComponent()]
+    [bundle.bundleURL, bundle.resourceURL, bundle.executableURL?.deletingLastPathComponent()]
       .compactMap { $0 }
       .flatMap(searchRoots(around:))
   }

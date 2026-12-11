@@ -12,7 +12,9 @@
 //   vapor-vm-driver tree  <app>
 //   vapor-vm-driver find  <app> <selector> [--within <selector>]
 //   vapor-vm-driver press <app> <selector> [--within <selector>]
-//   vapor-vm-driver click <app> <selector> [--within <selector>]
+//   vapor-vm-driver click <app> <selector> [--within <selector>] [--hold <ms>]
+//                         [--until <selector>]
+//   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
 //   vapor-vm-driver allow-screen-capture
@@ -218,6 +220,35 @@ func locate(_ arguments: [String]) -> AXUIElement {
   return element
 }
 
+// MARK: - Presses
+
+/// How long a click holds the button, with no `--hold`.
+let clickHoldMilliseconds: UInt32 = 60
+
+/// How long `open-menu` waits for the answer to its press. An app does
+/// not answer the press that opens its menu, so that press always ends
+/// here. It does answer a read of the open menu. An app that is busy
+/// for longer still gets the press.
+let openMenuAnswerSeconds: Float = 0.3
+
+/// How long `click --until` holds the button for a control that does
+/// not come.
+let untilSeconds = 10.0
+
+func holdMilliseconds(_ arguments: [String]) -> UInt32 {
+  guard let flag = arguments.firstIndex(of: "--hold") else {
+    return clickHoldMilliseconds
+  }
+  guard flag + 1 < arguments.count, let hold = UInt32(arguments[flag + 1]), hold <= 10_000 else {
+    fail(.usage, "--hold expects milliseconds, 10000 at most")
+  }
+  return hold
+}
+
+func milliseconds(since start: DispatchTime) -> Int {
+  Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+}
+
 // MARK: - Notifications of macOS
 
 let notificationCenter = "name:NotificationCenter"
@@ -321,23 +352,61 @@ case "press":
   }
   printJSON(node)
 
-case "click":
+case "open-menu":
+  // macOS closes a menu again when the pointer button was down for
+  // more than about half a second. This press has no length, so a
+  // guest that stands still in the middle of it changes nothing.
   let element = locate(rest)
+  var node = describe(element, depth: 0)
+  AXUIElementSetMessagingTimeout(element, openMenuAnswerSeconds)
+  let start = DispatchTime.now()
+  let status = AXUIElementPerformAction(element, kAXPressAction as CFString)
+  node["answerMs"] = milliseconds(since: start)
+  node["answered"] = status == .success
+  guard status == .success || status == .cannotComplete else {
+    fail(.actionFailed, "the press failed with the accessibility error \(status.rawValue)")
+  }
+  printJSON(node)
+
+case "click":
+  // The button is down for the hold. With `--until` it also stays down
+  // until that control, one inside the clicked control, is on the
+  // screen.
+  let element = locate(rest)
+  let hold = holdMilliseconds(rest)
+  var until: Selector?
+  if let flag = rest.firstIndex(of: "--until") {
+    guard flag + 1 < rest.count else {
+      fail(.usage, "--until expects a selector")
+    }
+    until = Selector(rest[flag + 1])
+  }
   guard let rect = frame(element), rect.width > 0, rect.height > 0 else {
     fail(.actionFailed, "the control has no area on the screen")
   }
   let point = CGPoint(x: rect.midX, y: rect.midY)
-  for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-    guard
-      let event = CGEvent(
-        mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
-    else {
-      fail(.actionFailed, "could not make the pointer event")
-    }
-    event.post(tap: .cghidEventTap)
-    usleep(60_000)
+  let events = [CGEventType.leftMouseDown, .leftMouseUp].compactMap { type in
+    CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
   }
+  guard events.count == 2 else {
+    fail(.actionFailed, "could not make the pointer events")
+  }
+  let start = DispatchTime.now()
+  events[0].post(tap: .cghidEventTap)
+  usleep(hold * 1000)
+  var appeared = until == nil
+  while let until, !appeared, milliseconds(since: start) < Int(untilSeconds * 1000) {
+    appeared = first(until, under: [element]).flatMap(frame).map { $0.height > 0 } ?? false
+  }
+  events[1].post(tap: .cghidEventTap)
+  let pressed = milliseconds(since: start)
+  guard appeared else {
+    fail(.actionFailed, "the control of --until did not appear in a press of \(pressed) ms")
+  }
+  // The app needs a moment with the release before its state is read.
+  usleep(clickHoldMilliseconds * 1000)
   var node = describe(element, depth: 0)
+  node["pressMs"] = pressed
   node["clicked"] = [Int(point.x), Int(point.y)]
   printJSON(node)
 

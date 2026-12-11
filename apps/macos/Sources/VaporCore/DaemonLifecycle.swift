@@ -13,6 +13,18 @@ public enum DaemonLifecycleActionResult: Equatable, Sendable {
   case notInstalled
 }
 
+/// Why a command that worked started no daemon: the crash-loop guard
+/// holds the start back.
+public struct DaemonStartHeldBack: Error, Equatable, Sendable {
+  /// How long the guard still holds it: without end in a crash-loop
+  /// pause, which only the user ends.
+  public var seconds: TimeInterval
+
+  public init(seconds: TimeInterval) {
+    self.seconds = seconds
+  }
+}
+
 /// The health of the daemon job, as `vapor service status` reads it.
 /// The supervisor job does the restarts; the app only shows what it
 /// finds. `restartDeferred` covers an exit that the supervisor has not
@@ -22,29 +34,20 @@ public enum ServiceHealthOutcome: Equatable, Sendable {
   case notInstalled
   case stoppedExpected
   case restartDeferred(TimeInterval)
+  /// The daemon does not run, and no start works until the user
+  /// acknowledges the pause.
   case crashLoopPaused
 }
 
-/// Decoded `vapor service status --json` report.
+/// Decoded `vapor service status --json`: the subset the app uses.
 public struct ServiceStatusSnapshot: Equatable, Sendable {
-  public var status: String
-  public var label: String
+  public var health: ServiceHealthOutcome
+  /// The start-at-login setting as `vapor.json` holds it now.
   public var autoLaunchEnabled: Bool
-  public var crashLoopPaused: Bool
-  public var consecutiveCrashes: Int
 
-  public init(
-    status: String,
-    label: String,
-    autoLaunchEnabled: Bool,
-    crashLoopPaused: Bool,
-    consecutiveCrashes: Int
-  ) {
-    self.status = status
-    self.label = label
+  public init(health: ServiceHealthOutcome, autoLaunchEnabled: Bool) {
+    self.health = health
     self.autoLaunchEnabled = autoLaunchEnabled
-    self.crashLoopPaused = crashLoopPaused
-    self.consecutiveCrashes = consecutiveCrashes
   }
 }
 
@@ -165,18 +168,11 @@ public protocol LaunchAgentControlling {
   /// definition is booted out.
   @discardableResult
   func disableAndUninstall(stopDaemonNow: Bool) throws -> DaemonLifecycleActionResult
-  /// Start the daemon, subject to the Rust-side crash-loop policy
-  /// (`vapor service start`).
-  @discardableResult
-  func startDaemon() throws -> DaemonLifecycleActionResult
   /// Stop the daemon (`vapor service stop`).
   func stopDaemon() throws
-  /// Current service + crash-loop state (`vapor service status`).
+  /// The daemon job and the start-at-login setting, read with nothing
+  /// changed (`vapor service status`).
   func status() throws -> ServiceStatusSnapshot
-  /// The health of the daemon job, read with nothing changed
-  /// (`vapor service status`).
-  @discardableResult
-  func checkDaemonHealth() throws -> ServiceHealthOutcome
   /// Clear a crash-loop pause (`vapor service acknowledge`).
   func acknowledgeCrashLoopPause() throws
   /// Stop and start the daemon (`vapor service restart`), which is how
@@ -247,21 +243,12 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
     .unchanged
   }
 
-  public func startDaemon() throws -> DaemonLifecycleActionResult { .unchanged }
-
   public func stopDaemon() throws {}
 
   public func status() throws -> ServiceStatusSnapshot {
     ServiceStatusSnapshot(
-      status: VaporConstants.ServiceStatus.notInstalled,
-      label: VaporConstants.Daemon.launchAgentLabel,
-      autoLaunchEnabled: VaporConstants.Defaults.autoLaunch,
-      crashLoopPaused: false,
-      consecutiveCrashes: 0
-    )
+      health: .notInstalled, autoLaunchEnabled: VaporConstants.Defaults.autoLaunch)
   }
-
-  public func checkDaemonHealth() throws -> ServiceHealthOutcome { .notInstalled }
 
   public func acknowledgeCrashLoopPause() throws {}
 
@@ -318,24 +305,6 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     )
   }
 
-  /// Effective autolaunch preference, as reported by the Rust layer
-  /// (which defaults it to `true` and persists the default on first
-  /// read). Falls back to the shipped default when the CLI is
-  /// unreachable so UI state stays renderable.
-  public var autoLaunchEnabled: Bool {
-    stateQueue.sync {
-      do {
-        return try launchAgentController.status().autoLaunchEnabled
-      } catch {
-        logger.error(
-          "Failed to read autolaunch state from the vapor CLI; assuming default",
-          metadata: ["error": String(describing: error)]
-        )
-        return VaporConstants.Defaults.autoLaunch
-      }
-    }
-  }
-
   @discardableResult
   public func bootstrapIfNeeded() throws -> DaemonLifecycleActionResult {
     try stateQueue.sync {
@@ -381,38 +350,10 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     }
   }
 
-  /// Crash-loop pause state, or the CLI error. Unlike the fail-open
-  /// `autoLaunchEnabled` default, this must NOT default to "not paused":
-  /// a transient read failure that silently reported healthy would let
-  /// the UI clear a real pause banner. Callers keep their previous known
-  /// state on error (the 30s health tick restores the truth regardless).
-  public func crashLoopPauseState() throws -> Bool {
-    try stateQueue.sync {
-      try launchAgentController.status().crashLoopPaused
-    }
-  }
-
   public func acknowledgeCrashLoopPause() throws {
     try stateQueue.sync {
       try launchAgentController.acknowledgeCrashLoopPause()
       logger.warning("Acknowledged crash-loop pause; auto-restart may proceed again")
-    }
-  }
-
-  @discardableResult
-  public func startDaemonIfAllowed() throws -> DaemonLifecycleActionResult {
-    try stateQueue.sync {
-      let result = try launchAgentController.startDaemon()
-      switch result {
-      case .relaunchDeferred(let remaining):
-        logger.warning(
-          "Daemon start deferred by crash-loop policy",
-          metadata: ["remaining_seconds": String(remaining)]
-        )
-      default:
-        logger.info("Requested daemon start", metadata: ["result": String(describing: result)])
-      }
-      return result
     }
   }
 
@@ -423,14 +364,14 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     }
   }
 
-  /// The health of the daemon job, read through `vapor service status`.
-  /// Nothing is restarted from here: detection, crash registration, and
-  /// restart policy run in the Rust lifecycle core, in the supervisor
-  /// job. Called periodically by `DaemonHealthMonitor`.
-  @discardableResult
-  public func checkDaemonHealth() throws -> ServiceHealthOutcome {
+  /// The daemon job and the start-at-login setting, read through
+  /// `vapor service status`. Nothing is restarted from here: detection,
+  /// crash registration, and restart policy run in the Rust lifecycle
+  /// core, in the supervisor job. Waits for a lifecycle operation that
+  /// runs, so it never shows a state that exists only halfway through.
+  public func serviceStatus() throws -> ServiceStatusSnapshot {
     try stateQueue.sync {
-      try launchAgentController.checkDaemonHealth()
+      try launchAgentController.status()
     }
   }
 

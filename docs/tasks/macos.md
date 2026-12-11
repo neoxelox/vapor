@@ -20,11 +20,13 @@ stable and are never reused.
 
 ## Diagnostics UX (IPC consumer)
 
-What already ships: the health tick reads `vapor status --json` and
-maps run state, throttle state, queue depth, and failed count onto the
-surface state with the daemon's reason; `Pause`, `Resume`, and `Sync
-now` drive the CLI; the menu bar mark turns the brand colour while a
-decision waits; the sign-in notice has a Sign In button.
+What already ships: the app reads the daemon at its start, after each
+action, and on the health tick, and maps run state, throttle state,
+queue depth, and failed count onto the surface state with the daemon's
+reason; `Sync now`, `Restart sync`, the start-at-login toggle, and
+Sign In drive the CLI, and show its reason when they fail; the menu
+bar mark turns the brand colour while a decision waits. The app has no
+Pause and no Resume yet.
 
 - [ ] M3-2 The full menubar state model: the per-state copy and
       controls beyond what the health tick shows today. The run state
@@ -89,18 +91,6 @@ decision waits; the sign-in notice has a Sign In button.
 - [ ] M3-14 Ignored paths: show the count that `vapor status --json`
       gives for each profile (`ignoredPaths`) and the list from `vapor
       ignored --json`, with the rule that hides each path.
-- [ ] M3-16 The state before the first read of the daemon. The app
-      reads the daemon 30 seconds after its start, and until then the
-      menu and the Dashboard show `Idle` with the provider
-      `Filesystem`, whatever the daemon does. Read the daemon once at
-      the start, and show that the state is not known until an answer
-      is there. Found by Tier VM (`./scripts/vm.sh`), whose state
-      scenarios wait for the first read.
-- [ ] M3-17 The screen answers an action late. The app reads the
-      daemon each 30 seconds only, so after Sync now, Restart sync, or
-      a change of the start-at-login toggle the menu and the Dashboard
-      show the old state for up to 30 seconds. Read the daemon right
-      after each action that the app starts. Related: M3-15.
 - [ ] M3-18 The menu item `Toggle auto-launch`. It does not say
       whether the setting is on, and it names the setting in another
       way than the Dashboard and Settings ("Start Vapor at login").
@@ -125,18 +115,6 @@ decision waits; the sign-in notice has a Sign In button.
       "off" means for the daemon that runs now: keep it running until
       the next logout, or say on the toggle that sync stops, and
       remove the second control.
-- [ ] M3-23 Show why an action failed. When Sign In fails, the app
-      writes the error of `vapor auth login --browser` to its log, and
-      the sign-in notice stays with no reason. The CLI gives one: the
-      login keychain is locked, the home directory has no login
-      keychain, or the consent was refused or never came. Since
-      2026-12-05 `vapor auth login` asks the secret store before it
-      opens the browser, so a click on Sign In while the keychain is
-      locked does nothing that the user can see: no browser opens, and
-      the notice stays. A start-at-login toggle that the install
-      refuses has the same gap: the toggle goes back with no reason.
-      Show the reason that the CLI gives at the place where the user
-      started the action.
 
 Exit gate:
 
@@ -273,12 +251,16 @@ for tests; the app never assumes it.
       as the owner defines them at the pass. Follows Apple HIG for
       onboarding: a single window, native controls, one decision per
       step, a Back path, no custom chrome.
-- [ ] O-5 The app's first start writes every setting it knows into
-      `vapor.json` with its default, the 74 `preIgnoreRules` among
-      them (`VaporConfiguration.swift`, `encode(to:)`). A later build
-      with a better default does not reach that install, because a
-      value in the file wins. Write a key only when the user changes
-      it. Found in the Mac guest, 2026-11-22.
+- [ ] O-5 `autoLaunch` in a fresh `vapor.json`. The app writes a key
+      only when the user changes it, so a default that a later build
+      improves reaches the install. One default still lands in the
+      file at the first start: the lifecycle core writes
+      `autoLaunch: true` when it reads the setting for the first time
+      (`auto_launch_enabled`, `core/lifecycle/src/manager.rs`), and the
+      service it registers agrees with it. The `deviceId` next to it
+      is the identity of the device, not a default. Decide with the
+      start-at-login step of the onboarding (O-1) whether the core
+      keeps that write.
 - [ ] O-2 The gate. When the runtime reports an unconfigured install,
       the app opens the onboarding window on its own instead of
       the menubar-only surface; this is the one window that may appear
@@ -316,20 +298,13 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 `docs/architecture/testing-strategy.md`. macOS-specific scope lives in
 `docs/plans/macos.md §7.1`.
 
-- [ ] MT-1 Audit the existing Swift test suite (`apps/macos/Tests/`)
-      for trivial-test smell: `Default` impls mirroring constants,
-      `Debug`/`Display` string equality tests, round-trips of trivial
-      structs. Remove or replace with behavior-level assertions. Keep
-      the coverage of configuration, lifecycle, localization, paths,
-      logger redaction, bundle layout, and ViewModel state transitions
-      intact.
 - [ ] MT-2 Tier VM scenarios that the first version does not have
       (`docs/development/vm-verification.md`): the crash-loop state of
-      the menu with its acknowledge action, the sign-in notice, the
-      configuration issue box, the ignore rules editor and the
-      language picker of Settings, the actions Sync now and Restart
-      sync, and the login item approval hint. The upgrade and the
-      removal scenarios belong to M5-3 and M5-5.
+      the menu with its acknowledge action, the consent of Sign In in
+      the browser, the configuration issue box, the ignore rules
+      editor and the language picker of Settings, the actions Sync now
+      and Restart sync, and the login item approval hint. The upgrade
+      and the removal scenarios belong to M5-3 and M5-5.
 - [ ] MT-3 Identifiers for the menu bar menu. macOS builds its items
       from the SwiftUI views and drops the accessibility identifier,
       so Tier VM finds an item by its catalog text and an assistive

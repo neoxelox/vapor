@@ -38,6 +38,17 @@ pub struct Node {
     pub enabled: Option<bool>,
     /// `x, y, width, height` in screen points.
     pub frame: Option<[i64; 4]>,
+    /// How long the pointer button was down, in milliseconds. Only the
+    /// answer to a click has it.
+    #[serde(rename = "pressMs")]
+    pub press_ms: Option<u64>,
+    /// Whether the app answered the accessibility press that opens a
+    /// menu, and after how many milliseconds the driver had the answer
+    /// or gave up. Only the answer to [`Ui::open_menu`] has them. An
+    /// app does not answer the press that opens its menu.
+    pub answered: Option<bool>,
+    #[serde(rename = "answerMs")]
+    pub answer_ms: Option<u64>,
 }
 
 impl Node {
@@ -65,6 +76,25 @@ impl Node {
     pub fn is_on_screen(&self) -> bool {
         self.frame.is_some_and(|frame| frame[2] > 0 && frame[3] > 0)
     }
+
+    /// What is known about the press, for the message of a failure.
+    pub fn press_text(&self) -> String {
+        let time = |value: Option<u64>| match value {
+            Some(milliseconds) => format!("{milliseconds} ms"),
+            None => "an unknown time".to_string(),
+        };
+        match self.answered {
+            Some(true) => format!(
+                "an accessibility press that the app answered in {}",
+                time(self.answer_ms)
+            ),
+            Some(false) => format!(
+                "an accessibility press that the app did not answer in {}",
+                time(self.answer_ms)
+            ),
+            None => format!("a click of {}", time(self.press_ms)),
+        }
+    }
 }
 
 /// A notification that macOS shows on the screen.
@@ -80,6 +110,9 @@ pub struct Notification {
 pub struct Ui<'a> {
     guest: &'a Guest,
     app: String,
+    /// How long each click holds the button. `None` is the short click
+    /// of the driver.
+    hold: Option<Duration>,
 }
 
 fn quote(text: &str) -> String {
@@ -91,7 +124,13 @@ impl<'a> Ui<'a> {
         Self {
             guest,
             app: app.to_string(),
+            hold: None,
         }
+    }
+
+    /// The same app, with clicks that hold the button for `hold`.
+    pub fn holding(self, hold: Option<Duration>) -> Self {
+        Self { hold, ..self }
     }
 
     fn command(&self, verb: &str, selector: Option<&str>, within: Option<&str>) -> String {
@@ -194,7 +233,50 @@ impl<'a> Ui<'a> {
     }
 
     /// Sends a pointer click to the middle of a control, as a user does.
+    ///
+    /// The time between the two events of a click is not certain: a
+    /// guest on a loaded Mac can stand still between them. A button, a
+    /// toggle, and an item of an open menu act at the release, whatever
+    /// that time is. A menu does not open this way; see
+    /// [`Ui::open_menu`].
     pub fn click(&self, selector: &str, within: Option<&str>) -> Result<Node, Failure> {
+        self.click_until(selector, within, None)
+    }
+
+    /// The same click, with the button down until `until`, a control
+    /// inside the clicked one, is on the screen too.
+    pub fn click_until(
+        &self,
+        selector: &str,
+        within: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Node, Failure> {
+        self.wait_enabled(selector, within)?;
+        let mut command = self.command("click", Some(selector), within);
+        if let Some(hold) = self.hold {
+            command.push_str(&format!(" --hold {}", hold.as_millis()));
+        }
+        if let Some(until) = until {
+            command.push_str(&format!(" --until {}", quote(until)));
+        }
+        let text = self.guest.sh_ok(&command)?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Opens the menu of a menu bar item through accessibility. macOS
+    /// closes a menu at the release of a pointer button that was down
+    /// for more than about half a second, and this press has no length.
+    pub fn open_menu(&self, selector: &str) -> Result<Node, Failure> {
+        self.wait_enabled(selector, None)?;
+        let text = self
+            .guest
+            .sh_ok(&self.command("open-menu", Some(selector), None))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Waits until a control is on the screen, and fails when it is
+    /// disabled.
+    fn wait_enabled(&self, selector: &str, within: Option<&str>) -> Result<(), Failure> {
         let node = self.wait(
             selector,
             within,
@@ -203,10 +285,7 @@ impl<'a> Ui<'a> {
             Node::is_on_screen,
         )?;
         ensure!(node.is_enabled(), "the control `{selector}` is disabled");
-        let text = self
-            .guest
-            .sh_ok(&self.command("click", Some(selector), within))?;
-        Ok(serde_json::from_str(&text)?)
+        Ok(())
     }
 
     /// Presses a control through accessibility, with no pointer. For a

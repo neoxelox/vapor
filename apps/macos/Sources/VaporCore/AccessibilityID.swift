@@ -62,5 +62,6 @@ public enum AccessibilityID {
     public static let decisions = "notice.decisions"
     public static let loginItemApproval = "notice.login-item-approval"
     public static let openLoginItemSettings = "notice.open-login-item-settings"
+    public static let actionFailure = "notice.action-failure"
   }
 }

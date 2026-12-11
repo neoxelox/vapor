@@ -1,0 +1,194 @@
+import Combine
+import Foundation
+import VaporCore
+
+@MainActor
+public final class AppShellViewModel: ObservableObject {
+  /// Views read the state, and only this module writes it. Each group of
+  /// actions has an extension in a file of its own, which is why the
+  /// parts below are not private.
+  @Published public internal(set) var state: AppShellState = .initial
+  var daemonLifecycleManager: DaemonLifecycleManager
+  let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager
+  let configurationStore: VaporConfigurationStore
+  let localizationStore: VaporLocalizationStore
+  var configuration: VaporConfiguration
+  var localization: VaporLocalizedCatalog
+  let logger = StructuredLogger(component: "app-shell")
+  let lifecycleQueue = DispatchQueue(label: "sh.arn.vapor.lifecycle", qos: .utility)
+  /// The browser sign-in waits on the user for minutes, so it gets its
+  /// own queue instead of holding the lifecycle queue.
+  let signInQueue = DispatchQueue(label: "sh.arn.vapor.sign-in", qos: .userInitiated)
+  var runtimeController: (any AppRuntimeControlling)?
+  var lifecycleCoordinator: AppLifecycleCoordinator?
+  var hasScheduledBootstrap = false
+  /// Whether a daemon answered the last read.
+  var daemonAnswers = false
+  /// Changes of the start-at-login setting that have not ended.
+  var autoLaunchChangesInProgress = 0
+  /// The main queue keeps the readings in their order, so an older one
+  /// never ends on the screen.
+  lazy var healthMonitor = DaemonHealthMonitor(
+    manager: daemonLifecycleManager,
+    onReading: { [weak self] reading in
+      DispatchQueue.main.async { self?.apply(reading) }
+    },
+    onFailure: { [weak self] error in
+      DispatchQueue.main.async { self?.applyFailedReading(error) }
+    }
+  )
+
+  public convenience init() {
+    let configurationStore = VaporConfigurationStore()
+    let configurationLoadResult = configurationStore.loadResult()
+    let configuration = configurationLoadResult.configuration
+    let localizationStore = VaporLocalizationStore()
+    // Lifecycle policy lives in the Rust core behind the bundled
+    // `vapor` CLI; the manager is configuration-independent: the
+    // factory stays for tests and future launch-relevant settings.
+    let lifecycleManagerFactory: (VaporConfiguration) -> DaemonLifecycleManager = { _ in
+      AppShellViewModel.makeDefaultLifecycleManager()
+    }
+    self.init(
+      daemonLifecycleManager: lifecycleManagerFactory(configuration),
+      configurationStore: configurationStore,
+      localizationStore: localizationStore,
+      configuration: configuration,
+      configurationLoadIssue: configurationLoadResult.issue,
+      lifecycleManagerFactory: lifecycleManagerFactory
+    )
+  }
+
+  init(
+    daemonLifecycleManager: DaemonLifecycleManager,
+    configurationStore: VaporConfigurationStore = VaporConfigurationStore(),
+    localizationStore: VaporLocalizationStore = VaporLocalizationStore(),
+    configuration: VaporConfiguration? = nil,
+    configurationLoadIssue: VaporConfigurationLoadIssue? = nil,
+    lifecycleManagerFactory: ((VaporConfiguration) -> DaemonLifecycleManager)? = nil
+  ) {
+    let configurationLoadResult = configuration == nil ? configurationStore.loadResult() : nil
+    let resolvedConfiguration = configuration ?? configurationLoadResult!.configuration
+    let resolvedConfigurationLoadIssue = configurationLoadIssue ?? configurationLoadResult?.issue
+
+    self.daemonLifecycleManager = daemonLifecycleManager
+    self.lifecycleManagerFactory = lifecycleManagerFactory ?? { _ in daemonLifecycleManager }
+    self.configurationStore = configurationStore
+    self.localizationStore = localizationStore
+    self.configuration = resolvedConfiguration
+    self.localization = localizationStore.resolve(languageCode: resolvedConfiguration.language)
+
+    // Startup reads must stay in-process (config file only): a read of
+    // the daemon spawns the `vapor` CLI, so the state stays `Checking`
+    // until the read after the bootstrap reports back.
+    state.autoLaunchEnabled = self.configuration.autoLaunch
+    // What the file names, until the daemon says which provider it runs.
+    state.providerName = VaporConstants.Provider.displayName(
+      forKind: self.configuration.providerKind)
+    state.useGitignore = self.configuration.useGitignore
+    state.useVaporignore = self.configuration.useVaporignore
+    state.preIgnoreRules = VaporConfiguration.editorText(for: self.configuration.preIgnoreRules)
+    state.postIgnoreRules = VaporConfiguration.editorText(for: self.configuration.postIgnoreRules)
+    state.language = self.configuration.language
+    state.effectiveLanguageCode = localization.effectiveLanguageCode
+    state.vaporDirectoryPath = self.configurationStore.resolveVaporDirectoryURL().path
+    state.configurationIssuePath = resolvedConfigurationLoadIssue?.configPath
+    state.configurationIssueReason = resolvedConfigurationLoadIssue?.reason
+    if resolvedConfigurationLoadIssue != nil {
+      state.syncState = .error
+    }
+
+    if let resolvedConfigurationLoadIssue {
+      logger.error(
+        "Preserved unreadable vapor configuration on startup",
+        metadata: [
+          "config_path": resolvedConfigurationLoadIssue.configPath,
+          "error": resolvedConfigurationLoadIssue.reason,
+        ]
+      )
+    }
+
+    logger.debug(
+      "Initialized app shell state",
+      metadata: [
+        "auto_launch_enabled": String(state.autoLaunchEnabled),
+        "use_gitignore": String(state.useGitignore),
+        "use_vaporignore": String(state.useVaporignore),
+        "language": state.language,
+        "effective_language": state.effectiveLanguageCode,
+        "version": VaporBuildInfo.version,
+        "bundle_build": VaporBuildInfo.buildVersion,
+        "git_commit": VaporBuildInfo.gitCommitShort ?? "unknown",
+        "vapor_directory": state.vaporDirectoryPath,
+      ]
+    )
+  }
+
+  public var availableLanguageCodes: [String] {
+    localization.availableLanguageCodes
+  }
+
+  /// The state, and the provider it is about. Before the first answer of
+  /// the daemon there is no state of a provider to speak of.
+  public var statusLine: String {
+    let label = localized(state.syncState.labelLocalizationKey)
+    return state.syncState == .checking
+      ? label : localized("status_line_format", label, state.providerName)
+  }
+
+  public var versionDisplay: String {
+    VaporBuildInfo.displayVersion
+  }
+
+  public var buildVersionDisplay: String {
+    VaporBuildInfo.buildVersion
+  }
+
+  public var hasPendingIgnoreRuleChanges: Bool {
+    VaporConfiguration.rules(fromEditorText: state.preIgnoreRules) != configuration.preIgnoreRules
+      || VaporConfiguration.rules(fromEditorText: state.postIgnoreRules)
+        != configuration.postIgnoreRules
+  }
+
+  public func localized(_ key: String) -> String {
+    localization.text(key)
+  }
+
+  public func localized(_ key: String, _ arguments: CVarArg...) -> String {
+    localization.formatted(key, arguments)
+  }
+
+  /// Builds the production lifecycle manager: a thin facade over the
+  /// bundled `vapor` CLI. The Rust `core/lifecycle` layer behind
+  /// the CLI owns the LaunchAgent definition (per
+  /// `docs/operations/macos/launchagent-policy.md`), autolaunch
+  /// persistence, and crash-loop policy: one implementation for every
+  /// surface, so the CLI and the app can never clobber each other.
+  private static func makeDefaultLifecycleManager() -> DaemonLifecycleManager {
+    if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+      return .placeholder()
+    }
+
+    return DaemonLifecycleManager(
+      launchAgentController: VaporCLIServiceController(
+        cliExecutableURL: bundledCLIExecutableURL()
+      ),
+      loginItemController: makeOptionalLoginItemController()
+    )
+  }
+
+  private static func bundledCLIExecutableURL() -> URL {
+    VaporBundleLayout.bundledCLIExecutableURL(
+      bundleURL: Bundle.main.bundleURL,
+      executableURL: Bundle.main.executableURL
+    )
+  }
+
+  private static func makeOptionalLoginItemController() -> (any LoginItemControlling)? {
+    #if canImport(ServiceManagement)
+      return SMAppServiceLoginItemController()
+    #else
+      return nil
+    #endif
+  }
+}

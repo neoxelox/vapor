@@ -29,12 +29,22 @@ pub const INSTALLER: &str = "Vapor-macos-arm64.pkg";
 pub const LOCAL_ROOT: &str = "VaporTest/local";
 pub const CLOUD_ROOT: &str = "VaporTest/cloud";
 
-/// The app reads the daemon's state on a 30-second timer, so a change
-/// in the daemon reaches the screen within one tick plus a margin.
+/// The app reads the daemon's state at its start, after each action of
+/// the user, and on a 30-second timer. So a change that the app did not
+/// start itself reaches the screen within one tick plus a margin.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// How long the app takes to show the answer of a daemon that is up,
+/// after its start or after an action of the user. It is well inside
+/// one tick, so a pass is never the timer's.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long the app, the daemon, or a job gets to start or to stop.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A press of the pointer button after which macOS closes a menu at the
+/// release. It does so after about half a second.
+pub const LONG_PRESS: Duration = Duration::from_millis(900);
 
 /// The state of Vapor that a shared guest is put into before a
 /// scenario, so the scenarios that share it do not depend on order.
@@ -145,6 +155,10 @@ pub struct Ctx<'a> {
     pub record_video: bool,
     /// How many video files the scenario started.
     videos: u32,
+    /// How long each click on the app holds the button, for the
+    /// scenario of the slow click. `None` is the short click of the
+    /// driver.
+    pub click_hold: Option<Duration>,
     pub notes: Vec<String>,
 }
 
@@ -167,6 +181,7 @@ impl<'a> Ctx<'a> {
             step: 0,
             record_video: false,
             videos: 0,
+            click_hold: None,
             notes: Vec::new(),
         })
     }
@@ -182,7 +197,7 @@ impl<'a> Ctx<'a> {
 
     /// The driver, bound to the Vapor app.
     pub fn app(&self) -> Ui<'_> {
-        Ui::new(self.guest, APP_BUNDLE_ID)
+        Ui::new(self.guest, APP_BUNDLE_ID).holding(self.click_hold)
     }
 
     // -- Evidence ---------------------------------------------------
@@ -316,6 +331,15 @@ impl<'a> Ctx<'a> {
             .map(drop)
     }
 
+    /// Ends the app and starts it again. The daemon keeps running.
+    pub fn restart_app(&self) -> Result<(), Failure> {
+        self.guest.sh_ok("pkill -x Vapor; true")?;
+        wait_until(PROCESS_TIMEOUT, "the app to end", || {
+            !self.process_runs("Vapor")
+        })?;
+        self.launch_app()
+    }
+
     /// Runs the installed `vapor` CLI in the guest.
     pub fn vapor(&self, arguments: &str) -> Result<Output, Failure> {
         self.guest.sh(&format!("'{CLI_PATH}' {arguments}"))
@@ -447,27 +471,49 @@ impl<'a> Ctx<'a> {
             .is_some_and(|node| node.is_on_screen()))
     }
 
-    /// Opens the menu of the menu bar item with a click, and waits for
-    /// its items.
+    /// Holds the pointer button on the menu bar item until its menu is
+    /// open, and waits until the release has closed it again. The button
+    /// is down for a long press at least, so a slow guest changes
+    /// nothing. [`Ctx::open_menu`] leaves the pointer out, so this is
+    /// the step that proves that the pointer opens the menu.
+    pub fn hold_menu_open(&self) -> Result<Node, Failure> {
+        let pressed = self.app().holding(Some(LONG_PRESS)).click_until(
+            MENU_BAR_ITEM,
+            None,
+            Some(&self.menu_item(MENU_OPEN)?),
+        )?;
+        wait_until(
+            ui::APPEAR_TIMEOUT,
+            &format!("the menu of Vapor to close after {}", pressed.press_text()),
+            || !self.menu_is_open().unwrap_or(true),
+        )?;
+        Ok(pressed)
+    }
+
+    /// Opens the menu of the menu bar item, and waits for its items.
     pub fn open_menu(&self) -> Result<(), Failure> {
         if self.menu_is_open()? {
             return Ok(());
         }
-        self.app().click(MENU_BAR_ITEM, None)?;
-        wait_until(ui::APPEAR_TIMEOUT, "the menu of Vapor to open", || {
-            self.menu_is_open().unwrap_or(false)
-        })
+        let pressed = self.app().open_menu(MENU_BAR_ITEM)?;
+        wait_until(
+            ui::APPEAR_TIMEOUT,
+            &format!("the menu of Vapor to open after {}", pressed.press_text()),
+            || self.menu_is_open().unwrap_or(false),
+        )
     }
 
-    /// Closes the menu with a second click on the menu bar item.
+    /// Closes the menu with a click on the menu bar item.
     pub fn close_menu(&self) -> Result<(), Failure> {
         if !self.menu_is_open()? {
             return Ok(());
         }
-        self.app().click(MENU_BAR_ITEM, None)?;
-        wait_until(ui::APPEAR_TIMEOUT, "the menu of Vapor to close", || {
-            !self.menu_is_open().unwrap_or(true)
-        })
+        let clicked = self.app().click(MENU_BAR_ITEM, None)?;
+        wait_until(
+            ui::APPEAR_TIMEOUT,
+            &format!("the menu of Vapor to close after {}", clicked.press_text()),
+            || !self.menu_is_open().unwrap_or(true),
+        )
     }
 
     /// Opens the menu and clicks the item that shows the text of `key`.
@@ -555,6 +601,10 @@ pub const MENU_AUTO_LAUNCH: &str = "menubar_toggle_auto_launch";
 pub const MENU_SYNC_NOW: &str = "menubar_sync_now";
 pub const MENU_RESTART: &str = "menubar_restart_daemon";
 pub const MENU_QUIT: &str = "menubar_quit_vapor";
+pub const MENU_ACKNOWLEDGE: &str = "menubar_acknowledge_crash_loop_pause";
+/// The Settings item of the app menu. SwiftUI adds it and gives it no
+/// identifier; its title is the system's own.
+pub const APP_MENU_SETTINGS: &str = "title=Settings…";
 pub const MAIN_WINDOW: &str = "id=main-window";
 pub const SIDEBAR_DASHBOARD: &str = "id=sidebar.dashboard";
 pub const SIDEBAR_DIAGNOSTICS: &str = "id=sidebar.diagnostics";
@@ -568,6 +618,9 @@ pub const DASHBOARD_STILL_WRITTEN: &str = "id=dashboard.still-written";
 pub const DIAGNOSTICS_VERSION: &str = "id=diagnostics.version";
 pub const NOTICE_RESTART_REQUIRED: &str = "id=notice.restart-required";
 pub const NOTICE_DECISIONS: &str = "id=notice.decisions";
+pub const NOTICE_SIGN_IN_BUTTON: &str = "id=notice.sign-in-button";
+/// Why the last action did not work, next to its control.
+pub const NOTICE_ACTION_FAILURE: &str = "id=notice.action-failure";
 pub const SETTINGS_USE_GITIGNORE: &str = "id=settings.use-gitignore";
 pub const SETTINGS_AUTO_LAUNCH: &str = "id=settings.auto-launch";
 
@@ -637,6 +690,7 @@ mod tests {
             MENU_SYNC_NOW,
             MENU_RESTART,
             MENU_QUIT,
+            MENU_ACKNOWLEDGE,
         ] {
             assert!(!copy.get(key).expect("a menu item's key").is_empty());
         }

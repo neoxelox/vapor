@@ -16,8 +16,15 @@ let package = Package(
         .process("Resources")
       ]
     ),
-    .executableTarget(name: "Vapor", dependencies: ["VaporCore"]),
-    .testTarget(name: "VaporCoreTests", dependencies: ["VaporCore"]),
-    .testTarget(name: "VaporAppTests", dependencies: ["Vapor", "VaporCore"]),
+    // The state of the app and its actions, apart from the views: only
+    // this target can write the state.
+    .target(name: "VaporShell", dependencies: ["VaporCore"]),
+    .executableTarget(name: "Vapor", dependencies: ["VaporShell", "VaporCore"]),
+    // The fakes that both test targets use. No product holds it.
+    .target(
+      name: "VaporTestSupport", dependencies: ["VaporCore"], path: "Tests/VaporTestSupport"),
+    .testTarget(name: "VaporCoreTests", dependencies: ["VaporCore", "VaporTestSupport"]),
+    .testTarget(
+      name: "VaporAppTests", dependencies: ["Vapor", "VaporShell", "VaporCore", "VaporTestSupport"]),
   ]
 )

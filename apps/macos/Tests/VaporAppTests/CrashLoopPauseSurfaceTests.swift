@@ -1,8 +1,8 @@
-import Foundation
 import Testing
+import VaporTestSupport
 
-@testable import Vapor
 @testable import VaporCore
+@testable import VaporShell
 
 // The crash-loop pause itself is decided and persisted by the Rust
 // lifecycle core (tested in core/lifecycle); these tests cover the
@@ -11,93 +11,73 @@ import Testing
 
 @MainActor
 @Test
-func appShellStateInitialIsNotCrashLoopPaused() {
-  #expect(AppShellState.initial.crashLoopPaused == false)
+func theCrashLoopPauseShowsUntilAReadFindsTheDaemonOutOfIt() async throws {
+  let app = try AppFixture()
+  app.controller.healths = [.crashLoopPaused]
+
+  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
+  await app.settle()
+  #expect(app.viewModel.state.crashLoopPaused)
+  #expect(app.viewModel.state.syncState == .error)
+
+  // An acknowledgement that failed leaves the banner, with the reason.
+  app.controller.failures["acknowledge"] = RecordingServiceController.Failure()
+  app.viewModel.acknowledgeCrashLoopPause()
+  await app.settle()
+  #expect(app.viewModel.state.crashLoopPaused)
+  #expect(app.viewModel.state.actionFailure?.action == .acknowledgeCrashLoop)
+
+  app.controller.failures = [:]
+  app.controller.healths = [.running]
+  app.controller.operations = []
+  app.viewModel.acknowledgeCrashLoopPause()
+  await app.settle()
+  #expect(
+    app.controller.operations.prefix(2) == ["acknowledge", "bootstrap"],
+    "nothing else starts a daemon that a Quit stopped in the pause")
+  #expect(!app.viewModel.state.crashLoopPaused)
+  #expect(app.viewModel.state.actionFailure == nil)
+  #expect(app.viewModel.state.syncState == .idle)
 }
 
 @MainActor
 @Test
-func crashLoopPauseSurfacesOnViewModelAfterRefresh() async throws {
-  let controller = StubServiceController()
-  controller.crashLoopPaused = true
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
+func aStartThatFailsAfterTheAcknowledgementIsAFailedStart() async throws {
+  let app = try AppFixture()
+  app.controller.healths = [.stoppedExpected]
+  app.controller.failures["bootstrap"] = VaporCLIServiceError.commandFailed(
+    arguments: [], exitCode: 1, standardError: "vapor: launchd said no\n")
 
-  let viewModel = AppShellViewModel(
-    daemonLifecycleManager: manager,
-    configuration: VaporConfiguration()
-  )
-  #expect(viewModel.state.crashLoopPaused == false)
+  app.viewModel.acknowledgeCrashLoopPause()
+  await app.settle()
 
-  await viewModel.refreshCrashLoopPauseState()
-  #expect(viewModel.state.crashLoopPaused == true)
+  #expect(!app.viewModel.state.crashLoopPaused)
+  #expect(
+    app.viewModel.state.actionFailure
+      == ActionFailure(action: .bootstrap, reason: "launchd said no"))
 }
 
 @MainActor
 @Test
-func acknowledgingCrashLoopPauseClearsViewModelSurface() async throws {
-  let controller = StubServiceController()
-  controller.crashLoopPaused = true
-  let manager = DaemonLifecycleManager(launchAgentController: controller)
+func aStartThatTheGuardHoldsBackIsAFailureAndNotAnAnswer() async throws {
+  let app = try AppFixture()
+  app.controller.healths = [.stoppedExpected]
+  app.controller.bootstrapResult = .relaunchDeferred(4)
+  app.controller.restartResult = .relaunchDeferred(.infinity)
 
-  let viewModel = AppShellViewModel(
-    daemonLifecycleManager: manager,
-    configuration: VaporConfiguration()
-  )
-  await viewModel.refreshCrashLoopPauseState()
-  #expect(viewModel.state.crashLoopPaused == true)
+  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
+  await app.settle()
+  #expect(app.viewModel.state.actionFailure?.action == .bootstrap)
+  #expect(app.viewModel.state.needsUserAction)
 
-  await viewModel.acknowledgeCrashLoopPause()
-  #expect(viewModel.state.crashLoopPaused == false)
-  #expect(controller.acknowledged)
-}
+  app.viewModel.restartDaemon()
+  await app.settle()
+  #expect(app.viewModel.state.actionFailure?.action == .restart)
 
-// MARK: - Fakes
-
-private final class StubServiceController: LaunchAgentControlling {
-  var crashLoopPaused = false
-  private(set) var acknowledged = false
-
-  func bootstrap() throws -> DaemonLifecycleActionResult { .unchanged }
-
-  func installAndEnable() throws -> DaemonLifecycleActionResult { .started }
-
-  func disableAndUninstall(stopDaemonNow: Bool) throws -> DaemonLifecycleActionResult {
-    stopDaemonNow ? .stopped : .unchanged
-  }
-
-  func startDaemon() throws -> DaemonLifecycleActionResult {
-    crashLoopPaused ? .relaunchDeferred(.infinity) : .started
-  }
-
-  func stopDaemon() throws {}
-
-  func status() throws -> ServiceStatusSnapshot {
-    ServiceStatusSnapshot(
-      status: crashLoopPaused ? "crash-loop-paused" : "running",
-      label: VaporConstants.Daemon.launchAgentLabel,
-      autoLaunchEnabled: true,
-      crashLoopPaused: crashLoopPaused,
-      consecutiveCrashes: crashLoopPaused ? 5 : 0
-    )
-  }
-
-  func checkDaemonHealth() throws -> ServiceHealthOutcome {
-    crashLoopPaused ? .crashLoopPaused : .running
-  }
-
-  func acknowledgeCrashLoopPause() throws {
-    acknowledged = true
-    crashLoopPaused = false
-  }
-
-  func restartDaemon() throws -> DaemonLifecycleActionResult { .started }
-
-  func daemonStatus() throws -> DaemonStatusSnapshot {
-    DaemonStatusSnapshot(
-      runState: "running", throttleState: "idle", throttleReason: "",
-      provider: "filesystem", queued: 0, failed: 0)
-  }
-  func reconcile() throws {}
-
-  func signIn(profile _: String) throws {}
+  // In the pause no restart works, so none is offered.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .crashLoopPaused, autoLaunchEnabled: true),
+      status: nil))
+  #expect(!app.viewModel.state.canRestart)
 }

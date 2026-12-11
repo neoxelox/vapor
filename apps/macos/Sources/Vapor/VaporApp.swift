@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import VaporCore
+import VaporShell
 
 @main
 struct VaporApp: App {

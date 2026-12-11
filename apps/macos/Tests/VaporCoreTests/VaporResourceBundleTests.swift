@@ -16,10 +16,6 @@ func discoverSkipsBundlesWithoutTheMarker() throws {
   try fileManager.createDirectory(at: localesOnlyURL, withIntermediateDirectories: true)
   try Data("{}".utf8).write(to: localesOnlyURL.appendingPathComponent("en.json"))
 
-  // Foundation keeps every `Bundle` ever created in `allBundles`, and the
-  // real resolver searches that list, so the marker file must not share a
-  // name with a shipped resource: an empty `VaporMenuBarTemplate.png` here
-  // would be found by the menu bar icon tests running in the same process.
   let withImageURL = rootURL.appendingPathComponent("OtherVaporCore.bundle", isDirectory: true)
   try fileManager.createDirectory(at: withImageURL, withIntermediateDirectories: true)
   try Data().write(to: withImageURL.appendingPathComponent("VaporTestMarker.png"))
@@ -67,19 +63,21 @@ func resolveFallsBackToMainBundleWhenNothingMatches() {
 }
 
 @Test
-func resolveSurvivesABundleWhoseDirectoryWasDeleted() throws {
+func resolveIgnoresABundleThatOtherCodeOfTheProcessOpened() throws {
   let fileManager = FileManager.default
   let rootURL = fileManager.temporaryDirectory.appendingPathComponent(
     UUID().uuidString, isDirectory: true)
+  defer {
+    try? fileManager.removeItem(at: rootURL)
+  }
   let bundleURL = rootURL.appendingPathComponent("Vapor_VaporCore.bundle", isDirectory: true)
   try fileManager.createDirectory(at: bundleURL, withIntermediateDirectories: true)
-  // Foundation keeps every Bundle it ever created in `allBundles`; once the
-  // directory is gone the instance answers with no URL at all.
-  let deleted = try #require(Bundle(url: bundleURL))
-  try fileManager.removeItem(at: rootURL)
-  #expect(deleted.bundleIdentifier == nil)
+  try Data("{}".utf8).write(to: bundleURL.appendingPathComponent("en.json"))
+  let opened = try #require(Bundle(url: bundleURL))
+  #expect(Bundle.allBundles.contains(opened), "Foundation keeps every bundle of the process")
 
-  let bundle = VaporResourceBundle.resolve(containing: { _ in false }, fileManager: fileManager)
+  // An empty catalog shows each text as its key.
+  let catalog = VaporLocalizationStore().resolve(languageCode: "en")
 
-  #expect(bundle == Bundle.main)
+  #expect(catalog.text("app_title") == "Vapor")
 }

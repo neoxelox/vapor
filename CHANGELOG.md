@@ -34,6 +34,7 @@ in its pull request and in the documents under `docs/`.
 - `vapor init` sets Vapor up in one command, and the Mac release is one installer, `Vapor-macos-arm64.pkg`, that puts the app, the daemon, and `vapor` on the `PATH`. It replaces `Vapor.zip`, and `vapor service install --supervise` is gone: every install restarts a crashed daemon.
 - A cloud sign-in that expired or was revoked puts the profile on hold. `vapor auth login`, or Sign In in the app, resumes it where it stopped.
 - The Mac app shows what sync is doing and why, has Sync now and a Sign In button, and its menu bar mark turns orange when Vapor needs you.
+- The Mac app shows the state of sync from its start, with Checking until the daemon answers, and the result of each action at once. An action that fails says why. Acknowledge and resume starts sync again after a crash-loop pause. The app no longer writes default settings into `vapor.json`.
 - The daemon runs on Linux: inotify, a systemd user unit, the freedesktop trash, and the Secret Service or an external secrets command.
 - On macOS, sign-in tokens live in the login keychain, and the throttle reads the real device: CPU, power, thermal state, Low Power Mode, memory, keyboard and pointer.
 - On macOS, `VAPOR_SECRETS_COMMAND` names a program that keeps the sign-ins in place of the login keychain, as on Linux, and `vapor service install` gives it to the installed daemon. `vapor doctor` and the daemon log name the store in use. The e2e suite also runs against Google Drive (`./scripts/e2e.sh --provider gdrive`).

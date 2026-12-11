@@ -1,0 +1,87 @@
+import Foundation
+import Testing
+
+@testable import VaporCore
+
+@Test
+func theReasonIsTheLastMessageOfTheCLI() {
+  // The sign-in prints what to do before it fails; none of it is the
+  // reason, and the address of the consent page never reaches a window.
+  #expect(
+    reason(
+      standardError: """
+        vapor: warning: ignoring unknown key `colour`
+        Open this URL in your browser to authorize Vapor:
+        https://accounts.example.test/consent?state=abc
+        Waiting up to 30 minutes for the authorization redirect on http://127.0.0.1:1 ...
+        vapor: authorization was denied by the user: access_denied
+
+        """) == "authorization was denied by the user: access_denied")
+
+  #expect(
+    reason(standardError: "vapor: the keychain is locked\nUnlock it, then sign in again\n")
+      == "the keychain is locked\nUnlock it, then sign in again",
+    "a reason can be longer than a line")
+}
+
+@Test
+func aCommandWithNoReasonSaysHowItEnded() {
+  for silent in ["", "error: unexpected argument '--json'", "vapor: warning: a key is unknown"] {
+    #expect(
+      reason(standardError: silent, exitCode: 2)
+        == "the command ended with code 2 and gave no reason")
+  }
+}
+
+@Test
+func aFailureWithNoWordsOfTheCLIGetsTheAppsOwn() {
+  let catalog = shippedCatalog()
+
+  #expect(
+    catalog.reason(for: VaporCLIServiceError.refused(arguments: [], reason: "profile is paused"))
+      == "profile is paused")
+  #expect(
+    catalog.reason(for: VaporCLIServiceError.timedOut(arguments: [], seconds: 30))
+      == "there was no answer within 30 seconds")
+  #expect(
+    catalog.reason(for: VaporCLIServiceError.cliExecutableMissing(path: "/gone"))
+      == catalog.text("failure_reason_cli_missing"))
+  let unreadable = catalog.text("failure_reason_unreadable")
+  #expect(
+    catalog.reason(for: VaporCLIServiceError.malformedResponse(arguments: [], detail: "x"))
+      == unreadable)
+  #expect(
+    catalog.reason(for: VaporCLIServiceError.refused(arguments: [], reason: "")) == unreadable)
+  #expect(
+    catalog.reason(for: VaporConfigurationStoreError.unreadableFile("/tmp/vapor.json"))
+      .contains("/tmp/vapor.json"))
+}
+
+@Test
+func aStartThatTheCrashLoopGuardHoldsBackSaysWhatEndsTheWait() {
+  let catalog = shippedCatalog()
+
+  #expect(catalog.reason(for: DaemonStartHeldBack(seconds: 7.2)).hasSuffix("Try again in 8 s."))
+  #expect(
+    catalog.reason(for: DaemonStartHeldBack(seconds: .infinity))
+      .contains(catalog.text("menubar_acknowledge_crash_loop_pause")))
+}
+
+@Test
+func everyActionHasItsSentenceInTheCatalog() {
+  let catalog = shippedCatalog()
+  for action in ShellAction.allCases {
+    let sentence = catalog.formatted(action.failureLocalizationKey, "the reason")
+    #expect(sentence.hasSuffix(": the reason"), "\(action) has no sentence: \(sentence)")
+  }
+}
+
+private func reason(standardError: String, exitCode: Int32 = 1) -> String {
+  shippedCatalog().reason(
+    for: VaporCLIServiceError.commandFailed(
+      arguments: ["auth", "login"], exitCode: exitCode, standardError: standardError))
+}
+
+private func shippedCatalog() -> VaporLocalizedCatalog {
+  VaporLocalizationStore().resolve(languageCode: "en")
+}

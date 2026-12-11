@@ -3,6 +3,7 @@
 //! scenario gets a fresh guest, because a second install or a second
 //! first start proves nothing about the first.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
@@ -12,8 +13,8 @@ use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
 use crate::guest::{guest_results, guest_stage};
 use crate::scenario::{
-    APP_PATH, CLI_PATH, Ctx, DASHBOARD_AUTO_LAUNCH, GuestKind, MAIN_WINDOW, PROCESS_TIMEOUT,
-    STATUS_TIMEOUT, Scenario,
+    APP_MENU_SETTINGS, APP_PATH, CLI_PATH, Ctx, DASHBOARD_AUTO_LAUNCH, GuestKind, MAIN_WINDOW,
+    NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT, SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT, Scenario,
 };
 use crate::service_contract::{PROGRAM, PointResult, Report};
 use crate::ui::{self, Node};
@@ -71,7 +72,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V31",
             name: "auto-launch-follows-the-key",
-            proves: "`vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and the switch shows the key after a refused toggle",
+            proves: "`vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and after a refused toggle the switch shows the key and the Dashboard says why under it",
             guest: GuestKind::Fresh,
             run: auto_launch_follows_the_key,
         },
@@ -81,6 +82,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "no command run with another runtime directory or another HOME removes, replaces, or stops the service of the real install",
             guest: GuestKind::Fresh,
             run: a_sandbox_never_changes_the_real_service,
+        },
+        Scenario {
+            id: "V45",
+            name: "first-start-writes-no-default",
+            proves: "after the first start vapor.json holds the start-at-login choice and the identity of the device and no other setting, the runtime directory is private to the user, and a setting changed in Settings adds its own key only",
+            guest: GuestKind::Fresh,
+            run: first_start_writes_no_default,
         },
     ]
 }
@@ -205,6 +213,76 @@ fn first_start(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.open_menu()?;
     ctx.shot("menu")
+}
+
+/// The keys of `vapor.json` in the guest, in order.
+fn written_keys(ctx: &Ctx) -> Result<Vec<String>, Failure> {
+    let file: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(&ctx.guest.sh_ok("cat ~/.vapor/vapor.json")?)?;
+    Ok(file.into_keys().collect())
+}
+
+/// A value in the file wins over a default, so a default that the app
+/// writes down keeps a device on it when a later build has a better one.
+fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.install()?;
+    ctx.launch_app()?;
+    ctx.wait_service_running()?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the daemon to answer `vapor status`",
+        || ctx.status().is_some(),
+    )?;
+    // The choice that the registration of the jobs records, and the name
+    // that tells this device from the others of the account.
+    let first = ["autoLaunch", "deviceId"];
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the daemon to write the identity of the device",
+        || written_keys(ctx).is_ok_and(|keys| keys.iter().any(|key| key == "deviceId")),
+    )?;
+    // The window reads the settings too, and Settings shows them all.
+    ctx.open_main_window()?;
+    ctx.app().press(APP_MENU_SETTINGS, None)?;
+    let toggle = ctx.app().wait_for(SETTINGS_USE_GITIGNORE, None)?;
+    let keys = written_keys(ctx)?;
+    ensure!(
+        keys == first,
+        "after the first start vapor.json holds the keys {keys:?}, expected {first:?}"
+    );
+    ctx.note(format!("after the first start: {}", keys.join(", ")));
+    // The app is the first thing that runs on a new install, and its log
+    // is what makes the runtime directory.
+    let modes = ctx
+        .guest
+        .sh_ok("cd ~/.vapor && stat -f '%Lp %N' . logs logs/vapor.log")?;
+    ensure!(
+        modes
+            .lines()
+            .eq(["700 .", "700 logs", "600 logs/vapor.log"]),
+        "other users of the Mac can read the runtime directory: {modes}"
+    );
+
+    ctx.app().click(SETTINGS_USE_GITIGNORE, None)?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the changed setting to reach vapor.json",
+        || written_keys(ctx).is_ok_and(|keys| keys.len() > first.len()),
+    )?;
+    let keys = written_keys(ctx)?;
+    ensure!(
+        keys == ["autoLaunch", "deviceId", "useGitignore"],
+        "after one changed setting vapor.json holds the keys {keys:?}"
+    );
+    let value = ctx.vapor_ok("config get useGitignore")?;
+    ensure!(
+        toggle.is_on() && value.trim() == "false",
+        "the toggle was {} and `vapor config get useGitignore` now says {}",
+        toggle.is_on(),
+        value.trim()
+    );
+    ctx.note(format!("after one changed setting: {}", keys.join(", ")));
+    ctx.shot("one-setting-changed")
 }
 
 fn start_at_login(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -402,16 +480,6 @@ fn auto_launch_key(ctx: &Ctx) -> Result<String, Failure> {
     Ok(ctx.vapor_ok("config get autoLaunch")?.trim().to_string())
 }
 
-/// Ends the app and starts it again: the app reads `vapor.json` at its
-/// start only.
-fn restart_app(ctx: &Ctx) -> Result<(), Failure> {
-    ctx.guest.sh_ok("pkill -x Vapor; true")?;
-    wait_until(PROCESS_TIMEOUT, "the app to end", || {
-        !ctx.process_runs("Vapor")
-    })?;
-    ctx.launch_app()
-}
-
 fn switch_shows(ctx: &Ctx, on: bool) -> Result<Node, Failure> {
     ctx.app().wait(
         DASHBOARD_AUTO_LAUNCH,
@@ -455,7 +523,7 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         auto_launch_key(ctx)? == "false",
         "`vapor config set autoLaunch false` did not write the key"
     );
-    restart_app(ctx)?;
+    ctx.restart_app()?;
     ctx.open_main_window()?;
     switch_shows(ctx, false)?;
     // Only the app can remove its own login item: it does at its start.
@@ -482,7 +550,7 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
         auto_launch_key(ctx)? == "true",
         "`vapor config set autoLaunch true` did not write the key"
     );
-    restart_app(ctx)?;
+    ctx.restart_app()?;
     wait_until(
         PROCESS_TIMEOUT,
         "the app to register its login item again while the key is on",
@@ -504,14 +572,28 @@ fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
     ))?;
     ctx.wait_service_running()?;
     let before = definitions(ctx)?;
-    restart_app(ctx)?;
+    ctx.restart_app()?;
     ctx.open_main_window()?;
     switch_shows(ctx, false)?;
     ctx.app().click(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
-    wait_until(PROCESS_TIMEOUT, "the app to log the refused toggle", || {
-        ctx.guest
-            .succeeds("grep -q 'Auto-launch toggle failed' ~/.vapor/logs/vapor.log")
-    })?;
+    // The app says so under the switch, in the words of the CLI.
+    let lead = ctx
+        .copy
+        .get("action_failed_start_at_login_format")?
+        .replace("%@", "");
+    let refusal = ctx.app().wait(
+        NOTICE_ACTION_FAILURE,
+        Some(MAIN_WINDOW),
+        PROCESS_TIMEOUT,
+        "the Dashboard to show why the toggle was refused",
+        |node| {
+            let text = node.text();
+            text.starts_with(&lead)
+                && text.contains("belongs to the install at")
+                && text.contains(OTHER_INSTALL)
+        },
+    )?;
+    ctx.note(format!("under the switch: {}", refusal.text()));
     switch_shows(ctx, false)?;
     ctx.shot("switch-after-refusal")?;
     ensure!(
