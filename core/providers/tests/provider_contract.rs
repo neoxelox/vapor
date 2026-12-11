@@ -210,9 +210,23 @@ fn upload(
     content: &[u8],
     precondition: RemotePrecondition,
 ) -> Result<TransferOutcome, ProviderError> {
+    upload_into(provider, scratch, remote, content, precondition, None)
+}
+
+/// [`upload`] by an engine that knows the folder `folder_known` above
+/// the object.
+fn upload_into(
+    provider: &dyn Provider,
+    scratch: &Path,
+    remote: &str,
+    content: &[u8],
+    precondition: RemotePrecondition,
+    folder_known: Option<&str>,
+) -> Result<TransferOutcome, ProviderError> {
     let source = scratch.join("upload-source.tmp");
     std::fs::write(&source, content).expect("seed source");
     let session = provider.begin_upload(UploadRequest {
+        folder_known: folder_known.map(|known| RemotePath::new(known).expect("remote path")),
         planned_hash: planned_hash(&source),
         local_source: source,
         remote_path: RemotePath::new(remote).expect("remote path"),
@@ -617,6 +631,161 @@ fn contract_write_preconditions_are_honored() {
     }
 }
 
+/// Removes `paths` from the cloud, in their order. A backend without
+/// folders has none to remove.
+fn remove_from_the_cloud(provider: &dyn Provider, paths: &[&str]) {
+    for path in paths {
+        let path = RemotePath::new(*path).expect("remote path");
+        match provider.delete(&path, "op-remove", None) {
+            Ok(_) => {}
+            Err(error) => assert_eq!(error.kind, ProviderErrorKind::NotFound, "{path}: {error}"),
+        }
+        assert_eq!(provider.stat(&path).expect("stat"), None, "{path}");
+    }
+}
+
+#[test]
+fn contract_a_write_never_makes_a_known_folder_again() {
+    // Another device gave the folder another name, and no report of it
+    // came yet. A provider that made the old folder again would leave
+    // one folder of the user as two.
+    for under_test in providers_under_test() {
+        let provider = under_test.provider.as_ref();
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let name = under_test.name;
+        let path = |raw: &str| RemotePath::new(raw).expect("remote path");
+        for file in ["trip/day/old.txt", "there/old.txt"] {
+            upload(
+                provider,
+                scratch.path(),
+                file,
+                b"old",
+                RemotePrecondition::None,
+            )
+            .unwrap_or_else(|error| panic!("{name}: {file}: {error}"));
+        }
+        remove_from_the_cloud(provider, &["trip/day/old.txt", "trip/day", "trip"]);
+
+        let refused = |file: &str, known: &str, precondition: RemotePrecondition| {
+            let error = upload_into(
+                provider,
+                scratch.path(),
+                file,
+                b"new",
+                precondition,
+                Some(known),
+            )
+            .expect_err("no folder, no upload");
+            assert_eq!(
+                error.kind,
+                ProviderErrorKind::FolderGone,
+                "{name}: {file} under {known}: {error}"
+            );
+            assert_eq!(
+                provider.stat(&path("trip")).expect("stat"),
+                None,
+                "{name}: {file} under {known} made a folder"
+            );
+        };
+        for precondition in [
+            RemotePrecondition::None,
+            RemotePrecondition::Absent,
+            // Without its folder the object is gone too, and that is no
+            // change of the object that the engine has to look at.
+            RemotePrecondition::HashEquals(hash_hex_of_bytes(b"old")),
+        ] {
+            refused("trip/day/old.txt", "trip/day", precondition);
+        }
+        refused("trip/new.txt", "trip", RemotePrecondition::Absent);
+        refused("trip/day/new.txt", "trip", RemotePrecondition::Absent);
+        if provider.capabilities().supports_server_side_move {
+            let error = provider
+                .move_object(
+                    &path("there/old.txt"),
+                    &path("trip/old.txt"),
+                    "op-move",
+                    Some(&path("trip")),
+                )
+                .expect_err("no folder, no move");
+            assert_eq!(error.kind, ProviderErrorKind::FolderGone, "{name}: {error}");
+            assert_eq!(provider.stat(&path("trip")).expect("stat"), None, "{name}");
+            assert!(
+                provider
+                    .stat(&path("there/old.txt"))
+                    .expect("stat")
+                    .is_some(),
+                "{name}: a refused move leaves its source where it is"
+            );
+        }
+
+        // Below a known folder that is there, each missing folder is
+        // made, and with no known folder, each folder of the path.
+        for (file, known) in [
+            ("there/new/a.txt", Some("there")),
+            ("trip/day/new.txt", None),
+        ] {
+            upload_into(
+                provider,
+                scratch.path(),
+                file,
+                b"new",
+                RemotePrecondition::Absent,
+                known,
+            )
+            .unwrap_or_else(|error| panic!("{name}: {file}: {error}"));
+        }
+    }
+}
+
+/// Windows does not let a folder go while a file in it is open.
+#[cfg(unix)]
+#[test]
+fn contract_an_upload_ends_when_its_known_folder_leaves() {
+    for under_test in providers_under_test() {
+        let provider = under_test.provider.as_ref();
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let name = under_test.name;
+        let path = |raw: &str| RemotePath::new(raw).expect("remote path");
+        upload(
+            provider,
+            scratch.path(),
+            "trip/old.txt",
+            b"old",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let source = scratch.path().join("new.txt");
+        std::fs::write(&source, vec![7_u8; 4096]).expect("seed source");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                folder_known: Some(path("trip")),
+                planned_hash: planned_hash(&source),
+                local_source: source,
+                remote_path: path("trip/new.txt"),
+                op_id: "op-late".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        if provider
+            .stat(&path("trip/new.txt"))
+            .expect("stat")
+            .is_some()
+        {
+            // A backend that writes the whole object at the begin.
+            continue;
+        }
+        match session.step(1024).expect("the folder is there") {
+            TransferStep::Progressed { .. } => {}
+            TransferStep::Completed(_) => panic!("{name}: more than one step"),
+        }
+        remove_from_the_cloud(provider, &["trip/old.txt", "trip"]);
+
+        let error = drive(session).expect_err("no folder, no upload");
+        assert_eq!(error.kind, ProviderErrorKind::FolderGone, "{name}: {error}");
+        assert_eq!(provider.stat(&path("trip")).expect("stat"), None, "{name}");
+    }
+}
+
 #[test]
 fn contract_an_upload_lands_its_tag_with_its_content() {
     // The engine takes an object for an upload of this install when it
@@ -654,6 +823,7 @@ fn contract_an_upload_lands_its_tag_with_its_content() {
             std::fs::write(&source, content).expect("seed source");
             provider
                 .begin_upload(UploadRequest {
+                    folder_known: None,
                     planned_hash: planned_hash(&source),
                     local_source: source,
                     remote_path: path.clone(),
@@ -716,6 +886,7 @@ fn contract_an_upload_lands_only_the_bytes_that_were_planned() {
         assert_eq!(planned.len(), saved_later.len());
         let request =
             |remote: &str, precondition: RemotePrecondition, planned_hash| UploadRequest {
+                folder_known: None,
                 local_source: source.clone(),
                 remote_path: RemotePath::new(remote).expect("remote path"),
                 op_id: "op-changed".to_string(),
@@ -1254,7 +1425,12 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
         let moved = provider.capabilities().supports_server_side_move;
         if moved {
             provider
-                .move_object(&path("ids/first.txt"), &path("ids/moved.txt"), "op-move")
+                .move_object(
+                    &path("ids/first.txt"),
+                    &path("ids/moved.txt"),
+                    "op-move",
+                    None,
+                )
                 .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
             assert_eq!(stat_id("ids/moved.txt"), written.remote_id, "{name}");
             assert_eq!(
@@ -1578,6 +1754,13 @@ impl Provider for MockObjectStoreProvider {
         let content = std::fs::read(&request.local_source)
             .map_err(|error| ProviderError::transient(format!("cannot read source: {error}")))?;
         let mut objects = self.lock();
+        // A folder is there for as long as an object is under it.
+        if let Some(known) = &request.folder_known {
+            let under = format!("{known}/");
+            if !objects.keys().any(|key| key.starts_with(&under)) {
+                return Err(ProviderError::folder_gone(known, &request.remote_path));
+            }
+        }
         match &request.precondition {
             RemotePrecondition::None => {}
             RemotePrecondition::Absent => {
@@ -1787,6 +1970,20 @@ impl IdStore {
         }
     }
 
+    /// The refusal of a write to `path` when nothing is at `known`.
+    fn holds_the_known_folder(
+        &self,
+        known: Option<&RemotePath>,
+        path: &RemotePath,
+    ) -> Result<(), ProviderError> {
+        match known {
+            Some(known) if !self.objects.contains_key(known.as_str()) => {
+                Err(ProviderError::folder_gone(known, path))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Makes the folders on the way to `path` that are not there yet.
     fn make_parents(&mut self, path: &RemotePath) -> Result<(), ProviderError> {
         let mut missing = Vec::new();
@@ -1900,8 +2097,11 @@ impl Provider for MockIdStoreProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let content = std::fs::read(&request.local_source)
             .map_err(|error| ProviderError::transient(format!("cannot read source: {error}")))?;
-        self.lock()
-            .check(&request.remote_path, &request.precondition)?;
+        {
+            let store = self.lock();
+            store.holds_the_known_folder(request.folder_known.as_ref(), &request.remote_path)?;
+            store.check(&request.remote_path, &request.precondition)?;
+        }
         Ok(Box::new(IdUploadSession {
             store: Arc::clone(&self.store),
             kept_instead: Arc::clone(&self.kept_instead),
@@ -1965,9 +2165,11 @@ impl Provider for MockIdStoreProvider {
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
+        folder_known: Option<&RemotePath>,
     ) -> Result<(), ProviderError> {
         let mut store = self.lock();
         store.file(from)?;
+        store.holds_the_known_folder(folder_known, to)?;
         if store.objects.contains_key(to.as_str()) {
             return Err(ProviderError::precondition_failed(
                 "the destination is taken",
@@ -2014,6 +2216,7 @@ impl IdUploadSession {
         }
         let mut store = self.store.lock().expect("id store mutex");
         let path = &self.request.remote_path;
+        store.holds_the_known_folder(self.request.folder_known.as_ref(), path)?;
         store.check(path, &self.request.precondition)?;
         store.make_parents(path)?;
         let id = match store.objects.get(path.as_str()) {

@@ -192,7 +192,7 @@ Full checklist with acceptance criteria:
 - **Errors.** Map every failure to `ProviderErrorKind` (`Transient`,
   `RateLimited { retry_after }`, `Authentication`, `PreconditionFailed`,
   `NotFound`, `CloudRootUnavailable`, `StorageFull`, `DeviceFull`,
-  `SourceChanged`, `Permanent`). The retry policy never parses
+  `SourceChanged`, `FolderGone`, `Permanent`). The retry policy never parses
   messages. Authentication errors name the command the user must run.
   `StorageFull` is "the cloud has no room": uploads wait and downloads
   go on. `DeviceFull` is "this device has no room for a download": a
@@ -200,7 +200,9 @@ Full checklist with acceptance criteria:
   the download waits, and uploads go on. `SourceChanged`
   is "the file changed while it was read, or it is not the file that
   the upload was planned for": the transfer waits with no attempt
-  spent until the file stays the same.
+  spent until the file stays the same. `FolderGone` is "the folder that
+  the write names as `folder_known` is not there": the write makes
+  nothing, and its work waits for news of the folder.
 - **Secrets.** Tokens only through `vapor_platform::SecretStore`, opened
   with `open_store` so the runtime directory's scope applies, keyed
   `auth.<profile>.<provider>.token`; never in `vapor.json`, the state DB,

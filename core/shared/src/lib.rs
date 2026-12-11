@@ -233,6 +233,11 @@ pub enum ProviderErrorKind {
     /// with no try spent, and the event of the file when it stays the
     /// same starts it again.
     SourceChanged,
+    /// The cloud has no folder at the path of the folder that the engine
+    /// knows above an object it writes: it went, or it has another name
+    /// or another place. Nothing is made and nothing is written: the
+    /// write waits, with no try spent, for news of the folder.
+    FolderGone,
     /// Anything that will keep failing no matter how often we retry.
     Permanent,
 }
@@ -250,6 +255,7 @@ impl ProviderErrorKind {
             Self::StorageFull => "storage_full",
             Self::DeviceFull => "device_full",
             Self::SourceChanged => "source_changed",
+            Self::FolderGone => "folder_gone",
             Self::Permanent => "permanent",
         }
     }
@@ -274,6 +280,7 @@ impl ProviderErrorKind {
             // spent; a caller that only has the retry class retries.
             Self::StorageFull | Self::DeviceFull => RetryFailureKind::Transient,
             Self::SourceChanged => RetryFailureKind::Transient,
+            Self::FolderGone => RetryFailureKind::Transient,
             Self::NotFound | Self::Permanent => RetryFailureKind::Permanent,
         }
     }

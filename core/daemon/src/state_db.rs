@@ -673,6 +673,23 @@ impl DurableStateDb {
         Ok(paths)
     }
 
+    /// Whether the deletion of `path` is in the queue: the user removed
+    /// it here, and the cloud does not know it yet.
+    pub fn deletion_is_queued(&self, path: &Path) -> Result<bool, StateDbError> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM queue_intents
+                 WHERE path_text = ?1 AND kind = ?2 AND state IN (?3, ?4) LIMIT 1",
+            )?
+            .exists(params![
+                path_to_text(path)?,
+                intent_kind_label(PendingIntentKind::Delete),
+                STATE_PENDING,
+                STATE_LEASED
+            ])?)
+    }
+
     /// The paths of the newest queued deletions that have no sync
     /// index row of their own: the deletions of folders, newest first.
     /// At most `QUEUED_DELETIONS_READ` deletions are read, and at most
@@ -944,9 +961,11 @@ impl DurableStateDb {
     ///
     /// A download that waits for its folder takes such a place too: the
     /// deletion and the uploads that pair the rename of that folder end
-    /// its wait, and they go first. One that is due for as long as its
-    /// longest wait takes a normal place, so other work does not keep
-    /// it back without end.
+    /// its wait, and they go first. So does work that waits for a folder
+    /// that the cloud has under another name: the queue can hold a save
+    /// of every file in it. One that is due for as long as its longest
+    /// wait takes a normal place, so other work does not keep it back
+    /// without end.
     pub fn lease_ready_batch(
         &mut self,
         now: SystemTime,
@@ -972,7 +991,7 @@ impl DurableStateDb {
                 "SELECT id,
                         (kind IN (?3, ?4) AND (last_error IS ?5 OR last_error IS ?8)
                          AND MAX(enqueued_at_ms, ?6) > ?7)
-                        OR (last_error IS ?9 AND available_at_ms > ?7)
+                        OR (COALESCE(last_error, '') IN (?9, ?10, ?11) AND available_at_ms > ?7)
                  FROM queue_intents
                  WHERE state = ?1 AND available_at_ms <= ?2
                  ORDER BY priority_rank ASC, available_at_ms ASC, id ASC",
@@ -987,6 +1006,8 @@ impl DurableStateDb {
                 now_ms.saturating_sub(wait_ms),
                 sanitize_persisted_error(constants::engine::RENAME_HALF_SCAN_WAIT_REASON),
                 sanitize_persisted_error(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON),
+                sanitize_persisted_error(constants::engine::FOLDER_NEWS_WAIT_REASON),
+                sanitize_persisted_error(constants::engine::FOLDER_RENAME_WAIT_REASON),
             ])?;
             while ids.len() < limit
                 && let Some(row) = rows.next()?
@@ -3053,6 +3074,31 @@ impl DurableStateDb {
         Ok(entries)
     }
 
+    /// The paths of the first `limit` synced files under the folder
+    /// `directory` that sort after `after`, in the order of their paths.
+    pub fn synced_files_under(
+        &self,
+        directory: &Path,
+        after: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        // No row is at `lower`: it ends in a separator.
+        let after = after.map(path_to_text).transpose()?.unwrap_or(lower);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index
+             WHERE path_text > ?1 AND path_text < ?2 ORDER BY path_text LIMIT ?3",
+        )?;
+        let paths = statement
+            .query_map(
+                params![after, upper, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|path| path.map(path_from_text))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     /// The names directly inside `directory` that the sync index holds
     /// a row for, or rows under, each with whether rows are under it.
     /// One index seek for each name, however many rows lie under it.
@@ -3435,6 +3481,37 @@ impl DurableStateDb {
         Ok(identities)
     }
 
+    /// Takes each path of an owed move that is under the folder `from`
+    /// to the same place under `to`: the folder has that path now on
+    /// this device and in the cloud, and its rows followed it.
+    pub fn rekey_name_carries_under(&mut self, from: &Path, to: &Path) -> Result<(), StateDbError> {
+        let follow = |path: &Path| match path.strip_prefix(from) {
+            Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+            _ => path.to_path_buf(),
+        };
+        for carry in self.name_carries()? {
+            let followed = NameCarry {
+                new: follow(&carry.new),
+                rows_at: follow(&carry.rows_at),
+                cloud_at: follow(&carry.cloud_at),
+            };
+            if followed != carry {
+                self.connection.execute(
+                    "UPDATE name_carries
+                     SET new_path_text = ?1, rows_path_text = ?2, cloud_path_text = ?3
+                     WHERE new_path_text = ?4",
+                    params![
+                        path_to_text(&followed.new)?,
+                        path_to_text(&followed.rows_at)?,
+                        path_to_text(&followed.cloud_at)?,
+                        path_to_text(&carry.new)?,
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Records that the entry at `carry.new` still has to go to the
     /// cloud as one move. A second record for the same path replaces
     /// the first: the cloud object is where the newer one says.
@@ -3564,30 +3641,183 @@ impl DurableStateDb {
     }
 
     /// How many intents at `path` and under it stand in the way of a
-    /// change of that path: each intent of a kind other than
+    /// change of that path: each intent of a kind that is not one of
     /// `waiting_is_fine`, and each intent that is in work, of any
     /// kind. An intent in work has a worker on the old path, or has
     /// changed the device already and not recorded it yet.
     pub fn intents_in_the_way_at_or_under(
         &self,
         path: &Path,
-        waiting_is_fine: PendingIntentKind,
+        waiting_is_fine: &[PendingIntentKind],
     ) -> Result<usize, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
-        let count = self.connection.query_row(
-            "SELECT COUNT(*) FROM queue_intents
-             WHERE (kind <> ?1 OR state = ?5)
-               AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))",
+        let mut statement = self.connection.prepare_cached(
+            "SELECT kind, state, COUNT(*) FROM queue_intents
+             WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)
+             GROUP BY kind, state",
+        )?;
+        let mut rows = statement.query(params![path_to_text(path)?, lower, upper])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let kind = intent_kind_from_label(&row.get::<_, String>(0)?)?;
+            if row.get::<_, String>(1)? == STATE_LEASED || !waiting_is_fine.contains(&kind) {
+                count += usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Whether work waits in the queue under the folder `path`, a
+    /// comparison of a folder included.
+    pub fn work_waits_under(&self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM queue_intents
+                 WHERE state = ?1 AND path_text >= ?2 AND path_text < ?3 LIMIT 1",
+            )?
+            .query_row(params![STATE_PENDING, lower, upper], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Takes the work that waits under the folder `from` to the same
+    /// place under `to`: the folder has that name on this device now.
+    /// `remote_from` and `remote_to` are the mirrors of the two in the
+    /// cloud, for a row that names its own cloud path under the first.
+    /// A wait for the folder is over, and its row is due now. A row
+    /// that finds one of its kind at the new path joins it, with its
+    /// approval.
+    ///
+    /// Work for the folder itself has nothing left to do and goes: the
+    /// folder is here. A comparison of a folder stays, because it is
+    /// about a path and not about an entry, and so does a removal that
+    /// the cloud asked for, because the caller withdraws those.
+    pub fn move_waiting_work_under(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        (remote_from, remote_to): (&str, &str),
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        const KINDS: [PendingIntentKind; 4] = [
+            PendingIntentKind::Upload,
+            PendingIntentKind::Rename,
+            PendingIntentKind::Delete,
+            PendingIntentKind::Download,
+        ];
+        let (lower, upper) = rows_under_bounds(from)?;
+        let to_prefix = format!("{}{}", path_to_text(to)?, std::path::MAIN_SEPARATOR);
+        let now_ms = system_time_to_millis(now)?;
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        transaction.execute(
+            "DELETE FROM queue_intents
+             WHERE state = ?1 AND path_text = ?2 AND kind IN (?3, ?4, ?5, ?6)",
             params![
-                intent_kind_label(waiting_is_fine),
+                STATE_PENDING,
+                path_to_text(from)?,
+                intent_kind_label(KINDS[0]),
+                intent_kind_label(KINDS[1]),
+                intent_kind_label(KINDS[2]),
+                intent_kind_label(KINDS[3]),
+            ],
+        )?;
+        let waiting: Vec<(i64, String, String, Option<String>, i64)> = transaction
+            .prepare_cached(
+                "SELECT id, path_text, kind, remote_path_text, approved FROM queue_intents
+                 WHERE state = ?1 AND path_text >= ?2 AND path_text < ?3
+                   AND kind IN (?4, ?5, ?6, ?7)
+                 ORDER BY id",
+            )?
+            .query_map(
+                params![
+                    STATE_PENDING,
+                    lower,
+                    upper,
+                    intent_kind_label(KINDS[0]),
+                    intent_kind_label(KINDS[1]),
+                    intent_kind_label(KINDS[2]),
+                    intent_kind_label(KINDS[3]),
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?
+            .collect::<Result<_, _>>()?;
+        for (id, path, kind, remote_path, approved) in &waiting {
+            let path = format!("{to_prefix}{}", &path[lower.len()..]);
+            let at_the_new_path: Option<i64> = transaction
+                .prepare_cached(
+                    "SELECT id FROM queue_intents
+                     WHERE path_text = ?1 AND kind = ?2 AND state = ?3 LIMIT 1",
+                )?
+                .query_row(params![path, kind, STATE_PENDING], |row| row.get(0))
+                .optional()?;
+            if let Some(joined) = at_the_new_path {
+                transaction.execute(
+                    "UPDATE queue_intents SET approved = MAX(approved, ?1) WHERE id = ?2",
+                    params![approved, joined],
+                )?;
+                transaction.execute("DELETE FROM queue_intents WHERE id = ?1", params![id])?;
+                continue;
+            }
+            let remote_path = remote_path.as_ref().map(|remote| {
+                match remote
+                    .strip_prefix(remote_from)
+                    .filter(|rest| rest.starts_with('/'))
+                {
+                    Some(rest) => format!("{remote_to}{rest}"),
+                    None => remote.clone(),
+                }
+            });
+            transaction
+                .prepare_cached(&format!(
+                    "UPDATE queue_intents
+                     SET path_text = ?1, remote_path_text = ?2,
+                         available_at_ms = CASE WHEN {0} THEN MIN(available_at_ms, ?3)
+                                                ELSE available_at_ms END,
+                         last_error = CASE WHEN {0} THEN NULL ELSE last_error END
+                     WHERE id = ?4",
+                    waits_for_a_folder()
+                ))?
+                .execute(params![path, remote_path, now_ms, id])?;
+        }
+        transaction.commit()?;
+        Ok(waiting.len())
+    }
+
+    /// Makes the work at `path` and under it that waits for a folder
+    /// (`FOLDER_WAIT_REASONS`) due now, with no reason left on it: what
+    /// it waited for came, or the wait is over.
+    pub fn end_folder_waits_under(
+        &mut self,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self.connection.execute(
+            &format!(
+                "UPDATE queue_intents
+                 SET available_at_ms = MIN(available_at_ms, ?1), last_error = NULL
+                 WHERE state = ?2 AND {}
+                   AND (path_text = ?3 OR (path_text >= ?4 AND path_text < ?5))",
+                waits_for_a_folder()
+            ),
+            params![
+                system_time_to_millis(now)?,
+                STATE_PENDING,
                 path_to_text(path)?,
                 lower,
-                upper,
-                STATE_LEASED
+                upper
             ],
-            |row| row.get::<_, i64>(0),
-        )?;
-        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+        )?)
     }
 
     /// Since when the oldest intent that is in work at `path` or under
@@ -3658,22 +3888,36 @@ const ROOM_WAIT_PREFIXES: [&str; 3] = [
     constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
 ];
 
+/// The stored reasons of the waits for a folder that is not at its
+/// path in the cloud: for what the feed says of it, and for its rename
+/// on this device.
+const FOLDER_WAIT_REASONS: [&str; 3] = [
+    constants::engine::FOLDER_NEWS_WAIT_REASON,
+    constants::engine::FOLDER_RENAME_WAIT_REASON,
+    constants::engine::FOLDER_RENAME_WAITS_FOR_WORK_REASON,
+];
+
 /// The stored reasons of the waits that end by themselves: those of a
-/// deletion, the wait of work for the capitals of its folder, and the
-/// wait of a download for the move of its folder.
-const SELF_ENDING_WAIT_REASONS: [&str; 5] = [
+/// deletion, the wait of work for the capitals of its folder, the
+/// wait of a download for the move of its folder, and the waits for a
+/// folder that is not at its path in the cloud.
+const SELF_ENDING_WAIT_REASONS: [&str; 8] = [
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
     constants::engine::RENAME_HALF_WAIT_REASON,
     constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
     constants::engine::SPELLING_WAIT_REASON,
     constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
+    FOLDER_WAIT_REASONS[0],
+    FOLDER_WAIT_REASONS[1],
+    FOLDER_WAIT_REASONS[2],
 ];
 
 /// Whether a stored error marks a wait that is no failure of the file:
 /// room in the cloud or on this device, a file that has to stay the
 /// same, a cloud that is still removing, a transfer or a walk that can
 /// find the new name of the file, a folder that has to take the
-/// capitals of the cloud, a folder that can have another name here.
+/// capitals of the cloud, a folder that can have another name here or
+/// in the cloud.
 /// Such a row is never blocked, and a requeue that is no try keeps the
 /// mark, which the status, the blocked count, and the end of the wait
 /// read.
@@ -3683,6 +3927,17 @@ pub(crate) fn is_wait_mark(last_error: &str) -> bool {
             .iter()
             .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
             .any(|prefix| last_error.starts_with(prefix))
+}
+
+/// SQL that holds for a row that waits for a folder that is not at its
+/// path in the cloud.
+fn waits_for_a_folder() -> String {
+    format!(
+        "last_error IN ({})",
+        FOLDER_WAIT_REASONS
+            .map(|reason| format!("'{}'", reason.replace('\'', "''")))
+            .join(", ")
+    )
 }
 
 /// SQL that holds when `last_error` does not start with `prefix`.
@@ -3702,7 +3957,7 @@ fn blocked_predicate() -> String {
     // blocked: nothing stops it but the program that writes the file.
     // Nor is a deletion that waits for the cloud to stop removing, for
     // a transfer of its size, or for a walk, nor work that waits for
-    // the capitals of its folder: each wait ends by itself.
+    // its folder: each wait ends by itself.
     let waits: Vec<String> = ROOM_WAIT_PREFIXES
         .iter()
         .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
@@ -8425,7 +8680,7 @@ mod tests {
         let photos = root.join("Photos");
         assert_eq!(
             database
-                .intents_in_the_way_at_or_under(&photos, PendingIntentKind::ApplyRemoteDelete)
+                .intents_in_the_way_at_or_under(&photos, &[PendingIntentKind::ApplyRemoteDelete])
                 .expect("count"),
             1
         );
@@ -8510,7 +8765,7 @@ mod tests {
             .expect("an intent");
         assert_eq!(
             database
-                .intents_in_the_way_at_or_under(&photos, PendingIntentKind::ApplyRemoteDelete)
+                .intents_in_the_way_at_or_under(&photos, &[PendingIntentKind::ApplyRemoteDelete])
                 .expect("count"),
             1,
             "the removal in work counts, the one that waits does not"

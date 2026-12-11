@@ -371,6 +371,11 @@ pub(crate) struct ProbeRequest {
     /// object" is a deletion only in the folder the profile adopted. A
     /// root that was swapped holds none of the files.
     pub cloud_root_identity_of: Option<String>,
+    /// A folder above the object that the sync index knows, to stat
+    /// when the first stat found no object: with the folder gone too,
+    /// the object can be under another name of the folder, and "no
+    /// object" is no removal of it.
+    pub folder_if_absent: Option<RemotePath>,
 }
 
 /// What a provider answered for the identity of the cloud root.
@@ -394,6 +399,8 @@ pub(crate) struct ProbeResult {
     /// `Some` when `cloud_root_identity_of` asked and the identity was
     /// read.
     pub cloud_root_identity: Option<CloudRootIdentity>,
+    /// The cloud has no folder at `folder_if_absent`, and no object.
+    pub folder_gone: bool,
 }
 
 /// What the walk over a cloud folder found.
@@ -468,6 +475,9 @@ pub(crate) enum ProviderJobKind {
         /// What the index holds for the object at `from`. The worker
         /// compares the object with it first.
         source: MoveSource,
+        /// The folder above `to` that the sync index knows: the move
+        /// makes no folder in its place when it is gone.
+        folder_known: Option<RemotePath>,
     },
     /// `begin_upload` + step loop.
     Upload(UploadRequest),
@@ -1101,8 +1111,16 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             op_id,
             cloud_root_if_missing,
             source,
+            folder_known,
         } => match (
-            move_unless_made(context.provider.as_ref(), &from, &to, &op_id, &source),
+            move_unless_made(
+                context.provider.as_ref(),
+                &from,
+                &to,
+                &op_id,
+                &source,
+                folder_known.as_ref(),
+            ),
             cloud_root_if_missing,
         ) {
             (Ok(MoveDone::Earlier { op_id }), _) => ProviderJobOutcome::MoveMadeEarlier { op_id },
@@ -1354,6 +1372,7 @@ fn move_unless_made(
     to: &RemotePath,
     op_id: &str,
     source: &MoveSource,
+    folder_known: Option<&RemotePath>,
 ) -> Result<MoveDone, ProviderError> {
     if !source_is_at(provider, from, source)?
         && let MoveSource::Id(id) = source
@@ -1364,7 +1383,7 @@ fn move_unless_made(
         return Ok(MoveDone::Earlier { op_id: found.op_id });
     }
     provider
-        .move_object(from, to, op_id)
+        .move_object(from, to, op_id, folder_known)
         .map(|()| MoveDone::Now)
 }
 
@@ -1408,7 +1427,7 @@ fn run_probe(
     may_hash: &dyn Fn() -> bool,
 ) -> ProbeResult {
     let mut found_hidden = false;
-    let stat = request.want_stat.then(|| {
+    let mut stat = request.want_stat.then(|| {
         if request.hidden == HiddenObject::Unasked {
             return context.provider.stat(&request.remote_path);
         }
@@ -1435,6 +1454,25 @@ fn run_probe(
             }
         }
     });
+    let mut folder_gone = false;
+    if let (Some(folder), Some(Ok(None))) = (&request.folder_if_absent, &stat) {
+        // The same kind of look as the one at the object: what a stat
+        // answers about a folder can be older than that look.
+        let found = if request.hidden == HiddenObject::Unasked {
+            context.provider.stat(folder).map(|found| found.is_some())
+        } else {
+            context
+                .provider
+                .look_for_removal(folder)
+                .map(|look| matches!(look, vapor_providers::RemovalLook::Present(_)))
+        };
+        match found {
+            Ok(there) => folder_gone = !there,
+            // With no word about the folder, "no object" is not known
+            // to be a removal.
+            Err(error) => stat = Some(Err(error)),
+        }
+    }
     let stat_done = std::time::Instant::now();
     let fetch_hash = match &request.hash {
         ProbeHash::Never => false,
@@ -1501,6 +1539,7 @@ fn run_probe(
         subtree,
         local_hashes,
         cloud_root_identity,
+        folder_gone,
     }
 }
 
@@ -2317,6 +2356,7 @@ mod tests {
             1,
             context(provider.clone()),
             ProviderJobKind::Upload(UploadRequest {
+                folder_known: None,
                 local_source: std::path::PathBuf::from("a.txt"),
                 planned_hash: vapor_providers::PlannedHash::new("00").expect("a hash"),
                 remote_path: path.clone(),
@@ -2367,6 +2407,7 @@ mod tests {
             1,
             context(provider.clone()),
             ProviderJobKind::Upload(UploadRequest {
+                folder_known: None,
                 local_source: std::path::PathBuf::from("a.txt"),
                 planned_hash: vapor_providers::PlannedHash::new("00").expect("a hash"),
                 remote_path: RemotePath::root().join("a.txt").expect("path"),
@@ -2777,6 +2818,7 @@ mod tests {
                 stat_also: None,
                 local_hashes_if_absent: None,
                 cloud_root_identity_of: None,
+                folder_if_absent: None,
             }),
         );
         let completed = pool.harvest();

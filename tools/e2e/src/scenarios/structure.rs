@@ -70,6 +70,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: local_folder_renamed_during_a_download_in_it_is_one_move,
         },
         Scenario {
+            id: "S194",
+            name: "cloud-folder-renamed-during-an-upload-in-it-stays-one-folder",
+            proves: "a synced folder that another device renames in the cloud while a large file in it uploads from this device, right after a save, a new file, a deletion, and a rename of the user in it, is one folder under its new name on both sides (same cloud folder); each act of the user is in it, the old name is made again on neither side, and no staged file and no conflict copy is left",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: cloud_folder_renamed_during_an_upload_in_it_stays_one_folder,
+        },
+        Scenario {
+            id: "S195",
+            name: "work-and-a-cloud-rename-during-a-pause-stay-one-folder",
+            proves: "a save, a new file, and a deletion in a synced folder while sync is paused, and a rename of that folder by another device in the same pause, end in one folder under its new name on both sides after the resume (same cloud folder): the save and the new file are in it, the deleted file is on neither side, and the old name is made again on neither side",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: work_and_a_cloud_rename_during_a_pause_stay_one_folder,
+        },
+        Scenario {
             id: "S168",
             name: "local-folder-rename-after-edits-is-one-move",
             proves: "a synced folder that is renamed on this device while Vapor does not run, after an edit in two of the sixteen files that tell the folder by its index, is one move of the cloud folder at the next start (same inode); the two edits are sent after it, each other file is the same object as before, and nothing goes to a trash",
@@ -1664,6 +1680,162 @@ fn local_folder_renamed_during_a_download_in_it_is_one_move(ctx: &mut Ctx) -> Re
         "the rename must make no conflict copy"
     );
     ensure_the_rename_was_one_move(ctx)
+}
+
+/// Puts five synced pages in the folder `docs` and returns the inode of
+/// the cloud folder.
+fn sync_five_pages(ctx: &mut Ctx) -> Result<u64, Failure> {
+    let home = ctx.primary.clone();
+    let mark = ctx.mark();
+    let pages: Vec<String> = (1..=5).map(|number| format!("page-{number}.txt")).collect();
+    for page in &pages {
+        write_file(&home.local.join("docs").join(page), format!("{page}\n"))?;
+    }
+    ctx.converge_from(&mark, pages.len() as i64, CONVERGE_TIMEOUT)?;
+    wait_until_all_are_synced(ctx, &home.cloud.join("docs"), &pages)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    inode_of(&home.cloud.join("docs"))
+}
+
+/// The folder `docs` is `papers` on both sides, the same cloud folder as
+/// before, and holds exactly `files`.
+fn ensure_one_renamed_folder(
+    ctx: &Ctx,
+    folder: u64,
+    files: &[(&str, &[u8])],
+) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    for (side, root) in [("local", &home.local), ("cloud", &home.cloud)] {
+        ensure!(
+            stored_names(root) == ["papers"],
+            "the {side} folder must hold one folder, under its new name: {:?}",
+            stored_names(root)
+        );
+        ensure!(
+            stored_names(&root.join("papers")) == names,
+            "the {side} folder papers must hold what the user left in it and nothing else: {:?}",
+            stored_names(&root.join("papers"))
+        );
+        for (name, body) in files {
+            ensure!(
+                fs::read(root.join("papers").join(name))? == *body,
+                "{name} has other bytes in the {side} folder"
+            );
+        }
+    }
+    ensure!(
+        inode_of(&home.cloud.join("papers"))? == folder,
+        "the cloud folder must be the one that the other device renamed, not a new one"
+    );
+    let decisions = ctx.cli().json(&["decisions", "list", "--json"])?;
+    ensure!(
+        decisions["decisions"].as_array().is_some_and(Vec::is_empty),
+        "a rename must not ask a question: {decisions}"
+    );
+    Ok(())
+}
+
+fn cloud_folder_renamed_during_an_upload_in_it_stays_one_folder(
+    ctx: &mut Ctx,
+) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    // About 250 KB each second: the upload below runs for seconds.
+    ctx.cli()
+        .config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    ctx.start_daemon()?;
+    let folder = sync_five_pages(ctx)?;
+
+    let (here, there) = (home.local.join("docs"), home.cloud.join("docs"));
+    let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    write_file(&here.join("large.bin"), &payload)?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the upload to stage its file in the cloud folder",
+        || staged_file_in(&there),
+    )?;
+    // The user works in the folder, and another device renames it before
+    // any of that work can go up.
+    write_file(&here.join("page-1.txt"), "page 1, saved again\n")?;
+    write_file(&here.join("page-6.txt"), "a new page\n")?;
+    fs::remove_file(here.join("page-2.txt"))?;
+    fs::rename(here.join("page-3.txt"), here.join("page-three.txt"))?;
+    fs::rename(&there, home.cloud.join("papers"))?;
+    ensure!(
+        !home.cloud.join("papers/large.bin").exists(),
+        "the upload ended before the folder got its new name, so the run proves nothing"
+    );
+
+    ctx.wait_exists(
+        &home.cloud.join("papers/large.bin"),
+        Duration::from_secs(120),
+    )?;
+    ctx.wait_absent(&here, CONVERGE_TIMEOUT)?;
+    ctx.settle(Duration::from_secs(120))?;
+    ensure_one_renamed_folder(
+        ctx,
+        folder,
+        &[
+            ("large.bin", &payload),
+            ("page-1.txt", b"page 1, saved again\n"),
+            ("page-4.txt", b"page-4.txt\n"),
+            ("page-5.txt", b"page-5.txt\n"),
+            ("page-6.txt", b"a new page\n"),
+            ("page-three.txt", b"page-3.txt\n"),
+        ],
+    )?;
+    ensure!(
+        !staged_file_in(&home.cloud.join("papers")),
+        "the upload that the rename stopped must leave no staged file"
+    );
+    Ok(())
+}
+
+fn work_and_a_cloud_rename_during_a_pause_stay_one_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let folder = sync_five_pages(ctx)?;
+
+    ctx.cli().pause()?;
+    ctx.cli().wait_run_state("paused", CONVERGE_TIMEOUT)?;
+    let here = home.local.join("docs");
+    write_file(&here.join("page-1.txt"), "page 1, saved again\n")?;
+    write_file(&here.join("page-6.txt"), "a new page\n")?;
+    fs::remove_file(here.join("page-2.txt"))?;
+    // The work is due at the resume, before the feed of the cloud folder
+    // reports a rename of this moment.
+    let database = ctx.db();
+    for name in ["page-1.txt", "page-2.txt", "page-6.txt"] {
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            &format!("{name} to be in the queue"),
+            || {
+                database
+                    .scalar_i64(&format!(
+                        "SELECT COUNT(*) FROM queue_intents WHERE path_text LIKE '%/{name}';"
+                    ))
+                    .is_some_and(|rows| rows > 0)
+            },
+        )?;
+    }
+    fs::rename(home.cloud.join("docs"), home.cloud.join("papers"))?;
+    ctx.cli().resume()?;
+
+    ctx.wait_exists(&home.cloud.join("papers/page-6.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&here, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure_one_renamed_folder(
+        ctx,
+        folder,
+        &[
+            ("page-1.txt", b"page 1, saved again\n"),
+            ("page-3.txt", b"page-3.txt\n"),
+            ("page-4.txt", b"page-4.txt\n"),
+            ("page-5.txt", b"page-5.txt\n"),
+            ("page-6.txt", b"a new page\n"),
+        ],
+    )
 }
 
 /// Fills the folder `reports` with eighteen files and waits until each

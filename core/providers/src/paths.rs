@@ -128,6 +128,24 @@ impl RemotePath {
         }
     }
 
+    /// How many names the path has; 0 for the root.
+    pub fn depth(&self) -> usize {
+        if self.is_root() {
+            return 0;
+        }
+        self.0.split('/').count()
+    }
+
+    /// Whether the path is `folder` or an entry under it. Everything is
+    /// under the root.
+    pub fn is_at_or_under(&self, folder: &Self) -> bool {
+        folder.is_root()
+            || self
+                .0
+                .strip_prefix(&folder.0)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+
     /// Appends exactly one path segment. A `segment` that itself contains
     /// a separator (`/` or `\`) is rejected rather than silently expanded
     /// into multiple levels: a Drive object legally named `a/b` must not

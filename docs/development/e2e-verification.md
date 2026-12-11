@@ -547,6 +547,14 @@ and for the walk that renames the folder after it, with three times
 `LARGE_UPLOAD` (165 seconds), because that walk is due after as long
 as the upload had been due. It notes the time of both waits.
 
+S200 saves in a folder in the moment in which the cloud gives the
+folder another name. The saves come first in the scenario, and they go
+up some seconds later, as every save does. So they go up after the
+rename, and in most runs before the feed reports it. A note of the run
+says whether they met that moment; the end state is the same when they
+did not. It waits for both directions at once (90 seconds) and notes
+the time.
+
 A wait that runs out says in its failure that it depends on how fast
 Google Drive answers, and to run the scenario again by itself first
 (`--only S100 --jobs 1`). A run of the whole mode takes about 2
@@ -758,10 +766,13 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S191 | with Google Drive, a synced folder that gets a name in other capitals in the cloud while a large file in it uploads from this device keeps its name here until the upload ends; a file saved in it with no change, a file removed, and a new file wait for the rename with no try spent, and end under the new name: the unchanged file keeps its cloud object, the removed file is gone on both sides, the cloud holds one folder, and nothing goes to the trash of this device (needs a volume that folds case) |
 | S192 | a first local folder that the system refuses to make holds the profile with no question: the status names the folder and the cause, the log gets one line, and the profile starts and syncs with no restart when the permission is there; when that folder goes away later and the system refuses the new one that recreate orders, the status gives the cause in place of the answered question, and the folder is made and filled when the permission is there |
 | S193 | a folder that the cloud removed, and that holds only a file that the OS wrote (`.DS_Store`), goes with that file when the volume of the sync root refuses a trash folder: a worker copies each file to the trash of the runtime directory, `vapor trash list` shows both, and nothing is made at the top of the volume (needs a disk image) |
+| S194 | a synced folder that another device renames in the cloud while a large file in it uploads from this device, right after a save, a new file, a deletion, and a rename of the user in it, is one folder under its new name on both sides (same cloud folder); each act of the user is in it, the old name is made again on neither side, and no staged file and no conflict copy is left |
+| S195 | a save, a new file, and a deletion in a synced folder while sync is paused, and a rename of that folder by another device in the same pause, end in one folder under its new name on both sides after the resume (same cloud folder): the save and the new file are in it, the deleted file is on neither side, and the old name is made again on neither side |
 | S196 | a synced folder that the user moves out of the local folder, with a link left in its place, stays in the cloud with every file and opens one `type-mismatch` decision with two answers; no file is read, sent, changed, or written where the link leads, also when the cloud folder changes; `prefer-cloud` moves the link alone to the trash and brings the folder down |
 | S197 | a synced folder that this device replaces with a file, while another device puts a new file two levels down in the cloud folder, opens one type-mismatch question about the folder; no intent fails, nothing waits, and prefer-cloud brings the cloud folder down with the new file |
 | S198 | a file that is saved, and whose folder is then replaced with a file before the save goes to the cloud, holds nothing back: the queue drains, and the new file takes the place of the folder in the cloud |
 | S199 | each option in `vapor decisions list` and `show` says what it loses, by the settings of that moment: for a folder here against a cloud file, keep-both loses nothing, and an answer that removes a side says trash, permanent as soon as the trash is off, and trash again when it is back on, for questions that were asked before; an answer that comes right after a change of the trash runs under the new setting: the cloud file is in no trash after the one, and in the trash of the cloud folder after the other; the confirmation of a mirror says permanent with the trash on |
+| S200 | with Google Drive, a save, a new file, and a deletion in a synced folder in the moment in which another device gives the folder another name, before the changes feed reports it, end in the same cloud folder under its new name: the cloud holds one folder, a file with no change keeps its object, the saved file keeps its object with the new bytes, the deleted file is gone on both sides, and nothing goes to the trash of this device |
 | S201 | `vapor trash list --json` gives a count, a size, and a mark for each profile and place, and the same mark for the same items after their disk was connected again; `empty --yes --mark` removes the set that has the mark, and refuses with the code `trash-changed` and removes nothing when an item came since; with the disk away, the list names both places as away with exit code 0, and its text does not say that the trash is empty; a refused `restore --json` gives a code |
 | R01 | install registers the daemon and its supervisor with real launchd; then, with the supervisor set aside, start → status → crash-loop supervision through backoff and pause → acknowledge → stop → uninstall; then the supervisor of a new install restarting a killed daemon on its own (`--full`, disposable runners only) |
 

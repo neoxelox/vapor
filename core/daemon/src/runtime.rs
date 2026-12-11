@@ -1345,6 +1345,9 @@ pub struct DaemonRuntime {
     /// work under them, as the changes feed and the walks reported. The
     /// planner holds other work under them until the rename.
     spelling_waits: crate::spelling_waits::SpellingWaits,
+    /// The folders that are not at their path in the cloud, and whose
+    /// work waits.
+    folder_waits: crate::folder_waits::FolderWaits,
     /// When this run first held each download whose folder is not on
     /// this device while the index holds files under it, by the id of
     /// its intent.
@@ -1798,7 +1801,8 @@ impl DaemonRuntime {
             && !paused
             && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended
             && self.app.remote_poll_allowed();
-        let feed_open = self.cloud_root_ready && !paused && self.earlier_polls.is_empty();
+        let work_may_run = self.cloud_root_ready && !paused;
+        let feed_open = work_may_run && self.earlier_polls.is_empty();
         self.changes_feed_read = feed_may_be_read && self.earlier_polls.is_empty();
         // A poll of an earlier runtime that is out is a read that has not
         // answered yet, as a poll of this runtime is: the longest wait of
@@ -1821,11 +1825,17 @@ impl DaemonRuntime {
                     sync_mode: self.sync_scope.sync_mode,
                     volumes: self.volumes.as_ref(),
                     running_walk: self.reconcile_walker.as_ref(),
+                    folder_waits: &mut self.folder_waits,
                 },
                 &self.clock,
                 now,
                 &self.provider_call_mode,
             )?;
+        }
+        if work_may_run {
+            // Also while an earlier poll is out: the waits of folders
+            // end by what this device does, and not only by the feed.
+            self.settle_folder_waits(&mut report.remote_poll, now)?;
             for folder in std::mem::take(&mut report.remote_poll.walks_with_holder_pass) {
                 // Past the bound, a walk goes without its holder pass,
                 // which only pairs the name of the folder sooner.
@@ -1925,6 +1935,7 @@ impl DaemonRuntime {
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
+                folder_waits: &mut self.folder_waits,
                 downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
@@ -2115,9 +2126,12 @@ impl DaemonRuntime {
                         // leaving and the new one coming.
                         for (old_path, new_path) in walker.take_renamed() {
                             self.spelling_waits.renamed(&new_path);
+                            self.folder_waits.left(&old_path);
                             self.local_echoes.record_rename(&old_path, &new_path, now);
                             report.moves += 1;
                         }
+                        let waiting = walker.take_renames_to_wait_for();
+                        self.wait_for_the_renames_of_a_walk(waiting, now)?;
                         self.queue_walks_of_cloud_dirs_set_aside(unlisted_dirs, now)?;
                         for (path, shown) in mismatches {
                             self.open_type_mismatch_decision(&path, &shown, false, now)?;
@@ -2209,7 +2223,11 @@ impl DaemonRuntime {
                             if self.sync_scope.local_root.as_ref() == Some(&completed_root) {
                                 self.reconcile_unsyncable_names(&seen, true, now)?;
                                 self.settle_cloud_dirs_set_aside(set_aside_listed, now)?;
-                                self.dirs_not_compared_by_walk.clear();
+                                let not_compared =
+                                    std::mem::take(&mut self.dirs_not_compared_by_walk);
+                                for folder in self.folder_waits.scan_ended(&not_compared, now) {
+                                    self.state_db.end_folder_waits_under(&folder, now)?;
+                                }
                                 self.last_whole_scope_scan_at = Some(now);
                                 self.ignored_paths = ignored;
                                 // A whole-scope walk that ended without
@@ -2325,6 +2343,7 @@ impl DaemonRuntime {
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
+                folder_waits: &mut self.folder_waits,
                 downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
@@ -3336,6 +3355,7 @@ impl DaemonRuntime {
             sign_in_hold: false,
             reconcile_walker: None,
             spelling_waits: Default::default(),
+            folder_waits: Default::default(),
             downloads_waiting_for_a_folder: Default::default(),
             walks_with_holder_pass: std::collections::BTreeSet::new(),
             walk_once_more: None,
@@ -9466,6 +9486,13 @@ impl DaemonRuntime {
                         report.requeued_intents += 1;
                         continue;
                     }
+                    // The folder is under two paths until its rename on
+                    // this device. Its comparison follows the rename.
+                    if let Some(hold) = self.folder_waits.hold(&intent.path, intent.kind, now) {
+                        self.requeue_runtime_intent(intent.id, now + hold.delay, hold.reason)?;
+                        report.requeued_intents += 1;
+                        continue;
+                    }
                     let behind = match self.wait_behind_the_scan_that_stopped(intent.id, now)? {
                         Some(due) => Some((due, "waiting for a scan that stopped to go on")),
                         None => self
@@ -9603,6 +9630,86 @@ impl DaemonRuntime {
         self.staged_executor.try_start(&mut self.app, intent, now)
     }
 
+    /// Looks at the folders that are not at their path in the cloud: a
+    /// rename that waited for work is made when that work ended, and a
+    /// wait that is over ends.
+    fn settle_folder_waits(
+        &mut self,
+        report: &mut crate::remote_sync::RemotePollReport,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        crate::remote_sync::settle_waiting_moves(
+            &mut self.state_db,
+            &mut crate::remote_sync::PollEnv {
+                remote_echoes: &mut self.remote_echoes,
+                local_echoes: &mut self.local_echoes,
+                tags: Some(&self.tags),
+                local_root: self.sync_scope.local_root.as_deref(),
+                path_filter: self.path_filter.as_deref(),
+                sync_mode: self.sync_scope.sync_mode,
+                volumes: self.volumes.as_ref(),
+                running_walk: self.reconcile_walker.as_ref(),
+                folder_waits: &mut self.folder_waits,
+            },
+            now,
+            report,
+        )?;
+        let feed_answers = self.remote_poller.feed_reads().answered;
+        for folder in self
+            .folder_waits
+            .end_old_waits(&self.state_db, feed_answers, now)?
+        {
+            self.state_db.end_folder_waits_under(&folder, now)?;
+        }
+        Ok(())
+    }
+
+    /// Records the renames of folders that a walk found by their ids and
+    /// that wait for work, as a report of the changes feed does.
+    fn wait_for_the_renames_of_a_walk(
+        &mut self,
+        renames: Vec<crate::reconcile_walk::WaitingRename>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let Some(root) = self.sync_scope.local_root.as_deref() else {
+            return Ok(());
+        };
+        for rename in renames {
+            let (Some(remote_from), Some(remote_to)) = (
+                vapor_providers::RemotePath::from_local(root, &rename.from),
+                vapor_providers::RemotePath::from_local(root, &rename.to),
+            ) else {
+                continue;
+            };
+            let waiting = crate::folder_waits::WaitingMove {
+                from: rename.from,
+                to: rename.to,
+                change: vapor_providers::RemoteChange {
+                    path: remote_to,
+                    kind: vapor_providers::RemoteChangeKind::Moved {
+                        from: remote_from,
+                        entry_kind: vapor_providers::RemoteEntryKind::Directory,
+                    },
+                    observed_at: now,
+                    op_id: None,
+                    content_hash: None,
+                    size_bytes: None,
+                    modified_at: None,
+                    id: Some(rename.id),
+                },
+                reported: now,
+                work_ended: None,
+            };
+            crate::folder_waits::wait_for_the_work(
+                &mut self.state_db,
+                &mut self.folder_waits,
+                waiting,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
     /// One bounded chunk of the running reconcile's comparison walk.
     /// Creates (or re-targets) the walker for the currently-running
     /// root; returns whether the walk has finished.
@@ -9643,6 +9750,9 @@ impl DaemonRuntime {
             self.unsyncable_seen_by_walk.clear();
             self.other_volume_seen_by_walk.clear();
             self.dirs_not_compared_by_walk.clear();
+            if running_root == scope_root {
+                self.folder_waits.scan_begins(now);
+            }
             let mut walker = crate::reconcile_walk::ReconcileWalker::new(
                 &scope_root,
                 &running_root,
@@ -9698,6 +9808,7 @@ impl DaemonRuntime {
             .as_mut()
             .expect("walker was just ensured");
         walker.set_listings_in_flight(listings);
+        walker.set_waiting_renames(self.folder_waits.places());
         let done = walker.process(
             self.app.provider_handle(),
             &self.provider_call_mode,
@@ -10364,16 +10475,19 @@ fn own_rename_echo(
         let Some(new_path) = local_echoes.new_path_after_own_rename(&event.path, now) else {
             return OwnRenameEcho::No;
         };
-        // A rename takes the rows of what it renamed along, and it waits
-        // while work is queued there. A row or work at or under the old
-        // path is of an entry that came there after the rename, also
-        // one whose upload has not recorded its row yet, and the event
-        // is about that entry.
+        // A rename takes the rows of what it renamed along, and the work
+        // that waits there. A row or work at or under the old path is of
+        // an entry that came there after the rename, also one whose
+        // upload has not recorded its row yet, and the event is about
+        // that entry. A comparison of a folder is work of no entry.
         if index_holds(&event.path)
             || !matches!(
                 state_db.intents_in_the_way_at_or_under(
                     &event.path,
-                    PendingIntentKind::ApplyRemoteDelete
+                    &[
+                        PendingIntentKind::ApplyRemoteDelete,
+                        PendingIntentKind::ReconcileSubtree,
+                    ]
                 ),
                 Ok(0)
             )
@@ -12509,9 +12623,10 @@ mod tests {
             from: &vapor_providers::RemotePath,
             to: &vapor_providers::RemotePath,
             op_id: &str,
+            folder_known: Option<&vapor_providers::RemotePath>,
         ) -> Result<(), vapor_providers::ProviderError> {
             self.gate()?;
-            self.inner.move_object(from, to, op_id)
+            self.inner.move_object(from, to, op_id, folder_known)
         }
         fn poll_changes(
             &self,
@@ -12737,8 +12852,9 @@ mod tests {
             from: &vapor_providers::RemotePath,
             to: &vapor_providers::RemotePath,
             op_id: &str,
+            folder_known: Option<&vapor_providers::RemotePath>,
         ) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.move_object(from, to, op_id)
+            self.inner.move_object(from, to, op_id, folder_known)
         }
         fn poll_changes(
             &self,
@@ -20607,6 +20723,7 @@ mod tests {
                 .expect("path");
             let mut upload = provider
                 .begin_upload(vapor_providers::UploadRequest {
+                    folder_known: None,
                     planned_hash: vapor_providers::PlannedHash::new(
                         vapor_providers::filesystem::hash_hex_of_file(&local).expect("hash"),
                     )
@@ -22667,8 +22784,9 @@ mod tests {
             from: &vapor_providers::RemotePath,
             to: &vapor_providers::RemotePath,
             op_id: &str,
+            folder_known: Option<&vapor_providers::RemotePath>,
         ) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.move_object(from, to, op_id)
+            self.inner.move_object(from, to, op_id, folder_known)
         }
         fn poll_changes(
             &self,
@@ -24339,6 +24457,7 @@ mod tests {
             .expect("path");
         let mut upload = provider
             .begin_upload(vapor_providers::UploadRequest {
+                folder_known: None,
                 planned_hash: vapor_providers::PlannedHash::new(
                     vapor_providers::filesystem::hash_hex_of_file(&local).expect("hash"),
                 )

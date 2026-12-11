@@ -635,6 +635,7 @@ mod tests {
         let source = dir.path().join("big.bin");
         fs::write(&source, vec![2u8; 40_000]).expect("source");
         let error = match provider.begin_upload(crate::UploadRequest {
+            folder_known: None,
             planned_hash: crate::PlannedHash::new(super::super::hash_hex_of_bytes(
                 &fs::read(&source).expect("read"),
             ))
@@ -724,6 +725,7 @@ mod tests {
     /// An upload of the file at `source` to `docs/new.bin`.
     fn upload_of(source: &Path, precondition: crate::RemotePrecondition) -> crate::UploadRequest {
         crate::UploadRequest {
+            folder_known: None,
             planned_hash: crate::PlannedHash::new(super::super::hash_hex_of_bytes(
                 &fs::read(source).expect("read"),
             ))

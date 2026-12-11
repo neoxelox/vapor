@@ -228,6 +228,10 @@ thread_local! {
     /// that holds another root at that moment.
     static AFTER_THE_ROOT_IS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once in an upload, after its looks at the target and before
+    /// it makes the folders on the way: the cloud changes in between.
+    static BEFORE_THE_FOLDERS_ARE_MADE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1705,6 +1709,7 @@ impl Provider for FilesystemProvider {
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
+        folder_known: Option<&RemotePath>,
     ) -> Result<(), ProviderError> {
         // An object that is out of sync is not moved, and no retry
         // changes that for this move: the caller uploads the new path.
@@ -1755,11 +1760,37 @@ impl Provider for FilesystemProvider {
             )));
         }
         if let Some(parent) = resolved_to.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot create the destination directory for {to}: {error}"
-                ))
-            })?;
+            let known = folder_known.map(|known| (known, known.resolve_under(&root)));
+            if let Some((_, path)) = &known
+                && path
+                    .ancestors()
+                    .take_while(|folder| *folder != root)
+                    .any(|folder| stored_under_another_spelling(folder).is_some())
+            {
+                // Another device gave the folder other capitals, and
+                // this one takes them when the feed names them. A rename
+                // to the old ones here would undo that.
+                return Err(ProviderError::transient(format!(
+                    "the cloud folder holds a folder on the way to {to} under another spelling; \
+                     the move waits for that spelling"
+                )));
+            }
+            make_folders_below(known.as_ref().map(|(_, path)| path.as_path()), parent).map_err(
+                |error| {
+                    if let Some((known, path)) = &known
+                        && nothing_is_at(path)
+                    {
+                        // A disk that covers the folder hides it.
+                        return self
+                            .still_in_scope(to, &root)
+                            .err()
+                            .unwrap_or_else(|| ProviderError::folder_gone(known, to));
+                    }
+                    ProviderError::transient(format!(
+                        "cannot create the destination directory for {to}: {error}"
+                    ))
+                },
+            )?;
             self.respell_folders(&root, parent).map_err(|error| {
                 ProviderError::transient(format!(
                     "cannot rename the destination directory for {to}: {error}"
@@ -1952,6 +1983,20 @@ impl Provider for FilesystemProvider {
                 request.remote_path
             )));
         }
+        // Before the look at the target: without its folder the target
+        // looks gone, and that is no change of the target.
+        let known_folder = request.folder_known.as_ref().map(|known| KnownFolder {
+            path: known.resolve_under(&root),
+            remote: known.clone(),
+        });
+        if let Some(refusal) = known_folder
+            .as_ref()
+            .and_then(|known| known.refusal(&request.remote_path))
+        {
+            // A disk that covers the folder hides it.
+            self.still_in_scope(&request.remote_path, &root)?;
+            return Err(refusal);
+        }
         let source = fs::File::open(&request.local_source).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 ProviderError::not_found(format!(
@@ -2055,8 +2100,28 @@ impl Provider for FilesystemProvider {
         // mounted on the way never gets them. A full volume can refuse
         // them before the first byte is written: that is the cloud
         // being full too.
-        let mut staging =
-            fs_ops::FolderOnOneVolume::open_or_make(&root, &parent).map_err(|error| {
+        #[cfg(test)]
+        BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        let (known, below) = known_folder
+            .as_ref()
+            .and_then(|known| {
+                let at = known.path.strip_prefix(&root).ok()?;
+                Some((at, parent.strip_prefix(at).ok()?))
+            })
+            .unwrap_or((Path::new(""), &parent));
+        let mut staging = fs_ops::FolderOnOneVolume::open_or_make_below(&root, known, below)
+            .map_err(|error| {
+                // The known folder went after the look above.
+                if error.kind() == io::ErrorKind::NotFound
+                    && let Some(refusal) = known_folder
+                        .as_ref()
+                        .and_then(|known| known.refusal(&request.remote_path))
+                {
+                    return self
+                        .still_in_scope(&request.remote_path, &root)
+                        .err()
+                        .unwrap_or(refusal);
+                }
                 if fs_ops::is_on_another_volume(&error) {
                     return self
                         .still_in_scope(&request.remote_path, &root)
@@ -2099,6 +2164,7 @@ impl Provider for FilesystemProvider {
             temp: Some(temp),
             temp_path: folder.join(&temp_name),
             staging,
+            known_folder,
             target,
             remote_path: request.remote_path,
             op_id: request.op_id,
@@ -3055,6 +3121,8 @@ struct FilesystemUploadSession {
     /// The folder of the temp file, held open since the file was made,
     /// with the folders that were made for it.
     staging: fs_ops::FolderOnOneVolume,
+    /// The folder that must stay at its path while the upload runs.
+    known_folder: Option<KnownFolder>,
     target: PathBuf,
     remote_path: RemotePath,
     op_id: String,
@@ -3079,6 +3147,48 @@ struct FilesystemUploadSession {
     /// bytes that it still has to write.
     room: trash_room::RoomClaim,
     finished: bool,
+}
+
+/// The folder of [`UploadRequest::folder_known`] in a cloud folder.
+struct KnownFolder {
+    path: PathBuf,
+    remote: RemotePath,
+}
+
+impl KnownFolder {
+    /// The refusal of a write to `remote` when nothing is at the path of
+    /// the folder. A folder that cannot be looked at is not gone.
+    fn refusal(&self, remote: &RemotePath) -> Option<ProviderError> {
+        nothing_is_at(&self.path).then(|| ProviderError::folder_gone(&self.remote, remote))
+    }
+}
+
+/// Whether a look at `path` says that nothing has the name. A file on
+/// the way to it is another case: the path names no folder that went.
+fn nothing_is_at(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Makes the folders that are missing on the way to `directory`, and
+/// with `known`, a folder above it, only the ones below that folder.
+fn make_folders_below(known: Option<&Path>, directory: &Path) -> io::Result<()> {
+    let Some((known, below)) =
+        known.and_then(|known| Some((known, directory.strip_prefix(known).ok()?)))
+    else {
+        return fs::create_dir_all(directory);
+    };
+    let mut folder = known.to_path_buf();
+    if !fs::metadata(&folder)?.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    for name in below.components() {
+        folder.push(name);
+        match fs::create_dir(&folder) {
+            Err(error) if !folder.is_dir() => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The size and the modification time of a file: what tells one
@@ -3636,7 +3746,44 @@ impl TransferSession for FilesystemUploadSession {
 
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
         debug_assert!(!self.finished, "step called after completion");
+        // A folder that got another name takes the staged file with it.
+        // One look for each step ends the upload soon, and the look
+        // after a failure says why the commit found no name.
+        let refusal = self.refusal_without_its_folder();
+        let outcome = match refusal {
+            Some(refusal) => Err(refusal),
+            None => self
+                .send(max_bytes)
+                .map_err(|error| self.refusal_without_its_folder().unwrap_or(error)),
+        };
+        if outcome
+            .as_ref()
+            .is_err_and(|error| error.kind == vapor_shared::ProviderErrorKind::FolderGone)
+        {
+            self.abort();
+        }
+        outcome
+    }
 
+    fn abort(&mut self) {
+        self.room.left(0);
+        self.remove_staged_file();
+    }
+}
+
+impl FilesystemUploadSession {
+    /// The refusal of the rest of the upload when its known folder left
+    /// its path. A cloud root that is away, and a disk that covers the
+    /// folder, hide the folder too: the commit has the answer for them.
+    fn refusal_without_its_folder(&self) -> Option<ProviderError> {
+        self.known_folder
+            .as_ref()
+            .and_then(|known| known.refusal(&self.remote_path))
+            .filter(|_| self.edge.root.is_dir() && !self.edge.path_is_beyond_now(&self.target))
+    }
+
+    /// One budgeted part of the work of the upload.
+    fn send(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
         // Phase 1: verify the HashEquals precondition by reading the old
         // remote copy in budgeted slices, so overwriting a multi-GB file
         // never holds the tick thread for one unbounded hash.
@@ -3704,11 +3851,6 @@ impl TransferSession for FilesystemUploadSession {
         }
         let outcome = self.finalize(sent)?;
         Ok(TransferStep::Completed(outcome))
-    }
-
-    fn abort(&mut self) {
-        self.room.left(0);
-        self.remove_staged_file();
     }
 }
 
@@ -3873,6 +4015,7 @@ mod tests {
         let remote = RemotePath::new("run.sh").expect("remote path");
         let session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&local_script),
                 local_source: local_script,
                 remote_path: remote.clone(),
@@ -3963,6 +4106,7 @@ mod tests {
 
         let session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("docs/hello.txt").expect("remote path"),
@@ -4012,6 +4156,7 @@ mod tests {
         let source = dir.path().join("source.txt");
         fs::write(&source, b"payload").expect("seed source");
         let request = |name: &str| UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source.clone(),
             remote_path: RemotePath::new(name).expect("remote path"),
@@ -4081,6 +4226,7 @@ mod tests {
         fs::write(&source, b"ours").expect("seed source");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new("taken.txt").expect("remote path"),
@@ -4152,6 +4298,7 @@ mod tests {
             .expect("tag file from before");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new("note.txt").expect("remote path"),
@@ -4188,6 +4335,7 @@ mod tests {
         // An Absent guard against an already-present target fails fast at
         // begin_upload (or, if it somehow slipped past, while stepping).
         let error = match provider.begin_upload(UploadRequest {
+            folder_known: None,
             planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("docs/hello.txt").expect("remote path"),
@@ -4227,6 +4375,7 @@ mod tests {
 
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("race.txt").expect("remote path"),
@@ -4268,6 +4417,7 @@ mod tests {
         // Guard against the hash of a *different* version: must fail.
         let session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new("a.txt").expect("remote path"),
@@ -4291,6 +4441,7 @@ mod tests {
         // Guard against the actual current hash: must succeed.
         let session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("a.txt").expect("remote path"),
@@ -4317,6 +4468,7 @@ mod tests {
 
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("big.bin").expect("remote path"),
@@ -4359,6 +4511,7 @@ mod tests {
 
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("c.txt").expect("remote path"),
@@ -4528,6 +4681,7 @@ mod tests {
                     std::thread::spawn(move || {
                         let mut session = provider
                             .begin_upload(UploadRequest {
+                                folder_known: None,
                                 planned_hash: planned_hash(&source),
                                 local_source: source,
                                 remote_path: RemotePath::new("doc.txt").expect("remote path"),
@@ -4601,7 +4755,7 @@ mod tests {
         // Root reads a folder whatever its mode says: then there is no
         // refusal to see.
         let readable_anyway = fs::read_dir(cloud.join("docs")).is_ok();
-        let refused = provider.move_object(&from, &to, "op-move");
+        let refused = provider.move_object(&from, &to, "op-move", None);
         fs::set_permissions(cloud.join("docs"), readable).expect("unlock");
 
         if !readable_anyway {
@@ -4619,6 +4773,7 @@ mod tests {
                 &RemotePath::new("docs/none.txt").expect("path"),
                 &to,
                 "op-move",
+                None,
             )
             .expect_err("no such file");
         assert_eq!(gone.kind, vapor_shared::ProviderErrorKind::NotFound);
@@ -4941,6 +5096,7 @@ mod tests {
         fs::write(&source, b"the edit of this device").expect("local edit");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("shared.bin").expect("path"),
@@ -5030,6 +5186,7 @@ mod tests {
         fs::write(&source, vec![1_u8; 256 * 1024]).expect("first piece");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new("big.bin").expect("remote path"),
@@ -5077,6 +5234,7 @@ mod tests {
         fs::write(&source, vec![1_u8; 1024 * 1024]).expect("the planned version");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new("big.bin").expect("remote path"),
@@ -6298,6 +6456,7 @@ mod tests {
         fs::write(&source, b"payload").expect("source");
         let upload = |remote: &str| {
             provider.begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new(remote).expect("path"),
@@ -6349,6 +6508,7 @@ mod tests {
                 &RemotePath::new("photos/report.txt").expect("path"),
                 &RemotePath::new("photos/Report.txt").expect("path"),
                 "op-1",
+                None,
             )
             .expect("a change of spelling is a move");
         assert_eq!(names(&root.join("photos")), vec!["Report.txt"]);
@@ -6358,6 +6518,7 @@ mod tests {
                 &RemotePath::new("photos/Report.txt").expect("path"),
                 &RemotePath::new("Photos/Report.txt").expect("path"),
                 "op-2",
+                None,
             )
             .expect("a move into the folder's new spelling");
         if fs::symlink_metadata(root.join("PHOTOS")).is_ok() {
@@ -6369,6 +6530,78 @@ mod tests {
             fs::read(root.join("Photos/Report.txt")).expect("moved"),
             b"payload"
         );
+    }
+
+    #[test]
+    fn a_move_waits_while_the_known_folder_has_other_capitals() {
+        // Another device gave the folder, or the one above it, new
+        // capitals. This device moves a file under the old ones.
+        for (stored, known) in [("Docs", "docs"), ("Top/docs", "top/docs")] {
+            let dir = tempfile::TempDir::new().expect("dir");
+            let provider = provider_at(dir.path());
+            let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+            fs::create_dir_all(root.join(stored)).expect("dir");
+            if fs::symlink_metadata(root.join(known)).is_err() {
+                // Two spellings are two folders on this volume.
+                return;
+            }
+            fs::write(root.join("a.txt"), b"payload").expect("seed");
+            let target = remote(known).join("new").and_then(|new| new.join("a.txt"));
+            let error = provider
+                .move_object(
+                    &remote("a.txt"),
+                    &target.expect("path"),
+                    "op-1",
+                    Some(&remote(known)),
+                )
+                .expect_err("the move waits");
+            assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+            assert_eq!(
+                vapor_shared::paths::stored_spelling(&root.join(stored)),
+                vapor_shared::paths::StoredSpelling::Exact,
+                "the capitals of the cloud stay"
+            );
+            assert!(root.join("a.txt").exists());
+            assert!(!root.join(stored).join("new").exists());
+        }
+    }
+
+    #[test]
+    fn an_upload_makes_no_known_folder_that_leaves_after_the_look() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let provider = provider_at(&dir.path().join("cloud"));
+        let cloud = vapor_shared::paths::canonicalize(&dir.path().join("cloud")).expect("cloud");
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"a new page").expect("source");
+        for target in ["docs/a.txt", "docs/new/deeper/a.txt"] {
+            fs::create_dir_all(cloud.join("docs")).expect("docs");
+            let (from, to) = (cloud.join("docs"), dir.path().join("away"));
+            BEFORE_THE_FOLDERS_ARE_MADE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::rename(&from, &to).expect("the folder leaves");
+                }));
+            });
+            let error = provider
+                .begin_upload(UploadRequest {
+                    folder_known: Some(remote("docs")),
+                    planned_hash: planned_hash(&source),
+                    local_source: source.clone(),
+                    remote_path: remote(target),
+                    op_id: "op-upload".to_string(),
+                    precondition: RemotePrecondition::Absent,
+                })
+                .err()
+                .expect("the upload makes no folder");
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::FolderGone,
+                "{error}"
+            );
+            assert!(!cloud.join("docs").exists(), "{target}");
+            let left = fs::read_dir(dir.path().join("away")).expect("away").count();
+            assert_eq!(left, 0, "{target}");
+            fs::remove_dir(dir.path().join("away")).expect("clean");
+        }
     }
 
     #[test]
@@ -6484,7 +6717,12 @@ mod tests {
             provider.content_hash(&kept).err(),
             provider.delete(&kept, "op-delete", None).err(),
             provider
-                .move_object(&remote("beside.txt"), &remote("docs/beside.txt"), "op-move")
+                .move_object(
+                    &remote("beside.txt"),
+                    &remote("docs/beside.txt"),
+                    "op-move",
+                    None,
+                )
                 .err(),
             provider
                 .begin_download(DownloadRequest {
@@ -6494,6 +6732,7 @@ mod tests {
                 .err(),
             provider
                 .begin_upload(UploadRequest {
+                    folder_known: None,
                     planned_hash: planned_hash(&source),
                     local_source: source.clone(),
                     remote_path: new.clone(),
@@ -6815,7 +7054,12 @@ mod tests {
         let (_dir, cloud, provider, mounts) = provider_with_mounts();
         mounts.mount(cloud.join("docs"));
         let refusal = provider
-            .move_object(&remote("docs/kept.txt"), &remote("moved.txt"), "op-move")
+            .move_object(
+                &remote("docs/kept.txt"),
+                &remote("moved.txt"),
+                "op-move",
+                None,
+            )
             .expect_err("the move is refused");
         assert_eq!(refusal.kind, vapor_shared::ProviderErrorKind::Permanent);
         assert!(refusal.message.contains("it is not moved"), "{refusal}");
@@ -6904,7 +7148,7 @@ mod tests {
             .expect("the download says nothing");
         transient(download, "begin_download");
         let moved = disk_after(1)
-            .move_object(&hidden, &remote("moved.txt"), "op-move")
+            .move_object(&hidden, &remote("moved.txt"), "op-move", None)
             .expect_err("the move says nothing");
         assert_eq!(moved.kind, vapor_shared::ProviderErrorKind::Permanent);
 
@@ -7035,6 +7279,7 @@ mod tests {
         fs::write(&source, b"the edit of this device").expect("source");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/kept.txt"),
@@ -7086,6 +7331,7 @@ mod tests {
         );
         let refusal = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new.txt"),
@@ -7123,6 +7369,7 @@ mod tests {
         );
         let refusal = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new/deeper/new.txt"),
@@ -7150,6 +7397,7 @@ mod tests {
         fs::write(&source, vec![b'x'; 64 * 1024]).expect("source");
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new/deeper/new.txt"),
@@ -7197,6 +7445,7 @@ mod tests {
         let begin = |path: &str| {
             provider
                 .begin_upload(UploadRequest {
+                    folder_known: None,
                     planned_hash: planned_hash(&source),
                     local_source: source.clone(),
                     remote_path: remote(path),
@@ -7236,9 +7485,10 @@ mod tests {
         let source = dir.path().join("source.txt");
         fs::write(&source, vec![b'x'; 64 * 1024]).expect("source");
         let synced = hash_hex_of_bytes(b"synced before the disk came");
-        let end_of_upload = |path: &str, precondition: RemotePrecondition| {
+        let end_of_upload = |path: &str, precondition: RemotePrecondition, known: Option<&str>| {
             let mut session = provider
                 .begin_upload(UploadRequest {
+                    folder_known: known.map(remote),
                     planned_hash: planned_hash(&source),
                     local_source: source.clone(),
                     remote_path: remote(path),
@@ -7266,22 +7516,39 @@ mod tests {
             (error.kind, left)
         };
         let only_the_synced_file = vec![std::ffi::OsString::from("kept.txt")];
-        assert_eq!(
-            [
-                end_of_upload("docs/new.txt", RemotePrecondition::Absent),
-                end_of_upload("docs/kept.txt", RemotePrecondition::HashEquals(synced)),
-            ],
-            [
-                (
-                    vapor_shared::ProviderErrorKind::Transient,
-                    only_the_synced_file.clone()
-                ),
-                (
-                    vapor_shared::ProviderErrorKind::PreconditionFailed,
-                    only_the_synced_file
-                ),
-            ]
-        );
+        let over_the_synced_file = RemotePrecondition::HashEquals(synced);
+        for (path, precondition, known, kind) in [
+            (
+                "docs/new.txt",
+                RemotePrecondition::Absent,
+                None,
+                vapor_shared::ProviderErrorKind::Transient,
+            ),
+            (
+                "docs/kept.txt",
+                over_the_synced_file.clone(),
+                None,
+                vapor_shared::ProviderErrorKind::PreconditionFailed,
+            ),
+            (
+                "docs/new.txt",
+                RemotePrecondition::Absent,
+                Some("docs"),
+                vapor_shared::ProviderErrorKind::FolderGone,
+            ),
+            (
+                "docs/kept.txt",
+                over_the_synced_file,
+                Some("docs"),
+                vapor_shared::ProviderErrorKind::FolderGone,
+            ),
+        ] {
+            assert_eq!(
+                end_of_upload(path, precondition, known),
+                (kind, only_the_synced_file.clone()),
+                "{path} with the known folder {known:?}"
+            );
+        }
     }
 
     #[test]
@@ -7647,6 +7914,7 @@ mod tests {
         });
         let session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("a.txt").expect("path"),
@@ -7705,6 +7973,7 @@ mod tests {
             std::fs::write(&source, name).expect("source");
             let session = provider
                 .begin_upload(UploadRequest {
+                    folder_known: None,
                     planned_hash: planned_hash(&source),
                     local_source: source,
                     remote_path: RemotePath::new(name).expect("path"),
@@ -7754,7 +8023,7 @@ mod tests {
             }));
         });
         provider
-            .move_object(&remote("a.txt"), &remote("b.txt"), "op-move")
+            .move_object(&remote("a.txt"), &remote("b.txt"), "op-move", None)
             .expect("move");
         assert!(first.join("b.txt").is_file());
         assert!(!first.join("a.txt").exists());

@@ -25,6 +25,8 @@ use vapor_shared::SyncMode;
 
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
+#[path = "runtime_cloud_rename_wait_tests.rs"]
+mod waits;
 
 #[path = "runtime_under_a_file_tests.rs"]
 mod under_a_file;
@@ -84,6 +86,18 @@ struct CloudBook {
     delete_fails_for_good: Option<String>,
     /// The listings that a daemon asked for, by folder.
     listings: BTreeMap<String, usize>,
+    /// An upload passes this gate before each piece that it sends.
+    uploading: Arc<CallGate>,
+    /// Each read of the feed fails.
+    feed_is_down: bool,
+    /// A folder that the plain look at a path still finds after it left,
+    /// as a look from a record of some seconds ago does.
+    folder_seen_before: Option<String>,
+    /// A read of the feed passes this gate before it looks.
+    polling: Arc<CallGate>,
+    /// A deletion passes this gate before the cloud looks for its
+    /// object.
+    deleting: Arc<CallGate>,
     /// An upload or a move that the cloud made passes this gate before
     /// it answers: a test that holds the gate holds the answer.
     landed: Arc<CallGate>,
@@ -430,17 +444,28 @@ impl IdProvider {
 /// A transfer that reports the id of its object, and of each folder
 /// above it, when it ends.
 struct IdSession {
-    inner: Box<dyn TransferSession>,
+    /// `None` once the transfer is complete: a transfer that is held at
+    /// [`Self::landed`] has no file of the cloud open, and Windows
+    /// renames no folder that holds an open file.
+    inner: Option<Box<dyn TransferSession>>,
     cloud: IdCloud,
     path: String,
+    /// The gate that the transfer passes before each piece, for an
+    /// upload.
+    sends: Option<Arc<CallGate>>,
     /// The gate that the transfer passes when it lands.
     landed: Arc<CallGate>,
 }
 
 impl TransferSession for IdSession {
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
-        Ok(match self.inner.step(max_bytes)? {
+        if let Some(sends) = &self.sends {
+            sends.pass();
+        }
+        let inner = self.inner.as_mut().expect("no step after the last one");
+        Ok(match inner.step(max_bytes)? {
             TransferStep::Completed(mut outcome) => {
+                self.inner = None;
                 self.landed.pass();
                 let mut book = self.cloud.book();
                 if !book.without_ids {
@@ -461,13 +486,15 @@ impl TransferSession for IdSession {
         })
     }
     fn step_bytes(&self) -> u64 {
-        self.inner.step_bytes()
+        self.inner.as_ref().map_or(0, |inner| inner.step_bytes())
     }
     fn remaining_bytes(&self) -> Option<u64> {
-        self.inner.remaining_bytes()
+        self.inner.as_ref()?.remaining_bytes()
     }
     fn abort(&mut self) {
-        self.inner.abort();
+        if let Some(inner) = &mut self.inner {
+            inner.abort();
+        }
     }
 }
 
@@ -555,7 +582,32 @@ impl Provider for IdProvider {
         if let Some(change) = change {
             change(&self.cloud.root);
         }
-        Ok(self.inner.stat(path)?.map(|entry| self.with_id(entry)))
+        let found = self.inner.stat(path)?;
+        if found.is_none() && self.cloud.book().folder_seen_before.as_deref() == Some(path.as_str())
+        {
+            return Ok(Some(RemoteEntry {
+                path: path.clone(),
+                kind: RemoteEntryKind::Directory,
+                size_bytes: 0,
+                modified_at: SystemTime::UNIX_EPOCH,
+                content_hash: None,
+                op_id: None,
+                id: None,
+            }));
+        }
+        Ok(found.map(|entry| self.with_id(entry)))
+    }
+    fn look_for_removal(
+        &self,
+        path: &RemotePath,
+    ) -> Result<vapor_providers::RemovalLook, ProviderError> {
+        let seen_before = self.cloud.book().folder_seen_before.take();
+        let found = self.stat(path);
+        self.cloud.book().folder_seen_before = seen_before;
+        Ok(match found? {
+            Some(entry) => vapor_providers::RemovalLook::Present(entry),
+            None => vapor_providers::RemovalLook::Absent,
+        })
     }
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
         {
@@ -574,15 +626,16 @@ impl Provider for IdProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let path = request.remote_path.as_str().to_string();
         let inner = self.inner.begin_upload(request)?;
-        let landed = {
+        let (sends, landed) = {
             let mut book = self.cloud.book();
             book.uploads += 1;
-            book.landed.clone()
+            (book.uploading.clone(), book.landed.clone())
         };
         Ok(Box::new(IdSession {
-            inner,
+            inner: Some(inner),
             cloud: self.cloud.clone(),
             path,
+            sends: Some(sends),
             landed,
         }))
     }
@@ -600,9 +653,10 @@ impl Provider for IdProvider {
             book.downloaded.clone()
         };
         Ok(Box::new(IdSession {
-            inner,
+            inner: Some(inner),
             cloud: self.cloud.clone(),
             path,
+            sends: None,
             landed,
         }))
     }
@@ -618,6 +672,8 @@ impl Provider for IdProvider {
                 .deletions_of_files
                 .push(path.as_str().to_string());
         }
+        let deleting = self.cloud.book().deleting.clone();
+        deleting.pass();
         if std::mem::take(&mut self.cloud.book().next_delete_fails) {
             return Err(ProviderError::transient("the cloud did not answer"));
         }
@@ -660,12 +716,13 @@ impl Provider for IdProvider {
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
+        folder_known: Option<&RemotePath>,
     ) -> Result<(), ProviderError> {
         let fault = self.cloud.book().next_move.take();
         if matches!(fault, Some(MoveFault::NotMade)) {
             return Err(ProviderError::transient("the cloud did not answer"));
         }
-        self.inner.move_object(from, to, op_id)?;
+        self.inner.move_object(from, to, op_id, folder_known)?;
         let landed = self.cloud.book().landed.clone();
         landed.pass();
         let with_ids = {
@@ -690,7 +747,12 @@ impl Provider for IdProvider {
         cursor: Option<&str>,
         _max_changes: usize,
     ) -> Result<ChangesPoll, ProviderError> {
+        let polling = self.cloud.book().polling.clone();
+        polling.pass();
         let book = self.cloud.book();
+        if book.feed_is_down {
+            return Err(ProviderError::transient("the feed does not answer"));
+        }
         let head = |book: &CloudBook| format!("{}:{}", book.feed_epoch, book.feed.len());
         let Some(cursor) = cursor else {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
@@ -8704,9 +8766,10 @@ fn the_rows_of_a_look_go_when_every_deletion_leaves_the_queue() {
 #[test]
 fn a_cloud_rename_above_the_name_moves_no_row_of_a_look() {
     // The cloud gives the folder above the name another name while the
-    // removal waits. Work that waits under the old path stops one
-    // rename of the folder, so the device works file by file: no row
-    // moves to the new place, and nothing leaves the cloud there.
+    // removal waits. The folder takes the removal along, and the row of
+    // the look goes: at the new place nothing vouches for the file that
+    // only the cloud has. So nothing leaves the cloud there, and the
+    // user is asked again.
     let mut device = Device::synced(
         SyncMode::TwoWay,
         &[("Dir/Top/c.txt", b"ccc"), ("Dir/next.txt", b"next to it")],
@@ -8750,18 +8813,16 @@ fn a_cloud_rename_above_the_name_moves_no_row_of_a_look() {
     );
     assert_eq!(
         files_under(&device.cloud.root),
-        vec![
-            "Dir/Top",
-            "Moved/Top/c.txt",
-            "Moved/Top/new.txt",
-            "Moved/next.txt"
-        ]
+        vec!["Moved/Top/c.txt", "Moved/Top/new.txt", "Moved/next.txt"]
     );
     assert_eq!(
         files_under(&device.watch_root),
-        files_under(&device.cloud.root)
+        vec!["Moved/Top", "Moved/next.txt"]
     );
-    assert!(open_questions(&device).is_empty());
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].id > asked.id);
+    assert_eq!(open[0].path, Some(device.local("Moved/Top")));
     assert_eq!(device.runtime().state_db().queue_depth().expect("queue"), 0);
     assert_eq!(
         device.runtime().state_db().failed_depth().expect("failed"),

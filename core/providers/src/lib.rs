@@ -122,6 +122,15 @@ impl ProviderError {
         ))
     }
 
+    /// The refusal of a write to `path`: the cloud has no folder at
+    /// `folder`, which the engine knows ([`UploadRequest::folder_known`]).
+    pub fn folder_gone(folder: &RemotePath, path: &RemotePath) -> Self {
+        Self::new(
+            ProviderErrorKind::FolderGone,
+            format!("the cloud has no folder {folder} any more; {path} is not written"),
+        )
+    }
+
     pub fn permanent(message: impl Into<String>) -> Self {
         Self::new(ProviderErrorKind::Permanent, message)
     }
@@ -372,6 +381,16 @@ pub struct UploadRequest {
     /// object when `supports_op_id_tags` (loop prevention).
     pub op_id: String,
     pub precondition: RemotePrecondition,
+    /// The deepest folder above the object that the engine knows to be
+    /// in the cloud. The provider makes the missing folders below it,
+    /// and neither it nor a folder above it: when the cloud holds
+    /// nothing at its path, the upload makes nothing, sends nothing, and
+    /// fails with [`ProviderErrorKind::FolderGone`], at its begin or at a
+    /// later step. A folder that another device renamed is then never
+    /// made a second time under its old name. `None` when the engine
+    /// knows no folder on the way: the provider makes each one that is
+    /// missing.
+    pub folder_known: Option<RemotePath>,
     /// What the file held when the engine planned the upload. The
     /// provider commits these bytes and no others: it hashes what it
     /// sends, and an upload whose bytes have another hash lands
@@ -1086,13 +1105,16 @@ pub trait Provider: Send + Sync {
     /// `supports_server_side_move`. A missing source reports
     /// `NotFound`; an occupied destination reports
     /// `PreconditionFailed` so the engine never overwrites by moving.
+    /// `folder_known` is the deepest folder above `to` that the engine
+    /// knows, with the rule of [`UploadRequest::folder_known`].
     fn move_object(
         &self,
         from: &RemotePath,
         to: &RemotePath,
         op_id: &str,
+        folder_known: Option<&RemotePath>,
     ) -> Result<(), ProviderError> {
-        let _ = (from, to, op_id);
+        let _ = (from, to, op_id, folder_known);
         Err(ProviderError::permanent(
             "this provider cannot move objects server-side",
         ))
@@ -1624,6 +1646,7 @@ mod tests {
         assert!(
             provider
                 .begin_upload(UploadRequest {
+                    folder_known: None,
                     local_source: std::path::PathBuf::from("/tmp/vapor-test-source"),
                     remote_path: path.clone(),
                     op_id: "op".to_string(),
@@ -1640,6 +1663,7 @@ mod tests {
         let provider = FilesystemStubProvider;
         let mut session = provider
             .begin_upload(UploadRequest {
+                folder_known: None,
                 local_source: PathBuf::from("/tmp/source.txt"),
                 remote_path: RemotePath::new("docs/source.txt").expect("remote path"),
                 op_id: "op-1".to_string(),

@@ -1045,7 +1045,14 @@ use one_volume::Folder as FolderImpl;
 impl FolderOnOneVolume {
     /// Opens `root/relative`, and makes each folder that is missing.
     pub fn open_or_make(root: &Path, relative: &Path) -> io::Result<Self> {
-        FolderImpl::open_or_make(root, relative).map(Self)
+        Self::open_or_make_below(root, Path::new(""), relative)
+    }
+
+    /// [`Self::open_or_make`] for `root/known/relative`, where `known` is
+    /// a folder that must be there: neither it nor a folder above it is
+    /// made. `NotFound` when it is missing, and nothing is made then.
+    pub fn open_or_make_below(root: &Path, known: &Path, relative: &Path) -> io::Result<Self> {
+        FolderImpl::open_or_make(root, known, relative).map(Self)
     }
 
     /// Creates the file `name` in the folder, or empties the one there.
@@ -1081,7 +1088,7 @@ mod by_path {
     }
 
     impl Folder {
-        pub(super) fn open_or_make(root: &Path, relative: &Path) -> io::Result<Self> {
+        pub(super) fn open_or_make(root: &Path, known: &Path, relative: &Path) -> io::Result<Self> {
             if !std::fs::metadata(root)?.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
@@ -1092,7 +1099,9 @@ mod by_path {
                 path: root.to_path_buf(),
                 made: Vec::new(),
             };
-            for component in relative.components() {
+            let must_be_there = known.components().map(|component| (component, true));
+            let may_be_made = relative.components().map(|component| (component, false));
+            for (component, must_be_there) in must_be_there.chain(may_be_made) {
                 let name = match component {
                     Component::Normal(name) => name,
                     Component::CurDir => continue,
@@ -1100,11 +1109,20 @@ mod by_path {
                         let _ = folder.remove_made();
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            format!("{} is no path inside a folder", relative.display()),
+                            format!(
+                                "{} is no path inside a folder",
+                                known.join(relative).display()
+                            ),
                         ));
                     }
                 };
                 folder.path.push(name);
+                if must_be_there {
+                    if !std::fs::metadata(&folder.path)?.is_dir() {
+                        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                    }
+                    continue;
+                }
                 match std::fs::create_dir(&folder.path) {
                     Ok(()) => folder.made.push(folder.path.clone()),
                     Err(error)
@@ -2183,6 +2201,30 @@ mod volume_tests {
             FolderOnOneVolume::open_or_make(root, Path::new("there/new")).expect("opened");
         folder.remove_made_folders().expect("nothing made");
         assert!(root.join("there/new/other.txt").is_file());
+    }
+
+    #[test]
+    fn a_folder_on_one_volume_makes_no_folder_at_or_above_a_known_one() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path();
+        std::fs::create_dir(root.join("there")).expect("folder");
+        let known = Path::new("there").join("known");
+        for below in [Path::new(""), &Path::new("new").join("deeper")] {
+            let error = FolderOnOneVolume::open_or_make_below(root, &known, below)
+                .err()
+                .expect("the known folder is missing");
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+            assert!(!root.join("there").join("known").exists());
+        }
+
+        std::fs::create_dir(root.join(&known)).expect("the known folder");
+        let below = Path::new("new").join("deeper");
+        let mut folder =
+            FolderOnOneVolume::open_or_make_below(root, &known, &below).expect("opened");
+        assert!(root.join(&known).join(&below).is_dir());
+        folder.remove_made_folders().expect("the folders go");
+        assert!(!root.join(&known).join("new").exists());
+        assert!(root.join(&known).is_dir(), "it did not make this one");
     }
 
     /// `/dev` is on a device of its own: a link to it is a folder on
