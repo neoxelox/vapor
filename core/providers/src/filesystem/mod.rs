@@ -60,18 +60,28 @@ use crate::{
     UploadRequest,
 };
 
-/// Hex-encoded SHA-256 of a byte slice. Shared by the provider, the
-/// engine's hash stage tests, and the stub provider.
-/// Whether `path` is there and is neither a regular file nor a folder
-/// nor a link: a pipe, a socket, or a device. Such an entry is not an
-/// object of the cloud folder, and it is never opened.
-pub(crate) fn is_special_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| {
-        let kind = metadata.file_type();
-        !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
-    })
+/// Whether what is at `path` is no object of the cloud folder: an entry
+/// that the folder stores under another spelling, a link, a pipe, a
+/// socket, or a device. No call opens such an entry: a link can lead
+/// out of the cloud folder, and the open of a pipe waits for a writer.
+fn holds_no_object(path: &Path) -> bool {
+    stored_under_another_spelling(path).is_some()
+        || fs::symlink_metadata(path)
+            .is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir())
 }
 
+/// Whether `error` says that nothing is at the path. `NotADirectory`: a
+/// folder on the way to the path is a file now, so the object is gone
+/// as surely as with `NotFound`.
+fn nothing_is_there(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Hex-encoded SHA-256 of a byte slice. Shared by the provider, the
+/// engine's hash stage tests, and the stub provider.
 pub fn hash_hex_of_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1903,15 +1913,14 @@ impl Provider for FilesystemProvider {
 
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
         let (resolved, root) = self.resolve_with_root(path)?;
-        let hashed =
-            if stored_under_another_spelling(&resolved).is_some() || is_special_file(&resolved) {
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            } else {
-                hash_hex_of_file(&resolved)
-            };
+        let hashed = if holds_no_object(&resolved) {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        } else {
+            hash_hex_of_file(&resolved)
+        };
         match hashed {
             Ok(hash) => Ok(hash),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if nothing_is_there(&error) => {
                 self.still_in_scope(path, &root)?;
                 Err(ProviderError::not_found(format!(
                     "remote file {path} does not exist"
@@ -2113,15 +2122,14 @@ impl Provider for FilesystemProvider {
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let (resolved, root) = self.resolve_with_root(&request.remote_path)?;
-        let opened =
-            if stored_under_another_spelling(&resolved).is_some() || is_special_file(&resolved) {
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            } else {
-                fs::File::open(&resolved)
-            };
+        let opened = if holds_no_object(&resolved) {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        } else {
+            fs::File::open(&resolved)
+        };
         let source = match opened {
             Ok(source) => source,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if nothing_is_there(&error) => {
                 self.still_in_scope(&request.remote_path, &root)?;
                 return Err(ProviderError::not_found(format!(
                     "remote file {} does not exist",
@@ -2160,11 +2168,6 @@ impl Provider for FilesystemProvider {
                     request.remote_path
                 ),
             ));
-        }
-        if let Some(parent) = request.destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                ProviderError::download_write("make the folder of", &request.destination, &error)
-            })?;
         }
         let destination = fs::File::create(&request.destination).map_err(|error| {
             ProviderError::download_write("create", &request.destination, &error)
@@ -2976,16 +2979,7 @@ fn entry_metadata(
     }
     match fs::symlink_metadata(resolved) {
         Ok(metadata) => Ok(Some(metadata)),
-        // `NotADirectory`: a folder on the way to the path is a file
-        // now, so the object is gone as surely as with `NotFound`.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(error) if nothing_is_there(&error) => Ok(None),
         Err(error) => Err(ProviderError::transient(format!(
             "cannot stat remote path {remote}: {error}"
         ))),
@@ -4697,7 +4691,7 @@ mod tests {
         let provider = provider_at(&cloud);
         fs::create_dir_all(cloud.join("docs")).expect("dirs");
         fs::write(cloud.join("docs/data.bin"), vec![7_u8; 200_000]).expect("seed remote");
-        let destination = dir.path().join("staging/data.bin");
+        let destination = dir.path().join("data.staged");
 
         let session = provider
             .begin_download(DownloadRequest {
@@ -4894,7 +4888,7 @@ mod tests {
         let mut session = provider
             .begin_download(DownloadRequest {
                 remote_path: RemotePath::new("big.bin").expect("path"),
-                destination: dir.path().join("staging/big.bin"),
+                destination: dir.path().join("big.staged"),
             })
             .expect("download session");
         let mut writer = fs::OpenOptions::new()
@@ -4978,7 +4972,7 @@ mod tests {
         fs::create_dir_all(&cloud).expect("cloud root");
         let source = cloud.join("big.bin");
         fs::write(&source, vec![1_u8; 256 * 1024]).expect("first piece");
-        let destination = dir.path().join("staging/big.bin");
+        let destination = dir.path().join("big.staged");
         let mut session = provider
             .begin_download(DownloadRequest {
                 remote_path: RemotePath::new("big.bin").expect("remote path"),
@@ -6108,26 +6102,13 @@ mod tests {
             .status()
             .expect("mkfifo");
         assert!(status.success(), "mkfifo must succeed");
-        let pipe = RemotePath::new("pipe").expect("path");
 
         let entries = provider.enumerate(&RemotePath::root()).expect("enumerate");
         let names: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
         assert_eq!(names, vec!["a.txt"], "the listing skips the pipe");
-        assert_eq!(provider.stat(&pipe).expect("stat"), None);
-        // Neither call opens the pipe: an open would wait for a writer
-        // and never return.
-        let download = provider.begin_download(DownloadRequest {
-            remote_path: pipe.clone(),
-            destination: dir.path().join("staging"),
-        });
-        assert_eq!(
-            download.err().map(|error| error.kind),
-            Some(vapor_shared::ProviderErrorKind::NotFound)
-        );
-        assert_eq!(
-            provider.content_hash(&pipe).err().map(|error| error.kind),
-            Some(vapor_shared::ProviderErrorKind::NotFound)
-        );
+        // No call opens the pipe: an open would wait for a writer and
+        // never return.
+        assert_no_object_at(&provider, "pipe", &dir.path().join("staging"));
     }
 
     // Symlink scope tests are Unix-only: creating symlinks on Windows
@@ -6151,25 +6132,49 @@ mod tests {
         assert!(error.message.contains("escapes"));
     }
 
+    /// That no call finds an object at `path`, and that a download of it
+    /// makes no file.
+    fn assert_no_object_at(provider: &FilesystemProvider, path: &str, staging: &Path) {
+        let path = RemotePath::new(path).expect("path");
+        assert_eq!(provider.stat(&path).expect("stat"), None);
+        let hash = provider.content_hash(&path).map(|_| ());
+        let download = provider
+            .begin_download(DownloadRequest {
+                remote_path: path,
+                destination: staging.to_path_buf(),
+            })
+            .map(|_| ());
+        for (call, outcome) in [("content_hash", hash), ("begin_download", download)] {
+            assert_eq!(
+                outcome.map_err(|error| error.kind),
+                Err(vapor_shared::ProviderErrorKind::NotFound),
+                "{call}"
+            );
+        }
+        assert!(!staging.exists());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn stat_treats_symlinks_inside_root_as_invisible() {
+    fn a_link_inside_the_root_is_no_object() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let cloud = dir.path().join("cloud");
         let provider = provider_at(&cloud);
         fs::write(cloud.join("real.txt"), b"real").expect("seed");
+        std::os::unix::fs::symlink(cloud.join("real.txt"), cloud.join("link.txt"))
+            .expect("symlink");
 
-        {
-            std::os::unix::fs::symlink(cloud.join("real.txt"), cloud.join("link.txt"))
-                .expect("symlink");
-            assert_eq!(
-                provider
-                    .stat(&RemotePath::new("link.txt").expect("path"))
-                    .expect("stat"),
-                None,
-                "symlinks are invisible to the provider"
-            );
-        }
+        assert_no_object_at(&provider, "link.txt", &dir.path().join("staging"));
+    }
+
+    #[test]
+    fn a_path_under_a_file_is_no_object() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        fs::write(cloud.join("mine"), b"a file").expect("seed");
+
+        assert_no_object_at(&provider, "mine/a.txt", &dir.path().join("staging"));
     }
 
     #[test]

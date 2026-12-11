@@ -2955,6 +2955,28 @@ fn download_streams_ranges_and_hashes_with_md5() {
 }
 
 #[test]
+fn a_download_makes_no_folder_on_this_device() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"dl","name":"data.bin","mimeType":"application/octet-stream","size":"8"}]}"#,
+    );
+
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let folder = scratch.path().join("docs");
+    let error = match provider.begin_download(DownloadRequest {
+        remote_path: RemotePath::new("data.bin").expect("path"),
+        destination: folder.join("data.bin"),
+    }) {
+        Ok(_) => panic!("a download with no folder must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, ProviderErrorKind::Transient, "{error}");
+    assert!(!folder.exists(), "only the engine makes a folder here");
+}
+
+#[test]
 fn a_download_that_does_not_match_drives_checksum_is_thrown_away_and_read_again() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());

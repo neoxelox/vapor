@@ -385,8 +385,9 @@ pub struct UploadRequest {
 pub struct DownloadRequest {
     /// Source relative to the cloud sync root.
     pub remote_path: RemotePath,
-    /// Absolute local path the provider writes the payload to. The
-    /// engine owns the atomic move into the sync root afterwards.
+    /// Absolute local path the provider writes the payload to, in a
+    /// folder that the engine made. The engine owns the atomic move
+    /// into the sync root afterwards.
     pub destination: PathBuf,
 }
 
@@ -954,6 +955,13 @@ pub trait Provider: Send + Sync {
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError>;
 
+    /// Starts the download of `request.remote_path`. The provider makes
+    /// the file at `request.destination`, and never a folder on this
+    /// device. A folder that is not there can have another name here by
+    /// now, and one made again under the old name would split it in two
+    /// on both sides. So a destination with no folder fails as a failed
+    /// write of the payload ([`ProviderError::download_write`]), and
+    /// the engine, which knows the index, decides what comes next.
     fn begin_download(
         &self,
         request: DownloadRequest,

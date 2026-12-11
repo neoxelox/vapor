@@ -28,6 +28,7 @@
 //!   threads, capped at [`constants::engine::PROVIDER_JOB_WORKERS_MAX`].
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -300,6 +301,9 @@ pub(crate) use crate::bandwidth::TransferDirection;
 /// NotFound merely completes as convergence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TransferPhase {
+    /// The folder of a download could not be made on this device, with
+    /// the folder above it there.
+    Folder,
     Begin,
     Step,
 }
@@ -472,6 +476,11 @@ pub(crate) enum ProviderJobKind {
     /// asks for that.
     Download {
         request: DownloadRequest,
+        /// The highest folder on the way to the destination that is
+        /// not there and that the worker makes first, with those under
+        /// it. Any other folder that is gone by now fails the download:
+        /// it can have another name on this device.
+        make_folder: Option<PathBuf>,
         /// The size of the cloud object, when the plan knows it: the
         /// room that the download claims before it writes.
         size: Option<u64>,
@@ -723,6 +732,9 @@ impl<T: Send + 'static> ProviderCall<T> {
 pub(crate) struct CompletedJob {
     pub intent_id: i64,
     pub outcome: ProviderJobOutcome,
+    /// The folders that this job made for a download that then did not
+    /// start, the highest one first.
+    pub folders_made_for_nothing: Vec<PathBuf>,
     /// Generation the job was dispatched under; harvest drops outcomes
     /// from before the last `abort_in_flight` so a re-leased intent
     /// (durable ids survive an abort) can never receive a stale result.
@@ -994,6 +1006,7 @@ fn worker_main(
                 Err(payload) => CompletedJob {
                     intent_id,
                     outcome: ProviderJobOutcome::Panicked(panic_message(payload.as_ref())),
+                    folders_made_for_nothing: Vec::new(),
                     generation,
                 },
             };
@@ -1036,6 +1049,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
                         outcome: ProviderJobOutcome::RemoteDelete(Err(ProviderError::transient(
                             "the daemon stops: the deletion waits for the next start",
                         ))),
+                        folders_made_for_nothing: Vec::new(),
                         generation,
                     };
                 }
@@ -1054,6 +1068,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         return CompletedJob {
             intent_id,
             outcome: ProviderJobOutcome::Cancelled,
+            folders_made_for_nothing: Vec::new(),
             generation,
         };
     }
@@ -1063,6 +1078,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         gates.generation.load(Ordering::SeqCst) == generation
             && gates.allow_hashing.load(Ordering::Relaxed)
     };
+    let mut folders_made_for_nothing = Vec::new();
     let outcome = match kind {
         ProviderJobKind::Probe(request) => {
             ProviderJobOutcome::Probe(Box::new(run_probe(&context, request, &may_hash)))
@@ -1131,6 +1147,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         },
         ProviderJobKind::Download {
             request,
+            make_folder,
             size,
             displaced,
             cloud_root_if_missing,
@@ -1143,8 +1160,18 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             };
             match claim {
                 Err(no_room) => ProviderJobOutcome::NoRoom(no_room),
-                Ok(claim) => match context.provider.begin_download(request) {
+                Ok(claim) => match make_folder
+                    .map_or(Ok(()), |top| {
+                        make_folder_of(&request.destination, &top, &mut folders_made_for_nothing)
+                    })
+                    .and_then(|()| {
+                        context
+                            .provider
+                            .begin_download(request)
+                            .map_err(|error| (error, TransferPhase::Begin))
+                    }) {
                     Ok(session) => {
+                        folders_made_for_nothing.clear();
                         let session: Box<dyn TransferSession> = match claim {
                             Some(claim) => {
                                 Box::new(crate::device_room::ClaimedSession::new(session, claim))
@@ -1164,7 +1191,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
                             &may_hash,
                         )
                     }
-                    Err(error) => match cloud_root_if_missing {
+                    Err((error, phase)) => match cloud_root_if_missing {
                         Some(cloud_root)
                             if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
                         {
@@ -1176,10 +1203,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
                                 ),
                             }
                         }
-                        _ => ProviderJobOutcome::TransferFailed {
-                            error,
-                            phase: TransferPhase::Begin,
-                        },
+                        _ => ProviderJobOutcome::TransferFailed { error, phase },
                     },
                 },
             }
@@ -1214,8 +1238,44 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
     CompletedJob {
         intent_id,
         outcome,
+        folders_made_for_nothing,
         generation,
     }
+}
+
+/// Makes the folder of `destination`, from `top` down, and none above
+/// `top`: that one was there a moment ago, and can have another name on
+/// this device by now. A failure says so with [`TransferPhase::Begin`].
+/// Each folder that was not there goes to `made`, also when one below
+/// it cannot be made.
+fn make_folder_of(
+    destination: &Path,
+    top: &Path,
+    made: &mut Vec<PathBuf>,
+) -> Result<(), (ProviderError, TransferPhase)> {
+    let mut folders: Vec<&Path> = destination
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(top))
+        .collect();
+    folders.reverse();
+    for folder in folders {
+        match std::fs::create_dir(folder) {
+            Ok(()) => made.push(folder.to_path_buf()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                let phase = match error.kind() {
+                    std::io::ErrorKind::NotFound => TransferPhase::Begin,
+                    _ => TransferPhase::Folder,
+                };
+                return Err((
+                    ProviderError::download_write("make the folder of", destination, &error),
+                    phase,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads the local file a completed download displaces, so the apply
@@ -1858,6 +1918,38 @@ mod tests {
     /// Counts the identity reads a provider serves.
     struct CountingIdentity {
         reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[test]
+    fn a_download_makes_its_folder_from_the_top_one_down_and_none_above_it() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let top = dir.path().join("docs/sub");
+        let destination = top.join("deep/payload.tmp");
+
+        // The folder above the top one left a moment ago: it can have
+        // another name by now, and is not made again.
+        let mut made = Vec::new();
+        let (error, phase) =
+            make_folder_of(&destination, &top, &mut made).expect_err("no folder above");
+        assert!(made.is_empty());
+        assert_eq!(phase, TransferPhase::Begin, "{error}");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert!(!dir.path().join("docs").exists());
+
+        // With it there, the folders are made, also when another
+        // download made one of them.
+        std::fs::create_dir_all(&top).expect("folders");
+        make_folder_of(&destination, &top, &mut made).expect("made");
+        make_folder_of(&destination, &top, &mut made).expect("there already");
+        assert!(top.join("deep").is_dir());
+        assert_eq!(made, [top.join("deep")], "only what was not there");
+
+        // A file in the way is a failure of this device.
+        std::fs::write(top.join("file"), b"x").expect("file");
+        let below = top.join("file/deep/payload.tmp");
+        let (error, _) =
+            make_folder_of(&below, &top.join("file"), &mut made).expect_err("a file above");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
     }
 
     #[test]

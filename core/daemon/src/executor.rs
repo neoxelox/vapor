@@ -387,6 +387,10 @@ pub struct ExecutionEnv<'a> {
     /// The entries whose change to the cloud's spelling waits for work
     /// under them. Other work under them waits for the rename.
     pub spelling_waits: &'a crate::spelling_waits::SpellingWaits,
+    /// When this run first held each download whose folder is not on
+    /// this device while the index holds files under it, by the id of
+    /// its intent. The wait counts from here.
+    pub downloads_waiting_for_a_folder: &'a mut std::collections::HashMap<i64, SystemTime>,
     /// How long a deletion that the cloud made waits before it is
     /// looked at again, because the cloud may still be removing (the
     /// changes feed reported a removal a moment ago, or an answer of
@@ -475,6 +479,10 @@ pub struct StagedExecutor {
     /// The names that a question about a file against a folder is open
     /// for, read at most once in a pass: no question opens inside one.
     questions_not_applied: Option<std::collections::HashSet<PathBuf>>,
+    /// The folders that a download made on this device before its start
+    /// failed. Each one goes again when no other download in work is
+    /// for a file under it ([`Self::take_back_folders`]).
+    folders_made_for_nothing: BTreeSet<PathBuf>,
 }
 
 /// The job id of the owed transfer. The ids of intents are row ids of
@@ -623,6 +631,10 @@ struct TransferPlan {
     /// For a download, the size of the remote object as the planner's
     /// probe saw it. It decides whether the download is a small one.
     remote_size: Option<u64>,
+    /// The planner's probe of a `pull-only` download found no object at
+    /// the path. The download reads the cloud root and confirms it, and
+    /// makes no folder for a file that does not come.
+    nothing_to_fetch: bool,
     /// For an upload, the cloud object at its path as the planner's
     /// probe saw it. An upload that sends no bytes records its time and
     /// its tag, so the quick check of the next look passes.
@@ -972,6 +984,7 @@ impl StagedExecutor {
             held_conflict_renames: None,
             owed_transfer_waits_for_cloud_room: false,
             questions_not_applied: None,
+            folders_made_for_nothing: BTreeSet::new(),
         }
     }
 
@@ -1431,10 +1444,15 @@ impl StagedExecutor {
         loop {
             let completed = self.jobs.harvest();
             if completed.is_empty() {
+                // After the outcomes: each asks whether its folder left
+                // this device while the download ran.
+                self.take_back_folders(env, now);
                 return Ok(());
             }
             let now_inst = self.clock.now();
             for job in completed {
+                self.folders_made_for_nothing
+                    .extend(job.folders_made_for_nothing);
                 if a_job_that_sent_requests_ended(&job.outcome) {
                     app.note_a_job_that_sent_requests();
                 }
@@ -1472,6 +1490,32 @@ impl StagedExecutor {
                         self.active_paths.remove(&path_key);
                     }
                 }
+            }
+        }
+    }
+
+    /// Removes the folders that a download made before its start failed,
+    /// the deepest one first. One that holds an entry stays, and so do
+    /// those above it. One with a download in work for a file under it
+    /// waits: that download would read its absence as an act of the
+    /// user.
+    ///
+    /// The cloud can hold a folder of the same name with no file in it.
+    /// The removal is recorded as the daemon's own, so the report of the
+    /// watcher does not take that folder away.
+    fn take_back_folders(&mut self, env: &mut ExecutionEnv<'_>, now: SystemTime) {
+        // A folder sorts before what is in it.
+        for folder in std::mem::take(&mut self.folders_made_for_nothing)
+            .into_iter()
+            .rev()
+        {
+            if self.active.values().any(|execution| {
+                execution.intent.kind == PendingIntentKind::Download
+                    && execution.intent.path.starts_with(&folder)
+            }) {
+                self.folders_made_for_nothing.insert(folder);
+            } else if fs::remove_dir(&folder).is_ok() {
+                env.local_echoes.record_delete(path_key(&folder), now);
             }
         }
     }
@@ -1787,7 +1831,9 @@ impl StagedExecutor {
                 intent,
                 plan,
                 stage_started_inst,
+                now,
                 now_inst,
+                report,
             ),
 
             ActiveStage::UploadHeld {
@@ -2017,9 +2063,9 @@ impl StagedExecutor {
                     app, state_db, env, intent, plan, now_inst, now, now_inst, report,
                 )
             }
-            PlanOutcome::Download(plan) => {
-                self.step_waiting_for_download(app, state_db, env, intent, plan, now_inst, now_inst)
-            }
+            PlanOutcome::Download(plan) => self.step_waiting_for_download(
+                app, state_db, env, intent, plan, now_inst, now, now_inst, report,
+            ),
             PlanOutcome::Probe { .. } => {
                 // Continuations carry every remote fact the planner asked
                 // for; asking again would loop.
@@ -2253,17 +2299,11 @@ impl StagedExecutor {
                                 &plan,
                                 remote_entry.map(|entry| entry.op_id.as_deref()),
                             );
-                            // The row takes the size of the bytes that
-                            // were hashed, which the object holds too. The
-                            // local file can be another size by now (a
-                            // save since the hash), and the stat can be
-                            // older than the hash or carry no size.
                             record_upload_index(
                                 state_db,
                                 &plan,
                                 &remote_hash,
-                                plan.hashed_local_state
-                                    .map_or_else(|| local_size(&plan.local_path), |(size, _)| size),
+                                size_of_the_hashed_file(&plan),
                                 remote_entry.map(|entry| entry.modified_at),
                                 &op_id,
                                 now,
@@ -3275,6 +3315,10 @@ impl StagedExecutor {
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
+                        Err(_) if folder_of_download_left(env, &plan) => {
+                            put_back_for_its_folder(state_db, &intent, now, report)?;
+                            Ok(None)
+                        }
                         Err(message) => {
                             discard_staged_payload(&plan);
                             self.resolve_failure(
@@ -3391,6 +3435,18 @@ impl StagedExecutor {
                     // the question that a cloud removal gives a folder.
                     ask_about_emptied_folder(env, state_db, &plan.local_path, now);
                     self.complete(state_db, &intent, report)?;
+                    Ok(None)
+                }
+                ProviderJobOutcome::TransferFailed { error, phase }
+                    if error.kind == vapor_shared::ProviderErrorKind::Transient
+                        && phase != TransferPhase::Folder
+                        // That download made no folder, so the absence
+                        // of one is no act of the user.
+                        && !plan.nothing_to_fetch
+                        && folder_of_download_left(env, &plan) =>
+                {
+                    app.release_work(permit);
+                    put_back_for_its_folder(state_db, &intent, now, report)?;
                     Ok(None)
                 }
                 ProviderJobOutcome::TransferFailed { error, .. } => {
@@ -3996,7 +4052,7 @@ impl StagedExecutor {
                 state_db,
                 &plan,
                 &hash,
-                local_size(&plan.local_path),
+                size_of_the_hashed_file(&plan),
                 remote_modified_at,
                 &op_id,
                 now,
@@ -4300,17 +4356,22 @@ impl StagedExecutor {
     }
 
     /// Download-slot admission: acquire the permit and dispatch the
-    /// download job (begin + step loop) in the same call.
+    /// download job (begin + step loop) in the same call. The folder of
+    /// the file is looked at again here: a download can wait for its
+    /// slot for as long as the transfers before it take, and the user
+    /// can rename the folder in that time.
     #[allow(clippy::too_many_arguments)]
     fn step_waiting_for_download(
         &mut self,
         app: &mut DaemonApp,
-        state_db: &DurableStateDb,
+        state_db: &mut DurableStateDb,
         env: &mut ExecutionEnv<'_>,
         intent: DurableIntentRecord,
         plan: TransferPlan,
         stage_started_inst: Instant,
+        now: SystemTime,
         now_inst: Instant,
+        report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
         let small = plan
             .remote_size
@@ -4321,6 +4382,36 @@ impl StagedExecutor {
                 stage: ActiveStage::WaitingForDownload { plan },
                 stage_started_inst,
             }));
+        };
+        let make_folder = match env.local_root {
+            Some(root) if on_the_way(root, &plan.local_path) != OnTheWay::TheFolder => {
+                let path_here = PathOnThisDevice::read(env, &intent.path);
+                if respelling_to_carry(app, state_db, env, &intent, &path_here).is_some() {
+                    // The cloud is owed the move of the folder since
+                    // the plan. A new plan makes that move first.
+                    app.release_work(permit);
+                    put_back_for_its_folder(state_db, &intent, now, report)?;
+                    return Ok(None);
+                }
+                match folder_of_a_download(env, state_db, &intent, root, now) {
+                    FolderOfDownload::There => None,
+                    FolderOfDownload::Make { top } => (!plan.nothing_to_fetch).then_some(top),
+                    FolderOfDownload::UnderAFile(_) => {
+                        // The question about the file shows the cloud
+                        // file, and a plan asks the cloud for it.
+                        app.release_work(permit);
+                        put_back_for_its_folder(state_db, &intent, now, report)?;
+                        return Ok(None);
+                    }
+                    FolderOfDownload::Wait(wait) => {
+                        app.release_work(permit);
+                        return self.apply_plan_outcome(
+                            app, state_db, env, intent, *wait, now, now_inst, report,
+                        );
+                    }
+                }
+            }
+            _ => None,
         };
         let staging = plan
             .staging_path
@@ -4334,6 +4425,7 @@ impl StagedExecutor {
                     remote_path: plan.remote_path.clone(),
                     destination: staging,
                 },
+                make_folder,
                 size: plan.remote_size,
                 displaced: displaced_file_check(env, state_db, &plan),
                 cloud_root_if_missing: (env.sync_mode == vapor_shared::SyncMode::PullOnly)
@@ -5463,6 +5555,15 @@ fn finish_respelling(
     state_db.rekey_sync_index_under(&respelling.old, &respelling.new)?;
     state_db.rekey_sync_index(&respelling.old, &respelling.new)?;
     crate::type_mismatch::after_rows_moved(state_db, &respelling.old, &respelling.new)?;
+    if let Some(local_root) = env.local_root {
+        remove_staged_files_moved_along(
+            local_root,
+            env.device_id,
+            env.profile_id,
+            state_db,
+            respelling,
+        )?;
+    }
     if respelling.owed_from.is_some() {
         state_db.remove_name_carry(&respelling.new)?;
         // The two sides are under one name again. What changed inside
@@ -5549,6 +5650,59 @@ fn finish_respelling(
         ],
     );
     Ok(comparison_replaces_uploads)
+}
+
+/// Removes the staged files that the folder of a move took along on
+/// this device: each is a full copy of a file, in the user's folder,
+/// under the name that its download gave it. The downloads that the
+/// queue holds under the old name of the folder say which names. None
+/// of them is in work, because a move waits for the work under the two
+/// names. Only a file goes, and only one that no link takes out of the
+/// root. What another download left stays for the sweep of old staged
+/// files.
+fn remove_staged_files_moved_along(
+    local_root: &Path,
+    device_id: &str,
+    profile_id: &str,
+    state_db: &DurableStateDb,
+    respelling: &Respelling,
+) -> Result<(), StateDbError> {
+    for download in state_db.queued_downloads_under(&respelling.old)? {
+        let Ok(below) = download.path.strip_prefix(&respelling.old) else {
+            continue;
+        };
+        let moved = staged_file_of(
+            &respelling.new.join(below),
+            device_id,
+            profile_id,
+            download.id,
+        );
+        if fs::symlink_metadata(&moved).is_ok_and(|metadata| metadata.is_file())
+            && verify_within_local_root(local_root, &moved).is_ok()
+            && fs::remove_file(&moved).is_ok()
+        {
+            crate::logging::debug(
+                "Removed the staged file of a download that its folder took along",
+                &[("path", moved.display().to_string())],
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Where the download with this intent id stages the payload of
+/// `path`: one name for the intent, whatever the attempt, so a retry
+/// writes over the payload of the try before it. A name for each
+/// attempt left a full copy behind for each one that failed, in the
+/// user's folder.
+/// The name carries the profile: two profiles may share one local
+/// folder, and each numbers its intents from one.
+fn staged_file_of(path: &Path, device_id: &str, profile_id: &str, intent_id: i64) -> PathBuf {
+    path.with_file_name(format!(
+        "{}dl-{}{intent_id}",
+        constants::provider::TEMP_FILE_PREFIX,
+        sanitize_for_file_name(&own_op_id_prefix(device_id, profile_id)),
+    ))
 }
 
 /// The cloud has nothing under the old spelling, or has something
@@ -5805,31 +5959,22 @@ fn plan_intent(
                     message: reason,
                 };
             }
-            if let Some(file) = a_file_above(local_root, &intent.path) {
-                return wait_for_the_file_above(
-                    state_db,
-                    env.sync_mode,
-                    file,
-                    &intent.path,
-                    remote_path,
-                    now,
-                );
+            match folder_of_a_download(env, state_db, intent, local_root, now) {
+                FolderOfDownload::There | FolderOfDownload::Make { .. } => {}
+                FolderOfDownload::UnderAFile(file) => {
+                    return wait_for_the_file_above(
+                        state_db,
+                        env.sync_mode,
+                        file,
+                        &intent.path,
+                        remote_path,
+                        now,
+                    );
+                }
+                FolderOfDownload::Wait(wait) => return *wait,
             }
-            // One staging name for the intent, whatever the attempt: a
-            // retry writes over the payload of the try before it. A
-            // name for each attempt left a full copy behind for each
-            // one that failed, in the user's folder.
-            let staging_name = format!(
-                "{}dl-{}-op{}",
-                constants::provider::TEMP_FILE_PREFIX,
-                sanitize_for_file_name(env.device_id),
-                intent.id
-            );
-            let staging_path = intent
-                .path
-                .parent()
-                .unwrap_or(local_root)
-                .join(staging_name);
+            let staging_path =
+                staged_file_of(&intent.path, env.device_id, env.profile_id, intent.id);
             let plan = TransferPlan {
                 remote_path,
                 op_id,
@@ -5844,6 +5989,7 @@ fn plan_intent(
                 hashed_local_state: None,
                 remote_op_id: None,
                 remote_size: None,
+                nothing_to_fetch: false,
                 seen_object: None,
                 reverts_the_cloud: false,
                 a_guard_failed: false,
@@ -6057,6 +6203,7 @@ fn plan_delete(
         hashed_local_state: None,
         remote_op_id: None,
         remote_size: None,
+        nothing_to_fetch: false,
         seen_object: None,
         reverts_the_cloud: false,
         a_guard_failed: false,
@@ -6132,8 +6279,8 @@ fn plan_delete(
         None if a_record_vouches => hash_of_any_object(),
         None => ProbeHash::Never,
     };
-    let queued_below = match state_db.intents_under(&intent.path, intent.id) {
-        Ok(count) => count,
+    let queued_below = match work_under_a_deleted_folder(state_db, &intent.path, intent.id) {
+        Ok((count, _)) => count,
         Err(error) => {
             return PlanOutcome::Fail {
                 failure: RetryFailureKind::Transient,
@@ -6449,6 +6596,21 @@ fn continue_plan_delete(
     }
 }
 
+/// How many queued intents under the deleted folder `folder` the
+/// deletion `except_id` waits for, and the paths of the downloads that
+/// wait for the folder. Such a download is no work to wait for: its
+/// wait ends when the deletion has taken the rows under the folder, so
+/// each of the two would wait for the other.
+fn work_under_a_deleted_folder(
+    state_db: &DurableStateDb,
+    folder: &Path,
+    except_id: i64,
+) -> Result<(usize, Vec<PathBuf>), StateDbError> {
+    let count = state_db.intents_under(folder, except_id)?;
+    let waiting = state_db.downloads_waiting_for_their_folder_under(folder)?;
+    Ok((count.saturating_sub(waiting.len()), waiting))
+}
+
 /// The wait of the deletion of a folder while `queued_below` intents
 /// under it are still being deleted (or preserved through a download):
 /// it comes back once they have settled. This is a wait and not a
@@ -6540,8 +6702,9 @@ fn continue_plan_directory_delete(
         // Nothing underneath: the provider removes the empty directory.
         return PlanOutcome::RemoteDelete(plan);
     }
-    let queued_below = match state_db.intents_under(&plan.local_path, intent.id) {
-        Ok(count) => count,
+    let below = work_under_a_deleted_folder(state_db, &plan.local_path, intent.id);
+    let (queued_below, waiting_downloads) = match below {
+        Ok(below) => below,
         Err(error) => {
             return PlanOutcome::Fail {
                 failure: RetryFailureKind::Transient,
@@ -6617,11 +6780,33 @@ fn continue_plan_directory_delete(
     let mut batch: Vec<(PathBuf, PendingIntentKind, SystemTime)> =
         Vec::with_capacity(entries.len() + 1);
     let mut kept = 0usize;
+    let waiting_downloads: std::collections::HashSet<PathBuf> =
+        waiting_downloads.into_iter().collect();
+    let mut holds_one_that_comes_down = std::collections::HashSet::new();
     for entry in entries {
         let Some(local) = path_here_under(&plan.local_path, &plan.remote_path, &entry.path) else {
             continue;
         };
-        if crate::name_collision::exactly_present(&local) {
+        // A file that comes down and has no row is one that this device
+        // never compared. Its deletion would only be refused, and a
+        // folder that holds it would list itself again and again until
+        // the file is here. Each file comes before the folders that
+        // hold it.
+        let comes_down =
+            waiting_downloads.contains(&local) && matches!(state_db.sync_index(&local), Ok(None));
+        if comes_down {
+            holds_one_that_comes_down.extend(
+                local
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|folder| *folder != plan.local_path)
+                    .map(Path::to_path_buf),
+            );
+        }
+        if comes_down
+            || holds_one_that_comes_down.contains(&local)
+            || crate::name_collision::exactly_present(&local)
+        {
             kept += 1;
             continue;
         }
@@ -6629,13 +6814,15 @@ fn continue_plan_directory_delete(
     }
     if batch.is_empty() {
         crate::logging::info(
-            "Keeping a remote directory: every remaining child exists locally",
+            "Keeping a remote directory: every remaining child exists locally or comes down",
             &[
                 ("path", plan.local_path.display().to_string()),
                 ("children", kept.to_string()),
             ],
         );
-        return PlanOutcome::Noop("remote directory kept: its remaining children exist locally");
+        return PlanOutcome::Noop(
+            "remote directory kept: its remaining children exist locally or come down",
+        );
     }
     if !local_folder_present {
         batch.push((plan.local_path.clone(), PendingIntentKind::Delete, now));
@@ -6794,6 +6981,7 @@ fn plan_upload(
         hashed_local_state: None,
         remote_op_id: None,
         remote_size: None,
+        nothing_to_fetch: false,
         seen_object: None,
         reverts_the_cloud: false,
         a_guard_failed: false,
@@ -7126,19 +7314,179 @@ fn compare_folder_of_a_type_clash(
 /// no folder to land in: the nearest folder above that exists is not a
 /// folder. One stat when the parent is a folder.
 fn a_file_above(local_root: &Path, path: &Path) -> Option<PathBuf> {
+    match on_the_way(local_root, path) {
+        OnTheWay::AFile(file) => Some(file),
+        OnTheWay::TheFolder | OnTheWay::NoFolder { .. } => None,
+    }
+}
+
+/// What this device holds on the way from the local root to `path`.
+#[derive(Debug, PartialEq)]
+enum OnTheWay {
+    /// The folder of `path` is there.
+    TheFolder,
+    /// The folder of `path` is not there. `top` is the highest folder
+    /// on the way that is not there either.
+    NoFolder { top: PathBuf },
+    /// A file holds the name of a folder on the way.
+    AFile(PathBuf),
+}
+
+/// Looks at the folders above `path`, from the nearest one up, and
+/// stops at the first folder that is there: one look when the folder
+/// of `path` is there.
+fn on_the_way(local_root: &Path, path: &Path) -> OnTheWay {
+    let mut top = None;
     for ancestor in path
         .ancestors()
         .skip(1)
         .take_while(|ancestor| *ancestor != local_root && ancestor.starts_with(local_root))
     {
         match fs::symlink_metadata(ancestor) {
-            Ok(metadata) if metadata.is_dir() => return None,
-            Ok(_) => return Some(ancestor.to_path_buf()),
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => return OnTheWay::AFile(ancestor.to_path_buf()),
             // Not there yet, or under a file: the folder above says.
-            Err(_) => {}
+            Err(_) => top = Some(ancestor.to_path_buf()),
         }
     }
-    None
+    top.map_or(OnTheWay::TheFolder, |top| OnTheWay::NoFolder { top })
+}
+
+/// What a download does about the folder of its file.
+enum FolderOfDownload {
+    /// The folder is there.
+    There,
+    /// The folder is not there, and the index names no reason to think
+    /// that it has another name here: the download makes it, from `top`
+    /// down.
+    Make { top: PathBuf },
+    /// The file here holds the name of a folder on the way. Nothing
+    /// comes down while it is there.
+    UnderAFile(PathBuf),
+    /// The download waits for its folder.
+    Wait(Box<PlanOutcome>),
+}
+
+/// What the download `intent` does about its folder now. Asked when the
+/// download is planned, and again when it gets its slot.
+fn folder_of_a_download(
+    env: &mut ExecutionEnv<'_>,
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    local_root: &Path,
+    now: SystemTime,
+) -> FolderOfDownload {
+    match on_the_way(local_root, &intent.path) {
+        OnTheWay::TheFolder => {
+            env.downloads_waiting_for_a_folder.remove(&intent.id);
+            FolderOfDownload::There
+        }
+        OnTheWay::AFile(file) => FolderOfDownload::UnderAFile(file),
+        // A mirror puts back what this device does not hold.
+        OnTheWay::NoFolder { top } if env.sync_mode == vapor_shared::SyncMode::TwoWay => {
+            match wait_for_the_folder_of_a_download(env, state_db, intent, &top, now) {
+                Some(wait) => FolderOfDownload::Wait(Box::new(wait)),
+                None => FolderOfDownload::Make { top },
+            }
+        }
+        OnTheWay::NoFolder { top } => FolderOfDownload::Make { top },
+    }
+}
+
+/// Whether the folder of the download `plan` left this device while the
+/// download ran. The user renamed it or removed it, which is normal use
+/// and no failure of the file.
+fn folder_of_download_left(env: &ExecutionEnv<'_>, plan: &TransferPlan) -> bool {
+    env.local_root
+        .is_some_and(|root| on_the_way(root, &plan.local_path) != OnTheWay::TheFolder)
+}
+
+/// Puts back a download whose folder left this device after its plan,
+/// with no try spent. The new plan asks what the download does about
+/// its folder.
+fn put_back_for_its_folder(
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<(), StateDbError> {
+    crate::logging::debug(
+        "A download is planned again: its folder left this device after its plan",
+        &[("path", intent.path.display().to_string())],
+    );
+    state_db.requeue_leased(intent.id, now, None)?;
+    report.retried += 1;
+    Ok(())
+}
+
+/// A `two-way` download into a folder that is not on this device,
+/// under `top`, while the index holds other files under `top`. The
+/// user can have given the folder another name or place here, and the
+/// move that the cloud is owed is not recorded yet: that needs the
+/// events of the rename and the pairing of the folder at the upload
+/// gate. A download now would make the folder again under its old
+/// name, and the move would then be given up, with the folder in two
+/// parts on both sides. So the download waits. The wait ends when the
+/// folder is back, when no other row is left under it (the user
+/// removed it, and the deletions took the rows), when the move is
+/// owed (the download then carries it), or at the longest wait after
+/// its first wait in this run. Then the download goes, and makes the
+/// folder again where it has to. `None` when it goes now.
+fn wait_for_the_folder_of_a_download(
+    env: &mut ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    intent: &DurableIntentRecord,
+    top: &Path,
+    now: SystemTime,
+) -> Option<PlanOutcome> {
+    let others = match state_db.sync_index_has_unhidden_rows_beside(top, &intent.path) {
+        Ok(others) => others,
+        Err(error) => {
+            return Some(PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot read the index under the folder of a download: {error}"),
+            });
+        }
+    };
+    let waits = &mut *env.downloads_waiting_for_a_folder;
+    if !others || owed_cloud_move(state_db, &intent.path).is_some() {
+        waits.remove(&intent.id);
+        return None;
+    }
+    let longest = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS);
+    if !waits.contains_key(&intent.id) {
+        // An entry stays for as long as the queue holds its download:
+        // one that went at the end of its wait and failed does not
+        // wait a second time. Only an old entry asks the queue.
+        waits.retain(|id, since| {
+            now.duration_since(*since).is_ok_and(|age| age < longest)
+                || matches!(state_db.intent_record(*id), Ok(Some(_)))
+        });
+        crate::logging::info(
+            "A download waits: its folder is not on this device, and the index holds files under it",
+            &[
+                ("path", intent.path.display().to_string()),
+                ("folder", top.display().to_string()),
+            ],
+        );
+    }
+    let since = waits.entry(intent.id).or_insert(now);
+    // After a clock that went back, the wait counts from now.
+    if *since > now {
+        *since = now;
+    }
+    let age = now.duration_since(*since).unwrap_or_default();
+    if age >= longest {
+        crate::logging::info(
+            "A download that waited for its folder goes on, and makes the folder again",
+            &[("path", intent.path.display().to_string())],
+        );
+        return None;
+    }
+    Some(PlanOutcome::Hold {
+        delay: rename_half_delay(age),
+        reason: constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
+    })
 }
 
 /// A download to `path` under the file here `file`, which holds the
@@ -7338,6 +7686,17 @@ fn continue_plan_download(
         // cloud to bring it back. The file here stays as it is.
         return PlanOutcome::Noop("the cloud hides the object, and no one removed it");
     }
+    if env.sync_mode == vapor_shared::SyncMode::TwoWay && matches!(probe.stat, Some(Ok(None))) {
+        // The object left the path after the change that asked for it:
+        // its removal or its new name is the next change. A download
+        // would make the folder of the file for nothing, and after the
+        // move of a renamed folder under its old name. `pull-only` goes
+        // on: its download reads the cloud root before it says that the
+        // object is gone.
+        discard_staged_payload(&plan);
+        ask_about_emptied_folder(env, state_db, &plan.local_path, now);
+        return PlanOutcome::Noop("the cloud has no object at the path any more");
+    }
     let remote_entry = probe
         .stat
         .as_ref()
@@ -7397,6 +7756,7 @@ fn continue_plan_download(
     }
     plan.remote_op_id = remote_entry.and_then(|entry| entry.op_id.clone());
     plan.remote_size = remote_entry.map(|entry| entry.size_bytes);
+    plan.nothing_to_fetch = matches!(probe.stat, Some(Ok(None)));
     // An object that an upload of this install wrote, with no record of
     // the outcome: a local file at the path was saved after that upload
     // read it, or was removed since, so nothing comes down. Its hash
@@ -8858,27 +9218,45 @@ fn record_upload_index(
     );
 }
 
+/// The size for an index row that holds the hash which `plan` read,
+/// when the cloud holds these bytes already: the size of the bytes that
+/// were hashed. The file at the path can be another size by now (a save
+/// since the hash), or be gone, and a stat of the object can be older
+/// than the hash or carry no size. A row with another size than its
+/// object reads as a change in the cloud, and a deletion of the file
+/// is then refused.
+fn size_of_the_hashed_file(plan: &TransferPlan) -> u64 {
+    plan.hashed_local_state
+        .map_or_else(|| local_size(&plan.local_path), |(size, _)| size)
+}
+
 /// The local modification time for an index row that holds the hash
 /// which `plan` read: the time of the file now, when the file is as it
 /// was at that read. A file that changed since (a save during the
 /// transfer) gets no time. With the time of the save next to the hash
 /// from before it, the quick check would pass on the row, and the save
 /// would stay on this device. A row with no time makes the next look
-/// read the file.
+/// read the file. A file that is gone gives the time that it had at the
+/// read: with its folder it can be under another name here, and the
+/// size and the time of the row are what pairs the two names.
 fn local_time_of_the_hashed_file(plan: &TransferPlan) -> Option<SystemTime> {
-    let current = fs::symlink_metadata(&plan.local_path).ok();
+    let current = fs::symlink_metadata(&plan.local_path);
     let current_mtime = current
         .as_ref()
+        .ok()
         .and_then(|metadata| metadata.modified().ok());
-    let current_size = current.as_ref().map(fs::Metadata::len);
-    match plan.hashed_local_state {
-        Some((hashed_size, hashed_mtime))
+    let current_size = current.as_ref().ok().map(fs::Metadata::len);
+    match (plan.hashed_local_state, current) {
+        (Some((_, hashed_mtime)), Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            hashed_mtime
+        }
+        (Some((hashed_size, hashed_mtime)), _)
             if current_size == Some(hashed_size) && current_mtime == hashed_mtime =>
         {
             current_mtime
         }
-        Some(_) => None,
-        None => current_mtime,
+        (Some(_), _) => None,
+        (None, _) => current_mtime,
     }
 }
 
@@ -10182,9 +10560,10 @@ fn apply_downloaded_payload(
         .staging_path
         .as_ref()
         .expect("download plans always carry a staging path");
-    if let Some(parent) = plan.local_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    // The staged file sits in the folder of the file. A folder that the
+    // user renamed took it along, and is never made again here: the old
+    // name would stop the move of the renamed folder to the cloud.
+    fs::symlink_metadata(staging)?;
     if is_empty_folder(&plan.local_path) {
         // The cloud put a file where a folder was, and the folder's
         // files are gone already. An empty folder holds nothing to
@@ -10866,6 +11245,9 @@ mod tests {
         walk_running: bool,
         /// The changes of spelling that wait, as the runtime holds them.
         spelling_waits: crate::spelling_waits::SpellingWaits,
+        /// The downloads that wait for their folder, as the runtime
+        /// holds them.
+        downloads_waiting_for_a_folder: std::collections::HashMap<i64, SystemTime>,
         /// What the runtime would say about removals in the cloud.
         cloud_removals_settle_in: Option<Duration>,
         /// What the changes feed and the scans said of the sizes of
@@ -10923,6 +11305,7 @@ mod tests {
                 local_changes_pending: false,
                 walk_running: false,
                 spelling_waits: Default::default(),
+                downloads_waiting_for_a_folder: Default::default(),
                 cloud_removals_settle_in: None,
                 cloud_sizes: crate::remote_sync::CloudSizes::default(),
                 feed_reads: crate::remote_sync::FeedReads::default(),
@@ -11025,6 +11408,7 @@ mod tests {
                 local_changes_pending: self.local_changes_pending,
                 walk_running: self.walk_running,
                 spelling_waits: &self.spelling_waits,
+                downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
                 cloud_removals_taken: &std::collections::HashMap::new(),
                 cloud_sizes: &self.cloud_sizes,
@@ -11126,6 +11510,7 @@ mod tests {
                     local_changes_pending: false,
                     walk_running: false,
                     spelling_waits: &self.spelling_waits,
+                    downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
                     cloud_removals_taken: &std::collections::HashMap::new(),
                     cloud_sizes: &self.cloud_sizes,
@@ -11644,18 +12029,14 @@ mod tests {
         assert!(cloud.exists(), "the create half of a rename may still come");
     }
 
-    /// Plans the queued deletion of `path` once at `at`: the row it
+    /// Plans the queued intent of `path` once at `at`: the row it
     /// leaves in the queue, or `None` when it ended.
-    fn plan_deletion_at(
-        fixture: &mut Fixture,
-        path: &Path,
-        at: SystemTime,
-    ) -> Option<DurableIntentRecord> {
+    fn plan_at(fixture: &mut Fixture, path: &Path, at: SystemTime) -> Option<DurableIntentRecord> {
         let leased = fixture
             .state_db
             .lease_next_ready(at)
             .expect("lease")
-            .expect("the deletion is due");
+            .expect("the intent is due");
         assert_eq!(leased.path, path);
         assert_eq!(
             fixture.executor.try_start(&mut fixture.app, leased, at),
@@ -11700,7 +12081,7 @@ mod tests {
         // waits, past the 9 seconds of before, as no try and no failure.
         for at in [4_000, 20_000, longest - 1_000] {
             let waiting =
-                plan_deletion_at(&mut fixture, &old, timestamp_ms(at)).expect("the deletion waits");
+                plan_at(&mut fixture, &old, timestamp_ms(at)).expect("the deletion waits");
             assert_eq!(
                 waiting.last_error.as_deref(),
                 Some(constants::engine::RENAME_HALF_WAIT_REASON)
@@ -11711,7 +12092,7 @@ mod tests {
         assert_eq!(fixture.state_db.blocked_depth().expect("blocked"), 0);
 
         // The longest wait is over: the deletion goes.
-        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none());
+        assert!(plan_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none());
         assert!(!fixture.cloud_root.join("old.txt").exists());
     }
 
@@ -11742,7 +12123,7 @@ mod tests {
         // minutes is planned a dozen times or so, not each settle window.
         let mut at = timestamp_ms(0);
         let mut holds = 0;
-        while let Some(waiting) = plan_deletion_at(&mut fixture, &old, at) {
+        while let Some(waiting) = plan_at(&mut fixture, &old, at) {
             holds += 1;
             assert!(holds <= 16, "the deletion was planned {holds} times");
             at = waiting.available_at;
@@ -11757,7 +12138,7 @@ mod tests {
         let mut fixture = Fixture::new();
         let old = deletion_with_an_upload_in_the_queue(&mut fixture, b"another size");
 
-        assert!(plan_deletion_at(&mut fixture, &old, fixture_now()).is_none());
+        assert!(plan_at(&mut fixture, &old, fixture_now()).is_none());
         assert!(!fixture.cloud_root.join("old.txt").exists());
     }
 
@@ -11784,7 +12165,7 @@ mod tests {
         // The walk can still find the file at a new place: the deletion
         // waits, as no try and no failure, and says what it waits for.
         for at in [4_000, 20_000, longest - 1_000] {
-            let waiting = plan_deletion_at(&mut fixture, &old, timestamp_ms(at))
+            let waiting = plan_at(&mut fixture, &old, timestamp_ms(at))
                 .expect("the deletion waits for the walk");
             assert_eq!(
                 waiting.last_error.as_deref(),
@@ -11797,7 +12178,7 @@ mod tests {
 
         // The walk still runs, and the longest wait is over: the
         // deletion goes.
-        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none());
+        assert!(plan_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none());
         assert!(!fixture.cloud_root.join("old.txt").exists());
     }
 
@@ -11806,7 +12187,7 @@ mod tests {
         let mut fixture = Fixture::new();
         let old = deletion_of_a_synced_file(&mut fixture);
 
-        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(4_000)).is_none());
+        assert!(plan_at(&mut fixture, &old, timestamp_ms(4_000)).is_none());
         assert!(!fixture.cloud_root.join("old.txt").exists());
     }
 
@@ -11826,8 +12207,497 @@ mod tests {
             )
             .expect("enqueue the deletion that the answer asked for");
 
-        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(4_000)).is_none());
+        assert!(plan_at(&mut fixture, &old, timestamp_ms(4_000)).is_none());
         assert!(!fixture.cloud_root.join("old.txt").exists());
+    }
+
+    /// A synced `docs/a.txt` whose folder is not on this device, with
+    /// the download of a new `docs/new.bin` from the cloud queued at 0.
+    fn download_into_a_folder_that_left(fixture: &mut Fixture) -> PathBuf {
+        std::fs::create_dir_all(fixture.cloud_root.join("docs")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("docs/a.txt"), b"synced").expect("remote");
+        std::fs::write(fixture.cloud_root.join("docs/new.bin"), b"new").expect("remote");
+        seed_synced_index(fixture, &fixture.local_root.join("docs/a.txt"), b"synced");
+        let new = fixture.local_root.join("docs/new.bin");
+        fixture
+            .state_db
+            .enqueue_intent(&new, PendingIntentKind::Download, timestamp_ms(0))
+            .expect("enqueue the download");
+        new
+    }
+
+    #[test]
+    fn a_download_into_a_folder_that_left_waits_and_goes_at_the_longest_wait() {
+        let mut fixture = Fixture::new();
+        let new = download_into_a_folder_that_left(&mut fixture);
+        let longest = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000;
+
+        // The folder can have another name here that the cloud is not
+        // told of yet: the download waits, as no try and no failure,
+        // and says what it waits for. The wait counts from its first.
+        for at in [4_000, 20_000, 4_000 + longest - 1_000] {
+            let waiting = plan_at(&mut fixture, &new, timestamp_ms(at))
+                .expect("the download waits for its folder");
+            assert_eq!(
+                waiting.last_error.as_deref(),
+                Some(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON)
+            );
+            assert_eq!(waiting.tries(), 0, "the wait counts no try at {at} ms");
+            assert!(!fixture.local_root.join("docs").exists(), "at {at} ms");
+        }
+        assert_eq!(fixture.state_db.blocked_depth().expect("blocked"), 0);
+
+        // No move and no deletion came: the download goes, and makes
+        // the folder again.
+        assert!(plan_at(&mut fixture, &new, timestamp_ms(4_000 + longest)).is_none());
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("docs/new.bin")).expect("downloaded"),
+            b"new"
+        );
+    }
+
+    #[test]
+    fn a_deleted_folder_waits_for_no_download_into_it_also_one_with_two_rows() {
+        let mut fixture = Fixture::new();
+        let new = download_into_a_folder_that_left(&mut fixture);
+        plan_at(&mut fixture, &new, timestamp_ms(4_000)).expect("the download waits");
+        fixture
+            .state_db
+            .enqueue_intent(&new, PendingIntentKind::Download, timestamp_ms(0))
+            .expect("a second row for the path");
+        plan_at(&mut fixture, &new, timestamp_ms(4_000)).expect("it waits too");
+        let docs = fixture.local_root.join("docs");
+        assert_eq!(
+            fixture
+                .state_db
+                .downloads_waiting_for_their_folder_under(&docs)
+                .expect("queue"),
+            [new.clone(), new]
+        );
+
+        // Each would wait for the other: the rows under the folder hold
+        // the downloads, and only its deletion takes the rows.
+        fixture
+            .state_db
+            .enqueue_intent(&docs, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the user removed the folder");
+        plan_at(&mut fixture, &docs, timestamp_ms(4_000));
+        let queue = fixture.state_db.list_queue_intents(100).expect("queue");
+        assert!(
+            queue.iter().any(|intent| {
+                intent.kind == PendingIntentKind::Delete && intent.path == docs.join("a.txt")
+            }),
+            "{queue:?}"
+        );
+    }
+
+    #[test]
+    fn a_mirror_download_into_a_folder_that_left_starts_at_once() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        let new = download_into_a_folder_that_left(&mut fixture);
+
+        assert!(plan_at(&mut fixture, &new, timestamp_ms(4_000)).is_none());
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("docs/new.bin")).expect("downloaded"),
+            b"new"
+        );
+    }
+
+    #[test]
+    fn a_download_waits_for_no_folder_that_is_back_or_holds_no_other_synced_file() {
+        // The folder is on this device again.
+        let mut fixture = Fixture::new();
+        let new = download_into_a_folder_that_left(&mut fixture);
+        assert!(plan_at(&mut fixture, &new, timestamp_ms(4_000)).is_some());
+        std::fs::create_dir(fixture.local_root.join("docs")).expect("the folder is back");
+        assert!(plan_at(&mut fixture, &new, timestamp_ms(8_000)).is_none());
+        assert!(fixture.local_root.join("docs/new.bin").exists());
+
+        // The index holds no other file under the folder: the user
+        // removed it, and the deletions took the rows. The row of the
+        // download's own path does not count.
+        let mut fixture = Fixture::new();
+        let new = download_into_a_folder_that_left(&mut fixture);
+        fixture
+            .state_db
+            .remove_sync_index(&fixture.local_root.join("docs/a.txt"))
+            .expect("the deletion took the row");
+        seed_synced_index(&mut fixture, &new, b"old");
+        assert!(plan_at(&mut fixture, &new, timestamp_ms(4_000)).is_none());
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("docs/new.bin")).expect("downloaded"),
+            b"new"
+        );
+
+        // The folder was out of sight (an ignore rule): its absence
+        // says nothing of a new name.
+        let mut fixture = Fixture::new();
+        let new = download_into_a_folder_that_left(&mut fixture);
+        fixture
+            .state_db
+            .mark_sync_index_hidden(&fixture.local_root.join("docs"), timestamp_ms(0))
+            .expect("hide");
+        assert!(plan_at(&mut fixture, &new, timestamp_ms(4_000)).is_none());
+        assert!(fixture.local_root.join("docs/new.bin").exists());
+    }
+
+    #[test]
+    fn a_download_that_waited_its_longest_wait_does_not_wait_a_second_time() {
+        let mut fixture = Fixture::new();
+        let first = download_into_a_folder_that_left(&mut fixture);
+        let over = 4_000 + constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000;
+        assert!(plan_at(&mut fixture, &first, timestamp_ms(4_000)).is_some());
+
+        // Another download starts its wait when the one of the first is
+        // over, and before the first is planned again.
+        let second = fixture.local_root.join("docs/second.bin");
+        std::fs::write(fixture.cloud_root.join("docs/second.bin"), b"second").expect("remote");
+        fixture
+            .state_db
+            .enqueue_intent(&second, PendingIntentKind::Download, timestamp_ms(0))
+            .expect("enqueue");
+        let waiting = plan_at(&mut fixture, &second, timestamp_ms(over)).expect("it waits");
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON)
+        );
+
+        assert!(plan_at(&mut fixture, &first, timestamp_ms(over)).is_none());
+        assert!(first.exists());
+    }
+
+    #[test]
+    fn a_download_whose_folder_leaves_as_it_begins_is_planned_again_and_makes_no_folder() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            let local_root = cloud_root.with_file_name("local");
+            Box::new(LeavingAtBeginProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                before_a_download: Box::new(move || {
+                    std::fs::rename(local_root.join("docs"), local_root.join("papers"))
+                        .expect("rename the folder");
+                    Ok(())
+                }),
+            })
+        });
+        let new = download_into_a_folder_that_left(&mut fixture);
+        std::fs::create_dir(fixture.local_root.join("docs")).expect("the folder");
+        std::fs::write(fixture.local_root.join("docs/a.txt"), b"synced").expect("local");
+
+        // The folder is there for the plan and for the look at the slot,
+        // and gets another name before the provider makes the file.
+        let back = plan_at(&mut fixture, &new, timestamp_ms(4_000)).expect("planned again");
+        assert_eq!((back.tries(), back.last_error), (0, None));
+        assert!(fixture.local_root.join("papers").exists());
+
+        let waiting = plan_at(&mut fixture, &new, timestamp_ms(4_000)).expect("it waits");
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON)
+        );
+        assert_eq!(waiting.tries(), 0);
+        assert!(!fixture.local_root.join("docs").exists());
+    }
+
+    #[test]
+    fn a_download_that_does_not_start_takes_only_its_own_empty_folders_back() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let a_file_comes = Arc::new(AtomicBool::new(false));
+        let comes = a_file_comes.clone();
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            let local_root = cloud_root.with_file_name("local");
+            Box::new(LeavingAtBeginProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                before_a_download: Box::new(move || {
+                    if comes.load(Ordering::SeqCst) {
+                        std::fs::write(local_root.join("docs/sub/mine.txt"), b"the user's")
+                            .expect("user file");
+                    }
+                    Err(vapor_providers::ProviderError::transient("no answer"))
+                }),
+            })
+        });
+        let name = "docs/sub/deep/new.bin";
+        let new = fixture.local_root.join(name);
+        std::fs::create_dir_all(fixture.cloud_root.join("docs/sub/deep")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join(name), b"new").expect("remote");
+        fixture
+            .state_db
+            .enqueue_intent(&new, PendingIntentKind::Download, timestamp_ms(0))
+            .expect("enqueue the download");
+
+        // The start fails and the folder is there: a try that failed,
+        // with its wait, and not a folder that the user took away.
+        let failed = plan_at(&mut fixture, &new, timestamp_ms(4_000)).expect("it is tried again");
+        assert_eq!(failed.tries(), 1);
+        assert!(failed.available_at > timestamp_ms(4_000));
+        assert!(!fixture.local_root.join("docs").exists());
+        let mut folder = fixture.local_root.clone();
+        for name in ["docs", "sub", "deep"] {
+            folder.push(name);
+            assert!(
+                fixture
+                    .local_echoes
+                    .matches_delete(&path_key(&folder), fixture_now()),
+                "{name} went by the daemon"
+            );
+        }
+
+        // The user puts a file into one of the folders as the start
+        // fails: that folder stays with its file, and so does the one
+        // above it.
+        a_file_comes.store(true, Ordering::SeqCst);
+        plan_at(&mut fixture, &new, timestamp_ms(600_000)).expect("it is tried again");
+        assert!(!fixture.local_root.join("docs/sub/deep").exists());
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("docs/sub/mine.txt")).expect("user file"),
+            b"the user's"
+        );
+    }
+
+    /// A provider that does not start the first `fails` downloads, for a
+    /// cause that passes.
+    fn fixture_whose_first_downloads_do_not_start(fails: usize) -> Fixture {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        Fixture::with_provider(move |cloud_root| {
+            let begun = AtomicUsize::new(0);
+            Box::new(LeavingAtBeginProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                before_a_download: Box::new(move || {
+                    if begun.fetch_add(1, Ordering::SeqCst) < fails {
+                        return Err(vapor_providers::ProviderError::transient("no answer"));
+                    }
+                    Ok(())
+                }),
+            })
+        })
+    }
+
+    #[test]
+    fn downloads_into_one_new_folder_that_do_not_start_each_count_their_try() {
+        let mut fixture = fixture_whose_first_downloads_do_not_start(3);
+        std::fs::create_dir_all(fixture.cloud_root.join("docs/deep")).expect("cloud folder");
+        for name in ["docs/a.bin", "docs/deep/b.bin", "docs/c.bin"] {
+            std::fs::write(fixture.cloud_root.join(name), b"new").expect("remote");
+            fixture
+                .state_db
+                .enqueue_intent(
+                    &fixture.local_root.join(name),
+                    PendingIntentKind::Download,
+                    timestamp_ms(0),
+                )
+                .expect("enqueue the download");
+        }
+        let at = timestamp_ms(4_000);
+        while let Some(leased) = fixture.state_db.lease_next_ready(at).expect("lease") {
+            assert_eq!(
+                fixture.executor.try_start(&mut fixture.app, leased, at),
+                StartDecision::Started
+            );
+        }
+        fixture.run_to_quiescence_at(at, 8);
+
+        // One of them made the folder, and all of them found it there.
+        let queue = fixture.state_db.list_queue_intents(100).expect("queue");
+        assert_eq!(queue.len(), 3);
+        for download in queue {
+            assert_eq!(download.tries(), 1, "{}", download.path.display());
+            assert!(download.available_at > at, "{}", download.path.display());
+        }
+        assert!(!fixture.local_root.join("docs").exists());
+    }
+
+    #[test]
+    fn a_folder_that_a_download_made_stays_while_another_one_goes_into_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let (answer_first, first) = mpsc::channel::<Result<(), vapor_providers::ProviderError>>();
+        let (answer_second, second) = mpsc::channel();
+        let answers = std::sync::Mutex::new(vec![second, first]);
+        let begun = Arc::new(AtomicUsize::new(0));
+        let begins = begun.clone();
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(LeavingAtBeginProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                before_a_download: Box::new(move || {
+                    let answer = answers.lock().expect("lock").pop();
+                    begins.fetch_add(1, Ordering::SeqCst);
+                    answer.expect("two downloads").recv().expect("an answer")
+                }),
+            })
+        });
+        // They go before the fixture does, which waits for its workers:
+        // a test that fails lets the workers end.
+        let (answer_first, answer_second) = (answer_first, answer_second);
+        fixture.executor.enable_worker_threads(None);
+        std::fs::create_dir(fixture.cloud_root.join("docs")).expect("cloud folder");
+
+        // The first one makes the folder, and the second one finds it
+        // there. The provider has started neither of them yet.
+        for (count, name) in ["docs/a.bin", "docs/b.bin"].into_iter().enumerate() {
+            std::fs::write(fixture.cloud_root.join(name), b"new").expect("remote");
+            let path = fixture.local_root.join(name);
+            let intent = fixture.enqueue_and_lease(&path, PendingIntentKind::Download);
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, fixture_now()),
+                StartDecision::Started
+            );
+            fixture.run_on_worker_threads_until(|_| begun.load(Ordering::SeqCst) > count);
+        }
+
+        // The first one ends with no file, and leaves the folder to the
+        // second one.
+        answer_first
+            .send(Err(vapor_providers::ProviderError::transient("no answer")))
+            .expect("the first one waits");
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 1);
+        assert!(fixture.local_root.join("docs").is_dir());
+        answer_second.send(Ok(())).expect("the second one waits");
+        fixture.run_on_worker_threads();
+
+        let landed = fixture.local_root.join("docs/b.bin");
+        assert_eq!(std::fs::read(landed).expect("downloaded"), b"new");
+        let queue = fixture.state_db.list_queue_intents(100).expect("queue");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].tries(), 1);
+    }
+
+    #[test]
+    fn a_mirror_download_with_nothing_to_fetch_that_does_not_start_counts_its_try() {
+        let mut fixture = fixture_whose_first_downloads_do_not_start(1);
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        let gone = fixture.local_root.join("docs/gone.txt");
+        fixture
+            .state_db
+            .enqueue_intent(&gone, PendingIntentKind::Download, timestamp_ms(0))
+            .expect("enqueue");
+
+        let failed = plan_at(&mut fixture, &gone, timestamp_ms(4_000)).expect("it is tried again");
+        assert_eq!(failed.tries(), 1);
+        assert!(failed.available_at > timestamp_ms(4_000));
+        assert!(!fixture.local_root.join("docs").exists());
+    }
+
+    #[test]
+    fn a_download_whose_object_left_the_cloud_makes_no_folder_for_it() {
+        let mut fixture = Fixture::new();
+        let new = download_into_a_folder_that_left(&mut fixture);
+        // No other file is left under the folder, so nothing holds the
+        // download, and the object has another name in the cloud now.
+        fixture
+            .state_db
+            .remove_sync_index(&fixture.local_root.join("docs/a.txt"))
+            .expect("the move took the row");
+        std::fs::rename(
+            fixture.cloud_root.join("docs"),
+            fixture.cloud_root.join("papers"),
+        )
+        .expect("the move of the folder");
+
+        assert!(plan_at(&mut fixture, &new, timestamp_ms(4_000)).is_none());
+        assert!(!fixture.local_root.join("docs").exists());
+    }
+
+    #[test]
+    fn the_move_of_a_folder_removes_only_the_staged_files_that_it_took_along() {
+        let mut fixture = Fixture::new();
+        let root = vapor_shared::paths::canonicalize(&fixture.local_root).expect("canonical");
+        let papers = root.join("papers");
+        std::fs::create_dir_all(papers.join("deep")).expect("the moved folder");
+        std::fs::create_dir_all(root.join("other")).expect("another folder");
+        let mut download = |path: &str| {
+            fixture
+                .state_db
+                .enqueue_intent(
+                    &root.join(path),
+                    PendingIntentKind::Download,
+                    timestamp_ms(0),
+                )
+                .expect("enqueue")
+                .id
+        };
+        let staged =
+            |folder: &Path, id: i64| staged_file_of(&folder.join("x"), "testdev", "default", id);
+        // The queue holds a download of each of these, and each has its
+        // staged file under the new name of the folder, where the third
+        // has a folder with that name. The last is in another folder.
+        let deep = staged(&papers.join("deep"), download("docs/deep/new.bin"));
+        let top = staged(&papers, download("docs/new.bin"));
+        let a_folder = staged(&papers, download("docs/third.bin"));
+        let beside = staged(&root.join("other"), download("other/new.bin"));
+        for path in [&deep, &top, &beside] {
+            std::fs::write(path, b"payload").expect("staged");
+        }
+        std::fs::create_dir(&a_folder).expect("a folder with that name");
+        // A file of the user whose name starts as a staged file's does,
+        // and the staged file of a download that left the queue.
+        let mine = papers.join(format!(
+            "{}-mine",
+            top.file_name().expect("name").to_string_lossy()
+        ));
+        let left = staged(&papers, 999);
+        for path in [&mine, &left] {
+            std::fs::write(path, b"stays").expect("file");
+        }
+
+        let respelling = Respelling {
+            old: root.join("docs"),
+            new: papers,
+            owed_from: Some(root.join("docs")),
+        };
+        remove_staged_files_moved_along(
+            &root,
+            "testdev",
+            "default",
+            &fixture.state_db,
+            &respelling,
+        )
+        .expect("remove");
+
+        assert!(!deep.exists() && !top.exists());
+        for path in [&a_folder, &beside, &mine, &left] {
+            assert!(path.exists(), "{}", path.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_behind_a_link_stays_where_the_link_leads() {
+        let mut fixture = Fixture::new();
+        let root = vapor_shared::paths::canonicalize(&fixture.local_root).expect("canonical");
+        let elsewhere = root.with_file_name("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let id = fixture
+            .state_db
+            .enqueue_intent(
+                &root.join("docs/new.bin"),
+                PendingIntentKind::Download,
+                timestamp_ms(0),
+            )
+            .expect("enqueue")
+            .id;
+        let staged = staged_file_of(&elsewhere.join("new.bin"), "testdev", "default", id);
+        std::fs::write(&staged, b"not ours").expect("a file elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, root.join("papers")).expect("link");
+        let respelling = Respelling {
+            old: root.join("docs"),
+            new: root.join("papers"),
+            owed_from: Some(root.join("docs")),
+        };
+
+        remove_staged_files_moved_along(
+            &root,
+            "testdev",
+            "default",
+            &fixture.state_db,
+            &respelling,
+        )
+        .expect("remove");
+
+        assert!(staged.exists());
     }
 
     /// A synced `old.txt` that the cloud removed, with its removal on
@@ -11857,7 +12727,7 @@ mod tests {
             let (old, new) = cloud_removal_with_a_download_in_the_queue(&mut fixture);
             fixture.cloud_sizes.note(&new, said);
 
-            let left = plan_deletion_at(&mut fixture, &old, timestamp_ms(past_the_quiet));
+            let left = plan_at(&mut fixture, &old, timestamp_ms(past_the_quiet));
 
             assert_eq!(left.is_some(), waits, "size {said:?}");
             assert_eq!(old.exists(), waits, "size {said:?}");
@@ -11881,7 +12751,7 @@ mod tests {
         fixture.syncing_since = timestamp_ms(started);
         let longest = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000;
 
-        let waiting = plan_deletion_at(&mut fixture, &old, timestamp_ms(started + longest - 1_000))
+        let waiting = plan_at(&mut fixture, &old, timestamp_ms(started + longest - 1_000))
             .expect("the removal waits");
         assert_eq!(
             waiting.last_error.as_deref(),
@@ -11889,9 +12759,7 @@ mod tests {
         );
         assert!(old.exists());
 
-        assert!(
-            plan_deletion_at(&mut fixture, &old, timestamp_ms(started + longest + 3_000)).is_none()
-        );
+        assert!(plan_at(&mut fixture, &old, timestamp_ms(started + longest + 3_000)).is_none());
         assert!(!old.exists(), "the removal went at the longest wait");
     }
 
@@ -11946,7 +12814,7 @@ mod tests {
             // cloud: the removal waits, as no try and no failure, and
             // says what it waits for.
             for at in [past_the_quiet, 20_000, longest - 1_000] {
-                let waiting = plan_deletion_at(&mut fixture, &old, timestamp_ms(at))
+                let waiting = plan_at(&mut fixture, &old, timestamp_ms(at))
                     .expect("the removal waits for the walk");
                 assert_eq!(
                     waiting.last_error.as_deref(),
@@ -11961,7 +12829,7 @@ mod tests {
             // The walk still runs, and the longest wait is over: the
             // removal goes.
             assert!(
-                plan_deletion_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none(),
+                plan_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none(),
                 "{sync_mode:?}, {id:?}"
             );
             assert!(!old.exists(), "{sync_mode:?}, {id:?}");
@@ -11979,7 +12847,7 @@ mod tests {
         fixture.walk_running = true;
         let old = cloud_removal_of_a_synced_file(&mut fixture, crate::state_db::Approval::None);
 
-        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(past_the_quiet)).is_none());
+        assert!(plan_at(&mut fixture, &old, timestamp_ms(past_the_quiet)).is_none());
         assert!(!old.exists());
     }
 
@@ -11995,7 +12863,7 @@ mod tests {
             let old = cloud_removal_of_a_synced_file(&mut fixture, approval);
 
             assert!(
-                plan_deletion_at(&mut fixture, &old, timestamp_ms(past_the_quiet)).is_none(),
+                plan_at(&mut fixture, &old, timestamp_ms(past_the_quiet)).is_none(),
                 "{approval:?}"
             );
             assert!(!old.exists(), "{approval:?}");
@@ -12057,7 +12925,7 @@ mod tests {
         // the exact name: it has nothing at the old path. The walk of
         // the folder decides, and this deletion removes nothing and
         // brings nothing down.
-        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(4_000)).is_none());
+        assert!(plan_at(&mut fixture, &old, timestamp_ms(4_000)).is_none());
         assert_eq!(
             std::fs::read(fixture.cloud_root.join("Docs/c.txt")).expect("the cloud file stays"),
             b"removed here"
@@ -15936,14 +16804,20 @@ mod tests {
         assert!(!fixture.cloud_root.join("ephemeral.txt").exists());
     }
 
-    /// Wraps the filesystem provider and removes the upload source the
+    /// Wraps the filesystem provider and changes the local side the
     /// moment the transfer opens it: the exact window between planning
-    /// and the transfer that a save-then-rename hits.
-    struct VanishingSourceProvider {
+    /// and the transfer that a save-then-rename hits. The source of an
+    /// upload goes; what happens before a download is the test's, and
+    /// can be a failure of its start.
+    struct LeavingAtBeginProvider {
         inner: FilesystemProvider,
+        before_a_download: BeforeADownload,
     }
 
-    impl vapor_providers::Provider for VanishingSourceProvider {
+    type BeforeADownload =
+        Box<dyn Fn() -> Result<(), vapor_providers::ProviderError> + Send + Sync>;
+
+    impl vapor_providers::Provider for LeavingAtBeginProvider {
         fn name(&self) -> &'static str {
             self.inner.name()
         }
@@ -15991,6 +16865,7 @@ mod tests {
             request: vapor_providers::DownloadRequest,
         ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
         {
+            (self.before_a_download)()?;
             self.inner.begin_download(request)
         }
         fn delete(
@@ -16017,8 +16892,9 @@ mod tests {
         // race the watcher has already reported (the rename produced
         // its own intents), never a terminal failure.
         let mut fixture = Fixture::with_provider(|cloud_root| {
-            Box::new(VanishingSourceProvider {
+            Box::new(LeavingAtBeginProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                before_a_download: Box::new(|| Ok(())),
             })
         });
         let local_file = fixture.local_root.join("moving.txt");
@@ -16052,13 +16928,7 @@ mod tests {
         let local_target = fixture.local_root.join("inner.txt");
 
         let intent = fixture.enqueue_and_lease(&local_target, PendingIntentKind::Download);
-        std::fs::create_dir(fixture.local_root.join(format!(
-            "{}dl-{}-op{}",
-            constants::provider::TEMP_FILE_PREFIX,
-            sanitize_for_file_name(fixture.device_id),
-            intent.id
-        )))
-        .expect("a folder at the staging name");
+        std::fs::create_dir(staging_of(&fixture, &intent)).expect("a folder at the staging name");
         assert_eq!(
             fixture
                 .executor
@@ -17492,12 +18362,12 @@ mod tests {
 
     /// The staging file that the plan of `download` names.
     fn staging_of(fixture: &Fixture, download: &DurableIntentRecord) -> PathBuf {
-        download.path.with_file_name(format!(
-            "{}dl-{}-op{}",
-            constants::provider::TEMP_FILE_PREFIX,
-            sanitize_for_file_name(fixture.device_id),
-            download.id
-        ))
+        staged_file_of(
+            &download.path,
+            fixture.device_id,
+            fixture.profile_id,
+            download.id,
+        )
     }
 
     /// A folder `Inbox` with one synced file on both sides, and a new
@@ -17912,6 +18782,7 @@ mod tests {
             hashed_local_state: None,
             remote_op_id: None,
             remote_size: None,
+            nothing_to_fetch: false,
             seen_object: None,
             reverts_the_cloud: false,
             a_guard_failed: false,
@@ -17935,6 +18806,7 @@ mod tests {
             local_changes_pending: false,
             walk_running: false,
             spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
+            downloads_waiting_for_a_folder: &mut std::collections::HashMap::new(),
             cloud_removals_settle_in: None,
             cloud_removals_taken: &std::collections::HashMap::new(),
             cloud_sizes: &crate::remote_sync::CloudSizes::default(),
@@ -20910,6 +21782,68 @@ mod tests {
             row.matches_remote(8, time_of_the_object(&fixture, "doc.txt")),
             "the quick check of the cloud can pass from now on"
         );
+    }
+
+    /// A synced `doc.txt` that a program wrote again with the bytes
+    /// that it had. The upload of that save waits for a slot when
+    /// `leave` takes the file from its path, and then it ends.
+    fn fixture_after_an_upload_whose_file_left(leave: impl FnOnce(&Path)) -> (Fixture, PathBuf) {
+        let mut fixture = Fixture::new();
+        let local = fixture.local_root.join("doc.txt");
+        std::fs::write(&local, b"as synced").expect("local");
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+        std::fs::write(&local, b"as synced").expect("the same bytes");
+        let mut slots = Vec::new();
+        for class in [WorkClass::Upload, WorkClass::SmallUpload] {
+            while let Ok(permit) = fixture.app.try_acquire_work(class) {
+                slots.push(permit);
+            }
+        }
+        let upload = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        for _ in 0..8 {
+            fixture.tick_at(timestamp_ms(0), |_| {});
+        }
+        assert_eq!(fixture.executor.snapshot().waiting_for_upload, 1);
+        leave(&local);
+        for permit in slots {
+            fixture.app.release_work(permit);
+        }
+        assert_eq!(fixture.run_to_quiescence(8).completed, 1);
+        (fixture, local)
+    }
+
+    #[test]
+    fn a_file_removed_before_its_upload_of_the_same_bytes_ends_is_deleted_in_the_cloud() {
+        let (mut fixture, local) = fixture_after_an_upload_whose_file_left(|local| {
+            std::fs::remove_file(local).expect("the user removes the file");
+        });
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Delete);
+
+        assert!(!fixture.cloud_root.join("doc.txt").exists());
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+    }
+
+    #[test]
+    fn the_row_of_an_upload_that_ends_after_its_file_got_another_name_still_tells_the_file() {
+        let (fixture, local) = fixture_after_an_upload_whose_file_left(|local| {
+            std::fs::rename(local, local.with_file_name("new.txt")).expect("rename");
+        });
+
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        let renamed = std::fs::metadata(fixture.local_root.join("new.txt")).expect("local");
+        assert!(row.matches_local(renamed.len(), renamed.modified().ok()));
+        assert!(row.matches_remote(renamed.len(), time_of_the_object(&fixture, "doc.txt")));
     }
 
     /// What a [`HoldingProvider`] shares with its test.

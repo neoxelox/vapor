@@ -5389,11 +5389,6 @@ impl Provider for GoogleDriveProvider {
             .as_deref()
             .and_then(|size| size.parse().ok())
             .unwrap_or(0);
-        if let Some(parent) = request.destination.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                ProviderError::download_write("make the folder of", &request.destination, &error)
-            })?;
-        }
         let destination = std::fs::File::create(&request.destination).map_err(|error| {
             ProviderError::download_write("create", &request.destination, &error)
         })?;

@@ -1335,6 +1335,10 @@ pub struct DaemonRuntime {
     /// work under them, as the changes feed and the walks reported. The
     /// planner holds other work under them until the rename.
     spelling_waits: crate::spelling_waits::SpellingWaits,
+    /// When this run first held each download whose folder is not on
+    /// this device while the index holds files under it, by the id of
+    /// its intent.
+    downloads_waiting_for_a_folder: std::collections::HashMap<i64, SystemTime>,
     /// The folders that moved in the cloud whose walk starts with the
     /// holder pass. In memory only: after a restart, the walk of such a
     /// folder goes without it, and the scan at start compares the folder
@@ -1911,6 +1915,7 @@ impl DaemonRuntime {
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
+                downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
@@ -2298,6 +2303,7 @@ impl DaemonRuntime {
                 local_changes_pending,
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
+                downloads_waiting_for_a_folder: &mut self.downloads_waiting_for_a_folder,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
                 cloud_sizes: self.remote_poller.cloud_sizes(),
@@ -3293,6 +3299,7 @@ impl DaemonRuntime {
             sign_in_hold: false,
             reconcile_walker: None,
             spelling_waits: Default::default(),
+            downloads_waiting_for_a_folder: Default::default(),
             walks_with_holder_pass: std::collections::BTreeSet::new(),
             walk_once_more: None,
             whole_scope_rescan_wanted: false,

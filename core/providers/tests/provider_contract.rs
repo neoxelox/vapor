@@ -319,6 +319,55 @@ fn contract_upload_stat_download_delete_round_trip() {
 }
 
 #[test]
+fn contract_a_download_makes_no_folder_on_this_device() {
+    // The folder of a download can have another name on this device by
+    // now. A provider that made it again would leave two folders. Only
+    // the engine knows the index, so only the engine makes a folder.
+    for under_test in providers_under_test() {
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        upload(
+            provider,
+            scratch.path(),
+            "docs/contract.txt",
+            b"contract payload",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+
+        let folder = scratch.path().join("docs");
+        let download = || {
+            provider
+                .begin_download(DownloadRequest {
+                    remote_path: RemotePath::new("docs/contract.txt").expect("path"),
+                    destination: folder.join("deep").join("payload.tmp"),
+                })
+                .and_then(drive)
+        };
+        let error = match download() {
+            Ok(_) => panic!("{name}: a download with no folder must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind,
+            ProviderErrorKind::Transient,
+            "{name}: a write that failed on this device, and no answer of the cloud: {error}"
+        );
+        assert!(!folder.exists(), "{name}: the provider made the folder");
+
+        // With the folder there, the same request goes through.
+        std::fs::create_dir_all(folder.join("deep")).expect("the folder");
+        download().unwrap_or_else(|error| panic!("{name}: download failed: {error}"));
+        assert_eq!(
+            std::fs::read(folder.join("deep").join("payload.tmp")).expect("payload"),
+            b"contract payload",
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn contract_delete_removes_only_the_object_that_was_seen() {
     // The engine reads an object, decides, and deletes later. A
     // provider compares what it removes with what the engine read, so

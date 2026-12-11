@@ -724,6 +724,52 @@ impl DurableStateDb {
         Ok(count as usize)
     }
 
+    /// The downloads in the queue whose path lies strictly under
+    /// `directory`, those in work included.
+    pub fn queued_downloads_under(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<DurableIntentRecord>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {INTENT_COLUMNS} FROM queue_intents
+             WHERE path_text >= ?1 AND path_text < ?2 AND kind = ?3
+             ORDER BY id"
+        ))?;
+        let rows = statement.query_map(
+            params![lower, upper, intent_kind_label(PendingIntentKind::Download)],
+            intent_from_row,
+        )?;
+        rows.map(|row| raw_intent_to_record(row?)).collect()
+    }
+
+    /// The paths of the downloads strictly under `directory` that wait
+    /// because their folder is not on this device: one for each row, so
+    /// a path with two rows is here two times. One in work has ended
+    /// its wait.
+    pub fn downloads_waiting_for_their_folder_under(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM queue_intents
+             WHERE path_text >= ?1 AND path_text < ?2 AND kind = ?3 AND state = ?4
+               AND last_error = ?5",
+        )?;
+        let rows = statement.query_map(
+            params![
+                lower,
+                upper,
+                intent_kind_label(PendingIntentKind::Download),
+                STATE_PENDING,
+                sanitize_persisted_error(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON),
+            ],
+            |row| row.get(0).map(path_from_text),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn failed_depth(&self) -> Result<usize, StateDbError> {
         let count =
             self.connection
@@ -895,6 +941,12 @@ impl DurableStateDb {
     /// that they wait for from their planning. The wait counts from the
     /// later of the queue time and `syncing_since`, when this run
     /// started to sync, as its planning counts it.
+    ///
+    /// A download that waits for its folder takes such a place too: the
+    /// deletion and the uploads that pair the rename of that folder end
+    /// its wait, and they go first. One that is due for as long as its
+    /// longest wait takes a normal place, so other work does not keep
+    /// it back without end.
     pub fn lease_ready_batch(
         &mut self,
         now: SystemTime,
@@ -911,15 +963,16 @@ impl DurableStateDb {
                 .unwrap_or(i64::MAX);
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         // One walk of the due rows in lease order. It ends when the rows
-        // that do not wait fill the batch; a waiting deletion that it
-        // passes is kept for a place that they leave.
+        // that do not wait fill the batch; a waiting row that it passes
+        // is kept for a place that they leave.
         let mut ids = Vec::with_capacity(limit);
         let mut waiting = Vec::new();
         {
             let mut statement = transaction.prepare_cached(
                 "SELECT id,
-                        kind IN (?3, ?4) AND (last_error IS ?5 OR last_error IS ?8)
-                        AND MAX(enqueued_at_ms, ?6) > ?7
+                        (kind IN (?3, ?4) AND (last_error IS ?5 OR last_error IS ?8)
+                         AND MAX(enqueued_at_ms, ?6) > ?7)
+                        OR (last_error IS ?9 AND available_at_ms > ?7)
                  FROM queue_intents
                  WHERE state = ?1 AND available_at_ms <= ?2
                  ORDER BY priority_rank ASC, available_at_ms ASC, id ASC",
@@ -933,6 +986,7 @@ impl DurableStateDb {
                 system_time_to_millis(syncing_since)?,
                 now_ms.saturating_sub(wait_ms),
                 sanitize_persisted_error(constants::engine::RENAME_HALF_SCAN_WAIT_REASON),
+                sanitize_persisted_error(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON),
             ])?;
             while ids.len() < limit
                 && let Some(row) = rows.next()?
@@ -2829,13 +2883,34 @@ impl DurableStateDb {
         &self,
         directory: &Path,
     ) -> Result<bool, StateDbError> {
+        self.has_unhidden_rows_under(directory, None)
+    }
+
+    /// [`Self::sync_index_has_unhidden_rows_under`] for a file other
+    /// than `path`.
+    pub fn sync_index_has_unhidden_rows_beside(
+        &self,
+        directory: &Path,
+        path: &Path,
+    ) -> Result<bool, StateDbError> {
+        self.has_unhidden_rows_under(directory, Some(path))
+    }
+
+    fn has_unhidden_rows_under(
+        &self,
+        directory: &Path,
+        except: Option<&Path>,
+    ) -> Result<bool, StateDbError> {
         let (lower, upper) = rows_under_bounds(directory)?;
         Ok(self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT 1 FROM sync_index
-                 WHERE path_text >= ? AND path_text < ? AND hidden_since_ms IS NULL LIMIT 1",
-                params![lower, upper],
+                 WHERE path_text >= ?1 AND path_text < ?2 AND path_text IS NOT ?3
+                   AND hidden_since_ms IS NULL LIMIT 1",
+            )?
+            .query_row(
+                params![lower, upper, except.map(path_to_text).transpose()?],
                 |_| Ok(()),
             )
             .optional()?
@@ -3575,21 +3650,24 @@ const ROOM_WAIT_PREFIXES: [&str; 3] = [
 ];
 
 /// The stored reasons of the waits that end by themselves: those of a
-/// deletion, and the wait of work for the capitals of its folder.
-const SELF_ENDING_WAIT_REASONS: [&str; 4] = [
+/// deletion, the wait of work for the capitals of its folder, and the
+/// wait of a download for the move of its folder.
+const SELF_ENDING_WAIT_REASONS: [&str; 5] = [
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
     constants::engine::RENAME_HALF_WAIT_REASON,
     constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
     constants::engine::SPELLING_WAIT_REASON,
+    constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
 ];
 
 /// Whether a stored error marks a wait that is no failure of the file:
 /// room in the cloud or on this device, a file that has to stay the
 /// same, a cloud that is still removing, a transfer or a walk that can
 /// find the new name of the file, a folder that has to take the
-/// capitals of the cloud. Such a row is never blocked, and a requeue
-/// that is no try keeps the mark, which the status, the blocked count,
-/// and the end of the wait read.
+/// capitals of the cloud, a folder that can have another name here.
+/// Such a row is never blocked, and a requeue that is no try keeps the
+/// mark, which the status, the blocked count, and the end of the wait
+/// read.
 pub(crate) fn is_wait_mark(last_error: &str) -> bool {
     SELF_ENDING_WAIT_REASONS.contains(&last_error)
         || ROOM_WAIT_PREFIXES
@@ -5627,6 +5705,76 @@ mod tests {
     }
 
     #[test]
+    fn downloads_that_wait_for_their_folder_leave_the_places_to_the_work_that_ends_their_wait() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        // Many downloads into `docs` wait, and are due again. Then a
+        // scan finds the rename of `docs`: a deletion under the old
+        // name, and an upload under the new one.
+        for index in 0..20 {
+            let id = database
+                .enqueue_intent(
+                    &root.join(format!("docs/new-{index:02}.bin")),
+                    PendingIntentKind::Download,
+                    timestamp_ms(1_000),
+                )
+                .expect("enqueue")
+                .id;
+            database
+                .lease_ready_batch(timestamp_ms(1_000), 1, timestamp_ms(0))
+                .expect("lease");
+            assert!(
+                database
+                    .requeue_leased(
+                        id,
+                        timestamp_ms(10_000),
+                        Some(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON),
+                    )
+                    .expect("hold")
+            );
+        }
+        for (path, kind) in [
+            ("docs/a.txt", PendingIntentKind::Delete),
+            ("papers/a.txt", PendingIntentKind::Upload),
+        ] {
+            database
+                .enqueue_intents_coalesced(
+                    &[(root.join(path), kind, timestamp_ms(20_000))],
+                    crate::safeguards::IntentSource::ReconcileBacklog,
+                )
+                .expect("enqueue");
+        }
+        let longest = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000;
+        let lease = |database: &mut DurableStateDb, now_ms: u64, limit: usize| {
+            let leased = database
+                .lease_ready_batch(timestamp_ms(now_ms), limit, timestamp_ms(0))
+                .expect("lease");
+            for intent in &leased {
+                database
+                    .requeue_leased(intent.id, intent.available_at, intent.last_error.as_deref())
+                    .expect("hand back");
+            }
+            leased
+                .iter()
+                .map(|intent| intent.path.strip_prefix(&root).expect("name").to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            lease(&mut database, 20_000, 3),
+            ["docs/a.txt", "papers/a.txt", "docs/new-00.bin"].map(PathBuf::from)
+        );
+        // With other work due all the time, a download that is due for
+        // as long as the longest wait gets its place in lease order.
+        assert_eq!(
+            lease(&mut database, 10_000 + longest, 1),
+            [PathBuf::from("docs/new-00.bin")]
+        );
+    }
+
+    #[test]
     fn a_deletion_that_waits_for_a_transfer_of_its_size_or_a_walk_takes_the_places_that_other_rows_leave()
      {
         for local_reason in [
@@ -6608,12 +6756,13 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_waits_for_the_cloud_a_transfer_a_walk_or_new_capitals_is_not_blocked() {
+    fn a_row_whose_wait_ends_by_itself_is_not_blocked() {
         for reason in [
             constants::engine::CLOUD_REMOVAL_WAIT_REASON,
             constants::engine::RENAME_HALF_WAIT_REASON,
             constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
             constants::engine::SPELLING_WAIT_REASON,
+            constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
         ] {
             let temp_dir = TempDir::new().expect("temp dir");
             let mut database =
