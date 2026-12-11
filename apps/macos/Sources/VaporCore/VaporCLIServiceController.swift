@@ -18,8 +18,9 @@ public struct VaporCLIResult: Equatable, Sendable {
 public protocol VaporCLIRunning {
   func run(arguments: [String]) throws -> VaporCLIResult
   /// The same, for a command that needs a longer bound than a lifecycle
-  /// round trip: a change of the trash, and the browser sign-in, which
-  /// waits on a person who can end it.
+  /// round trip: a change of the trash or an answer, which can copy a
+  /// large file, and the browser sign-in, which waits on a person who can
+  /// end it.
   func run(
     arguments: [String], timeoutSeconds: Int, cancellation: VaporCLICancellation
   ) throws -> VaporCLIResult
@@ -294,8 +295,12 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       OpenQuestion(
         profileId: $0.profileId, number: $0.id, kind: $0.kind, scope: $0.scope, path: $0.path,
         text: $0.question,
-        options: $0.options.map { OpenQuestion.Option(key: $0.key, label: $0.label) },
-        evidence: $0.evidence, createdAtMs: $0.createdAtMs)
+        options: $0.options.map {
+          OpenQuestion.Option(
+            key: $0.key, label: $0.label,
+            loss: $0.loss.flatMap(AnswerLoss.init(rawValue:)) ?? .permanent)
+        },
+        evidence: $0.evidence, mark: $0.mark, createdAtMs: $0.createdAtMs)
     }
     return OpenQuestionList(questions: questions, skippedProfiles: response.skippedProfiles)
   }
@@ -310,6 +315,22 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
         timestampMs: $0.timestampMs)
     }
     return TimelineEventList(oldestFirst: events, isTruncated: response.truncated ?? false)
+  }
+
+  public func answer(_ question: OpenQuestion, with option: String) throws {
+    // One argument for the option: the one of a conflict is a file name,
+    // which can start with a hyphen.
+    let arguments = [
+      "decisions", "resolve", String(question.number), "--choose=\(option)",
+      "--mark=\(question.mark)", "--profile", question.profileId, "--json",
+    ]
+    let result = try runner.run(
+      arguments: arguments, timeoutSeconds: VaporConstants.Decision.answerTimeoutSeconds,
+      cancellation: VaporCLICancellation())
+    if let refusal = refusal(in: result) {
+      throw AnswerRefused(code: refusal.code, message: refusal.message)
+    }
+    _ = try output(of: result, arguments: arguments)
   }
 
   public func trashListing() throws -> TrashListing {
@@ -356,24 +377,20 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return response.removed
   }
 
-  /// A refusal exits non-zero with its reason on stdout. A command that
-  /// failed before it had an answer has it on stderr.
+  /// The pane has words of its own for some refusals, and
+  /// `output(of:arguments:)` throws each other one.
   private func changeTrash<Response: Decodable>(_ arguments: [String]) throws -> Response {
     logRun(arguments)
     let result = try runner.run(
       arguments: arguments, timeoutSeconds: VaporConstants.Trash.commandTimeoutSeconds,
       cancellation: VaporCLICancellation())
-    if result.exitCode != 0,
-      let refusal = try? JSONDecoder().decode(
-        TrashRefusal.self, from: Data(result.standardOutput.utf8))
-    {
+    if let refusal = refusal(in: result) {
       if refusal.code == VaporConstants.Trash.refusedChanged {
         throw TrashChanged()
       }
-      if let cause = refusal.code.flatMap(RestoreRefusal.init(code:)) {
+      if let cause = RestoreRefusal(code: refusal.code) {
         throw cause
       }
-      throw VaporCLIServiceError.refused(arguments: arguments, reason: refusal.message)
     }
     return try decode(data: output(of: result, arguments: arguments), arguments: arguments)
   }
@@ -439,11 +456,18 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let note: String?
   }
 
+  /// Mirrors `core/cli/src/commands/refusal.rs::Refusal`.
+  private struct RefusalResponse: Decodable {
+    let code: String
+    let message: String
+  }
+
   /// Mirrors `core/cli/src/commands/decisions.rs::DecisionListReport`.
   private struct DecisionsResponse: Decodable {
     struct Option: Decodable {
       let key: String
       let label: String
+      let loss: String?
     }
 
     struct Decision: Decodable {
@@ -455,6 +479,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let question: String
       let options: [Option]
       let evidence: JSONValue
+      let mark: String
       let createdAtMs: UInt64
     }
 
@@ -505,11 +530,6 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let places: [Place]
     let unread: [Unread]
     let problems: [String]
-  }
-
-  private struct TrashRefusal: Decodable {
-    let code: String?
-    let message: String
   }
 
   /// Mirrors `core/cli/src/commands/trash.rs::RestoreReport`.
@@ -712,6 +732,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     // Not logged here: the error holds all of it, and each caller logs
     // it with what it means there.
     guard result.exitCode == 0 else {
+      if let refusal = refusal(in: result) {
+        throw VaporCLIServiceError.refused(arguments: arguments, reason: refusal.message)
+      }
       throw VaporCLIServiceError.commandFailed(
         arguments: arguments,
         exitCode: result.exitCode,
@@ -719,5 +742,15 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       )
     }
     return Data(result.standardOutput.utf8)
+  }
+
+  /// What a command says when it refuses. With `--json` that is an answer
+  /// on its standard output, and its standard error is empty.
+  private func refusal(in result: VaporCLIResult) -> RefusalResponse? {
+    guard result.exitCode != 0 else {
+      return nil
+    }
+    return try? JSONDecoder().decode(
+      RefusalResponse.self, from: Data(result.standardOutput.utf8))
   }
 }

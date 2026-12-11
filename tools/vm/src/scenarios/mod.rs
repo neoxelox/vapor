@@ -6,6 +6,7 @@ use crate::scenario::Scenario;
 
 pub mod activity;
 pub mod app;
+pub mod decisions;
 pub mod finder;
 pub mod install;
 pub mod keychain;
@@ -23,6 +24,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(states::scenarios());
     list.extend(menu::scenarios());
     list.extend(window::scenarios());
+    list.extend(decisions::scenarios());
     list.extend(trash::scenarios());
     list.extend(finder::scenarios());
     list.extend(keychain::scenarios());

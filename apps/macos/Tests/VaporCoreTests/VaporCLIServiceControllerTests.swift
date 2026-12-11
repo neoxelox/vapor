@@ -330,11 +330,11 @@ func openQuestionsDecodesTheListOfTheCLI() throws {
           {"profileId": "default", "id": 7, "kind": "root-missing", "scope": "profile",
            "path": null, "question": "The local folder is gone. Create it again?",
            "options": [{"key": "recreate", "label": "Create it again"}],
-           "evidence": {"side": "local"}, "createdAtMs": 1700000000000,
+           "evidence": {"side": "local"}, "mark": "9f2c41d07ab35e18", "createdAtMs": 1700000000000,
            "resolvedAtMs": null, "choice": null, "appliedAtMs": null},
           {"profileId": "work", "id": 7, "kind": "conflict", "scope": "path",
            "path": "/w/a.md", "question": "Which one stays?", "options": [],
-           "evidence": null, "createdAtMs": 1700000000001,
+           "evidence": null, "mark": "03b7e5c2946d1fa8", "createdAtMs": 1700000000001,
            "resolvedAtMs": null, "choice": null, "appliedAtMs": null}
         ],
         "skippedProfiles": ["docs"]
@@ -351,10 +351,11 @@ func openQuestionsDecodesTheListOfTheCLI() throws {
         profileId: "default", number: 7, kind: "root-missing", scope: "profile",
         text: "The local folder is gone. Create it again?",
         options: [OpenQuestion.Option(key: "recreate", label: "Create it again")],
-        evidence: .object(["side": .string("local")]), createdAtMs: 1_700_000_000_000),
+        evidence: .object(["side": .string("local")]), mark: "9f2c41d07ab35e18",
+        createdAtMs: 1_700_000_000_000),
       OpenQuestion(
         profileId: "work", number: 7, kind: "conflict", scope: "path", path: "/w/a.md",
-        text: "Which one stays?", createdAtMs: 1_700_000_000_001),
+        text: "Which one stays?", mark: "03b7e5c2946d1fa8", createdAtMs: 1_700_000_000_001),
     ])
   #expect(list.questions(of: "work") == [questions[1]])
   #expect(list.questions(of: "home") == [])
@@ -398,6 +399,99 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
 
   runner.standardOutput = #"{"schemaVersion": 5}"#
   #expect(try controller.timeline() == TimelineEventList())
+}
+
+@Test
+func anOptionThatDoesNotSayWhatItLosesLosesItForGood() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "decisions": [
+          {"profileId": "default", "id": 1, "kind": "conflict", "scope": "path",
+           "path": "/w/a.md", "question": "Which one stays?",
+           "options": [
+             {"key": "a", "label": "A", "loss": "none"},
+             {"key": "b", "label": "B", "loss": "trash"},
+             {"key": "c", "label": "C", "loss": "permanent"},
+             {"key": "d", "label": "D", "loss": "something-later"},
+             {"key": "e", "label": "E", "loss": null},
+             {"key": "f", "label": "F"}
+           ],
+           "evidence": null, "mark": "03b7e5c2946d1fa8", "createdAtMs": 1700000000001,
+           "resolvedAtMs": null, "choice": null, "appliedAtMs": null}
+        ],
+        "skippedProfiles": []
+      }
+      """)
+
+  let options = try VaporCLIServiceController(runner: runner).openQuestions().questions[0].options
+
+  #expect(
+    options.map(\.loss) == [.nothing, .trash, .permanent, .permanent, .permanent, .permanent])
+}
+
+@Test
+func anAnswerNamesItsQuestionItsProfileTheOptionAndWhatTheUserRead() throws {
+  let runner = ScriptedCLIRunner(standardOutput: "{}")
+  let controller = VaporCLIServiceController(runner: runner)
+  let question = OpenQuestion(
+    profileId: "work", number: 7, kind: "conflict", scope: "path", text: "Which?",
+    mark: "03b7e5c2946d1fa8")
+
+  // The option of a conflict is the name of a file, whatever it starts
+  // with.
+  try controller.answer(question, with: "-draft (from studio).md")
+  #expect(
+    runner.invocations == [
+      [
+        "decisions", "resolve", "7", "--choose=-draft (from studio).md", "--mark=03b7e5c2946d1fa8",
+        "--profile", "work", "--json",
+      ]
+    ])
+  #expect(runner.timeouts == [VaporConstants.Decision.answerTimeoutSeconds])
+
+  runner.exitCode = 1
+  runner.standardOutput = #"{"code": "versions-changed", "message": "the versions changed"}"#
+  #expect(
+    throws: AnswerRefused(
+      code: VaporConstants.Decision.refusalVersionsChanged, message: "the versions changed")
+  ) {
+    try controller.answer(question, with: "keep-all")
+  }
+
+  // A command that ends before it knows the question says why on its
+  // standard error.
+  runner.standardOutput = ""
+  runner.standardError = "vapor: no home folder\n"
+  #expect(
+    throws: VaporCLIServiceError.commandFailed(
+      arguments: runner.invocations[0].map { $0.hasPrefix("--choose") ? "--choose=keep-all" : $0 },
+      exitCode: 1, standardError: "vapor: no home folder\n")
+  ) {
+    try controller.answer(question, with: "keep-all")
+  }
+}
+
+@Test
+func aReadThatIsRefusedSaysWhyAndIsNeverEmpty() throws {
+  let reason = "vapor.json cannot be read: it is cut off"
+  let runner = ScriptedCLIRunner(
+    standardOutput: #"{"code": "configuration-unreadable", "message": "\#(reason)"}"#)
+  runner.exitCode = 1
+
+  let controller = VaporCLIServiceController(runner: runner)
+  #expect(
+    throws: VaporCLIServiceError.refused(
+      arguments: ["decisions", "list", "--json"], reason: reason)
+  ) {
+    try controller.openQuestions()
+  }
+  #expect(
+    throws: VaporCLIServiceError.refused(
+      arguments: ["profiles", "list", "--json"], reason: reason)
+  ) {
+    try controller.profiles()
+  }
 }
 
 @Test

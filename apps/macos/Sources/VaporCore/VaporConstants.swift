@@ -283,11 +283,25 @@ public enum VaporConstants {
   }
 
   /// The questions of `vapor decisions list` that the app tells apart:
-  /// the two about a sync folder, and those that hold a whole profile.
+  /// the two about a sync folder, the one whose files it can reveal, and
+  /// those that hold a whole profile.
   public enum Decision {
     public static let rootMissing = "root-missing"
     public static let rootReplaced = "root-replaced"
+    public static let conflict = "conflict"
     public static let profileScope = "profile"
+
+    /// Why `vapor decisions` refuses, as the `code` of its answer names
+    /// it. The question is not the one that the user read.
+    public static let refusalVersionsChanged = "versions-changed"
+    /// The question is not open any more.
+    public static let refusalQuestionClosed = "question-closed"
+
+    /// How long the app waits for `vapor decisions resolve`. The answer
+    /// to a conflict moves files to the trash, and on a volume that
+    /// takes no trash folder it copies them, so it gets longer than
+    /// another command.
+    public static let answerTimeoutSeconds = 600
   }
 
   /// The kinds of the events of `vapor timeline`. Mirrors

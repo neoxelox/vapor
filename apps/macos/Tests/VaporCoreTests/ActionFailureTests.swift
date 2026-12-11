@@ -67,6 +67,25 @@ func aStartInTheCrashLoopPauseSaysWhatEndsThePause() {
 }
 
 @Test
+func aRefusedAnswerHasTheWordsOfTheAppWhereThoseOfTheCLINameACommand() {
+  let catalog = shippedCatalog()
+  let words = "see them with `vapor decisions show 7`"
+
+  for (code, key) in [
+    ("versions-changed", "failure_reason_question_changed"),
+    ("question-closed", "failure_reason_question_closed"),
+  ] {
+    #expect(
+      catalog.reason(for: AnswerRefused(code: code, message: words)) == catalog.text(key))
+  }
+  for code in ["answer-failed", "something-new"] {
+    #expect(
+      catalog.reason(for: AnswerRefused(code: code, message: "the disk is full"))
+        == "the disk is full")
+  }
+}
+
+@Test
 func everyActionHasItsSentenceInTheCatalog() {
   let catalog = shippedCatalog()
   for action in ShellAction.allCases {
