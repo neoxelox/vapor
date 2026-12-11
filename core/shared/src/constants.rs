@@ -157,6 +157,10 @@ pub mod state {
     /// whole-scope reconcile merges the two roots without propagating
     /// any deletion.
     pub const MERGE_WITHOUT_DELETIONS_KEY: &str = "reconcile.merge_without_deletions";
+    /// What the user accepted to lose with an answer, under this prefix
+    /// and the number of the question, until the answer is applied. An
+    /// answer with no record was given with no mark of its question.
+    pub const ACCEPTED_LOSS_KEY_PREFIX: &str = "decision.accepted_loss.";
     /// Written when a runtime ends in order, after everything that it
     /// held in memory only went to the durable queue. A start that
     /// finds the mark takes it away, and holds no work behind its scan.
@@ -235,6 +239,10 @@ pub mod state {
 }
 
 pub mod config {
+    /// The `code` of a command that shows nothing because `vapor.json`
+    /// cannot be read, so that it names no profile.
+    pub const REFUSAL_UNREADABLE: &str = "configuration-unreadable";
+
     /// Top-level keys recognized in `vapor.json`. Mirrors the Swift
     /// `VaporConfigurationStore` keyspace; AGENTS.md §8.6 mandates
     /// centralization so the CLI and the macOS app cannot drift.
@@ -820,6 +828,15 @@ pub mod decision {
     /// What the option removes or overwrites is gone for good. A
     /// surface asks for a confirmation first.
     pub const LOSS_PERMANENT: &str = "permanent";
+
+    /// Why `vapor decisions resolve` refused an answer, as the `code` of
+    /// its JSON names it. The question is not the one that the caller
+    /// read, or the versions of a conflict changed after it was asked.
+    pub const REFUSAL_VERSIONS_CHANGED: &str = "versions-changed";
+    /// No open question has this number.
+    pub const REFUSAL_QUESTION_CLOSED: &str = "question-closed";
+    /// Each other cause. The message names it.
+    pub const REFUSAL_ANSWER_FAILED: &str = "answer-failed";
 
     /// What a decision covers.
     pub const SCOPE_PATH: &str = "path";

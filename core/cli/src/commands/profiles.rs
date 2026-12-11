@@ -318,6 +318,9 @@ pub fn list(config_path: &Path) -> ProfilesListReport {
         problems_of_disabled,
     } = vapor_daemon::profiles::resolve_profile_set(&load);
     problems.extend(problems_of_disabled);
+    if load.empty {
+        problems.extend(super::refusal::configuration_problems(&load));
+    }
     ProfilesListReport {
         profiles: profiles
             .iter()

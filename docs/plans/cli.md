@@ -162,6 +162,10 @@ profile without it.
   if no daemon is running; never hang. `reconcile` is the user's own
   request for a whole-scope scan: it runs under any throttle state but
   `suspended`, and `--json` returns the daemon's ack for the app shim.
+- `decisions`: reads and answers the questions with or without a
+  daemon. `resolve --mark` binds an answer to the question that a
+  caller showed to the user. The fields and the codes of a refusal are
+  in `core/cli/README.md`.
 - `trash`: acts on the files of both places itself, with or without a
   daemon (`docs/architecture/data-flow.md` §Remote to local). `list`
   names each place that it could not read, next to what it read, and

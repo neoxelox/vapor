@@ -824,7 +824,7 @@ fn decisions_and_trash_are_empty_and_well_formed_on_a_fresh_home() {
     assert!(trash.status.success(), "{}", stderr(&trash));
     assert_eq!(
         json(&trash),
-        serde_json::json!({ "entries": [], "places": [], "unread": [] })
+        serde_json::json!({ "entries": [], "places": [], "unread": [], "problems": [] })
     );
 
     let missing = vapor(
@@ -927,34 +927,41 @@ fn a_mark_needs_yes_and_the_profile_and_the_place() {
     }
 }
 
-/// Each option says what it loses, by the settings of the moment when
-/// the command runs: the question was stored before the trash went off.
-#[test]
-fn each_option_of_a_decision_says_what_it_loses_now() {
-    use std::time::{Duration, UNIX_EPOCH};
-    use vapor_daemon::state_db::{DecisionOption, DecisionScope, DurableStateDb};
-    let home = TempDir::new().expect("home");
+/// Writes a `vapor.json` with the profile `photos`, and gives its state
+/// database.
+fn photos(home: &Path) -> vapor_daemon::state_db::DurableStateDb {
     std::fs::write(
-        home.path().join("vapor.json"),
+        home.join("vapor.json"),
         serde_json::json!({
             "profiles": [{
                 "id": "photos",
-                "localRoot": home.path().join("Photos"),
-                "cloudRoot": home.path().join("Cloud"),
+                "localRoot": home.join("Photos"),
+                "cloudRoot": home.join("Cloud"),
             }],
         })
         .to_string(),
     )
     .expect("config");
     let database =
-        vapor_shared::runtime_paths::profile_database_path_in(&home.path().join("state"), "photos");
+        vapor_shared::runtime_paths::profile_database_path_in(&home.join("state"), "photos");
     std::fs::create_dir_all(database.parent().expect("a parent")).expect("state directory");
+    vapor_daemon::state_db::DurableStateDb::open(&database).expect("state database")
+}
+
+/// Each option says what it loses, by the settings of the moment when
+/// the command runs: the question was stored before the trash went off.
+/// The mark of the question follows.
+#[test]
+fn each_option_of_a_decision_says_what_it_loses_now() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use vapor_daemon::state_db::{DecisionOption, DecisionScope};
+    let home = TempDir::new().expect("home");
+    let mut db = photos(home.path());
     let asked = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let option = |key: &str| DecisionOption {
         key: key.to_string(),
         label: format!("Label of {key}"),
     };
-    let mut db = DurableStateDb::open(&database).expect("state database");
     let mut ask = |kind: &str, options: &[DecisionOption]| {
         db.create_decision(
             kind,
@@ -985,10 +992,11 @@ fn each_option_of_a_decision_says_what_it_loses_now() {
         assert!(output.status.success(), "{}", stderr(&output));
         json(&output)
     };
-    let expected = |loss: &str| {
+    let expected = |loss: &str, mark: &serde_json::Value| {
         serde_json::json!({
             "profileId": "photos",
             "id": known,
+            "mark": mark,
             "kind": "type-mismatch",
             "scope": "profile",
             "path": null,
@@ -1005,10 +1013,13 @@ fn each_option_of_a_decision_says_what_it_loses_now() {
             "appliedAtMs": null,
         })
     };
+    let mut marks = Vec::new();
     for (trash, loss) in [("true", "trash"), ("false", "permanent")] {
         let set = vapor(home.path(), &["config", "set", "trash.enabled", trash]);
         assert!(set.status.success(), "{}", stderr(&set));
-        assert_eq!(shown(known), expected(loss));
+        let question = shown(known);
+        marks.push(question["mark"].clone());
+        assert_eq!(question, expected(loss, &question["mark"]));
         let listed = json(&vapor(home.path(), &["decisions", "list", "--json"]));
         let of = |id: i64| {
             listed["decisions"]
@@ -1018,12 +1029,13 @@ fn each_option_of_a_decision_says_what_it_loses_now() {
                 .find(|decision| decision["id"] == id)
                 .unwrap_or_else(|| panic!("no decision {id}: {listed}"))
         };
-        assert_eq!(*of(known), expected(loss));
+        assert_eq!(*of(known), question);
         for id in [unknown, half_known] {
             assert_eq!(of(id)["options"][0]["loss"], "permanent", "{listed}");
             assert_eq!(shown(id)["options"][0]["loss"], "permanent");
         }
     }
+    assert!(marks[0].is_string() && marks[0] != marks[1], "{marks:?}");
 
     let words = stdout(&vapor(
         home.path(),
@@ -1048,11 +1060,263 @@ fn each_option_of_a_decision_says_what_it_loses_now() {
     );
     assert!(answered.status.success(), "{}", stderr(&answered));
     let answered = json(&answered);
-    let mut wanted = expected("permanent");
+    let mut wanted = expected("permanent", &marks[1]);
     wanted["choice"] = "keep-both".into();
     wanted["resolvedAtMs"] = answered["resolvedAtMs"].clone();
     assert!(answered["resolvedAtMs"].is_u64(), "{answered}");
     assert_eq!(answered, wanted);
+}
+
+/// An answer is about the question that its mark was read from. With
+/// `--json` each refusal is on stdout, with a code, and nothing is done.
+#[test]
+fn an_answer_with_the_mark_of_another_question_is_refused() {
+    use vapor_daemon::state_db::{DecisionOption, DecisionScope};
+    const CHANGED: &str = "versions-changed";
+    const CLOSED: &str = "question-closed";
+    let home = TempDir::new().expect("home");
+    let mut db = photos(home.path());
+    let options = ["keep-both", "prefer-cloud"].map(|key| DecisionOption {
+        key: key.to_string(),
+        label: key.to_string(),
+    });
+    let id = db
+        .create_decision(
+            "type-mismatch",
+            DecisionScope::Profile,
+            None,
+            "Which one?",
+            &options,
+            &serde_json::json!({ "files": 1 }),
+            std::time::SystemTime::now(),
+        )
+        .expect("question");
+    let number = id.to_string();
+    let mark = || {
+        let shown = vapor(home.path(), &["decisions", "show", &number, "--json"]);
+        json(&shown)["mark"].as_str().expect("a mark").to_string()
+    };
+    let answer = |id: &str, choice: &str, more: &[&str]| {
+        let args = [
+            "decisions",
+            "resolve",
+            id,
+            "--profile=photos",
+            "--choose",
+            choice,
+        ];
+        vapor(home.path(), &[&args[..], more].concat())
+    };
+    let refused = |id: &str, choice: &str, mark: &str, code: &str| {
+        let output = answer(id, choice, &["--mark", mark, "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+        assert_eq!(stderr(&output), "", "{code}");
+        let refusal = json(&output);
+        assert_eq!(refusal["code"], code, "{refusal}");
+        refusal["message"].as_str().expect("a message").to_string()
+    };
+
+    // The trash goes off, and then the question itself is another one.
+    let with_a_trash = mark();
+    let off = vapor(home.path(), &["config", "set", "trash.enabled", "false"]);
+    assert!(off.status.success(), "{}", stderr(&off));
+    refused(&number, "prefer-cloud", &with_a_trash, CHANGED);
+    let about_one_file = mark();
+    db.update_open_decision(
+        id,
+        "Which one?",
+        &options,
+        &serde_json::json!({ "files": 2 }),
+    )
+    .expect("rewrite");
+    let message = refused(&number, "prefer-cloud", &about_one_file, CHANGED);
+    let in_text = answer(&number, "prefer-cloud", &["--mark", &about_one_file]);
+    assert_eq!(in_text.status.code(), Some(1));
+    assert_eq!(stdout(&in_text), "");
+    assert_eq!(stderr(&in_text).trim_end(), format!("vapor: {message}"));
+
+    let now = mark();
+    refused(&number, "prefer-nothing", &now, "answer-failed");
+    refused("99", "prefer-cloud", &now, CLOSED);
+    let of_no_profile = vapor(
+        home.path(),
+        &["decisions", "resolve", "99", "--choose", "skip", "--json"],
+    );
+    assert_eq!(json(&of_no_profile)["code"], CLOSED);
+    let asked = db.decision(id).expect("read").expect("question");
+    assert!(asked.is_open(), "a refused answer was recorded: {asked:?}");
+
+    let taken = answer(&number, "prefer-cloud", &["--mark", &now, "--json"]);
+    assert!(taken.status.success(), "{}", stdout(&taken));
+    assert_eq!(json(&taken)["choice"], "prefer-cloud");
+
+    // A warning about `vapor.json` is for a terminal.
+    let config = home.path().join("vapor.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).expect("config")).expect("JSON");
+    settings["notASetting"] = true.into();
+    std::fs::write(&config, settings.to_string()).expect("config");
+    let in_text = stderr(&answer(&number, "prefer-cloud", &[]));
+    assert!(in_text.contains("warning: "), "{in_text}");
+    refused(&number, "prefer-cloud", &now, CLOSED);
+}
+
+/// The versions on the disk count too, with a mark or without: the
+/// daemon rewrites a question some seconds after a version changed.
+#[test]
+fn an_answer_about_versions_that_changed_is_refused_with_a_code() {
+    use vapor_daemon::state_db::{DecisionOption, DecisionScope};
+    const COPY: &str = "report~conflict-other-mac-1750000000123.md";
+    let home = TempDir::new().expect("home");
+    let mut db = photos(home.path());
+    let root = home.path().join("Photos");
+    std::fs::create_dir_all(&root).expect("local folder");
+    let original = root.join("report.md");
+    std::fs::write(&original, b"one").expect("a version");
+    std::fs::write(root.join(COPY), b"two").expect("the other version");
+    let id = db
+        .create_decision(
+            "conflict",
+            DecisionScope::Path,
+            Some(&original),
+            "Which one?",
+            &["report.md", COPY].map(|key| DecisionOption {
+                key: key.to_string(),
+                label: format!("Keep {key}"),
+            }),
+            // Not the versions that are there.
+            &serde_json::json!({ "versions": [] }),
+            std::time::SystemTime::now(),
+        )
+        .expect("question")
+        .to_string();
+    let shown = vapor(home.path(), &["decisions", "show", &id, "--json"]);
+    let mark = json(&shown)["mark"].as_str().expect("a mark").to_string();
+
+    let answer = ["decisions", "resolve", &id, "--choose", "report.md"];
+    let refused = vapor(
+        home.path(),
+        &[&answer[..], &["--mark", &mark, "--json"]].concat(),
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(stderr(&refused), "");
+    let refusal = json(&refused);
+    assert_eq!(refusal["code"], "versions-changed", "{refusal}");
+    assert!(root.join(COPY).exists(), "a refused answer moved a file");
+
+    // In text, an error leaves stdout alone.
+    std::fs::write(&original, b"one, edited again").expect("another edit");
+    let refused = vapor(home.path(), &answer);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(stdout(&refused), "");
+    assert!(stderr(&refused).contains("changed"), "{}", stderr(&refused));
+}
+
+/// An option of a conflict is a file name, and an argument of an app
+/// arrives with its accents decomposed.
+#[test]
+fn an_option_in_another_unicode_form_is_the_option() {
+    use vapor_daemon::state_db::{DecisionOption, DecisionScope};
+    let home = TempDir::new().expect("home");
+    let mut db = photos(home.path());
+    for (stored, given) in [
+        ("caf\u{e9}.txt", "cafe\u{301}.txt"),
+        ("cafe\u{301}.txt", "caf\u{e9}.txt"),
+    ] {
+        let id = db
+            .create_decision(
+                "type-mismatch",
+                DecisionScope::Profile,
+                None,
+                "Which one stays?",
+                &[DecisionOption {
+                    key: stored.to_string(),
+                    label: "Keep it".to_string(),
+                }],
+                &serde_json::Value::Null,
+                std::time::SystemTime::now(),
+            )
+            .expect("question")
+            .to_string();
+        let answered = vapor(
+            home.path(),
+            &["decisions", "resolve", &id, "--choose", given, "--json"],
+        );
+        assert!(answered.status.success(), "{}", stdout(&answered));
+        assert_eq!(json(&answered)["choice"], stored);
+    }
+}
+
+/// With a `vapor.json` that names no profile because it cannot be read,
+/// an empty list does not say that there is nothing.
+#[test]
+fn a_list_says_that_the_configuration_cannot_be_read() {
+    let home = TempDir::new().expect("home");
+    for (contents, reason) in [
+        (r#"{ "profiles": ["#, "vapor.json cannot be read: "),
+        (
+            r#"{ "profiles": "photos" }"#,
+            "`profiles` in vapor.json has ",
+        ),
+        // A write that was cut off. No Vapor writes an empty file.
+        ("", "vapor.json is empty: every setting and every profile"),
+    ] {
+        std::fs::write(home.path().join("vapor.json"), contents).expect("config");
+        let listed = json(&vapor(home.path(), &["profiles", "list", "--json"]));
+        let problems = &listed["problems"];
+        let problem = problems[0].as_str().expect("a problem");
+        assert!(problem.contains(reason), "{problem}");
+
+        for args in [
+            &["decisions", "list"][..],
+            &["decisions", "show", "1", "--profile", "photos"],
+            &["decisions", "resolve", "1", "--choose", "keep"],
+            &["ignored"],
+            &["auth", "status"],
+        ] {
+            let output = vapor(home.path(), &[args, &["--json"]].concat());
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert_eq!(stderr(&output), "", "{args:?}");
+            assert_eq!(
+                json(&output),
+                serde_json::json!({ "code": "configuration-unreadable", "message": problem }),
+                "{args:?}"
+            );
+            let in_text = vapor(home.path(), args);
+            assert_eq!(in_text.status.code(), Some(1), "{args:?}");
+            assert_eq!(stdout(&in_text), "", "{args:?}");
+            assert_eq!(stderr(&in_text).trim_end(), format!("vapor: {problem}"));
+        }
+
+        let trash = vapor(home.path(), &["trash", "list", "--json"]);
+        assert!(trash.status.success(), "{}", stderr(&trash));
+        assert_eq!(json(&trash)["problems"], *problems);
+        let trash = stdout(&vapor(home.path(), &["trash", "list"]));
+        assert!(trash.contains(problem), "{trash}");
+        // The trash of a cloud folder can hold it: it is not gone.
+        let restore = vapor(home.path(), &["trash", "restore", "nope", "--json"]);
+        assert_eq!(stderr(&restore), "");
+        assert_eq!(json(&restore)["code"], "trash-restore-failed");
+    }
+
+    // The next write repairs the file that is empty.
+    let root = home.path().join("Photos");
+    let added = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "add",
+            "--provider",
+            "filesystem",
+            "--local",
+            &root.to_string_lossy(),
+            "--cloud",
+            &home.path().join("Cloud").to_string_lossy(),
+        ],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let listed = json(&vapor(home.path(), &["profiles", "list", "--json"]));
+    assert_eq!(listed["problems"], serde_json::json!([]));
 }
 
 #[test]

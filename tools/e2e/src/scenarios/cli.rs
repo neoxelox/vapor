@@ -182,6 +182,30 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: trash_list_names_a_disk_that_is_away,
         },
+        Scenario {
+            id: "S205",
+            name: "an-answer-is-for-the-question-that-was-read",
+            proves: "vapor decisions list --json gives each question a mark; after a version of a conflict changed and the daemon rewrote the question under the same number, resolve --mark with the old mark is refused with the code versions-changed on stdout alone, and every version stays; the new mark is taken, and the version that the user chose syncs",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: an_answer_is_for_the_question_that_was_read,
+        },
+        Scenario {
+            id: "S206",
+            name: "an-answer-loses-no-more-than-it-said",
+            proves: "with the trash turned off after the list, the mark of an option that said trash is refused with the code versions-changed, and nothing goes; an answer that was taken, and that waits in a pause while the trash goes off, is not applied: the question opens again under its number and says permanent, the timeline says why, and the file stays; the answer with its new mark is applied after the resume",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: an_answer_loses_no_more_than_it_said,
+        },
+        Scenario {
+            id: "S207",
+            name: "names-with-accents-and-a-file-that-cannot-be-read",
+            proves: "a conflict about a name with an accent is answered, and an item of the trash of a cloud folder is restored, with the accent in the other Unicode form, as the argument of a Mac app arrives; with a vapor.json that cannot be read, decisions list --json fails with a code and the reason, and trash list --json names the same reason in problems; both are as before when the file is back",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: names_with_accents_and_a_file_that_cannot_be_read,
+        },
     ]
 }
 
@@ -1853,6 +1877,243 @@ fn held_throttle_state_keeps_its_reason(ctx: &mut Ctx) -> Result<(), Failure> {
         seen.iter()
             .any(|(state, reason)| state == "throttled" && reason == USER_ACTIVITY_HELD_REASON),
         "vapor status never said that the state was held; it read {seen:?}"
+    );
+    Ok(())
+}
+
+/// Puts `name` in sync, then a second version of it in the cloud, as two
+/// uploads in the same moment leave it. Returns the name of that version
+/// once it is here.
+fn a_second_version(ctx: &Ctx, stem: &str) -> Result<String, Failure> {
+    let home = &ctx.primary;
+    let name = format!("{stem}.txt");
+    write_file(&home.local.join(&name), "the edit that kept the name\n")?;
+    ctx.wait_exists(&home.cloud.join(&name), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|age| age.as_millis())
+        .unwrap_or_default();
+    let copy = format!("{stem}~conflict-replaced-{now_ms}.txt");
+    write_file(&home.cloud.join(&copy), "the edit that was replaced\n")?;
+    ctx.wait_exists(&home.local.join(&copy), CONVERGE_TIMEOUT)?;
+    Ok(copy)
+}
+
+/// `vapor decisions resolve --json` with the mark of `question`.
+fn answer_with_its_mark(
+    cli: &crate::cli::Cli,
+    question: &serde_json::Value,
+    choice: &str,
+) -> Result<crate::cli::CliOutput, Failure> {
+    cli.run(&[
+        "decisions",
+        "resolve",
+        &question["id"].to_string(),
+        &format!("--choose={choice}"),
+        "--mark",
+        question["mark"].as_str().unwrap_or("no mark in the list"),
+        "--json",
+    ])
+}
+
+/// The code of a command that was refused: exit code 1, and the document
+/// on stdout alone.
+fn refusal_code(output: &crate::cli::CliOutput) -> Result<String, Failure> {
+    ensure!(
+        output.code == Some(1) && output.stderr.is_empty(),
+        "a refusal is exit code 1 and a document on stdout: {output:?}"
+    );
+    let refusal: serde_json::Value = serde_json::from_str(&output.stdout)
+        .map_err(|error| Failure::new(format!("{error}: {}", output.combined())))?;
+    Ok(refusal["code"].as_str().unwrap_or_default().to_string())
+}
+
+fn an_answer_is_for_the_question_that_was_read(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let copy = a_second_version(ctx, "doc")?;
+    let question = || open_conflicts(&cli).and_then(|open| open.into_iter().next());
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question", || question().is_some())?;
+    let read = question().unwrap_or_default();
+
+    // The user looks at the question while the file is edited, and the
+    // daemon rewrites the question.
+    write_file(&home.local.join("doc.txt"), "an edit that nobody saw\n")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question to be rewritten", || {
+        question().is_some_and(|now| now["evidence"] != read["evidence"])
+    })?;
+    let now = question().unwrap_or_default();
+    ensure!(
+        now["id"] == read["id"] && now["mark"] != read["mark"],
+        "the number stays and the mark changes: {read}, then {now}"
+    );
+    let code = refusal_code(&answer_with_its_mark(&cli, &read, &copy)?)?;
+    ensure!(code == "versions-changed", "the code is {code}");
+    ensure!(
+        read_string(&home.local.join("doc.txt"))? == "an edit that nobody saw\n"
+            && home.local.join(&copy).exists(),
+        "a refused answer moved a version"
+    );
+
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "an answer with the mark of now", || {
+        question().is_some_and(|now| {
+            answer_with_its_mark(&cli, &now, &copy).is_ok_and(|answer| answer.success())
+        })
+    })?;
+    for root in [&home.local, &home.cloud] {
+        ctx.wait_until(CONVERGE_TIMEOUT, "the chosen version on each side", || {
+            !root.join(&copy).exists()
+                && read_string(&root.join("doc.txt"))
+                    .is_ok_and(|text| text == "the edit that was replaced\n")
+        })?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn an_answer_loses_no_more_than_it_said(ctx: &mut Ctx) -> Result<(), Failure> {
+    use super::modes::open_decisions;
+    let home = ctx.primary.clone();
+    ctx.allow_warning("type mismatch");
+    // A file here against a folder in the cloud.
+    let file = home.local.join("name");
+    write_file(&file, "the file here\n")?;
+    write_file(&home.cloud.join("name").join("inner.txt"), "in the cloud\n")?;
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let question = || {
+        open_decisions(&cli)
+            .ok()
+            .and_then(|open| open.into_iter().next())
+    };
+    let says = |loss: &str| {
+        question().filter(|question| {
+            question["options"].as_array().is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option["key"] == "prefer-cloud" && option["loss"] == loss)
+            })
+        })
+    };
+    let is_there = || read_string(&file).is_ok_and(|text| text == "the file here\n");
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question", || says("trash").is_some())?;
+
+    let read = says("trash").unwrap_or_default();
+    cli.config_set("trash.enabled", "false")?;
+    let code = refusal_code(&answer_with_its_mark(&cli, &read, "prefer-cloud")?)?;
+    ensure!(
+        code == "versions-changed" && is_there(),
+        "the code is {code}, and the file must stay"
+    );
+
+    // The same list, and an answer that waits in a pause.
+    cli.config_set("trash.enabled", "true")?;
+    cli.pause()?;
+    let read = says("trash").ok_or_else(|| Failure::new("the trash is on again"))?;
+    let taken = answer_with_its_mark(&cli, &read, "prefer-cloud")?;
+    ensure!(taken.success(), "the mark is the one of now: {taken:?}");
+    cli.config_set("trash.enabled", "false")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question to open again", || {
+        says("permanent").is_some_and(|again| again["id"] == read["id"])
+    })?;
+    let timeline = cli.json(&["timeline", "--json"])?;
+    ensure!(
+        timeline
+            .to_string()
+            .contains("that trash keeps nothing now"),
+        "the timeline must say why the question is open again: {timeline}"
+    );
+    cli.resume()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        is_there(),
+        "an answer that said trash removed the file for good"
+    );
+
+    let again = says("permanent").ok_or_else(|| Failure::new("the question is open"))?;
+    let taken = answer_with_its_mark(&cli, &again, "prefer-cloud")?;
+    ensure!(taken.success(), "the user saw the loss: {taken:?}");
+    ctx.wait_until(CONVERGE_TIMEOUT, "the folder of the cloud here", || {
+        read_string(&file.join("inner.txt")).is_ok_and(|text| text == "in the cloud\n")
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn names_with_accents_and_a_file_that_cannot_be_read(ctx: &mut Ctx) -> Result<(), Failure> {
+    const COMPOSED: &str = "caf\u{e9}";
+    const DECOMPOSED: &str = "cafe\u{301}";
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let copy = a_second_version(ctx, COMPOSED)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question", || {
+        open_conflicts(&cli).is_some_and(|open| open.len() == 1)
+    })?;
+    let question = open_conflicts(&cli).unwrap_or_default().remove(0);
+    let given = copy.replace(COMPOSED, DECOMPOSED);
+    let taken = answer_with_its_mark(&cli, &question, &given)?;
+    ensure!(taken.success(), "the name in the other form: {taken:?}");
+    let file = home.local.join(format!("{COMPOSED}.txt"));
+    ensure!(
+        read_string(&file)? == "the edit that was replaced\n",
+        "the answer keeps the version that it names"
+    );
+    ctx.wait_until(CONVERGE_TIMEOUT, "the copy to leave the cloud", || {
+        !home.cloud.join(&copy).exists()
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let trash = || cli.json(&["trash", "list", "--json"]);
+    let cloud_item = || -> Option<String> {
+        let name = format!("{COMPOSED}.txt");
+        let listed = trash().ok()?;
+        let held = listed["entries"].as_array()?.iter().find(|entry| {
+            entry["location"] == "cloud"
+                && entry["id"].as_str().is_some_and(|id| id.ends_with(&name))
+        })?;
+        held["id"].as_str().map(str::to_string)
+    };
+    fs::remove_file(&file)?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the file in the trash of the cloud",
+        || cloud_item().is_some(),
+    )?;
+    let id = cloud_item().unwrap_or_default();
+    let given = id.replace(COMPOSED, DECOMPOSED);
+    let restored = cli.json(&["trash", "restore", &given, "--json"])?;
+    ensure!(restored["id"] == id.as_str(), "{restored}");
+    ctx.wait_exists(&file, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // With no daemon: it would go on with the file that it read before.
+    ctx.stop_daemon(0)?;
+    let config = home.dir.join("vapor.json");
+    let before = fs::read(&config)?;
+    let problems = || -> Result<serde_json::Value, Failure> { Ok(trash()?["problems"].clone()) };
+    ensure!(problems()? == serde_json::json!([]), "the file is there");
+    fs::write(&config, "{ \"profiles\": [")?;
+    let listed = cli.run(&["decisions", "list", "--json"])?;
+    let code = refusal_code(&listed)?;
+    ensure!(
+        code == "configuration-unreadable" && listed.stdout.contains("vapor.json cannot be read"),
+        "the list must fail with the reason: {listed:?}"
+    );
+    let named = problems()?;
+    ensure!(
+        named[0]
+            .as_str()
+            .is_some_and(|problem| problem.starts_with("vapor.json cannot be read")),
+        "the list of the trash must name the reason: {named}"
+    );
+    fs::write(&config, before)?;
+    ensure!(
+        problems()? == serde_json::json!([]) && open_conflicts(&cli).is_some(),
+        "both lists are as before"
     );
     Ok(())
 }

@@ -464,6 +464,9 @@ pub struct VaporConfigLoadResult {
     /// The file exists but is not a readable JSON object, so `config` is
     /// the compiled defaults through and through.
     pub unreadable: bool,
+    /// The file exists and holds nothing. The next write repairs it, so
+    /// it is not [`Self::unreadable`].
+    pub empty: bool,
 }
 
 impl VaporConfigLoadResult {
@@ -509,6 +512,7 @@ pub fn load_from(path: &Path) -> VaporConfigLoadResult {
                 "{} is empty: every setting and every profile it held is gone",
                 path.display()
             )),
+            empty: true,
             ..VaporConfigLoadResult::default()
         };
     }
@@ -708,6 +712,7 @@ fn config_from_object(map: &serde_json::Map<String, serde_json::Value>) -> Vapor
         load_issue: (!issues.is_empty()).then(|| issues.join("; ")),
         invalid_keys: invalid,
         unreadable: false,
+        empty: false,
     }
 }
 

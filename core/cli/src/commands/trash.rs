@@ -25,6 +25,9 @@ use vapor_platform::fs_ops::FirstFailure;
 use vapor_providers::filesystem::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash};
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::trash as codes;
+use vapor_shared::paths::stored_name;
+
+use super::refusal::Refusal;
 
 /// Where a trash entry is.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, clap::ValueEnum)]
@@ -89,14 +92,9 @@ pub struct TrashListReport {
     /// One for each profile and place that holds an item.
     pub places: Vec<TrashPlaceJson>,
     pub unread: Vec<UnreadPlaceJson>,
-}
-
-/// A request that was refused, as `--json` prints it. `code` is one of
-/// `constants::trash::REFUSED_*`.
-#[derive(Debug, Serialize)]
-pub struct Refusal {
-    pub code: &'static str,
-    pub message: String,
+    /// Why `vapor.json` names no profile, when it cannot be read: the
+    /// trash of a cloud folder or of a volume can be missing here.
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -487,8 +485,8 @@ fn is_blocked(path: &Path) -> bool {
 /// Puts one entry back. `profile` says which one when more than one
 /// profile holds the id, and `location` limits the search to one place.
 /// A refusal names its cause only where a look of its own found it.
-/// `config_was_read` is `false` for the defaults that stand in for a
-/// `vapor.json` that cannot be read: then no one knows every place.
+/// `config_was_read` is `false` with a `vapor.json` that names no
+/// profile because it cannot be read: then no one knows every place.
 #[allow(clippy::too_many_arguments)]
 pub fn restore(
     config: &VaporConfig,
@@ -517,15 +515,27 @@ pub fn restore(
             }
         }
     }
-    let mut in_cloud: Vec<(CloudTrashOf, PathBuf)> = Vec::new();
+    // An id of a cloud trash holds file names, so the stored one counts
+    // from here, in the form that the disk has.
+    let mut in_cloud: Vec<(CloudTrashOf, TrashEntryJson)> = Vec::new();
     if location != Some(Location::Device) {
         let look = cloud_trashes(config, state_directory, profile);
         all_read &= look.complete;
         for cloud in look.trashes {
-            let held = cloud.entries().into_iter().find(|entry| entry.id == id);
+            let entries = cloud.entries();
+            let held = stored_name(id, entries.iter().map(|entry| entry.id.as_str()))
+                .map_err(|two| Refusal {
+                    code: codes::REFUSED_RESTORE,
+                    message: format!(
+                        "the items {two}, in the trash in the cloud folder of {}; nothing was \
+                         restored, move the one that you want out of the trash by hand",
+                        cloud.profile_id
+                    ),
+                })?
+                .and_then(|held| entries.iter().find(|entry| entry.id == held).cloned());
             if let Some(entry) = held {
-                let original = cloud.to_json(entry).original_path;
-                in_cloud.push((cloud, original));
+                let entry = cloud.to_json(entry);
+                in_cloud.push((cloud, entry));
             }
         }
     }
@@ -575,29 +585,32 @@ pub fn restore(
             restored_to,
         });
     }
-    let Some((cloud, original)) = in_cloud.first() else {
-        return Err(Refusal {
+    let Some((cloud, entry)) = in_cloud.first() else {
+        return Err(if all_read {
+            Refusal {
+                code: codes::REFUSED_GONE,
+                message: format!("no trash holds entry {id}"),
+            }
+        } else {
             // A place that was passed over can hold it.
-            code: if all_read {
-                codes::REFUSED_GONE
-            } else {
-                codes::REFUSED_RESTORE
-            },
-            message: format!("no trash holds entry {id}"),
+            Refusal {
+                code: codes::REFUSED_RESTORE,
+                message: format!("no trash that could be read holds entry {id}"),
+            }
         });
     };
-    let restored_to = cloud.trash.restore(id).map_err(|error| Refusal {
+    let restored_to = cloud.trash.restore(&entry.id).map_err(|error| Refusal {
         code: if error.kind == vapor_shared::ProviderErrorKind::NotFound {
             codes::REFUSED_GONE
         } else {
-            cause_at(original)
+            cause_at(&entry.original_path)
         },
         message: format!("cannot restore trash entry {id}: {}", error.message),
     })?;
     Ok(RestoreReport {
         profile_id: cloud.profile_id.clone(),
         location: Location::Cloud,
-        id: id.to_string(),
+        id: entry.id.clone(),
         restored_to: cloud.cloud_root.join(restored_to.as_str()),
     })
 }
@@ -727,7 +740,7 @@ pub fn empty(places: Vec<EmptyPlace>) -> EmptyReport {
 }
 
 pub fn render_list(report: &TrashListReport) -> String {
-    if report.entries.is_empty() && report.unread.is_empty() {
+    if report.entries.is_empty() && report.unread.is_empty() && report.problems.is_empty() {
         return "The trash is empty.".to_string();
     }
     let mut lines = Vec::new();
@@ -771,6 +784,9 @@ pub fn render_list(report: &TrashListReport) -> String {
             place.path.display(),
             place.reason
         ));
+    }
+    for problem in &report.problems {
+        lines.push(format!("problem: {problem}"));
     }
     lines.join("\n")
 }
@@ -1672,6 +1688,22 @@ mod tests {
         assert_eq!(places(Some("two"), None), 0);
     }
 
+    /// The id holds file names, and an argument of an app arrives with
+    /// its accents decomposed.
+    #[test]
+    fn an_id_in_another_unicode_form_restores_the_item() {
+        const COMPOSED: &str = "2026-12-06/caf\u{e9}/r\u{e9}sum\u{e9}.txt";
+        const DECOMPOSED: &str = "2026-12-06/cafe\u{301}/re\u{301}sume\u{301}.txt";
+        for (stored, given) in [(COMPOSED, DECOMPOSED), (DECOMPOSED, COMPOSED)] {
+            let disks = DiskProfiles::new(&["one"]);
+            disks.discarded("one", stored, b"1");
+            let restored = disks.restore(given, None).expect("restore");
+            assert_eq!(restored.id, stored);
+            assert_eq!(std::fs::read(&restored.restored_to).expect("a file"), b"1");
+            assert!(disks.report(None).entries.is_empty());
+        }
+    }
+
     #[test]
     fn restore_and_empty_json_shapes_are_locked() {
         let restored = RestoreReport {
@@ -1722,6 +1754,7 @@ mod tests {
                 code: UnreadCode::Away,
                 reason: "the cloud folder is not there; its disk may not be connected".into(),
             }],
+            problems: vec!["`profiles` in vapor.json has a value of the wrong shape".into()],
         };
         let rendered = serde_json::to_string_pretty(&report).expect("serialize");
         assert_eq!(
@@ -1756,6 +1789,9 @@ mod tests {
       "code": "away",
       "reason": "the cloud folder is not there; its disk may not be connected"
     }
+  ],
+  "problems": [
+    "`profiles` in vapor.json has a value of the wrong shape"
   ]
 }"#
         );
@@ -1846,6 +1882,14 @@ mod tests {
             "No item in the places that were read.\n\
              Not read: [disk, cloud folder] /Volumes/Disk/Vapor: the cloud folder is not there; \
              its disk may not be connected"
+        );
+        assert_eq!(
+            render_list(&TrashListReport {
+                problems: vec!["vapor.json cannot be read: it is cut off".into()],
+                ..TrashListReport::default()
+            }),
+            "No item in the places that were read.\n\
+             problem: vapor.json cannot be read: it is cut off"
         );
     }
 }

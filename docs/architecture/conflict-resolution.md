@@ -157,9 +157,13 @@ copies from the cloud and from the other devices. The command:
 
 1. lists the versions again and refuses when they are no longer the
    ones the question lists, sizes and modification times included; the
-   question is rewritten and the user looks again;
+   question is rewritten and the user looks again. With `--json` this
+   refusal has the stable code `versions-changed`
+   (`core/cli/README.md`), so an app says it in its own words;
 2. claims the answer, which only succeeds while the question is still
-   open, so two answers cannot both apply;
+   open, so two answers cannot both apply. The claim can wait for a
+   write of the daemon, so the command then lists the versions once
+   more, and refuses as in step 1 when one changed in that wait;
 3. puts the kept copy under the name. A daemon reads an empty name as
    a removal and deletes the cloud file, so the command keeps the name
    empty for as short a time as the volume allows. A kept copy that is

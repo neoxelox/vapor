@@ -8005,6 +8005,33 @@ impl DaemonRuntime {
                 continue;
             }
             let choice = decision.choice.clone().unwrap_or_default();
+            if self.loses_more_than_accepted(&decision, &choice)? {
+                self.state_db.reopen_decision(decision.id)?;
+                self.decision_changes += 1;
+                logging::info(
+                    "Reopened a question: its answer loses more now than when the user gave it",
+                    &[
+                        ("decision_id", decision.id.to_string()),
+                        ("kind", decision.kind.clone()),
+                        ("choice", choice.clone()),
+                    ],
+                );
+                if let Some(timeline) = &self.timeline {
+                    timeline.push(
+                        constants::timeline::KIND_DECISION,
+                        self.profile_id.clone(),
+                        format!(
+                            "Decision {} is open again: the answer {choice} was to send files \
+                             to a trash, and that trash keeps nothing now. Vapor removes nothing \
+                             more until you read it with `vapor decisions show {}` and answer \
+                             again.",
+                            decision.id, decision.id
+                        ),
+                        now,
+                    );
+                }
+                continue;
+            }
             let summary = match (decision.kind.as_str(), choice.as_str()) {
                 (crate::type_mismatch::DECISION_KIND, choice) => {
                     match self.apply_type_mismatch(&decision, choice, now) {
@@ -8126,6 +8153,33 @@ impl DaemonRuntime {
             self.note_applied_decision(&decision, &summary, now);
         }
         Ok(())
+    }
+
+    /// Whether the answer `choice` removes for good now what the user
+    /// was told goes to a trash: the trash went off after the answer,
+    /// and the answer waited (a pause, a daemon that was stopped). Not
+    /// for an answer that a worker applies right now, and not for one
+    /// that was given with no mark of its question. A try that failed or
+    /// that a restart ended can have removed a part: the question that
+    /// opens again is about the rest.
+    fn loses_more_than_accepted(
+        &self,
+        decision: &crate::state_db::DecisionRecord,
+        choice: &str,
+    ) -> Result<bool, crate::state_db::StateDbError> {
+        use crate::decision_loss::{Trashes, of_option};
+        if self.decision_discards.contains_key(&decision.id)
+            || self.cloud_only_removals.contains_key(&decision.id)
+        {
+            return Ok(false);
+        }
+        let (Some(accepted), Some(trash)) =
+            (self.state_db.accepted_loss(decision.id)?, &self.trash)
+        else {
+            return Ok(false);
+        };
+        let trashes = Trashes::under(&trash.settings(), self.app.provider().name());
+        Ok(of_option(&decision.kind, choice, &decision.evidence, trashes) > accepted)
     }
 
     /// Says that an answer was applied, and what it did: in the log and
@@ -16651,6 +16705,71 @@ mod tests {
             "the question was never written"
         );
         assert!(fixture.watch_root.join("kept.txt").is_file());
+    }
+
+    /// The user saw that the answer sends the file to the trash. The
+    /// answer waited, and the trash went off before it was applied.
+    #[test]
+    fn an_answer_that_loses_more_than_the_user_accepted_opens_its_question_again() {
+        use crate::decision_loss::Loss;
+        use crate::type_mismatch::OPTION_PREFER_CLOUD;
+        for (accepted, trash_goes_off, applies) in [
+            (Some(Loss::Trash), true, false),
+            (Some(Loss::Trash), false, true),
+            (Some(Loss::Permanent), true, true),
+            // An answer with no mark of its question.
+            (None, true, true),
+        ] {
+            let case = format!("{accepted:?}, trash goes off: {trash_goes_off}");
+            let mut fixture = BidirectionalFixture::new();
+            let timeline = crate::timeline::TimelineBuffer::new(64);
+            fixture.runtime.attach_timeline(timeline.clone());
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                fixture._temp.path().join("trash/default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+            let file = fixture.watch_root.join("name");
+            std::fs::write(&file, b"a file here").expect("file");
+            std::fs::create_dir_all(fixture.cloud_root.join("name")).expect("folder");
+            std::fs::write(fixture.cloud_root.join("name/inner.txt"), b"cloud").expect("file");
+            let asked = |fixture: &BidirectionalFixture| {
+                let open = fixture.runtime.state_db().decisions(false).expect("open");
+                open.into_iter().find(|decision| decision.is_open())
+            };
+            scan_and_settle(&mut fixture);
+            let question = asked(&fixture).expect("question");
+            let now = timestamp_ms(fixture.now_ms);
+            fixture
+                .runtime
+                .state_db_mut()
+                .answer_question(&question, OPTION_PREFER_CLOUD, accepted, now)
+                .expect("answer");
+            if trash_goes_off {
+                fixture
+                    .runtime
+                    .configure_trash(crate::trash::TrashSettings {
+                        enabled: false,
+                        ..crate::trash::TrashSettings::default()
+                    });
+            }
+            for _ in 0..20 {
+                fixture.tick(1_000);
+            }
+            assert_eq!(asked(&fixture).is_none(), applies, "{case}");
+            assert_eq!(!file.is_file(), applies, "{case}");
+            let reasons = timeline
+                .snapshot(None)
+                .iter()
+                .filter(|event| event.message.contains("that trash keeps nothing now"))
+                .count();
+            assert_eq!(reasons, usize::from(!applies), "{case}");
+            if !applies {
+                assert_eq!(asked(&fixture).expect("question").id, question.id);
+                assert_eq!(std::fs::read(&file).expect("untouched"), b"a file here");
+            }
+        }
     }
 
     #[test]
