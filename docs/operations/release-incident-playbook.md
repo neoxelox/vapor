@@ -132,13 +132,13 @@ Nothing repairs a published release. GitHub refuses a new, a changed, or a remov
 Detection:
 
 - `./scripts/rollback.sh` fails, by hand after the publish or in the preflight of a later release. Each line names the release and the asset: it is missing, it does not match `Checksums.txt`, or `Checksums.txt` does not name it. The draft had this fault when it was published.
-- "cannot read ... from GitHub" means that GitHub did not answer. Rerun the workflow. When the same asset fails again, treat it as missing.
+- "cannot read ... from GitHub" says nothing about the release, because GitHub did not give an answer. Wait, then run the check again. Delete nothing for this line.
 - A wrong build with the right checksums passes that check. A report of a user or a test of the installer finds it.
-- A deleted release also passes it. `CHANGELOG.md` has the version, and `gh release view v<version>` does not find the release.
+- A deleted release also passes it. `CHANGELOG.md` has the version, and `gh release view v<version>` does not find the release. This is no sign of an incident for `0.2.0-alpha.3` and earlier, which have no release on GitHub, or for a version that step 4 withdrew.
 
 Mitigation, for a wrong file:
 
-1. The incident owner puts a warning at the top of the notes at once: what is wrong, and which earlier version to install (`gh release edit v<version> --notes-file <file>`).
+1. The incident owner puts a warning at the top of the notes at once: what is wrong, and which earlier version to install (`gh release edit v<version> --notes-file <file>`). When the release has the mark "latest", the incident owner gives the mark to the last good stable release (`gh release edit v<good version> --latest`).
 2. Find how the draft got the fault. A fault in the code or in the workflow is fixed through a pull request.
 3. Prepare a new version with the flow of `release-process.md`, up to and including `./scripts/version.sh tag`. Its `CHANGELOG.md` section, which becomes its notes, names the version that it replaces and why. The section of the replaced version stays.
 4. Only when `./scripts/rollback.sh` refuses the bad release: it stops the preflight of the new version too, so it has to go first. The incident owner does this by hand, directly before the push of the new tag. No script and no agent deletes a release.
@@ -147,6 +147,8 @@ Mitigation, for a wrong file:
 5. Push the tag of the new version, and publish its draft.
 
 A bad release that `./scripts/rollback.sh` accepts stays, with its warning.
+
+When the preflight of a later release finds the fault, the tag of the new version is pushed already, so no other version is needed. The incident owner does step 1 and the two actions of step 4, then reruns the failed run. The notes of the new version come from its tag, so the incident owner adds the replaced version and the reason to the draft by hand, before the publish.
 
 Mitigation, for a release that a person deleted:
 
@@ -163,7 +165,7 @@ Not checked, because no release of Vapor has been through this: how GitHub refus
 
 Recovery verification:
 
-- `./scripts/rollback.sh` passes and names the new version.
+- The release workflow of the new version passes preflight. After the publish, `./scripts/rollback.sh` passes and names the new version.
 - `gh release view v<new version> --json isImmutable` says `true`.
 - The notes of the new version name the version that it replaces.
 

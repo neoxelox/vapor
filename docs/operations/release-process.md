@@ -390,6 +390,7 @@ tests is the tree that merges, and the tag step checks it.
    - Every release is created as a draft for operator verification before publishing.
    - Do step 8 on the draft. Directly before the publish, run `./scripts/rollback.sh --draft v<version>` again, because a draft can change after the job, and read the immutable releases setting ("Immutable releases", above).
    - The publish locks the files and the tag. `gh release view v<version> --json isImmutable` then says `true`, and `./scripts/rollback.sh` passes and names the release.
+   - When it says `false`, the setting was off at the publish, and the files of this release can still change. Tell the owner, who turns the setting on again. GitHub's changelog says that such a release stays open to changes until it is published again. Nobody has tried that here.
    - Prerelease tags are marked prerelease in GitHub Release metadata.
 
 8. Post-run verification, on the draft

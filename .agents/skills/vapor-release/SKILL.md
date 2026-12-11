@@ -33,7 +33,7 @@ form; the runbook wins on any disagreement.
    `tart list --source oci` before the gate starts (`vapor-vm`). The
    Google Drive leg of the e2e suite runs here, with the dedicated test
    account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
-   client, exported or in `.env`. The gate asks Google first, and
+   client, exported or in `.env`. The gate asks Google before it runs a leg, and
    `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
    The soak cell runs after it in the same account (two-way, steady
    load, seed 7, `--throttle walk`, every fault that Google Drive
@@ -145,7 +145,7 @@ corrects them after it (the runbook, "Immutable releases").
   job also installs it on its runner).
 - After the publish, `./scripts/rollback.sh` passes and names the
   release, and `gh release view v<version> --json isImmutable` says
-  `true`. An agent never deletes a published release: it is what a user
+  `true` (for `false`, see step 7 of the runbook). An agent never deletes a published release: it is what a user
   goes back to. A wrong file in one is scenario 8 of the incident
   playbook, and the way out is a new version.
 - Release notes match the `CHANGELOG.md` section for the tag.

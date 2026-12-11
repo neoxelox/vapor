@@ -57,7 +57,7 @@ refuses() {
 the_setting_on_passes() {
   gate on "$TEST_ROOT/gh:$PATH" true
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
-  [[ "$legs" == "e2e --drive-check"*$'\n'"vm "* ]] || fail "expected every leg: $legs"
+  [[ "$legs" == "e2e --drive-check"*$'\n'"vm "* ]] || fail "expected the legs from the first to the last: $legs"
 }
 
 the_setting_off_stops_the_gate() {
