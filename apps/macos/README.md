@@ -152,7 +152,7 @@ meet in one file.
   - Remains available after main window closes.
   - Shows status/control actions, including reopen (`Open Vapor`) and full quit (`Quit Vapor`).
   - `Open Vapor` should focus the existing main window when already open (no duplicate windows).
-- A start of Vapor while it runs, from Finder or Spotlight, opens the main window too. With a window on the screen it only brings Vapor to the front.
+- A start of Vapor while it runs, from Finder or Spotlight, opens the main window too, also when only Settings is open. With the main window on the screen it only brings Vapor to the front.
 - Login startup:
   - Restores Vapor as menubar-only (no automatic main window presentation).
 - Daemon (`vapord`):

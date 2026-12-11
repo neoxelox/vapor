@@ -417,7 +417,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |
 | V10 `menu` | shared | A press of the pointer on the menu bar item opens a menu with the state and every action, each found by its identifier and none of them dimmed; a click on the item closes it. |
 | V11 `main-window` | shared | Open Vapor shows the main window, a second Open Vapor focuses it, and closing it leaves the menu bar item and the daemon. |
-| V58 `second-start` | shared | A first start of Vapor shows no window. A start from Finder while it runs shows the main window in front of the other apps, also after the window was closed. |
+| V58 `second-start` | shared | A first start of Vapor shows no window. A start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only Settings open. |
 | V12 `settings` | shared | A setting changed in the Settings window reaches `vapor.json`. |
 | V13 `quit` | shared | Quit Vapor stops the daemon and ends the app, and nothing starts them again. |
 | V20 `state-unconfigured` | shared | With no sync profile the app shows Not set up, with the daemon's reason. |

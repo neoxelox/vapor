@@ -269,6 +269,14 @@ func theProfilesAreListedOnlyToTellTurnedOffFromNotSetUp() {
   #expect(reads.readings.last?.everyProfileIsOff == true)
   #expect(lists(empty("every profile is disabled (home)")) == 0)
   #expect(reads.readings.last?.everyProfileIsOff == true, "the last answer stands")
+
+  // A profile that was just added, before the daemon took it.
+  reads.controller.profileList = [
+    SyncProfile(id: "home", name: "Home", providerKind: "gdrive"),
+    SyncProfile(id: "work", name: "Work", providerKind: "gdrive", isEnabled: false),
+  ]
+  #expect(lists(empty("no sync profile yet")) == 1)
+  #expect(reads.readings.last?.everyProfileIsOff == false)
 }
 
 @Test

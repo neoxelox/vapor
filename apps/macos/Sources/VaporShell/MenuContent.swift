@@ -26,8 +26,9 @@ public struct MenuContent: Equatable, Sendable {
     guard reason.count > reasonLengthMax else {
       return reason
     }
-    if let end = reason.firstRange(of: /[.!?]\s/)?.lowerBound {
-      let sentence = reason[...end]
+    // A full stop in a path ends no sentence: `/Users/mary/Dr. Smith`.
+    if let end = reason.firstMatch(of: /(?:^|\s)[^\s\/]+[.!?](?=\s)/)?.range.upperBound {
+      let sentence = reason[..<end]
       if sentence.count <= reasonLengthMax {
         return String(sentence)
       }
@@ -41,8 +42,11 @@ public struct MenuContent: Equatable, Sendable {
 
 extension AppShellViewModel {
   public var menuContent: MenuContent {
-    // A daemon that did not start with the app was nobody's click.
-    let reason = failureSentence(of: [.bootstrap]) ?? statusReason
+    let action = state.stateAction
+    // A start that failed shows at the item that starts sync. The one
+    // with the app was nobody's click, and not every state has that item.
+    let failedStart = failureSentence(of: [.bootstrap])
+    let reason = (action == .start ? nil : failedStart) ?? statusReason
     let shortReason = MenuContent.short(reason)
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
       // macOS dims an item that is off, and this is the one to read.
@@ -56,9 +60,10 @@ extension AppShellViewModel {
         detail: failureSentence(of: [.startAtLogin]), isChecked: state.autoLaunchEnabled),
       .quit: .init(title: localized("menubar_quit_vapor")),
     ]
-    if let action = state.stateAction {
+    if let action {
       items[.stateAction] = .init(
-        title: title(of: action), detail: failureSentence(of: [.acknowledgeCrashLoop]))
+        title: title(of: action),
+        detail: action == .start ? failedStart : failureSentence(of: [.acknowledgeCrashLoop]))
     }
     items[state.isPaused ? .resume : .pause] = syncItem(
       state.isPaused ? "menubar_resume" : "menubar_pause", [.pause, .resume])
@@ -106,8 +111,12 @@ extension AppShellViewModel {
   private func act(on action: StateAction) {
     switch action {
     case .showQuestion:
+      // A build with no pane for the questions says in the state what
+      // the question is about.
+      let questions = AccessibilityID.Sidebar.decisions
       openMainWindow(
-        onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.decisions)
+        onProfile: state.worstProfile?.id,
+        pane: panes.contains(questions) ? questions : AccessibilityID.Sidebar.dashboard)
     case .signIn:
       openMainWindow(
         onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.dashboard)

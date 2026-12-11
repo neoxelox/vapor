@@ -129,6 +129,11 @@ func theMenuShortensALongReasonAtASentenceOrAtAWord() {
   // A full stop inside a name ends no sentence.
   let name = "photo.of.mary.jpg: " + sentence(limit)
   #expect(MenuContent.short(name).hasPrefix("photo.of.mary.jpg: word"))
+  let path = "The local root /Users/mary/Dr. Smith is missing. "
+  #expect(MenuContent.short(path + sentence(limit)) == path.dropLast())
+  #expect(
+    MenuContent.short("The local root /Users/mary/Dr. " + sentence(limit)).hasSuffix("word…"),
+    "a path that is cut says so")
   let oneWord = MenuContent.short(String(repeating: "a", count: limit + 1))
   #expect(oneWord.count == limit && oneWord.hasSuffix("…"))
 }
@@ -177,6 +182,17 @@ func theMenuSaysWhyTheLastClickDidNotWorkUnderTheItemOfTheClick() throws {
     #expect(!failed.values.contains { !$0.isEnabled }, "macOS dims the reason of \(action)")
   }
 
+  // A start that the user can try again says why it did not work at its
+  // item, and all of it.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .stoppedExpected, autoLaunchEnabled: true),
+      status: nil))
+  let long = "launchd said no. " + String(repeating: "It gave a long reason. ", count: 10)
+  app.viewModel.state.actionFailure = ActionFailure(action: .bootstrap, reason: long)
+  #expect(app.viewModel.menuContent.items[.stateAction]?.detail?.hasSuffix(long) == true)
+  #expect(app.viewModel.menuContent.items[.status]?.detail?.contains("launchd") == false)
+
   // The Overview shows the failure of one profile.
   app.viewModel.state.actionFailure = ActionFailure(
     action: .pause, profileId: "work", reason: "launchd said no")
@@ -221,10 +237,16 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
   #expect(opened == ["window"])
   #expect(app.viewModel.selectedProfileID == "work")
   #expect(app.viewModel.selectedPane == sidebar.decisions)
+  // In a build with no such pane, the state says what the question is.
+  app.viewModel.panes = [sidebar.dashboard, sidebar.diagnostics]
+  app.viewModel.selectedPane = sidebar.diagnostics
+  app.viewModel.choose(.stateAction)
+  #expect(app.viewModel.selectedPane == sidebar.dashboard)
+  app.viewModel.selectedPane = sidebar.diagnostics
   // The state itself leads to where the window explains it.
   app.viewModel.openMainWindow(onProfile: "home")
   app.viewModel.choose(.status)
-  #expect(opened == ["window", "window", "window"])
+  #expect(opened == ["window", "window", "window", "window"])
   #expect(app.viewModel.selectedProfileID == "work")
   #expect(app.viewModel.selectedPane == sidebar.dashboard)
 

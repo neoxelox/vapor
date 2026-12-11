@@ -141,9 +141,9 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   private var followUps: [TimeInterval] = []
   /// The open questions, `nil` when their list could not be read.
   private var listedQuestions = Remembered<[QuestionCount], OpenQuestionList?>()
-  /// Whether the install has a profile at all, by the reason that the
-  /// daemon gives for running none.
-  private var hasProfiles = Remembered<String?, Bool>()
+  /// Whether there are profiles and each one is switched off, by the
+  /// reason that the daemon gives for running none.
+  private var profilesAreOff = Remembered<String?, Bool>()
   private var isStopped = false
 
   /// `onReading` gets `lastRequest` as it was when the read began.
@@ -242,7 +242,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
         return
       }
       self.listedQuestions.forget()
-      self.hasProfiles.forget()
+      self.profilesAreOff.forget()
       if self.open.isEmpty {
         self.serve { reading, _ in reading.isSettled }
       } else {
@@ -313,11 +313,13 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
 
   private func everyProfileIsOff(in status: DaemonStatusSnapshot) -> Bool {
     guard status.runState == VaporConstants.RunState.unconfigured else {
-      hasProfiles.forget()
+      profilesAreOff.forget()
       return false
     }
-    return hasProfiles.answer(for: status.runReason) {
-      list("profiles") { try manager.profiles() }?.isEmpty == false
+    return profilesAreOff.answer(for: status.runReason) {
+      // A profile that is on is one that the daemon did not take yet.
+      let profiles = list("profiles") { try manager.profiles() } ?? []
+      return !profiles.isEmpty && !profiles.contains(where: \.isEnabled)
     }
   }
 

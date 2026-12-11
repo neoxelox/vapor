@@ -26,15 +26,18 @@ final class VaporAppDelegate: NSObject, NSApplicationDelegate {
   }
 
   /// A start of Vapor while it runs, from Finder or Spotlight, opens the
-  /// main window, as the menu does. With a window on the screen macOS
-  /// only brings Vapor to the front.
+  /// main window, as the menu does, also when only Settings is open. With
+  /// the main window on the screen macOS only brings Vapor to the front.
   func applicationShouldHandleReopen(
     _ sender: NSApplication, hasVisibleWindows: Bool
   ) -> Bool {
-    if !hasVisibleWindows {
+    let showsMainWindow = sender.windows.contains {
+      $0.identifier?.rawValue == AccessibilityID.mainWindow && $0.isVisible
+    }
+    if !showsMainWindow {
       viewModel?.openMainWindow()
     }
-    return hasVisibleWindows
+    return showsMainWindow
   }
 
   /// Vapor goes on in the menu bar with no window open.
