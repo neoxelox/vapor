@@ -126,6 +126,19 @@ fn status_without_a_daemon_fails_with_the_reason_on_stderr_only() {
     assert!(stdout(&output).is_empty());
 }
 
+/// With a throwaway home no service manager is reached, so the command
+/// fails before it reads a job.
+#[test]
+fn a_service_command_that_fails_prints_one_line_on_stderr_and_no_json() {
+    let home = TempDir::new().expect("home");
+    let output = vapor(home.path(), &["service", "uninstall", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty(), "{:?}", stdout(&output));
+    let message = stderr(&output);
+    assert!(message.starts_with("vapor: "), "{message:?}");
+    assert_eq!(message.trim_end().lines().count(), 1, "{message:?}");
+}
+
 /// The exit codes of `core/cli/README.md`, command by command, on a
 /// fresh runtime directory with no daemon.
 #[test]
@@ -398,6 +411,53 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     assert!(removed.status.success(), "{}", stderr(&removed));
     let listed = vapor(home.path(), &["profiles", "list"]);
     assert!(stdout(&listed).contains("vapor init"));
+}
+
+#[test]
+fn a_folder_that_overlaps_the_runtime_files_is_refused_in_a_command_and_in_the_file() {
+    let temp = TempDir::new().expect("temp");
+    let home = temp.path().join("vapor-data");
+    let local = temp.path().to_string_lossy().into_owned();
+    let add = |local: &str| {
+        vapor(
+            &home,
+            &[
+                "profiles",
+                "add",
+                "--provider",
+                "gdrive",
+                "--local",
+                local,
+                "--cloud",
+                "/Vapor",
+            ],
+        )
+    };
+    let databases = home.join("state").join("profiles");
+    for folder in [&local, &databases.to_string_lossy().into_owned()] {
+        let refused = add(folder);
+        assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+        assert!(
+            stderr(&refused).contains("holds files that Vapor itself works with"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+
+    let added = add(&temp.path().join("docs").to_string_lossy());
+    assert!(added.status.success(), "{}", stderr(&added));
+    let file = home.join("vapor.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("vapor.json")).expect("JSON");
+    config["localRoot"] = local.into();
+    std::fs::write(&file, config.to_string()).expect("an edit by hand");
+    let edited = vapor(&home, &["profiles", "set", "default", "--mode", "two-way"]);
+    assert_eq!(edited.status.code(), Some(1), "{}", stdout(&edited));
+    assert!(
+        stderr(&edited).contains("holds files that Vapor itself works with"),
+        "{}",
+        stderr(&edited)
+    );
 }
 
 #[test]

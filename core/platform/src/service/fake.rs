@@ -26,6 +26,7 @@ struct InnerState {
     other_definition: Option<Vec<(String, String)>>,
     /// The service manager holds the job, and its definition is gone.
     definition_lost: bool,
+    uninstall_refused: bool,
 }
 
 impl InnerState {
@@ -55,6 +56,7 @@ impl InMemoryServiceInstaller {
                 processes_started: 0,
                 other_definition: None,
                 definition_lost: false,
+                uninstall_refused: false,
             }),
         }
     }
@@ -103,6 +105,12 @@ impl InMemoryServiceInstaller {
         }
     }
 
+    /// The service manager refuses every uninstall from now on, and the
+    /// job stays.
+    pub fn refuse_uninstall_for_testing(&self) {
+        self.lock().uninstall_refused = true;
+    }
+
     /// The process of the job that runs now: a number that is new for
     /// each process the job had.
     pub fn process_for_testing(&self) -> Option<u64> {
@@ -147,6 +155,11 @@ impl ServiceInstaller for InMemoryServiceInstaller {
     fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
         self.record("uninstall");
         let mut inner = self.lock();
+        if inner.uninstall_refused {
+            return Err(ServiceInstallError::Backend(Box::new(
+                std::io::Error::other("the service manager refused the uninstall"),
+            )));
+        }
         // An uninstall finds the job by its definition.
         if inner.definition_lost {
             return Ok(());

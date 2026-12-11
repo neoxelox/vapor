@@ -22,13 +22,15 @@ Tasks: `docs/tasks/core.md`.
   Rust CLI can share one file.
 - `DaemonLifecycleManager`: orchestrator (`bootstrap_if_needed`,
   `register_for_auto_launch`, `unregister_for_auto_launch`,
-  `record_auto_launch`, `register_unexpected_daemon_exit`,
-  `start_daemon_if_allowed`, `stop_daemon_for_termination`,
-  `replace_daemon`, `acknowledge_crash_loop_pause`). The service half
-  and the key are separate calls: the CLI writes the key once the
-  service agrees. A restart is `replace_daemon`, never a stop and a
-  start: a stop says that the daemon is not meant to run. A start that
-  the guard holds says that it is, so a later check does that start.
+  `record_auto_launch`, `forget_unregistered_daemon`,
+  `register_unexpected_daemon_exit`, `start_daemon_if_allowed`,
+  `stop_daemon_for_termination`, `replace_daemon`,
+  `acknowledge_crash_loop_pause`). The service half and the key are
+  separate calls: the CLI writes the key once the service agrees, and
+  a removal forgets the pause and the stop of the daemon after the key.
+  A restart is `replace_daemon`, never a stop and a start: a stop says
+  that the daemon is not meant to run. A start that the guard holds
+  says that it is, so a later check does that start.
 - `OwnedInstaller`: a `ServiceInstaller` bound to the runtime directory
   of one install. A job of another install, or one whose install cannot
   be proven, refuses every write and runs no command of the service

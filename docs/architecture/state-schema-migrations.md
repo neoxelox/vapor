@@ -10,6 +10,11 @@ Durable queue/state schema rules for daemon persistence.
 - The schema version is explicit and persisted (`schema_meta`).
 - A database the build cannot use is set aside, never deleted and
   never half-read.
+- Only SQLite opens the file of a database. A process that closes one
+  descriptor of a file loses every POSIX lock that it holds on it, also
+  the locks of its other connection. A `vapor` command then takes
+  itself for the last user and removes the write-ahead log, and what
+  the daemon writes after that is lost with a crash.
 
 ## Before GA: no migrations
 

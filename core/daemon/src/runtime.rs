@@ -4459,10 +4459,17 @@ impl DaemonRuntime {
                 // still the first of the start.
                 self.first_cloud_probe_pending = first_probe;
                 // The answer is tried again after its wait, and the user
-                // reads why in the log.
+                // reads why in the log and in the status.
                 if let Some(decision_id) = answer
                     && let Some(decision) = self.state_db.decision(decision_id)?
                 {
+                    self.say_why_a_root_answer_waits(
+                        crate::root_identity::RootSide::Cloud,
+                        crate::root_identity::cloud_answer_waits_reason(
+                            &self.sync_scope.cloud_root,
+                            &message,
+                        ),
+                    );
                     self.retry_decision_later(&decision, message.clone(), tick_now);
                 }
                 logging::debug(
@@ -4942,6 +4949,11 @@ impl DaemonRuntime {
             return;
         }
         if let Some(hold) = self.root_holds.any() {
+            // A hold that opens during a pause does not show over it
+            // either. The end of the pause comes here again.
+            if self.app.snapshot().run_state == RunState::Paused {
+                return;
+            }
             let reason = hold.reason.clone();
             // A merge asks nothing of the user.
             let state = match hold.merging {
@@ -5487,6 +5499,22 @@ impl DaemonRuntime {
             self.app.set_run_state(RunState::Error, reason);
         }
         Ok(())
+    }
+
+    /// The hold of `side` names why the answer to its question is not
+    /// carried out yet. The status would else go on with the question
+    /// that the user answered.
+    fn say_why_a_root_answer_waits(
+        &mut self,
+        side: crate::root_identity::RootSide,
+        reason: String,
+    ) {
+        if let Some(hold) = self.root_holds.slot(side)
+            && hold.reason != reason
+        {
+            hold.reason = reason;
+            self.restore_run_state_after_root_recovery("a root answer waits");
+        }
     }
 
     /// Holds the profile because a root went away, with a `root-missing`
@@ -8890,7 +8918,18 @@ impl DaemonRuntime {
                     look => look,
                 };
                 match look {
-                    LocalRootLook::CannotMake(error) | LocalRootLook::Present(Err(error)) => {
+                    LocalRootLook::CannotMake(error) => {
+                        self.say_why_a_root_answer_waits(
+                            side,
+                            crate::root_identity::cannot_make_reason(&root, &error),
+                        );
+                        return Err(error);
+                    }
+                    LocalRootLook::Present(Err(error)) => {
+                        self.say_why_a_root_answer_waits(
+                            side,
+                            crate::root_identity::cannot_take_reason(&root, &error),
+                        );
                         return Err(error);
                     }
                     LocalRootLook::Elsewhere(path) => {
@@ -28824,6 +28863,209 @@ mod tests {
         );
         fixture.converge(30);
         assert!(fixture.cloud_root.join("kept.txt").is_file());
+    }
+
+    /// The status says why the answer waits, and no longer asks what
+    /// the user answered.
+    fn assert_the_status_says(fixture: &BidirectionalFixture, parts: &[&str]) {
+        let snapshot = fixture.runtime.app.snapshot();
+        assert_eq!(snapshot.run_state, RunState::Error);
+        for part in parts {
+            assert!(
+                snapshot.reason.contains(part),
+                "{part:?} is not in {:?}",
+                snapshot.reason
+            );
+        }
+        assert!(
+            !snapshot.reason.contains("is missing"),
+            "{:?}",
+            snapshot.reason
+        );
+    }
+
+    /// Ticks until a try of the answer failed and waits for the next.
+    fn tick_until_the_answer_waits(fixture: &mut BidirectionalFixture) {
+        for _ in 0..20 {
+            if !fixture.runtime.decision_retries.is_empty() {
+                return;
+            }
+            tick_on_the_wall_clock(fixture, 1_000);
+        }
+        panic!("the answer was not tried");
+    }
+
+    #[test]
+    fn an_answer_about_the_cloud_root_that_fails_shows_its_cause_in_the_status() {
+        use crate::root_identity::{DECISION_KIND, OPTION_REATTACH, RootSide};
+        for option in ["recreate", OPTION_REATTACH] {
+            let (mut fixture, calls, mut question) = a_cloud_root_that_went();
+            if option == OPTION_REATTACH {
+                std::fs::create_dir_all(&fixture.cloud_root).expect("another folder");
+                let asked = |fixture: &BidirectionalFixture| {
+                    fixture.open_root_question(DECISION_KIND, RootSide::Cloud)
+                };
+                assert!(fixture.tick_until(6_000, |fixture| asked(fixture).is_some()));
+                question = asked(&fixture).expect("question").id;
+            }
+            calls
+                .adopt_fails
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            fixture
+                .runtime
+                .state_db_mut()
+                .resolve_decision(question, option, timestamp_ms(fixture.now_ms))
+                .expect("resolve");
+            tick_until_the_answer_waits(&mut fixture);
+            let cloud_root = fixture.cloud_root.display().to_string();
+            assert_the_status_says(
+                &fixture,
+                &[
+                    "your answer about the cloud root",
+                    &cloud_root,
+                    "the request got no answer",
+                ],
+            );
+            assert!(tick_until_applied(&mut fixture, question), "{option}");
+            fixture.converge(30);
+            assert!(fixture.cloud_root.join("kept.txt").is_file(), "{option}");
+            assert_eq!(
+                fixture.runtime.app.snapshot().run_state,
+                RunState::Running,
+                "{option}"
+            );
+        }
+    }
+
+    /// A hold of a root that gets another reason, or a cloud that goes
+    /// away meanwhile, ends no pause of the user.
+    #[test]
+    fn an_answer_that_waits_leaves_a_pause_in_the_status() {
+        let (mut fixture, calls, question) = a_cloud_root_that_went();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_pause();
+        fixture.tick(1_000);
+        let paused = |fixture: &BidirectionalFixture| {
+            let snapshot = fixture.runtime.app.snapshot();
+            assert_eq!(snapshot.run_state, RunState::Paused, "{}", snapshot.reason);
+        };
+        paused(&fixture);
+
+        calls
+            .adopt_fails
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        answer_recreate(&mut fixture, question);
+        tick_until_the_answer_waits(&mut fixture);
+        paused(&fixture);
+
+        *calls.root_fails.lock().expect("fails") = Some(vapor_providers::ProviderError::transient(
+            "no route to the cloud",
+        ));
+        assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.cloud_root_away));
+        paused(&fixture);
+
+        control.request_resume();
+        fixture.tick(1_000);
+        assert_the_status_says(&fixture, &["your answer about the cloud root"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recreate_of_the_local_root_that_the_system_refuses_shows_its_cause_in_the_status() {
+        use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        fixture.write_local("kept.txt", b"kept");
+        fixture.converge(12);
+        std::fs::remove_dir_all(&fixture.watch_root).expect("delete");
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture
+                .open_root_question(MISSING_DECISION_KIND, RootSide::Local)
+                .is_some()
+        }));
+        let question = fixture
+            .open_root_question(MISSING_DECISION_KIND, RootSide::Local)
+            .expect("question")
+            .id;
+        let above = fixture.watch_root.parent().expect("parent").to_path_buf();
+        let new_folders = |permitted: bool| {
+            let mode = if permitted { 0o755 } else { 0o555 };
+            std::fs::set_permissions(&above, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        new_folders(false);
+        if std::fs::create_dir(above.join("probe")).is_ok() {
+            // Permissions do not stop this user.
+            new_folders(true);
+            return;
+        }
+        answer_recreate(&mut fixture, question);
+        let tried = fixture.tick_until(1_000, |fixture| {
+            !fixture.runtime.decision_retries.is_empty()
+        });
+        new_folders(true);
+        assert!(tried, "the answer was not tried");
+        let local_root = fixture.watch_root.display().to_string();
+        assert_the_status_says(
+            &fixture,
+            &[
+                "cannot make the local root",
+                &local_root,
+                "permission denied",
+            ],
+        );
+        assert!(tick_until_applied(&mut fixture, question));
+        assert!(fixture.watch_root.is_dir(), "the order is carried out");
+        assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reattach_whose_folder_cannot_be_read_shows_its_cause_in_the_status() {
+        use crate::root_identity::{DECISION_KIND, OPTION_REATTACH, RootSide};
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        std::fs::remove_dir_all(&fixture.watch_root).expect("remove");
+        std::fs::create_dir_all(&fixture.watch_root).expect("another folder");
+        vapor_providers::root_marker::write_marker(&fixture.watch_root, "other", SystemTime::now())
+            .expect("its marker");
+        let asked = |fixture: &BidirectionalFixture| {
+            fixture.open_root_question(DECISION_KIND, RootSide::Local)
+        };
+        assert!(fixture.tick_until(6_000, |fixture| asked(fixture).is_some()));
+        let question = asked(&fixture).expect("question").id;
+
+        let marker = fixture
+            .watch_root
+            .join(constants::provider::ROOT_MARKER_FILE_NAME);
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::read(&marker).is_ok() {
+            // Permissions do not stop this user.
+            return;
+        }
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question, OPTION_REATTACH, timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        let tried = fixture.tick_until(1_000, |fixture| {
+            !fixture.runtime.decision_retries.is_empty()
+        });
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).expect("unlock");
+        assert!(tried, "the answer was not tried");
+        let local_root = fixture.watch_root.display().to_string();
+        assert_the_status_says(
+            &fixture,
+            &[
+                "the local root",
+                &local_root,
+                "is there, but Vapor cannot use it yet",
+            ],
+        );
+        assert!(tick_until_applied(&mut fixture, question));
+        assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
     }
 
     #[test]

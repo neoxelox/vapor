@@ -389,16 +389,26 @@ pub fn ensure_private_directory(path: &std::path::Path) -> std::io::Result<()> {
     fs::create_dir_all(path)
 }
 
+/// Makes `path` when it is not there, and limits it to this user.
+///
+/// A file that is there is never opened. A process that closes one
+/// descriptor of a file loses every POSIX lock that it holds on the
+/// file, also the locks of another open connection to a SQLite
+/// database. A program that looks at the database then takes itself for
+/// the last user and removes the write-ahead log, and the connection
+/// goes on writing to a file that no one can read.
 #[cfg(unix)]
 pub fn ensure_private_file(path: &std::path::Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_directory(parent)?;
     }
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(constants::runtime::PRIVATE_FILE_MODE)
-        .open(path)?;
+    if !path.is_file() {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(constants::runtime::PRIVATE_FILE_MODE)
+            .open(path)?;
+    }
     fs::set_permissions(
         path,
         fs::Permissions::from_mode(constants::runtime::PRIVATE_FILE_MODE),
@@ -769,6 +779,25 @@ mod tests {
 
         assert_eq!(directory_mode, constants::runtime::PRIVATE_DIRECTORY_MODE);
         assert_eq!(file_mode, constants::runtime::PRIVATE_FILE_MODE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_file_makes_a_file_that_is_there_private_and_never_opens_it() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let file = temp_dir.path().join("vapor.sqlite");
+        fs::write(&file, b"kept").expect("file");
+        // Wider than private first. Then no permission at all, which
+        // refuses an open and lets a change of the mode through.
+        for before in [0o666, 0o000] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(before)).expect("mode");
+
+            ensure_private_file(&file).expect("the file is not opened");
+
+            let mode = fs::metadata(&file).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, constants::runtime::PRIVATE_FILE_MODE, "{before:o}");
+            assert_eq!(fs::read(&file).expect("read"), b"kept");
+        }
     }
 
     #[cfg(unix)]

@@ -360,7 +360,7 @@ impl LimitsInEffect {
         let mut seen_ids = BTreeSet::new();
         for profile in &config.profiles {
             let id = profile.id.trim();
-            if !crate::profiles::is_valid_profile_id(id) || !seen_ids.insert(id) {
+            if crate::profiles::profile_id_problem(id).is_some() || !seen_ids.insert(id) {
                 continue;
             }
             if !profile.enabled.unwrap_or(true) {

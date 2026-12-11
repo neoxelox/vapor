@@ -808,13 +808,23 @@ pub fn cannot_make_reason(root: &Path, cause: &str) -> String {
     )
 }
 
-/// Why a profile waits after a `recreate` answer made its local root,
-/// when the profile could not take the folder.
+/// Why a profile waits while the folder that an answer made or named as
+/// its local root cannot be taken.
 pub fn cannot_take_reason(root: &Path, cause: &str) -> String {
     format!(
         "the local root {} is there, but Vapor cannot use it yet: {cause}. \
          Vapor tries again on its own",
         root.display()
+    )
+}
+
+/// Why a profile waits while the answer to a question about its cloud
+/// root is not carried out. It does not say whether the folder is there:
+/// a try whose request got no answer does not know it.
+pub fn cloud_answer_waits_reason(cloud_root: &str, cause: &str) -> String {
+    format!(
+        "your answer about the cloud root {cloud_root} is not carried out yet: {cause}. \
+         Vapor tries again on its own"
     )
 }
 

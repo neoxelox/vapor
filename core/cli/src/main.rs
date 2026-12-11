@@ -1875,14 +1875,6 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
         let now = Instant::now();
         let outcome = match request {
             ServiceRequest::AutoLaunch { wanted, stop_now } => {
-                // What the job carries, read before an uninstall removes it.
-                let carried = match (&service.jobs, wanted) {
-                    (Ok(jobs), false) => vapor_platform::ServiceInstaller::installed_environment(
-                        jobs.daemon.as_ref(),
-                    )
-                    .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
                 let running_build = if wanted { running_daemon_build() } else { None };
                 let result = service_cmd::set_auto_launch(
                     wanted,
@@ -1895,9 +1887,6 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
                 // On stderr: stdout carries the answer a surface parses.
                 for note in &result.notes {
-                    eprintln!("vapor: {note}");
-                }
-                if let Some(note) = service_cmd::uninstalled_secret_command_note(&carried) {
                     eprintln!("vapor: {note}");
                 }
                 if wanted {

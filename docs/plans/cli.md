@@ -124,8 +124,11 @@ profile without it.
   install` and `config set autoLaunch true` register both jobs;
   `service uninstall`, `config set autoLaunch false`, and `init
   --auto-launch off` remove them. Each writes the key once the
-  service agrees, and a step that fails before that leaves the key and
-  the jobs as they were. A job of another install, or one that cannot be
+  service agrees, and a step that fails before that leaves the key as
+  it was. `true` then removes the jobs that it registered. `false`
+  registers nothing again for a daemon job that is gone, because a
+  registration starts the daemon; its error says to run the command
+  again. A job of another install, or one that cannot be
   proven to be this install's, is never changed: the command refuses,
   or for `false` writes the key and says that the job stays. A `HOME`
   that is not the home of the account reaches no service manager.
