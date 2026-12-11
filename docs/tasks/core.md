@@ -592,6 +592,16 @@ is not counted as open work (`README.md`).
       the calls like it), so a path that leads to another folder writes
       nothing there. Found by the review of the pull request that takes
       a cloud root by its identity, 2026-12-06.
+- [ ] P-65 The commit of an upload on a disk works through the open
+      folder. Today it works by path: the exchange of the two files,
+      the removal of the replaced one, and the tag file next to the
+      target. It matters when the folder gets another name between two
+      of these calls. The replaced version or the tag file then stays
+      in the renamed folder, under a hidden name or with no object,
+      and when another writer landed a version in the same moment,
+      that version is the hidden one. P-60 is the same idea for the
+      root. Found by the review of the pull request that cleans up
+      after an upload that does not land, 2026-12-11.
 - [ ] P-61 Check the count of the Google Drive cache by path. A walk
       or a listing keeps nothing that it found when any trust of a
       folder was dropped while one of its requests ran, wherever that
