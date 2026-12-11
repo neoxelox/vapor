@@ -12,6 +12,7 @@ pub mod keychain;
 pub mod menu;
 pub mod sign_in;
 pub mod states;
+pub mod trash;
 pub mod window;
 
 pub fn all() -> Vec<Scenario> {
@@ -22,6 +23,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(states::scenarios());
     list.extend(menu::scenarios());
     list.extend(window::scenarios());
+    list.extend(trash::scenarios());
     list.extend(finder::scenarios());
     list.extend(keychain::scenarios());
     list.extend(sign_in::scenarios());

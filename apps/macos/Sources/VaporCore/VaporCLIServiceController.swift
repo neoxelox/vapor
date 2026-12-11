@@ -17,9 +17,9 @@ public struct VaporCLIResult: Equatable, Sendable {
 /// that returns canned JSON; production uses `ProcessVaporCLIRunner`.
 public protocol VaporCLIRunning {
   func run(arguments: [String]) throws -> VaporCLIResult
-  /// The same, for the one command that waits on a person (the browser
-  /// sign-in): it needs a longer bound than a lifecycle round trip, and
-  /// the person can end it.
+  /// The same, for a command that needs a longer bound than a lifecycle
+  /// round trip: a change of the trash, and the browser sign-in, which
+  /// waits on a person who can end it.
   func run(
     arguments: [String], timeoutSeconds: Int, cancellation: VaporCLICancellation
   ) throws -> VaporCLIResult
@@ -316,6 +316,72 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return TimelineEventList(oldestFirst: events, isTruncated: response.truncated ?? false)
   }
 
+  public func trashListing() throws -> TrashListing {
+    let arguments = ["trash", "list", "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: TrashResponse = try decode(data: data, arguments: arguments)
+    let items = response.entries.map {
+      TrashItem(
+        id: TrashItem.ID(profileId: $0.profileId, location: $0.location, entry: $0.id),
+        originalPath: $0.originalPath,
+        isFolder: $0.kind == VaporConstants.Trash.folderKind,
+        reason: $0.reason,
+        removedAtMs: $0.discardedAtMs,
+        sizeBytes: $0.sizeBytes)
+    }
+    let marks = response.places.map {
+      (TrashPlace(profileId: $0.profileId, location: $0.location), $0.mark)
+    }
+    let unread = response.unread.map {
+      UnreadTrash(
+        place: TrashPlace(profileId: $0.profileId, location: $0.location),
+        path: $0.path, reason: $0.reason)
+    }
+    return TrashListing(
+      items: items, marks: Dictionary(marks) { first, _ in first }, unread: unread,
+      problems: response.problems)
+  }
+
+  public func restore(_ item: TrashItem.ID) throws -> String {
+    let arguments = [
+      "trash", "restore", item.entry, "--profile", item.profileId,
+      "--location", item.location.rawValue, "--json",
+    ]
+    let response: RestoreResponse = try changeTrash(arguments)
+    return response.restoredTo
+  }
+
+  public func emptyTrash(in place: TrashPlace, mark: String) throws -> Int {
+    let arguments = [
+      "trash", "empty", "--yes", "--profile", place.profileId,
+      "--location", place.location.rawValue, "--mark", mark, "--json",
+    ]
+    let response: EmptyTrashResponse = try changeTrash(arguments)
+    return response.removed
+  }
+
+  /// A refusal exits non-zero with its reason on stdout. A command that
+  /// failed before it had an answer has it on stderr.
+  private func changeTrash<Response: Decodable>(_ arguments: [String]) throws -> Response {
+    logRun(arguments)
+    let result = try runner.run(
+      arguments: arguments, timeoutSeconds: VaporConstants.Trash.commandTimeoutSeconds,
+      cancellation: VaporCLICancellation())
+    if result.exitCode != 0,
+      let refusal = try? JSONDecoder().decode(
+        TrashRefusal.self, from: Data(result.standardOutput.utf8))
+    {
+      if refusal.code == VaporConstants.Trash.refusedChanged {
+        throw TrashChanged()
+      }
+      if let cause = refusal.code.flatMap(RestoreRefusal.init(code:)) {
+        throw cause
+      }
+      throw VaporCLIServiceError.refused(arguments: arguments, reason: refusal.message)
+    }
+    return try decode(data: output(of: result, arguments: arguments), arguments: arguments)
+  }
+
   public func reconcile() throws {
     try control("reconcile")
   }
@@ -411,6 +477,53 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
     let entries: [Entry]?
     let truncated: Bool?
+  }
+
+  /// Mirrors `core/cli/src/commands/trash.rs::TrashListReport`.
+  private struct TrashResponse: Decodable {
+    struct Entry: Decodable {
+      let profileId: String
+      let location: TrashLocation
+      let id: String
+      let originalPath: String
+      let kind: String
+      let reason: String
+      let discardedAtMs: UInt64
+      let sizeBytes: UInt64
+    }
+
+    struct Place: Decodable {
+      let profileId: String
+      let location: TrashLocation
+      let mark: String
+    }
+
+    struct Unread: Decodable {
+      let profileId: String
+      let location: TrashLocation
+      let path: String
+      let reason: String
+    }
+
+    let entries: [Entry]
+    let places: [Place]
+    let unread: [Unread]
+    let problems: [String]
+  }
+
+  private struct TrashRefusal: Decodable {
+    let code: String?
+    let message: String
+  }
+
+  /// Mirrors `core/cli/src/commands/trash.rs::RestoreReport`.
+  private struct RestoreResponse: Decodable {
+    let restoredTo: String
+  }
+
+  /// Mirrors `core/cli/src/commands/trash.rs::EmptyReport`.
+  private struct EmptyTrashResponse: Decodable {
+    let removed: Int
   }
 
   private struct StatusResponse: Decodable {

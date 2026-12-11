@@ -275,6 +275,18 @@ public protocol LaunchAgentControlling {
   /// What the running daemon did of late (`vapor timeline --json`).
   /// Throws when the daemon is not running.
   func timeline() throws -> TimelineEventList
+  /// What Vapor removed and keeps, of every profile (`vapor trash list
+  /// --json`). Needs no daemon, as the two below.
+  func trashListing() throws -> TrashListing
+  /// Puts an item back (`vapor trash restore --json`) at its old path,
+  /// or next to it when that path is taken. Returns where it is.
+  func restore(_ item: TrashItem.ID) throws -> String
+  /// Deletes for good what one place holds (`vapor trash empty --yes
+  /// --json`). Asks nothing: the caller has the confirmation of the
+  /// user. Returns how many items went. Throws `TrashChanged` when the
+  /// place holds another set than the one that `mark` names, or cannot be
+  /// read.
+  func emptyTrash(in place: TrashPlace, mark: String) throws -> Int
   /// Signs the profile in to its provider again (`vapor auth login
   /// --profile <profile> --browser`; the profile's provider decides the
   /// flow): the CLI opens the consent page and blocks until the browser
@@ -358,6 +370,12 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   public func openQuestions() throws -> OpenQuestionList { OpenQuestionList() }
 
   public func timeline() throws -> TimelineEventList { TimelineEventList() }
+
+  public func trashListing() throws -> TrashListing { TrashListing() }
+
+  public func restore(_: TrashItem.ID) throws -> String { "" }
+
+  public func emptyTrash(in _: TrashPlace, mark _: String) throws -> Int { 0 }
 
   public func signIn(profile _: String, cancellation _: VaporCLICancellation) throws {}
 }
@@ -528,6 +546,32 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// What the daemon did of late. Read-only, as `daemonStatus`.
   public func timeline() throws -> TimelineEventList {
     try launchAgentController.timeline()
+  }
+
+  /// What the trash holds. Read-only, as `daemonStatus`.
+  public func trashListing() throws -> TrashListing {
+    try launchAgentController.trashListing()
+  }
+
+  /// Puts an item of the trash back. Stays off the lifecycle queue, as
+  /// the empty below: both can take as long as the disk needs.
+  public func restore(_ item: TrashItem.ID) throws -> String {
+    let path = try launchAgentController.restore(item)
+    logger.info(
+      "Restored an item of the trash",
+      metadata: ["profile": item.profileId, "location": item.location.rawValue])
+    return path
+  }
+
+  public func emptyTrash(in place: TrashPlace, mark: String) throws -> Int {
+    let removed = try launchAgentController.emptyTrash(in: place, mark: mark)
+    logger.info(
+      "Emptied the trash",
+      metadata: [
+        "profile": place.profileId, "location": place.location.rawValue,
+        "removed": String(removed),
+      ])
+    return removed
   }
 
   /// Signs a profile in to its provider again. Stays off the lifecycle

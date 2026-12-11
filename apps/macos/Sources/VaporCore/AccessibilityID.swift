@@ -28,6 +28,7 @@ public enum AccessibilityID {
     public static let overview = "sidebar.overview"
     public static let activity = "sidebar.activity"
     public static let decisions = "sidebar.decisions"
+    public static let trash = "sidebar.trash"
     public static let diagnostics = "sidebar.diagnostics"
     public static let profileSwitcher = "sidebar.profile-switcher"
 
@@ -75,6 +76,33 @@ public enum AccessibilityID {
     /// Why the list is not a new one, and when it was read.
     public static let outdated = "activity.outdated"
     public static let lastRead = "activity.last-read"
+  }
+
+  /// The parts of a row carry the entry of its item, which is unique in
+  /// a profile, and the pane shows one profile.
+  public enum Trash {
+    /// What the pane says when it has no item to show, and why.
+    public static let message = "trash.message"
+    public static let messageDetail = "trash.message-detail"
+    public static let tryAgain = "trash.try-again"
+    public static let count = "trash.count"
+    public static let empty = "trash.empty"
+    public static let emptying = "trash.emptying"
+    public static let restoredBeside = "trash.restored-beside"
+    public static let notRestored = "trash.not-restored"
+    /// The trash of this device, or the one of the cloud folder, could
+    /// not be read.
+    public static let unreadDevice = "trash.unread.device"
+    public static let unreadCloud = "trash.unread.cloud"
+    /// The CLI could not tell every place of the trash.
+    public static let unreadPart = "trash.unread.part"
+    public static let confirmEmpty = "trash.confirm-empty"
+    public static let cancelEmpty = "trash.cancel-empty"
+
+    public static func name(_ entry: String) -> String { "trash.name.\(entry)" }
+    public static func path(_ entry: String) -> String { "trash.path.\(entry)" }
+    public static func facts(_ entry: String) -> String { "trash.facts.\(entry)" }
+    public static func restore(_ entry: String) -> String { "trash.restore.\(entry)" }
   }
 
   public enum Diagnostics {

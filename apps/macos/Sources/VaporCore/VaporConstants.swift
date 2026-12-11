@@ -316,6 +316,32 @@ public enum VaporConstants {
     public static let installProfileId = "daemon"
   }
 
+  /// What `vapor trash` says about an item, and why it refuses. The
+  /// reasons and the codes mirror `core/shared/src/constants.rs::trash::*`
+  /// per AGENTS.md §8.6.
+  public enum Trash {
+    /// The kind of an item that is a folder (`core/daemon/src/trash.rs`).
+    public static let folderKind = "directory"
+    /// A deletion that was made in the cloud.
+    public static let reasonCloudDelete = "cloud-delete"
+    /// A one-way mirror removed what its source does not have.
+    public static let reasonMirrorDelete = "mirror-delete"
+    /// A version of a conflicted file that the user did not keep.
+    public static let reasonConflict = "conflict"
+    /// Why `vapor trash empty` or `vapor trash restore` refused, as the
+    /// `code` of its JSON names it.
+    public static let refusedChanged = "trash-changed"
+    public static let refusedInUse = "trash-in-use"
+    public static let refusedGone = "trash-gone"
+    public static let refusedBlocked = "trash-blocked"
+    public static let refusedRestore = "trash-restore-failed"
+
+    /// How long the app waits for a restore and for an empty. A restore
+    /// between two disks copies the item, and an empty removes each file
+    /// on its own, so they get longer than another command.
+    public static let commandTimeoutSeconds = 1800
+  }
+
   public enum ServiceResult {
     public static let unchanged = "unchanged"
     public static let started = "started"

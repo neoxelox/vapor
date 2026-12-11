@@ -51,7 +51,7 @@ Available now:
 - 🛡 **Keep-both conflicts.** When two devices edit the same file, every version is kept and you pick the one to keep.
 - ❓ **Decisions.** When Vapor is not sure, it holds only those files and asks you a plain question.
 - 🔌 **Unplug-safe.** An unplugged drive, a swapped sync folder, or a disk mounted inside it never turns into deletions.
-- 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from. A cloud folder on a disk keeps what a deletion removes there too, and `vapor trash` restores from both.
+- 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from. A cloud folder on a disk keeps what a deletion removes there too. The Mac app and `vapor trash` restore from both.
 - ✂️ **Move detection.** A file or a whole folder that you rename or move syncs as a move, never as a new upload.
 - 🔤 **Case-safe names.** Two files that differ only in capitals never overwrite each other.
 - 🔂 **Loop prevention.** Vapor's own writes never bounce back as new changes.

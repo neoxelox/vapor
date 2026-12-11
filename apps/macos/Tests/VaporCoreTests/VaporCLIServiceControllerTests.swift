@@ -412,6 +412,162 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
 }
 
 @Test
+func trashListingDecodesTheListOfTheCLI() throws {
+  // Mirrors the `TrashListReport` lock in
+  // core/cli/src/commands/trash.rs.
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "entries": [
+          {"profileId": "default", "location": "device", "id": "1700000000000-0001",
+           "originalPath": "/r/Photos 2025", "kind": "directory", "reason": "cloud-delete",
+           "discardedAtMs": 1700000000000, "sizeBytes": 12},
+          {"profileId": "work", "location": "cloud", "id": "2023-11-14/docs/a.txt",
+           "originalPath": "/c/docs/a.txt", "kind": "file", "reason": "",
+           "discardedAtMs": 1699920000000, "sizeBytes": 5}
+        ],
+        "places": [
+          {"profileId": "default", "location": "device", "count": 1, "sizeBytes": 12,
+           "mark": "9f2c"},
+          {"profileId": "work", "location": "cloud", "count": 1, "sizeBytes": 5,
+           "mark": "41ab"}
+        ],
+        "unread": [
+          {"profileId": "work", "location": "device", "path": "/w/.vapor-trash",
+           "code": "unreadable", "reason": "Permission denied (os error 13)"}
+        ],
+        "problems": ["vapor.json cannot be read: it is cut off"]
+      }
+      """)
+
+  let listing = try VaporCLIServiceController(runner: runner).trashListing()
+
+  #expect(runner.invocations == [["trash", "list", "--json"]])
+  #expect(
+    listing.marks == [
+      TrashPlace(profileId: "default", location: .device): "9f2c",
+      TrashPlace(profileId: "work", location: .cloud): "41ab",
+    ])
+  #expect(
+    listing.unread == [
+      UnreadTrash(
+        place: TrashPlace(profileId: "work", location: .device), path: "/w/.vapor-trash",
+        reason: "Permission denied (os error 13)")
+    ])
+  #expect(listing.problems == ["vapor.json cannot be read: it is cut off"])
+  #expect(
+    listing.items == [
+      TrashItem(
+        id: TrashItem.ID(
+          profileId: "default", location: .device, entry: "1700000000000-0001"),
+        originalPath: "/r/Photos 2025", isFolder: true, reason: "cloud-delete",
+        removedAtMs: 1_700_000_000_000, sizeBytes: 12),
+      TrashItem(
+        id: TrashItem.ID(profileId: "work", location: .cloud, entry: "2023-11-14/docs/a.txt"),
+        originalPath: "/c/docs/a.txt", removedAtMs: 1_699_920_000_000, sizeBytes: 5),
+    ])
+  #expect(listing.items.map(\.name) == ["Photos 2025", "a.txt"])
+}
+
+@Test
+func aTrashListOfAnotherShapeIsNoEmptyTrash() {
+  let runner = ScriptedCLIRunner(standardOutput: #"{"entries":[]}"#)
+  #expect(throws: VaporCLIServiceError.self) {
+    try VaporCLIServiceController(runner: runner).trashListing()
+  }
+}
+
+@Test
+func aRestoreAndAnEmptyNameTheirProfileAndTheirPlace() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput:
+      #"{"profileId":"work","location":"cloud","id":"2026-12-06/a.txt","restoredTo":"/c/a.txt"}"#)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let item = TrashItem.ID(profileId: "work", location: .cloud, entry: "2026-12-06/a.txt")
+  #expect(try controller.restore(item) == "/c/a.txt")
+  runner.standardOutput = #"{"removed":3,"device":3,"cloud":0}"#
+  let device = TrashPlace(profileId: "work", location: .device)
+  #expect(try controller.emptyTrash(in: device, mark: "9f2c") == 3)
+
+  #expect(
+    runner.invocations == [
+      [
+        "trash", "restore", "2026-12-06/a.txt", "--profile", "work", "--location", "cloud",
+        "--json",
+      ],
+      [
+        "trash", "empty", "--yes", "--profile", "work", "--location", "device",
+        "--mark", "9f2c", "--json",
+      ],
+    ])
+  // A restore that copies a large item takes longer than a command that
+  // only asks something.
+  for bound in runner.timeouts {
+    #expect(try #require(bound) > ProcessVaporCLIRunner.timeoutSeconds)
+  }
+}
+
+/// macOS gives a command each argument with its accents decomposed. The
+/// id of an item of a cloud folder has the names of the disk in it, in
+/// either form, so the command cannot compare it with them byte by byte.
+@Test
+func theIdOfAnItemReachesTheCommandWithItsAccentsDecomposed() throws {
+  let folder = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-cli-tests-\(UUID().uuidString)", isDirectory: true)
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: folder) }
+  // Answers with the bytes of the id that it got.
+  let cli = folder.appendingPathComponent("vapor")
+  try Data(
+    #"""
+    #!/bin/sh
+    printf '{"restoredTo":"%s"}' "$(printf %s "$3" | od -An -v -tx1 | tr -d ' \n')"
+    """#.utf8
+  ).write(to: cli)
+  try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+  let controller = VaporCLIServiceController(runner: ProcessVaporCLIRunner(cliExecutableURL: cli))
+
+  for name in ["caf\u{E9}", "cafe\u{301}"] {
+    let item = TrashItem.ID(profileId: "work", location: .cloud, entry: name)
+    #expect(try controller.restore(item) == "63616665cc81")
+  }
+}
+
+@Test
+func aRefusedTrashCommandSaysWhyOnEitherOutput() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: #"{"code":"trash-changed","message":"the trash changed"}"#, exitCode: 1)
+  let controller = VaporCLIServiceController(runner: runner)
+  let place = TrashPlace(profileId: "work", location: .device)
+  let item = TrashItem.ID(profileId: "work", location: .device, entry: "1")
+
+  #expect(throws: TrashChanged.self) { try controller.emptyTrash(in: place, mark: "9f2c") }
+
+  for (code, refusal) in [
+    ("trash-in-use", RestoreRefusal.inUse), ("trash-gone", .gone), ("trash-blocked", .blocked),
+  ] {
+    runner.standardOutput = #"{"code":"\#(code)","message":"Not a directory (os error 20)"}"#
+    #expect(throws: refusal) { try controller.restore(item) }
+  }
+
+  runner.standardOutput = #"{"code":"trash-restore-failed","message":"the old path is taken"}"#
+  let refused = #expect(throws: VaporCLIServiceError.self) { try controller.restore(item) }
+  guard case .refused(_, reason: "the old path is taken") = refused else {
+    Issue.record("\(String(describing: refused))")
+    return
+  }
+
+  runner.standardOutput = ""
+  runner.standardError = "vapor: trash entry 1 is in use\n"
+  let failed = #expect(throws: VaporCLIServiceError.self) { try controller.restore(item) }
+  guard case .commandFailed(_, 1, "vapor: trash entry 1 is in use\n") = failed else {
+    Issue.record("\(String(describing: failed))")
+    return
+  }
+}
+
+@Test
 func pauseAndResumeNameAProfileOrNone() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: #"{"schemaVersion":4,"accepted":true,"note":"pause requested"}"#)

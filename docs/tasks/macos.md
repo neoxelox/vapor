@@ -58,14 +58,9 @@ colour while something waits for the user.
       `unsyncable-name`, `one-way-mode`, `cloud-only-files`. No
       matching or resolution logic in Swift; the CLI and the daemon are the
       single engine (`docs/architecture/conflict-resolution.md`).
-- [ ] M3-10 Trash pane: what Vapor removed on this device, driving
-      `vapor trash list --json` / `restore --json` / `empty --yes
-      --json`, with the reason and the original path per row and a
-      Restore action; the `trash` settings (`enabled`,
-      `retentionDays`, `useSystem`) in Settings. Each row also has its
-      place (`location`: `device`, or `cloud` for the trash of a cloud
-      folder on a disk), and `empty` takes `--location`, so the pane
-      asks once for each place.
+- [ ] M3-10 The `trash` settings in Settings: `enabled`,
+      `retentionDays`, `useSystem`. The Trash pane itself is built: it
+      lists, restores, and empties.
 - [ ] M3-11 The options of a question about a sync root. A profile
       held on a missing or replaced root has its own state, with the
       question of the daemon as the reason. The window has to offer
@@ -308,6 +303,10 @@ is not counted as open work (`README.md`).
 
 - [ ] M3-15 (idea) One long-lived status connection in place of a CLI
       process for each health tick.
+- [ ] M3-24 (idea) The trash of a profile that left `vapor.json`. Vapor
+      keeps its items for the retention time, and `vapor trash list`
+      shows them. The Trash pane shows the items of the selected
+      profile, so it shows them nowhere.
 - [ ] MT-8 A place that any guest can take. A guest asks for one of
       the two places by name: the scenarios of the installed app and a
       default manual guest for the place of the shared guest, the

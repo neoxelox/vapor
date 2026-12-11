@@ -15,6 +15,8 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   case syncNow
   case restart
   case signIn
+  case restoreItem
+  case emptyTrash
   case ignoreFiles
   case ignoreRules
   case language
@@ -41,6 +43,10 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_restart_format"
     case .signIn:
       return "action_failed_sign_in_format"
+    case .restoreItem:
+      return "action_failed_restore_item_format"
+    case .emptyTrash:
+      return "action_failed_empty_trash_format"
     case .ignoreFiles, .ignoreRules, .language:
       return "action_failed_setting_format"
     }
@@ -68,6 +74,18 @@ extension VaporLocalizedCatalog {
     if error is DaemonStartPaused {
       return formatted(
         "failure_reason_crash_loop_paused_format", text("menubar_acknowledge_crash_loop_pause"))
+    }
+    if let refusal = error as? RestoreRefusal {
+      return switch refusal {
+      case .inUse: text("failure_reason_trash_in_use")
+      case .gone: text("failure_reason_trash_gone")
+      case .blocked: text("failure_reason_trash_blocked")
+      }
+    }
+    if let left = error as? TrashItemsLeft {
+      return left.count == 1
+        ? text("failure_reason_trash_item_left")
+        : formatted("failure_reason_trash_items_left_format", Int64(left.count))
     }
     guard let error = error as? VaporCLIServiceError else {
       return (error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription
