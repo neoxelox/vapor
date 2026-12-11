@@ -75,7 +75,7 @@ pub(crate) fn note_lost_uploads(
         let Some((op_id, sent_hash)) = record.uploads.first() else {
             continue;
         };
-        let Some(row) = state_db.sync_index(&path)? else {
+        let Some(row) = state_db.synced_row(&path)? else {
             continue;
         };
         // A row written after the record stored an outcome since.

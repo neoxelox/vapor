@@ -254,7 +254,7 @@ impl DeviceRenames<'_> {
             self.state_db.synced_folder_id(rows_at)?
         } else {
             self.state_db
-                .sync_index(rows_at)?
+                .synced_row(rows_at)?
                 .and_then(|row| row.remote_id)
         })
     }
@@ -409,9 +409,11 @@ impl DeviceRenames<'_> {
         }
         if !is_folder {
             self.state_db.rekey_sync_index(from, to)?;
+            crate::type_mismatch::after_rows_moved(self.state_db, from, to)?;
             return self.state_db.touch_sync_index_tree(to, self.now);
         }
         self.state_db.rekey_sync_index_under(from, to)?;
+        crate::type_mismatch::after_rows_moved(self.state_db, from, to)?;
         // The rows are new at their path: a removal of a folder above
         // it that asked the cloud before the move asks again.
         self.state_db.touch_sync_index_tree(to, self.now)?;
@@ -1337,6 +1339,38 @@ mod tests {
                 .expect("read"),
             Some((root.join("Archive/Pictures"), true))
         );
+    }
+
+    #[test]
+    fn a_move_in_the_cloud_takes_no_file_along_by_the_row_of_a_look() {
+        // The user kept the file `Top` of this device over a cloud
+        // folder, and then put a folder with an `a.txt` at the name.
+        // Another device moves the cloud file that the look of the
+        // answer read. The file here never synced with it: it stays.
+        let mut fixture = Fixture::new();
+        let root = fixture.root.clone();
+        let file = root.join("Top").join("a.txt");
+        crate::type_mismatch::an_answer_kept_the_side_here(
+            &mut fixture.state_db,
+            &root.join("Top"),
+            &[crate::type_mismatch::Read {
+                path: file.clone(),
+                body: b"cloud",
+                id: Some("id-a"),
+            }],
+            now(),
+        );
+        fs::create_dir(root.join("Top")).expect("the folder of the user");
+        fs::write(&file, b"here").expect("the file of the user");
+
+        let outcome = fixture
+            .renames(SyncMode::TwoWay)
+            .settle(&file, &root.join("Else").join("a.txt"), false, Some("id-a"))
+            .expect("settle");
+
+        assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
+        assert_eq!(fs::read(&file).expect("the file stays"), b"here");
+        assert!(fixture.renamed.is_empty());
     }
 
     #[test]

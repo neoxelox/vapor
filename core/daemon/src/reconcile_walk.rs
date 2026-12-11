@@ -174,9 +174,10 @@ pub struct ReconcileWalker {
     /// The comparison of those files with their originals, on its own
     /// thread: the walk reads no file content on the tick thread.
     pending_set_aside: Option<ProviderCall<Vec<SetAsideVerdict>>>,
-    /// Two-way file/directory type mismatches found by this walk; the
-    /// runtime surfaces them on the timeline so the user can act.
-    type_mismatches: Vec<PathBuf>,
+    /// Two-way file/directory type mismatches found by this walk, each
+    /// with the cloud file that synced and changed since when the
+    /// folder is here; the runtime asks the user about them.
+    type_mismatches: Vec<(PathBuf, Vec<crate::type_mismatch::Unvouched>)>,
     /// The open `type-mismatch` questions, by id, whose name this walk
     /// found no longer a file against a folder; the runtime withdraws
     /// them.
@@ -507,7 +508,7 @@ impl ReconcileWalker {
     /// Drains the per-walk stat deltas accumulated since the last call
     /// (the runtime folds them into its cumulative mirror counters).
     /// Drains the two-way type mismatches found since the last call.
-    pub fn take_type_mismatches(&mut self) -> Vec<PathBuf> {
+    pub fn take_type_mismatches(&mut self) -> Vec<(PathBuf, Vec<crate::type_mismatch::Unvouched>)> {
         std::mem::take(&mut self.type_mismatches)
     }
 
@@ -829,6 +830,11 @@ impl ReconcileWalker {
                             } else {
                                 state_db.rekey_sync_index(&third, &cloud_spelled)?;
                             }
+                            crate::type_mismatch::after_rows_moved(
+                                state_db,
+                                &third,
+                                &cloud_spelled,
+                            )?;
                             true
                         }
                         None => false,
@@ -891,6 +897,7 @@ impl ReconcileWalker {
             } else {
                 state_db.rekey_sync_index(&local_path, &cloud_spelled)?;
             }
+            crate::type_mismatch::after_rows_moved(state_db, &local_path, &cloud_spelled)?;
             crate::logging::info(
                 "Renamed a local entry to the cloud's spelling of its name",
                 &[
@@ -2234,9 +2241,9 @@ impl ReconcileWalker {
                             let swap = match swap {
                                 Some(_)
                                     if state_db
-                                        .open_decision(
+                                        .open_decision_question(
                                             crate::type_mismatch::DECISION_KIND,
-                                            Some(&local_path),
+                                            &local_path,
                                         )?
                                         .is_some() =>
                                 {
@@ -2314,7 +2321,22 @@ impl ReconcileWalker {
                                         "Reconcile found a file/directory type mismatch in two-way mode; leaving both sides untouched",
                                         &[("path", local_path.display().to_string())],
                                     );
-                                    self.type_mismatches.push(local_path.clone());
+                                    // With a folder here, the cloud file at
+                                    // the name is what the question shows.
+                                    // The walk does not list a cloud folder
+                                    // under a file here.
+                                    let shown = if local.is_dir {
+                                        crate::type_mismatch::cloud_file_at_the_name(
+                                            state_db.sync_index(&local_path)?.as_ref(),
+                                            &local_path,
+                                            &remote,
+                                        )
+                                        .into_iter()
+                                        .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    self.type_mismatches.push((local_path.clone(), shown));
                                 }
                             }
                         }
@@ -5690,6 +5712,63 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_here_over_a_cloud_file_says_that_the_file_changed_only_when_the_row_can_tell() {
+        // A cloud time, and whether the row holds the time of the cloud
+        // file that it saw.
+        for (case, cloud_body, cloud_time, row_has_the_time, changed) in [
+            (
+                "another size",
+                &b"changed in the cloud"[..],
+                ts(0),
+                true,
+                true,
+            ),
+            ("another time", &b"synced"[..], ts(5), true, true),
+            (
+                "a row with no cloud time",
+                &b"synced"[..],
+                ts(5),
+                false,
+                false,
+            ),
+        ] {
+            let mut fixture = Fixture::new();
+            let name = fixture.local_root.join("next.txt");
+            std::fs::create_dir(&name).expect("the folder here");
+            std::fs::write(name.join("inner.txt"), b"inner").expect("file");
+            fixture
+                .state_db
+                .set_sync_index(
+                    &name,
+                    "",
+                    6,
+                    None,
+                    row_has_the_time.then(|| ts(0)),
+                    "op",
+                    ts(0) - std::time::Duration::from_secs(60),
+                )
+                .expect("the row of the synced file");
+            let cloud_file = fixture.cloud_root.join("next.txt");
+            std::fs::write(&cloud_file, cloud_body).expect("the cloud file");
+            std::fs::File::options()
+                .write(true)
+                .open(&cloud_file)
+                .and_then(|file| file.set_modified(cloud_time))
+                .expect("the time of the cloud file");
+
+            let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+            let asked = walker.take_type_mismatches();
+            assert_eq!(asked.len(), 1, "{case}: {asked:?}");
+            assert_eq!(asked[0].0, name, "{case}");
+            assert_eq!(
+                asked[0].1.first().map(|file| file.since),
+                changed.then_some(crate::type_mismatch::Since::LastSync),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn a_cloud_folder_that_holds_a_disk_is_never_removed_as_a_folder() {
         // The disk is two folders down in the cloud folder. The folders
         // on the way to it stay whatever is removed from them, so a
@@ -5740,9 +5819,9 @@ mod tests {
             assert_eq!(fixture.queued_kinds(), vec![], "{mode:?}");
             let asked = walker.take_type_mismatches();
             if mode == SyncMode::TwoWay {
-                assert_eq!(asked, vec![name], "the user decides");
+                assert_eq!(asked, vec![(name, Vec::new())], "the user decides");
             } else {
-                assert_eq!(asked, Vec::<PathBuf>::new(), "the mirror waits");
+                assert_eq!(asked, Vec::new(), "the mirror waits");
             }
         }
     }
@@ -5806,7 +5885,7 @@ mod tests {
             assert_eq!(fixture.queued_kinds(), vec![], "{case}: nothing now");
             assert_eq!(
                 walker.take_type_mismatches(),
-                Vec::<PathBuf>::new(),
+                Vec::new(),
                 "{case}: no question"
             );
             let walked_later = fixture

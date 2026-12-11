@@ -270,6 +270,38 @@ pub fn scenarios() -> Vec<Scenario> {
             run: file_over_synced_folder_asks_about_what_the_index_never_saw,
         },
         Scenario {
+            id: "S186",
+            name: "cloud-removal-under-a-file-here-ends",
+            proves: "while a synced folder that this device replaced with a file waits for the answer about it, another device removes a file from the cloud folder: the removal finds nothing under the file here and ends, nothing fails and nothing loops, and keep this device's removes the cloud folder and sends the file",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_removal_under_a_file_here_ends,
+        },
+        Scenario {
+            id: "S187",
+            name: "folder-over-a-file-the-cloud-changed-asks",
+            proves: "a synced file that this device replaces with a folder, while another device changes the file in the cloud, opens one type-mismatch question that says the cloud file changed since the last sync: nothing goes up under the folder and nothing loops while it is open, and keep this device's removes the cloud file and sends the folder",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: folder_over_a_file_the_cloud_changed_asks,
+        },
+        Scenario {
+            id: "S188",
+            name: "type-mismatch-question-ends-when-a-side-goes",
+            proves: "a type-mismatch question about a file here over a synced cloud folder closes by itself seconds after the user removes the file, with no reconcile asked for, and the file that the cloud folder holds and this device never synced comes down",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: type_mismatch_question_ends_when_a_side_goes,
+        },
+        Scenario {
+            id: "S190",
+            name: "keep-this-devices-file-asks-again-after-a-cloud-change",
+            proves: "a type-mismatch question about a file here over a synced cloud folder, answered keep this device's after another device put one more file in the cloud folder: nothing moves, the answer is applied, and a new question names that file; keep this device's on the new question removes the cloud folder and sends the file",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: keep_this_devices_file_asks_again_after_a_cloud_change,
+        },
+        Scenario {
             id: "S36",
             name: "directory-trees",
             proves: "nested directories flow up when created locally and down when created in the cloud; an emptied directory's files are removed",
@@ -464,6 +496,28 @@ fn file_over_synced_folder_asks_about_what_the_index_never_saw(
     ctx: &mut Ctx,
 ) -> Result<(), Failure> {
     let home = ctx.primary.clone();
+    let id = ask_about_a_file_over_a_synced_folder(ctx)?;
+    let cli = ctx.cli();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "keep-both"])?;
+    ctx.wait_exists(&home.local.join("Top/new.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.local.join("Top/new.txt"))? == "added elsewhere\n",
+        "the cloud folder came down under the original name"
+    );
+    ensure!(
+        conflict_copy_exists(&home.local, "Top") && conflict_copy_exists(&home.cloud, "Top"),
+        "the file of this device lives on as a conflict copy on both sides"
+    );
+    ctx.allow_warning("type mismatch");
+    Ok(())
+}
+
+/// `Top`, a synced folder, that this device replaces with a file while
+/// another device puts `Top/new.txt` in the cloud folder. Returns the id
+/// of the one question, once nothing waits on it.
+fn ask_about_a_file_over_a_synced_folder(ctx: &mut Ctx) -> Result<String, Failure> {
+    let home = ctx.primary.clone();
     start_primary(ctx)?;
     let mark = ctx.mark();
     write_file(&home.local.join("Top/a.txt"), "synced a\n")?;
@@ -535,20 +589,248 @@ fn file_over_synced_folder_asks_about_what_the_index_never_saw(
         "nothing of this device goes to the trash: {trash}"
     );
 
+    found
+        .and_then(|decision| decision["id"].as_i64())
+        .map(|id| id.to_string())
+        .ok_or_else(|| Failure::new("the question has no id"))
+}
+
+/// The open `type-mismatch` questions.
+fn open_type_mismatch_questions(cli: &crate::cli::Cli) -> Result<usize, Failure> {
+    let report = cli.json(&["decisions", "list", "--json"])?;
+    Ok(report["decisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|decision| decision["kind"] == "type-mismatch" && decision["choice"].is_null())
+        .count())
+}
+
+fn cloud_removal_under_a_file_here_ends(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let id = ask_about_a_file_over_a_synced_folder(ctx)?;
+    // Another device removes the new file. Here the name of its folder
+    // is a file: nothing is at the path, and the removal ends.
+    let mark = ctx.mark();
+    fs::remove_file(home.cloud.join("Top/new.txt"))?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    ensure!(
+        read_string(&home.local.join("Top"))? == "a file now\n"
+            && home.cloud.join("Top/a.txt").is_file(),
+        "both sides keep the file and the folder"
+    );
+    ensure!(
+        open_type_mismatch_questions(&cli)? == 1,
+        "the question stays while the cloud folder is there"
+    );
+
+    // Keep this device's: the cloud folder goes, and the file goes up.
+    cli.ok(&["decisions", "resolve", &id, "--choose", "prefer-local"])?;
+    let cloud_top = home.cloud.join("Top");
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the file of this device in the cloud",
+        || cloud_top.is_file(),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&cloud_top)? == "a file now\n",
+        "the cloud holds the file of this device"
+    );
+    ctx.allow_warning("type mismatch");
+    Ok(())
+}
+
+fn folder_over_a_file_the_cloud_changed_asks(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("next.txt"), "synced\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("next.txt"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+
+    // Vapor is paused, so both changes are in its hands before it syncs
+    // either: another device changes the file, and this device replaces
+    // it with a folder.
+    ctx.cli().pause()?;
+    let cloud_file = home.cloud.join("next.txt");
+    write_file(&cloud_file, "changed in the cloud\n")?;
+    fs::remove_file(home.local.join("next.txt"))?;
+    write_file(&home.local.join("next.txt/inner.txt"), "inner\n")?;
+    let local = home.local.clone();
+    wait::hold_for(
+        Duration::from_secs(5),
+        "a paused Vapor leaves both sides as they are",
+        || local.join("next.txt/inner.txt").is_file() && cloud_file.is_file(),
+    )?;
+    ctx.cli().resume()?;
+
+    let cli = ctx.cli();
+    let mut found = None;
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "a type-mismatch question that says the cloud file changed",
+        || {
+            let Ok(report) = cli.json(&["decisions", "list", "--json"]) else {
+                return false;
+            };
+            found = report["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|decision| {
+                    decision["kind"] == "type-mismatch"
+                        && decision["choice"].is_null()
+                        && decision["question"].as_str().is_some_and(|question| {
+                            question.contains("changed in the cloud since the last sync")
+                        })
+                })
+                .cloned();
+            found.is_some()
+        },
+    )?;
+    // The queue drains: nothing goes up under the folder, and nothing
+    // tries again.
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        open_type_mismatch_questions(&cli)? == 1,
+        "one question, asked one time"
+    );
+    ensure!(
+        read_string(&cloud_file)? == "changed in the cloud\n"
+            && read_string(&home.local.join("next.txt/inner.txt"))? == "inner\n",
+        "both sides keep what the user and the other device made"
+    );
+
+    // Keep this device's: the cloud file goes, and the folder goes up.
     let id = found
         .and_then(|decision| decision["id"].as_i64())
         .ok_or_else(|| Failure::new("the question has no id"))?
         .to_string();
-    cli.ok(&["decisions", "resolve", &id, "--choose", "keep-both"])?;
+    cli.ok(&["decisions", "resolve", &id, "--choose", "prefer-local"])?;
+    ctx.wait_exists(&home.cloud.join("next.txt/inner.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.cloud.join("next.txt/inner.txt"))? == "inner\n",
+        "the folder of this device is in the cloud"
+    );
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    let entries = trash["entries"]
+        .as_array()
+        .ok_or_else(|| Failure::new(format!("vapor trash list --json has no entries: {trash}")))?;
+    ensure!(
+        entries.len() == 1
+            && entries[0]["location"] == "cloud"
+            && entries[0]["originalPath"]
+                .as_str()
+                .is_some_and(|path| std::path::Path::new(path).ends_with("next.txt")),
+        "the cloud file is in the trash of the cloud, and nothing of this device goes to a trash: {trash}"
+    );
+    ctx.allow_warning("type mismatch");
+    Ok(())
+}
+
+fn keep_this_devices_file_asks_again_after_a_cloud_change(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let id = ask_about_a_file_over_a_synced_folder(ctx)?;
+    // Another device puts one more file in the cloud folder. The
+    // question does not show it, and stays as it is.
+    let mark = ctx.mark();
+    write_file(
+        &home.cloud.join("Top/later.txt"),
+        "added after the question\n",
+    )?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    ensure!(
+        open_type_mismatch_questions(&cli)? == 1,
+        "one question while the user reads it"
+    );
+
+    // Keep this device's: the cloud folder holds a file that the user
+    // did not see, so nothing moves and a new question names it.
+    cli.ok(&["decisions", "resolve", &id, "--choose", "prefer-local"])?;
+    let named = home.local.join("Top/later.txt").display().to_string();
+    let mut again = None;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "a new type-mismatch question that names the later file",
+        || {
+            let Ok(report) = cli.json(&["decisions", "list", "--json"]) else {
+                return false;
+            };
+            again = report["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|decision| {
+                    decision["kind"] == "type-mismatch"
+                        && decision["choice"].is_null()
+                        && decision["id"].as_i64().map(|new| new.to_string()) != Some(id.clone())
+                        && decision["question"]
+                            .as_str()
+                            .is_some_and(|question| question.contains(&named))
+                })
+                .cloned();
+            again.is_some()
+        },
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        open_type_mismatch_questions(&cli)? == 1,
+        "the answered question is closed, and one new question is open"
+    );
+    ensure!(
+        read_string(&home.local.join("Top"))? == "a file now\n"
+            && ["Top/a.txt", "Top/sub/b.txt", "Top/new.txt", "Top/later.txt"]
+                .iter()
+                .all(|path| home.cloud.join(path).is_file()),
+        "nothing moved on either side"
+    );
+
+    // Keep this device's on the new question: the cloud folder goes, and
+    // the file goes up.
+    let again = again
+        .and_then(|decision| decision["id"].as_i64())
+        .map(|id| id.to_string())
+        .ok_or_else(|| Failure::new("the new question has no id"))?;
+    cli.ok(&["decisions", "resolve", &again, "--choose", "prefer-local"])?;
+    let cloud_top = home.cloud.join("Top");
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the file of this device in the cloud",
+        || cloud_top.is_file(),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&cloud_top)? == "a file now\n",
+        "the cloud holds the file of this device"
+    );
+    ctx.allow_warning("type mismatch");
+    ctx.allow_warning("not what the question showed");
+    Ok(())
+}
+
+fn type_mismatch_question_ends_when_a_side_goes(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ask_about_a_file_over_a_synced_folder(ctx)?;
+    // The user removes the file. No `vapor reconcile` follows.
+    fs::remove_file(home.local.join("Top"))?;
+    let cli = ctx.cli();
+    ctx.wait_until(
+        Duration::from_secs(30),
+        "the question to close with no answer",
+        || open_type_mismatch_questions(&cli).is_ok_and(|open| open == 0),
+    )?;
     ctx.wait_exists(&home.local.join("Top/new.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(
         read_string(&home.local.join("Top/new.txt"))? == "added elsewhere\n",
-        "the cloud folder came down under the original name"
-    );
-    ensure!(
-        conflict_copy_exists(&home.local, "Top") && conflict_copy_exists(&home.cloud, "Top"),
-        "the file of this device lives on as a conflict copy on both sides"
+        "the file that this device never synced came down"
     );
     ctx.allow_warning("type mismatch");
     Ok(())

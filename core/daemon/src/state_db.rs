@@ -29,6 +29,26 @@ const QUEUED_FOLDER_DELETIONS_QUERY: &str = "SELECT CASE WHEN EXISTS (
      FROM queue_intents
      WHERE kind = 'delete'
      ORDER BY id DESC LIMIT ?1";
+/// Whether a path, or a path under it, has a deletion that an answer
+/// queued. Read at each end of such a deletion, while the uploads of a
+/// folder that took the name can wait under it. The predicate is spelled
+/// as in `idx_queue_intents_answer_deletions`, and the query names that
+/// index, since SQLite takes the index of all paths by itself. With an
+/// `OR` in place of the two halves, SQLite reads that index from its
+/// start. So the read is two seeks and passes over no other intent.
+const DELETIONS_OF_ANSWERS_QUERY: &str = "SELECT 1
+     FROM queue_intents INDEXED BY idx_queue_intents_answer_deletions
+     WHERE kind = 'delete' AND approved != 0 AND path_text = ?1
+     UNION ALL
+     SELECT 1
+     FROM queue_intents INDEXED BY idx_queue_intents_answer_deletions
+     WHERE kind = 'delete' AND approved != 0 AND path_text >= ?2 AND path_text < ?3
+     LIMIT 1";
+/// Whether a path itself has such a deletion.
+const DELETION_OF_AN_ANSWER_AT_QUERY: &str = "SELECT 1
+     FROM queue_intents INDEXED BY idx_queue_intents_answer_deletions
+     WHERE kind = 'delete' AND approved != 0 AND path_text = ?1
+     LIMIT 1";
 /// How long a database that was set aside (corrupt, or of another
 /// schema version) stays on disk for inspection.
 const QUARANTINE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -121,19 +141,15 @@ pub enum Approval {
     /// deletion to apply here. Nothing else changes: a deletion still
     /// needs its sync index row.
     Guards,
-    /// The user's answer named this very path (the side of a clash to
-    /// remove). It passes the upload gate too, and for a deletion it
-    /// stands in for the sync index row.
-    NamedPath,
 }
 
 impl Approval {
-    /// The value of the `approved` column.
+    /// The value of the `approved` column. Any value other than 0
+    /// reads as [`Approval::Guards`].
     fn stored(self) -> i64 {
         match self {
             Approval::None => 0,
             Approval::Guards => 1,
-            Approval::NamedPath => 2,
         }
     }
 }
@@ -165,9 +181,6 @@ pub struct DurableIntentRecord {
     /// The user approved this intent through a decision
     /// ([`Approval`]).
     pub approved: bool,
-    /// The user's answer named this path. For a deletion, the answer
-    /// then stands in for the sync index row that it has not got.
-    pub names_path: bool,
 }
 
 impl DurableIntentRecord {
@@ -227,6 +240,10 @@ pub struct DurableStateDb {
     /// alone ([`Self::in_one_write`]): the commit of the batch refuses,
     /// so nothing of it lands.
     batch_poisoned: bool,
+    /// How often the rows of the look of an answer were looked for
+    /// under a whole folder ([`Self::remove_rows_of_a_look`]).
+    #[cfg(test)]
+    pub searches_for_rows_of_a_look: usize,
 }
 
 /// One write of several statements that lands whole or not at all: a
@@ -385,6 +402,8 @@ impl DurableStateDb {
             batch_open: false,
             batch_guard,
             batch_poisoned: false,
+            #[cfg(test)]
+            searches_for_rows_of_a_look: 0,
         })
     }
 
@@ -401,6 +420,8 @@ impl DurableStateDb {
             batch_open: false,
             batch_guard,
             batch_poisoned: false,
+            #[cfg(test)]
+            searches_for_rows_of_a_look: 0,
         })
     }
 
@@ -2134,6 +2155,42 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// Records what a look at the cloud read of the object at `path`,
+    /// as the row that a removal ordered by an answer of the user rests
+    /// on: its size, its time, its tag, its id, and its hash only when
+    /// the look read one. No file here synced with it, so the row has
+    /// no local time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_sync_index_from_a_look(
+        &mut self,
+        path: &Path,
+        size_bytes: u64,
+        remote_modified_at: SystemTime,
+        content_hash: Option<&str>,
+        op_id: Option<&str>,
+        remote_id: Option<&str>,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        self.set_sync_index(
+            path,
+            content_hash.unwrap_or(""),
+            size_bytes,
+            None,
+            Some(remote_modified_at),
+            op_id.unwrap_or(""),
+            now,
+        )?;
+        match remote_id {
+            Some(remote_id) => self.set_sync_index_remote_id(path, remote_id),
+            None => {
+                self.connection
+                    .prepare_cached("UPDATE sync_index SET remote_id = NULL WHERE path_text = ?")?
+                    .execute(params![path_to_text(path)?])?;
+                Ok(())
+            }
+        }
+    }
+
     pub fn sync_index(&self, path: &Path) -> Result<Option<SyncIndexEntry>, StateDbError> {
         let path_text = path_to_text(path)?;
         let row = self
@@ -2203,7 +2260,7 @@ impl DurableStateDb {
             .collect::<Result<_, _>>()?;
         let mut entries = Vec::new();
         for path in paths {
-            if let Some(entry) = self.sync_index(&path_from_text(path))? {
+            if let Some(entry) = self.synced_row(&path_from_text(path))? {
                 entries.push(entry);
             }
         }
@@ -2614,6 +2671,140 @@ impl DurableStateDb {
         delete_upload_records(&transaction, &records)?;
         transaction.commit()?;
         Ok(removed)
+    }
+
+    /// The row of `path`, when a file of this device synced with the
+    /// cloud file that it describes. The row of a look
+    /// ([`Self::is_row_of_a_look`]) says what the cloud held when the
+    /// user answered, and it is evidence only for the removal that the
+    /// answer ordered: here it reads as no row. Whatever replaces,
+    /// removes, or moves a file on the word of its row asks here.
+    pub fn synced_row(&self, path: &Path) -> Result<Option<SyncIndexEntry>, StateDbError> {
+        Ok(match self.sync_index(path)? {
+            Some(row) if self.is_row_of_a_look(&row)? => None,
+            row => row,
+        })
+    }
+
+    /// Whether `row` is what the look of a `prefer-local` answer about a
+    /// file against a folder wrote at its path: it has no local time,
+    /// and it was written when an answer about its path, or about a
+    /// name above it, acted. No file here synced with the cloud file
+    /// that it describes. An upload whose file changed on its way
+    /// leaves a row with no local time too, and that one synced.
+    pub fn is_row_of_a_look(&self, row: &SyncIndexEntry) -> Result<bool, StateDbError> {
+        if row.local_modified_at.is_some() {
+            return Ok(false);
+        }
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM pending_decisions
+             WHERE applied_at_ms = ? AND kind = ? AND choice = ? AND path_text IS NOT NULL",
+        )?;
+        let mut names = statement.query_map(
+            params![
+                system_time_to_millis(row.updated_at)?,
+                constants::decision::KIND_TYPE_MISMATCH,
+                constants::decision::OPTION_PREFER_LOCAL
+            ],
+            |name| name.get::<_, String>(0),
+        )?;
+        names.try_fold(false, |found, name| {
+            Ok(found || row.path.starts_with(path_from_text(name?)))
+        })
+    }
+
+    /// Removes the rows at `at`, and with `under` the rows under it,
+    /// that the look of a `prefer-local` answer about `name` wrote
+    /// ([`Self::is_row_of_a_look`]) and whose path has no deletion
+    /// pending or in work. Returns how many went.
+    pub fn remove_rows_of_a_look(
+        &mut self,
+        name: &Path,
+        at: &Path,
+        under: bool,
+    ) -> Result<usize, StateDbError> {
+        #[cfg(test)]
+        {
+            self.searches_for_rows_of_a_look += usize::from(under);
+        }
+        let (lower, upper) = rows_under_bounds(at)?;
+        Ok(self
+            .connection
+            .prepare_cached(
+                "DELETE FROM sync_index
+                 WHERE (path_text = ?1 OR (?2 AND path_text >= ?3 AND path_text < ?4))
+                   AND local_modified_at_ms IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM pending_decisions AS answer
+                       WHERE answer.applied_at_ms = sync_index.updated_at_ms
+                         AND answer.kind = ?8 AND answer.path_text = ?9
+                         AND answer.choice = ?10)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM queue_intents AS queued
+                       WHERE queued.path_text = sync_index.path_text
+                         AND queued.kind = ?5 AND queued.state IN (?6, ?7))",
+            )?
+            .execute(params![
+                path_to_text(at)?,
+                under,
+                lower,
+                upper,
+                intent_kind_label(PendingIntentKind::Delete),
+                STATE_PENDING,
+                STATE_LEASED,
+                constants::decision::KIND_TYPE_MISMATCH,
+                path_to_text(name)?,
+                constants::decision::OPTION_PREFER_LOCAL
+            ])?)
+    }
+
+    /// Whether a deletion that an answer of the user queued at `path`
+    /// or under it waits or is in work.
+    pub fn has_deletions_of_answers(&self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self
+            .connection
+            .prepare_cached(DELETIONS_OF_ANSWERS_QUERY)?
+            .query_row(params![path_to_text(path)?, lower, upper], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether a deletion that an answer of the user queued at `path`
+    /// or at a folder above it waits or is in work: the removal that the
+    /// answer ordered still covers `path`.
+    pub fn deletion_of_an_answer_covers(&self, path: &Path) -> Result<bool, StateDbError> {
+        let mut statement = self
+            .connection
+            .prepare_cached(DELETION_OF_AN_ANSWER_AT_QUERY)?;
+        for at in path.ancestors() {
+            if statement.exists(params![path_to_text(at)?])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Removes the deletions that an answer of the user queued at
+    /// `path` and under it, and that wait. A deletion in work stays.
+    /// Returns how many went.
+    pub fn withdraw_waiting_deletions_of_answers(
+        &mut self,
+        path: &Path,
+    ) -> Result<usize, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self.connection.execute(
+            "DELETE FROM queue_intents
+             WHERE kind = ?1 AND state = ?5 AND approved != 0
+               AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))",
+            params![
+                intent_kind_label(PendingIntentKind::Delete),
+                path_to_text(path)?,
+                lower,
+                upper,
+                STATE_PENDING
+            ],
+        )?)
     }
 
     /// Whether any synced file lies under the folder `directory`.
@@ -3613,6 +3804,16 @@ pub struct DecisionRecord {
     pub applied_at: Option<SystemTime>,
 }
 
+/// A decision at a path that is not applied yet
+/// ([`DurableStateDb::open_decision_question`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionAtPath {
+    pub id: i64,
+    pub question: String,
+    /// The user answered, and the answer has not acted yet.
+    pub answered: bool,
+}
+
 impl DecisionRecord {
     pub fn is_open(&self) -> bool {
         self.resolved_at.is_none()
@@ -3659,19 +3860,84 @@ impl DurableStateDb {
         Ok(self.connection.last_insert_rowid())
     }
 
-    /// Puts `question` in the decision `id` while it waits for an
-    /// answer. `false` when the decision has an answer by now.
-    pub fn set_open_decision_question(
-        &mut self,
-        id: i64,
-        question: &str,
-    ) -> Result<bool, StateDbError> {
-        let changed = self.connection.execute(
-            "UPDATE pending_decisions SET question = ?
-             WHERE id = ? AND resolved_at_ms IS NULL",
-            params![question, id],
+    /// The open decisions of `kind` that name a path, each with the text
+    /// at `key` of its evidence. A read of the index of open decisions:
+    /// no row when none is open. SQLite reads each evidence to find the
+    /// value, and Rust parses none of it.
+    pub fn open_decision_paths(
+        &self,
+        kind: &str,
+        key: &str,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text, json_extract(evidence_json, '$.' || ?2) FROM pending_decisions
+             WHERE applied_at_ms IS NULL AND resolved_at_ms IS NULL AND kind = ?1
+               AND path_text IS NOT NULL
+             ORDER BY id",
         )?;
-        Ok(changed == 1)
+        let rows = statement.query_map(params![kind, key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (path, value) = row?;
+            found.push((path_from_text(path), value));
+        }
+        Ok(found)
+    }
+
+    /// The decision of `kind` at `path` that is not applied yet: open,
+    /// or answered with its answer still to act. Read with no parse of
+    /// its evidence.
+    pub fn open_decision_question(
+        &self,
+        kind: &str,
+        path: &Path,
+    ) -> Result<Option<QuestionAtPath>, StateDbError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, question, resolved_at_ms IS NOT NULL FROM pending_decisions
+                 WHERE kind = ? AND applied_at_ms IS NULL AND path_text = ?
+                 ORDER BY id LIMIT 1",
+                params![kind, path_to_text(path)?],
+                |row| {
+                    Ok(QuestionAtPath {
+                        id: row.get(0)?,
+                        question: row.get(1)?,
+                        answered: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The open decision of `kind` at `path` or at a folder above it,
+    /// below `scope_root`.
+    pub fn open_decision_at_or_above(
+        &self,
+        kind: &str,
+        path: &Path,
+        scope_root: &Path,
+    ) -> Result<Option<i64>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id FROM pending_decisions
+             WHERE applied_at_ms IS NULL AND resolved_at_ms IS NULL AND kind = ?1
+               AND path_text = ?2
+             ORDER BY id LIMIT 1",
+        )?;
+        for folder in path
+            .ancestors()
+            .take_while(|folder| *folder != scope_root && folder.starts_with(scope_root))
+        {
+            let found = statement
+                .query_row(params![kind, path_to_text(folder)?], |row| row.get(0))
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// The open decisions of `kind` under `directory`, at any depth,
@@ -3788,8 +4054,65 @@ impl DurableStateDb {
     }
 
     /// Decisions the user answered that the daemon has not acted on.
+    /// The tick reads this list each time, and the evidence of a
+    /// `type-mismatch` answer can name thousands of files: it is not
+    /// read here, and the record holds `null` for it. Its applier reads
+    /// it with [`Self::decision_evidence`] in the tick that acts.
     pub fn resolved_unapplied_decisions(&self) -> Result<Vec<DecisionRecord>, StateDbError> {
-        self.decisions_where("resolved_at_ms IS NOT NULL AND applied_at_ms IS NULL", [])
+        self.decisions_selecting(
+            "CASE WHEN d.kind = ?1 THEN 'null' ELSE d.evidence_json END",
+            "resolved_at_ms IS NOT NULL AND applied_at_ms IS NULL",
+            params![constants::decision::KIND_TYPE_MISMATCH],
+        )
+    }
+
+    /// The evidence of the decision `id`, or `null` when there is none.
+    pub fn decision_evidence(&self, id: i64) -> Result<serde_json::Value, StateDbError> {
+        let text = self
+            .connection
+            .query_row(
+                "SELECT evidence_json FROM pending_decisions WHERE id = ?",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(text
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    /// The text at `key` of the evidence of the decision `id`. SQLite
+    /// reads the one value, with no parse of the evidence in Rust.
+    pub fn decision_evidence_text(
+        &self,
+        id: i64,
+        key: &str,
+    ) -> Result<Option<String>, StateDbError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT json_extract(evidence_json, '$.' || ?2) FROM pending_decisions
+                 WHERE id = ?1",
+                params![id, key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Whether the decision `id` is answered and its answer has not
+    /// acted yet.
+    pub fn decision_waits_to_be_applied(&self, id: i64) -> Result<bool, StateDbError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT 1 FROM pending_decisions
+                 WHERE id = ? AND resolved_at_ms IS NOT NULL AND applied_at_ms IS NULL",
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     fn decisions_where(
@@ -3797,9 +4120,20 @@ impl DurableStateDb {
         clause: &str,
         parameters: impl rusqlite::Params,
     ) -> Result<Vec<DecisionRecord>, StateDbError> {
+        self.decisions_selecting("d.evidence_json", clause, parameters)
+    }
+
+    /// The decisions that match `clause`, with `evidence` as the SQL
+    /// that gives the text of the evidence of each.
+    fn decisions_selecting(
+        &self,
+        evidence: &str,
+        clause: &str,
+        parameters: impl rusqlite::Params,
+    ) -> Result<Vec<DecisionRecord>, StateDbError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT d.id, d.kind, d.scope, d.path_text, d.question, d.options_json,
-                    d.evidence_json, d.created_at_ms, d.resolved_at_ms, d.choice, d.applied_at_ms
+                    {evidence}, d.created_at_ms, d.resolved_at_ms, d.choice, d.applied_at_ms
              FROM pending_decisions d
              WHERE {clause}
              ORDER BY (d.resolved_at_ms IS NOT NULL) ASC, d.id DESC"
@@ -3959,6 +4293,39 @@ impl DurableStateDb {
             |row| row.get::<_, i64>(0),
         )?;
         Ok(count > 0)
+    }
+
+    /// The paths of the decisions of `kind` that are not applied yet:
+    /// open, or answered with the answer still to act.
+    pub fn paths_not_applied(
+        &self,
+        kind: &str,
+    ) -> Result<std::collections::HashSet<PathBuf>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM pending_decisions
+             WHERE applied_at_ms IS NULL AND kind = ? AND path_text IS NOT NULL",
+        )?;
+        let rows = statement.query_map(params![kind], |row| row.get::<_, String>(0))?;
+        let mut paths = std::collections::HashSet::new();
+        for row in rows {
+            paths.insert(path_from_text(row?));
+        }
+        Ok(paths)
+    }
+
+    /// The paths of the decisions of `kind` that the user answered with
+    /// `choice`.
+    pub fn paths_answered(&self, kind: &str, choice: &str) -> Result<Vec<PathBuf>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT DISTINCT path_text FROM pending_decisions
+             WHERE kind = ? AND choice = ? AND path_text IS NOT NULL",
+        )?;
+        let rows = statement.query_map(params![kind, choice], |row| row.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(path_from_text(row?));
+        }
+        Ok(paths)
     }
 
     /// Closes an open decision the daemon no longer needs an answer to
@@ -4579,7 +4946,12 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          -- predicate must be spelled exactly as in
          -- `queued_folder_deletions` for the planner to pick the index.
          CREATE INDEX IF NOT EXISTS idx_queue_intents_deletions
-             ON queue_intents(id) WHERE kind = 'delete';",
+             ON queue_intents(id) WHERE kind = 'delete';
+         -- The queued deletions that an answer of the user ordered, by
+         -- path. The predicate must be spelled exactly as in the
+         -- queries that name the index.
+         CREATE INDEX IF NOT EXISTS idx_queue_intents_answer_deletions
+             ON queue_intents(path_text) WHERE kind = 'delete' AND approved != 0;",
     )?;
 
     if read_schema_version(&transaction)?.is_none() {
@@ -4735,7 +5107,6 @@ fn raw_intent_to_record(raw: RawIntentRow) -> Result<DurableIntentRecord, StateD
         last_error: last_error.map(|value| sanitize_persisted_error(&value)),
         remote_path: remote_path_text,
         approved: approved != 0,
-        names_path: approved == Approval::NamedPath.stored(),
     })
 }
 
@@ -8617,25 +8988,24 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_row_takes_the_higher_approval_of_an_intent_that_joins_it() {
+    fn a_pending_row_takes_the_approval_of_an_intent_that_joins_it() {
         let temp_dir = TempDir::new().expect("temp dir");
         let database_path = temp_dir.path().join("state/vapor.sqlite");
         let mut database = DurableStateDb::open(&database_path).expect("open durable state db");
         let path = PathBuf::from("/tmp/vapor-root/clash");
         let other = PathBuf::from("/tmp/vapor-root/other");
-        let approval_of = |database: &DurableStateDb, path: &Path, kind: PendingIntentKind| {
-            let row = database
+        let approved = |database: &DurableStateDb, path: &Path, kind: PendingIntentKind| {
+            database
                 .list_queue_intents(16)
                 .expect("queue")
                 .into_iter()
                 .find(|intent| intent.path == path && intent.kind == kind)
-                .expect("the row");
-            (row.approved, row.names_path)
+                .expect("the row")
+                .approved
         };
         let fresh = crate::safeguards::IntentSource::Fresh;
 
-        // A deletion with no approval waits, and the answer that names
-        // the path joins it.
+        // A deletion with no approval waits, and the answer joins it.
         database
             .enqueue_intents_coalesced(
                 &[
@@ -8650,41 +9020,46 @@ mod tests {
             .enqueue_intents_coalesced_with(
                 &[(path.clone(), PendingIntentKind::Delete, timestamp_ms(200))],
                 fresh,
-                Approval::NamedPath,
+                Approval::Guards,
             )
             .expect("the answer");
         assert_eq!(inserted, 0, "the answer joins the row that waits");
-        assert_eq!(
-            approval_of(&database, &path, PendingIntentKind::Delete),
-            (true, true),
+        assert!(
+            approved(&database, &path, PendingIntentKind::Delete),
             "the row carries the answer"
         );
-        assert_eq!(
-            approval_of(&database, &path, PendingIntentKind::Upload),
-            (false, false),
+        assert!(
+            !approved(&database, &path, PendingIntentKind::Upload),
             "another kind at the path takes nothing"
         );
-        assert_eq!(
-            approval_of(&database, &other, PendingIntentKind::Delete),
-            (false, false),
+        assert!(
+            !approved(&database, &other, PendingIntentKind::Delete),
             "another path takes nothing"
         );
 
-        // Work with a lower approval, or none, takes nothing from it.
-        for approval in [Approval::Guards, Approval::None] {
-            database
-                .enqueue_intents_coalesced_with(
-                    &[(path.clone(), PendingIntentKind::Delete, timestamp_ms(300))],
-                    fresh,
-                    approval,
-                )
-                .expect("later work");
-            assert_eq!(
-                approval_of(&database, &path, PendingIntentKind::Delete),
-                (true, true),
-                "{approval:?} keeps the approval of the answer"
-            );
-        }
+        // Work with no approval takes nothing from it.
+        database
+            .enqueue_intents_coalesced(
+                &[(path.clone(), PendingIntentKind::Delete, timestamp_ms(300))],
+                fresh,
+            )
+            .expect("later work");
+        assert!(
+            approved(&database, &path, PendingIntentKind::Delete),
+            "later work keeps the approval of the answer"
+        );
+
+        // A value of the column that this build does not write is a
+        // plain approval: it lets an upload pass its gate, and a
+        // deletion still needs its row.
+        database
+            .connection
+            .execute(
+                "UPDATE queue_intents SET approved = 2 WHERE path_text = ?",
+                params![path_to_text(&other).expect("path")],
+            )
+            .expect("an approval of another value");
+        assert!(approved(&database, &other, PendingIntentKind::Delete));
     }
 
     #[test]
@@ -8849,6 +9224,42 @@ mod tests {
             assert!(
                 joined.contains(&format!("USING COVERING INDEX {index}")),
                 "the count must stay a partial-index read, not a table scan: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_looks_for_deletions_of_an_answer_read_such_deletions_only() {
+        let db = DurableStateDb::open_in_memory().expect("open");
+        for (query, seeks) in [
+            (DELETIONS_OF_ANSWERS_QUERY, 2),
+            (DELETION_OF_AN_ANSWER_AT_QUERY, 1),
+        ] {
+            let mut statement = db
+                .connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .expect("plan");
+            let paths = ["name", "name/", "name0"];
+            let plan: Vec<String> = statement
+                .query_map(
+                    rusqlite::params_from_iter(&paths[..statement.parameter_count()]),
+                    |row| row.get::<_, String>(3),
+                )
+                .expect("plan rows")
+                .map(|row| row.expect("plan row"))
+                .collect();
+            let searches: Vec<&String> = plan
+                .iter()
+                .filter(|step| step.contains("queue_intents"))
+                .collect();
+            assert!(
+                searches.len() == seeks
+                    && searches.iter().all(|step| {
+                        step.starts_with("SEARCH queue_intents USING")
+                            && step.contains("idx_queue_intents_answer_deletions (path_text")
+                    }),
+                "the look must stay on the index of these deletions, on SQLite {}: {plan:?}",
+                rusqlite::version()
             );
         }
     }

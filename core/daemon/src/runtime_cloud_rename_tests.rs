@@ -26,6 +26,9 @@ use vapor_shared::SyncMode;
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
 
+/// A change of the cloud root, at the stat of a path with a count.
+type OnStat = (String, usize, Box<dyn FnOnce(&Path) + Send>);
+
 /// What the cloud keeps: the id of each object, the changes feed, and
 /// a count of what a daemon asked of it.
 #[derive(Default)]
@@ -39,9 +42,13 @@ struct CloudBook {
     uploads: usize,
     downloads: usize,
     deletes: usize,
+    /// The files that a daemon asked the cloud to remove, in order.
+    deletions_of_files: Vec<String>,
     moves: Vec<(String, String)>,
     /// A cloud that has no id for its objects, as a folder on a disk.
     without_ids: bool,
+    /// A listing and a stat of this cloud name the hash of each file.
+    lists_hashes: bool,
     /// Transfers that name no folder above their object: the index has
     /// no id for a folder that this device sent up then, as for one
     /// that a move made on its way, until a scan compares the folder.
@@ -51,9 +58,27 @@ struct CloudBook {
     /// Another device writes the file at the second path just before
     /// the cloud removes the object at the first one.
     before_delete: Option<(String, String)>,
+    /// Another device writes the file at this path again, with other
+    /// bytes, just before the cloud answers the next stat of it.
+    before_stat: Option<String>,
+    /// The same for the first file whose path starts with this text.
+    before_first_stat_of: Option<String>,
+    /// The stats that a daemon asked for, by path.
+    stats: BTreeMap<String, usize>,
+    /// A stat of this path fails, in a way that a later try can end.
+    stat_fails_at: Option<String>,
+    /// Another device changes the cloud just before the cloud answers
+    /// the stat of the path with this count.
+    on_stat: Option<OnStat>,
+    /// The reads of the content of a file that a daemon asked for, by
+    /// path.
+    hash_reads: BTreeMap<String, usize>,
     /// The next deletion that a daemon asks for never reaches the
     /// cloud: its answer is a failure that a retry can end.
     next_delete_fails: bool,
+    /// The next deletion of this path fails, and no retry can end
+    /// the failure.
+    delete_fails_for_good: Option<String>,
     /// The listings that a daemon asked for, by folder.
     listings: BTreeMap<String, usize>,
     /// An upload or a move that the cloud made passes this gate before
@@ -211,6 +236,39 @@ impl IdCloud {
         id
     }
 
+    /// Another device removes the folder at `path` with what it holds.
+    /// The feed has an entry for the folder and for each entry in it,
+    /// as Google Drive gives.
+    fn remove_folder(&self, path: &str) {
+        let mut gone: Vec<String> = vec![path.to_string()];
+        let mut folders = vec![self.root.join(path)];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("cloud folder").flatten() {
+                let relative = entry
+                    .path()
+                    .strip_prefix(&self.root)
+                    .expect("under the cloud root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                }
+                gone.push(relative);
+            }
+        }
+        let ids: Vec<Option<String>> = {
+            let mut book = self.book();
+            gone.iter()
+                .map(|known| (!book.without_ids).then(|| book.id_of(known)))
+                .collect()
+        };
+        std::fs::remove_dir_all(self.root.join(path)).expect("cloud folder delete");
+        self.book().forget(path);
+        for (known, id) in gone.iter().zip(ids) {
+            self.announce_removal(known, id, SystemTime::UNIX_EPOCH);
+        }
+    }
+
     /// The feed entry for a removal that was made: the object `id` left
     /// `path`.
     fn announce_removal(&self, path: &str, id: Option<String>, seen_at: SystemTime) {
@@ -353,6 +411,9 @@ impl IdProvider {
         if !book.without_ids {
             entry.id = Some(book.id_of(entry.path.as_str()));
         }
+        if book.lists_hashes && entry.kind == RemoteEntryKind::File {
+            entry.content_hash = self.inner.content_hash(&entry.path).ok();
+        }
         entry
     }
 }
@@ -453,10 +514,51 @@ impl Provider for IdProvider {
         Ok(listed)
     }
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
+        let (written_first, change) = {
+            let mut book = self.cloud.book();
+            let count = book.stats.entry(path.as_str().to_string()).or_default();
+            *count += 1;
+            let count = *count;
+            if book.stat_fails_at.as_deref() == Some(path.as_str()) {
+                return Err(ProviderError::transient("the cloud did not answer"));
+            }
+            let written_first = match (&book.before_stat, &book.before_first_stat_of) {
+                (Some(at), _) if at == path.as_str() => book.before_stat.take(),
+                (_, Some(start)) if path.as_str().starts_with(start.as_str()) => {
+                    book.before_first_stat_of = None;
+                    Some(path.as_str().to_string())
+                }
+                _ => None,
+            };
+            let change = match &book.on_stat {
+                Some((at, at_count, _)) if at == path.as_str() && *at_count == count => {
+                    book.on_stat.take().map(|(_, _, change)| change)
+                }
+                _ => None,
+            };
+            (written_first, change)
+        };
+        if let Some(file) = written_first {
+            std::fs::write(
+                self.cloud.root.join(file),
+                b"written again by another device",
+            )
+            .expect("a file of another device");
+        }
+        if let Some(change) = change {
+            change(&self.cloud.root);
+        }
         Ok(self.inner.stat(path)?.map(|entry| self.with_id(entry)))
     }
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
-        self.cloud.book().hashes += 1;
+        {
+            let mut book = self.cloud.book();
+            book.hashes += 1;
+            *book
+                .hash_reads
+                .entry(path.as_str().to_string())
+                .or_default() += 1;
+        }
         self.inner.content_hash(path)
     }
     fn begin_upload(
@@ -497,8 +599,21 @@ impl Provider for IdProvider {
         op_id: &str,
         seen: Option<&vapor_providers::RemoteEntry>,
     ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+        if self.cloud.root.join(path.as_str()).is_file() {
+            self.cloud
+                .book()
+                .deletions_of_files
+                .push(path.as_str().to_string());
+        }
         if std::mem::take(&mut self.cloud.book().next_delete_fails) {
             return Err(ProviderError::transient("the cloud did not answer"));
+        }
+        {
+            let mut book = self.cloud.book();
+            if book.delete_fails_for_good.as_deref() == Some(path.as_str()) {
+                book.delete_fails_for_good = None;
+                return Err(ProviderError::permanent("the cloud refused the deletion"));
+            }
         }
         let comes_first = {
             let mut book = self.cloud.book();
@@ -6405,15 +6520,28 @@ fn a_question_about_a_file_and_a_cloud_folder_names_a_file_of_the_folder_when_on
         asked[0].question
     );
 
-    // The feed names a file of the folder: the question says why.
+    // The feed names a file of the folder: a new question says why, in
+    // the write that withdraws the one with no reason. An answer to the
+    // old one acts on nothing and names the new one.
     device.cloud.create("Top/new.txt", b"added elsewhere");
     device.converge();
     assert_asks_about_top(&device, "Top/new.txt", false, "after the feed");
-    assert_eq!(
-        open_questions(&device)[0].id,
-        asked[0].id,
-        "the same question"
+    let now_asked = open_questions(&device)[0].id;
+    assert_ne!(now_asked, asked[0].id, "a new question");
+    let now = timestamp_ms(device.now_ms);
+    let refused = device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(asked[0].id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect_err("the old question is withdrawn");
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("decision {now_asked} asks it now")),
+        "{refused}"
     );
+    device.converge();
     assert_eq!(files_under(&device.watch_root), vec!["Top"]);
     assert_eq!(
         files_under(&device.cloud.root),
@@ -6530,6 +6658,117 @@ fn a_question_about_a_file_against_a_folder_closes_when_one_side_is_gone() {
             );
         }
         assert!(device.trash_is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn an_answer_to_a_question_that_no_longer_holds_moves_nothing() {
+    use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL};
+    for file_goes in [true, false] {
+        for choice in [OPTION_KEEP_BOTH, OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD] {
+            let case = format!("the file goes: {file_goes}, {choice}");
+            let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+            device.scan();
+            let asked = open_questions(&device).pop().expect("the question");
+            // A side goes as the user answers: no event and no change of
+            // the cloud reached a walk yet.
+            if file_goes {
+                std::fs::remove_file(device.local("Top")).expect("remove the file");
+            } else {
+                device.cloud.remove_folder("Top");
+            }
+            let now = timestamp_ms(device.now_ms);
+            device
+                .running()
+                .runtime
+                .state_db_mut()
+                .resolve_decision(asked.id, choice, now)
+                .expect("answer");
+            device.converge();
+
+            let answered = device
+                .runtime()
+                .state_db()
+                .decision(asked.id)
+                .expect("read")
+                .expect("the decision");
+            assert_eq!(answered.choice.as_deref(), Some(choice), "{case}");
+            assert!(answered.applied_at.is_some(), "{case}");
+            // No conflict copy and nothing in the trash. A removal here
+            // syncs as it would with no question, unless the answer
+            // kept the cloud side: that answer drops the rows first, so
+            // the cloud folder comes down whole.
+            let here = files_under(&device.watch_root);
+            assert_eq!(files_under(&device.cloud.root), here, "{case}");
+            if file_goes && choice == OPTION_PREFER_LOCAL {
+                assert_eq!(here, vec!["Top/new.txt", "next.txt"], "{case}");
+            } else if file_goes {
+                assert_eq!(here, TOP_IN_THE_CLOUD_WITH_A_NEW_FILE, "{case}");
+            } else {
+                assert_eq!(here, vec!["Top", "next.txt"], "{case}");
+                assert_eq!(
+                    std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+                    b"a file now",
+                    "{case}"
+                );
+            }
+            assert!(device.trash_is_empty(), "{case}");
+            assert!(open_questions(&device).is_empty(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn an_answer_whose_name_is_under_a_file_here_now_moves_nothing() {
+    // The folder above the name became a file here before the answer
+    // acts. Nothing is at the name here, so the answer acts on nothing
+    // and sends no deletion; the walk asks about the file above.
+    use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL};
+    for choice in [OPTION_KEEP_BOTH, OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD] {
+        let mut device = Device::synced(
+            SyncMode::TwoWay,
+            &[("Dir/Top/c.txt", b"ccc"), ("Dir/next.txt", b"next to it")],
+        );
+        device.start();
+        device.converge();
+        device.cloud.create("Dir/Top/new.txt", b"added elsewhere");
+        std::fs::remove_dir_all(device.local("Dir/Top")).expect("remove");
+        std::fs::write(device.local("Dir/Top"), b"a file now").expect("file");
+        device.scan();
+        let asked = open_questions(&device).pop().expect("the question");
+        std::fs::remove_dir_all(device.local("Dir")).expect("remove the folder above");
+        std::fs::write(device.local("Dir"), b"a file above").expect("a file above");
+        let deletes = device.cloud.traffic().2;
+        let now = timestamp_ms(device.now_ms);
+        device
+            .running()
+            .runtime
+            .state_db_mut()
+            .resolve_decision(asked.id, choice, now)
+            .expect("answer");
+        device.converge();
+
+        let answered = device
+            .runtime()
+            .state_db()
+            .decision(asked.id)
+            .expect("read")
+            .expect("the decision");
+        assert!(answered.applied_at.is_some(), "{choice}");
+        assert_eq!(device.cloud.traffic().2, deletes, "{choice}: no deletion");
+        assert_eq!(
+            files_under(&device.cloud.root),
+            vec!["Dir/Top/c.txt", "Dir/Top/new.txt", "Dir/next.txt"],
+            "{choice}"
+        );
+        assert!(device.trash_is_empty(), "{choice}");
+        let open = open_questions(&device);
+        assert_eq!(open.len(), 1, "{choice}: {open:?}");
+        assert_eq!(
+            open[0].path.as_deref(),
+            Some(device.local("Dir").as_path()),
+            "{choice}"
+        );
     }
 }
 
@@ -6732,4 +6971,1578 @@ fn a_subfolder_that_was_emptied_before_keeps_a_file_that_comes_between_its_listi
         );
         assert!(device.trash_is_empty(), "without ids: {without_ids}");
     }
+}
+
+#[test]
+fn a_folder_that_took_the_name_of_a_synced_file_that_the_cloud_changed_asks_and_comes_to_rest() {
+    use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL};
+    for watched in [false, true] {
+        for choice in [OPTION_KEEP_BOTH, OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD] {
+            let case = format!("watched: {watched}, {choice}");
+            let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+            device.start();
+            device.converge();
+            // Another device changes the file, and this device replaces
+            // it with a folder.
+            device.cloud.create("next.txt", b"changed in the cloud");
+            std::fs::remove_file(device.local("next.txt")).expect("remove");
+            std::fs::create_dir(device.local("next.txt")).expect("folder");
+            std::fs::write(device.local("next.txt/inner.txt"), b"inner").expect("file");
+            // Nothing goes up under the name while the user is asked,
+            // and nothing fails: the device comes to rest.
+            if watched {
+                device.converge();
+            } else {
+                device.scan();
+            }
+            let asked = open_questions(&device);
+            assert_eq!(asked.len(), 1, "{case}: {asked:?}");
+            assert_eq!(
+                asked[0].path.as_deref(),
+                Some(device.local("next.txt").as_path())
+            );
+            // The question says what an answer that keeps this device's
+            // folder removes.
+            assert!(
+                asked[0].question.contains(
+                    "The cloud file is one that changed in the cloud since the last sync."
+                ),
+                "{case}: {}",
+                asked[0].question
+            );
+            assert_eq!(
+                files_under(&device.watch_root),
+                vec![
+                    "Top/c.txt",
+                    "Top/f0/a.txt",
+                    "Top/f1/b.txt",
+                    "next.txt/inner.txt"
+                ],
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(device.cloud.root.join("next.txt")).expect("the cloud file"),
+                b"changed in the cloud",
+                "{case}"
+            );
+            // A folder made in it while the user is asked is not walked:
+            // its cloud side cannot be listed under a file.
+            std::fs::create_dir(device.local("next.txt/sub")).expect("folder");
+            std::fs::write(device.local("next.txt/sub/deep.txt"), b"deep").expect("file");
+            if watched {
+                device.converge();
+            } else {
+                device.scan();
+            }
+            assert_eq!(open_questions(&device).len(), 1, "{case}");
+            assert_eq!(
+                std::fs::read(device.cloud.root.join("next.txt")).expect("the cloud file"),
+                b"changed in the cloud",
+                "{case}"
+            );
+
+            let now = timestamp_ms(device.now_ms);
+            device
+                .running()
+                .runtime
+                .state_db_mut()
+                .resolve_decision(asked[0].id, choice, now)
+                .expect("answer");
+            device.converge();
+
+            assert!(open_questions(&device).is_empty(), "{case}");
+            let here = files_under(&device.watch_root);
+            assert_eq!(files_under(&device.cloud.root), here, "{case}");
+            match choice {
+                // The folder moves to a conflict name and goes up; the
+                // cloud file comes down under the name.
+                OPTION_KEEP_BOTH => {
+                    assert_eq!(here.len(), 6, "{case}: {here:?}");
+                    assert!(here.contains(&"next.txt".to_string()), "{case}: {here:?}");
+                    assert!(
+                        here.iter().any(
+                            |name| name.ends_with("/inner.txt") && name != "next.txt/inner.txt"
+                        ),
+                        "{case}: {here:?}"
+                    );
+                }
+                OPTION_PREFER_LOCAL => assert!(
+                    here.contains(&"next.txt/inner.txt".to_string())
+                        && here.contains(&"next.txt/sub/deep.txt".to_string()),
+                    "{case}: {here:?}"
+                ),
+                OPTION_PREFER_CLOUD => {
+                    assert_eq!(
+                        std::fs::read(device.local("next.txt")).expect("the file here"),
+                        b"changed in the cloud",
+                        "{case}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_question_ends_with_no_scan_when_the_file_here_leaves_and_a_save_walks_nothing() {
+    let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+    device.scan();
+    assert_eq!(open_questions(&device).len(), 1);
+
+    // A save of the file lists no folder of the cloud.
+    device.cloud.take_listings();
+    std::fs::write(device.local("Top"), b"a file, edited").expect("edit");
+    device.converge();
+    let listed = device.cloud.take_listings();
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(open_questions(&device).len(), 1);
+
+    // The file leaves this device: the question ends with no scan, and
+    // the file that the cloud folder holds and this device never synced
+    // comes down.
+    std::fs::remove_file(device.local("Top")).expect("remove");
+    device.converge();
+    assert!(
+        open_questions(&device).is_empty(),
+        "{:?}",
+        open_questions(&device)
+    );
+    let here = files_under(&device.watch_root);
+    assert_eq!(files_under(&device.cloud.root), here);
+    assert!(here.contains(&"Top/new.txt".to_string()), "{here:?}");
+}
+
+#[test]
+fn a_question_ends_with_no_scan_when_the_cloud_file_leaves_and_a_cloud_edit_walks_nothing() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    device.cloud.create("next.txt", b"changed in the cloud");
+    std::fs::remove_file(device.local("next.txt")).expect("remove");
+    std::fs::create_dir(device.local("next.txt")).expect("folder");
+    std::fs::write(device.local("next.txt/inner.txt"), b"inner").expect("file");
+    device.converge();
+    assert_eq!(open_questions(&device).len(), 1);
+
+    // Another device edits the cloud file: no folder is listed.
+    device.cloud.take_listings();
+    device.cloud.create("next.txt", b"changed again");
+    device.converge();
+    let listed = device.cloud.take_listings();
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(open_questions(&device).len(), 1);
+
+    // Another device removes the cloud file: the question ends with no
+    // scan, and the folder here goes up.
+    device.cloud.remove("next.txt");
+    device.converge();
+    assert!(
+        open_questions(&device).is_empty(),
+        "{:?}",
+        open_questions(&device)
+    );
+    let here = files_under(&device.watch_root);
+    assert_eq!(files_under(&device.cloud.root), here);
+    assert!(here.contains(&"next.txt/inner.txt".to_string()), "{here:?}");
+}
+
+#[test]
+fn an_answer_does_not_act_on_a_look_at_the_cloud_from_an_earlier_round() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    device.cloud.create("next.txt", b"changed in the cloud");
+    std::fs::remove_file(device.local("next.txt")).expect("remove");
+    std::fs::create_dir(device.local("next.txt")).expect("folder");
+    std::fs::write(device.local("next.txt/inner.txt"), b"inner").expect("file");
+    device.converge();
+    let asked = open_questions(&device).pop().expect("the question");
+
+    // A look that read the cloud file some rounds ago, while the answer
+    // was held: the version that the question showed, so the answer
+    // would act on it. Since then another device made the name a folder
+    // with a file in it, and the feed has not said so yet.
+    {
+        let runtime = &mut device.running().runtime;
+        let evidence = runtime
+            .state_db()
+            .decision_evidence(asked.id)
+            .expect("evidence");
+        let version = crate::type_mismatch::shown(&evidence)
+            .pop()
+            .expect("the cloud file that the question showed")
+            .version;
+        let old = crate::provider_jobs::ProviderCall::start(
+            &crate::provider_jobs::ProviderCallMode::Inline,
+            "type-mismatch-look",
+            move || {
+                Ok(crate::runtime::CloudSideLook {
+                    entry: Some(vapor_providers::RemoteEntry {
+                        path: vapor_providers::RemotePath::new("next.txt").expect("remote"),
+                        kind: vapor_providers::RemoteEntryKind::File,
+                        size_bytes: version.size_bytes,
+                        modified_at: std::time::UNIX_EPOCH
+                            + Duration::from_millis(version.modified_at_ms),
+                        content_hash: version.content_hash,
+                        op_id: None,
+                        id: None,
+                    }),
+                    subtree: None,
+                })
+            },
+        );
+        let round = runtime.decision_rounds.saturating_sub(2);
+        runtime
+            .decision_cloud_looks
+            .insert(asked.id, (round, true, old));
+    }
+    device.cloud.remove_with_no_feed_entry("next.txt");
+    std::fs::create_dir(device.cloud.root.join("next.txt")).expect("cloud folder");
+    std::fs::write(
+        device.cloud.root.join("next.txt/other.txt"),
+        b"from elsewhere",
+    )
+    .expect("cloud file");
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(asked.id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    // The answer reads the cloud again: two folders, so it queues no
+    // removal of the cloud side.
+    device.tick(1_000);
+    let queued = device
+        .runtime()
+        .state_db()
+        .queued_kinds_at(&device.local("next.txt"))
+        .expect("queue");
+    assert!(!queued.contains(&PendingIntentKind::Delete), "{queued:?}");
+    device.converge();
+
+    // The two folders merge.
+    let here = files_under(&device.watch_root);
+    assert_eq!(files_under(&device.cloud.root), here);
+    assert!(here.contains(&"next.txt/other.txt".to_string()), "{here:?}");
+    assert!(here.contains(&"next.txt/inner.txt".to_string()), "{here:?}");
+    assert!(open_questions(&device).is_empty());
+}
+
+/// Answers the question `id` with `choice` and lets the device run.
+fn answer_and_converge(device: &mut Device, id: i64, choice: &str) {
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(id, choice, now)
+        .expect("answer");
+    device.converge();
+    let answered = device
+        .runtime()
+        .state_db()
+        .decision(id)
+        .expect("read")
+        .expect("the decision");
+    assert_eq!(answered.choice.as_deref(), Some(choice));
+    assert!(answered.applied_at.is_some(), "the answer is applied");
+}
+
+/// `prefer-local` moved nothing: the cloud holds `cloud`, this device
+/// `here`, and one new question asks with `why` as its reason.
+fn assert_asked_again(device: &Device, answered: i64, why: &str, here: &[&str], cloud: &[&str]) {
+    let open = open_questions(device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].id > answered, "a new question: {open:?}");
+    assert!(open[0].question.contains(why), "{}", open[0].question);
+    assert_eq!(files_under(&device.watch_root), here);
+    assert_eq!(files_under(&device.cloud.root), cloud);
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn keep_this_devices_file_asks_again_when_another_device_adds_a_file_to_the_cloud_folder() {
+    let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    device
+        .cloud
+        .create("Top/later.txt", b"added after the question");
+    device.converge();
+    assert_eq!(open_questions(&device).len(), 1, "no second question yet");
+
+    answer_and_converge(
+        &mut device,
+        asked.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    let why = format!(
+        "The cloud folder holds {}, which this device never synced.",
+        device.local("Top/later.txt").display()
+    );
+    let mut cloud = TOP_IN_THE_CLOUD_WITH_A_NEW_FILE.to_vec();
+    cloud.insert(3, "Top/later.txt");
+    assert_asked_again(&device, asked.id, &why, &["Top", "next.txt"], &cloud);
+
+    // The answer to the new question removes what it showed.
+    let again = open_questions(&device).pop().expect("the new question");
+    answer_and_converge(
+        &mut device,
+        again.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    assert!(open_questions(&device).is_empty());
+    assert_eq!(files_under(&device.cloud.root), vec!["Top", "next.txt"]);
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+        b"a file now"
+    );
+}
+
+#[test]
+fn keep_this_devices_file_asks_again_when_another_device_changes_a_synced_file_of_the_cloud_folder()
+{
+    let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    device
+        .cloud
+        .create("Top/c.txt", b"changed after the question");
+    device.converge();
+
+    answer_and_converge(
+        &mut device,
+        asked.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    let why = format!(
+        "The cloud folder holds {}, which changed in the cloud since the last sync.",
+        device.local("Top/c.txt").display()
+    );
+    assert_asked_again(
+        &device,
+        asked.id,
+        &why,
+        &["Top", "next.txt"],
+        TOP_IN_THE_CLOUD_WITH_A_NEW_FILE,
+    );
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top/c.txt")).expect("the cloud file"),
+        b"changed after the question"
+    );
+}
+
+#[test]
+fn keep_this_devices_folder_asks_again_when_the_cloud_file_changes_after_the_question() {
+    for (case, body, at) in [
+        ("another size", &b"changed again, and longer"[..], None),
+        (
+            "another time",
+            &b"changed in the CLOUD"[..],
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)),
+        ),
+    ] {
+        let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+        device.start();
+        device.converge();
+        device.cloud.create("next.txt", b"changed in the cloud");
+        std::fs::remove_file(device.local("next.txt")).expect("remove");
+        std::fs::create_dir(device.local("next.txt")).expect("folder");
+        std::fs::write(device.local("next.txt/inner.txt"), b"inner").expect("file");
+        device.converge();
+        let asked = open_questions(&device).pop().expect("the question");
+
+        // Another device writes the cloud file again: with no hash in
+        // the listing, the size or the time tells.
+        std::fs::write(device.cloud.root.join("next.txt"), body).expect("cloud file");
+        if let Some(at) = at {
+            std::fs::File::options()
+                .write(true)
+                .open(device.cloud.root.join("next.txt"))
+                .and_then(|file| file.set_modified(at))
+                .expect("the time of the cloud file");
+        }
+        device.cloud.announce_file("next.txt");
+        device.converge();
+
+        answer_and_converge(
+            &mut device,
+            asked.id,
+            crate::type_mismatch::OPTION_PREFER_LOCAL,
+        );
+        assert_asked_again(
+            &device,
+            asked.id,
+            "The cloud file is one that changed in the cloud after the last question.",
+            &[
+                "Top/c.txt",
+                "Top/f0/a.txt",
+                "Top/f1/b.txt",
+                "next.txt/inner.txt",
+            ],
+            &["Top/c.txt", "Top/f0/a.txt", "Top/f1/b.txt", "next.txt"],
+        );
+        assert_eq!(
+            std::fs::read(device.cloud.root.join("next.txt")).expect("the cloud file"),
+            body,
+            "{case}"
+        );
+    }
+}
+
+/// `Top` is a file here and a folder in the cloud that holds `old.txt`.
+/// Neither side ever synced: the walk asks, and does not list the cloud
+/// folder, so the question shows no file of it.
+fn a_question_with_no_listing() -> (Device, i64) {
+    let mut device = Device::new(SyncMode::TwoWay);
+    std::fs::write(device.local("Top"), b"a file here").expect("file");
+    std::fs::create_dir(device.cloud.root.join("Top")).expect("cloud folder");
+    std::fs::write(device.cloud.root.join("Top/old.txt"), b"old").expect("cloud file");
+    device.start();
+    device.converge();
+    let asked = open_questions(&device);
+    assert_eq!(asked.len(), 1);
+    assert!(
+        !asked[0].question.contains("holds"),
+        "{}",
+        asked[0].question
+    );
+    (device, asked[0].id)
+}
+
+#[test]
+fn keep_this_devices_file_acts_at_once_when_a_question_with_no_listing_finds_no_such_file() {
+    // The only file of the cloud folder leaves after the question: a
+    // file that left asks nothing.
+    let (mut device, id) = a_question_with_no_listing();
+    device.cloud.remove("Top/old.txt");
+    device.converge();
+    assert_eq!(open_questions(&device).len(), 1);
+
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    assert!(
+        open_questions(&device).is_empty(),
+        "{:?}",
+        open_questions(&device)
+    );
+    assert_eq!(files_under(&device.cloud.root), vec!["Top"]);
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+        b"a file here"
+    );
+}
+
+#[test]
+fn keep_this_devices_file_asks_again_when_a_question_with_no_listing_finds_such_a_file() {
+    let (mut device, id) = a_question_with_no_listing();
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    let why = format!(
+        "The cloud folder holds {}, which this device never synced.",
+        device.local("Top/old.txt").display()
+    );
+    assert_asked_again(&device, id, &why, &["Top"], &["Top/old.txt"]);
+}
+
+/// Runs `change` once, on the worker of the first look at the cloud
+/// side of an answer, after the look read the cloud: what another
+/// device does between the look and the removal that the answer orders.
+fn after_the_look(device: &mut Device, change: impl Fn(&Path) + Send + Sync + 'static) {
+    let cloud_root = device.cloud.root.clone();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    device.running().runtime.after_each_decision_look = Some(Arc::new(move || {
+        if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            change(&cloud_root);
+        }
+    }));
+}
+
+/// The question about the file `Top` here and the cloud folder `Top`,
+/// which holds `Top/new.txt` that never synced, besides synced files.
+fn a_question_about_top_with_a_new_file() -> (Device, i64) {
+    let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    (device, asked.id)
+}
+
+#[test]
+fn keep_this_devices_file_keeps_a_synced_cloud_file_that_changes_before_its_removal() {
+    // The look finds the cloud folder as the question showed it. Then
+    // another device writes a synced file of the folder again, before
+    // its removal compares it: the removal keeps it, and the question
+    // opens again at once. The other deletions of this small folder
+    // had their request out in the pass that found the change, so
+    // their files go. A later pass of the removal of the folder does
+    // not take the file, which has no row now.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    device.cloud.book().before_stat = Some("Top/c.txt".into());
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+
+    assert!(
+        device.cloud.book().before_stat.is_none(),
+        "the removal compared c.txt"
+    );
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top/c.txt")).expect("kept in the cloud"),
+        b"written again by another device"
+    );
+    let why = format!(
+        "The cloud folder holds {}, which changed in the cloud since the last sync.",
+        device.local("Top/c.txt").display()
+    );
+    assert_asked_again(
+        &device,
+        id,
+        &why,
+        &["Top", "next.txt"],
+        &["Top/c.txt", "next.txt"],
+    );
+}
+
+#[test]
+fn keep_this_devices_folder_keeps_what_the_cloud_put_at_the_name_after_the_look() {
+    // The look reads a cloud file at the name. Then another device
+    // makes the name a folder with a file in it, before the deletion
+    // looks at the name: the file has no row, so it stays, and the two
+    // folders merge.
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    device.cloud.create("next.txt", b"changed in the cloud");
+    std::fs::remove_file(device.local("next.txt")).expect("remove");
+    std::fs::create_dir(device.local("next.txt")).expect("folder");
+    std::fs::write(device.local("next.txt/inner.txt"), b"inner").expect("file");
+    device.converge();
+    let asked = open_questions(&device).pop().expect("the question");
+    let stats = device
+        .cloud
+        .book()
+        .stats
+        .get("next.txt")
+        .copied()
+        .unwrap_or(0);
+    // The look is the next stat of the name, the deletion the one after.
+    device.cloud.book().on_stat = Some((
+        "next.txt".into(),
+        stats + 2,
+        Box::new(|cloud_root: &Path| {
+            std::fs::remove_file(cloud_root.join("next.txt")).expect("the cloud file goes");
+            std::fs::create_dir(cloud_root.join("next.txt")).expect("a cloud folder");
+            std::fs::write(cloud_root.join("next.txt/other.txt"), b"from elsewhere")
+                .expect("a file in it");
+        }),
+    ));
+    let deletes = device.cloud.traffic().2;
+
+    answer_and_converge(
+        &mut device,
+        asked.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    assert!(device.cloud.book().on_stat.is_none(), "the deletion looked");
+    let here = files_under(&device.watch_root);
+    assert_eq!(files_under(&device.cloud.root), here);
+    assert!(here.contains(&"next.txt/other.txt".to_string()), "{here:?}");
+    assert!(here.contains(&"next.txt/inner.txt".to_string()), "{here:?}");
+    assert_eq!(device.cloud.traffic().2, deletes, "nothing left the cloud");
+    assert!(!device.has_row("next.txt"), "the row of the look went");
+}
+
+#[test]
+fn keep_this_devices_file_asks_again_for_a_cloud_file_that_its_look_did_not_list() {
+    // A file that the look did not list, as one past the most that a
+    // look lists, has no row: the removal of the folder stops, and the
+    // question opens again at once.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    after_the_look(&mut device, |cloud_root| {
+        std::fs::write(cloud_root.join("Top/later.txt"), b"not in the look").expect("file");
+    });
+
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    let why = format!(
+        "The cloud folder holds {}, which this device never synced.",
+        device.local("Top/later.txt").display()
+    );
+    let mut cloud = TOP_IN_THE_CLOUD_WITH_A_NEW_FILE.to_vec();
+    cloud.insert(3, "Top/later.txt");
+    assert_asked_again(&device, id, &why, &["Top", "next.txt"], &cloud);
+}
+
+#[test]
+fn keep_the_clouds_after_a_question_that_came_again_removes_nothing_in_the_cloud() {
+    // The first answer wrote the row of `Top/new.txt` from its look,
+    // and its removal stopped at a file that the look did not list. The
+    // answer to the question that came again keeps the cloud's side:
+    // the row of the look goes with the rows at the name, and nothing
+    // leaves the cloud.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    after_the_look(&mut device, |cloud_root| {
+        std::fs::write(cloud_root.join("Top/later.txt"), b"not in the look").expect("file");
+    });
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    let again = open_questions(&device)
+        .pop()
+        .expect("the question came again");
+    let deletes = device.cloud.traffic().2;
+
+    answer_and_converge(
+        &mut device,
+        again.id,
+        crate::type_mismatch::OPTION_PREFER_CLOUD,
+    );
+    assert_eq!(device.cloud.traffic().2, deletes, "nothing left the cloud");
+    let mut cloud = TOP_IN_THE_CLOUD_WITH_A_NEW_FILE.to_vec();
+    cloud.insert(3, "Top/later.txt");
+    assert_eq!(files_under(&device.cloud.root), cloud);
+    assert_eq!(files_under(&device.watch_root), cloud);
+    assert!(open_questions(&device).is_empty());
+}
+
+#[test]
+fn keep_this_devices_file_removes_a_cloud_file_that_the_look_read_with_no_content_read() {
+    // The look reads no hash on this cloud, and the file has no tag:
+    // its row holds the size and the time, and the deletion compares
+    // the object with them, with no read of its content.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    assert!(open_questions(&device).is_empty());
+    assert_eq!(files_under(&device.cloud.root), vec!["Top", "next.txt"]);
+    assert_eq!(
+        device.cloud.book().hash_reads.get("Top/new.txt"),
+        None,
+        "{:?}",
+        device.cloud.book().hash_reads
+    );
+}
+
+#[test]
+fn keep_this_devices_file_asks_again_when_a_cloud_file_that_a_download_showed_changes() {
+    // The feed names the file of the cloud folder: its download reads
+    // it with one stat, and the question shows that version. Another
+    // device then writes the file again. Its download waits for the
+    // answer and asks the cloud nothing, and the answer asks again.
+    let (mut device, first) = a_question_with_no_listing();
+    device.cloud.announce_file("Top/old.txt");
+    device.converge();
+    let asked = open_questions(&device).pop().expect("the question");
+    assert_ne!(asked.id, first, "a question that shows the file");
+    assert!(
+        asked.question.contains(&format!(
+            "The cloud folder holds {}, which this device never synced.",
+            device.local("Top/old.txt").display()
+        )),
+        "{}",
+        asked.question
+    );
+    assert_eq!(device.cloud.book().stats.get("Top/old.txt"), Some(&1));
+
+    std::fs::write(
+        device.cloud.root.join("Top/old.txt"),
+        b"written again, and longer",
+    )
+    .expect("cloud file");
+    device.cloud.announce_file("Top/old.txt");
+    device.converge();
+    device.cloud.create("Top/other.txt", b"one more");
+    device.converge();
+    assert_eq!(open_questions(&device).len(), 1);
+    assert_eq!(
+        device.cloud.book().stats.get("Top/old.txt"),
+        Some(&1),
+        "one stat for the life of the question"
+    );
+    assert_eq!(device.cloud.book().stats.get("Top/other.txt"), None);
+    std::fs::remove_file(device.cloud.root.join("Top/other.txt")).expect("remove");
+
+    answer_and_converge(
+        &mut device,
+        asked.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    let why = format!(
+        "The cloud folder holds {}, which changed in the cloud after the last question.",
+        device.local("Top/old.txt").display()
+    );
+    assert_asked_again(&device, asked.id, &why, &["Top"], &["Top/old.txt"]);
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top/old.txt")).expect("kept"),
+        b"written again, and longer"
+    );
+}
+
+#[test]
+fn an_answer_that_asks_again_says_that_the_cloud_side_is_not_what_the_question_showed() {
+    // The question did not list the cloud folder, so nothing changed
+    // after it: the answer says that the cloud side is not what the
+    // question showed.
+    let (mut device, id) = a_question_with_no_listing();
+    let timeline = crate::timeline::TimelineBuffer::new(64);
+    device.running().runtime.attach_timeline(timeline.clone());
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    let again = open_questions(&device)
+        .pop()
+        .expect("the question came again");
+    let said = timeline
+        .snapshot(None)
+        .into_iter()
+        .map(|event| event.message)
+        .find(|message| message.starts_with(&format!("Decision {id} ")))
+        .expect("the outcome of the answer");
+    assert_eq!(
+        said,
+        format!(
+            "Decision {id} (type-mismatch) nothing moved: the cloud side is not what the question showed, and decision {} asks again",
+            again.id
+        )
+    );
+}
+
+#[test]
+fn an_answer_that_waits_for_its_look_is_not_asked_again() {
+    // "Keep the cloud's" removes the rows at the name, and its look
+    // fails: the answer waits for its next try. A walk meets the file
+    // and the folder meanwhile: the answer decides, and no second
+    // question opens.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    device.cloud.book().stat_fails_at = Some("Top".into());
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(id, crate::type_mismatch::OPTION_PREFER_CLOUD, now)
+        .expect("answer");
+    device.tick(1_000);
+    device.scan();
+    let asked = device
+        .runtime()
+        .state_db()
+        .decisions_at(crate::type_mismatch::DECISION_KIND, &device.local("Top"))
+        .expect("decisions");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].waits_to_be_applied());
+
+    device.cloud.book().stat_fails_at = None;
+    device.tick(600_000);
+    device.converge();
+    assert!(open_questions(&device).is_empty());
+    assert_eq!(
+        files_under(&device.cloud.root),
+        TOP_IN_THE_CLOUD_WITH_A_NEW_FILE
+    );
+    assert_eq!(
+        files_under(&device.watch_root),
+        TOP_IN_THE_CLOUD_WITH_A_NEW_FILE
+    );
+}
+
+#[test]
+fn a_question_ends_with_no_scan_when_the_folder_here_leaves() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    device.cloud.create("next.txt", b"changed in the cloud");
+    std::fs::remove_file(device.local("next.txt")).expect("remove");
+    std::fs::create_dir(device.local("next.txt")).expect("folder");
+    std::fs::write(device.local("next.txt/inner.txt"), b"inner").expect("file");
+    device.converge();
+    assert_eq!(open_questions(&device).len(), 1);
+
+    // The user removes the folder: the question ends with no scan, and
+    // the cloud file, which changed since the last sync, comes down.
+    std::fs::remove_dir_all(device.local("next.txt")).expect("remove the folder");
+    device.converge();
+    assert!(
+        open_questions(&device).is_empty(),
+        "{:?}",
+        open_questions(&device)
+    );
+    assert_eq!(
+        std::fs::read(device.local("next.txt")).expect("the file here"),
+        b"changed in the cloud"
+    );
+    assert_eq!(
+        files_under(&device.cloud.root),
+        files_under(&device.watch_root)
+    );
+}
+
+/// The answer `prefer-local` to the question about `Top`, with its
+/// look applied and its deletion of `Top` waiting: the stat of the
+/// deletion fails, in a way that a later try can end.
+fn an_answer_whose_deletion_waits() -> Device {
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    let book = device.cloud.clone();
+    after_the_look(&mut device, move |_| {
+        book.book().stat_fails_at = Some("Top".into());
+    });
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    for _ in 0..3 {
+        device.tick(1_000);
+    }
+    assert!(device.has_row("Top/new.txt"), "the row of the look");
+    device
+}
+
+#[test]
+fn a_question_that_opens_again_ends_the_rows_of_the_look_of_the_answer_before() {
+    // The first answer wrote the row of `Top/new.txt` from its look,
+    // and its removal stopped at a file that the look did not list:
+    // the question opens again, and the answer no longer holds. The
+    // user then removes the file here. What this device never synced
+    // stays in the cloud and comes down, and nothing goes up.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    after_the_look(&mut device, |cloud_root| {
+        std::fs::write(cloud_root.join("Top/later.txt"), b"not in the look").expect("file");
+    });
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    assert_eq!(open_questions(&device).len(), 1, "the question came again");
+    assert!(!device.has_row("Top/new.txt"), "the row of the look went");
+    let uploads = device.cloud.traffic().0;
+
+    std::fs::remove_file(device.local("Top")).expect("remove the file here");
+    device.converge();
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top/new.txt")).expect("kept"),
+        b"added elsewhere"
+    );
+    assert!(device.cloud.root.join("Top/later.txt").exists());
+    assert_eq!(device.cloud.traffic().0, uploads, "nothing went up");
+    assert_eq!(
+        files_under(&device.watch_root),
+        files_under(&device.cloud.root)
+    );
+}
+
+#[test]
+fn keep_this_devices_folder_asks_again_at_once_when_the_cloud_file_changes_after_the_look() {
+    // The look reads the cloud file at the name. Another device writes
+    // it again before the deletion compares it: the deletion keeps it,
+    // and the question opens again at once.
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    device.cloud.create("next.txt", b"changed in the cloud");
+    std::fs::remove_file(device.local("next.txt")).expect("remove");
+    std::fs::create_dir(device.local("next.txt")).expect("folder");
+    std::fs::write(device.local("next.txt/inner.txt"), b"inner").expect("file");
+    device.converge();
+    let asked = open_questions(&device).pop().expect("the question");
+    after_the_look(&mut device, |cloud_root| {
+        std::fs::write(cloud_root.join("next.txt"), b"written again after the look")
+            .expect("cloud file");
+    });
+
+    answer_and_converge(
+        &mut device,
+        asked.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("next.txt")).expect("kept"),
+        b"written again after the look"
+    );
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].id > asked.id, "a new question: {open:?}");
+    assert_eq!(
+        open[0].path.as_deref(),
+        Some(device.local("next.txt").as_path())
+    );
+    assert!(!device.has_row("next.txt"));
+}
+
+#[test]
+fn an_answer_is_applied_only_with_the_scan_that_brings_its_side() {
+    // The write that records the answer cannot queue the scan of
+    // everything: the answer is not recorded either, and a later tick
+    // applies it with its scan.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    let root = device.watch_root.display().to_string();
+    for event in ["INSERT", "UPDATE"] {
+        device.running().runtime.state_db_mut().fail_writes(
+            event,
+            "queue_intents",
+            &format!("NEW.kind = 'reconcile_subtree' AND NEW.path_text = '{root}'"),
+        );
+    }
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(id, crate::type_mismatch::OPTION_PREFER_CLOUD, now)
+        .expect("answer");
+    device.tick(1_000);
+    device.running().runtime.state_db_mut().clear_write_faults();
+
+    device.converge();
+    let answered = device
+        .runtime()
+        .state_db()
+        .decision(id)
+        .expect("read")
+        .expect("the decision");
+    assert!(answered.applied_at.is_some());
+    assert!(open_questions(&device).is_empty());
+    assert_eq!(
+        files_under(&device.watch_root),
+        TOP_IN_THE_CLOUD_WITH_A_NEW_FILE
+    );
+    assert_eq!(
+        files_under(&device.cloud.root),
+        TOP_IN_THE_CLOUD_WITH_A_NEW_FILE
+    );
+}
+
+#[test]
+fn the_write_that_opens_the_question_again_ends_the_earlier_answer() {
+    // While the removal of the answer waits, the question opens again.
+    // In that write the waiting deletion leaves the queue and the row
+    // of the look goes, so nothing of the earlier answer is left.
+    let mut device = an_answer_whose_deletion_waits();
+    let approved = |device: &Device| {
+        device
+            .runtime()
+            .state_db()
+            .list_queue_intents(100)
+            .expect("queue")
+            .into_iter()
+            .filter(|intent| intent.kind == PendingIntentKind::Delete && intent.approved)
+            .count()
+    };
+    assert_eq!(approved(&device), 1, "the removal waits");
+    let top = device.local("Top");
+    let shown = [crate::type_mismatch::Unvouched {
+        path: top.join("c.txt"),
+        since: crate::type_mismatch::Since::LastSync,
+        version: crate::type_mismatch::Version {
+            size_bytes: 3,
+            content_hash: None,
+            modified_at_ms: 0,
+        },
+    }];
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .open_type_mismatch_decision(&top, &shown, true, now)
+        .expect("the question opens again");
+    assert_eq!(approved(&device), 0, "the waiting deletion left the queue");
+    assert!(!device.has_row("Top/new.txt"), "the row of the look went");
+
+    device.cloud.book().stat_fails_at = None;
+    device.converge();
+    assert!(device.cloud.root.join("Top/new.txt").exists());
+    assert!(device.cloud.root.join("Top/c.txt").exists());
+    assert_eq!(open_questions(&device).len(), 1);
+}
+
+#[test]
+fn a_row_of_a_look_goes_when_its_cloud_file_left_before_the_removal() {
+    // The look reads `Top/new.txt`. Another device removes it before
+    // the removal lists the folder: no deletion compares it, and its
+    // row goes when the removal ends.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    after_the_look(&mut device, |cloud_root| {
+        std::fs::remove_file(cloud_root.join("Top/new.txt")).expect("the cloud file goes");
+    });
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+    assert!(open_questions(&device).is_empty());
+    assert_eq!(files_under(&device.cloud.root), vec!["Top", "next.txt"]);
+    assert!(!device.has_row("Top/new.txt"));
+}
+
+#[test]
+fn a_deletion_that_waited_before_the_answer_does_not_undo_it() {
+    // A deletion that no answer queued waits for a file of the cloud
+    // folder when the answer acts, as after a failed request. It goes
+    // before the removal of the folder, and it removes what the answer
+    // removes: the file goes by the row of the look, and nothing asks
+    // again.
+    for file in ["Top/c.txt", "Top/new.txt"] {
+        let (mut device, id) = a_question_about_top_with_a_new_file();
+        let later = timestamp_ms(device.now_ms + 3_000);
+        let deletion = (device.local(file), PendingIntentKind::Delete, later);
+        device
+            .running()
+            .runtime
+            .state_db_mut()
+            .enqueue_intents_coalesced(&[deletion], crate::safeguards::IntentSource::Fresh)
+            .expect("the deletion that waits");
+        answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+        let open = open_questions(&device);
+        assert!(open.is_empty(), "{file}: {open:?}");
+        assert_eq!(
+            files_under(&device.cloud.root),
+            vec!["Top", "next.txt"],
+            "{file}"
+        );
+        assert_eq!(
+            std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+            b"a file now",
+            "{file}"
+        );
+        assert!(!device.has_row(file), "{file}");
+    }
+}
+
+#[test]
+fn a_deletion_that_waited_before_the_answer_keeps_a_cloud_file_that_changes_after_the_look() {
+    // As above, and another device writes the file again right before
+    // the deletion compares it: the file stays, and the question opens
+    // again and names it.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    device.cloud.book().before_stat = Some("Top/new.txt".into());
+    let later = timestamp_ms(device.now_ms + 3_000);
+    let deletion = (
+        device.local("Top/new.txt"),
+        PendingIntentKind::Delete,
+        later,
+    );
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(&[deletion], crate::safeguards::IntentSource::Fresh)
+        .expect("the deletion that waits");
+    answer_and_converge(&mut device, id, crate::type_mismatch::OPTION_PREFER_LOCAL);
+
+    assert!(
+        device.cloud.book().before_stat.is_none(),
+        "a deletion compared the file"
+    );
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top/new.txt")).expect("kept in the cloud"),
+        b"written again by another device"
+    );
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].id > id, "a new question: {open:?}");
+    assert!(
+        open[0].question.contains(&format!(
+            "{}, which changed",
+            device.local("Top/new.txt").display()
+        )),
+        "{}",
+        open[0].question
+    );
+}
+
+#[test]
+fn a_row_of_a_look_goes_when_its_deletion_fails_for_good() {
+    // The deletion of `Top/new.txt` fails for good: its row goes, and
+    // the removal of the folder, which then cannot vouch for the file,
+    // asks again at once. The file stays in the cloud.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    device.cloud.book().delete_fails_for_good = Some("Top/new.txt".into());
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    for _ in 0..20 {
+        if device.cloud.book().delete_fails_for_good.is_none() {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert!(device.cloud.book().delete_fails_for_good.is_none());
+    device.tick(1_000);
+    assert!(
+        !device.has_row("Top/new.txt"),
+        "the row went with the failure"
+    );
+    device.converge();
+    assert!(device.cloud.root.join("Top/new.txt").exists());
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].id > id);
+}
+
+#[test]
+fn the_rows_of_a_look_go_when_every_deletion_leaves_the_queue() {
+    // A root that came back, and an answer about a root, drop every
+    // deletion and keep the index: the rows of the look go with them.
+    for root_answer in [false, true] {
+        let mut device = an_answer_whose_deletion_waits();
+        let now = timestamp_ms(device.now_ms);
+        let runtime = &mut device.running().runtime;
+        if root_answer {
+            crate::root_identity::merge_after_an_answer(runtime.state_db_mut(), now)
+                .expect("the writes of a root answer");
+        } else {
+            runtime.forget_the_outage().expect("the end of an outage");
+        }
+        assert!(!device.has_row("Top/new.txt"), "root answer: {root_answer}");
+    }
+}
+
+#[test]
+fn a_cloud_rename_above_the_name_moves_no_row_of_a_look() {
+    // The cloud gives the folder above the name another name while the
+    // removal waits. Work that waits under the old path stops one
+    // rename of the folder, so the device works file by file: no row
+    // moves to the new place, and nothing leaves the cloud there.
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("Dir/Top/c.txt", b"ccc"), ("Dir/next.txt", b"next to it")],
+    );
+    device.start();
+    device.converge();
+    device.cloud.create("Dir/Top/new.txt", b"added elsewhere");
+    std::fs::remove_dir_all(device.local("Dir/Top")).expect("remove");
+    std::fs::write(device.local("Dir/Top"), b"a file now").expect("file");
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    let book = device.cloud.clone();
+    after_the_look(&mut device, move |_| {
+        book.book().stat_fails_at = Some("Dir/Top".into());
+    });
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(asked.id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    for _ in 0..3 {
+        device.tick(1_000);
+    }
+    assert!(device.has_row("Dir/Top/new.txt"), "the row of the look");
+
+    device.cloud.rename("Dir", "Moved");
+    device.tick(1_000);
+    device.tick(1_000);
+    assert!(
+        !device.has_row("Moved/Top/new.txt"),
+        "no row of the look moved"
+    );
+    device.cloud.book().stat_fails_at = None;
+    device.converge();
+
+    assert!(
+        !device.has_row("Dir/Top/new.txt"),
+        "the row of the look went"
+    );
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec![
+            "Dir/Top",
+            "Moved/Top/c.txt",
+            "Moved/Top/new.txt",
+            "Moved/next.txt"
+        ]
+    );
+    assert_eq!(
+        files_under(&device.watch_root),
+        files_under(&device.cloud.root)
+    );
+    assert!(open_questions(&device).is_empty());
+    assert_eq!(device.runtime().state_db().queue_depth().expect("queue"), 0);
+    assert_eq!(
+        device.runtime().state_db().failed_depth().expect("failed"),
+        0
+    );
+}
+
+#[test]
+fn the_rows_of_a_look_go_when_the_folder_above_the_name_takes_the_clouds_spelling() {
+    // The cloud gives the folder above the name other capitals while
+    // the removal waits. The walk gives the folder here the cloud's
+    // spelling, and the rows move with it. At the new spelling no
+    // deletion uses them, so they go, and the deletions of the old
+    // spelling find no row to remove by.
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("Dir/Top/c.txt", b"ccc"), ("Dir/next.txt", b"next to it")],
+    );
+    if !crate::name_collision::folds_case_at(&device.watch_root) {
+        // A volume that keeps spellings apart has no respelling.
+        return;
+    }
+    device.start();
+    device.converge();
+    device.cloud.create("Dir/Top/new.txt", b"added elsewhere");
+    std::fs::remove_dir_all(device.local("Dir/Top")).expect("remove");
+    std::fs::write(device.local("Dir/Top"), b"a file now").expect("file");
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    let book = device.cloud.clone();
+    after_the_look(&mut device, move |_| {
+        book.book().stat_fails_at = Some("Dir/Top".into());
+    });
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(asked.id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    for _ in 0..3 {
+        device.tick(1_000);
+    }
+    assert!(device.has_row("Dir/Top/new.txt"), "the row of the look");
+
+    device.cloud.rename_with_no_feed_entry("Dir", "DIR");
+    let (root, now) = (device.watch_root.clone(), timestamp_ms(device.now_ms));
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(
+            &[(root, PendingIntentKind::ReconcileSubtree, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("queue a scan");
+    for _ in 0..5 {
+        device.tick(1_000);
+    }
+    assert_eq!(names_in(&device.watch_root), vec!["DIR"]);
+    assert!(device.has_row("DIR/Top/c.txt"), "a synced row moves");
+    assert!(
+        !device.has_row("DIR/Top/new.txt"),
+        "the row of the look went"
+    );
+    device.cloud.book().stat_fails_at = None;
+    device.converge();
+
+    // Nothing left the cloud, and the question asks at the new place.
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec!["DIR/Top/c.txt", "DIR/Top/new.txt", "DIR/next.txt"]
+    );
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec!["DIR/Top", "DIR/next.txt"]
+    );
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(
+        open[0].path.as_deref(),
+        Some(device.local("DIR/Top").as_path())
+    );
+    assert_eq!(
+        device.runtime().state_db().failed_depth().expect("failed"),
+        0
+    );
+}
+
+#[test]
+fn keep_this_devices_file_ends_only_the_deletions_whose_request_was_out() {
+    // The answer queues a deletion for each of 104 cloud files. The
+    // first of the hundred files `Top/many-*` that a deletion compares
+    // changed in the cloud just before, and the question opens again.
+    // Only a deletion whose request was out by then ends its file;
+    // every other one ends with no request. How many requests are out
+    // follows the places that the device has for work.
+    let names: Vec<String> = (0..100).map(|n| format!("Top/many-{n:02}.txt")).collect();
+    let mut tree: Vec<(&str, &[u8])> = TOP_TREE.to_vec();
+    tree.extend(
+        names
+            .iter()
+            .map(|name| (name.as_str(), &b"one of many"[..])),
+    );
+    let mut device = Device::synced(SyncMode::TwoWay, &tree);
+    device.start();
+    device.converge();
+    device.cloud.create("Top/new.txt", b"added elsewhere");
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    std::fs::write(device.local("Top"), b"a file now").expect("file");
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    let before = files_under(&device.cloud.root);
+    device.cloud.book().before_first_stat_of = Some("Top/many-".into());
+    device.cloud.book().deletions_of_files.clear();
+
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(asked.id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    for _ in 0..200 {
+        device.tick(1_000);
+        if open_questions(&device)
+            .iter()
+            .any(|open| open.id > asked.id)
+        {
+            break;
+        }
+    }
+    let mut sent = device.cloud.book().deletions_of_files.clone();
+    device.converge();
+
+    assert_eq!(
+        device.cloud.book().deletions_of_files,
+        sent,
+        "no request after the question opened again"
+    );
+    sent.sort();
+    let after = files_under(&device.cloud.root);
+    let gone: Vec<String> = before
+        .iter()
+        .filter(|name| !after.contains(name))
+        .cloned()
+        .collect();
+    assert_eq!(
+        gone, sent,
+        "each request ended its one file, and nothing else went"
+    );
+    assert!(
+        sent.len() < names.len() / 2,
+        "the question stopped most deletions: {sent:?}"
+    );
+    let changed: Vec<&String> = after
+        .iter()
+        .filter(|name| {
+            std::fs::read(device.cloud.root.join(name)).expect("a cloud file")
+                == b"written again by another device"
+        })
+        .collect();
+    assert_eq!(changed.len(), 1, "the changed file stays: {changed:?}");
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(
+        device.runtime().state_db().failed_depth().expect("failed"),
+        0
+    );
+    let rows = device
+        .runtime()
+        .state_db()
+        .sync_index_rows_under(&device.local("Top"))
+        .expect("rows");
+    assert!(
+        rows.iter().all(|row| row.local_modified_at.is_some()),
+        "no row of the look is left"
+    );
+}
+
+/// On a cloud that lists the hash of each file, the user answers that
+/// the file `Top` of this device stays. When the deletion of `at` asks
+/// its stat number `stat` after that, the user has put a folder with
+/// `file` in it at the name.
+fn a_folder_took_the_name_of_an_answer(at: &str, stat: usize, file: &str) -> Device {
+    let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+    device.cloud.book().lists_hashes = true;
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    let stats = device.cloud.book().stats.get(at).copied().unwrap_or(0);
+    let (top, here) = (device.local("Top"), device.local(file));
+    device.cloud.book().on_stat = Some((
+        at.into(),
+        stats + stat,
+        Box::new(move |_: &Path| {
+            std::fs::remove_file(&top).expect("the file goes");
+            std::fs::create_dir(&top).expect("a folder");
+            std::fs::write(&here, b"the bytes of here").expect("a file in it");
+        }),
+    ));
+    answer_and_converge(
+        &mut device,
+        asked.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+    assert!(device.cloud.book().on_stat.is_none(), "the deletion looked");
+    device
+}
+
+/// Each side of `Top` holds the file that another device added and the
+/// file of the user, no question is open, and no row of a look is left.
+fn assert_both_files_stay_on_both_sides(device: &Device, case: &str) {
+    for root in [&device.cloud.root, &device.watch_root] {
+        let held: Vec<_> = files_under(root)
+            .iter()
+            .filter(|name| name.starts_with("Top/"))
+            .map(|name| std::fs::read(root.join(name)).expect("file"))
+            .collect();
+        for body in [&b"added elsewhere"[..], b"the bytes of here"] {
+            assert!(
+                held.iter().any(|file| file == body),
+                "{case}: {} lost {:?}; it holds {:?}",
+                root.display(),
+                String::from_utf8_lossy(body),
+                files_under(root)
+            );
+        }
+    }
+    assert!(open_questions(device).is_empty(), "{case}");
+    let rows = device
+        .runtime()
+        .state_db()
+        .sync_index_rows_under(&device.local("Top"))
+        .expect("rows");
+    assert!(
+        rows.iter().all(|row| row.local_modified_at.is_some()),
+        "{case}: no row of the look is left: {rows:?}"
+    );
+}
+
+#[test]
+fn a_file_in_a_folder_that_took_the_name_of_an_answer_replaces_no_cloud_file() {
+    // The look of the answer wrote a row for `Top/new.txt`, which never
+    // synced here. The user then makes a folder at the name, with a
+    // file `new.txt` of their own: before the deletion of the cloud
+    // folder names its files, and before the deletion of `Top/new.txt`
+    // compares it. The row says what the look read and not what synced:
+    // both files stay, on both sides.
+    for (at, stat) in [("Top", 2), ("Top/new.txt", 1)] {
+        let device = a_folder_took_the_name_of_an_answer(at, stat, "Top/new.txt");
+        assert_both_files_stay_on_both_sides(&device, &format!("at {at}"));
+    }
+}
+
+#[test]
+fn a_folder_that_took_the_name_of_an_answer_while_no_daemon_ran_replaces_no_cloud_file() {
+    // The same with a stop of the daemon after the answer acted, and
+    // before one of its deletions did. The next daemon has only the
+    // stored row to know that it came from a look.
+    let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+    device.cloud.book().lists_hashes = true;
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(asked.id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    let new = device.local("Top/new.txt");
+    let row_of_the_look = |device: &Device| {
+        let db = device.runtime().state_db();
+        let row = db.sync_index(&new).expect("read")?;
+        db.is_row_of_a_look(&row).expect("read").then_some(row)
+    };
+    for _ in 0..20 {
+        if row_of_the_look(&device).is_some() {
+            break;
+        }
+        device.tick(100);
+    }
+    let written = row_of_the_look(&device).expect("the look wrote the row");
+    assert!(
+        device.cloud.root.join("Top/new.txt").exists(),
+        "its deletion did not run yet"
+    );
+
+    device.stop();
+    std::fs::remove_file(device.local("Top")).expect("the file goes");
+    std::fs::create_dir(device.local("Top")).expect("a folder");
+    std::fs::write(&new, b"the bytes of here").expect("a file in it");
+    device.start();
+    assert_eq!(row_of_the_look(&device), Some(written));
+    device.converge();
+
+    assert_both_files_stay_on_both_sides(&device, "after a restart");
+}
+
+#[test]
+fn the_deletions_of_an_answer_search_for_its_rows_one_time() {
+    // The end of each deletion takes its own row. A search under the
+    // whole folder at each of them would read every row for every file.
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    for file in 0..20 {
+        let path = device.cloud.root.join(format!("Top/new-{file:02}.txt"));
+        std::fs::write(path, b"added elsewhere").expect("cloud file");
+    }
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    std::fs::write(device.local("Top"), b"a file now").expect("file");
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    let searches = |device: &Device| device.runtime().state_db().searches_for_rows_of_a_look;
+    let before = searches(&device);
+    let deleted = device.cloud.book().deletions_of_files.len();
+
+    answer_and_converge(
+        &mut device,
+        asked.id,
+        crate::type_mismatch::OPTION_PREFER_LOCAL,
+    );
+
+    assert!(device.cloud.book().deletions_of_files.len() >= deleted + 20);
+    assert!(device.cloud.root.join("Top").is_file());
+    assert_eq!(searches(&device) - before, 1);
+}
+
+#[test]
+fn a_folder_deletion_whose_look_is_out_does_not_expand_after_the_question_opens_again() {
+    // The deletion of the cloud folder `Top/f0` looked at it, and the
+    // question opens again before the look is read: the folder does
+    // not expand, and its file stays.
+    let (mut device, id) = a_question_about_top_with_a_new_file();
+    let looked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stats = device
+        .cloud
+        .book()
+        .stats
+        .get("Top/f0")
+        .copied()
+        .unwrap_or(0);
+    let flag = looked.clone();
+    device.cloud.book().on_stat = Some((
+        "Top/f0".into(),
+        stats + 1,
+        Box::new(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+    ));
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(id, crate::type_mismatch::OPTION_PREFER_LOCAL, now)
+        .expect("answer");
+    for _ in 0..20 {
+        if looked.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert!(
+        looked.load(std::sync::atomic::Ordering::SeqCst),
+        "the deletion of the folder looked at it"
+    );
+    let top = device.local("Top");
+    let shown = [crate::type_mismatch::Unvouched {
+        path: top.join("c.txt"),
+        since: crate::type_mismatch::Since::LastSync,
+        version: crate::type_mismatch::Version {
+            size_bytes: 3,
+            content_hash: None,
+            modified_at_ms: 0,
+        },
+    }];
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .open_type_mismatch_decision(&top, &shown, true, now)
+        .expect("the question opens again");
+    let below = device.cloud.book().stats.get("Top/f0/a.txt").copied();
+
+    device.converge();
+    assert_eq!(
+        device.cloud.book().stats.get("Top/f0/a.txt").copied(),
+        below,
+        "no deletion of a file under the folder looked at it"
+    );
+    assert!(device.cloud.root.join("Top/f0/a.txt").exists());
+    assert_eq!(open_questions(&device).len(), 1);
+    assert_eq!(
+        device.runtime().state_db().failed_depth().expect("failed"),
+        0
+    );
 }
