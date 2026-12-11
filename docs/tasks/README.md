@@ -112,11 +112,11 @@ decides the order; this is the order by what a user loses.
 
 Status: pending and unblocked.
 
-- `macos.md` M3-2 … M3-19: the menubar state model, the diagnostics
-  panel, the per-item "why stuck" view, the live timeline tab, the
-  decisions pane (conflicts included), the trash pane, the root-state
-  display, notifications, the ignored-paths view, and the two controls
-  for auto-launch.
+- `macos.md` M3-3 … M3-21: the diagnostics panel, the per-item "why
+  stuck" view, the live timeline tab, the decisions pane (conflicts
+  and the options of a sync root included), the trash pane,
+  notifications, the ignored-paths view, and what "off" means for
+  Start Vapor at login.
 - `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
   disable, and delete flows; profile-scoped settings (including the
   per-profile `syncMode` selector and its one-way question); safe

@@ -34,7 +34,11 @@ extension AppShellViewModel {
       signInCancellations.removeValue(forKey: profile)?.cancel()
       state.signIns[profile] = .stored
       openMainWindow(onProfile: profile)
-      readDaemon()
+      // The daemon takes it at its next check of the cloud folder.
+      healthMonitor.readNow { reading, _ in
+        reading.isSettled
+          && reading.status?.signInRequired.contains { $0.profileId == profile } != true
+      }
     case .failure(let error):
       // The end of one that a later press took the place of is no news.
       guard signInCancellations[profile] === cancellation else {
@@ -48,21 +52,7 @@ extension AppShellViewModel {
         "A sign-in did not finish",
         metadata: ["profile": profile, "reason": reason]
       )
-      readDaemon()
-    }
-  }
-
-  /// Reads the daemon after an action, until `isSettled`. The daemon
-  /// takes a stored sign-in at its next check of the cloud folder, so
-  /// the reads go on until then as well, whatever the action was: the
-  /// reads of a new action take the place of those that still wait.
-  func readDaemon(
-    until isSettled: @escaping DaemonHealthMonitor.Settled = { reading, _ in reading.isSettled }
-  ) {
-    let stored = Set(state.signIns.filter { $0.value == .stored }.keys)
-    healthMonitor.readNow { reading, followUps in
-      isSettled(reading, followUps)
-        && reading.status?.signInRequired.contains { stored.contains($0.profileId) } != true
+      healthMonitor.readNow()
     }
   }
 

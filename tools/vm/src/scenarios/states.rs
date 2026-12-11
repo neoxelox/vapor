@@ -13,11 +13,12 @@ use vapor_shared::constants::service::HEALTH_TICK_INTERVAL_SECONDS;
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_OTHER_VOLUME, DASHBOARD_STATUS,
-    DASHBOARD_STILL_WRITTEN, DASHBOARD_SYNC_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW,
-    MENU_ACKNOWLEDGE, MENU_BAR_ITEM, MENU_QUIT, MENU_RESTART, NOTICE_ACTION_FAILURE,
-    NOTICE_DECISIONS, NOTICE_RESTART_REQUIRED, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DASHBOARD,
+    DASHBOARD_STILL_WRITTEN, DASHBOARD_SYNC_DETAIL, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT,
+    MAIN_WINDOW, MENU_QUIT, MENU_STATE_ACTION, NOTICE_ACTION_FAILURE, NOTICE_DECISIONS,
+    NOTICE_RESTART_REQUIRED, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS,
     STATUS_TIMEOUT, Scenario, Start,
 };
+use crate::scenarios::menu::{daemon_reason, expect_status, open_question};
 use crate::ui::Node;
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -25,7 +26,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V20",
             name: "state-unconfigured",
-            proves: "with no sync profile the app shows that nothing syncs yet and the daemon's reason for it",
+            proves: "with no sync profile the app shows Not set up and the daemon's reason for it",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: unconfigured,
         },
@@ -53,7 +54,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V24",
             name: "state-needs-answer",
-            proves: "a one-way mode that the user did not confirm shows Error, the daemon's reason, and that one question waits",
+            proves: "a one-way mode that the user did not confirm shows Needs you with the question, and that one question waits",
             guest: GuestKind::Shared(Start::Profile),
             run: needs_answer,
         },
@@ -114,10 +115,7 @@ fn expect_state(ctx: &mut Ctx, key: &str, step: &str) -> Result<(), Failure> {
     ctx.open_main_window()?;
     ctx.wait_text(DASHBOARD_STATUS, Some(MAIN_WINDOW), key, STATUS_TIMEOUT)?;
     ctx.shot(step)?;
-    // The menu is built when it opens, from the state the Dashboard
-    // already shows.
-    ctx.wait_menu_text(key)?;
-    ctx.shot(&format!("{step}-menu"))?;
+    expect_status(ctx, key, "", &format!("{step}-menu"))?;
     ctx.close_menu()
 }
 
@@ -127,7 +125,7 @@ fn run_state(ctx: &Ctx) -> String {
         .unwrap_or_default()
 }
 
-fn wait_run_state(ctx: &Ctx, state: &str) -> Result<(), Failure> {
+pub(super) fn wait_run_state(ctx: &Ctx, state: &str) -> Result<(), Failure> {
     wait_until(
         PROCESS_TIMEOUT,
         &format!("the daemon to report the run state `{state}`"),
@@ -137,16 +135,8 @@ fn wait_run_state(ctx: &Ctx, state: &str) -> Result<(), Failure> {
 
 fn unconfigured(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "unconfigured")?;
-    let reason = ctx
-        .status()
-        .and_then(|status| status["run"]["reason"].as_str().map(str::to_string))
-        .unwrap_or_default();
-    ensure!(
-        !reason.is_empty(),
-        "the daemon gives no reason for `unconfigured`"
-    );
-
-    expect_state(ctx, "sync_state_paused_label", "unconfigured")?;
+    let reason = daemon_reason(ctx)?;
+    expect_state(ctx, "sync_state_not_set_up_label", "unconfigured")?;
     let detail = ctx.app().wait(
         DASHBOARD_SYNC_DETAIL,
         Some(MAIN_WINDOW),
@@ -386,21 +376,18 @@ fn needs_answer(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
 
-    expect_state(ctx, "sync_state_error_label", "needs-answer")?;
+    expect_state(ctx, "sync_state_needs_you_label", "needs-answer")?;
     ctx.open_main_window()?;
-    // Under the status the Dashboard gives the daemon's reason, which
+    // Under the status the Dashboard gives the question itself, which
     // says what the user must confirm.
-    let reason = ctx
-        .status()
-        .and_then(|status| status["run"]["reason"].as_str().map(str::to_string))
-        .unwrap_or_default();
-    ensure!(!reason.is_empty(), "the daemon gives no reason for `error`");
+    let question =
+        open_question(ctx).ok_or_else(|| Failure::new("the CLI lists no question".to_string()))?;
     ctx.app().wait(
         DASHBOARD_SYNC_DETAIL,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "the Dashboard to show the daemon's reason",
-        |node| node.text() == reason,
+        "the Dashboard to show the question",
+        |node| node.text() == question,
     )?;
     ctx.wait_text(
         NOTICE_DECISIONS,
@@ -632,13 +619,13 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.restart_app()?;
 
     let label = ctx.copy.get("sync_state_checking_label")?.to_string();
-    let line = ctx.wait_menu_text("sync_state_checking_label")?;
+    let detail = ctx.copy.get("sync_state_checking_detail")?.to_string();
+    let line = expect_status(ctx, "sync_state_checking_label", &detail, "checking-menu")?;
     ensure!(
-        line.text() == label,
-        "before the daemon answers, the menu must say \"{label}\" and no more: \"{}\"",
+        line.text() == format!("{label}, {detail}"),
+        "before the daemon answers, the menu must name no provider: \"{}\"",
         line.text()
     );
-    ctx.shot("checking-menu")?;
     ctx.open_main_window()?;
     let line = ctx.wait_text(
         DASHBOARD_STATUS,
@@ -654,8 +641,8 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("checking")?;
 
     // The daemon answers again, and the app starts next to a daemon
-    // that is up. A daemon with no profile is Paused, a state that the
-    // app can only have from its first read.
+    // that is up. Only the daemon can say that no profile is set up, so
+    // the app has that state from its first read.
     ctx.guest.sh_ok("pkill -CONT -x vapord")?;
     wait_run_state(ctx, "unconfigured")?;
     ctx.restart_app()?;
@@ -664,7 +651,7 @@ fn checking_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_text(
         DASHBOARD_STATUS,
         Some(MAIN_WINDOW),
-        "sync_state_paused_label",
+        "sync_state_not_set_up_label",
         READ_TIMEOUT,
     )?;
     ctx.note(format!(
@@ -755,11 +742,11 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_text(
         DASHBOARD_STATUS,
         Some(MAIN_WINDOW),
-        "sync_state_error_label",
+        "sync_state_needs_you_label",
         STATUS_TIMEOUT,
     )?;
-    ctx.wait_menu_text("crash_loop_paused_title")?;
-    ctx.shot("paused")?;
+    let pause = ctx.copy.get("crash_loop_paused_detail")?.to_string();
+    expect_status(ctx, "sync_state_needs_you_label", &pause, "paused")?;
 
     // Quit Vapor stops the daemon on purpose. The pause outlives that,
     // and no start works before the user ends it.
@@ -772,28 +759,26 @@ fn crash_loop_pause(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_text(
         DASHBOARD_STATUS,
         Some(MAIN_WINDOW),
-        "sync_state_error_label",
+        "sync_state_needs_you_label",
         READ_TIMEOUT,
     )?;
     let reason = ctx.wait_text(
         NOTICE_ACTION_FAILURE,
         Some(MAIN_WINDOW),
-        MENU_ACKNOWLEDGE,
+        "menubar_acknowledge_crash_loop_pause",
         READ_TIMEOUT,
     )?;
     ctx.note(format!("the Dashboard says why: {}", reason.text()));
     ctx.shot("paused-after-a-new-start")?;
-    ctx.wait_menu_text("crash_loop_paused_title")?;
-    let restart = ctx
-        .app()
-        .wait_for(&ctx.menu_item(MENU_RESTART)?, Some(MENU_BAR_ITEM))?;
+    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
+    let restart = ctx.app().wait_for(DIAGNOSTICS_RESTART, Some(MAIN_WINDOW))?;
     ensure!(
         !restart.is_enabled(),
-        "in the pause no restart works, and the menu offers one"
+        "in the pause no restart works, and Diagnostics offers one"
     );
-    ctx.shot("paused-after-a-new-start-menu")?;
+    ctx.app().click(SIDEBAR_DASHBOARD, Some(MAIN_WINDOW))?;
 
-    ctx.click_menu_item(MENU_ACKNOWLEDGE)?;
+    ctx.click_menu_item(MENU_STATE_ACTION)?;
     let shown = wait_started_daemon_shown(ctx)?;
     ctx.note(format!(
         "after the acknowledgement the Dashboard shows: {}",

@@ -244,6 +244,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       reconcileState: response.reconcile?.state ?? "",
       reconcileDetail: response.reconcile?.detail ?? "",
       signInRequired: response.signInRequired,
+      profiles: response.profileSnapshots,
       otherVolumeFolders: response.otherVolumeFolders,
       filesStillWritten: (response.waitingForWriter?.local ?? 0)
         + (response.waitingForWriter?.cloud ?? 0)
@@ -283,8 +284,36 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     )
   }
 
+  public func openQuestions() throws -> OpenQuestionList {
+    let arguments = ["decisions", "list", "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: DecisionsResponse = try decode(data: data, arguments: arguments)
+    let questions = response.decisions.map {
+      OpenQuestion(
+        profileId: $0.profileId, number: $0.id, kind: $0.kind, scope: $0.scope, path: $0.path,
+        text: $0.question,
+        options: $0.options.map { OpenQuestion.Option(key: $0.key, label: $0.label) },
+        evidence: $0.evidence, createdAtMs: $0.createdAtMs)
+    }
+    return OpenQuestionList(questions: questions, skippedProfiles: response.skippedProfiles)
+  }
+
   public func reconcile() throws {
-    let arguments = ["reconcile", "--json"]
+    try control("reconcile")
+  }
+
+  public func pause(profile: String?) throws {
+    try control("pause", profile: profile)
+  }
+
+  public func resume(profile: String?) throws {
+    try control("resume", profile: profile)
+  }
+
+  /// Asks the running daemon for something, of one profile or of all of
+  /// them, and throws its answer when it refuses.
+  private func control(_ command: String, profile: String? = nil) throws {
+    let arguments = [command] + (profile.map { ["--profile", $0] } ?? []) + ["--json"]
     // A refusal exits non-zero with the daemon's note on stdout; read it
     // so the error says why instead of quoting an exit code.
     let result = try runner.run(arguments: arguments)
@@ -330,6 +359,29 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let note: String?
   }
 
+  /// Mirrors `core/cli/src/commands/decisions.rs::DecisionListReport`.
+  private struct DecisionsResponse: Decodable {
+    struct Option: Decodable {
+      let key: String
+      let label: String
+    }
+
+    struct Decision: Decodable {
+      let profileId: String
+      let id: Int64
+      let kind: String
+      let scope: String
+      let path: String?
+      let question: String
+      let options: [Option]
+      let evidence: JSONValue
+      let createdAtMs: UInt64
+    }
+
+    let decisions: [Decision]
+    let skippedProfiles: [String]
+  }
+
   private struct StatusResponse: Decodable {
     struct CrashLoop: Decodable {
       let paused: Bool
@@ -358,9 +410,21 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let id: String?
       let name: String?
       let provider: String?
+      let run: StateReason?
+      let reconcile: Reconcile?
+      let queued: UInt64?
+      let failed: UInt64?
+      let blocked: UInt64?
+      let decisions: UInt64?
       let signInRequired: Bool?
       let otherVolumeFolderCount: UInt64?
       let otherVolumeFolders: [String]?
+    }
+
+    struct BlockedFileResponse: Decodable {
+      let profileId: String?
+      let path: String
+      let reason: String?
     }
 
     struct WriterWait: Decodable {
@@ -378,6 +442,31 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let reconcile: Reconcile?
     let waitingForWriter: WriterWait?
     let profiles: [ProfileResponse]?
+    let blockedFiles: [BlockedFileResponse]?
+
+    var profileSnapshots: [ProfileStatusSnapshot] {
+      (profiles ?? []).compactMap { profile in
+        guard let id = profile.id, let run = profile.run else {
+          return nil
+        }
+        let blocked = blockedFiles?.first { $0.profileId == id }
+        return ProfileStatusSnapshot(
+          id: id,
+          name: profile.name ?? "",
+          provider: profile.provider ?? "",
+          runState: run.state,
+          runReason: run.reason.flatMap { $0.isEmpty ? nil : $0 },
+          reconcileState: profile.reconcile?.state ?? "",
+          reconcileDetail: profile.reconcile?.detail ?? "",
+          queued: profile.queued ?? 0,
+          failed: profile.failed ?? 0,
+          blocked: profile.blocked ?? 0,
+          firstBlockedFile: blocked.map { BlockedFile(path: $0.path, reason: $0.reason ?? "") },
+          decisions: profile.decisions ?? 0,
+          signInRequired: profile.signInRequired ?? false
+        )
+      }
+    }
 
     /// The folders on another disk across the profiles, in the order
     /// of the profiles. Two profiles with one local folder name its

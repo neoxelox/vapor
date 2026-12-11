@@ -11,15 +11,17 @@ use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECOND
 
 use crate::scenario::{
     APP_MENU_SETTINGS, Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_STATUS, DIAGNOSTICS_VERSION,
-    GuestKind, LOCAL_ROOT, LONG_PRESS, MAIN_WINDOW, MENU_AUTO_LAUNCH, MENU_BAR_ITEM, MENU_OPEN,
-    MENU_QUIT, MENU_RESTART, MENU_SYNC_NOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH,
-    SETTINGS_USE_GITIGNORE, SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario,
-    Start,
+    GuestKind, LOCAL_ROOT, LONG_PRESS, MAIN_WINDOW, MENU_BAR_ITEM, MENU_OPEN, MENU_PAUSE,
+    MENU_QUIT, MENU_SETTINGS, MENU_START_AT_LOGIN, MENU_STATUS, MENU_SYNC_NOW, PROCESS_TIMEOUT,
+    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS,
+    STATUS_TIMEOUT, Scenario, Start,
 };
+use crate::scenarios::menu::in_front;
+use crate::scenarios::states::wait_run_state;
 use crate::ui::Node;
 
 /// The close button of a window, a control of macOS.
-const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
+pub const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
 /// The provider line of the Diagnostics page.
 const DIAGNOSTICS_PROVIDER: &str = "id=diagnostics.provider";
 /// The name that the app gives the `gdrive` provider. It is a constant
@@ -33,7 +35,7 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "V10",
             name: "menu",
             proves: "a press of the pointer on the menu bar item opens a menu, which has a status line and every action, and a click on the item closes it",
-            guest: GuestKind::Shared(Start::Unconfigured),
+            guest: GuestKind::Shared(Start::Profile),
             run: menu,
         },
         Scenario {
@@ -42,6 +44,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "Open Vapor shows the main window, a second Open Vapor focuses the same window, and closing it leaves the menu bar item and the daemon",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: main_window,
+        },
+        Scenario {
+            id: "V58",
+            name: "second-start",
+            proves: "a first start of Vapor shows no window, and a start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only Settings open",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: second_start,
         },
         Scenario {
             id: "V12",
@@ -75,46 +84,42 @@ pub fn scenarios() -> Vec<Scenario> {
 }
 
 fn menu(ctx: &mut Ctx) -> Result<(), Failure> {
-    // A started app with auto-launch on offers every action. The
-    // wait only makes the screenshot show a daemon that is up.
-    wait_until(
-        PROCESS_TIMEOUT,
-        "the daemon to answer `vapor status`",
-        || ctx.status().is_some(),
-    )?;
+    // A daemon that runs a profile can do everything that the menu
+    // offers.
+    wait_run_state(ctx, "running")?;
     let pressed = ctx.hold_menu_open()?;
     ctx.note(format!("the menu opened under {}", pressed.press_text()));
     ctx.open_menu()?;
-    for key in [
-        MENU_OPEN,
-        MENU_AUTO_LAUNCH,
-        MENU_SYNC_NOW,
-        MENU_RESTART,
-        MENU_QUIT,
-    ] {
-        let selector = ctx.menu_item(key)?;
-        let node = ctx.app().wait_for(&selector, Some(MENU_BAR_ITEM))?;
-        ensure!(
-            node.is_on_screen() && node.is_enabled(),
-            "the menu item `{}` must be on the screen and enabled",
-            node.text()
-        );
-    }
     // The status line joins the state and the provider with the
-    // separator of the catalog.
+    // separator of the catalog. The app that just started says
+    // Checking, with no provider, until the daemon answers it too.
     let separator = ctx.copy.get("status_line_format")?.replace("%@", "");
-    // The app that just started says Checking, with no provider, until
-    // the daemon answers it too.
     let status = ctx.app().wait(
-        &format!("title~={separator}"),
+        MENU_STATUS,
         Some(MENU_BAR_ITEM),
         STATUS_TIMEOUT,
         "the status line of the menu to name the state and the provider",
-        Node::is_on_screen,
+        |node| node.is_on_screen() && node.text().contains(&separator),
     )?;
+    for (selector, key) in [
+        (MENU_PAUSE, "menubar_pause"),
+        (MENU_SYNC_NOW, "menubar_sync_now"),
+        (MENU_OPEN, "menubar_open_vapor"),
+        (MENU_SETTINGS, "menubar_settings"),
+        (MENU_START_AT_LOGIN, "settings_start_at_login"),
+        (MENU_QUIT, "menubar_quit_vapor"),
+    ] {
+        let node = ctx.app().wait_for(selector, Some(MENU_BAR_ITEM))?;
+        ensure!(
+            node.is_on_screen() && node.is_enabled() && node.text() == ctx.copy.get(key)?,
+            "the menu item `{}` must be on the screen, enabled, and named `{}`",
+            node.text(),
+            ctx.copy.get(key)?
+        );
+    }
     ensure!(
-        !status.is_enabled(),
-        "the status line `{}` must not be an action",
+        status.is_enabled(),
+        "the status line `{}` is dimmed, and it is the one to read",
         status.text()
     );
     ctx.note(format!("the menu's status line reads: {}", status.text()));
@@ -175,6 +180,40 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.wait_menu_bar_item()?;
     ctx.shot("window-closed")
+}
+
+fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.restart_app()?;
+    hold_for(
+        Duration::from_secs(5),
+        "a first start shows no window",
+        || ctx.main_window_absent(),
+    )?;
+    for step in ["second-start", "after-a-close", "with-settings-open"] {
+        if step == "with-settings-open" {
+            ctx.click_menu_item(MENU_SETTINGS)?;
+            ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
+        }
+        ctx.guest.sh_ok("open -a Finder ~")?;
+        wait_until(PROCESS_TIMEOUT, "Finder to be in front", || {
+            in_front(ctx, "Finder")
+        })?;
+        ctx.launch_app()?;
+        ctx.app().wait_for(MAIN_WINDOW, None)?;
+        wait_until(
+            STATUS_TIMEOUT,
+            "Vapor to be in front of the other apps",
+            || in_front(ctx, "Vapor"),
+        )?;
+        ensure!(
+            main_window_count(ctx)? == 1,
+            "the start of a Vapor that runs must show one main window"
+        );
+        ctx.shot(step)?;
+        ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+        ctx.app().wait_gone(MAIN_WINDOW, None)?;
+    }
+    Ok(())
 }
 
 fn settings(ctx: &mut Ctx) -> Result<(), Failure> {

@@ -13,16 +13,10 @@ public enum DaemonLifecycleActionResult: Equatable, Sendable {
   case notInstalled
 }
 
-/// Why a command that worked started no daemon: the crash-loop guard
-/// holds the start back.
-public struct DaemonStartHeldBack: Error, Equatable, Sendable {
-  /// How long the guard still holds it: without end in a crash-loop
-  /// pause, which only the user ends.
-  public var seconds: TimeInterval
-
-  public init(seconds: TimeInterval) {
-    self.seconds = seconds
-  }
+/// Why a command that worked started no daemon: the pause after repeated
+/// crashes, which only the user ends.
+public struct DaemonStartPaused: Error, Equatable, Sendable {
+  public init() {}
 }
 
 /// The health of the daemon job, as `vapor service status` reads it.
@@ -82,6 +76,76 @@ public struct OtherVolumeFolders: Equatable, Codable, Sendable {
   public static let none = OtherVolumeFolders(count: 0, named: [])
 }
 
+/// A file that cannot sync for now, and why, as the status names it.
+public struct BlockedFile: Equatable, Sendable {
+  public var path: String
+  public var reason: String
+
+  public init(path: String, reason: String) {
+    self.path = path
+    self.reason = reason
+  }
+}
+
+/// One profile inside `vapor status --json`. A profile that is switched
+/// off has no row.
+public struct ProfileStatusSnapshot: Equatable, Sendable {
+  public var id: String
+  public var name: String
+  public var provider: String
+  public var runState: String
+  /// What is watched, what stops sync, or the question it waits on.
+  public var runReason: String?
+  public var reconcileState: String
+  public var reconcileDetail: String
+  public var queued: UInt64
+  public var failed: UInt64
+  /// Files that keep failing. `queued` does not count them.
+  public var blocked: UInt64
+  /// The first of them. The status names only a few, so a profile with
+  /// blocked files can have none here.
+  public var firstBlockedFile: BlockedFile?
+  public var decisions: UInt64
+  public var signInRequired: Bool
+
+  public init(
+    id: String,
+    name: String = "",
+    provider: String,
+    runState: String,
+    runReason: String? = nil,
+    reconcileState: String = "",
+    reconcileDetail: String = "",
+    queued: UInt64 = 0,
+    failed: UInt64 = 0,
+    blocked: UInt64 = 0,
+    firstBlockedFile: BlockedFile? = nil,
+    decisions: UInt64 = 0,
+    signInRequired: Bool = false
+  ) {
+    self.id = id
+    self.name = name
+    self.provider = provider
+    self.runState = runState
+    self.runReason = runReason
+    self.reconcileState = reconcileState
+    self.reconcileDetail = reconcileDetail
+    self.queued = queued
+    self.failed = failed
+    self.blocked = blocked
+    self.firstBlockedFile = firstBlockedFile
+    self.decisions = decisions
+    self.signInRequired = signInRequired
+  }
+
+  /// A scan of the sync folders waits or runs. A folder with a change
+  /// waits for its scan too.
+  public var hasScan: Bool {
+    reconcileState == VaporConstants.ReconcileState.waiting
+      || reconcileState == VaporConstants.ReconcileState.running
+  }
+}
+
 /// Decoded `vapor status --json`: the subset the app renders.
 public struct DaemonStatusSnapshot: Equatable, Sendable {
   public var runState: String
@@ -107,6 +171,8 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
   public var reconcileDetail: String
   /// Profiles on hold until the user signs in again.
   public var signInRequired: [SignInRequest]
+  /// Each profile that is switched on, in the order of the daemon.
+  public var profiles: [ProfileStatusSnapshot]
   /// Folders that the scans leave out because they are on another disk.
   public var otherVolumeFolders: OtherVolumeFolders
   /// Files that wait for their writer, on this device and in the cloud
@@ -126,6 +192,7 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     reconcileState: String = "",
     reconcileDetail: String = "",
     signInRequired: [SignInRequest] = [],
+    profiles: [ProfileStatusSnapshot] = [],
     otherVolumeFolders: OtherVolumeFolders = .none,
     filesStillWritten: UInt64 = 0
   ) {
@@ -141,6 +208,7 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     self.reconcileState = reconcileState
     self.reconcileDetail = reconcileDetail
     self.signInRequired = signInRequired
+    self.profiles = profiles
     self.otherVolumeFolders = otherVolumeFolders
     self.filesStillWritten = filesStillWritten
   }
@@ -194,6 +262,15 @@ public protocol LaunchAgentControlling {
   /// boost that releases deferred work. Throws when the daemon is not
   /// running or refuses.
   func reconcile() throws
+  /// Holds sync (`vapor pause --json`), of one profile or of all of them
+  /// when `profile` is `nil`. Throws when the daemon is not running or
+  /// refuses.
+  func pause(profile: String?) throws
+  /// Ends the pause (`vapor resume --json`), with the same choice.
+  func resume(profile: String?) throws
+  /// The questions that wait for the user (`vapor decisions list
+  /// --json`). The status only counts them.
+  func openQuestions() throws -> OpenQuestionList
   /// Signs the profile in to its provider again (`vapor auth login
   /// --profile <profile> --browser`; the profile's provider decides the
   /// flow): the CLI opens the consent page and blocks until the browser
@@ -269,6 +346,12 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   public func profiles() throws -> [SyncProfile] { [] }
 
   public func reconcile() throws {}
+
+  public func pause(profile _: String?) throws {}
+
+  public func resume(profile _: String?) throws {}
+
+  public func openQuestions() throws -> OpenQuestionList { OpenQuestionList() }
 
   public func signIn(profile _: String, cancellation _: VaporCLICancellation) throws {}
 }
@@ -413,6 +496,27 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
       try launchAgentController.reconcile()
       logger.info("Requested an on-demand reconcile")
     }
+  }
+
+  /// Holds sync of one profile, or of all of them.
+  public func pause(profile: String?) throws {
+    try stateQueue.sync {
+      try launchAgentController.pause(profile: profile)
+      logger.info("Requested a pause", metadata: ["profile": profile ?? "all"])
+    }
+  }
+
+  /// Ends the pause of one profile, or of all of them.
+  public func resume(profile: String?) throws {
+    try stateQueue.sync {
+      try launchAgentController.resume(profile: profile)
+      logger.info("Requested a resume", metadata: ["profile": profile ?? "all"])
+    }
+  }
+
+  /// The questions that wait for the user. Read-only, as `daemonStatus`.
+  public func openQuestions() throws -> OpenQuestionList {
+    try launchAgentController.openQuestions()
   }
 
   /// Signs a profile in to its provider again. Stays off the lifecycle

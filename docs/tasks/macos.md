@@ -21,17 +21,14 @@ stable and are never reused.
 ## Diagnostics UX (IPC consumer)
 
 What already ships: the app reads the daemon at its start, after each
-action, and on the health tick, and maps run state, throttle state,
-queue depth, and failed count onto the surface state with the daemon's
-reason; `Sync now`, `Restart sync`, the start-at-login toggle, and
-Sign In drive the CLI, and show its reason when they fail; the menu
-bar mark turns the brand colour while a decision waits. The app has no
-Pause and no Resume yet.
+action, and on the health tick, and gives each profile and the whole
+install a state with the reason of the daemon
+(`apps/macos/README.md` §The states). The menu of the menu bar item
+says the worst state, and offers its one action, Pause sync and Resume
+sync, Sync now, and Start Vapor at login. Every action drives the CLI
+and shows its reason when it fails. The menu bar mark turns the brand
+colour while something waits for the user.
 
-- [ ] M3-2 The full menubar state model: the per-state copy and
-      controls beyond what the health tick shows today. The run state
-      `unconfigured` shows as paused with the daemon's reason until the
-      first-run flow exists (O-2).
 - [ ] M3-3 Implement diagnostics panel (throttle reason, queue depth,
       conflicts, failures, effective ceilings, utilization, the
       measured capacity of the link in each direction, idle-boost
@@ -40,14 +37,10 @@ Pause and no Resume yet.
       `docs/architecture/ipc-contracts.md` diagnostics section (filterable
       list + per-row drill-down; surface `droppedEvents` and
       `suppressedEchoes`).
-- [ ] M3-20 Show the files that cannot sync. `vapor status --json`
-      has `blocked` and `blockedFiles` (path, reason, next try), and
-      the queued count no longer holds them. The menu bar state and
-      the diagnostics panel have to name them with the reason, and the
-      state must not read "syncing" for them. A change under a folder
-      that waits for its scan shows as `reconcile.state: waiting` with
-      the count in `reconcile.detail`; the syncing state has to cover
-      that too.
+- [ ] M3-20 List the files that cannot sync. `vapor status --json`
+      has `blocked` and `blockedFiles` (path, reason, next try). The
+      state of a profile gives their count and the first one with its
+      reason; the diagnostics panel has to name each of them.
 - [ ] M3-5 Implement the live timeline tab (bounded buffer; default 1000
       events; non-persistent across relaunch; say so when the answer
       was `truncated`).
@@ -78,9 +71,11 @@ Pause and no Resume yet.
       place (`location`: `device`, or `cloud` for the trash of a cloud
       folder on a disk), and `empty` takes `--location`, so the pane
       asks once for each place.
-- [ ] M3-11 Root state: a profile held on a missing or replaced sync
-      root (`run.reason` naming the decision) shows as its own state
-      with the decision's options, not as a generic error.
+- [ ] M3-11 The options of a question about a sync root. A profile
+      held on a missing or replaced root has its own state, with the
+      question of the daemon as the reason. The window has to offer
+      the decision's options there, which comes with the decisions
+      pane (M3-9).
 - [ ] M3-13 Sign-in notification: a native user notification when a
       profile starts needing a sign-in (the `sign-in` timeline event),
       opening the app at the sign-in notice. Shares the notification
@@ -91,10 +86,6 @@ Pause and no Resume yet.
 - [ ] M3-14 Ignored paths: show the count that `vapor status --json`
       gives for each profile (`ignoredPaths`) and the list from `vapor
       ignored --json`, with the rule that hides each path.
-- [ ] M3-18 The menu item `Toggle auto-launch`. It does not say
-      whether the setting is on, and it names the setting in another
-      way than the Dashboard and Settings ("Start Vapor at login").
-      Show it as one item with a checkmark and the same wording.
 - [ ] M3-19 "Start Vapor at login" set to off stops sync at once. On
       macOS the removal of a launchd job ends its process, so the
       toggle stops the daemon while the app stays open, and
@@ -288,18 +279,11 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 `docs/plans/macos.md §7.1`.
 
 - [ ] MT-2 Tier VM scenarios that the first version does not have
-      (`docs/development/vm-verification.md`): the crash-loop state of
-      the menu with its acknowledge action, the consent of Sign In in
-      the browser, the configuration issue box, the ignore rules
-      editor and the language picker of Settings, the actions Sync now
-      and Restart sync, and the login item approval hint. The upgrade
+      (`docs/development/vm-verification.md`): the consent of Sign In
+      in the browser, the configuration issue box, the ignore rules
+      editor and the language picker of Settings, the action Sync now,
+      and the login item approval hint. The upgrade
       and the removal scenarios belong to M5-3 and M5-5.
-- [ ] MT-3 Identifiers for the menu bar menu. macOS builds its items
-      from the SwiftUI views and drops the accessibility identifier,
-      so Tier VM finds an item by its catalog text and an assistive
-      tool has no stable name for it. An AppKit menu, or the window
-      style of the menu bar extra, keeps the identifiers. Both change
-      how the menu is built, so the owner decides.
 - [ ] MT-9 Work with the lock of Tier VM that has no time limit. The
       harness calls `tart list`, `clone`, `stop`, and `delete` with no
       limit, and it calls them with the lock that every checkout on

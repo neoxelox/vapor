@@ -282,6 +282,116 @@ func daemonStatusDecodesTheCountsTheAppRenders() throws {
 }
 
 @Test
+func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "provider": "filesystem",
+        "run": {"state": "error", "reason": "local root /v is missing"},
+        "throttle": {"state": "idle"},
+        "blockedFiles": [
+          {"profileId": "work", "path": "/w/a.md", "reason": "permission denied", "attempts": 4},
+          {"profileId": "work", "path": "/w/b.md", "reason": "the file is too large"}
+        ],
+        "profiles": [
+          {"id": "home", "name": "Home", "provider": "filesystem", "syncMode": "two-way",
+           "run": {"state": "error", "reason": "local root /v is missing"},
+           "reconcile": {"state": "waiting", "detail": "waiting: a burst settles"},
+           "queued": 3, "failed": 1, "blocked": 0, "decisions": 2, "suspended": false},
+          {"id": "work", "name": "Work", "provider": "gdrive",
+           "run": {"state": "running", "reason": ""}, "blocked": 2, "signInRequired": true}
+        ]
+      }
+      """)
+
+  let snapshot = try VaporCLIServiceController(runner: runner).daemonStatus()
+
+  #expect(
+    snapshot.profiles == [
+      ProfileStatusSnapshot(
+        id: "home", name: "Home", provider: "filesystem", runState: "error",
+        runReason: "local root /v is missing", reconcileState: "waiting",
+        reconcileDetail: "waiting: a burst settles", queued: 3, failed: 1, decisions: 2),
+      ProfileStatusSnapshot(
+        id: "work", name: "Work", provider: "gdrive", runState: "running", blocked: 2,
+        firstBlockedFile: BlockedFile(path: "/w/a.md", reason: "permission denied"),
+        signInRequired: true),
+    ])
+}
+
+@Test
+func openQuestionsDecodesTheListOfTheCLI() throws {
+  // Mirrors the `DecisionListReport` lock in
+  // core/cli/src/commands/decisions.rs.
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "decisions": [
+          {"profileId": "default", "id": 7, "kind": "root-missing", "scope": "profile",
+           "path": null, "question": "The local folder is gone. Create it again?",
+           "options": [{"key": "recreate", "label": "Create it again"}],
+           "evidence": {"side": "local"}, "createdAtMs": 1700000000000,
+           "resolvedAtMs": null, "choice": null, "appliedAtMs": null},
+          {"profileId": "work", "id": 7, "kind": "conflict", "scope": "path",
+           "path": "/w/a.md", "question": "Which one stays?", "options": [],
+           "evidence": null, "createdAtMs": 1700000000001,
+           "resolvedAtMs": null, "choice": null, "appliedAtMs": null}
+        ],
+        "skippedProfiles": ["docs"]
+      }
+      """)
+
+  let list = try VaporCLIServiceController(runner: runner).openQuestions()
+  let questions = list.questions
+
+  #expect(runner.invocations == [["decisions", "list", "--json"]])
+  #expect(
+    questions == [
+      OpenQuestion(
+        profileId: "default", number: 7, kind: "root-missing", scope: "profile",
+        text: "The local folder is gone. Create it again?",
+        options: [OpenQuestion.Option(key: "recreate", label: "Create it again")],
+        evidence: .object(["side": .string("local")]), createdAtMs: 1_700_000_000_000),
+      OpenQuestion(
+        profileId: "work", number: 7, kind: "conflict", scope: "path", path: "/w/a.md",
+        text: "Which one stays?", createdAtMs: 1_700_000_000_001),
+    ])
+  #expect(list.questions(of: "work") == [questions[1]])
+  #expect(list.questions(of: "home") == [])
+  #expect(list.questions(of: "docs") == nil, "unread is not the same as none")
+  #expect(Set(questions.map(\.id)).count == 2, "each profile counts its questions from 1")
+  #expect(questions.map(\.holdsTheProfile) == [true, false])
+  #expect(questions.map(\.isAboutASyncFolder) == [true, false])
+}
+
+@Test
+func pauseAndResumeNameAProfileOrNone() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: #"{"schemaVersion":4,"accepted":true,"note":"pause requested"}"#)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  try controller.pause(profile: nil)
+  try controller.resume(profile: nil)
+  try controller.pause(profile: "work")
+  try controller.resume(profile: "work")
+  #expect(
+    runner.invocations == [
+      ["pause", "--json"], ["resume", "--json"],
+      ["pause", "--profile", "work", "--json"], ["resume", "--profile", "work", "--json"],
+    ])
+
+  // A refusal exits non-zero, and the note of the daemon is the reason.
+  runner.exitCode = 1
+  runner.standardOutput = #"{"schemaVersion":4,"accepted":false,"note":"no profile 'wrok'"}"#
+  #expect(
+    throws: VaporCLIServiceError.refused(
+      arguments: ["pause", "--profile", "wrok", "--json"], reason: "no profile 'wrok'")
+  ) {
+    try controller.pause(profile: "wrok")
+  }
+}
+
+@Test
 func daemonStatusTreatsMissingCountsAsZero() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: """

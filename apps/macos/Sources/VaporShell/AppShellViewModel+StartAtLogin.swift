@@ -54,7 +54,7 @@ extension AppShellViewModel {
         self.state.loginItemRequiresApproval = Self.loginItemNeedsAttention(loginItemOutcome)
         self.clearConfigurationIssueIfResolved()
         // The setting changed, and the daemon is what did not start.
-        self.reportHeldBackStart(result, of: .bootstrap)
+        self.reportPausedStart(result, of: .bootstrap)
         self.logger.info(
           "Auto-launch changed",
           metadata: [

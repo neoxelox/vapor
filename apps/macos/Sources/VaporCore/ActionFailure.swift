@@ -3,12 +3,15 @@ import Foundation
 /// What the app does through the `vapor` CLI or in `vapor.json`, named
 /// so that a failure shows at the control of its action.
 public enum ShellAction: String, CaseIterable, Codable, Sendable {
-  /// The start of the daemon together with the app. The start-at-login
-  /// setting is what asks for it, so a failure shows there.
+  /// The start of the daemon, together with the app or from the menu.
+  /// The start-at-login setting is what asks for it, so a window shows a
+  /// failure there. The menu shows it as the reason of the state.
   case bootstrap
   case startAtLogin
   case stopNow
   case acknowledgeCrashLoop
+  case pause
+  case resume
   case syncNow
   case restart
   case signIn
@@ -28,6 +31,10 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_stop_now_format"
     case .acknowledgeCrashLoop:
       return "action_failed_acknowledge_format"
+    case .pause:
+      return "action_failed_pause_format"
+    case .resume:
+      return "action_failed_resume_format"
     case .syncNow:
       return "action_failed_sync_now_format"
     case .restart:
@@ -43,10 +50,13 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
 /// An action that did not work, and why.
 public struct ActionFailure: Equatable, Codable, Sendable {
   public var action: ShellAction
+  /// The profile that the action was for, `nil` for the whole install.
+  public var profileId: String?
   public var reason: String
 
-  public init(action: ShellAction, reason: String) {
+  public init(action: ShellAction, profileId: String? = nil, reason: String) {
     self.action = action
+    self.profileId = profileId
     self.reason = reason
   }
 }
@@ -55,11 +65,9 @@ extension VaporLocalizedCatalog {
   /// Why an action failed, for a person: the words of the CLI when it
   /// gave any, and the app's own when it could not.
   public func reason(for error: any Error) -> String {
-    if let held = error as? DaemonStartHeldBack {
-      return held.seconds.isFinite
-        ? formatted("failure_reason_start_held_back_format", Int64(held.seconds.rounded(.up)))
-        : formatted(
-          "failure_reason_crash_loop_paused_format", text("menubar_acknowledge_crash_loop_pause"))
+    if error is DaemonStartPaused {
+      return formatted(
+        "failure_reason_crash_loop_paused_format", text("menubar_acknowledge_crash_loop_pause"))
     }
     guard let error = error as? VaporCLIServiceError else {
       return (error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription

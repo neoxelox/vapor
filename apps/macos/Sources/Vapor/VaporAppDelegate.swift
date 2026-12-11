@@ -1,0 +1,47 @@
+import AppKit
+import VaporCore
+import VaporShell
+
+/// What SwiftUI has no scene for: the menu bar item, which lives as long
+/// as the app does.
+@MainActor
+final class VaporAppDelegate: NSObject, NSApplicationDelegate {
+  var viewModel: AppShellViewModel?
+  private var statusItemController: StatusItemController?
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    guard let viewModel else {
+      return
+    }
+    let icons = MenuBarIcon.loadSet()
+    if icons == nil {
+      StructuredLogger(component: "app-lifecycle").warning(
+        "Menu bar icon missing from the resource bundle; showing the system symbol instead",
+        metadata: ["resource": MenuBarIcon.resourceName]
+      )
+    }
+    statusItemController = StatusItemController(
+      viewModel: viewModel, icons: icons,
+      statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength))
+  }
+
+  /// A start of Vapor while it runs, from Finder or Spotlight, opens the
+  /// main window, as the menu does, also when only Settings is open. With
+  /// the main window on the screen macOS only brings Vapor to the front.
+  func applicationShouldHandleReopen(
+    _ sender: NSApplication, hasVisibleWindows: Bool
+  ) -> Bool {
+    let showsMainWindow = sender.windows.contains {
+      $0.identifier?.rawValue == AccessibilityID.mainWindow && $0.isVisible
+    }
+    if !showsMainWindow {
+      viewModel?.openMainWindow()
+    }
+    return showsMainWindow
+  }
+
+  /// Vapor goes on in the menu bar with no window open.
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    false
+  }
+}

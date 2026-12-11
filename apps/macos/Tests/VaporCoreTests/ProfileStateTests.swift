@@ -1,0 +1,287 @@
+import Testing
+import VaporTestSupport
+
+@testable import VaporCore
+
+// From a status payload to the state of each profile and of the whole
+// install, with the reason that the daemon or the CLI gave for it.
+
+@Test
+func aProfileShowsTheStateOfItsRowWithTheReasonOfTheDaemon() {
+  #expect(state(.sample(runReason: "watching /v")) == .init(.idle, "watching /v"))
+  #expect(
+    state(.sample(runState: "paused", runReason: "user paused"))
+      == .init(.paused, "user paused"))
+  #expect(
+    state(.sample(runState: "starting", runReason: "checking the cloud folder /Vapor"))
+      == .init(.checking, "checking the cloud folder /Vapor"))
+  #expect(
+    state(.sample(runState: "error", runReason: "the disk is full"))
+      == .init(.error, "the disk is full"))
+
+  // The throttle is one for the whole daemon. It explains a pace, and
+  // a profile with nothing to do has none.
+  #expect(
+    state(.sample(queued: 3), throttle: ("idle", "idle and cool"))
+      == .init(.syncing, "idle and cool"))
+  #expect(
+    state(.sample(queued: 3), throttle: ("throttled", "user activity is active"))
+      == .init(.throttled, "user activity is active"))
+  #expect(state(.sample(), throttle: ("throttled", "user activity is active")).syncState == .idle)
+  #expect(
+    state(.sample(), throttle: ("suspended", "thermal pressure is critical"))
+      == .init(.suspended, "thermal pressure is critical"))
+}
+
+@Test
+func aFolderThatWaitsForItsScanSyncs() {
+  for scan in ["waiting", "running"] {
+    let row = ProfileStatusSnapshot.sample(reconcileState: scan, reconcileDetail: "the detail")
+    #expect(state(row) == .init(.syncing, "the detail"), "with nothing in the queue yet")
+    #expect(state(row, throttle: ("throttled", "busy")) == .init(.throttled, "the detail"))
+  }
+  #expect(state(.sample(reconcileState: "idle")).syncState == .idle)
+}
+
+@Test
+func aFileThatCannotSyncIsNoWorkInProgress() {
+  let file = BlockedFile(path: "/Users/ada/Vapor/Docs/plan.md", reason: "permission denied")
+  let blocked = ProfileStatusSnapshot.sample(blocked: 2, firstBlockedFile: file)
+  #expect(state(blocked) == .init(.filesCannotSync, "plan.md: permission denied"))
+  #expect(profile(blocked).blockedFiles == 2)
+
+  // It is worse than the work that goes on next to it.
+  #expect(state(.sample(queued: 5, blocked: 1)).syncState == .filesCannotSync)
+  // The status names only the first files of all profiles.
+  #expect(state(.sample(blocked: 1)) == .init(.filesCannotSync, nil))
+}
+
+@Test
+func aChangeThatFailedIsAnErrorThatDoesNotBorrowTheReasonOfAHealthyRun() {
+  let failed = state(.sample(runReason: "watching /v", queued: 1, failed: 2))
+  #expect(failed.syncState == .error)
+  #expect(failed.reason?.hasPrefix("2 changes failed") == true)
+}
+
+@Test
+func aHoldExplainsTheErrorOfItsProfile() {
+  let held = ProfileStatusSnapshot.sample(
+    runState: "error", runReason: "local root /v is missing (decision #7)", decisions: 1)
+  for kind in ["root-missing", "root-replaced"] {
+    #expect(
+      state(held, questions: [question(kind, scope: "profile", "Create it again?")])
+        == .init(.folderNotFound, "Create it again?"))
+  }
+  #expect(
+    state(held, questions: [question("one-way-mode", scope: "profile", "Enable the mirror?")])
+      == .init(.needsYou, "Enable the mirror?"))
+
+  let signIn = ProfileStatusSnapshot.sample(
+    runState: "error", runReason: "Vapor needs to sign in to gdrive", decisions: 1,
+    signInRequired: true)
+  #expect(
+    state(signIn, questions: [question("root-missing", scope: "profile", "Create it again?")])
+      == .init(.needsYou, "Vapor needs to sign in to gdrive"),
+    "no folder can be checked before the sign-in")
+
+  // A pause covers the run state of a hold, and not the hold.
+  let paused = ProfileStatusSnapshot.sample(
+    runState: "paused", runReason: "user paused", decisions: 1)
+  #expect(
+    state(paused, questions: [question("root-missing", scope: "profile", "Create it again?")])
+      == .init(.folderNotFound, "Create it again?"))
+  #expect(profile(paused).isPaused)
+}
+
+@Test
+func aQuestionAboutAFileNeedsTheUserAndIsNoError() {
+  let waiting = ProfileStatusSnapshot.sample(queued: 4, decisions: 1)
+  #expect(
+    state(waiting, questions: [question("conflict", scope: "path", "Which one stays?")])
+      == .init(.needsYou, "Which one stays?"))
+
+  // An error that no question explains stays an error.
+  #expect(
+    state(
+      .sample(runState: "error", runReason: "the disk is full", decisions: 1),
+      questions: [question("conflict", scope: "path", "Which one stays?")])
+      == .init(.error, "the disk is full"))
+
+  // The question of another profile says nothing about this one.
+  let other = OpenQuestion(profileId: "work", kind: "conflict", scope: "path", text: "Which?")
+  #expect(state(.sample(), questions: [other]).syncState == .idle)
+
+  // The user settled a conflict in the Finder: the CLI lists it no
+  // more, and the daemon counts it until its next pass.
+  #expect(state(.sample(decisions: 1), questions: []).syncState == .idle)
+}
+
+@Test
+func aListThatCannotBeReadLeavesTheCountToGoBy() {
+  #expect(state(.sample(decisions: 1), questions: nil) == .init(.needsYou, nil))
+  #expect(
+    state(.sample(runState: "error", runReason: "decision #7", decisions: 1), questions: nil)
+      == .init(.needsYou, "decision #7"))
+  #expect(state(.sample(runState: "error"), questions: nil).syncState == .error)
+
+  // The same when the list says that it could not read this profile.
+  let unread = ProfileStatusSnapshot.sample(
+    runState: "error", runReason: "decision #7", decisions: 1)
+  let profile = ProfileState(
+    unread, in: .sample(profiles: [unread]),
+    questions: OpenQuestionList(skippedProfiles: [unread.id]), copy: shippedCatalog)
+  #expect(profile.syncState == .needsYou)
+}
+
+@Test
+func theInstallShowsTheWorstStateOfItsProfiles() {
+  // One row for each state, from the worst to the best.
+  let questions = [
+    OpenQuestion(profileId: "folder", kind: "root-missing", scope: "profile", text: "Again?"),
+    OpenQuestion(profileId: "question", kind: "conflict", scope: "path", text: "Which?"),
+  ]
+  var rows: [(ProfileStatusSnapshot, SyncSurfaceState)] = [
+    (.sample(id: "error", runState: "error", runReason: "the disk is full"), .error),
+    (.sample(id: "folder", runState: "error", decisions: 1), .folderNotFound),
+    (.sample(id: "question", decisions: 1), .needsYou),
+    (.sample(id: "paused", runState: "paused"), .paused),
+    (.sample(id: "starting", runState: "starting"), .checking),
+    (.sample(id: "blocked", blocked: 1), .filesCannotSync),
+    (.sample(id: "working", queued: 1), .syncing),
+    (.sample(id: "idle"), .idle),
+  ]
+  while !rows.isEmpty {
+    let expected = rows[0]
+    // The order of the profiles in the list does not count.
+    for order in [rows, rows.reversed()] {
+      let status = DaemonStatusSnapshot.sample(profiles: order.map(\.0))
+      #expect(install(status, questions: questions).syncState == expected.1)
+    }
+    rows.removeFirst()
+  }
+}
+
+@Test
+func theStatesOfTheThrottleAreBetweenThoseOfTheProfiles() {
+  func worst(_ throttle: String, _ other: ProfileStatusSnapshot) -> SyncSurfaceState {
+    install(.sample(throttleState: throttle, profiles: [.sample(queued: 1), other])).syncState
+  }
+  #expect(worst("suspended", .sample(runState: "paused")) == .paused)
+  #expect(worst("suspended", .sample(runState: "starting")) == .suspended)
+  #expect(worst("throttled", .sample(blocked: 1)) == .filesCannotSync)
+  #expect(worst("throttled", .sample()) == .throttled)
+}
+
+@Test
+func theReasonOfTheInstallIsTheOneOfItsWorstProfile() {
+  let rows: [ProfileStatusSnapshot] = [
+    .sample(id: "home", runReason: "watching /home"),
+    .sample(id: "work", runState: "paused", runReason: "user paused"),
+    .sample(id: "docs", runState: "paused", runReason: "another pause"),
+  ]
+  #expect(install(.sample(profiles: rows)) == .init(.paused, "user paused"))
+  #expect(install(.sample(profiles: [rows[0]])) == .init(.idle, "watching /home"))
+
+  // With every profile at rest the reason is about all of them.
+  #expect(
+    install(
+      .sample(
+        throttleReason: "2 of 2 profiles active", profiles: [rows[0], .sample(runReason: "other")]))
+      == .init(.idle, "2 of 2 profiles active"))
+}
+
+@Test
+func anInstallWithNoProfileToSyncSaysWhy() {
+  func empty(_ runState: String, _ reason: String, isOff: Bool = false) -> State {
+    install(.sample(runState: runState, runReason: reason, profiles: []), everyProfileIsOff: isOff)
+  }
+  #expect(empty("unconfigured", "no sync profile yet") == .init(.notSetUp, "no sync profile yet"))
+  #expect(
+    empty("unconfigured", "every profile is disabled (home)", isOff: true)
+      == .init(.turnedOff, "every profile is disabled (home)"))
+  #expect(
+    empty("error", "vapor.json: expected a value") == .init(.error, "vapor.json: expected a value"))
+  #expect(
+    empty("starting", "profile `home` starts again with its new settings")
+      == .init(.checking, "profile `home` starts again with its new settings"))
+}
+
+@Test
+func aDaemonWithNoAnswerIsCheckedOnlyWhileAnotherReadFollows() {
+  for health in [ServiceHealthOutcome.running, .restartDeferred(0)] {
+    #expect(install(reading(health, nil, isFollowedUp: true)).syncState == .checking)
+    #expect(install(reading(health, nil)).syncState == .stopped)
+  }
+  // An answer counts from the first read, whatever follows.
+  #expect(install(reading(.running, .sample(), isFollowedUp: true)).syncState == .idle)
+  // With no daemon to wait for, there is nothing to check.
+  #expect(install(reading(.stoppedExpected, nil)).syncState == .stopped)
+  #expect(install(reading(.notInstalled, nil)).syncState == .stopped)
+
+  // The supervisor does a start that the crash-loop guard holds, so
+  // that is no stop, also when no read follows.
+  #expect(
+    install(reading(.restartDeferred(7.2), nil))
+      == .init(.checking, "The next start waits 8 s. Vapor does it by itself."))
+
+  let pause = install(reading(.crashLoopPaused, nil))
+  #expect(pause.syncState == .needsYou, "only the user ends the pause")
+  #expect(pause.reason?.isEmpty == false)
+}
+
+/// A state with its reason, which is all that these tests compare.
+private struct State: Equatable {
+  var syncState: SyncSurfaceState
+  var reason: String?
+
+  init(_ syncState: SyncSurfaceState, _ reason: String?) {
+    self.syncState = syncState
+    self.reason = reason
+  }
+}
+
+private func question(_ kind: String, scope: String, _ text: String) -> OpenQuestion {
+  OpenQuestion(profileId: "default", kind: kind, scope: scope, text: text)
+}
+
+private func profile(
+  _ row: ProfileStatusSnapshot, throttle: (String, String) = ("idle", ""),
+  questions: [OpenQuestion]? = []
+) -> ProfileState {
+  ProfileState(
+    row, in: .sample(throttleState: throttle.0, throttleReason: throttle.1, profiles: [row]),
+    questions: questions.map { OpenQuestionList(questions: $0) }, copy: shippedCatalog)
+}
+
+private func state(
+  _ row: ProfileStatusSnapshot, throttle: (String, String) = ("idle", ""),
+  questions: [OpenQuestion]? = []
+) -> State {
+  let profile = profile(row, throttle: throttle, questions: questions)
+  return State(profile.syncState, profile.reason)
+}
+
+private func install(_ reading: DaemonReading) -> State {
+  var state = AppShellState.initial
+  state.showStates(of: reading, copy: shippedCatalog)
+  return State(state.syncState, state.syncDetail)
+}
+
+private func install(
+  _ status: DaemonStatusSnapshot, questions: [OpenQuestion] = [], everyProfileIsOff: Bool = false
+) -> State {
+  install(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: status,
+      questions: OpenQuestionList(questions: questions), everyProfileIsOff: everyProfileIsOff))
+}
+
+private func reading(
+  _ health: ServiceHealthOutcome, _ status: DaemonStatusSnapshot?, isFollowedUp: Bool = false
+) -> DaemonReading {
+  DaemonReading(
+    service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: true), status: status,
+    isFollowedUp: isFollowedUp)
+}
+
+private let shippedCatalog = VaporLocalizationStore().resolve(languageCode: "en")

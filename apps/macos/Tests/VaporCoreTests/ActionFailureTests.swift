@@ -58,12 +58,11 @@ func aFailureWithNoWordsOfTheCLIGetsTheAppsOwn() {
 }
 
 @Test
-func aStartThatTheCrashLoopGuardHoldsBackSaysWhatEndsTheWait() {
+func aStartInTheCrashLoopPauseSaysWhatEndsThePause() {
   let catalog = shippedCatalog()
 
-  #expect(catalog.reason(for: DaemonStartHeldBack(seconds: 7.2)).hasSuffix("Try again in 8 s."))
   #expect(
-    catalog.reason(for: DaemonStartHeldBack(seconds: .infinity))
+    catalog.reason(for: DaemonStartPaused())
       .contains(catalog.text("menubar_acknowledge_crash_loop_pause")))
 }
 

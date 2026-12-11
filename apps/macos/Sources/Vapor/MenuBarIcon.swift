@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 import VaporCore
 
 /// The status item image: the monochrome Vapor mark from
@@ -88,28 +87,4 @@ struct MenuBarIconSet {
   let template: NSImage
   /// The brand-coloured face shown while Vapor needs the user.
   let attention: NSImage
-}
-
-struct MenuBarLabel: View {
-  let title: String
-  let icons: MenuBarIconSet?
-  let needsUserAction: Bool
-
-  var body: some View {
-    if let icons {
-      Label {
-        Text(title)
-      } icon: {
-        if needsUserAction {
-          Image(nsImage: icons.attention)
-            .renderingMode(.original)
-        } else {
-          Image(nsImage: icons.template)
-            .renderingMode(.template)
-        }
-      }
-    } else {
-      Label(title, systemImage: MenuBarIcon.fallbackSystemImage)
-    }
-  }
 }

@@ -40,13 +40,13 @@ contributor holds nothing of a test.
   through the installed `vapor` CLI in the guest, and it keeps a
   screenshot of each step.
 
-A scenario finds a control in a window by its accessibility
-identifier (`apps/macos/Sources/VaporCore/AccessibilityID.swift`), so a
-change of copy does not break it. The items of the menu bar menu have
-no identifier, because macOS builds them from the SwiftUI views and
-drops it; a scenario finds one by the text of its key in
-`assets/locales/en.json`. A text that a scenario compares comes from
-that catalog too, never from a sentence in the scenario.
+A scenario finds a control in a window, and an item of the menu bar
+menu, by its accessibility identifier
+(`apps/macos/Sources/VaporCore/AccessibilityID.swift`), so a change of
+copy does not break it. A text that a scenario compares comes from
+`assets/locales/en.json`, never from a sentence in the scenario. The
+driver reads the second line of a menu item as a part of its title, and
+the checkmark of an item as its `mark`.
 
 ## Safety contract (hard rules)
 
@@ -415,19 +415,31 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V02 `first-start` | fresh | The first start registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
 | V03 `start-at-login` | fresh | After a restart of the Mac the app, the daemon, and the supervisor run again, and no window opens. |
 | V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |
-| V10 `menu` | shared | A press of the pointer on the menu bar item opens a menu, which has a status line and every action; a click on the item closes it. |
+| V10 `menu` | shared | A press of the pointer on the menu bar item opens a menu with the state and every action, each found by its identifier and none of them dimmed; a click on the item closes it. |
 | V11 `main-window` | shared | Open Vapor shows the main window, a second Open Vapor focuses it, and closing it leaves the menu bar item and the daemon. |
+| V58 `second-start` | shared | A first start of Vapor shows no window. A start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only Settings open. |
 | V12 `settings` | shared | A setting changed in the Settings window reaches `vapor.json`. |
 | V13 `quit` | shared | Quit Vapor stops the daemon and ends the app, and nothing starts them again. |
-| V20 `state-unconfigured` | shared | With no sync profile the app shows that nothing syncs yet, with the daemon's reason. |
+| V20 `state-unconfigured` | shared | With no sync profile the app shows Not set up, with the daemon's reason. |
 | V21 `state-idle` | shared | With a profile and nothing to do the app shows Idle. |
 | V22 `state-syncing` | shared | Files that change in the local folder reach the cloud folder, and while the daemon works at the pace of an idle Mac the app shows the work as Syncing. |
 | V23 `state-paused` | shared | After `vapor pause` the app shows Paused. |
-| V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows Error, the reason, and that one question waits. |
+| V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows Needs you with the question, and the action of the menu opens the window at it. |
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
 | V42 `state-checking` | shared | Until the daemon answers, an app that starts says Checking in the menu and on the Dashboard, with no provider. With a daemon that is up it shows the daemon's state right after its start. |
 | V43 `state-after-an-action` | shared | A click that switches the background service off and one that switches it on each show the new state of the daemon at once, both inside the time between two reads of the timer. |
-| V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause. The app still shows the pause after Quit Vapor and a new start, says why nothing starts, and offers no restart. Acknowledge and resume ends the pause and starts the daemon. |
+| V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause. The app shows Needs you, also after Quit Vapor and a new start, says why nothing starts, and offers no restart. Acknowledge and resume ends the pause and starts the daemon. |
+| V47 `menu-folder-not-found` | shared | A local folder that is gone shows in the menu as Sync folder not found, with the start of the daemon's question, and Show the question opens the window, which has the whole question. |
+| V48 `menu-sign-in` | shared | A profile with no sign-in shows Needs you in the menu, and the item that names its provider opens the window at the Sign In button. |
+| V49 `menu-files-cannot-sync` | shared | A file that the daemon cannot read shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs. |
+| V50 `menu-pause-and-resume` | shared | Pause sync holds a new file back and becomes Resume sync, which sends the file and becomes Pause sync again. |
+| V51 `menu-start-at-login` | shared | The checkmark of Start Vapor at login follows the setting, after a click on it and after a change from a terminal. |
+| V52 `diagnostics-restart` | shared | Restart sync on the Diagnostics page replaces the daemon process, and the menu has no such item. |
+| V53 `menu-turned-off` | shared | With every profile switched off the menu says Turned off with the daemon's reason, and offers no pause and no scan. |
+| V54 `menu-start-sync` | shared | A daemon that was stopped from a terminal shows as Stopped, and Start sync starts it again. |
+| V55 `menu-settings` | shared | Settings in the menu opens the Settings window in front of the other apps, with no main window, and a second click opens no second one. |
+| V56 `menu-two-profiles` | shared | With two profiles in different states the menu names the one that is worse off, and a click on the state opens the window at it. With both in one state the menu names none. |
+| V57 `menu-failed-click` | shared | A click on Pause sync that the daemon does not answer shows why under that item, in a row that has room for it, and the item stays on for another try. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
 | V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Dashboard names its folder and says why. |
 | V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Dashboard says so while it waits, and the file syncs once its writes stop. |
@@ -438,7 +450,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V32 `a-sandbox-never-changes-the-real-service` | fresh | No `vapor service` or `vapor config set autoLaunch` run with another `VAPOR_DIR` or another `HOME` removes, replaces, or stops the service of the real install. |
 | V39 `no-keychain-sign-in` | shared | With no login keychain in its home directory, a write of the secret store ends at once with the reason, `vapor auth login` gives the reason before it reads a token or opens the browser, `vapor auth status` says signed-out, and no keychain dialog opens. |
 | V40 `keychain-sign-in` | shared | With the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names only the daemon and the CLI of the app. Another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again. Over an item that another program made, a sign-in fails with what to do in Keychain Access, never says that it signed in, and keeps the item. On a locked keychain a sign-in says how to unlock it before it reads a token or opens the browser, and removes nothing; a daemon that starts then waits with that reason, which the app shows under its status, asks for no sign-in, and reads the sign-in once the keychain is unlocked. |
-| V44 `failed-sign-in-says-why` | shared | A Sign In of the app that fails shows the reason of the CLI under its button and in the menu, and a sign-in that works takes the notice and the reason away. |
+| V44 `failed-sign-in-says-why` | shared | A Sign In of the app that fails shows the reason of the CLI under its button. The menu says Needs you with the daemon's reason, and its action opens the window at the Sign In button. A sign-in that works takes the notice and the reason away. |
 | V67 `sign-in-again-while-one-waits` | shared | While a sign-in waits for the browser the button stays active. A press ends the command that waits and starts a new one, so one command runs and no other. |
 | V68 `sign-in-brings-the-app-back` | shared | With the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed. The browser shows the page of Vapor that says so, and the notice of that profile goes once the daemon read the sign-in. The page of Google is a stand-in inside the guest (`tools/vm/src/scenarios/google.py`): the guest has no Internet, and a real consent needs a person. |
 | V69 `sign-ins-of-two-profiles` | shared | With two profiles that need a sign-in, each has its own button and both can wait at one time. A sign-in that fails says why under the button of its profile while the other still waits. |

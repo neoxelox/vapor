@@ -18,7 +18,7 @@ func theCrashLoopPauseShowsUntilAReadFindsTheDaemonOutOfIt() async throws {
   app.viewModel.bootstrapDaemonLifecycleIfNeeded()
   await app.settle()
   #expect(app.viewModel.state.crashLoopPaused)
-  #expect(app.viewModel.state.syncState == .error)
+  #expect(app.viewModel.state.syncState == .needsYou)
 
   // An acknowledgement that failed leaves the banner, with the reason.
   app.controller.failures["acknowledge"] = RecordingServiceController.Failure()
@@ -59,17 +59,18 @@ func aStartThatFailsAfterTheAcknowledgementIsAFailedStart() async throws {
 
 @MainActor
 @Test
-func aStartThatTheGuardHoldsBackIsAFailureAndNotAnAnswer() async throws {
+func aStartThatTheGuardHoldsIsAFailureOnlyWhenTheUserHasToAct() async throws {
   let app = try AppFixture()
-  app.controller.healths = [.stoppedExpected]
+  app.controller.healths = [.restartDeferred(4)]
   app.controller.bootstrapResult = .relaunchDeferred(4)
-  app.controller.restartResult = .relaunchDeferred(.infinity)
 
   app.viewModel.bootstrapDaemonLifecycleIfNeeded()
   await app.settle()
-  #expect(app.viewModel.state.actionFailure?.action == .bootstrap)
-  #expect(app.viewModel.state.needsUserAction)
+  #expect(app.viewModel.state.actionFailure == nil)
+  #expect(!app.viewModel.state.needsUserAction)
+  #expect(app.viewModel.statusReason == "The next start waits 4 s. Vapor does it by itself.")
 
+  app.controller.restartResult = .relaunchDeferred(.infinity)
   app.viewModel.restartDaemon()
   await app.settle()
   #expect(app.viewModel.state.actionFailure?.action == .restart)

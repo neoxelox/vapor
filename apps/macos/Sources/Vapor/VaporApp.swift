@@ -7,22 +7,17 @@ import VaporShell
 struct VaporApp: App {
   private static let mainWindowID = AccessibilityID.mainWindow
 
+  @NSApplicationDelegateAdaptor private var appDelegate: VaporAppDelegate
   @Environment(\.openWindow) private var openWindow
+  @Environment(\.openSettings) private var openSettings
   @StateObject private var viewModel: AppShellViewModel
   private let logger = StructuredLogger(component: "app-lifecycle")
-  private let menuBarIcons: MenuBarIconSet?
 
   init() {
     let viewModel = AppShellViewModel()
     _viewModel = StateObject(wrappedValue: viewModel)
     logger.info("Vapor app launched")
-    menuBarIcons = MenuBarIcon.loadSet()
-    if menuBarIcons == nil {
-      logger.warning(
-        "Menu bar icon missing from the resource bundle; showing the system symbol instead",
-        metadata: ["resource": MenuBarIcon.resourceName]
-      )
-    }
+    appDelegate.viewModel = viewModel
     viewModel.configureAppRuntimeControllerIfNeeded(MacAppRuntimeController())
     viewModel.prepareMenubarOnlyStartupSurface()
     viewModel.bootstrapDaemonLifecycleIfNeeded()
@@ -36,8 +31,12 @@ struct VaporApp: App {
 
   var body: some Scene {
     let _ = connectMainWindow()
+    let _ = connectSettings()
     Window(viewModel.localized("app_title"), id: Self.mainWindowID) {
       ContentView(viewModel: viewModel)
+        .onAppear {
+          viewModel.refresh()
+        }
         .onDisappear {
           viewModel.handleMainWindowClosed()
         }
@@ -52,29 +51,20 @@ struct VaporApp: App {
     Settings {
       SettingsView(viewModel: viewModel)
     }
-
-    MenuBarExtra {
-      MenuBarContentView(
-        viewModel: viewModel,
-        openVaporAction: {
-          viewModel.openMainWindow()
-        },
-        quitVaporAction: {
-          Task { @MainActor in await viewModel.handleQuitFromMenuBar() }
-        }
-      )
-    } label: {
-      MenuBarLabel(
-        title: viewModel.localized("app_title"),
-        icons: menuBarIcons,
-        needsUserAction: viewModel.state.needsUserAction
-      )
-    }
   }
 
   /// Gives the view model the one way to the window. SwiftUI hands
   /// `openWindow` out only while it makes the scenes.
   private func connectMainWindow() {
     viewModel.presentMainWindow = { openWindow(id: Self.mainWindowID) }
+  }
+
+  /// The same for Settings. With no window open the app is in the
+  /// background, and Settings would open behind the app in front.
+  private func connectSettings() {
+    viewModel.presentSettings = {
+      NSApp.activate()
+      openSettings()
+    }
   }
 }

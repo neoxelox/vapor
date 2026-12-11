@@ -3,9 +3,9 @@ import VaporCore
 /// The pause after repeated crashes of the daemon.
 extension AppShellViewModel {
   /// Ends the pause and runs the start of the daemon that the pause held
-  /// back. After a Quit nothing else would start it: the supervisor
-  /// brings back a daemon that crashed, never one that was stopped. The
-  /// banner goes when a read finds the daemon out of the pause, so an
+  /// back. The supervisor would do that start at its next check, up to
+  /// 30 seconds later, and whoever ended the pause waits for it now. The
+  /// state changes when a read finds the daemon out of the pause, so an
   /// acknowledgement that failed keeps it.
   public func acknowledgeCrashLoopPause() {
     logger.warning("Acknowledging the crash-loop pause from the app")

@@ -5,17 +5,28 @@
 /// must not change with the copy or with the language. A control that
 /// more than one window shows keeps one identifier; a reader narrows
 /// the search to the window.
-///
-/// The menu of the menu bar item has none: macOS builds its items from
-/// the SwiftUI views and drops the identifier, so a reader finds an
-/// item by its title.
 public enum AccessibilityID {
   /// The scene identifier of the main window. macOS reports it as the
   /// window's accessibility identifier.
   public static let mainWindow = "main-window"
 
+  /// The items of the menu of the menu bar item.
+  public enum MenuItem: String, CaseIterable, Sendable {
+    case status = "menu.status"
+    /// What the state needs from the user, with a title for each.
+    case stateAction = "menu.state-action"
+    case pause = "menu.pause"
+    case resume = "menu.resume"
+    case syncNow = "menu.sync-now"
+    case openVapor = "menu.open-vapor"
+    case settings = "menu.settings"
+    case startAtLogin = "menu.start-at-login"
+    case quit = "menu.quit"
+  }
+
   public enum Sidebar {
     public static let dashboard = "sidebar.dashboard"
+    public static let decisions = "sidebar.decisions"
     public static let diagnostics = "sidebar.diagnostics"
   }
 
@@ -40,6 +51,7 @@ public enum AccessibilityID {
     public static let version = "diagnostics.version"
     public static let build = "diagnostics.build"
     public static let runtimeDirectory = "diagnostics.runtime-directory"
+    public static let restart = "diagnostics.restart"
   }
 
   public enum Settings {

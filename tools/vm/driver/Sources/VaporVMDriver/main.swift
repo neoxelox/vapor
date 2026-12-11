@@ -22,7 +22,8 @@
 // <app> is a bundle identifier, `name:<process name>`, or `pid:<n>`.
 // <selector> is `<attribute>=<text>` for the whole text of an
 // attribute, or `<attribute>~=<text>` for a part of it. The attribute
-// is `id`, `title`, `desc`, `value`, `role`, or `subrole`.
+// is `id`, `title`, `desc`, `value`, `mark` (the checkmark of a menu
+// item), `role`, or `subrole`.
 import AppKit
 import ApplicationServices
 
@@ -98,6 +99,7 @@ func describe(_ element: AXUIElement, depth: Int) -> [String: Any] {
   if let title = text(element, kAXTitleAttribute) { node["title"] = title }
   if let label = text(element, kAXDescriptionAttribute) { node["desc"] = label }
   if let value = text(element, kAXValueAttribute) { node["value"] = value }
+  if let mark = text(element, kAXMenuItemMarkCharAttribute) { node["mark"] = mark }
   if let enabled = attribute(element, kAXEnabledAttribute) as? Bool { node["enabled"] = enabled }
   if let rect = frame(element) {
     node["frame"] = [Int(rect.minX), Int(rect.minY), Int(rect.width), Int(rect.height)]
@@ -154,7 +156,8 @@ struct Selector {
     if contains { key.removeLast() }
     let names = [
       "id": kAXIdentifierAttribute, "title": kAXTitleAttribute, "desc": kAXDescriptionAttribute,
-      "value": kAXValueAttribute, "role": kAXRoleAttribute, "subrole": kAXSubroleAttribute,
+      "value": kAXValueAttribute, "mark": kAXMenuItemMarkCharAttribute, "role": kAXRoleAttribute,
+      "subrole": kAXSubroleAttribute,
     ]
     guard let name = names[key] else {
       fail(.usage, "unknown selector attribute \(key)")

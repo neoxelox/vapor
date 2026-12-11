@@ -24,29 +24,108 @@ Current implementation notes:
 - Locale catalogs (`assets/locales/*.json`) and the menu bar image (`assets/macos/menubar/VaporMenuBarTemplate*.png`) are mirrored by `scripts/swift/resources.sh` into `Sources/VaporCore/Resources/` before every Swift build, test, and package run; the mirror is gitignored. `VaporResourceBundle` finds that bundle at runtime for both the localization store and the menu bar icon.
 - The LaunchAgent plist and `launchctl` interaction are owned by the Rust `NativeServiceInstaller` (`core/platform`), reached through `vapor service`; no Swift code writes the plist.
 - `AppShellViewModel` uses lifecycle defaults backed by `VaporCLIServiceController` and `SMAppService.mainApp` integration to restore Vapor at login in menubar-only mode.
-- The Settings window covers `autoLaunch` (Start at login), `useGitignore`, `useVaporignore`, `preIgnoreRules`, `postIgnoreRules` (one rule per line in the editor, a list in the file), and `language`, persisted in `vapor.json`; every other key is set with `vapor config set` or in the file. The running daemon applies ignore toggles and rules within a few seconds; roots, provider and profile changes need a restart, which the daemon reports in status and the app offers as "Restart sync" (the LaunchAgent environment carries only `VAPOR_DIR` and `VAPOR_ENV`; no environment variable overrides a `vapor.json` key).
-- The daemon creates a sync folder only on a profile's first contact with it, and a profile exists only when the user set its two folders. With no usable profile the daemon stays up and reports the run state `unconfigured`; the app shows that as paused, with the daemon's reason, until the first-run flow exists (`docs/tasks/macos.md`). `vapor init` in a terminal sets the install up; the installer puts `vapor` on the `PATH`.
-- The Dashboard and the menu show the state that the last read found (idle, syncing, throttled, suspended, paused, stopped, error), with the daemon's reason. Before the first answer they show `Checking`, with no provider. `SyncSurfaceState.from(_:)` maps a read to that state.
-- An action that the CLI refuses shows the CLI's message where the user started it: under the button or the toggle, and in the menu. `AppShellViewModel.perform` runs each action on a background queue, reports its failure as an `ActionFailure`, and asks for a read. The text comes from the last `vapor: ...` line that the command wrote to stderr.
-- The menu bar mark has two faces. AppKit tints the template mark for the menu bar appearance; while `AppShellState.needsUserAction` holds (a profile that needs a new sign-in to its provider, a parked question, an unresolved conflict, a crash-loop pause, a blocked login item, a restart-required setting, an unreadable config file, a daemon that did not start with the app, or the Error state the status text labels "Action required") the app shows the same mark filled with the brand colour (`VaporConstants.Brand`, Aerospace International Orange) as a non-template image, and the menu names the waiting questions and conflicts with the CLI commands that answer them. `MenuBarIcon.attention(from:)` rasterises that face once per scale from the template at launch.
-- Under Error or Paused the status detail is the daemon's own run-state reason (`run.reason` in `vapor status --json`, which the daemon picks: a suspension first, otherwise the first profile in that state that gives one), such as a cloud root it cannot ensure, in place of the throttle reason. While the whole-scope scan waits or runs, the detail is the scan's own line (`reconcile.detail` from `vapor status --json`), so a device that is too hot to scan says so instead of looking stuck. `AppShellState.syncDetail(for:status:)` is the one place that ranks the three.
-- `Sync now`, in the menu and on the Dashboard, runs `vapor reconcile --json`: a whole-scope scan is queued at once and deferred work is released. The button keeps the label Sync now; `reconcile` is the command behind it. While sync is suspended, the Dashboard adds one line that says when a waiting scan starts. The control is shown only while the daemon answers status.
-- A profile whose provider refused the sign-in (`signInRequired` on its `vapor status --json` row) shows a notice on the Dashboard and in the menu: that Vapor needs to sign in to the provider again, that the queued changes wait, and a `Sign In…` button. With more than one profile each has its own line, with its name and its own button.
+- The Settings window covers `autoLaunch` (Start at login), `useGitignore`, `useVaporignore`, `preIgnoreRules`, `postIgnoreRules` (one rule per line in the editor, a list in the file), and `language`, persisted in `vapor.json`; every other key is set with `vapor config set` or in the file. The running daemon applies a change within a few seconds, the sync folders, the provider, and the profiles included. Only `deviceId` needs a restart, which the daemon reports in its status and the app offers as "Restart sync" (the LaunchAgent environment carries only `VAPOR_DIR` and `VAPOR_ENV`; no environment variable overrides a `vapor.json` key).
+- The daemon creates a sync folder only on a profile's first contact with it, and a profile exists only when the user set its two folders. With no profile, or with every profile switched off, the daemon stays up and reports the run state `unconfigured`. The app shows the first as Not set up and the second as Turned off, each with the daemon's reason. It tells them apart by the list of `vapor profiles list`. A `vapor.json` that the daemon cannot read gives the run state `error`, which the app shows as Error with the reason. `vapor init` in a terminal sets the install up; the installer puts `vapor` on the `PATH`.
+- The Dashboard and the menu show the state of the install that the last read found, with the daemon's reason: see [The states](#the-states).
+- An action that the CLI refuses shows the CLI's message where the user started it: under the button or the toggle, or as the second line of the menu item. `AppShellViewModel.perform` runs each action on a background queue, reports its failure as an `ActionFailure`, and asks for a read. The text comes from the last `vapor: ...` line that the command wrote to stderr.
+- The menu bar mark has two faces. AppKit tints the template mark for the menu bar appearance; while `AppShellState.needsUserAction` holds (a profile that needs a new sign-in to its provider, a parked question, an unresolved conflict, a crash-loop pause, a blocked login item, a restart-required setting, an unreadable config file, a daemon that did not start with the app, or the Error state the status text labels "Action required") the app shows the same mark filled with the brand colour (`VaporConstants.Brand`, Aerospace International Orange) as a non-template image. `MenuBarIcon.attention(from:)` rasterises that face once per scale from the template at launch.
+- `Sync now`, in the menu and on the Dashboard, runs `vapor reconcile --json`: a whole-scope scan is queued at once and deferred work is released. The button keeps the label Sync now; `reconcile` is the command behind it. While sync is suspended, the Dashboard adds one line that says when a waiting scan starts. The Dashboard shows the control only while the daemon answers, and the menu item is off while no daemon answers or no profile runs.
+- `Pause sync` and `Resume sync` in the menu run `vapor pause --json` and `vapor resume --json`, for every profile. `AppShellViewModel.pauseSync(profile:)` takes one profile too. The menu shows Resume sync while a profile is paused, and Pause sync otherwise. A daemon takes the request a moment after it accepted it, so the app reads until the status shows it, within the bounds of the reads after an action.
+- A profile whose provider refused the sign-in (`signInRequired` on its `vapor status --json` row) shows a notice on the Dashboard: that Vapor needs to sign in to the provider again, that the queued changes wait, and a `Sign In…` button. The menu names the provider in its action, which opens the window at that button. With more than one profile each has its own line, with its name and its own button.
   - The button runs `vapor auth login --profile <id> --browser` from the bundled CLI, away from the queue of the other actions, because a person can take minutes in the browser. While the command waits the notice says so, and the button stays active as `Sign In Again…`: a press ends the command that waits and starts a new one. The app lets the CLI end the wait, after 30 minutes. A sign-in that fails shows its reason under the button of its profile.
   - When the command ends well, the main window opens in front of the browser, and the app reads the daemon until it no longer asks for that sign-in, within the bounds of the reads after an action. The daemon notices a new sign-in at its next root check, up to 15 seconds later. Until then the notice says that the sign-in is stored and that sync starts again soon, so the app never claims more than the daemon confirms.
   - `Quit Vapor` ends a sign-in that still waits.
   - The ellipsis follows the HIG rule for a button that needs more input before the action completes; the input happens in the browser, where Google's consent page belongs.
-- `Restart sync` acts on the registered LaunchAgent only. With Start Vapor at login off there is none, and in a crash-loop pause no start works; the control is disabled for both (`AppShellState.canRestart`). A restart that the crash-loop guard holds back shows how long to wait. A `not-installed` answer from `vapor service restart` leaves the surface at Stopped rather than Error.
+- `Restart sync`, on the Diagnostics page and next to a setting that needs it, acts on the registered LaunchAgent only. With Start Vapor at login off there is none, and in a crash-loop pause no start works; the control is disabled for both (`AppShellState.canRestart`). A restart that the crash-loop guard holds for some seconds is no failure: the state says how long it waits, and the supervisor does it. A `not-installed` answer from `vapor service restart` leaves the surface at Stopped rather than Error.
 - The app never writes `cloudRoot` unless the user set one. Neither root has a default: the suggestion for each provider comes from `vapor profiles add`.
 - Settings/config surface includes `language`, which defaults UI copy to English and falls back to English again if a requested catalog is unavailable.
 - Malformed `vapor.json` is preserved in place and surfaced as an actionable app diagnostic. The app shows in-memory defaults for the settings it edits, and the daemon syncs nothing until the file is fixed or replaced.
 - Runtime/config/log/state paths now use restrictive local permissions, and app logging shares the same centralized redaction rules used for sensitive metadata.
 - Startup performs daemon lifecycle bootstrap asynchronously so app window launch stays responsive.
-- Menubar provides only real lifecycle controls: `Open Vapor` restores Dock/window surface, auto-launch toggle updates persisted state, and `Quit Vapor` requests daemon stop before app termination.
+- The menu bar item is an AppKit status item with a native menu: see [The menu](#the-menu).
 - Distribution artifacts are produced by `apps/macos/scripts/package.sh` (source of truth for app packaging, signing, and optional notarization).
 - `Vapor.app` bundles three executables: `Contents/MacOS/Vapor` (app), `Contents/MacOS/vapord` (daemon), and `Contents/Helpers/vapor` (CLI); `package.sh` builds, copies, signs, and asserts all three. The CLI lives in `Contents/Helpers/` because the default macOS filesystem is case-insensitive, so `vapor` cannot sit next to `Vapor`; the CLI resolves `vapord` first as a sibling, then at `../MacOS/vapord`.
 - Bundle identifier baseline is `sh.arn.vapor`.
 - The app icon has two sources, both documented in `assets/README.md`: `package.sh` compiles the Icon Composer document `assets/macos/Vapor.icon/` with `actool` into `Contents/Resources/Assets.car` (what macOS 26 renders, with `CFBundleIconName` in the Info.plist) and packs `assets/macos/Vapor.iconset/` into `Vapor.icns` with `iconutil` as the flat fallback behind `CFBundleIconFile`. The same `actool` call compiles `assets/macos/Vapor.xcassets/`, whose `AccentColor` set is the brand orange, and the Info.plist names it in `NSAccentColorName`, so the packaged app's controls take the brand colour whenever the user's system accent is the default multicolour (a user who picked another accent keeps theirs, as the HIG expects). The menu bar status item shows the template mark from `assets/macos/menubar/`, tinted by AppKit for the current appearance.
+
+## The states
+
+`ProfileState` is the state of one profile, with its reason, and
+`AppShellState.showStates(of:copy:)` is the one place that maps a read
+of the daemon to the states. The reason is always text of the daemon or
+of the CLI. The catalog has a sentence for a state with no reason.
+
+Inside one profile the first line that holds gives the state:
+
+| State | When | Reason |
+|---|---|---|
+| Needs you | the provider refused the sign-in | the run reason, when the profile is in error |
+| Sync folder not found | a question about a missing or a replaced sync folder holds the profile | the question |
+| Needs you | another question holds the profile | the question |
+| Error | the run state is `error`, or changes failed | the run reason, or the count of the changes |
+| Needs you | a question waits that holds only its files | the question |
+| Paused | `vapor pause` holds the profile | the run reason |
+| Suspended | the throttle state is `suspended` | the throttle reason |
+| Checking | the profile starts, or the app has no answer yet | the run reason, or how long a start that the crash-loop guard holds still waits |
+| Some files cannot sync | `blocked` is not zero; the label has the count | the first file and why |
+| Throttled, Syncing | changes are queued, or a scan waits or runs | the line of the scan, or the throttle reason |
+| Idle | nothing of the above | the run reason |
+
+The install shows the worst state of its profiles. From the worst to
+the best: Error, Sync folder not found, Needs you, Paused, Suspended,
+Checking, Some files cannot sync, Throttled, Syncing, Idle. A state in
+which nothing syncs is worse than a state in which something syncs, and
+inside each group a state that needs the user is worse. The status line
+names the provider. When the profiles differ it names the profile that
+the state is of.
+
+Four states are of the install alone: Not set up, Turned off, Stopped
+(no daemon answers, and none is on its way), and Needs you for the
+pause after repeated crashes.
+
+The status only counts the questions, and it has no row for a profile
+that is switched off. So the app also reads `vapor decisions list` when
+the status first counts a question, and `vapor profiles list` while the
+daemon runs no profile. It reads each list again when what the status
+says about it changes, and when the menu or the window opens. Between
+those moments the last answer stands, and a read is two processes.
+
+## The menu
+
+`StatusItemController` owns an `NSStatusItem` and its `NSMenu`. The
+items are made once, each with an identifier from
+`AccessibilityID.MenuItem`. `AppShellViewModel.menuContent` says which
+of them show and with what text, so the menu follows the daemon while
+it is open, and a logic test covers it without AppKit.
+
+1. The state, with its reason as the second line of the item. A click
+   opens the main window at that state, on the profile that it is of.
+   A long reason is short here: its first sentence, or the words that
+   fit in about two lines. The whole text is the tooltip of the item,
+   and it is in the window.
+2. The action that the state needs, if it has one:
+
+   | State | Action |
+   |---|---|
+   | Sync folder not found, or a question waits | Show the question, which opens the window |
+   | a sign-in is needed | Sign in to the provider, which opens the window at the Sign In button |
+   | the pause after repeated crashes | Acknowledge and resume |
+   | Stopped, with Start Vapor at login on | Start sync |
+
+3. Pause sync or Resume sync, and Sync now.
+4. Open Vapor, and Settings.
+5. Start Vapor at login, with a checkmark while it is on.
+6. Quit Vapor.
+
+A click that did not work shows the CLI's reason as the second line of
+its item. That item stays on, also while no daemon answers: macOS dims
+the text of an item that is off, and a click tries again. The menu
+follows the Human Interface Guidelines for
+[the menu bar](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar)
+and for [menus](https://developer.apple.com/design/human-interface-guidelines/menus):
+a menu and not a popover, an item that cannot work now is off and stays
+in its place, a checkmark for a setting that is on, and an ellipsis
+where the action needs more from the user.
 
 ## Source layout
 
@@ -59,7 +138,7 @@ meet in one file.
 | `Sources/VaporShell/` | `AppShellViewModel`, with one extension file for each group of actions; only this target can write the state |
 | `Sources/Vapor/` | the app itself, the main window, and the menu bar item |
 | `Sources/Vapor/Dashboard/`, `Diagnostics/`, `Settings/`, `MenuBar/` | the parts of the window and the menu, one view for each control group |
-| `Sources/Vapor/Notices/` | the messages that the Dashboard and the menu share, one file for each |
+| `Sources/Vapor/Notices/` | the messages that the parts of the window share, one file for each |
 | `Tests/VaporCoreTests/`, `Tests/VaporAppTests/` | the logic tests: of `VaporCore`, and of `VaporShell` and `Vapor` |
 | `Tests/VaporTestSupport/` | the fake of the CLI calls that both test targets use; in no product |
 
@@ -69,10 +148,11 @@ meet in one file.
 - Main window:
   - Hosts full UI (`ContentView`, settings, diagnostics).
   - Closing window should fully close UI and remove Dock presence.
-- Menubar (`MenuBarExtra`):
+- Menubar (`NSStatusItem`, `StatusItemController`):
   - Remains available after main window closes.
   - Shows status/control actions, including reopen (`Open Vapor`) and full quit (`Quit Vapor`).
   - `Open Vapor` should focus the existing main window when already open (no duplicate windows).
+- A start of Vapor while it runs, from Finder or Spotlight, opens the main window too, also when only Settings is open. With the main window on the screen it only brings Vapor to the front.
 - Login startup:
   - Restores Vapor as menubar-only (no automatic main window presentation).
 - Daemon (`vapord`):

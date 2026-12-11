@@ -96,8 +96,9 @@ User-visible state:
 
 - The profile syncs nothing, and its queue stays as it is. Changes on
   this device are still recorded.
-- On macOS the menu bar mark turns orange, and the menu and the
-  Dashboard show the notice with the Sign In button.
+- On macOS the menu bar mark turns orange. The menu says that the
+  profile needs you, and its sign-in item opens the window at the
+  notice with the Sign In button.
 
 Recovery verification:
 
