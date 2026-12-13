@@ -6,8 +6,10 @@ render at its original 1254 px size, with the porcelain matte removed only
 at its edge, and became `masters/vapor-foreground-1024.png`: a real RGBA
 layer with its internal shading intact, mapped from the 824 px design
 region onto the full 1024 authoring canvas. Every desktop icon is built
-from it by `tools/build-icons.cjs`. The menu bar SVG and the marks are
-Bézier redraws of the approved silhouette, simplified for small sizes; the
+from it by `tools/build-icons.cjs`. The marks are Bézier redraws of the
+approved silhouette, simplified for small sizes. The faces of the menu
+bar mark are that redraw at 22 × 18 points, alone or with a state sign,
+and `tools/menubar.cjs` draws them (below). The
 browser favicons are the orange mark SVG with its background rectangle
 removed, exported to PNG and ICO. The banners and social cards composite
 the legacy tile master into the generated lettering and haze.
@@ -37,6 +39,43 @@ The contact sheets here, both produced by `tools/make-previews.cjs`:
   marks, the favicons, and the banners.
 - `github-and-web-preview.png` shows the finished banners, social cards,
   and favicons.
+
+## Menu bar faces
+
+No image model made these, so they have no prompt. `tools/menubar.cjs`
+holds every number: the place of the mark on the 22 × 18 canvas, the
+disc of a sign (9 points wide, centred at 17.5, 13.5, with a clear band
+of 1.1 points cut out of the mark), and the glyph that is cut out of
+the disc. `rsvg-convert` (librsvg 2.63.4) rendered the PNGs in the tree.
+
+Vapor draws no glyph. The three are icons of the Lucide icon set,
+release 1.90.0 (the tag `1.90.0` of `lucide-icons/lucide` on GitHub).
+The files under `lucide/` are the files `icons/<name>.svg` and `LICENSE`
+of that tag, unchanged.
+
+| Sign | Lucide icon | What the tool takes | Scale | What the tool changes |
+|---|---|---|---|---|
+| sync in progress | `refresh-cw` | its four paths | 0.275 | the line is 1 point wide |
+| sync does not run | `pause` | its two rectangles | 0.286 | the bars are solid, with no line |
+| Vapor needs you | `circle-exclamation-point`, which earlier releases name `circle-alert` | its two lines, and not its circle | 0.5 | the line is 1.25 points wide |
+
+The scale is the size in points of one unit of an icon, which is 24
+units wide. The tool puts the centre of the icon on the centre of the
+disc and changes no shape.
+
+- Lucide draws a line of 2 units. For the arrows that is about half a
+  point, which does not show at 1x, so the tool draws 1 point.
+- The outline of a bar of `pause` closes up at this size, so the bars
+  are solid.
+- The corners of the arrows come as near to the edge of the disc as
+  half a point.
+- The exclamation mark has less line than the arrows, and with a line
+  of 1 point it looked thin next to them and next to the bars. The owner
+  asked for a line that is a little heavier, so it is 1.25 points: more
+  than the line of the arrows, and less than the width of a bar.
+- The scale of the exclamation mark makes it as tall as the two bars.
+  That keeps three quarters of a point between its line and its dot,
+  so the dot stays apart from the line at 2x and at 1x.
 
 The prompts below produced the current generated rasters, in the order
 they were used. Reuse them when a variant is needed so the new file

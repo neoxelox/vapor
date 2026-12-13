@@ -3,8 +3,9 @@
   "name": "vapor-icon-tools",
   "description": "Rebuilds the platform icon exports under assets/ from the shared masters.",
   "scripts": {
-    "build": "node build-icons.cjs && node build-marketing.cjs && node make-previews.cjs",
+    "build": "node build-icons.cjs && node menubar.cjs && node build-marketing.cjs && node make-previews.cjs",
     "icons": "node build-icons.cjs",
+    "menubar": "node menubar.cjs",
     "marketing": "node build-marketing.cjs",
     "previews": "node make-previews.cjs",
     "validate": "node validate-curve.cjs && python3 validate.py"

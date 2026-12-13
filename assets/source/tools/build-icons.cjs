@@ -5,8 +5,8 @@
 // from this directory with `npm install && npm run build`, which also runs
 // build-marketing.cjs and make-previews.cjs.
 //
-// Not rebuilt here: the menu bar template and the browser favicons. Those
-// are hand exports.
+// Not rebuilt here: the faces of the menu bar mark, which menubar.cjs
+// draws, and the browser favicons, which are hand exports.
 const fs=require('fs'),path=require('path'),sharp=require('sharp');
 const root=path.resolve(__dirname,'..','..');
 const MASTERS='source/masters';

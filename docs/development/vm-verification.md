@@ -197,6 +197,13 @@ keeps them. A click goes to what is on top, so a scenario that clicks
 at the right edge of the window closes them first
 (`scenarios/trash.rs`, `click_uncovered`).
 
+A scenario of the menu bar mark takes a second screenshot of the menu
+bar around the item only, so a reader finds the mark. With the pinned
+image a guest draws two pixels for each point, and the items of its
+menu bar are white over the wallpaper. The picture shows the 2x image
+of the mark in white. No picture of a guest shows the 1x image, or the
+dark mark of a light menu bar.
+
 ## Guests
 
 - **The prepared guests.** `--setup`, or the first run that needs one,
@@ -552,6 +559,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V55 `menu-settings` | shared | Settings in the menu opens the Settings window in front of the other apps, with no main window, and a second click opens no second one. |
 | V56 `menu-two-profiles` | shared | With two profiles in different states the menu names the one that is worse off, and a click on the state opens the window at it. With both in one state the menu names none. |
 | V57 `menu-failed-click` | shared | A click on Pause sync that the daemon does not answer shows why under that item, in a row that has room for it, and the item stays on for another try. |
+| V93 `icon-all-in-sync` | shared | With a profile and nothing to do the menu bar item says "Vapor, Idle" to assistive tools. |
+| V94 `icon-sync-in-progress` | shared | While files go to the cloud folder the menu bar item says "Vapor, Syncing", and "Vapor, Idle" again when they are there. |
+| V95 `icon-sync-does-not-run` | shared | After a pause the menu bar item says "Vapor, Paused", and after the resume it says "Vapor, Idle" again. |
+| V96 `icon-needs-you` | shared | A one-way mode that the user did not confirm makes the menu bar item say "Vapor, Needs you", and with the mode set back it says "Vapor, Idle" again. |
 | V98 `menu-start-at-login-off` | shared | Start Vapor at login off ends the daemon. The menu says Stopped and why, and a new start of the app starts no sync. The Overview and Settings say under the switch what off does. The one action of the menu turns the setting on and starts sync again. |
 | V99 `menu-restart-needed` | shared | A setting that needs a restart shows in the menu under Idle with the daemon's reason, and a click on it restarts the daemon and ends it. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |

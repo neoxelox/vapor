@@ -28,12 +28,15 @@ fail() {
 
 [[ -f "$PACKAGE" ]] || fail "no installer at $PACKAGE"
 
+# The three executables, and the licence notices of the work of other
+# projects in the app.
 payload="$(pkgutil --payload-files "$PACKAGE")"
-for executable in \
+for file in \
   ./Applications/Vapor.app/Contents/MacOS/Vapor \
   ./Applications/Vapor.app/Contents/MacOS/vapord \
-  ./Applications/Vapor.app/Contents/Helpers/vapor; do
-  grep -qxF "$executable" <<<"$payload" || fail "the installer does not hold $executable"
+  ./Applications/Vapor.app/Contents/Helpers/vapor \
+  ./Applications/Vapor.app/Contents/Resources/Acknowledgments.txt; do
+  grep -qxF "$file" <<<"$payload" || fail "the installer does not hold $file"
 done
 
 work="$(mktemp -d)"
@@ -79,6 +82,8 @@ done
 [[ -L "$link" ]] || fail "the install left no link at $link"
 [[ "$(readlink "$link")" == "$app/Contents/Helpers/vapor" ]] \
   || fail "$link points at $(readlink "$link")"
+grep -q "ISC License" "$app/Contents/Resources/Acknowledgments.txt" \
+  || fail "the installed notices do not hold the licence of the Lucide icons"
 
 # The link is on the PATH of a new shell, and the CLI behind it is this
 # version.

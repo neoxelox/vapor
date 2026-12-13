@@ -15,13 +15,13 @@ its own copy of these files.
 | `macos/Vapor.icon/` | The Icon Composer document: the sculpture as one layer over a porcelain gradient, with a dark gradient for the dark appearance | `apps/macos/scripts/package.sh` compiles it with `actool` into the bundle's asset catalog; macOS 26 renders it |
 | `macos/Vapor.iconset/` | The flat fallback icon in the ten Apple-named slots, 16 to 1024 px | `package.sh` packs them into `Vapor.icns` with `iconutil` |
 | `macos/Vapor.xcassets/` | The asset catalog holding the `AccentColor` set: the primary colour as the app's accent | `package.sh` compiles it with `actool` in the same call as the icon document and names it in `NSAccentColorName` |
-| `macos/menubar/` | The status item mark: an editable 22 × 18 SVG, black template PNGs at 1x, 2x, 3x, and white previews | `scripts/swift/resources.sh` mirrors the 1x and 2x template PNGs into the macOS app |
+| `macos/menubar/` | The four faces of the status item mark, each a 22 × 18 SVG with black template PNGs at 1x and 2x, and earlier previews of the mark alone (3x, white) | `scripts/swift/resources.sh` mirrors the 1x and 2x template PNGs into the macOS app |
 | `windows/` | `Vapor.ico` and `Vapor-unplated.ico` (15 sizes each), the same sizes as PNGs plus 512 and 1024, tray glyphs in black and white, and the MSIX asset family with its manifest fragment | The Windows app, when it ships |
 | `linux/` | A freedesktop `hicolor/` tree (12 raster sizes, a scalable flat SVG, a symbolic SVG), a desktop entry, and an icon install script | The Linux app, when it ships |
 | `marks/` | The flat vapor mark as SVG in black, white, and brand orange | Favicons, tray glyphs, the Linux vector fallback, anything that needs the symbol without the tile |
 | `github/` | The README banners (1800 × 600 PNG, light and dark) and the repository social previews (1280 × 640 JPEG) | The root `README.md`; the repository's social preview setting |
 | `web/` | The landing site's `public/` tree (favicons, touch and Android icons, web manifest, Open Graph and Twitter cards) and the `head.html` metadata snippet | The future landing site at `vapor.arn.sh` |
-| `source/` | Reproduction and provenance: the 1024 masters every icon derives from, the atmosphere plates and vector wordmark the banners are composed from, the two contact sheets, the prompts, and the rebuild tools | Regenerating or extending the set |
+| `source/` | Reproduction and provenance: the 1024 masters every icon derives from, the atmosphere plates and vector wordmark the banners are composed from, the two contact sheets, the prompts, the icons of the Lucide set that the menu bar signs use, and the rebuild tools | Regenerating or extending the set |
 
 ## Identity
 
@@ -98,25 +98,55 @@ pixel size and packs them into `Vapor.icns` for anything that still reads
 `CFBundleIconFile`. The 1024 px master is the `icon_512x512@2x.png` slot;
 there is no separate copy.
 
-**Menu bar.** The status item shows `VaporMenuBarTemplate.png` and its
-`@2x` sibling. The resource sync copies both to the root of the macOS
-app's resource bundle, and the app loads them by name through
-`MenuBarIcon` (`apps/macos/Sources/Vapor/MenuBarIcon.swift`). AppKit pairs
-the two scales into one image and, because the name ends in `Template`,
-tints it for the current menu bar appearance. The mark has a second face
-for the moments Vapor is waiting on the user (a parked question, an
-unresolved conflict, a crash-loop pause, a blocked login item, a
-restart-required setting, an unreadable config file, a sync stopped on
-an error): the app fills the
-same shape with the primary colour at launch, once per scale, and shows
-that non-template image until nothing is waiting. There is no orange
-PNG to maintain; the template is the only source. The `@3x` file and
-the white PNGs are previews and are not shipped, since macOS renders at
-1x and 2x only.
+**Menu bar.** The status item shows one of four faces of the mark. Each
+face is an SVG, a PNG, and its `@2x` sibling:
 
-The template PNGs carry 72, 144, and 216 dpi so they load at 22 × 18
-points. Re-export them with the same values; a file tagged at a higher
-density loads at a fraction of its intended size.
+| Files | The mark says | Sign |
+|---|---|---|
+| `VaporMenuBarTemplate` | all in sync | none, the mark alone |
+| `VaporMenuBarSyncingTemplate` | sync in progress | the two arrows of `refresh-cw` |
+| `VaporMenuBarNotRunningTemplate` | sync does not run | the two bars of `pause` |
+| `VaporMenuBarNeedsYouTemplate` | Vapor needs you | the exclamation mark of `circle-exclamation-point` |
+
+Every sign has one design: a solid disc at the lower right of the mark,
+with a glyph cut out of the disc and a clear band cut out of the mark
+around it. A cut-out stays readable at 1x, where a thin outline does
+not, and the disc takes the colour of the mark.
+
+Vapor draws no glyph. Each one is an icon of the
+[Lucide](https://lucide.dev) icon set, release 1.90.0. The three SVG
+files are under `source/lucide/` as that release has them, next to its
+licence: ISC, and MIT for the icons that Lucide took from Feather.
+`source/tools/menubar.cjs` reads the shapes of an icon, scales them into
+the disc, and cuts them out. An icon made for 24 points is under 7
+points wide here, so the tool changes two things. The line is heavier
+than the line of Lucide: 1 point for the arrows, and 1.25 points for
+the exclamation mark, which has less line and looks thin at 1 point.
+The two bars of `pause` are solid. The exclamation mark comes without
+the circle of its icon, because the disc is that circle.
+
+The tool draws the four faces from the flat mark path, the Lucide
+files, and the numbers of each sign. A change to the mark or to a sign
+goes into that tool, never into one export. A newer release of Lucide
+replaces the three files and the licence together. The licence goes
+with the app: `apps/macos/scripts/package.sh` puts it into
+`Contents/Resources/Acknowledgments.txt`. Which state shows which face
+is in `apps/macos/README.md`.
+
+The resource sync copies the eight PNGs to the root of the macOS app's
+resource bundle, and the app loads them by name through `MenuBarIcon`
+(`apps/macos/Sources/Vapor/MenuBarIcon.swift`). AppKit pairs the two
+scales into one image and, because the name ends in `Template`, tints it
+for the current menu bar appearance. The face that needs the user is the
+exception: the app fills its shape with the primary colour at launch,
+once per scale, and shows that non-template image. There is no orange
+PNG to maintain. `VaporMenuBarTemplate@3x.png` and the white PNGs are
+earlier previews of the mark alone and are not shipped, since macOS
+renders at 1x and 2x only.
+
+The tool tags the PNGs with 72 dpi at 1x and 144 dpi at 2x, so they load
+at 22 × 18 points. A file tagged at a higher density loads at a fraction
+of its intended size.
 
 ## Windows
 
@@ -206,19 +236,20 @@ atmosphere plates (the earlier generated banners with their icon and
 lettering removed by an edit pass) and the wordmark as glyph outlines in
 `wordmark-paths.json` (with `vapor-wordmark.svg` for reference).
 
-The tools regenerate everything except the two hand exports, the menu bar
-template and the browser favicons:
+The tools regenerate everything except the browser favicons, which are
+hand exports:
 
 ```sh
 cd assets/source/tools
 npm install
-npm run build       # icons, banners and cards, contact sheets
+npm run build       # icons, menu bar faces, banners and cards, contact sheets
 npm run validate    # curve continuity, then every export and reference
 ```
 
-`npm run icons`, `marketing`, and `previews` run the three steps alone.
-Node and the pinned `sharp` are the only build dependency; the validator
-needs Pillow and NumPy. A rebuild on a different CPU can move a few
+`npm run icons`, `menubar`, `marketing`, and `previews` run the four
+steps alone. The build needs Node and the pinned `sharp`. The menu bar
+step needs `rsvg-convert` from librsvg instead, and no `npm install`.
+The validator needs Pillow and NumPy. A rebuild on a different CPU can move a few
 samples by one level, which is rounding in the resampler, not a design
 change. To cut the legacy tile with SwiftUI's own continuous-corner mask
 instead of the superellipse, run `swift source/tools/render-system-mask.swift`
