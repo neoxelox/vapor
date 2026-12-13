@@ -85,6 +85,7 @@ fn help_names_every_command() {
         "profiles",
         "folders",
         "ignored",
+        "blocked",
         "config",
         "service",
         "decisions",
@@ -158,6 +159,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["trash", "list"], 0),
         (&["trash", "empty", "--yes"], 0),
         (&["ignored"], 0),
+        (&["blocked"], 0),
         (&["auth", "status"], 0),
         (&["logs"], 0),
         // 1: it could not be done.
@@ -1579,6 +1581,7 @@ fn a_list_says_that_the_configuration_cannot_be_read() {
             &["decisions", "show", "1", "--profile", "photos"],
             &["decisions", "resolve", "1", "--choose", "keep"],
             &["ignored"],
+            &["blocked"],
             &["auth", "status"],
             &["auth", "login"],
             &["auth", "account"],

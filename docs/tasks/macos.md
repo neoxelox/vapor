@@ -30,25 +30,13 @@ and shows its reason when it fails. The menu bar mark has a sign while
 sync is in progress and while sync does not run, and it has a sign and
 the brand colour while something waits for the user. A notification of
 macOS tells the user, with a click that opens the window at that thing.
+The Diagnostics pane shows, for the selected profile, each file that
+cannot sync, the pace and the limits, the work in progress, and the
+ignored paths.
 
-- [ ] M3-3 Implement diagnostics panel (throttle reason, queue depth,
-      conflicts, failures, effective ceilings, utilization, the
-      measured capacity of the link in each direction, idle-boost
-      reason).
-- [ ] M3-4 Implement per-intent "why stuck" diagnostics UI per
-      `docs/architecture/ipc-contracts.md` diagnostics section (filterable
-      list + per-row drill-down; surface `droppedEvents` and
-      `suppressedEchoes`).
-- [ ] M3-20 List the files that cannot sync. `vapor status --json`
-      has `blocked` and `blockedFiles` (path, reason, next try). The
-      state of a profile gives their count and the first one with its
-      reason; the diagnostics panel has to name each of them.
 - [ ] M3-10 The `trash` settings in Settings: `enabled`,
       `retentionDays`, `useSystem`. The Trash pane itself is built: it
       lists, restores, and empties.
-- [ ] M3-14 Ignored paths: show the count that `vapor status --json`
-      gives for each profile (`ignoredPaths`) and the list from `vapor
-      ignored --json`, with the rule that hides each path.
 
 Exit gate:
 

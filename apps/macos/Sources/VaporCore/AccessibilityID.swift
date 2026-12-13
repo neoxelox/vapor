@@ -144,6 +144,79 @@ public enum AccessibilityID {
     public static let build = "diagnostics.build"
     public static let runtimeDirectory = "diagnostics.runtime-directory"
     public static let restart = "diagnostics.restart"
+    /// The whole pane, which scrolls.
+    public static let pane = "diagnostics.pane"
+
+    // The files that cannot sync.
+    public static let cannotSyncCount = "diagnostics.cannot-sync-count"
+    public static let cannotSyncNone = "diagnostics.cannot-sync-none"
+    public static let cannotSyncReading = "diagnostics.cannot-sync-reading"
+    public static let cannotSyncUnreadable = "diagnostics.cannot-sync-unreadable"
+    public static let cannotSyncCut = "diagnostics.cannot-sync-cut"
+    public static let stoppedNote = "diagnostics.stopped-note"
+    public static let tryAgainNow = "diagnostics.try-again-now"
+    /// The row of one file, by the id of its work.
+    public static func cannotSyncFile(_ id: Int64) -> String { "diagnostics.cannot-sync.\(id)" }
+    public static func cannotSyncReason(_ id: Int64) -> String {
+      "diagnostics.cannot-sync-reason.\(id)"
+    }
+    public static func cannotSyncWhen(_ id: Int64) -> String {
+      "diagnostics.cannot-sync-when.\(id)"
+    }
+    public static func showInFinder(_ id: Int64) -> String { "diagnostics.show-in-finder.\(id)" }
+
+    // The pace and the limits.
+    public static let pace = "diagnostics.pace"
+    public static let paceReason = "diagnostics.pace-reason"
+    public static let processor = "diagnostics.processor"
+    public static let memory = "diagnostics.memory"
+    public static let network = "diagnostics.network"
+    public static let uploadLink = "diagnostics.upload-link"
+    public static let downloadLink = "diagnostics.download-link"
+    public static let idleBoost = "diagnostics.idle-boost"
+    public static let idleBoostReason = "diagnostics.idle-boost-reason"
+    public static let limitsScope = "diagnostics.limits-scope"
+    public static let waiting = "diagnostics.waiting"
+    public static let failed = "diagnostics.failed"
+    public static let openQuestions = "diagnostics.open-questions"
+    public static let showQuestions = "diagnostics.show-questions"
+    public static let stillWritten = "diagnostics.still-written"
+    public static let noAnswer = "diagnostics.no-answer"
+
+    // The work in progress.
+    public static let workFilter = "diagnostics.work-filter"
+    public static let workSearch = "diagnostics.work-search"
+    public static let workNone = "diagnostics.work-none"
+    public static let workNoAnswer = "diagnostics.work-no-answer"
+    public static let workReading = "diagnostics.work-reading"
+    public static let workUnreadable = "diagnostics.work-unreadable"
+    public static let workCut = "diagnostics.work-cut"
+    public static let workDetailPath = "diagnostics.work-detail-path"
+    public static let workDetailReason = "diagnostics.work-detail-reason"
+    public static let workDetailError = "diagnostics.work-detail-error"
+    public static let droppedEvents = "diagnostics.dropped-events"
+    public static let skippedEchoes = "diagnostics.skipped-echoes"
+    /// The file of one item of work, by its id.
+    public static func workFile(_ id: Int64) -> String { "diagnostics.work-file.\(id)" }
+
+    // The ignored paths.
+    public static let ignoredCount = "diagnostics.ignored-count"
+    public static let ignoredNone = "diagnostics.ignored-none"
+    public static let ignoredReading = "diagnostics.ignored-reading"
+    public static let ignoredUnreadable = "diagnostics.ignored-unreadable"
+    public static let ignoredCut = "diagnostics.ignored-cut"
+    public static let ignoredMore = "diagnostics.ignored-more"
+    public static let ignoredNoDaemon = "diagnostics.ignored-no-daemon"
+    public static let ignoredNotListed = "diagnostics.ignored-not-listed"
+    public static let ignoredRefresh = "diagnostics.ignored-refresh"
+    public static let editRules = "diagnostics.edit-rules"
+    /// The row of one path, by the path under the local folder.
+    public static func ignoredPath(_ shownPath: String) -> String {
+      "diagnostics.ignored.\(shownPath)"
+    }
+    public static func ignoredCause(_ shownPath: String) -> String {
+      "diagnostics.ignored-cause.\(shownPath)"
+    }
   }
 
   public enum Settings {

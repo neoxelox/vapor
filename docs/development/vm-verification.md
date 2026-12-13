@@ -35,7 +35,10 @@ contributor holds nothing of a test.
   inside the guest only. It reads the controls of the app through the
   accessibility API of macOS and sends pointer clicks, the way a
   user's hand does. It opens a menu with the accessibility press; see
-  [How the harness clicks](#how-the-harness-clicks).
+  [How the harness clicks](#how-the-harness-clicks). It turns the wheel
+  with the pointer on a control (`scroll`), so a scenario brings a
+  control of a long pane into the window before it clicks, and can see
+  which view takes the wheel.
 - **A scenario** proves one behaviour. It acts through the driver and
   through the installed `vapor` CLI in the guest, and it keeps a
   screenshot of each step.
@@ -632,6 +635,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V86 `trash-of-one-profile` | shared | With no profile the Trash pane says so. With two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only. |
 | V87 `trash-with-no-daemon` | shared | With the daemon stopped the Trash pane lists the trash, and says that it could not read the one of a cloud folder that is not there. A restore and an Empty that do not work each show the reason, and both work once nothing is in their way. |
 | V101 `click-on-a-covered-control` | shared | The harness clicks a control only where macOS has that control. A control under a notification of macOS gets its click after the notification is closed. A click on a control under a window of another app fails and names that app. |
+| V112 `diagnostics-pace-and-limits` | shared | The Diagnostics pane shows the pace of the profile and the limits of the processor, the memory, and the network that `vapor status --json` gives, in the texts of the catalog, and says that the limits are one budget for all profiles. |
+| V113 `diagnostics-files-that-cannot-sync` | shared | The Diagnostics pane names each of twelve files that the daemon cannot read, more than the ten of the status, with the reason of the daemon. Show in Finder opens the folder of a file. After one file can be read again, Try Again Now syncs it, and it leaves the list. |
+| V114 `diagnostics-ignored-paths` | shared | The Diagnostics pane gives the count of the last full scan and lists each path that an ignore rule keeps out, with its rule, as `vapor ignored` gives them. Edit Rules opens Settings. |
+| V115 `diagnostics-work-that-waits` | shared | Under a pause the Diagnostics pane lists each of twelve files that wait, in rows of the pane that the wheel scrolls with it, so none is out of reach. Each row reads as one, with the name and the work, and says that it is closed. The search keeps one file, whose row is open, and its details give the whole path and the reason of the daemon. |
 
 The app reads the daemon's state when it starts, after each action in
 the app, and on a 30-second timer. A scenario that changes the state

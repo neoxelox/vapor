@@ -2799,6 +2799,15 @@ impl MultiProfileRuntime {
                         cap: lanes.cap as u64,
                     }
                 }),
+                // A profile that does not run has an inert stand-in
+                // whose throttle says nothing.
+                throttle: slot.failed.is_none().then(|| {
+                    let live = DaemonStatusSnapshot::from_app(slot.runtime.app());
+                    vapor_ipc::StateReason {
+                        state: live.throttle_state.wire_name().to_string(),
+                        reason: live.throttle_reason,
+                    }
+                }),
             });
             daemon_reconcile = daemon_reconcile.more_active(reconcile);
             snapshot.queued += queued;
@@ -7099,6 +7108,64 @@ mod tests {
         assert!(
             !local.exists() && !cloud.exists(),
             "a profile that cannot run creates no folder"
+        );
+    }
+
+    #[test]
+    fn each_profile_that_runs_names_its_own_throttle() {
+        use crate::clock::Clock as _;
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let local = temp.path().join("local");
+        let cloud = temp.path().join("cloud");
+        std::fs::create_dir_all(&local).expect("local root");
+        std::fs::create_dir_all(&cloud).expect("cloud root");
+        let config_path = temp.path().join("vapor.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "profiles": [
+                    { "id": "work", "localRoot": local, "cloudRoot": cloud },
+                    { "id": "half", "localRoot": temp.path().join("other") },
+                ]
+            })
+            .to_string(),
+        )
+        .expect("seed config");
+
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        multi.tick_all(clock.now_system());
+        let status = multi.aggregate_status(clock.now_system());
+        let row = |id: &str| {
+            status
+                .profiles
+                .iter()
+                .find(|profile| profile.id == id)
+                .unwrap_or_else(|| panic!("profile {id} is listed"))
+                .clone()
+        };
+
+        let work = row("work").throttle.expect("a profile that runs has one");
+        assert_eq!(work.state, status.throttle_state.wire_name());
+        assert!(!work.reason.is_empty(), "{work:?}");
+        // The reason at the top counts the profiles; the row's own does not.
+        assert!(
+            status
+                .throttle_reason
+                .starts_with("1 of 2 profiles active; "),
+            "{}",
+            status.throttle_reason
+        );
+        assert!(
+            status.throttle_reason.ends_with(&work.reason),
+            "{} / {}",
+            status.throttle_reason,
+            work.reason
+        );
+        assert_eq!(
+            row("half").throttle,
+            None,
+            "a profile that does not run has no throttle of its own"
         );
     }
 

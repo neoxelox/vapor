@@ -230,6 +230,30 @@ pub struct DurableFailedIntentRecord {
     pub last_error: String,
 }
 
+/// A file that cannot sync: a queued row that is blocked, or a row that
+/// failed for good.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CannotSync {
+    pub id: i64,
+    /// The row failed for good; else it is blocked and tried again.
+    pub failed: bool,
+    pub path: PathBuf,
+    pub kind: PendingIntentKind,
+    pub tries: u32,
+    pub reason: String,
+    /// When the next try of a blocked row is due, or when a failed row
+    /// failed.
+    pub at: SystemTime,
+}
+
+/// What [`DurableStateDb::files_that_cannot_sync`] read.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CannotSyncList {
+    pub files: Vec<CannotSync>,
+    pub blocked: usize,
+    pub failed: usize,
+}
+
 /// What [`DurableStateDb::forget_the_local_folder`] removed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ForgottenFolder {
@@ -1269,6 +1293,66 @@ impl DurableStateDb {
             }
         }
         Ok(records)
+    }
+
+    /// The files that cannot sync, with one statement: the blocked rows
+    /// of the queue, oldest first, then the rows that failed for good,
+    /// newest first, at most `limit` of them, and the count of each.
+    pub fn files_that_cannot_sync(&self, limit: usize) -> Result<CannotSyncList, StateDbError> {
+        let blocked = blocked_predicate();
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT failed, id, path_text, kind, tries, last_error, at_ms,
+                    (SELECT COUNT(*) FROM queue_intents WHERE {blocked}),
+                    (SELECT COUNT(*) FROM failed_intents)
+             FROM (
+                 SELECT 0 AS failed, id, path_text, kind,
+                        attempt_count + wait_count AS tries, last_error,
+                        available_at_ms AS at_ms
+                 FROM queue_intents WHERE {blocked}
+                 UNION ALL
+                 SELECT 1, id, path_text, kind, attempt_count, last_error, failed_at_ms
+                 FROM failed_intents
+             )
+             ORDER BY failed, CASE failed WHEN 0 THEN id ELSE -at_ms END, id DESC
+             LIMIT ?"
+        ))?;
+        // One row more than none, so that the counts come also when
+        // there is no room for a row.
+        let wanted = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let raw = statement
+            .query_map(params![wanted], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? != 0,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut list = CannotSyncList::default();
+        if let Some(first) = raw.first() {
+            list.blocked = usize::try_from(first.7).unwrap_or(0);
+            list.failed = usize::try_from(first.8).unwrap_or(0);
+        }
+        for (failed, id, path_text, kind, tries, last_error, at_ms, _, _) in
+            raw.into_iter().take(limit)
+        {
+            list.files.push(CannotSync {
+                id,
+                failed,
+                path: path_from_text(path_text),
+                kind: intent_kind_from_label(&kind)?,
+                tries: u32::try_from(tries).unwrap_or(u32::MAX),
+                reason: sanitize_persisted_error(&last_error.unwrap_or_default()),
+                at: millis_to_system_time(at_ms)?,
+            });
+        }
+        Ok(list)
     }
 
     /// Ends the wait of every upload that waits for room in the cloud:
@@ -7209,6 +7293,80 @@ mod tests {
             blocked[0].last_error.as_deref(),
             Some("cannot stat local file: Permission denied")
         );
+    }
+
+    #[test]
+    fn the_files_that_cannot_sync_are_the_blocked_rows_then_the_failed_ones() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let locked = PathBuf::from("/tmp/vapor-root/locked.txt");
+        database
+            .enqueue_intent(&locked, PendingIntentKind::Upload, timestamp_ms(0))
+            .expect("enqueue");
+        let last_try_ms = fail_repeatedly(
+            &mut database,
+            u64::from(constants::state::BLOCKED_AFTER_ATTEMPTS),
+        );
+        // Two rows that failed for good, one after the other.
+        for (name, at_ms) in [("old.txt", 1_000), ("new.txt", 2_000)] {
+            database
+                .enqueue_intent(
+                    &PathBuf::from("/tmp/vapor-root").join(name),
+                    PendingIntentKind::Download,
+                    timestamp_ms(0),
+                )
+                .expect("enqueue");
+            let leased = database
+                .lease_next_ready(timestamp_ms(at_ms))
+                .expect("lease")
+                .expect("due");
+            database
+                .finalize_leased_failure(
+                    leased.id,
+                    RetryFailureKind::Permanent,
+                    "the cloud refused the name",
+                    timestamp_ms(at_ms),
+                )
+                .expect("finalize");
+        }
+        // Work that only waits is not in the list.
+        database
+            .enqueue_intent(
+                &PathBuf::from("/tmp/vapor-root/fine.txt"),
+                PendingIntentKind::Upload,
+                timestamp_ms(0),
+            )
+            .expect("enqueue");
+
+        let list = database.files_that_cannot_sync(10).expect("list");
+        assert_eq!((list.blocked, list.failed), (1, 2));
+        let names: Vec<(bool, String)> = list
+            .files
+            .iter()
+            .map(|file| (file.failed, file.path.display().to_string()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (false, "/tmp/vapor-root/locked.txt".to_string()),
+                (true, "/tmp/vapor-root/new.txt".to_string()),
+                (true, "/tmp/vapor-root/old.txt".to_string()),
+            ]
+        );
+        let blocked = &list.files[0];
+        assert_eq!(blocked.kind, PendingIntentKind::Upload);
+        assert_eq!(blocked.tries, constants::state::BLOCKED_AFTER_ATTEMPTS);
+        assert!(blocked.at > timestamp_ms(last_try_ms), "the next try");
+        let failed = &list.files[1];
+        assert_eq!(failed.reason, "the cloud refused the name");
+        assert_eq!(failed.at, timestamp_ms(2_000));
+
+        // A cut list keeps both counts, also with no room for a row.
+        let cut = database.files_that_cannot_sync(1).expect("list");
+        assert_eq!((cut.files.len(), cut.blocked, cut.failed), (1, 1, 2));
+        let none = database.files_that_cannot_sync(0).expect("list");
+        assert_eq!((none.files.len(), none.blocked, none.failed), (0, 1, 2));
     }
 
     #[test]

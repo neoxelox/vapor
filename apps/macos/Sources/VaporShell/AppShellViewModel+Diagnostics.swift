@@ -1,0 +1,444 @@
+import Foundation
+import VaporCore
+
+/// One answer of the CLI that a pane holds: the last one that came, of
+/// which profile, and why the read after it did not work.
+struct PaneAnswer<Value: Equatable>: Equatable {
+  var value: Value?
+  /// The profile that the answer is of, for a read of one profile.
+  var profileId: String?
+  var failure: String?
+  var isReading = false
+}
+
+/// What the Diagnostics pane holds. It lives as long as the app, so a
+/// pane that comes back shows what it had, and nothing writes it
+/// anywhere.
+struct DiagnosticsPane: Equatable {
+  var isOnScreen = false
+  /// The last answer of the daemon, which the app reads anyway.
+  var status: DaemonStatusSnapshot?
+  var work = PaneAnswer<WorkList>()
+  var cannotSync = PaneAnswer<CannotSyncList>()
+  var ignored = PaneAnswer<IgnoredList>()
+  /// The count of the status when the list of ignored paths was read.
+  var ignoredCountAtRead: UInt64?
+}
+
+/// The Diagnostics pane: the pace and the limits, the files that cannot
+/// sync, the work that waits, and what does not sync, of the selected
+/// profile.
+///
+/// A read is one `vapor` process, and none runs while the pane is not on
+/// the screen. The work and the files that cannot sync are read when the
+/// pane comes on the screen and with each read of the daemon. The ignored
+/// paths are a walk of the whole local folder, so they are read again
+/// only for another profile, a new count of the daemon, or Refresh, and
+/// one walk at a time.
+extension AppShellViewModel {
+  /// One stage group of the work list.
+  public enum WorkFilter: String, CaseIterable, Sendable {
+    case all
+    case moving
+    case waiting
+    case retrying
+
+    func takes(_ stage: String) -> Bool {
+      switch (self, VaporConstants.Work.Stage(rawValue: stage)) {
+      case (.all, _):
+        true
+      case (.moving, .planning), (.moving, .hashing), (.moving, .uploading),
+        (.moving, .downloading):
+        true
+      case (.waiting, .queued), (.waiting, .waitingToHash), (.waiting, .waitingToUpload),
+        (.waiting, .waitingToDownload):
+        true
+      case (.retrying, .retrying):
+        true
+      default:
+        false
+      }
+    }
+  }
+
+  /// The pace of the selected profile, and the limits of every profile.
+  public struct PaceContent: Equatable {
+    /// `nil` for a profile that does not run.
+    public var throttle: Throttle?
+    /// `nil` until the daemon has measured once.
+    public var resources: ResourceUse?
+    public var queued: UInt64
+    public var failed: UInt64
+    public var openQuestions: UInt64
+    public var filesStillWritten: UInt64
+  }
+
+  public enum CannotSyncContent: Equatable {
+    case reading
+    case unreadable(reason: String)
+    /// Every file can sync.
+    case none
+    /// The files that Vapor tries again, then the ones that it stopped
+    /// trying, with the whole counts.
+    case files(
+      waiting: [CannotSyncFile], stopped: [CannotSyncFile], count: UInt64, isCut: Bool,
+      unread: [String])
+  }
+
+  public enum WorkContent: Equatable {
+    /// The work is a question to the daemon, and the daemon does not
+    /// answer.
+    case noAnswer
+    case reading
+    case unreadable(reason: String)
+    case items([WorkItem], isCut: Bool, droppedEvents: UInt64, suppressedEchoes: UInt64)
+  }
+
+  /// A path that does not sync, under the local folder of the profile.
+  public struct IgnoredRow: Equatable, Identifiable {
+    public var id: String { path }
+    public var path: String
+    /// The path under the local folder.
+    public var shownPath: String
+    public var isFolder: Bool
+    /// `nil` for a folder on another disk.
+    public var rule: String?
+  }
+
+  public enum IgnoredContent: Equatable {
+    case reading
+    case unreadable(reason: String)
+    case paths(
+      [IgnoredRow], isCut: Bool, daemonAnswered: Bool, notListed: UInt64)
+  }
+
+  nonisolated static let diagnosticsQueue = DispatchQueue(
+    label: "sh.arn.vapor.diagnostics", qos: .userInitiated)
+  /// The walks of the ignored paths, one at a time and apart from the
+  /// reads above, because a walk can take long.
+  nonisolated static let ignoredQueue = DispatchQueue(
+    label: "sh.arn.vapor.ignored", qos: .userInitiated)
+
+  // MARK: - What the pane shows
+
+  private var selectedStatusRow: ProfileStatusSnapshot? {
+    selectedProfile.flatMap { profile in
+      diagnostics.status?.profiles.first { $0.id == profile.id }
+    }
+  }
+
+  /// `nil` when the daemon does not answer.
+  public var paceContent: PaceContent? {
+    guard let status = diagnostics.status else {
+      return nil
+    }
+    let row = selectedStatusRow
+    return PaceContent(
+      throttle: row?.throttle, resources: status.resources, queued: row?.queued ?? 0,
+      failed: row?.failed ?? 0, openQuestions: row?.decisions ?? 0,
+      filesStillWritten: row?.filesStillWritten ?? 0)
+  }
+
+  public var cannotSyncContent: CannotSyncContent {
+    let answer = diagnostics.cannotSync
+    guard let list = answer.value, answer.profileId == selectedProfile?.id else {
+      return answer.failure.map { .unreadable(reason: $0) } ?? .reading
+    }
+    if list.files.isEmpty, list.unread.isEmpty, list.blocked + list.failed == 0 {
+      return .none
+    }
+    return .files(
+      waiting: list.files.filter { !$0.hasFailed }, stopped: list.files.filter(\.hasFailed),
+      count: list.blocked + list.failed, isCut: list.isTruncated, unread: list.unread)
+  }
+
+  /// The work of the selected profile. A file that cannot sync is in its
+  /// own list, so it is not here.
+  public var workContent: WorkContent {
+    guard diagnostics.status != nil else {
+      return .noAnswer
+    }
+    let answer = diagnostics.work
+    guard let list = answer.value, let profile = selectedProfile else {
+      return answer.failure.map { .unreadable(reason: $0) } ?? .reading
+    }
+    let cannotSync = Set(
+      diagnostics.cannotSync.profileId == profile.id
+        ? (diagnostics.cannotSync.value?.files ?? []).map(\.id) : [])
+    return .items(
+      list.items.filter { $0.profileId == profile.id && !cannotSync.contains($0.id) },
+      isCut: list.isTruncated, droppedEvents: list.droppedEvents,
+      suppressedEchoes: list.suppressedEchoes)
+  }
+
+  /// The items of a stage group whose path holds `search`.
+  public static func work(
+    _ items: [WorkItem], in filter: WorkFilter, matching search: String
+  ) -> [WorkItem] {
+    let search = search.trimmingCharacters(in: .whitespaces)
+    return items.filter {
+      filter.takes($0.stage) && (search.isEmpty || $0.path.localizedCaseInsensitiveContains(search))
+    }
+  }
+
+  /// How many entries the last whole-scope scan left out; `nil` before
+  /// the first scan.
+  public var ignoredCount: UInt64? {
+    selectedStatusRow?.ignoredPaths
+  }
+
+  public var ignoredContent: IgnoredContent {
+    let answer = diagnostics.ignored
+    guard let list = answer.value, answer.profileId == selectedProfile?.id else {
+      return answer.failure.map { .unreadable(reason: $0) } ?? .reading
+    }
+    let root = selectedProfile?.localRoot
+    return .paths(
+      list.paths.map {
+        IgnoredRow(
+          path: $0.path, shownPath: Self.shown($0.path, under: root), isFolder: $0.isFolder,
+          rule: $0.rule)
+      },
+      isCut: list.isTruncated, daemonAnswered: list.daemonAnswered,
+      notListed: list.otherVolumeFoldersNotListed)
+  }
+
+  /// A path under the local folder without the folder, and any other
+  /// path whole.
+  public nonisolated static func shown(_ path: String, under root: String?) -> String {
+    guard let root, !root.isEmpty else {
+      return path
+    }
+    let folder = root.hasSuffix("/") ? root : root + "/"
+    return path.hasPrefix(folder) ? String(path.dropFirst(folder.count)) : path
+  }
+
+  /// A path of this device, which the Finder can show.
+  public func isOnThisDevice(_ path: String) -> Bool {
+    guard let root = selectedProfile?.localRoot, !root.isEmpty else {
+      return false
+    }
+    return path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+  }
+
+  // MARK: - Reads
+
+  /// A pane whose window is covered or minimized, or that is closed, is
+  /// not on the screen: it keeps its answers, and the walk that runs for
+  /// it ends.
+  public func setDiagnosticsOnScreen(_ isOnScreen: Bool) {
+    guard diagnostics.isOnScreen != isOnScreen else {
+      return
+    }
+    diagnostics.isOnScreen = isOnScreen
+    if isOnScreen {
+      readDiagnostics()
+    } else {
+      endIgnoredWalk()
+    }
+  }
+
+  /// With each read of the daemon, and with the last one of several.
+  func readDiagnostics(after reading: DaemonReading) {
+    diagnostics.status = reading.status
+    if !reading.isFollowedUp {
+      readDiagnostics()
+    }
+  }
+
+  /// Reads what the selected profile needs: at once for the work and
+  /// the files that cannot sync, and for the ignored paths only when the
+  /// answer that the pane holds is not of this profile or of this count.
+  public func readDiagnostics() {
+    guard diagnostics.isOnScreen, selectedProfile != nil else {
+      return
+    }
+    readWork()
+    readCannotSync()
+    readIgnored(again: false)
+  }
+
+  /// The Refresh of the ignored paths.
+  public func readIgnoredAgain() {
+    readIgnored(again: true)
+  }
+
+  /// Try Again Now: each file of the profile that waits for its next try
+  /// is tried at once, and its folders are scanned.
+  public func tryAgainNow() {
+    guard let profile = selectedProfile else {
+      return
+    }
+    syncNow(profile: profile.id)
+  }
+
+  private func readWork() {
+    // With no answer of the daemon the read would fail; the next read of
+    // the daemon that answers starts it.
+    guard diagnostics.status != nil, !diagnostics.work.isReading else {
+      return
+    }
+    diagnostics.work.isReading = true
+    let manager = daemonLifecycleManager
+    Self.diagnosticsQueue.async { [weak self] in
+      let result = Result { try manager.workList() }
+      DispatchQueue.main.async { self?.showWork(result) }
+    }
+  }
+
+  private func showWork(_ result: Result<WorkList, any Error>) {
+    diagnostics.work.isReading = false
+    guard diagnostics.isOnScreen else {
+      return
+    }
+    switch result {
+    case .success(let list):
+      diagnostics.work.value = list
+      diagnostics.work.failure = nil
+    case .failure(let error):
+      let reason = localization.reason(for: error)
+      let metadata = ["error": String(describing: error)]
+      switch Self.logLevel(
+        ofFailedWorkRead: reason, before: diagnostics.work.failure,
+        daemonAnswers: diagnostics.status != nil)
+      {
+      case .info:
+        logger.info("The work list was not read: the daemon does not answer", metadata: metadata)
+      case .warning:
+        logger.warning("The work list could not be read", metadata: metadata)
+      default:
+        break
+      }
+      diagnostics.work.failure = reason
+    }
+  }
+
+  /// The level of the log line for a read of the work that failed, `nil`
+  /// for none. A daemon that went away during the read is in the state
+  /// of sync, and the user has nothing to do here. A read that fails
+  /// while the daemon answers is a fault, logged once for each cause.
+  nonisolated static func logLevel(
+    ofFailedWorkRead reason: String, before: String?, daemonAnswers: Bool
+  ) -> VaporLogLevel? {
+    guard daemonAnswers else {
+      return .info
+    }
+    return reason == before ? nil : .warning
+  }
+
+  private func readCannotSync() {
+    guard let profile = selectedProfile?.id, !diagnostics.cannotSync.isReading else {
+      return
+    }
+    // The status counts the files of a profile that runs, so a count of
+    // none needs no process.
+    if let row = selectedStatusRow, row.blocked + row.failed == 0 {
+      diagnostics.cannotSync = PaneAnswer(value: CannotSyncList(), profileId: profile)
+      return
+    }
+    diagnostics.cannotSync.isReading = true
+    let manager = daemonLifecycleManager
+    Self.diagnosticsQueue.async { [weak self] in
+      let result = Result { try manager.filesThatCannotSync(profile: profile) }
+      DispatchQueue.main.async { self?.showCannotSync(result, of: profile) }
+    }
+  }
+
+  private func showCannotSync(_ result: Result<CannotSyncList, any Error>, of profile: String) {
+    diagnostics.cannotSync.isReading = false
+    guard diagnostics.isOnScreen else {
+      return
+    }
+    switch result {
+    case .success(let list):
+      diagnostics.cannotSync = PaneAnswer(value: list, profileId: profile)
+    case .failure(let error):
+      let reason = localization.reason(for: error)
+      if diagnostics.cannotSync.failure != reason {
+        logger.warning(
+          "The files that cannot sync could not be read",
+          metadata: ["profile_id": profile, "error": String(describing: error)])
+      }
+      diagnostics.cannotSync.failure = reason
+    }
+    // The profile changed while the read ran.
+    if selectedProfile?.id != profile {
+      readCannotSync()
+    }
+  }
+
+  private func readIgnored(again: Bool) {
+    guard diagnostics.isOnScreen, let profile = selectedProfile?.id else {
+      return
+    }
+    let count = ignoredCount
+    let held = diagnostics.ignored
+    // A walk that failed is not tried again at each read of the daemon:
+    // the next one waits for Refresh, another profile, or a new count.
+    // A daemon that does not answer gives no count, which is no new one.
+    let isCurrent =
+      held.profileId == profile && (count == nil || diagnostics.ignoredCountAtRead == count)
+      && (held.value != nil || held.isReading || held.failure != nil)
+    guard again || !isCurrent else {
+      return
+    }
+    // One walk at a time: a new read ends the one before it.
+    endIgnoredWalk()
+    let walk = VaporCLICancellation()
+    ignoredWalk = walk
+    diagnostics.ignored.isReading = true
+    diagnostics.ignored.failure = nil
+    if held.profileId != profile {
+      diagnostics.ignored.value = nil
+    }
+    diagnostics.ignored.profileId = profile
+    diagnostics.ignoredCountAtRead = count
+    let manager = daemonLifecycleManager
+    Self.ignoredQueue.async { [weak self] in
+      guard !walk.isCancelled else {
+        return
+      }
+      let result = Result { try manager.ignoredPaths(profile: profile, cancellation: walk) }
+      DispatchQueue.main.async { self?.showIgnored(result, of: walk) }
+    }
+  }
+
+  private func showIgnored(_ result: Result<IgnoredList, any Error>, of walk: VaporCLICancellation)
+  {
+    // A walk that a later one ended says nothing.
+    guard ignoredWalk === walk, !walk.isCancelled else {
+      return
+    }
+    ignoredWalk = nil
+    diagnostics.ignored.isReading = false
+    switch result {
+    case .success(let list):
+      diagnostics.ignored.value = list
+      diagnostics.ignored.failure = nil
+    case .failure(let error):
+      let reason = localization.reason(for: error)
+      logger.warning(
+        "The ignored paths could not be read",
+        metadata: [
+          "profile_id": diagnostics.ignored.profileId ?? "", "error": String(describing: error),
+        ])
+      diagnostics.ignored.failure = reason
+    }
+  }
+
+  /// Ends the walk that runs. The pane keeps the list that it had, and
+  /// the next read starts another walk.
+  private func endIgnoredWalk() {
+    guard let walk = ignoredWalk else {
+      return
+    }
+    ignoredWalk = nil
+    walk.cancel()
+    diagnostics.ignored.isReading = false
+    // A walk that ended has no count of its own.
+    if diagnostics.ignored.value == nil {
+      diagnostics.ignored.profileId = nil
+    }
+    diagnostics.ignoredCountAtRead = nil
+  }
+}

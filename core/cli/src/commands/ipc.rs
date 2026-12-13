@@ -935,6 +935,26 @@ mod tests {
     }
 
     #[test]
+    fn the_json_shape_of_the_throttle_of_a_profile_is_stable() {
+        let profile = vapor_ipc::ProfileStatus {
+            id: "work".to_string(),
+            throttle: Some(StateReason {
+                state: "light".to_string(),
+                reason: "on battery".to_string(),
+            }),
+            ..vapor_ipc::ProfileStatus::default()
+        };
+        let json = serde_json::to_value(&profile).expect("serialize");
+        assert_eq!(
+            json["throttle"],
+            serde_json::json!({ "state": "light", "reason": "on battery" })
+        );
+        let not_running =
+            serde_json::to_value(vapor_ipc::ProfileStatus::default()).expect("serialize");
+        assert!(not_running.get("throttle").is_none(), "{not_running}");
+    }
+
+    #[test]
     fn the_json_shape_of_what_a_profile_does_not_sync_is_stable() {
         let profile = vapor_ipc::ProfileStatus {
             id: "default".to_string(),

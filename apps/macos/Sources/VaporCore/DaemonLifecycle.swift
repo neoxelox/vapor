@@ -107,6 +107,14 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   public var firstBlockedFile: BlockedFile?
   public var decisions: UInt64
   public var signInRequired: Bool
+  /// The throttle state of the profile and its reason. `nil` for a
+  /// profile that does not run.
+  public var throttle: Throttle?
+  /// How many entries the ignore rules kept out at the last whole-scope
+  /// scan. `nil` before the first one.
+  public var ignoredPaths: UInt64?
+  /// Files that wait for their writer, on this device and in the cloud.
+  public var filesStillWritten: UInt64
 
   public init(
     id: String,
@@ -121,7 +129,10 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     blocked: UInt64 = 0,
     firstBlockedFile: BlockedFile? = nil,
     decisions: UInt64 = 0,
-    signInRequired: Bool = false
+    signInRequired: Bool = false,
+    throttle: Throttle? = nil,
+    ignoredPaths: UInt64? = nil,
+    filesStillWritten: UInt64 = 0
   ) {
     self.id = id
     self.name = name
@@ -136,6 +147,9 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.firstBlockedFile = firstBlockedFile
     self.decisions = decisions
     self.signInRequired = signInRequired
+    self.throttle = throttle
+    self.ignoredPaths = ignoredPaths
+    self.filesStillWritten = filesStillWritten
   }
 
   /// A scan of the sync folders waits or runs. A folder with a change
@@ -178,6 +192,9 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
   /// Files that wait for their writer, on this device and in the cloud
   /// together: each changes with no pause long enough to sync.
   public var filesStillWritten: UInt64
+  /// The limits of every profile and what the daemon uses of them.
+  /// `nil` until the daemon has measured once.
+  public var resources: ResourceUse?
 
   public init(
     runState: String,
@@ -194,7 +211,8 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     signInRequired: [SignInRequest] = [],
     profiles: [ProfileStatusSnapshot] = [],
     otherVolumeFolders: OtherVolumeFolders = .none,
-    filesStillWritten: UInt64 = 0
+    filesStillWritten: UInt64 = 0,
+    resources: ResourceUse? = nil
   ) {
     self.runState = runState
     self.throttleState = throttleState
@@ -211,6 +229,7 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     self.profiles = profiles
     self.otherVolumeFolders = otherVolumeFolders
     self.filesStillWritten = filesStillWritten
+    self.resources = resources
   }
 
   /// The scan is queued but the throttle holds it.
@@ -255,11 +274,12 @@ public protocol LaunchAgentControlling {
   /// also with no daemon (`vapor profiles list --json`). Throws when
   /// the file cannot be read.
   func profiles() throws -> [SyncProfile]
-  /// The user's on-demand sync (`vapor reconcile --json`): a scan of
-  /// both roots that does not wait for an idle moment, plus a short
-  /// boost that releases deferred work. Throws when the daemon is not
-  /// running or refuses.
-  func reconcile() throws
+  /// The user's on-demand sync (`vapor reconcile --json`), of one
+  /// profile or of all of them when `profile` is `nil`: a scan of both
+  /// roots that does not wait for an idle moment, a short boost that
+  /// releases deferred work, and a try at once of each file that waits
+  /// for its next try. Throws when the daemon is not running or refuses.
+  func reconcile(profile: String?) throws
   /// Holds sync (`vapor pause --json`), of one profile or of all of them
   /// when `profile` is `nil`. Throws when the daemon is not running or
   /// refuses.
@@ -272,6 +292,17 @@ public protocol LaunchAgentControlling {
   /// What the running daemon did of late (`vapor timeline --json`).
   /// Throws when the daemon is not running.
   func timeline() throws -> TimelineEventList
+  /// The work that waits or moves, of every profile, each item with why
+  /// it does not move (`vapor diagnostics --json`). Throws when the
+  /// daemon is not running.
+  func workList() throws -> WorkList
+  /// The files of a profile that cannot sync (`vapor blocked --profile
+  /// <id> --json`). Needs no daemon.
+  func filesThatCannotSync(profile: String) throws -> CannotSyncList
+  /// What does not sync in the local folder of a profile, and why
+  /// (`vapor ignored --profile <id> --json`). The CLI walks the whole
+  /// folder, so `cancellation` can end it. Needs no daemon.
+  func ignoredPaths(profile: String, cancellation: VaporCLICancellation) throws -> IgnoredList
   /// Answers a question (`vapor decisions resolve --json`) with the key
   /// of one of its options. Works with the daemon stopped too. Throws
   /// when the CLI refuses the answer, which changes nothing: so it does
@@ -374,7 +405,7 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
 
   public func profiles() throws -> [SyncProfile] { [] }
 
-  public func reconcile() throws {}
+  public func reconcile(profile _: String?) throws {}
 
   public func pause(profile _: String?) throws {}
 
@@ -383,6 +414,16 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   public func openQuestions() throws -> OpenQuestionList { OpenQuestionList() }
 
   public func timeline() throws -> TimelineEventList { TimelineEventList() }
+
+  public func workList() throws -> WorkList { WorkList() }
+
+  public func filesThatCannotSync(profile _: String) throws -> CannotSyncList {
+    CannotSyncList()
+  }
+
+  public func ignoredPaths(
+    profile _: String, cancellation _: VaporCLICancellation
+  ) throws -> IgnoredList { IgnoredList() }
 
   public func answer(_: OpenQuestion, with _: String) throws {}
 
@@ -527,11 +568,11 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   }
 
   /// Asks the running daemon to scan both roots now, whatever the
-  /// throttle says short of suspended.
-  public func reconcile() throws {
+  /// throttle says short of suspended, for one profile or for all.
+  public func reconcile(profile: String?) throws {
     try stateQueue.sync {
-      try launchAgentController.reconcile()
-      logger.info("Requested an on-demand reconcile")
+      try launchAgentController.reconcile(profile: profile)
+      logger.info("Requested an on-demand reconcile", metadata: ["profile": profile ?? "all"])
     }
   }
 
@@ -559,6 +600,24 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// What the daemon did of late. Read-only, as `daemonStatus`.
   public func timeline() throws -> TimelineEventList {
     try launchAgentController.timeline()
+  }
+
+  /// The work that waits or moves. Read-only, as `daemonStatus`.
+  public func workList() throws -> WorkList {
+    try launchAgentController.workList()
+  }
+
+  /// The files of a profile that cannot sync. Read-only, as
+  /// `daemonStatus`.
+  public func filesThatCannotSync(profile: String) throws -> CannotSyncList {
+    try launchAgentController.filesThatCannotSync(profile: profile)
+  }
+
+  /// What does not sync in a local folder. Read-only, as `daemonStatus`.
+  public func ignoredPaths(
+    profile: String, cancellation: VaporCLICancellation
+  ) throws -> IgnoredList {
+    try launchAgentController.ignoredPaths(profile: profile, cancellation: cancellation)
   }
 
   /// Answers a question. Stays off the lifecycle queue: an answer can

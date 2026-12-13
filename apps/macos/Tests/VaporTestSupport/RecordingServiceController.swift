@@ -20,6 +20,9 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var questions: [OpenQuestion] = []
     var skippedProfiles: [String] = []
     var timeline = TimelineEventList()
+    var workList = WorkList()
+    var cannotSync: [String: CannotSyncList] = [:]
+    var ignored: [String: IgnoredList] = [:]
     var trash: [TrashItem] = []
     var unreadTrash: [UnreadTrash] = []
     var trashProblems: [String] = []
@@ -99,6 +102,30 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     get { lock.withLock { answers.timeline } }
     set { lock.withLock { answers.timeline = newValue } }
   }
+
+  /// The work that waits or moves, of every profile.
+  public var workListAnswer: WorkList {
+    get { lock.withLock { answers.workList } }
+    set { lock.withLock { answers.workList = newValue } }
+  }
+
+  /// The files that cannot sync, by profile: none for a profile that
+  /// is not here.
+  public var cannotSync: [String: CannotSyncList] {
+    get { lock.withLock { answers.cannotSync } }
+    set { lock.withLock { answers.cannotSync = newValue } }
+  }
+
+  /// What does not sync, by profile: nothing for a profile that is not
+  /// here.
+  public var ignored: [String: IgnoredList] {
+    get { lock.withLock { answers.ignored } }
+    set { lock.withLock { answers.ignored = newValue } }
+  }
+
+  /// Whether a walk of `vapor ignored` goes on until its cancellation,
+  /// or ends at once.
+  public var walksWait = false
 
   /// What the trash holds. A restore and an empty that work take from it.
   public var trash: [TrashItem] {
@@ -230,8 +257,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     }
   }
 
-  public func reconcile() throws {
-    try record("reconcile")
+  public func reconcile(profile: String?) throws {
+    try record(profile.map { "reconcile(\($0))" } ?? "reconcile")
   }
 
   public func pause(profile: String?) throws {
@@ -250,6 +277,29 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public func timeline() throws -> TimelineEventList {
     try record("timeline")
     return timelineAnswer
+  }
+
+  public func workList() throws -> WorkList {
+    try record("diagnostics")
+    return workListAnswer
+  }
+
+  public func filesThatCannotSync(profile: String) throws -> CannotSyncList {
+    try record("blocked(\(profile))")
+    return cannotSync[profile] ?? CannotSyncList()
+  }
+
+  public func ignoredPaths(
+    profile: String, cancellation: VaporCLICancellation
+  ) throws -> IgnoredList {
+    try record("ignored(\(profile))")
+    if walksWait {
+      let ended = DispatchSemaphore(value: 0)
+      cancellation.onCancel { ended.signal() }
+      ended.wait()
+      throw CancellationError()
+    }
+    return ignored[profile] ?? IgnoredList()
   }
 
   /// An answer that is taken closes its question. One for a question

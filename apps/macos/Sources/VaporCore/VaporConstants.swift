@@ -282,6 +282,54 @@ public enum VaporConstants {
     public static let running = "running"
   }
 
+  /// Mirrors `core/shared/src/constants.rs::idle_boost_state`.
+  public enum IdleBoostState {
+    public static let off = "off"
+    public static let rampingUp = "ramping-up"
+    public static let active = "active"
+    public static let rampingDown = "ramping-down"
+  }
+
+  /// The items of work of `vapor diagnostics`. Mirrors
+  /// `core/shared/src/constants.rs::intent`.
+  public enum Work {
+    public enum Action: String, Sendable {
+      case upload
+      case download
+      case rename
+      case localDelete = "local-delete"
+      case cloudDelete = "cloud-delete"
+      case reconcile
+    }
+
+    public enum Stage: String, Sendable {
+      case queued
+      case retrying
+      case planning
+      case waitingToHash = "waiting-to-hash"
+      case hashing
+      case waitingToUpload = "waiting-to-upload"
+      case uploading
+      case waitingToDownload = "waiting-to-download"
+      case downloading
+    }
+  }
+
+  /// What `vapor blocked` and `vapor ignored` say of a file. Mirrors
+  /// `core/cli/src/commands/blocked.rs` and `ignored.rs`.
+  public enum NotSyncing {
+    /// A file whose tries keep failing, and that Vapor tries again.
+    public static let blocked = "blocked"
+    /// A file that Vapor stopped trying.
+    public static let failed = "failed"
+    /// What an ignore rule keeps out.
+    public static let causeRule = "rule"
+    public static let folderKind = "folder"
+    /// How long the app waits for `vapor ignored`, which walks the whole
+    /// local folder.
+    public static let ignoredTimeoutSeconds = 300
+  }
+
   /// The questions of `vapor decisions list` that the app tells apart:
   /// the two about a sync folder, the one whose files it can reveal, and
   /// those that hold a whole profile.

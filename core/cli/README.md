@@ -10,7 +10,7 @@ Tasks: `docs/tasks/cli.md`.
 ## Commands
 
 `init`, `status`, `pause`, `resume`, `reconcile`,
-`profiles list|add|check|enable|disable|rename|set|remove`, `folders list`, `decisions list|show|resolve`, `ignored`,
+`profiles list|add|check|enable|disable|rename|set|remove`, `folders list`, `decisions list|show|resolve`, `ignored`, `blocked`,
 `trash list|restore|empty`, `config get|set`,
 `providers`, `auth login|logout|status|account`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
 `timeline`, `diagnostics`, `logs`, `doctor`, `report`, `uninstall`, `run`, `version`.
@@ -182,9 +182,21 @@ too:
 
 A command fails when it can give nothing, and it names the problems
 when it can give a part. With a `vapor.json` that cannot be read or
-that is empty, `decisions`, `ignored`, `auth`, `init`, `folders list`,
+that is empty, `decisions`, `ignored`, `blocked`, `auth`, `init`, `folders list`,
 and `profiles check` fail with `configuration-unreadable`, and `trash list` and `profiles list` give
 the reason in `problems`.
+
+`blocked` lists each file that cannot sync, from the state database of
+each enabled profile, or of the one that `--profile` names, disabled or
+not; it needs no daemon. An entry has `id`, `profileId`, `kind`,
+`path`, `action`, `reason`, and `attempts`. The kind `blocked` is a file
+that Vapor tries again, with `nextAttemptMs`; these come first, the
+oldest first. The kind `failed` is a file that Vapor stopped trying,
+with `failedAtMs`; these come after, the newest first. The answer has
+the counts `blocked` and `failed`, whatever the list holds,
+`truncated` at 1 000 entries, and `unread`, with `profileId` and
+`reason`, for a state database that could not be read. A profile with
+no state database yet has no row.
 
 `timeline` merges two lists by time: the events, and the files that
 synced. `--files` gives the entries of the kind `file` only, and

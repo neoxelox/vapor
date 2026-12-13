@@ -17,6 +17,7 @@
 //                         [--stop-at <text> <file>]
 //   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
 //   vapor-vm-driver key escape|return
+//   vapor-vm-driver scroll <app> <selector> [--within <selector>] --lines <n> [--edge]
 //   vapor-vm-driver type <text>
 //   vapor-vm-driver move  <app> <window selector> <x> <y>
 //   vapor-vm-driver notifications
@@ -649,6 +650,63 @@ case "click":
   node["pressMs"] = pressed
   node["clicked"] = [Int(point.x), Int(point.y)]
   node["closedNotifications"] = closed
+  printJSON(node)
+
+case "scroll":
+  // Turns the wheel by <n> lines with the pointer on the control: a
+  // positive count shows what is below, as a user's wheel does. The
+  // pointer is at the middle of the control, or with `--edge` a few
+  // points inside its left edge. The view under the pointer takes the
+  // wheel, as it does for a user.
+  let element = locate(rest)
+  guard let flag = rest.firstIndex(of: "--lines"), flag + 1 < rest.count,
+    let lines = Int32(rest[flag + 1]), lines != 0, abs(lines) <= 100
+  else {
+    fail(.usage, "--lines expects a count of lines from -100 to 100, not 0")
+  }
+  // A list is as tall as its content, so only the part in its window
+  // can take the wheel.
+  guard var rect = frame(element), rect.width > 0, rect.height > 0 else {
+    fail(.actionFailed, "the control has no area on the screen")
+  }
+  if let window = attribute(element, kAXWindowAttribute),
+    CFGetTypeID(window) == AXUIElementGetTypeID()
+  {
+    // The type check above makes the cast safe.
+    if let windowFrame = frame(window as! AXUIElement) {
+      rect = rect.intersection(windowFrame)
+    }
+  }
+  guard !rect.isNull, rect.width > 0, rect.height > 0 else {
+    fail(.actionFailed, "the control is outside its window")
+  }
+  let point = CGPoint(x: rest.contains("--edge") ? rect.minX + 6 : rect.midX, y: rect.midY)
+  guard
+    let move = CGEvent(
+      mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point,
+      mouseButton: .left)
+  else {
+    fail(.actionFailed, "could not make the pointer event")
+  }
+  move.post(tap: .cghidEventTap)
+  usleep(clickHoldMilliseconds * 1000)
+  // One line for each event, as a wheel turns notch by notch.
+  for _ in 0..<abs(lines) {
+    guard
+      let wheel = CGEvent(
+        scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: lines > 0 ? -1 : 1,
+        wheel2: 0, wheel3: 0)
+    else {
+      fail(.actionFailed, "could not make the wheel event")
+    }
+    wheel.location = point
+    wheel.post(tap: .cghidEventTap)
+    usleep(20_000)
+  }
+  // The view needs a moment to move before its controls are read.
+  usleep(300_000)
+  var node = describe(element, depth: 0)
+  node["scrolledAt"] = [Int(point.x), Int(point.y)]
   printJSON(node)
 
 case "type":

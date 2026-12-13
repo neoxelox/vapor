@@ -60,6 +60,7 @@ Available now:
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync now.** Changes wait while paused, and Sync now compares both folders right away.
 - 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
+- 🩺 **Diagnostics.** The Mac app shows the pace of each profile and why, the limits it keeps to, the work that waits and the reason, and what your ignore rules hold back. Each file that cannot sync is listed with the cause, and Try Again Now retries them at once. `vapor blocked` gives the same list in a terminal.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
@@ -69,7 +70,6 @@ Available now:
 
 In flight and coming next:
 
-- 🪟 **Diagnostics window.** Throttle reason and queue in the Mac app.
 - 🚪 **First-run setup.** The Mac app asks for the cloud and the two folders, in place of the terminal command.
 - 🖥️ **Windows and Linux apps.** The same runtime as the Mac app.
 - 🐧 **Linux packages for servers.** A `.deb` and an `.rpm` that install on a server with no desktop, with Docker and systemd recipes.
@@ -110,6 +110,7 @@ In flight and coming next:
 | `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay, and the other profiles go on. No restart. |
 | `vapor folders list` | `--provider <provider>`, `--profile <id>`, `--path <path>`, `--stdin`, `--json` | Lists the folders in one folder of the cloud, to choose a cloud folder from. Works before the profile exists, with the sign-in that waits for it. Changes nothing. |
 | `vapor ignored` | `--profile <id>`, `--json` | Lists what does not sync: each path that the ignore rules keep out, with its rule, and each folder on another disk inside a sync folder. |
+| `vapor blocked` | `--profile <id>`, `--json` | Lists each file that cannot sync, with the reason: the ones that Vapor tries again, with the time of the next try, then the ones that it stopped trying, newest first. Works with the daemon stopped. |
 | `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you, with what each answer loses: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
 | `vapor decisions show <id>` | `--profile <id>`, `--json` | Shows one question with its options, what each option loses, and the evidence. |
 | `vapor decisions resolve <id>` | `--choose <option>`, `--profile <id>`, `--mark <mark>`, `--json` | Answers a question. For a conflict, the option is the file name of the version to keep. `--mark` takes the mark of the question in `vapor decisions list --json`, and answers nothing when the question changed since. |

@@ -455,6 +455,12 @@ pub struct ProfileStatus {
     /// that paces them by the rate-limit answers of its account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub small_lanes: Option<SmallLanes>,
+    /// The throttle state of this profile and its reason. Each profile
+    /// has its own controller, so its state can differ from the one at
+    /// the top. The ceilings are one budget for every profile, in
+    /// `resources` at the top. Absent for a profile that does not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle: Option<StateReason>,
 }
 
 /// The width of each lane of small work of a profile, in places: the

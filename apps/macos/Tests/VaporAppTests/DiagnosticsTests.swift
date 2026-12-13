@@ -1,0 +1,401 @@
+import Foundation
+import Testing
+import VaporTestSupport
+
+@testable import VaporCore
+@testable import VaporShell
+
+// The Diagnostics pane: what it reads and when, which rows it shows for
+// the selected profile, and the texts that it makes of the answers.
+
+private let homeRoot = "/Users/test/Sync"
+
+private func status(
+  homeBlocked: UInt64 = 0, homeFailed: UInt64 = 0, ignoredPaths: UInt64? = 3
+) -> DaemonStatusSnapshot {
+  var home = ProfileStatusSnapshot.sample(
+    id: "home", queued: 2, failed: homeFailed, blocked: homeBlocked)
+  home.throttle = Throttle(state: VaporConstants.ThrottleState.light, reason: "on battery")
+  home.ignoredPaths = ignoredPaths
+  var snapshot = DaemonStatusSnapshot.sample(profiles: [home, .sample(id: "work")])
+  snapshot.resources = ResourceUse(cpuUsedPercent: 2, cpuLimitPercent: 15)
+  return snapshot
+}
+
+private func work(_ id: Int64, of profile: String = "home", stage: String = "queued")
+  -> WorkItem
+{
+  WorkItem(
+    id: id, profileId: profile, path: "\(homeRoot)/\(id).txt", action: "upload", stage: stage)
+}
+
+private func cannotSync(_ id: Int64, failed: Bool = false) -> CannotSyncFile {
+  CannotSyncFile(
+    id: id, profileId: "home", hasFailed: failed, path: "\(homeRoot)/\(id).txt",
+    action: "upload", reason: "permission denied")
+}
+
+/// An app with the profiles `home` and `work`, `home` selected.
+@MainActor
+private struct DiagnosticsApp {
+  let fixture: AppFixture
+  var viewModel: AppShellViewModel { fixture.viewModel }
+  var controller: RecordingServiceController { fixture.controller }
+
+  init(_ snapshot: DaemonStatusSnapshot = status(), onScreen: Bool = true) async throws {
+    fixture = try AppFixture()
+    fixture.controller.profileList = [
+      SyncProfile(id: "home", name: "Home", providerKind: "filesystem", localRoot: homeRoot),
+      SyncProfile(
+        id: "work", name: "Work", providerKind: "filesystem", localRoot: "/Users/test/Work"),
+    ]
+    fixture.controller.statuses = [snapshot]
+    fixture.viewModel.healthMonitor.readNow()
+    await fixture.settle()
+    fixture.controller.operations = []
+    if onScreen {
+      show()
+      await settle()
+    }
+  }
+
+  func show() {
+    viewModel.setDiagnosticsOnScreen(true)
+  }
+
+  /// A read of the daemon, as the app makes one.
+  func readDaemon(_ snapshot: DaemonStatusSnapshot? = nil) async {
+    if let snapshot {
+      controller.statuses = [snapshot]
+    }
+    viewModel.healthMonitor.readNow()
+    await settle()
+  }
+
+  /// Returns when the reads that were started have ended, with their
+  /// answers on the screen.
+  func settle() async {
+    await fixture.settle()
+    for queue in [
+      AppShellViewModel.diagnosticsQueue, AppShellViewModel.ignoredQueue,
+      // A read for a profile that is no longer selected starts another.
+      AppShellViewModel.diagnosticsQueue,
+    ] {
+      await withCheckedContinuation { continuation in
+        queue.async { DispatchQueue.main.async { continuation.resume() } }
+      }
+    }
+  }
+
+  /// The processes of the pane, with no read of the daemon. The walks
+  /// run on a queue of their own, so the order is not the order of the
+  /// starts.
+  var reads: [String] {
+    controller.operations.filter {
+      $0 == "diagnostics" || $0.hasPrefix("blocked(") || $0.hasPrefix("ignored(")
+    }.sorted()
+  }
+
+  var workIds: [Int64]? {
+    if case .items(let items, _, _, _) = viewModel.workContent { items.map(\.id) } else { nil }
+  }
+}
+
+@MainActor
+@Test
+func thePaneStartsNoProcessWhileItIsNotOnTheScreen() async throws {
+  let app = try await DiagnosticsApp(onScreen: false)
+  await app.readDaemon()
+  #expect(app.reads.isEmpty)
+
+  app.show()
+  await app.settle()
+  // No file of `home` cannot sync, so that list needs no process.
+  #expect(app.reads == ["diagnostics", "ignored(home)"])
+  #expect(app.viewModel.cannotSyncContent == .none)
+
+  app.viewModel.setDiagnosticsOnScreen(false)
+  app.controller.operations = []
+  await app.readDaemon()
+  #expect(app.reads.isEmpty)
+}
+
+@MainActor
+@Test
+func aFileThatCannotSyncIsInItsOwnListAndNotInTheWork() async throws {
+  let app = try await DiagnosticsApp(status(homeBlocked: 1, homeFailed: 1), onScreen: false)
+  app.controller.cannotSync["home"] = CannotSyncList(
+    files: [cannotSync(4), cannotSync(2, failed: true)], blocked: 1, failed: 1)
+  app.controller.workListAnswer = WorkList(
+    items: [work(4, stage: "retrying"), work(5), work(6, of: "work")])
+  app.show()
+  await app.settle()
+
+  #expect(app.reads == ["blocked(home)", "diagnostics", "ignored(home)"])
+  #expect(
+    app.viewModel.cannotSyncContent
+      == .files(
+        waiting: [cannotSync(4)], stopped: [cannotSync(2, failed: true)], count: 2,
+        isCut: false, unread: []))
+  #expect(app.workIds == [5])
+
+  // The work of another profile, and no list of files for it to read.
+  app.viewModel.selectProfile("work")
+  app.controller.operations = []
+  app.viewModel.readDiagnostics()
+  await app.settle()
+  #expect(app.reads == ["diagnostics", "ignored(work)"])
+  #expect(app.viewModel.cannotSyncContent == .none)
+  #expect(app.workIds == [6])
+}
+
+@MainActor
+@Test
+func theWorkIsReadAgainWithEachReadOfTheDaemon() async throws {
+  let app = try await DiagnosticsApp()
+  app.controller.operations = []
+  app.controller.workListAnswer = WorkList(items: [work(5)])
+  await app.readDaemon()
+  #expect(app.reads == ["diagnostics"])
+  #expect(app.workIds == [5])
+}
+
+@MainActor
+@Test
+func withNoAnswerOfTheDaemonThePaneAsksItNothingAndLogsNoFault() async throws {
+  let app = try await DiagnosticsApp()
+  app.controller.operations = []
+  // A stopped daemon, which is asked nothing, then one that runs again.
+  app.controller.healths = [.stoppedExpected, .running]
+  await app.readDaemon()
+
+  // The files that cannot sync are in the state database. A daemon that
+  // gives no count of ignored paths gives no new one, so no walk starts.
+  #expect(app.reads == ["blocked(home)"])
+  #expect(app.viewModel.workContent == .noAnswer)
+  // A read that the daemon left during its run says so at INFO.
+  #expect(
+    AppShellViewModel.logLevel(
+      ofFailedWorkRead: "daemon not running", before: nil, daemonAnswers: false) == .info)
+
+  app.controller.operations = []
+  await app.readDaemon()
+  #expect(app.reads == ["diagnostics"])
+  #expect(app.workIds == [])
+}
+
+@MainActor
+@Test
+func aWorkReadThatFailsWhileTheDaemonAnswersShowsInThePaneAndTheLog() async throws {
+  let app = try await DiagnosticsApp(onScreen: false)
+  let reason = "the answer of the daemon could not be read"
+  app.controller.failures["diagnostics"] = VaporCLIServiceError.commandFailed(
+    arguments: [], exitCode: 1, standardError: "vapor: \(reason)\n")
+  app.show()
+  await app.settle()
+
+  #expect(app.viewModel.workContent == .unreadable(reason: reason))
+  // One WARNING for each cause, not one for each read.
+  #expect(
+    AppShellViewModel.logLevel(ofFailedWorkRead: reason, before: nil, daemonAnswers: true)
+      == .warning)
+  #expect(
+    AppShellViewModel.logLevel(ofFailedWorkRead: reason, before: reason, daemonAnswers: true)
+      == nil)
+}
+
+@MainActor
+@Test
+func theIgnoredPathsAreWalkedForANewProfileOrCountOrRefreshOnly() async throws {
+  let app = try await DiagnosticsApp()
+  #expect(app.reads.filter { $0.hasPrefix("ignored") } == ["ignored(home)"])
+
+  // The same count: the list that the pane holds stays.
+  app.controller.operations = []
+  await app.readDaemon()
+  app.viewModel.setDiagnosticsOnScreen(false)
+  app.show()
+  await app.settle()
+  #expect(!app.reads.contains("ignored(home)"))
+
+  // A full scan that counted another number.
+  await app.readDaemon(status(ignoredPaths: 4))
+  #expect(app.reads.filter { $0.hasPrefix("ignored") } == ["ignored(home)"])
+
+  app.controller.operations = []
+  app.viewModel.readIgnoredAgain()
+  await app.settle()
+  #expect(app.reads == ["ignored(home)"])
+}
+
+@MainActor
+@Test
+func aWalkThatFailedWaitsForRefreshAndIsNotRepeatedAtEachRead() async throws {
+  let app = try await DiagnosticsApp(onScreen: false)
+  app.controller.failures["ignored(home)"] = VaporCLIServiceError.commandFailed(
+    arguments: [], exitCode: 1, standardError: "vapor: the local folder is gone\n")
+  app.show()
+  await app.settle()
+  guard case .unreadable = app.viewModel.ignoredContent else {
+    Issue.record("the pane shows \(app.viewModel.ignoredContent)")
+    return
+  }
+
+  app.controller.operations = []
+  await app.readDaemon()
+  #expect(!app.reads.contains("ignored(home)"))
+
+  app.controller.failures = [:]
+  app.viewModel.readIgnoredAgain()
+  await app.settle()
+  #expect(
+    app.viewModel.ignoredContent == .paths([], isCut: false, daemonAnswered: true, notListed: 0))
+}
+
+/// Blocks until `semaphore` is signalled. A test that is async calls it,
+/// because it cannot wait on a semaphore itself.
+private func waitFor(_ semaphore: DispatchSemaphore) {
+  semaphore.wait()
+}
+
+@MainActor
+@Test
+func oneWalkRunsAtATimeAndAHiddenPaneEndsIt() async throws {
+  let app = try await DiagnosticsApp(onScreen: false)
+  app.controller.walksWait = true
+  let started = DispatchSemaphore(value: 0)
+  app.controller.onOperation = {
+    if $0 == "ignored(home)" {
+      started.signal()
+    }
+  }
+  app.show()
+  waitFor(started)
+
+  // Refresh ends the first walk, and the second one starts.
+  app.viewModel.readIgnoredAgain()
+  waitFor(started)
+  #expect(app.viewModel.diagnostics.ignored.isReading)
+
+  // A hidden pane ends the second one, and neither says anything.
+  app.viewModel.setDiagnosticsOnScreen(false)
+  #expect(!app.viewModel.diagnostics.ignored.isReading)
+  await app.settle()
+  #expect(app.viewModel.diagnostics.ignored.value == nil)
+  #expect(app.viewModel.diagnostics.ignored.failure == nil)
+  #expect(app.reads.filter { $0.hasPrefix("ignored") }.count == 2)
+
+  // The pane that comes back walks again, as no walk ended.
+  app.controller.walksWait = false
+  app.controller.ignored["home"] = IgnoredList(
+    paths: [IgnoredPath(path: "\(homeRoot)/a.log", isFolder: false, rule: "*.log")])
+  app.show()
+  await app.settle()
+  #expect(app.reads.filter { $0.hasPrefix("ignored") }.count == 3)
+  #expect(
+    app.viewModel.ignoredContent
+      == .paths(
+        [
+          .init(
+            path: "\(homeRoot)/a.log", shownPath: "a.log", isFolder: false, rule: "*.log")
+        ], isCut: false, daemonAnswered: true, notListed: 0))
+}
+
+@MainActor
+@Test
+func tryAgainNowAsksTheDaemonForTheSelectedProfileOnly() async throws {
+  let app = try await DiagnosticsApp()
+  app.controller.operations = []
+  app.viewModel.tryAgainNow()
+  await app.settle()
+  #expect(app.controller.operations.contains("reconcile(home)"))
+  #expect(!app.controller.operations.contains("reconcile"))
+}
+
+@MainActor
+@Test
+func thePaceIsOfTheSelectedProfileAndTheLimitsOfAll() async throws {
+  let app = try await DiagnosticsApp()
+  let pace = try #require(app.viewModel.paceContent)
+  #expect(pace.throttle == Throttle(state: "light", reason: "on battery"))
+  #expect(pace.resources?.cpuLimitPercent == 15)
+  #expect(pace.queued == 2)
+
+  app.viewModel.selectProfile("work")
+  #expect(app.viewModel.paceContent?.throttle == nil)
+  #expect(app.viewModel.paceContent?.resources?.cpuLimitPercent == 15)
+  #expect(app.viewModel.ignoredCountText == "The count shows after the first full scan.")
+}
+
+@MainActor
+@Test
+func theTextsOfThePaceAndTheLimitsAreThoseOfTheCatalog() async throws {
+  let viewModel = try await DiagnosticsApp(onScreen: false).viewModel
+  #expect(viewModel.paceLabel(nil) == "Not running")
+  #expect(viewModel.paceLabel(Throttle(state: "throttled", reason: "")) == "Throttled")
+  // A state that this build does not know shows as the daemon says it.
+  #expect(viewModel.paceLabel(Throttle(state: "resting", reason: "")) == "resting")
+  #expect(viewModel.percentText(used: 2, limit: 15) == "2% of 15%")
+  #expect(viewModel.speedText(kbps: nil) == "Not measured yet")
+  #expect(viewModel.speedText(kbps: 640) == "640 kbit/s")
+  #expect(viewModel.speedText(kbps: 20_000) == "20 Mbit/s")
+  #expect(
+    viewModel.networkText(ResourceUse(bandwidthLimitPercent: 25, usedKbps: 640))
+      == "640 kbit/s now, limit 25% of the link")
+  #expect(viewModel.idleBoostLabel(VaporConstants.IdleBoostState.active) == "On")
+  #expect(viewModel.itemsText(1) == "1 item")
+  #expect(viewModel.itemsText(3) == "3 items")
+  #expect(viewModel.stageLabel("waiting-to-upload") == "Waiting to upload")
+  #expect(viewModel.actionLabel("local-delete") == "Delete on this Mac")
+}
+
+@MainActor
+@Test
+func eachFileSaysWhatWasTriedAndWhatComesNext() async throws {
+  let viewModel = try await DiagnosticsApp(onScreen: false).viewModel
+  let now = Date(timeIntervalSince1970: 1_700_000_000)
+  var file = cannotSync(4)
+  file.attempts = 7
+  file.nextAttemptMs = 1_700_000_240_000
+  #expect(
+    viewModel.triesText(of: file, now: now) == "Upload. Tried 7 times. Next try in 4 minutes.")
+
+  file.attempts = 1
+  file.nextAttemptMs = 1_699_999_000_000
+  #expect(viewModel.triesText(of: file, now: now) == "Upload. Tried once. Next try is due.")
+
+  var stopped = cannotSync(2, failed: true)
+  stopped.action = "download"
+  stopped.attempts = 5
+  stopped.failedAtMs = 1_699_990_000_000
+  let text = viewModel.triesText(of: stopped, now: now)
+  #expect(text.hasPrefix("Download. Tried 5 times. Failed on "))
+  #expect(!text.contains("Next try"))
+}
+
+@MainActor
+@Test
+func theWorkFilterKeepsAStageGroupAndTheSearchKeepsAPath() {
+  let items = [
+    work(1, stage: "uploading"), work(2, stage: "queued"), work(3, stage: "waiting-to-hash"),
+    work(4, stage: "retrying"),
+  ]
+  let ids = { (filter: AppShellViewModel.WorkFilter, search: String) in
+    AppShellViewModel.work(items, in: filter, matching: search).map(\.id)
+  }
+  #expect(ids(.all, "") == [1, 2, 3, 4])
+  #expect(ids(.moving, "") == [1])
+  #expect(ids(.waiting, "") == [2, 3])
+  #expect(ids(.retrying, "") == [4])
+  #expect(ids(.all, " SYNC/3.TXT ") == [3])
+  #expect(ids(.moving, "3.txt").isEmpty)
+}
+
+@MainActor
+@Test
+func aPathShowsUnderItsLocalFolder() {
+  #expect(AppShellViewModel.shown("\(homeRoot)/a/b.txt", under: homeRoot) == "a/b.txt")
+  #expect(AppShellViewModel.shown("\(homeRoot)/a/b.txt", under: homeRoot + "/") == "a/b.txt")
+  #expect(AppShellViewModel.shown("\(homeRoot)er/b.txt", under: homeRoot) == "\(homeRoot)er/b.txt")
+  #expect(AppShellViewModel.shown("/elsewhere/b.txt", under: nil) == "/elsewhere/b.txt")
+}

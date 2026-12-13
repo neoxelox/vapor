@@ -106,8 +106,9 @@
 One profile of the install is selected,
 `AppShellViewModel.selectedProfile`, and a pane about a single profile
 shows that one. The user selects it in the switcher at the top of the
-sidebar. The Overview shows every profile, whatever is selected, and
-Diagnostics is about the whole install.
+sidebar. The Overview shows every profile, whatever is selected.
+Diagnostics shows the selected profile, with the limits, which are one
+budget for every profile, and the lifecycle of this Mac.
 
 A window that opens picks the profile in this order
 (`ProfileSelection`):
@@ -264,6 +265,24 @@ asks only about a place that the list gives no `refusal`: the CLI
 decides what the sync mode of the profile allows, and the app has no
 rule of its own. While the pane is not on the screen it starts nothing
 else.
+
+The Diagnostics pane takes the pace and the limits from the read above,
+and starts three reads of its own. `vapor diagnostics --json`, for the
+work in progress, runs when the pane comes on the screen and with a read
+above that no further one follows. It asks the daemon, so it runs only
+while the last read above had an answer of the daemon; with none the
+pane says that the work shows while sync runs. `vapor blocked --profile
+<id> --json`, for the files that cannot sync, runs at the same times,
+but only while the status counts such a file for the profile or the
+daemon does not answer: the list is in the state database. `vapor
+ignored --profile <id> --json` walks the whole local folder, so it runs
+when the pane comes on the screen, when another profile is selected,
+when the count of the last full scan changes, and at Refresh, and never
+with a read above. A daemon that does not answer gives no count, which
+is no new one. One walk runs at a time: a new one ends the one before it,
+and a pane that leaves the screen ends it. A pane that comes back keeps
+the list that it had, unless the count changed. While the pane is not
+on the screen it starts nothing.
 
 An action that the CLI refuses shows the CLI's own message at the
 place of the action: under its button or toggle, or as the second line

@@ -2,17 +2,19 @@ import VaporCore
 
 /// What the user asks of the running daemon.
 extension AppShellViewModel {
-  /// The user's on-demand sync: the daemon scans both roots without
-  /// waiting for an idle moment and releases deferred work. The daemon
-  /// takes the request a moment after it accepted it, so a read in the
-  /// first second can still show the state before the scan.
-  public func syncNow() {
-    logger.info("Requesting an on-demand sync")
+  /// The user's on-demand sync, of one profile or of all of them when
+  /// `profile` is `nil`: the daemon scans both roots without waiting for
+  /// an idle moment, releases deferred work, and tries each file that
+  /// waits for its next try at once. The daemon takes the request a
+  /// moment after it accepted it, so a read in the first second can still
+  /// show the state before the scan.
+  public func syncNow(profile: String? = nil) {
+    logger.info("Requesting an on-demand sync", metadata: ["profile": profile ?? "all"])
     let scanEnded: DaemonHealthMonitor.Settled = { reading, waited in
       waited >= VaporConstants.Daemon.followUpFirstDelaySeconds
         && reading.isSettled && reading.status?.scanIsRunning != true
     }
-    perform(.syncNow, until: scanEnded) { try $0.reconcile() }
+    perform(.syncNow, profile: profile, until: scanEnded) { try $0.reconcile(profile: profile) }
   }
 
   /// Holds sync until the user resumes it, of one profile or of all of
