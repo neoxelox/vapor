@@ -8,6 +8,7 @@ pub mod basics;
 pub mod cli;
 pub mod disks;
 pub mod drive;
+pub mod folders;
 pub mod modes;
 pub mod resilience;
 pub mod service;
@@ -24,6 +25,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(resilience::scenarios());
     list.extend(modes::scenarios());
     list.extend(drive::scenarios());
+    list.extend(folders::scenarios());
     list.extend(disks::scenarios());
     list.extend(service::scenarios());
     list.extend(uninstall::scenarios());

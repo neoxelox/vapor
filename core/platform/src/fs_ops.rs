@@ -379,6 +379,33 @@ fn folder_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_may_be_made_only_in_a_folder_that_lets_this_process_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mode = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(dir.path(), permissions).expect("mode");
+        };
+        // A folder can take an entry and show none.
+        for writable in [0o700, 0o300] {
+            mode(writable);
+            let answer = may_make_an_entry_in(dir.path());
+            assert!(answer.is_ok(), "{writable:o}: {answer:?}");
+        }
+        mode(0o500);
+        let refused = may_make_an_entry_in(dir.path());
+        mode(0o700);
+        assert_eq!(
+            refused.expect_err("read only").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let gone = may_make_an_entry_in(&dir.path().join("gone"));
+        assert_eq!(gone.expect_err("gone").kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0);
+    }
+
     #[test]
     fn a_folder_is_renamed_with_what_it_holds_and_never_onto_a_taken_name() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1357,6 +1384,39 @@ fn has_no_lock_manager(error: &io::Error) -> bool {
 #[cfg(not(unix))]
 fn has_no_lock_manager(_: &io::Error) -> bool {
     false
+}
+
+/// Whether this process may make an entry in `folder`, with nothing
+/// made. `Err` is what the making would get. It is the answer for this
+/// process at this moment: another program can get another one.
+pub fn may_make_an_entry_in(folder: &Path) -> io::Result<()> {
+    may_make_an_entry_impl(folder)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn may_make_an_entry_impl(folder: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes())?;
+    // SAFETY: `path` is a live C string, and `access` only reads it.
+    if unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The privacy rules of macOS are no permission of the folder: they
+    // refuse an open of it with an error of their own.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = std::fs::read_dir(folder)
+        && error.raw_os_error() == Some(libc::EPERM)
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Windows answers this only when the entry is made.
+#[cfg(not(unix))]
+fn may_make_an_entry_impl(folder: &Path) -> io::Result<()> {
+    std::fs::metadata(folder).map(|_| ())
 }
 
 /// The volume `path` lives on, as an identity two paths can be compared

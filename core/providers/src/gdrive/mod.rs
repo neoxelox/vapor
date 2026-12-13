@@ -31,6 +31,7 @@
 
 mod account;
 mod deletions;
+mod folders;
 pub mod oauth;
 mod twins;
 
@@ -734,6 +735,8 @@ struct GdAbout {
 struct GdAboutUser {
     #[serde(default, rename = "permissionId")]
     permission_id: Option<String>,
+    #[serde(default, rename = "emailAddress")]
+    email_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2049,10 +2052,9 @@ impl GoogleDriveProvider {
         }
     }
 
-    /// A provider for one look into an account with a sign-in that
-    /// the caller holds in memory: the command that has just signed in
-    /// uses it before the daemon runs. The tokens never leave this
-    /// process, and a refresh is not written to the store of the user.
+    /// A provider for one look into an account, with a sign-in that the
+    /// caller read. The tokens never leave this process, and a refresh
+    /// is not written to the store of the user.
     pub fn with_sign_in(profile_id: &str, tokens_json: &str) -> Result<Self, ProviderError> {
         let client = oauth::client_credentials().ok_or_else(|| {
             ProviderError::authentication(format!(

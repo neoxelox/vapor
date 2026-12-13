@@ -22,15 +22,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use vapor_daemon::cloud_look::Spelling;
 use vapor_daemon::profile_removal::{self, OpenSecrets, RemovalOrder, WaitsFor};
 use vapor_daemon::profiles::{
     ProfileSet, ResolvedProfile, is_valid_profile_id, profile_id_problem, resolve_entry,
 };
 use vapor_daemon::resource_budget::LimitsInEffect;
 use vapor_daemon::singleton::{SingletonLock, SingletonLockError};
-use vapor_shared::config::{IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig};
+use vapor_shared::config::{
+    IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig, VaporConfigLoadResult,
+};
 use vapor_shared::{SyncMode, constants};
 
+use super::browse;
+use super::check::{self, CheckRequest};
+use super::cloud::Ask;
 use super::mirror::Mirror;
 use super::refusal::Refusal;
 use super::trash::{Location, TrashFolder, TrashOfProfile, UnreadPlaceJson};
@@ -42,6 +48,8 @@ pub enum ProfilesError {
     UnreadableConfig(String),
     /// What the request asks for cannot be a profile; the text says why.
     Invalid(String),
+    /// A folder of the request cannot be a folder of the profile.
+    Folder(FolderProblem),
     UnknownProfile {
         requested: String,
         known: Vec<String>,
@@ -52,23 +60,6 @@ pub enum ProfilesError {
     RemovalNotWritten(String),
     /// The user answered no to a confirmation.
     Declined,
-}
-
-impl ProfilesError {
-    /// The refusal as `--json` prints it, for an error that has a code.
-    pub fn refusal(&self) -> Option<Refusal> {
-        let code = match self {
-            Self::UnreadableConfig(_) => constants::config::REFUSAL_UNREADABLE,
-            Self::UnknownProfile { .. } => constants::profile::REFUSED_UNKNOWN,
-            Self::RemovalOpen(_) => constants::profile::REFUSED_REMOVAL_OPEN,
-            Self::RemovalNotWritten(_) => constants::profile::REFUSED_NOT_WRITTEN,
-            Self::Io(_) | Self::Invalid(_) | Self::Declined => return None,
-        };
-        Some(Refusal {
-            code,
-            message: self.to_string(),
-        })
-    }
 }
 
 impl From<io::Error> for ProfilesError {
@@ -86,6 +77,7 @@ impl std::fmt::Display for ProfilesError {
                 "vapor.json cannot be edited: {reason}. Fix the file, then run the command again"
             ),
             Self::Invalid(reason) => write!(f, "{reason}"),
+            Self::Folder(problem) => write!(f, "{}", problem.message),
             Self::UnknownProfile { requested, known } if known.is_empty() => {
                 write!(f, "no profile '{requested}': there is no profile yet")
             }
@@ -101,6 +93,26 @@ impl std::fmt::Display for ProfilesError {
                 write!(f, "{reason}. Nothing was removed; run the command again")
             }
             Self::Declined => write!(f, "nothing was changed"),
+        }
+    }
+}
+
+impl From<ProfilesError> for Refusal {
+    fn from(error: ProfilesError) -> Self {
+        let code = match &error {
+            ProfilesError::Folder(problem) => problem.code,
+            ProfilesError::UnreadableConfig(_) => constants::config::REFUSAL_UNREADABLE,
+            ProfilesError::UnknownProfile { .. } => constants::profile::REFUSED_UNKNOWN,
+            ProfilesError::RemovalOpen(_) => constants::profile::REFUSED_REMOVAL_OPEN,
+            ProfilesError::RemovalNotWritten(_) => constants::profile::REFUSED_NOT_WRITTEN,
+            ProfilesError::Io(_) => constants::profile::REFUSED_FAILED,
+            ProfilesError::Invalid(_) | ProfilesError::Declined => {
+                constants::auth::REFUSAL_INVALID_REQUEST
+            }
+        };
+        Self {
+            code,
+            message: error.to_string(),
         }
     }
 }
@@ -459,6 +471,8 @@ impl AddOutcome {
 /// Asks the questions of the interactive setup. The real one talks to
 /// the terminal; tests script the answers.
 pub trait Prompter {
+    /// Shows what the next question needs, such as a list.
+    fn show(&mut self, text: &str);
     /// Asks for a value; an empty answer takes `default`.
     fn ask(&mut self, question: &str, default: &str) -> io::Result<String>;
     /// Asks a yes/no question; an empty answer is no.
@@ -487,6 +501,10 @@ impl TerminalPrompter {
 }
 
 impl Prompter for TerminalPrompter {
+    fn show(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
+
     fn ask(&mut self, question: &str, default: &str) -> io::Result<String> {
         let answer = Self::read_line(&format!("{question} [{default}]: "))?;
         Ok(if answer.is_empty() {
@@ -500,16 +518,6 @@ impl Prompter for TerminalPrompter {
         let answer = Self::read_line(&format!("{question} [y/N]: "))?;
         Ok(matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
     }
-}
-
-/// The ids of the profiles that `vapor.json` names now.
-pub fn profile_ids(config_path: &Path) -> Vec<String> {
-    let load = vapor_shared::config::load_from(config_path);
-    vapor_daemon::profiles::resolve_profile_set(&load)
-        .profiles
-        .into_iter()
-        .map(|profile| profile.id)
-        .collect()
 }
 
 /// An id to offer for a profile of the folder `local`: the folder's
@@ -549,20 +557,6 @@ pub fn ask_provider(prompter: &mut dyn Prompter) -> io::Result<String> {
     )
 }
 
-pub fn ask_local(prompter: &mut dyn Prompter) -> io::Result<String> {
-    prompter.ask(
-        "Folder on this device",
-        constants::filtering::DEFAULT_LOCAL_ROOT,
-    )
-}
-
-pub fn ask_cloud(prompter: &mut dyn Prompter, provider: &str) -> io::Result<String> {
-    prompter.ask(
-        "Folder in the cloud",
-        constants::filtering::default_cloud_root(provider),
-    )
-}
-
 pub fn ask_mode(prompter: &mut dyn Prompter) -> io::Result<String> {
     prompter.ask(
         &format!("Sync mode ({})", constants::sync_mode::ALL.join(", ")),
@@ -585,46 +579,142 @@ pub fn ask_yes_no(prompter: &mut dyn Prompter, question: &str, default: bool) ->
 }
 
 /// Fills what the request leaves open by asking, with the default that
-/// a plain `add` would take as the suggestion. `taken` holds the ids of
-/// the profiles that exist: next to one of them the new profile needs
-/// an id of its own, so that is asked too.
+/// a plain `add` would take as the suggestion. `config` holds the
+/// profiles that exist: next to one of them the new profile needs an id
+/// of its own, so that is asked too, before the cloud folder: the
+/// sign-in goes by the id. `spelling` says how the letters of a cloud
+/// folder in the request came.
 pub fn ask_for_missing(
     request: AddRequest,
-    taken: &[String],
+    spelling: Spelling,
+    config: &VaporConfig,
     prompter: &mut dyn Prompter,
+    ask: &mut Ask<'_>,
 ) -> Result<AddRequest, ProfilesError> {
     let provider = match request.provider {
         Some(provider) => provider,
         None => ask_provider(prompter)?,
     };
-    let local = match request.local {
-        Some(local) => local,
-        None => ask_local(prompter)?,
+    let provider = known_provider(&provider)?;
+    let mut profile = CheckRequest {
+        id: request.id,
+        provider: Some(provider.clone()),
+        local: request.local,
+        // A local folder is chosen next to the cloud folder that was
+        // given.
+        cloud: request.cloud.clone(),
+        mode: request.mode.clone(),
+        spelling,
     };
+    let local = match profile.local.take() {
+        Some(local) => local,
+        None => browse::local_folder(prompter, config, &profile, ask)?.path,
+    };
+    profile.local = Some(local.clone());
+    let taken: Vec<String> = vapor_daemon::profiles::resolve_profiles(config)
+        .into_iter()
+        .map(|profile| profile.id)
+        .collect();
+    if profile.id.is_none() && !taken.is_empty() {
+        // Asked until it is one that the profile can have: the sign-in
+        // of the cloud folder step goes by it.
+        let suggestion = suggested_id(&local, &taken);
+        loop {
+            let id = prompter.ask(
+                "Id of the new profile (lowercase letters, digits, `-`, `_`)",
+                &suggestion,
+            )?;
+            let id = id.trim().to_string();
+            match profile_id_problem(&id) {
+                Some(problem) => prompter.show(&problem),
+                None if taken.contains(&id) => {
+                    prompter.show(&format!("a profile with the id '{id}' exists already"));
+                }
+                None => {
+                    profile.id = Some(id);
+                    break;
+                }
+            }
+        }
+    }
     let cloud = match request.cloud {
         Some(cloud) => cloud,
-        None => ask_cloud(prompter, &provider)?,
+        None => browse::cloud_folder(prompter, config, &profile, ask)?.path,
     };
     let mode = match request.mode {
         Some(mode) => mode,
         None => ask_mode(prompter)?,
     };
-    let id = match request.id {
-        Some(id) => Some(id),
-        None if taken.is_empty() => None,
-        None => Some(prompter.ask(
-            "Id of the new profile (lowercase letters, digits, `-`, `_`)",
-            &suggested_id(&local, taken),
-        )?),
-    };
     Ok(AddRequest {
-        id,
+        id: profile.id,
+        name: request.name,
         provider: Some(provider),
         local: Some(local),
         cloud: Some(cloud),
         mode: Some(mode),
-        ..request
     })
+}
+
+/// A request of `vapor profiles add` that is ready to be written.
+#[derive(Debug)]
+pub struct CheckedAdd {
+    pub request: AddRequest,
+    /// Why the cloud folder was not looked up, when it was not.
+    pub note: Option<String>,
+}
+
+/// Makes a request of `vapor profiles add` whole and gives it the checks
+/// of `vapor profiles check`, before anything is written. A person at a
+/// terminal (`prompter`) is asked for what the request leaves open.
+/// `spelling` says how the letters of a cloud folder in the request
+/// came.
+pub fn check_add(
+    config_path: &Path,
+    mut request: AddRequest,
+    spelling: Spelling,
+    prompter: Option<&mut (dyn Prompter + '_)>,
+    ask: &mut Ask<'_>,
+) -> Result<CheckedAdd, ProfilesError> {
+    // A file that cannot take one more profile is refused before a
+    // folder is asked for or looked up.
+    let config = editable_config(config_path)?;
+    // The browser checked the cloud folder that it gave.
+    let browsed = prompter.is_some() && request.cloud.is_none();
+    if let Some(prompter) = prompter {
+        request = ask_for_missing(request, spelling, &config, prompter, ask)?;
+    }
+    let report = check::check(
+        &config,
+        &CheckRequest {
+            id: request.id.clone(),
+            provider: request.provider.clone(),
+            local: request.local.clone(),
+            cloud: request.cloud.clone().filter(|_| !browsed),
+            mode: request.mode.clone(),
+            spelling,
+        },
+        ask,
+    )?;
+    // A folder that this process may not read does not stop the
+    // profile: the system can judge the daemon in another way.
+    if let Some(problem) = report
+        .problems
+        .into_iter()
+        .find(|problem| problem.code != constants::folders::REFUSAL_REFUSED)
+    {
+        return Err(ProfilesError::Folder(problem));
+    }
+    let mut note = None;
+    if let (Some(folder), Some(given)) = (report.cloud, request.cloud.as_mut()) {
+        if let Some(refusal) = &folder.unchecked {
+            note = Some(format!(
+                "{given} was not looked up, so it stays as it was given: {}",
+                refusal.message
+            ));
+        }
+        *given = folder.to_write(given);
+    }
+    Ok(CheckedAdd { request, note })
 }
 
 /// A profile ready to be written: every field decided and checked.
@@ -664,6 +754,128 @@ fn read_document(config_path: &Path) -> Result<Map<String, Value>, ProfilesError
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
         Err(error) => Err(ProfilesError::Io(error)),
+    }
+}
+
+/// Why a folder cannot be a folder of the profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FolderProblem {
+    /// One of `constants::folders`.
+    pub code: &'static str,
+    /// Which of the two folders to choose again.
+    pub folder: &'static str,
+    pub message: String,
+}
+
+/// The folders of a profile as the daemon resolves them, with each
+/// reason for which it would not run the profile.
+pub struct CheckedFolders {
+    pub local: Option<PathBuf>,
+    pub cloud: String,
+    pub problems: Vec<FolderProblem>,
+}
+
+/// Runs the checks, the resolution, and the overlap rules of the daemon
+/// on the folders of a profile next to `neighbours`. A folder that is
+/// not chosen yet breaks no rule.
+pub fn check_folders(
+    neighbours: &[ResolvedProfile],
+    provider: &str,
+    local: Option<&str>,
+    cloud: Option<&str>,
+    mode: SyncMode,
+) -> CheckedFolders {
+    use constants::folders as names;
+    use vapor_daemon::profiles::NeighbourProblem;
+    use vapor_daemon::sync_directories as rules;
+    let mut problems = Vec::new();
+    let mut refuse = |code, folder, message| {
+        problems.push(FolderProblem {
+            code,
+            folder,
+            message,
+        });
+    };
+    let candidate = |local: Option<&str>, cloud: Option<&str>| {
+        let config = VaporConfig {
+            // With no cloud folder there is no path of a provider.
+            provider: cloud.map(|_| provider.to_string()).unwrap_or_default(),
+            local_root: local.map(str::to_string),
+            cloud_root: cloud.map(str::to_string),
+            sync_mode: mode.as_config_value().to_string(),
+            ..VaporConfig::default()
+        };
+        let scope = rules::resolve_with_config(&config);
+        (config, scope)
+    };
+    let of_vapor = vapor_shared::runtime_paths::vapor_directory();
+    for (folder, (config, scope)) in [
+        (names::LOCAL, candidate(local, None)),
+        (names::CLOUD, candidate(None, cloud)),
+    ] {
+        if let Some(reason) = rules::unusable_root(&config) {
+            refuse(names::PROBLEM_UNUSABLE, folder, reason);
+        } else if let Some(reason) = rules::runtime_files_overlap(&config, &scope, &of_vapor) {
+            refuse(names::PROBLEM_OVERLAP, folder, reason);
+        }
+    }
+    // A profile syncs a folder inside an account, never the account.
+    if let Some(cloud) = cloud
+        && provider != constants::provider::FILESYSTEM
+        && cloud.trim().split('/').all(str::is_empty)
+    {
+        refuse(
+            names::PROBLEM_UNUSABLE,
+            names::CLOUD,
+            format!(
+                "the cloud folder has to be a folder inside {}, such as /Vapor",
+                constants::provider::display_name(provider)
+            ),
+        );
+    }
+    let (_, scope) = candidate(local, cloud);
+    if let (Some(raw), None) = (local, &scope.local_root) {
+        refuse(
+            names::PROBLEM_UNUSABLE,
+            names::LOCAL,
+            format!("the local folder {raw} is not usable: it has to be a folder path"),
+        );
+    }
+    if let Some(local_root) = &scope.local_root {
+        // With no cloud folder there is none to compare.
+        let on_this_device = cloud.is_some() && provider == constants::provider::FILESYSTEM;
+        if on_this_device
+            && let Some(reason) = rules::filesystem_roots_overlap(local_root, &scope.cloud_root)
+        {
+            // Another folder on either side ends it, so each one has it.
+            let reason = format!("invalid sync directories: {reason}");
+            refuse(names::PROBLEM_OVERLAP, names::LOCAL, reason.clone());
+            refuse(names::PROBLEM_OVERLAP, names::CLOUD, reason);
+        }
+        let neighbours = vapor_daemon::profiles::neighbour_problem(
+            neighbours,
+            if on_this_device { provider } else { "" },
+            local_root,
+            &scope.cloud_root,
+            mode,
+        );
+        match neighbours {
+            Some(NeighbourProblem::LocalFoldersOverlap(text)) => {
+                refuse(names::PROBLEM_OVERLAP, names::LOCAL, text);
+            }
+            Some(NeighbourProblem::SharedWithPullOnly(text)) => {
+                refuse(names::PROBLEM_SHARED, names::LOCAL, text);
+            }
+            Some(NeighbourProblem::CloudFoldersOverlap(text)) => {
+                refuse(names::PROBLEM_SHARED, names::CLOUD, text);
+            }
+            None => {}
+        }
+    }
+    CheckedFolders {
+        local: scope.local_root,
+        cloud: scope.cloud_root,
+        problems,
     }
 }
 
@@ -722,47 +934,15 @@ fn plan(
     // directory. The daemon has no such directory, so the full path is
     // what gets written.
     let local = full_path(&local);
-    let cloud = if provider == constants::provider::FILESYSTEM {
-        full_path(&cloud)
-    } else {
-        cloud
-    };
+    let cloud = full_cloud_path(&provider, &cloud);
 
-    // The same checks, the same resolution, and the same overlap rule
-    // the daemon runs.
-    let candidate = VaporConfig {
-        provider: provider.clone(),
-        local_root: Some(local.clone()),
-        cloud_root: Some(cloud.clone()),
-        sync_mode: mode_text,
-        ..VaporConfig::default()
+    let folders = check_folders(existing, &provider, Some(&local), Some(&cloud), mode);
+    if let Some(problem) = folders.problems.into_iter().next() {
+        return Err(ProfilesError::Folder(problem));
+    }
+    let Some(local_resolved) = folders.local else {
+        return invalid(format!("the local folder {local} has no full path"));
     };
-    let scope = vapor_daemon::sync_directories::resolve_with_config(&candidate);
-    if let Some(problem) = vapor_daemon::profiles::scope_problem(&candidate, &scope) {
-        return invalid(problem);
-    }
-    let Some(local_resolved) = scope.local_root else {
-        return invalid(format!(
-            "the local folder {local} is not usable: it has to be a folder path"
-        ));
-    };
-    if provider == constants::provider::FILESYSTEM
-        && let Some(reason) = vapor_daemon::sync_directories::filesystem_roots_overlap(
-            &local_resolved,
-            &scope.cloud_root,
-        )
-    {
-        return invalid(format!("invalid sync directories: {reason}"));
-    }
-    if let Some(problem) = vapor_daemon::profiles::neighbour_problem(
-        existing,
-        &provider,
-        &local_resolved,
-        &scope.cloud_root,
-        scope.sync_mode,
-    ) {
-        return invalid(problem);
-    }
     Ok(PlannedProfile {
         id,
         name,
@@ -771,7 +951,7 @@ fn plan(
         cloud,
         mode,
         local_resolved,
-        cloud_resolved: scope.cloud_root,
+        cloud_resolved: folders.cloud,
     })
 }
 
@@ -818,9 +998,9 @@ pub fn preview(
     storage: &ProfileStorage,
     request: &AddRequest,
 ) -> Result<Preview, ProfilesError> {
-    use vapor_shared::runtime_paths::with_config_lock;
-    let planned =
-        with_config_lock(config_path, || plan_on_disk(config_path, storage, request))?.planned;
+    // Read with no lock: the lock is a file, and before a person says
+    // yes nothing is made. `add` plans again under the lock.
+    let planned = plan_on_disk(config_path, storage, request)?.planned;
     Ok(Preview {
         id: planned.id,
         provider: planned.provider,
@@ -838,13 +1018,11 @@ struct PlanOnDisk {
     config: VaporConfig,
 }
 
-/// Plans the request against the file on disk. The caller holds the
-/// configuration lock.
-fn plan_on_disk(
+/// `vapor.json` as `add` edits it, or why it cannot take one more
+/// profile. An empty file or no file takes one.
+fn read_editable(
     config_path: &Path,
-    storage: &ProfileStorage,
-    request: &AddRequest,
-) -> Result<PlanOnDisk, ProfilesError> {
+) -> Result<(Map<String, Value>, VaporConfigLoadResult), ProfilesError> {
     let document = read_document(config_path)?;
     let load = vapor_shared::config::load_from(config_path);
     // A file the daemon refuses stays refused with one more profile in
@@ -853,6 +1031,22 @@ fn plan_on_disk(
     if !problems.is_empty() {
         return Err(ProfilesError::UnreadableConfig(problems.join("; ")));
     }
+    Ok((document, load))
+}
+
+/// The configuration that `add` would add a profile to.
+pub fn editable_config(config_path: &Path) -> Result<VaporConfig, ProfilesError> {
+    read_editable(config_path).map(|(_, load)| load.config)
+}
+
+/// Plans the request against the file on disk. `add` holds the
+/// configuration lock; `preview` reads with none.
+fn plan_on_disk(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    request: &AddRequest,
+) -> Result<PlanOnDisk, ProfilesError> {
+    let (document, load) = read_editable(config_path)?;
     let existing = vapor_daemon::profiles::resolve_profiles(&load.config);
     let planned = plan(&existing, request)?;
     // The removal would delete the state and the sign-in of the profile
@@ -869,7 +1063,7 @@ fn plan_on_disk(
 
 /// `raw` as a full path: a `~` path and an absolute path stay as they
 /// are; a relative path is anchored at the current directory.
-fn full_path(raw: &str) -> String {
+pub fn full_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "~" || trimmed.starts_with("~/") || Path::new(trimmed).is_absolute() {
         return trimmed.to_string();
@@ -877,6 +1071,16 @@ fn full_path(raw: &str) -> String {
     std::path::absolute(trimmed)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| trimmed.to_string())
+}
+
+/// `raw` as the cloud folder of a profile: a path on this device for
+/// the `filesystem` provider ([`full_path`]), and as it is for a cloud.
+pub fn full_cloud_path(provider: &str, raw: &str) -> String {
+    if provider == constants::provider::FILESYSTEM {
+        full_path(raw)
+    } else {
+        raw.to_string()
+    }
 }
 
 fn profile_entry(profile: &PlannedProfile) -> Value {
@@ -1597,7 +1801,7 @@ fn check_as_add_does(
         &changed.scope.cloud_root,
         changed.scope.sync_mode,
     ) {
-        Some(problem) => invalid(format!("profile {id} cannot run: {problem}")),
+        Some(problem) => invalid(format!("profile {id} cannot run: {}", problem.into_text())),
         None => Ok(()),
     }
 }
@@ -2060,6 +2264,7 @@ fn carry_out_here(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest};
 
     fn config_path(temp: &TempDir) -> PathBuf {
         temp.path().join("vapor.json")
@@ -2218,6 +2423,8 @@ mod tests {
     }
 
     impl Prompter for Scripted {
+        fn show(&mut self, _: &str) {}
+
         fn ask(&mut self, question: &str, default: &str) -> io::Result<String> {
             self.asked.push(question.to_string());
             let answer = self.answers.remove(0);
@@ -2685,26 +2892,135 @@ mod tests {
         add(&path, &storage(&temp), &both, None, now()).expect("both folders given");
     }
 
+    /// A file that cannot take a profile is refused before anything is
+    /// asked or looked up, and each cloud folder is looked at once.
+    #[test]
+    fn add_reads_the_file_first_and_looks_at_a_cloud_folder_once() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        let looked = std::cell::Cell::new(0);
+        let mut ask = |request: &CloudRequest| match &request.look {
+            CloudLook::Folder { path, .. } => {
+                looked.set(looked.get() + 1);
+                CloudAnswer::Folder {
+                    path: path.clone(),
+                    state: vapor_providers::folders::FolderState::New,
+                }
+            }
+            _ => CloudAnswer::Refused(CloudRefusal::new("unreachable", "no list")),
+        };
+        let given = AddRequest {
+            provider: Some("gdrive".to_string()),
+            local: Some(temp.path().join("home").display().to_string()),
+            cloud: Some("/Photos".to_string()),
+            ..AddRequest::default()
+        };
+
+        std::fs::write(&path, r#"{ "profiles": [ { "id": "work", "#).expect("write");
+        let refused = check_add(&path, given.clone(), Spelling::Typed, None, &mut ask)
+            .expect_err("the file cannot take a profile");
+        assert!(
+            matches!(refused, ProfilesError::UnreadableConfig(_)),
+            "{refused}"
+        );
+        let mut prompter = Scripted::new(&[]);
+        let browsed = AddRequest {
+            cloud: None,
+            ..given.clone()
+        };
+        let refused = check_add(
+            &path,
+            browsed.clone(),
+            Spelling::Exact,
+            Some(&mut prompter),
+            &mut ask,
+        )
+        .expect_err("the file cannot take a profile");
+        assert!(
+            matches!(refused, ProfilesError::UnreadableConfig(_)),
+            "{refused}"
+        );
+        assert!(prompter.asked.is_empty(), "{:?}", prompter.asked);
+        assert_eq!(looked.get(), 0, "no cloud folder is looked up");
+
+        // An empty file takes the profile.
+        std::fs::write(&path, "").expect("write");
+        let checked =
+            check_add(&path, given.clone(), Spelling::Typed, None, &mut ask).expect("checked");
+        assert_eq!(checked.request.cloud.as_deref(), Some("/Photos"));
+        assert_eq!(checked.note, None);
+        assert_eq!(looked.get(), 1);
+
+        // The browser looked at the folder that it gave.
+        let mut prompter = Scripted::new(&["", ""]);
+        let checked = check_add(
+            &path,
+            browsed,
+            Spelling::Exact,
+            Some(&mut prompter),
+            &mut ask,
+        )
+        .expect("checked");
+        assert_eq!(checked.request.cloud.as_deref(), Some("/Vapor"));
+        assert_eq!(looked.get(), 2, "one look for the folder chosen");
+
+        // A cloud folder that nobody could look at stays as given.
+        let mut away =
+            |_: &CloudRequest| CloudAnswer::Refused(CloudRefusal::new("unreachable", "no network"));
+        let checked = check_add(&path, given, Spelling::Typed, None, &mut away).expect("checked");
+        assert_eq!(checked.request.cloud.as_deref(), Some("/Photos"));
+        assert_eq!(
+            checked.note.as_deref(),
+            Some("/Photos was not looked up, so it stays as it was given: no network")
+        );
+    }
+
     #[test]
     fn with_no_flags_the_setup_asks_and_an_empty_answer_takes_the_suggestion() {
-        let mut prompter = Scripted::new(&["", "/tmp/vapor-test-local", "", "push-only"]);
-        let filled = ask_for_missing(AddRequest::default(), &[], &mut prompter).expect("answers");
+        // A cloud with no folder in it.
+        let mut asked_as = Vec::new();
+        let mut ask = |request: &CloudRequest| {
+            asked_as.push(request.profile_id.clone());
+            match &request.look {
+                CloudLook::Folder { path, .. } => CloudAnswer::Folder {
+                    path: path.clone(),
+                    state: vapor_providers::folders::FolderState::New,
+                },
+                _ => CloudAnswer::Refused(CloudRefusal::new("unreachable", "no list")),
+            }
+        };
+        let temp = TempDir::new().expect("temp");
+        let local: &'static str = temp.path().join("Work Files").display().to_string().leak();
+        let none = VaporConfig::default();
+        let mut prompter = Scripted::new(&["", local, "", "push-only"]);
+        let filled = ask_for_missing(
+            AddRequest::default(),
+            Spelling::Exact,
+            &none,
+            &mut prompter,
+            &mut ask,
+        )
+        .expect("answers");
         assert_eq!(filled.id, None, "the first profile needs no id");
         assert_eq!(filled.provider.as_deref(), Some("filesystem"));
-        assert_eq!(filled.local.as_deref(), Some("/tmp/vapor-test-local"));
+        assert_eq!(filled.local.as_deref(), Some(local));
         assert_eq!(filled.cloud.as_deref(), Some("~/cloud/Vapor"));
         assert_eq!(filled.mode.as_deref(), Some("push-only"));
         assert_eq!(prompter.asked.len(), 4);
 
         // A flag that was given is not asked again.
-        let mut prompter = Scripted::new(&["", "", ""]);
+        let given = AddRequest {
+            provider: Some("gdrive".to_string()),
+            local: Some(local.to_string()),
+            ..AddRequest::default()
+        };
+        let mut prompter = Scripted::new(&["", ""]);
         let filled = ask_for_missing(
-            AddRequest {
-                provider: Some("gdrive".to_string()),
-                ..AddRequest::default()
-            },
-            &[],
+            given.clone(),
+            Spelling::Exact,
+            &none,
             &mut prompter,
+            &mut ask,
         )
         .expect("answers");
         assert_eq!(
@@ -2712,47 +3028,60 @@ mod tests {
             Some("/Vapor"),
             "the provider's suggestion"
         );
-        assert_eq!(prompter.asked.len(), 3);
+        assert_eq!(prompter.asked.len(), 2);
 
-        // Next to a profile that exists, the new one needs an id: it is
-        // asked, and the folder's name is the suggestion.
+        // Next to a profile that exists, the new one needs an id, and
+        // the folder's name is the suggestion. It is asked before the
+        // cloud folder, because the sign-in goes by it.
         let taken = ["default".to_string()];
-        let mut prompter = Scripted::new(&["", "", "", "", ""]);
+        let existing = VaporConfig {
+            local_root: Some(temp.path().join("first").display().to_string()),
+            cloud_root: Some(temp.path().join("first-cloud").display().to_string()),
+            ..VaporConfig::default()
+        };
+        let mut prompter = Scripted::new(&["", "", ""]);
         let filled = ask_for_missing(
-            AddRequest {
-                local: Some("/tmp/vapor-test/Work Files".to_string()),
-                ..AddRequest::default()
-            },
-            &taken,
+            given.clone(),
+            Spelling::Exact,
+            &existing,
             &mut prompter,
+            &mut ask,
         )
         .expect("answers");
         assert_eq!(filled.id.as_deref(), Some("work-files"));
-        assert!(
-            prompter
-                .asked
-                .last()
-                .expect("asked")
-                .contains("Id of the new profile")
-        );
-        assert_eq!(prompter.asked.len(), 4, "the folder was given");
+        assert!(prompter.asked[0].contains("Id of the new profile"));
+        assert_eq!(prompter.asked.len(), 3, "the folder was given");
         assert_eq!(suggested_id("/tmp/default", &taken), "profile-2");
         assert_eq!(suggested_id("/", &taken), "profile-2");
         assert_eq!(suggested_id("/tmp/daemon", &taken), "profile-2");
 
-        // An id that was given is not asked.
-        let mut prompter = Scripted::new(&["", "", "", ""]);
+        // An id that no profile can have, or that one has, is asked
+        // again before the cloud folder.
+        let mut prompter = Scripted::new(&["Not An Id", "default", "", "", ""]);
         let filled = ask_for_missing(
-            AddRequest {
-                id: Some("work".to_string()),
-                ..AddRequest::default()
-            },
-            &taken,
+            given.clone(),
+            Spelling::Exact,
+            &existing,
             &mut prompter,
+            &mut ask,
         )
         .expect("answers");
+        assert_eq!(filled.id.as_deref(), Some("work-files"));
+        assert_eq!(prompter.asked.len(), 5);
+
+        // An id that was given is not asked.
+        let mut prompter = Scripted::new(&["", ""]);
+        let given = AddRequest {
+            id: Some("work".to_string()),
+            ..given
+        };
+        let filled = ask_for_missing(given, Spelling::Exact, &existing, &mut prompter, &mut ask)
+            .expect("answers");
         assert_eq!(filled.id.as_deref(), Some("work"));
-        assert_eq!(prompter.asked.len(), 4);
+        assert_eq!(prompter.asked.len(), 2);
+        assert_eq!(asked_as.first().map(String::as_str), Some("default"));
+        assert!(asked_as.contains(&"work-files".to_string()));
+        assert_eq!(asked_as.last().map(String::as_str), Some("work"));
     }
 
     #[test]
@@ -2765,6 +3094,7 @@ mod tests {
             took_it: bool,
         }
         impl Prompter for TakesTheLock {
+            fn show(&mut self, _: &str) {}
             fn ask(&mut self, _: &str, default: &str) -> io::Result<String> {
                 Ok(default.to_string())
             }
@@ -3159,7 +3489,7 @@ mod tests {
             add(&path, &storage, &again, None, now()).map(|_| ()),
             preview(&path, &storage, &again).map(|_| ()),
         ] {
-            let refusal = refused.expect_err("refused").refusal().expect("a code");
+            let refusal = Refusal::from(refused.expect_err("refused"));
             assert_eq!(refusal.code, constants::profile::REFUSED_REMOVAL_OPEN);
         }
 
@@ -3309,7 +3639,7 @@ mod tests {
         // A file where the directory of the orders would be.
         std::fs::write(install.state().join("removals"), b"").expect("in the way");
         let refused = install.remove("work").expect_err("refused");
-        let refusal = refused.refusal().expect("a code");
+        let refusal = Refusal::from(refused);
         assert_eq!(refusal.code, constants::profile::REFUSED_NOT_WRITTEN);
         assert_eq!(
             std::fs::read_to_string(install.path()).expect("config"),
@@ -4439,10 +4769,11 @@ mod tests {
                 "reason": "the folder is not there"
             })
         );
-        // Each refusal that has a code.
+        // The refusals that are about a profile.
         let refused = |error: ProfilesError| {
-            let refusal = serde_json::to_value(error.refusal().expect("a code")).expect("json");
-            assert_eq!(refusal["message"], json!(error.to_string()));
+            let message = error.to_string();
+            let refusal = serde_json::to_value(Refusal::from(error)).expect("json");
+            assert_eq!(refusal["message"], json!(message));
             refusal["code"].clone()
         };
         assert_eq!(

@@ -36,6 +36,10 @@ Responsibilities:
   durable intents moving concurrently within throttle limits.
 - IPC status/control endpoints exposed per
   `docs/architecture/ipc-contracts.md`.
+- One look into a cloud for an onboarding, with no daemon
+  (`vapord cloud`, `src/cloud_look.rs`): one JSON request on stdin, one
+  answer on stdout. `vapord` reads the stored sign-in, so no token
+  leaves it, and the look writes its lines in the log and no other file.
 
 The daemon owns heavy compute and must remain pressure-aware. OS-specific
 code lives behind `core/platform` traits, never sprinkled through the

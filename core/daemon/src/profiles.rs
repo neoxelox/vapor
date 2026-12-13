@@ -214,31 +214,31 @@ pub fn neighbour_problem(
     local_root: &std::path::Path,
     cloud_root: &str,
     sync_mode: vapor_shared::SyncMode,
-) -> Option<String> {
+) -> Option<NeighbourProblem> {
     profiles
         .iter()
         .filter(|profile| profile.enabled && profile.invalid.is_none())
         .find_map(|profile| {
             let other = profile.scope.local_root.as_deref()?;
             if let Some(reason) = sync_directories::local_roots_nest(other, local_root) {
-                return Some(format!(
+                return Some(NeighbourProblem::LocalFoldersOverlap(format!(
                     "its local folder overlaps the one of profile `{}`: {reason}. Give the two \
                      profiles folders that are apart, or the same folder",
                     profile.id
-                ));
+                )));
             }
             if !sync_directories::local_roots_are_one(other, local_root) {
                 return None;
             }
             let pull_only = vapor_shared::SyncMode::PullOnly;
             if sync_mode == pull_only || profile.scope.sync_mode == pull_only {
-                return Some(format!(
+                return Some(NeighbourProblem::SharedWithPullOnly(format!(
                     "it shares its local folder with profile `{}`, and one of the two is \
                      `pull-only`. A pull-only profile removes every file that its own cloud \
                      folder does not hold, so it would remove the files of the other profile. \
                      Give the pull-only profile a local folder of its own",
                     profile.id
-                ));
+                )));
             }
             let filesystem = constants::provider::FILESYSTEM;
             if provider_kind == filesystem
@@ -248,15 +248,34 @@ pub fn neighbour_problem(
                     cloud_root,
                 )
             {
-                return Some(format!(
+                return Some(NeighbourProblem::CloudFoldersOverlap(format!(
                     "it shares its local folder with profile `{}`, and their cloud folders \
                      overlap: {reason}. Each file would be copied into the other folder \
                      without end. Give the two profiles cloud folders that are apart",
                     profile.id
-                ));
+                )));
             }
             None
         })
+}
+
+/// Why two profiles cannot be neighbours, in words.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NeighbourProblem {
+    LocalFoldersOverlap(String),
+    SharedWithPullOnly(String),
+    /// The two share their local folder too.
+    CloudFoldersOverlap(String),
+}
+
+impl NeighbourProblem {
+    pub fn into_text(self) -> String {
+        match self {
+            Self::LocalFoldersOverlap(text)
+            | Self::SharedWithPullOnly(text)
+            | Self::CloudFoldersOverlap(text) => text,
+        }
+    }
 }
 
 /// The later profile of a pair that cannot be neighbours is the one
@@ -279,7 +298,7 @@ fn refuse_profiles_that_cannot_be_neighbours(profiles: &mut [ResolvedProfile]) {
             &profile.scope.cloud_root,
             profile.scope.sync_mode,
         ) {
-            profile.invalid = Some(problem);
+            profile.invalid = Some(problem.into_text());
         }
     }
 }
@@ -363,6 +382,9 @@ pub fn is_valid_profile_id(id: &str) -> bool {
 pub(crate) fn secrets_prefix(profile_id: &str) -> String {
     format!("auth.{profile_id}.")
 }
+
+/// The item of [`secret_key`] that holds the sign-in to a provider.
+pub const TOKEN: &str = "token";
 
 /// The secret-store namespace for a profile's provider credentials
 ///: `auth.{profile_id}.{provider}.{item}`.

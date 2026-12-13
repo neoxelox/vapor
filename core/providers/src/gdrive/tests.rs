@@ -9,6 +9,7 @@ use vapor_shared::ProviderErrorKind;
 
 mod deletions;
 mod echoes;
+mod folders;
 mod root_twins;
 mod twins;
 

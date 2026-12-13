@@ -35,10 +35,10 @@ are provider-neutral unless a section says otherwise.
   run goes on at the folders, `vapor auth status` lists it as waiting
   for its profile, and `vapor auth logout` removes it. When `vapor init`
   or `vapor profiles add` then writes the profile for another provider,
-  the sign-in of the first one is removed. The look of `vapor init` uses
-  the sign-in of that run from memory and reads no secret store: on a
-  build with no Developer ID the keychain gives the stored item to
-  `vapord` only.
+  the sign-in of the first one is removed. The look of `vapor init`
+  into the account runs in `vapord cloud`, which reads the stored
+  sign-in: on a build with no Developer ID the keychain gives the
+  stored item to `vapord` only ("A look into the account" below).
 - No backend takes part. PKCE and the loopback redirect protect the
   code exchange, and the app talks to Google directly.
 - Requested scope is `https://www.googleapis.com/auth/drive` (full
@@ -140,10 +140,10 @@ is not visible in another: sign in again there.
   that creates the item. An item that `vapor` creates is closed to
   `vapord` on a build with no Developer ID, whatever its access list
   says. So the binary that reads the token writes it. The access list
-  still names both binaries: the daemon, and the CLI, which reads the
-  sign-in of an earlier run in the folder step of `vapor init` on a
-  build signed with a team. It names no other program; the app binary
-  reads no secret. `vapor run` is that binary too: it
+  still names both binaries: the daemon, and the CLI, which reads a
+  sign-in only when no `vapord` is next to it ("A look into the
+  account" below). It names no other program; the app binary reads no
+  secret. `vapor run` is that binary too: it
   becomes the `vapord` next to it, so a daemon that is started by hand
   reads the sign-in as the daemon of the service does.
 - The helper ends with exit status 0 when it wrote or removed the
@@ -430,6 +430,26 @@ file, so it holds the profile instead of failing work
 - `--profile` names the profile; its provider decides what signing in
   means. With one profile the flag is optional; with several, a command
   that acts on one profile refuses without it and lists the ids.
+
+## A look into the account
+
+The folder steps of an onboarding, `vapor folders list`, `vapor
+profiles check`, and `vapor auth account` ask the cloud of a sign-in.
+Each look runs in the daemon binary: `vapor` starts `vapord cloud`,
+writes the request as JSON on its standard input, and reads the answer
+on its standard output. So `vapord` reads the token, as it must on a
+build with no team signature, and no token leaves it. A look works
+with and without a running daemon, and before the profile exists: it
+uses the sign-in stored under the id of the profile, also one that
+waits for the first profile. A look writes its lines in
+`logs/vapord.log` and no other file. An access token
+that has ended is renewed in memory, and the store keeps the sign-in
+as it was. A look ends after 60 seconds. A `vapor` with no `vapord`
+next to it looks in its own process.
+
+`vapor auth account` asks Google for the address of the account (the
+`about` resource, `user.emailAddress`), which the `drive` scope gives.
+No file and no log keeps it.
 
 ## Security requirements
 

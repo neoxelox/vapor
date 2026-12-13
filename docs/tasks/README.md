@@ -156,8 +156,6 @@ Status: pending.
 
 - The Docker and deployment recipes (`cli.md` L5-2, L5-3) are in the
   backlog.
-- `cli.md` L1-8: the menu of cloud folders in `vapor init`, shared
-  with the app onboarding (`macos.md` O-1).
 
 The CLI has no release of its own: it ships inside the installer of
 each platform. After this wave, the primary deliverable is complete:

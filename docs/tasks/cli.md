@@ -18,16 +18,6 @@ This file holds open work only. A task that is done leaves the file:
 `CHANGELOG.md` and the git history record what landed. Task ids are
 stable and are never reused.
 
-## Commands
-
-- [ ] L1-8 A menu of the cloud's folders in `vapor init`, in place of
-      the typed folder: the user picks a folder that exists or makes a
-      new one. The sign-in already comes before the folder step for
-      it. Needs a short design first: an account with thousands of
-      folders, shared drives, and two folders with one name, which
-      Google Drive allows. The app onboarding gets the same menu
-      (`macos.md` O-1), from the same listing.
-
 ## Service lifecycle
 
 - [ ] L2-6 The `vapor service` round-trip (install, start, status,

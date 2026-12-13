@@ -17,12 +17,14 @@ use vapor_cli::ServiceCommand;
 use vapor_cli::commands::service as service_cmd;
 use vapor_cli::{
     commands::{
-        auth as auth_cmd, config as config_cmd, decisions as decisions_cmd, doctor as doctor_cmd,
-        init as init_cmd, ipc as ipc_cmd, profiles as profiles_cmd, providers as providers_cmd,
-        refusal, run as run_cmd, trash as trash_cmd, uninstall as uninstall_cmd,
+        auth as auth_cmd, check as check_cmd, cloud as cloud_cmd, config as config_cmd,
+        decisions as decisions_cmd, doctor as doctor_cmd, folders as folders_cmd, init as init_cmd,
+        ipc as ipc_cmd, profiles as profiles_cmd, providers as providers_cmd, refusal,
+        run as run_cmd, trash as trash_cmd, uninstall as uninstall_cmd, values,
     },
     resolve_configuration_path,
 };
+use vapor_daemon::cloud_look::{CloudAnswer, CloudRefusal, CloudRequest, Spelling};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -68,6 +70,10 @@ enum Command {
         /// command line.
         #[arg(long, value_name = "-")]
         token: Option<String>,
+        /// Read the name, the provider, the folders, and the mode from
+        /// stdin, as one JSON object with the names of the options.
+        #[arg(long, conflicts_with = "token")]
+        stdin: bool,
         /// Whether Vapor starts at login and runs in the background
         /// (`on` when left out with no terminal). `off` records the
         /// answer, removes the service when one is registered, and
@@ -137,6 +143,12 @@ enum Command {
     Profiles {
         #[command(subcommand)]
         action: ProfilesAction,
+    },
+    /// Look at the folders of a cloud, to choose the cloud folder of a
+    /// profile.
+    Folders {
+        #[command(subcommand)]
+        action: FoldersAction,
     },
     /// List the files and folders that do not sync: those that the
     /// ignore rules keep out, each with its rule, and the folders on
@@ -357,6 +369,34 @@ enum TrashAction {
 }
 
 #[derive(Subcommand, Debug)]
+enum FoldersAction {
+    /// List the folders in one folder. Files are left out, and nothing
+    /// is written.
+    List {
+        /// The provider, when no profile has it yet: `filesystem` or
+        /// `gdrive`.
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// The profile whose sign-in to use (default: the only
+        /// profile). For a profile that does not exist yet, the id that
+        /// it was signed in with.
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+        /// The folder to list (default: the top of the cloud, or the
+        /// home directory for the filesystem provider).
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Read the options from stdin, as one JSON object with their
+        /// names. A path keeps its accents as they are.
+        #[arg(long)]
+        stdin: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum ProfilesAction {
     /// List the profiles, with what stops one from running.
     List {
@@ -392,7 +432,39 @@ enum ProfilesAction {
         /// needs a confirmation before it runs.
         #[arg(long, value_name = "MODE")]
         mode: Option<String>,
+        /// Read the options from stdin, as one JSON object with their
+        /// names. A path keeps its accents as they are.
+        #[arg(long)]
+        stdin: bool,
         /// Print JSON. Never asks a question.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the folders of a profile before it is added or changed:
+    /// what is at each one, and what would stop the profile. Writes
+    /// nothing. Ends with exit code 0 also when it finds a problem.
+    Check {
+        /// The id of the profile that has the folders or gets them
+        /// (default: a new profile).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// The cloud provider: `filesystem` (the default) or `gdrive`.
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// The folder on this device.
+        #[arg(long, value_name = "PATH")]
+        local: Option<String>,
+        /// The folder in the cloud.
+        #[arg(long, value_name = "PATH")]
+        cloud: Option<String>,
+        /// `two-way` (the default), `pull-only`, or `push-only`.
+        #[arg(long, value_name = "MODE")]
+        mode: Option<String>,
+        /// Read the options from stdin, as one JSON object with their
+        /// names. A path keeps its accents as they are.
+        #[arg(long)]
+        stdin: bool,
+        /// Print JSON.
         #[arg(long)]
         json: bool,
     },
@@ -614,6 +686,16 @@ enum AuthAction {
         #[arg(long)]
         json: bool,
     },
+    /// Show whose account a profile is signed in to. Asks the provider.
+    Account {
+        /// The profile (default: the only profile, or the first one
+        /// while it does not exist yet).
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Answers the browser on the address of a sign-in that timed out.
     /// `vapor auth login` starts it; it is not for a person to run.
     #[command(hide = true)]
@@ -796,6 +878,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             cloud,
             mode,
             token,
+            stdin,
             auto_launch,
             #[cfg(target_os = "linux")]
             linger,
@@ -803,19 +886,31 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         } => {
             #[cfg(not(target_os = "linux"))]
             let linger: Option<Switch> = None;
-            dispatch_init(
-                init_cmd::InitRequest {
-                    name,
-                    provider,
-                    local,
-                    cloud,
-                    mode,
-                    auto_launch: auto_launch.map(Switch::is_on),
-                    linger: linger.map(Switch::is_on),
-                },
-                token,
-                json,
-            )
+            let mut request = init_cmd::InitRequest {
+                name,
+                provider,
+                local,
+                spelling: spelling(cloud.is_some()),
+                cloud,
+                mode,
+                auto_launch: auto_launch.map(Switch::is_on),
+                linger: linger.map(Switch::is_on),
+            };
+            if stdin
+                && let Err(refusal) = values::fill_from(
+                    &mut std::io::stdin().lock(),
+                    &mut [
+                        ("name", &mut request.name),
+                        ("provider", &mut request.provider),
+                        ("local", &mut request.local),
+                        ("cloud", &mut request.cloud),
+                        ("mode", &mut request.mode),
+                    ],
+                )
+            {
+                return refuse(refusal, json);
+            }
+            dispatch_init(request, token, stdin, json)
         }
         Command::Service { action } => dispatch_service(action),
         Command::Status { json } => dispatch_status(json),
@@ -875,6 +970,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             json,
         ),
         Command::Profiles { action } => dispatch_profiles(action),
+        Command::Folders { action } => dispatch_folders(action),
         Command::Ignored { profile, json } => {
             use vapor_cli::commands::ignored;
             let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
@@ -914,8 +1010,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
 }
 
 /// The real device behind `vapor init`: the browser or stdin for a
-/// sign-in, the provider for a look into the account, and the service
-/// manager.
+/// sign-in, the daemon binary for a look into the account, and the
+/// service manager.
 struct NativeInitHost {
     interactive: bool,
     token_on_stdin: bool,
@@ -936,50 +1032,8 @@ impl init_cmd::InitHost for NativeInitHost {
         }
     }
 
-    fn cloud_folder(
-        &mut self,
-        provider: &str,
-        profile_id: &str,
-        cloud_root: &str,
-        sign_in: Option<&str>,
-    ) -> init_cmd::CloudFolder {
-        use init_cmd::CloudFolder;
-        let gdrive = provider == vapor_shared::constants::provider::GDRIVE;
-        // A sign-in from an earlier run is in the secret store. On a
-        // build with no team signature the store gives it to the
-        // daemon binary only. The sign-in did not fail, and the line
-        // must not read as if it had.
-        if sign_in.is_none()
-            && gdrive
-            && let Ok(store) = vapor_platform::open_store(vapor_platform::SecretAccess::Background)
-            && let Err(vapor_platform::SecretStoreError::Backend(_)) =
-                store.get(&auth_cmd::token_name(profile_id, provider))
-        {
-            return CloudFolder::Unchecked(
-                "the sign-in is stored, and this command cannot read it back; \
-                 the daemon reads it and checks the folder when it starts"
-                    .to_string(),
-            );
-        }
-        let selected = match sign_in {
-            // The sign-in of this run, from memory.
-            Some(tokens) if gdrive => {
-                vapor_providers::gdrive::GoogleDriveProvider::with_sign_in(profile_id, tokens)
-                    .map(|provider| Box::new(provider) as Box<dyn vapor_providers::Provider>)
-            }
-            _ => vapor_providers::select_provider_for_profile(provider, profile_id),
-        };
-        let provider = match selected {
-            Ok(provider) => provider,
-            Err(error) => return CloudFolder::Unchecked(error.to_string()),
-        };
-        match provider.root_identity(cloud_root) {
-            Ok(_) => CloudFolder::Exists,
-            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                CloudFolder::New
-            }
-            Err(error) => CloudFolder::Unchecked(error.to_string()),
-        }
+    fn look(&mut self, request: &CloudRequest) -> CloudAnswer {
+        cloud_cmd::ask(request)
     }
 
     fn service(&mut self) -> init_cmd::ServiceState {
@@ -1087,6 +1141,7 @@ impl init_cmd::InitHost for NativeInitHost {
 fn dispatch_init(
     request: init_cmd::InitRequest,
     token: Option<String>,
+    stdin: bool,
     json: bool,
 ) -> Result<ExitCode, String> {
     use std::io::IsTerminal;
@@ -1101,8 +1156,10 @@ fn dispatch_init(
     {
         return refuse(refusal, json);
     }
-    // A person at a terminal is asked; a script and `--json` never are.
-    let interactive = !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    // A person at a terminal is asked; a script, `--stdin`, and
+    // `--json` never are.
+    let interactive =
+        !json && !stdin && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let (store, fallback_reason) = auth_cmd::build_native_store();
     let mut prompter = profiles_cmd::TerminalPrompter;
     let mut host = NativeInitHost {
@@ -1110,7 +1167,7 @@ fn dispatch_init(
         token_on_stdin: token.is_some(),
         config_path: path.clone(),
     };
-    let report = init_cmd::run(
+    let run = init_cmd::run(
         &path,
         &profiles_cmd::ProfileStorage::of_this_install(),
         &init_cmd::Secrets {
@@ -1122,10 +1179,9 @@ fn dispatch_init(
         &mut host,
         std::time::SystemTime::now(),
     );
-    let mut report = match report {
+    let mut report = match run {
         Ok(report) => report,
-        Err(init_cmd::InitError::Profiles(error)) => return refuse_profiles(&error, json),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return refuse(refusal::Refusal::from(error), json),
     };
 
     let step_state = |name: &str| {
@@ -1213,6 +1269,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             local,
             cloud,
             mode,
+            stdin,
             json,
         } => {
             let mut request = profiles_cmd::AddRequest {
@@ -1223,26 +1280,56 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 cloud,
                 mode,
             };
+            // `--stdin` refuses a value that is an option too.
+            let typed = request.cloud.is_some();
+            if stdin
+                && let Err(refusal) = values::fill_from(
+                    &mut std::io::stdin().lock(),
+                    &mut [
+                        ("id", &mut request.id),
+                        ("name", &mut request.name),
+                        ("provider", &mut request.provider),
+                        ("local", &mut request.local),
+                        ("cloud", &mut request.cloud),
+                        ("mode", &mut request.mode),
+                    ],
+                )
+            {
+                return refuse(refusal, json);
+            }
             // A person at a terminal is asked; a script, the app, and
             // `--json` never are.
-            let interactive =
-                !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let interactive = !json
+                && !stdin
+                && std::io::stdin().is_terminal()
+                && std::io::stderr().is_terminal();
             let mut prompter = profiles_cmd::TerminalPrompter;
-            if interactive {
-                let taken = profiles_cmd::profile_ids(&path);
-                request = profiles_cmd::ask_for_missing(request, &taken, &mut prompter)
-                    .map_err(|e| e.to_string())?;
-            }
-            let outcome = profiles_cmd::add(
+            let checked = profiles_cmd::check_add(
+                &path,
+                request,
+                spelling(typed),
+                interactive.then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
+                &mut cloud_cmd::ask,
+            );
+            let request = match checked {
+                Ok(checked) => {
+                    if let Some(note) = checked.note.filter(|_| !json) {
+                        eprintln!("vapor: note: {note}");
+                    }
+                    checked.request
+                }
+                Err(error) => return refuse(refusal::Refusal::from(error), json),
+            };
+            let added = profiles_cmd::add(
                 &path,
                 &profiles_cmd::ProfileStorage::of_this_install(),
                 &request,
                 interactive.then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
                 std::time::SystemTime::now(),
             );
-            let outcome = match outcome {
+            let outcome = match added {
                 Ok(outcome) => outcome,
-                Err(error) => return refuse_profiles(&error, json),
+                Err(error) => return refuse(refusal::Refusal::from(error), json),
             };
             let (store, _) = auth_cmd::build_native_store();
             if let Some(left) = auth_cmd::forget_other_providers(
@@ -1256,6 +1343,52 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 print_json(serde_json::to_value(&outcome).map_err(|e| e.to_string())?)?;
             } else {
                 print!("{}", outcome.render_text());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProfilesAction::Check {
+            id,
+            provider,
+            local,
+            cloud,
+            mode,
+            stdin,
+            json,
+        } => {
+            let mut request = check_cmd::CheckRequest {
+                id,
+                provider,
+                local,
+                spelling: spelling(cloud.is_some()),
+                cloud,
+                mode,
+            };
+            if stdin
+                && let Err(refusal) = values::fill_from(
+                    &mut std::io::stdin().lock(),
+                    &mut [
+                        ("id", &mut request.id),
+                        ("provider", &mut request.provider),
+                        ("local", &mut request.local),
+                        ("cloud", &mut request.cloud),
+                        ("mode", &mut request.mode),
+                    ],
+                )
+            {
+                return refuse(refusal, json);
+            }
+            let loaded = vapor_shared::config::load_from(&path);
+            if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
+                return refuse(refusal, json);
+            }
+            let report = match check_cmd::check(&loaded.config, &request, &mut cloud_cmd::ask) {
+                Ok(report) => report,
+                Err(error) => return refuse(refusal::Refusal::from(error), json),
+            };
+            if json {
+                print_json(serde_json::to_value(&report).map_err(|e| e.to_string())?)?;
+            } else {
+                print!("{}", report.render_text());
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1276,18 +1409,32 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             mode,
             json,
             limits,
-        } => change_profile(
-            &path,
-            &id,
-            profiles_cmd::Change::Set(profiles_cmd::Settings {
-                provider,
-                local,
-                cloud,
-                mode,
-                limits: limits.given(),
-            }),
-            json,
-        ),
+        } => {
+            let config = vapor_shared::config::load_from(&path).config;
+            let cloud = match (cloud, auth_cmd::select_profile(&config, Some(&id))) {
+                (Some(typed), Ok(profile)) => {
+                    let account = auth_cmd::Account {
+                        profile_id: id.clone(),
+                        provider: provider.clone().unwrap_or(profile.provider_kind),
+                    };
+                    Some(stored_cloud(&account, typed, json).map_err(|refusal| refusal.message)?)
+                }
+                // The command refuses an id that no profile has.
+                (cloud, _) => cloud,
+            };
+            change_profile(
+                &path,
+                &id,
+                profiles_cmd::Change::Set(profiles_cmd::Settings {
+                    provider,
+                    local,
+                    cloud,
+                    mode,
+                    limits: limits.given(),
+                }),
+                json,
+            )
+        }
         ProfilesAction::Remove { id, yes, json } => {
             let interactive = !json && std::io::stdin().is_terminal();
             if !yes && !interactive {
@@ -1332,7 +1479,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             );
             let outcome = match outcome {
                 Ok(outcome) => outcome,
-                Err(error) => return refuse_profiles(&error, json),
+                Err(error) => return refuse(refusal::Refusal::from(error), json),
             };
             if json {
                 print_json(serde_json::to_value(&outcome).map_err(|e| e.to_string())?)?;
@@ -1344,13 +1491,80 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
     }
 }
 
-/// The end of a command that Vapor refused for a reason of the profile
-/// set: as [`refuse`] when the reason has a code, and else as an error.
-fn refuse_profiles(error: &profiles_cmd::ProfilesError, json: bool) -> Result<ExitCode, String> {
-    match error.refusal() {
-        Some(refusal) => refuse(refusal, json),
-        None => Err(error.to_string()),
+/// The letters of a path on the command line can have an accent in
+/// another form than the cloud has. On stdin, and from a list, they are
+/// exact.
+fn spelling(on_the_command_line: bool) -> Spelling {
+    if on_the_command_line {
+        Spelling::Typed
+    } else {
+        Spelling::Exact
     }
+}
+
+/// A cloud folder from the command line, with the letters of the
+/// folders that the cloud has.
+fn stored_cloud(
+    account: &auth_cmd::Account,
+    typed: String,
+    json: bool,
+) -> Result<String, CloudRefusal> {
+    let (cloud, unchecked) = folders_cmd::as_stored(account, typed, &mut cloud_cmd::ask)?;
+    if let Some(refusal) = unchecked.filter(|_| !json) {
+        eprintln!(
+            "vapor: note: {cloud} was not looked up, so its accents stay as they were typed: {}",
+            refusal.message
+        );
+    }
+    Ok(cloud)
+}
+
+fn dispatch_folders(action: FoldersAction) -> Result<ExitCode, String> {
+    let FoldersAction::List {
+        mut provider,
+        mut profile,
+        mut path,
+        stdin,
+        json,
+    } = action;
+    // `--stdin` refuses a value that is an option too.
+    let typed = path.is_some();
+    if stdin
+        && let Err(refusal) = values::fill_from(
+            &mut std::io::stdin().lock(),
+            &mut [
+                ("provider", &mut provider),
+                ("profile", &mut profile),
+                ("path", &mut path),
+            ],
+        )
+    {
+        return refuse(refusal, json);
+    }
+    let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
+    if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
+        return refuse(refusal, json);
+    }
+    let place = path.map(|path| folders_cmd::Place {
+        path,
+        spelling: spelling(typed),
+    });
+    let listed = folders_cmd::whose(&loaded.config, profile.as_deref(), provider.as_deref())
+        .map_err(CloudRefusal::from)
+        .and_then(|account| folders_cmd::list(account, place, &mut cloud_cmd::ask));
+    let report = match listed {
+        Ok(report) => report,
+        Err(refusal) => return refuse(refusal, json),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", report.render_text());
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn change_profile(
@@ -1449,7 +1663,8 @@ fn dispatch_decisions(action: DecisionsAction) -> Result<ExitCode, String> {
 /// The end of a command that was refused. With `--json` the refusal is
 /// an answer, as the one of `pause --json` is: it goes to stdout, and
 /// stderr stays empty. The exit code is 1 in both forms.
-fn refuse(refusal: refusal::Refusal, json: bool) -> Result<ExitCode, String> {
+fn refuse(refusal: impl Into<CloudRefusal>, json: bool) -> Result<ExitCode, String> {
+    let refusal = refusal.into();
     if !json {
         return Err(refusal.message);
     }
@@ -1836,7 +2051,9 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
     }
     let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
     let json = match &action {
-        AuthAction::Login { json, .. } | AuthAction::Status { json, .. } => *json,
+        AuthAction::Login { json, .. }
+        | AuthAction::Status { json, .. }
+        | AuthAction::Account { json, .. } => *json,
         AuthAction::Logout { .. } | AuthAction::Expired { .. } => false,
     };
     // With no file that names the profiles, each sign-in would read as
@@ -1848,6 +2065,9 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
         && !json
     {
         eprintln!("vapor: warning: {issue}");
+    }
+    if let AuthAction::Account { profile, .. } = action {
+        return dispatch_account(&loaded, profile.as_deref(), json);
     }
     match run_auth(action, &loaded) {
         Ok(said) => {
@@ -1973,9 +2193,43 @@ fn run_auth(
                 Ok(auth_cmd::render_status(&report))
             }
         }
-        // Answered before the configuration and the store are opened.
-        AuthAction::Expired { .. } => Ok(String::new()),
+        // Answered before this.
+        AuthAction::Account { .. } | AuthAction::Expired { .. } => Ok(String::new()),
     }
+}
+
+fn dispatch_account(
+    loaded: &vapor_shared::config::VaporConfigLoadResult,
+    profile: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let (store, no_store) = auth_cmd::build_native_store();
+    let removals = vapor_daemon::profile_removal::open_removals(
+        &vapor_shared::runtime_paths::state_directory(),
+        loaded,
+    );
+    let report = auth_cmd::account_target(
+        store.as_ref(),
+        no_store.as_deref(),
+        &loaded.config,
+        &removals,
+        profile,
+    )
+    .map_err(|error| CloudRefusal::from(refusal::Refusal::from(error)))
+    .and_then(|account| auth_cmd::account_report(account, &mut cloud_cmd::ask));
+    let report = match report {
+        Ok(report) => report,
+        Err(refusal) => return refuse(refusal, json),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", report.render_text());
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Reads the login token from stdin: one line.

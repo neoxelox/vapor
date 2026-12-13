@@ -5,6 +5,12 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
 `core/daemon` knows which backend it is driving. Onboarding checklist:
 `docs/architecture/provider-onboarding.md`.
 
+`FolderBrowser` (`src/folders.rs`) is the other trait: the folders of
+a whole account, one level at a time, for a person who chooses the
+folders of a profile before it exists. It only reads, and the engine
+never calls it. `DiskFolders` serves the disks of this device, and
+Google Drive serves My Drive (`src/gdrive/folders.rs`).
+
 ## Providers
 
 - `FilesystemProvider` (`src/filesystem/`) is the default. It treats a

@@ -1,0 +1,532 @@
+//! `vapor profiles check`: what is true of the folders of a profile
+//! that is not written yet, and what stops the profile from syncing
+//! them. It changes nothing, and it uses the rules that `add` uses.
+
+use serde::Serialize;
+use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest, Spelling};
+use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
+use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderState};
+use vapor_shared::config::VaporConfig;
+use vapor_shared::constants::{self, folders as names};
+
+use super::cloud::Ask;
+use super::folders::{not_the_answer, shown};
+use super::profiles::{self, FolderProblem, ProfilesError};
+
+/// What the profile would be. Each folder can be left out, so a setup
+/// that asks step by step checks the one that it has.
+#[derive(Clone, Debug, Default)]
+pub struct CheckRequest {
+    /// The id that the profile has or gets: the profile that has it is
+    /// not a neighbour of itself, and the sign-in goes by it. Left out,
+    /// the profile is new, and the sign-in is the one of the first
+    /// profile.
+    pub id: Option<String>,
+    pub provider: Option<String>,
+    pub local: Option<String>,
+    pub cloud: Option<String>,
+    pub mode: Option<String>,
+    /// How the letters of `cloud` came here.
+    pub spelling: Spelling,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<FolderCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<FolderCheck>,
+    /// Why the profile could not sync with these folders. None: it can.
+    pub problems: Vec<FolderProblem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderCheck {
+    /// The folder as the daemon resolves it. A cloud folder that was
+    /// typed has the letters that the cloud stores.
+    pub path: String,
+    /// One of `constants::folders::STATE_*`.
+    pub state: &'static str,
+    /// Why nobody could look at the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<CloudRefusal>,
+    /// The profiles that have this local folder already. Several can
+    /// share one, each with its own cloud.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+}
+
+pub fn check(
+    config: &VaporConfig,
+    request: &CheckRequest,
+    ask: &mut Ask<'_>,
+) -> Result<CheckReport, ProfilesError> {
+    let id = request
+        .id
+        .as_deref()
+        .map_or(constants::profile::DEFAULT_PROFILE_ID, str::trim);
+    if let Some(problem) = vapor_daemon::profiles::profile_id_problem(id) {
+        return Err(ProfilesError::Invalid(problem));
+    }
+    let provider = request
+        .provider
+        .as_deref()
+        .unwrap_or(constants::provider::DEFAULT);
+    let provider = profiles::known_provider(provider)?;
+    let mode = request
+        .mode
+        .as_deref()
+        .unwrap_or(constants::sync_mode::DEFAULT);
+    let mode =
+        vapor_daemon::sync_directories::parse_sync_mode(mode).map_err(ProfilesError::Invalid)?;
+    let neighbours: Vec<ResolvedProfile> = resolve_profiles(config)
+        .into_iter()
+        .filter(|profile| request.id.is_none() || profile.id != id)
+        .collect();
+    let given = |folder: &Option<String>| folder.clone().filter(|path| !path.trim().is_empty());
+    let mut problems = Vec::new();
+    // The cloud is asked first: it gives the path with its own letters,
+    // and the rules compare that one.
+    let mut cloud = given(&request.cloud).map(|cloud| {
+        let path = profiles::full_cloud_path(&provider, &cloud);
+        let answer = ask(&CloudRequest {
+            provider: provider.clone(),
+            profile_id: id.to_string(),
+            look: CloudLook::Folder {
+                path: path.clone(),
+                spelling: request.spelling,
+            },
+        });
+        let (path, look) = match answer {
+            CloudAnswer::Folder { path, state } => (path, Ok(state)),
+            other => (path, Err(not_the_answer(other))),
+        };
+        folder_check(names::CLOUD, path, look, &mut problems)
+    });
+    let local = given(&request.local).map(|local| {
+        let path = profiles::full_path(&local);
+        let look = DiskFolders.look_at(&path).map_err(CloudRefusal::from);
+        folder_check(names::LOCAL, path, look, &mut problems)
+    });
+    let checked = profiles::check_folders(
+        &neighbours,
+        &provider,
+        // The rules are for a folder, and log what is none.
+        local
+            .as_ref()
+            .filter(|local| local.state != names::STATE_NOT_A_FOLDER)
+            .map(|local| local.path.as_str()),
+        cloud.as_ref().map(|cloud| cloud.path.as_str()),
+        mode,
+    );
+    if let Some(cloud) = &mut cloud {
+        cloud.path = checked.cloud;
+    }
+    let local = local.map(|mut local| {
+        if let Some(path) = checked.local {
+            local.shared_with = profiles_with(&neighbours, &path);
+            local.path = path.display().to_string();
+        }
+        local
+    });
+    problems.extend(checked.problems);
+    // One cause can break two rules. The first one is enough to choose
+    // another folder.
+    let mut seen = Vec::new();
+    problems.retain(|problem: &FolderProblem| {
+        let key = (problem.folder, problem.code);
+        let new = !seen.contains(&key);
+        seen.push(key);
+        new
+    });
+    Ok(CheckReport {
+        local,
+        cloud,
+        problems,
+    })
+}
+
+fn profiles_with(neighbours: &[ResolvedProfile], local: &std::path::Path) -> Vec<String> {
+    neighbours
+        .iter()
+        .filter(|profile| profile.enabled && profile.invalid.is_none())
+        .filter(|profile| {
+            profile.scope.local_root.as_deref().is_some_and(|other| {
+                vapor_daemon::sync_directories::local_roots_are_one(other, local)
+            })
+        })
+        .map(|profile| profile.id.clone())
+        .collect()
+}
+
+fn state_name(state: FolderState) -> &'static str {
+    match state {
+        FolderState::Exists => names::STATE_EXISTS,
+        FolderState::New => names::STATE_NEW,
+        FolderState::NotAFolder => names::STATE_NOT_A_FOLDER,
+    }
+}
+
+/// What a look at one folder says. A folder that the system refuses and
+/// a name that two folders have are problems of the folder. Every other
+/// refusal says only that nobody looked.
+fn folder_check(
+    folder: &'static str,
+    path: String,
+    look: Result<FolderState, CloudRefusal>,
+    problems: &mut Vec<FolderProblem>,
+) -> FolderCheck {
+    let mut unchecked = None;
+    let state = match look {
+        Ok(state) => {
+            if state == FolderState::NotAFolder {
+                problems.push(FolderProblem {
+                    code: names::PROBLEM_UNUSABLE,
+                    folder,
+                    message: format!("{path} is not a folder, or a file is on the way to it"),
+                });
+            }
+            state_name(state)
+        }
+        Err(refusal) => {
+            let problem = [
+                (names::REFUSAL_REFUSED, names::STATE_REFUSED),
+                (names::REFUSAL_TWO_NAMES, names::STATE_UNCHECKED),
+            ]
+            .into_iter()
+            .find(|(code, _)| *code == refusal.code);
+            match problem {
+                Some((code, state)) => {
+                    problems.push(FolderProblem {
+                        code,
+                        folder,
+                        message: refusal.message,
+                    });
+                    state
+                }
+                None => {
+                    unchecked = Some(refusal);
+                    names::STATE_UNCHECKED
+                }
+            }
+        }
+    };
+    FolderCheck {
+        path,
+        state,
+        unchecked,
+        shared_with: Vec::new(),
+    }
+}
+
+impl FolderCheck {
+    /// The folder as `vapor.json` gets it: as it was given, and a name
+    /// with a letter outside ASCII as it is stored.
+    pub fn to_write(&self, given: &str) -> String {
+        if given.is_ascii() {
+            given.to_string()
+        } else {
+            self.path.clone()
+        }
+    }
+
+    /// What is true of a folder that the profile can have, for a
+    /// person.
+    pub fn remark(&self) -> String {
+        let path = shown(&self.path);
+        if let Some(refusal) = &self.unchecked {
+            return format!("{path} was not looked up: {}", refusal.message);
+        }
+        let mut text = if self.state == names::STATE_NEW {
+            format!("{path} is new: Vapor creates it")
+        } else {
+            format!("{path} exists: Vapor syncs with what is in it")
+        };
+        if !self.shared_with.is_empty() {
+            text.push_str(&format!(
+                "; it also syncs with {}",
+                self.shared_with.join(", ")
+            ));
+        }
+        text
+    }
+}
+
+impl CheckReport {
+    pub fn render_text(&self) -> String {
+        let mut text = String::new();
+        for (name, folder) in [
+            ("on this device", &self.local),
+            ("in the cloud", &self.cloud),
+        ] {
+            let Some(folder) = folder else { continue };
+            text.push_str(&format!("{name}: {}\n", shown(&folder.path)));
+            text.push_str(&format!("  {}", folder.state));
+            if let Some(refusal) = &folder.unchecked {
+                text.push_str(&format!(": {}", refusal.message));
+            }
+            if !folder.shared_with.is_empty() {
+                text.push_str(&format!(
+                    "; it also syncs with {}",
+                    folder.shared_with.join(", ")
+                ));
+            }
+            text.push('\n');
+        }
+        for problem in &self.problems {
+            text.push_str(&format!("problem: {}\n", problem.message));
+        }
+        if self.problems.is_empty() {
+            text.push_str("no problem\n");
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    /// A cloud in which each look ends in `answer`.
+    fn cloud(
+        answer: Result<FolderState, &'static str>,
+    ) -> impl FnMut(&CloudRequest) -> CloudAnswer {
+        move |request| {
+            let CloudLook::Folder { path, .. } = &request.look else {
+                panic!("a check looks at a folder: {request:?}");
+            };
+            match answer {
+                Ok(state) => CloudAnswer::Folder {
+                    path: path.clone(),
+                    state,
+                },
+                Err(code) => CloudAnswer::Refused(CloudRefusal::new(code, "the reason")),
+            }
+        }
+    }
+
+    fn request(local: Option<&str>, cloud: Option<&str>) -> CheckRequest {
+        CheckRequest {
+            provider: Some("gdrive".to_string()),
+            local: local.map(str::to_string),
+            cloud: cloud.map(str::to_string),
+            ..CheckRequest::default()
+        }
+    }
+
+    /// The shape of `vapor profiles check --json`, with each folder
+    /// alone and both.
+    #[test]
+    fn the_json_shape_is_stable() {
+        let temp = TempDir::new().expect("temp");
+        let local = temp.path().join("new").display().to_string();
+        let none = VaporConfig::default();
+        let shape = |request: &CheckRequest, answer| {
+            let report = check(&none, request, &mut cloud(answer)).expect("a report");
+            serde_json::to_value(report).expect("json")
+        };
+        assert_eq!(
+            shape(
+                &request(Some(&local), Some("/Vapor")),
+                Ok(FolderState::Exists)
+            ),
+            json!({
+                "local": { "path": local, "state": "new" },
+                "cloud": { "path": "/Vapor", "state": "exists" },
+                "problems": [],
+            })
+        );
+        assert_eq!(
+            shape(
+                &request(None, Some("/Vapor")),
+                Err(names::REFUSAL_UNREACHABLE)
+            ),
+            json!({
+                "cloud": {
+                    "path": "/Vapor",
+                    "state": "unchecked",
+                    "unchecked": { "code": "unreachable", "message": "the reason" },
+                },
+                "problems": [],
+            })
+        );
+        assert_eq!(
+            shape(&request(Some(&local), None), Ok(FolderState::New)),
+            json!({ "local": { "path": local, "state": "new" }, "problems": [] })
+        );
+    }
+
+    #[test]
+    fn what_a_look_finds_is_a_state_and_a_problem_when_no_profile_can_have_it() {
+        for (answer, state, problem) in [
+            (Ok(FolderState::New), "new", None),
+            (
+                Ok(FolderState::NotAFolder),
+                "not-a-folder",
+                Some("folder-unusable"),
+            ),
+            (
+                Err(names::REFUSAL_REFUSED),
+                "refused",
+                Some("folder-refused"),
+            ),
+            (
+                Err(names::REFUSAL_TWO_NAMES),
+                "unchecked",
+                Some("folder-ambiguous"),
+            ),
+            (Err(names::REFUSAL_SIGN_IN_REQUIRED), "unchecked", None),
+        ] {
+            let report = check(
+                &VaporConfig::default(),
+                &request(None, Some("/Vapor")),
+                &mut cloud(answer),
+            )
+            .expect("a report");
+            let codes: Vec<&str> = report.problems.iter().map(|found| found.code).collect();
+            assert_eq!(codes, Vec::from_iter(problem), "{answer:?}");
+            let found = report.cloud.expect("the cloud folder");
+            assert_eq!(found.state, state, "{answer:?}");
+            assert_eq!(
+                found.unchecked.is_some(),
+                state == "unchecked" && problem.is_none()
+            );
+        }
+    }
+
+    /// The rules of `add` next to a profile that exists, each with the
+    /// folder to choose again.
+    #[test]
+    fn the_folders_are_judged_next_to_the_profiles_that_exist() {
+        let temp = TempDir::new().expect("temp");
+        let at = |name: &str| temp.path().join(name).display().to_string();
+        std::fs::create_dir_all(at("first/inside")).expect("folders");
+        let config = VaporConfig {
+            provider: "filesystem".to_string(),
+            local_root: Some(at("first")),
+            cloud_root: Some(at("cloud")),
+            ..VaporConfig::default()
+        };
+        let (first, inside, free) = (at("first"), at("first/inside"), at("free"));
+        let (own, others) = (at("free/cloud"), at("cloud/inside"));
+        let judged = |id: Option<&str>, local: &str, folder: Option<&str>, mode: &str| {
+            let request = CheckRequest {
+                id: id.map(str::to_string),
+                provider: Some("filesystem".to_string()),
+                mode: Some(mode.to_string()),
+                ..request(Some(local), folder)
+            };
+            let report = check(&config, &request, &mut cloud(Ok(FolderState::New)));
+            let report = report.expect("a report");
+            let problems: Vec<(&str, &str)> = report
+                .problems
+                .iter()
+                .map(|problem| (problem.folder, problem.code))
+                .collect();
+            (problems, report.local.expect("local").shared_with)
+        };
+        let none: Vec<String> = Vec::new();
+        let default = vec!["default".to_string()];
+        for (id, local, folder, mode, problems, shared_with) in [
+            (None, &free, None, "two-way", vec![], &none),
+            // One local folder with two clouds is no problem.
+            (None, &first, None, "two-way", vec![], &default),
+            (
+                None,
+                &first,
+                None,
+                "pull-only",
+                vec![("local", "folder-shared")],
+                &default,
+            ),
+            (
+                None,
+                &inside,
+                None,
+                "two-way",
+                vec![("local", "folder-overlap")],
+                &none,
+            ),
+            // Another folder on either side ends it.
+            (
+                None,
+                &free,
+                Some(&own),
+                "two-way",
+                vec![("local", "folder-overlap"), ("cloud", "folder-overlap")],
+                &none,
+            ),
+            (
+                None,
+                &first,
+                Some(&others),
+                "two-way",
+                vec![("cloud", "folder-shared")],
+                &default,
+            ),
+            // The profile that has the folders is no neighbour of
+            // itself.
+            (Some("default"), &inside, None, "two-way", vec![], &none),
+        ] {
+            assert_eq!(
+                judged(id, local, folder.map(String::as_str), mode),
+                (problems, shared_with.clone()),
+                "{local} {folder:?} {mode}"
+            );
+        }
+    }
+
+    /// A profile syncs a folder inside an account, never the account.
+    #[test]
+    fn the_top_of_a_cloud_account_is_no_folder_of_a_profile() {
+        let none = VaporConfig::default();
+        for (path, problems) in [
+            ("/", vec![("cloud", "folder-unusable")]),
+            ("/Vapor", vec![]),
+        ] {
+            let report = check(
+                &none,
+                &request(None, Some(path)),
+                &mut cloud(Ok(FolderState::New)),
+            )
+            .expect("a report");
+            let found: Vec<(&str, &str)> = report
+                .problems
+                .iter()
+                .map(|problem| (problem.folder, problem.code))
+                .collect();
+            assert_eq!(found, problems, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_none_of_the_choices_is_refused() {
+        for request in [
+            CheckRequest {
+                provider: Some("floppy".to_string()),
+                ..CheckRequest::default()
+            },
+            CheckRequest {
+                mode: Some("sideways".to_string()),
+                ..CheckRequest::default()
+            },
+            CheckRequest {
+                id: Some("Not An Id".to_string()),
+                ..CheckRequest::default()
+            },
+        ] {
+            let refused = check(
+                &VaporConfig::default(),
+                &request,
+                &mut cloud(Ok(FolderState::New)),
+            )
+            .expect_err("no such value");
+            let refused = super::super::refusal::Refusal::from(refused);
+            assert_eq!(refused.code, constants::auth::REFUSAL_INVALID_REQUEST);
+        }
+    }
+}

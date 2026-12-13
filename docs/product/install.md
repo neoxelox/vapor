@@ -162,8 +162,14 @@ in this order:
 2. The sign-in, when the cloud has an account: Google Drive opens the
    browser.
 3. The folder on this device (suggestion: `~/Vapor`).
-4. The folder in the cloud (suggestion: `/Vapor`). Vapor looks in the
-   account and says whether the folder exists or is new.
+4. The folder in the cloud (suggestion: `/Vapor`). Vapor says whether
+   the folder exists or is new.
+
+For each folder it shows the folders of one place, 20 at a time, and
+`m` shows the next 20. A number opens a folder, `.` takes the open
+folder, `..` goes up, and `n` names a new folder in it. You can also type a whole path, or a part
+of a name. A new folder is only a name until the start: Vapor makes it
+then.
 5. The sync mode (`two-way` by default).
 6. Whether Vapor starts at login and keeps running in the background
    (yes by default).

@@ -1,6 +1,6 @@
 use vapor_daemon::{
     bootstrap::{self, BootstrapError},
-    build_info, logging,
+    build_info, cloud_look, logging,
 };
 
 fn main() {
@@ -28,6 +28,16 @@ fn main() {
                 std::process::exit(code);
             }
         }
+    }
+
+    // One look into a cloud for a person who sets a profile up. This
+    // binary is the one that can read the stored sign-in.
+    if arguments.first().map(String::as_str) == Some(cloud_look::HELPER_COMMAND) {
+        if let Err(error) = cloud_look::serve(&mut std::io::stdin(), &mut std::io::stdout()) {
+            eprintln!("vapord: {error}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     // The full composition (singleton lock → config → state DB → runtime

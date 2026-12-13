@@ -1,4 +1,4 @@
-//! `vapor auth login|logout|status`.
+//! `vapor auth login|logout|status|account`.
 //!
 //! A profile's provider decides what signing in means: Google Drive runs
 //! an OAuth-PKCE browser flow (or reads a token for a headless host), the
@@ -14,6 +14,7 @@ use std::error::Error;
 use std::fmt::{self, Display};
 
 use serde::Serialize;
+use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest};
 use vapor_daemon::profile_removal::{RemovalOrder, SignInRefused, SignInWatch};
 use vapor_daemon::profiles::{
     ResolvedProfile, profile_id_problem, resolve_profiles, secret_key_parts,
@@ -23,6 +24,8 @@ use vapor_shared::config::VaporConfig;
 use vapor_shared::constants;
 use vapor_shared::constants::auth as codes;
 
+use super::cloud::Ask;
+use super::folders::not_the_answer;
 use super::refusal::Refusal;
 
 /// What a sign-in is for. The profile can be one that does not exist
@@ -54,6 +57,9 @@ pub enum AuthError {
     AmbiguousProfile(Vec<String>),
     /// No profile exists yet: there is nothing to sign in for.
     NoProfile,
+    /// No profile has the id, or no profile exists and none was named,
+    /// and no sign-in waits for it. Holds the id that was named.
+    NotSignedIn(Option<String>),
     /// The profile's provider has nothing to sign in to.
     NoSignIn {
         profile: String,
@@ -96,6 +102,16 @@ impl Display for AuthError {
                 f,
                 "no sync profile yet; set Vapor up with `vapor init`, or name the provider to \
                  sign in to before that: --provider <provider>"
+            ),
+            Self::NotSignedIn(None) => write!(
+                f,
+                "no sync profile and no sign-in yet; sign in with `vapor auth login --provider \
+                 <provider>`, or set Vapor up with `vapor init`"
+            ),
+            Self::NotSignedIn(Some(id)) => write!(
+                f,
+                "no profile '{id}' and no sign-in for it yet; sign in first: `vapor auth login \
+                 --profile {id} --provider <provider>`"
             ),
             Self::AmbiguousProfile(known) => write!(
                 f,
@@ -165,6 +181,7 @@ impl From<AuthError> for Refusal {
             AuthError::Removed(SignInRefused::ProfileRemoved { .. }) => {
                 codes::REFUSAL_SIGN_IN_FAILED
             }
+            AuthError::NotSignedIn(_) => constants::folders::REFUSAL_SIGN_IN_REQUIRED,
             AuthError::UnknownProfile { .. }
             | AuthError::AmbiguousProfile(_)
             | AuthError::NoProfile
@@ -193,10 +210,8 @@ pub fn token_name(profile_id: &str, provider: &str) -> String {
     key(profile_id, provider)
 }
 
-const TOKEN: &str = "token";
-
 fn key(profile_id: &str, provider: &str) -> String {
-    vapor_daemon::profiles::secret_key(profile_id, provider, TOKEN)
+    vapor_daemon::profiles::secret_key(profile_id, provider, vapor_daemon::profiles::TOKEN)
 }
 
 fn needs_sign_in(provider: &str) -> bool {
@@ -230,11 +245,21 @@ pub fn select_profile(
     }
 }
 
-/// What a sign-in is for: the profile as [`select_profile`] finds it,
-/// or with `provider` a profile that does not exist yet. That one has
-/// the id given, or the id of the first profile while the install has
-/// none.
+/// What a sign-in is for ([`target`]), when its provider has one.
 pub fn login_target(
+    config: &VaporConfig,
+    requested: Option<&str>,
+    provider: Option<&str>,
+) -> Result<Account, AuthError> {
+    let account = target(config, requested, provider)?;
+    require_sign_in(&account)?;
+    Ok(account)
+}
+
+/// The profile as [`select_profile`] finds it, or with `provider` a
+/// profile that does not exist yet. That one has the id given, or the
+/// id of the first profile while the install has none.
+pub fn target(
     config: &VaporConfig,
     requested: Option<&str>,
     provider: Option<&str>,
@@ -243,29 +268,27 @@ pub fn login_target(
         .map(super::profiles::known_provider)
         .transpose()
         .map_err(|error| AuthError::Invalid(error.to_string()))?;
-    let account = match (select_profile(config, requested), provider) {
+    match (select_profile(config, requested), provider) {
         (Ok(profile), Some(provider)) if provider != profile.provider_kind => {
-            return Err(AuthError::OtherProvider {
+            Err(AuthError::OtherProvider {
                 profile: profile.id,
                 provider: profile.provider_kind,
                 requested: provider,
-            });
+            })
         }
-        (Ok(profile), _) => Account::of(&profile),
+        (Ok(profile), _) => Ok(Account::of(&profile)),
         (Err(AuthError::UnknownProfile { .. } | AuthError::NoProfile), Some(provider)) => {
             let id = requested.unwrap_or(constants::profile::DEFAULT_PROFILE_ID);
             if let Some(problem) = profile_id_problem(id) {
                 return Err(AuthError::Invalid(problem));
             }
-            Account {
+            Ok(Account {
                 profile_id: id.to_string(),
                 provider,
-            }
+            })
         }
-        (Err(error), _) => return Err(error),
-    };
-    require_sign_in(&account)?;
-    Ok(account)
+        (Err(error), _) => Err(error),
+    }
 }
 
 /// The sign-ins in the store that are for no profile of `config`: an
@@ -276,7 +299,7 @@ fn pending_sign_ins(stored: &[String], config: &VaporConfig) -> Vec<Account> {
         .iter()
         .filter_map(|name| secret_key_parts(name))
         .filter(|(profile_id, provider, item)| {
-            *item == TOKEN
+            *item == vapor_daemon::profiles::TOKEN
                 && needs_sign_in(provider)
                 && !profiles.iter().any(|profile| profile.id == *profile_id)
         })
@@ -298,6 +321,102 @@ pub fn pending_provider(
         .into_iter()
         .find(|account| account.profile_id == profile_id)
         .map(|account| account.provider))
+}
+
+/// Whose account a profile is signed in to. No file and no log has it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountReport {
+    pub profile_id: String,
+    pub provider: String,
+    /// `null` when the provider does not say.
+    pub email: Option<String>,
+}
+
+impl AccountReport {
+    pub fn render_text(&self) -> String {
+        let provider = constants::provider::display_name(&self.provider);
+        match &self.email {
+            Some(email) => format!(
+                "Profile {} is signed in to {provider} as {email}.",
+                self.profile_id
+            ),
+            None if !needs_sign_in(&self.provider) => format!(
+                "Profile {} syncs with {provider}, which has no account.",
+                self.profile_id
+            ),
+            None => format!(
+                "Profile {} is signed in to {provider}, which does not say whose account it is.",
+                self.profile_id
+            ),
+        }
+    }
+}
+
+/// The profile that `vapor auth account` is about: one that exists, or,
+/// when no profile has the id, the sign-in that waits for it. With no
+/// profile at all, an id is one that a sign-in can be for. A sign-in of
+/// one of the `removals` waits for no profile. `no_store` is why the
+/// host has no store, when it has none.
+pub fn account_target(
+    store: &dyn SecretStore,
+    no_store: Option<&str>,
+    config: &VaporConfig,
+    removals: &[RemovalOrder],
+    requested: Option<&str>,
+) -> Result<Account, AuthError> {
+    let error = match select_profile(config, requested) {
+        Ok(profile) => return Ok(Account::of(&profile)),
+        Err(error @ (AuthError::UnknownProfile { .. } | AuthError::NoProfile)) => error,
+        Err(error) => return Err(error),
+    };
+    if let Some(reason) = no_store {
+        return Err(AuthError::Store(SecretStoreError::Unavailable(
+            reason.to_string(),
+        )));
+    }
+    let id = requested.unwrap_or(constants::profile::DEFAULT_PROFILE_ID);
+    let waiting = pending_sign_ins(&stored_names(store)?, config)
+        .into_iter()
+        .filter(|account| {
+            !removals
+                .iter()
+                .any(|removal| removal.profile_id == account.profile_id)
+        })
+        .find(|account| account.profile_id == id);
+    match (waiting, error) {
+        (Some(account), _) => Ok(account),
+        (None, AuthError::NoProfile) => Err(AuthError::NotSignedIn(None)),
+        (None, AuthError::UnknownProfile { requested, known }) if known.is_empty() => {
+            Err(AuthError::NotSignedIn(Some(requested)))
+        }
+        (None, error) => Err(error),
+    }
+}
+
+/// `vapor auth account`. A provider with no sign-in has no account, and
+/// nothing is asked.
+pub fn account_report(account: Account, ask: &mut Ask<'_>) -> Result<AccountReport, CloudRefusal> {
+    if !needs_sign_in(&account.provider) {
+        return Ok(AccountReport {
+            profile_id: account.profile_id,
+            provider: account.provider,
+            email: None,
+        });
+    }
+    let answer = ask(&CloudRequest {
+        provider: account.provider.clone(),
+        profile_id: account.profile_id.clone(),
+        look: CloudLook::Account,
+    });
+    match answer {
+        CloudAnswer::Account { email } => Ok(AccountReport {
+            profile_id: account.profile_id,
+            provider: account.provider,
+            email,
+        }),
+        other => Err(not_the_answer(other)),
+    }
 }
 
 /// The profile id a sign-out acts on. It is [`select_profile`], with
@@ -356,11 +475,9 @@ impl NewSignIn {
         &self.token
     }
 
-    /// Tells the browser that the sign-in is stored, and gives the
-    /// token.
-    pub fn stored(self) -> String {
+    /// Tells the browser that the sign-in is stored.
+    pub fn stored(self) {
         self.browser.signed_in();
-        self.token
     }
 }
 
@@ -380,13 +497,13 @@ impl From<String> for NewSignIn {
 /// or a token is read. The write refuses it all the same when the store
 /// changed in the meantime, and `watch` refuses it when the profile was
 /// removed. The browser hears that it is signed in when the store holds
-/// the sign-in. Returns the token that was stored.
+/// the sign-in.
 pub fn login_with(
     store: &dyn SecretStore,
     account: &Account,
     watch: &SignInWatch,
     sign_in: impl FnOnce() -> Result<NewSignIn, Refusal>,
-) -> Result<String, Refusal> {
+) -> Result<(), Refusal> {
     store
         .ready_for_write()
         .map_err(|error| refused(&account.profile_id, error))?;
@@ -403,7 +520,8 @@ pub fn login_with(
             Err(error) => Err(AuthError::Store(error)),
         },
     )?;
-    Ok(sign_in.stored())
+    sign_in.stored();
+    Ok(())
 }
 
 fn refused(profile_id: &str, error: SecretStoreError) -> AuthError {
@@ -604,7 +722,7 @@ pub fn run_gdrive_pkce_flow() -> Result<NewSignIn, Refusal> {
         ..
     } = oauth::client_credentials().ok_or_else(|| Refusal {
         code: codes::REFUSAL_PROVIDER_UNAVAILABLE,
-        message: no_google_client(),
+        message: oauth::no_client(),
     })?;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| {
@@ -676,14 +794,6 @@ pub fn run_gdrive_pkce_flow() -> Result<NewSignIn, Refusal> {
         token: serde_json::to_string(&tokens).map_err(not_signed_in)?,
         browser,
     })
-}
-
-/// Why this build cannot sign in to Google Drive.
-pub fn no_google_client() -> String {
-    format!(
-        "this build has no Google Drive OAuth client and {} is not set. Create an OAuth client (Desktop app) in the Google Cloud console and export it, or build with it set; see docs/operations/provider-auth-operations.md",
-        constants::env::VAPOR_GDRIVE_CLIENT_ID
-    )
 }
 
 /// Why a wait for the redirect of the provider ended with no code.
@@ -1483,8 +1593,7 @@ pub(super) mod tests {
 
         store.refuse_writes(None);
         let (sign_in, page) = sign_in_of_a_browser("ya29.after");
-        let token = login_with(&store, &work, &watch, || Ok(sign_in)).expect("login");
-        assert_eq!(token, "ya29.after");
+        login_with(&store, &work, &watch, || Ok(sign_in)).expect("login");
         let page = page.join().expect("browser");
         assert!(page.contains("Vapor is authorized"), "{page}");
         assert_eq!(
@@ -1600,5 +1709,109 @@ pub(super) mod tests {
         let report = status_from(&store, &config, &[], None).expect("status");
         let json = serde_json::to_string(&report).expect("serialize");
         assert!(!json.contains("ya29"), "{json}");
+    }
+
+    /// The shape of `vapor auth account --json`.
+    #[test]
+    fn the_account_of_a_profile_has_the_address_that_the_provider_gives() {
+        let work = || account("work", "gdrive");
+        for (email, text) in [
+            (Some("a@example.test"), "as a@example.test."),
+            (None, "does not say whose account"),
+        ] {
+            let email = email.map(str::to_string);
+            let report = account_report(work(), &mut |request| {
+                assert_eq!(request.look, CloudLook::Account);
+                assert_eq!(request.profile_id, "work");
+                CloudAnswer::Account {
+                    email: email.clone(),
+                }
+            })
+            .expect("an account");
+            assert_eq!(
+                serde_json::to_value(&report).expect("json"),
+                serde_json::json!({
+                    "profileId": "work", "provider": "gdrive", "email": email,
+                })
+            );
+            assert!(report.render_text().contains(text));
+        }
+        let refusal = CloudRefusal::new(constants::folders::REFUSAL_SIGN_IN_REQUIRED, "expired");
+        let refused = account_report(work(), &mut |_| CloudAnswer::Refused(refusal.clone()));
+        assert_eq!(refused, Err(refusal));
+
+        // A folder on a disk has no account, and nobody is asked.
+        let report = account_report(account("home", "filesystem"), &mut |request| {
+            panic!("a provider with no account was asked: {request:?}")
+        })
+        .expect("no account");
+        assert_eq!(
+            serde_json::to_value(&report).expect("json"),
+            serde_json::json!({ "profileId": "home", "provider": "filesystem", "email": null })
+        );
+        assert!(report.render_text().contains("has no account"));
+    }
+
+    /// A profile that exists comes first. With none, the sign-in that
+    /// waits for the id, but not one whose profile is being removed.
+    #[test]
+    fn the_account_is_of_the_profile_or_of_the_sign_in_that_waits_for_it() {
+        let store = InMemorySecretStore::new();
+        signed_in_as(&store, &account("default", "gdrive"), "ya29.test");
+        let none = VaporConfig::default();
+        let home = config_with(&[("home", "filesystem")]);
+
+        let found = |config, removals: &[RemovalOrder], profile| {
+            account_target(&store, None, config, removals, profile)
+        };
+        assert_eq!(
+            found(&none, &[], None).expect("waits"),
+            account("default", "gdrive")
+        );
+        assert_eq!(
+            found(&home, &[], None).expect("exists"),
+            account("home", "filesystem")
+        );
+        assert_eq!(
+            found(&home, &[], Some("default")).expect("waits"),
+            account("default", "gdrive")
+        );
+        let leaving = [RemovalOrder {
+            profile_id: "default".to_string(),
+            ..RemovalOrder::default()
+        }];
+        let refused = found(&none, &leaving, None).expect_err("removed");
+        assert_eq!(
+            Refusal::from(refused).code,
+            constants::folders::REFUSAL_SIGN_IN_REQUIRED
+        );
+        // Next to other profiles an unknown id is a mistake. With no
+        // profile at all it is one that a sign-in can be for.
+        let refused = found(&home, &[], Some("photos")).expect_err("no such profile");
+        assert_eq!(Refusal::from(refused).code, codes::REFUSAL_INVALID_REQUEST);
+        let refused = Refusal::from(found(&none, &[], Some("photos")).expect_err("no sign-in"));
+        assert_eq!(refused.code, constants::folders::REFUSAL_SIGN_IN_REQUIRED);
+        assert!(
+            refused
+                .message
+                .contains("vapor auth login --profile photos --provider"),
+            "{}",
+            refused.message
+        );
+
+        // A host with no store cannot say what waits.
+        let refused =
+            account_target(&store, Some("no keychain"), &none, &[], None).expect_err("no store");
+        let refused = Refusal::from(refused);
+        assert_eq!(refused.code, codes::REFUSAL_STORE_UNAVAILABLE);
+        assert!(
+            refused.message.contains("no keychain"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            account_target(&store, Some("no keychain"), &home, &[], None).expect("exists"),
+            account("home", "filesystem")
+        );
     }
 }

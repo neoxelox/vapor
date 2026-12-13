@@ -68,6 +68,16 @@ pub fn client_credentials() -> Option<ClientCredentials> {
     )
 }
 
+/// Why a build with no client has no Google Drive, and the way out.
+pub fn no_client() -> String {
+    format!(
+        "this build has no Google Drive OAuth client and {} is not set. Create an OAuth client \
+         (Desktop app) in the Google Cloud console and export it, or build with it set; see \
+         docs/operations/provider-auth-operations.md",
+        vapor_shared::constants::env::VAPOR_GDRIVE_CLIENT_ID
+    )
+}
+
 /// An id and its secret always come from the same place: a secret
 /// belongs to one client, and pairing the environment's id with the
 /// built-in secret would fail every token request with

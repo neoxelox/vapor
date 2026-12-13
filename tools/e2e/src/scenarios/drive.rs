@@ -299,6 +299,16 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(each_synced_file_has_a_row(ctx)),
         },
+        Scenario {
+            id: "S211",
+            name: "drive-folders-are-listed-before-a-profile-exists",
+            proves: "with Google Drive and a sign-in for no profile, vapor folders list --json gives one level of the account: files left out, two folders of one name as one row, a folder with a slash in its name with no path, and a path on the command line with the letters that Drive stores, or refused when Drive has the name in both Unicode forms; vapor auth account names the account; vapor profiles check says that the cloud folder is new and makes nothing; after the start of vapor init the daemon makes that folder and syncs into it",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| {
+                with_the_cloud_in_mind(cloud_folders_are_listed_before_a_profile_exists(ctx))
+            },
+        },
     ]
 }
 
@@ -2803,6 +2813,228 @@ fn each_synced_file_has_a_row(ctx: &mut Ctx) -> Result<(), Failure> {
         );
     }
     Ok(())
+}
+
+/// S211.
+fn cloud_folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::cli::refusal_code;
+    use crate::scenarios::folders::{ONE_LETTER, TWO_LETTERS, contents_of};
+    use serde_json::json;
+
+    let primary = ctx.primary.clone();
+    let (home, _) = ctx.drive_home(&primary)?;
+    let drive = ctx.drive()?;
+    let cloud_root = home.cloud.to_string_lossy().into_owned();
+    let root = home
+        .cloud
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| Failure::new("the cloud folder has no name"))?;
+    let run_path = format!("/{}", drive.folder());
+    // The harness made the cloud folder of the profile. It goes, so that
+    // the profile gets a new folder, which only the daemon makes.
+    drive
+        .cloud_side(&run_path, &ctx.sandbox.root.join("run-folder-side"))?
+        .remove(&root)?;
+
+    // The folders to choose from, in a folder of their own.
+    let shelf = format!("{cloud_root}-shelf");
+    let at = |name: &str| format!("{shelf}/{name}");
+    drive.make_folder(&at("Photos/2024"))?;
+    drive.make_folder(&at(ONE_LETTER))?;
+    let shelf_id = drive
+        .folder_id(&shelf)?
+        .ok_or_else(|| Failure::new("the folder to choose from has no id"))?;
+    const MADE: &str = "2026-01-02T03:04:05.000Z";
+    for name in ["Twins", "Twins", "a/b"] {
+        drive.make_folder_of_another_device(&shelf_id, name, MADE)?;
+    }
+    drive
+        .cloud_side(&shelf, &ctx.sandbox.root.join("shelf-side"))?
+        .write("notes.txt", b"notes")?;
+
+    // The onboarding signs in first. The document goes on stdin alone.
+    let cli = ctx.cli_for(&home);
+    crate::secret_agent::ensure_in_use(&cli)?;
+    let mut login = std::process::Command::new(&cli.bin);
+    login.args(["auth", "login", "--provider", "gdrive", "--token", "-"]);
+    home.apply_env(&mut login);
+    let sign_in = format!("{}\n", drive.sign_in()?.document());
+    let finished = crate::process::run_bounded(
+        login,
+        Some(sign_in.as_bytes()),
+        crate::scenario::SIGN_IN_LIMIT,
+        "vapor auth login --provider gdrive --token -",
+    )?;
+    ensure!(
+        finished.status.success() && ctx.stored_names(&home).len() == 1,
+        "a sign-in with no profile must land in the store of the sandbox: {}",
+        finished.stderr.trim()
+    );
+    // A look may write its lines in the log, and no other file.
+    let logs = home.dir.join(constants::runtime::LOGS_DIRECTORY_NAME);
+    let written = || -> Result<_, Failure> {
+        let mut found = contents_of(&home.dir)?;
+        found.retain(|path, _| !path.starts_with(&logs));
+        Ok(found)
+    };
+    let before = written()?;
+
+    // An argument can bring the accent in another Unicode form. The
+    // list is of the folder that Drive has.
+    let typed = cli.json(&[
+        "folders",
+        "list",
+        "--provider",
+        "gdrive",
+        "--path",
+        &at(TWO_LETTERS),
+        "--json",
+    ])?;
+    ensure!(
+        typed["path"] == at(ONE_LETTER),
+        "a typed accent is the one of the folder in Drive: {typed}"
+    );
+    drive.make_folder_of_another_device(&shelf_id, TWO_LETTERS, MADE)?;
+
+    let level = cli.json(&[
+        "folders",
+        "list",
+        "--provider",
+        "gdrive",
+        "--path",
+        &shelf,
+        "--json",
+    ])?;
+    let row = |name: &str, path: Option<String>, same: usize| json!({ "name": name, "path": path, "sameName": same });
+    let expected = json!({
+        "provider": "gdrive",
+        "path": shelf,
+        "parent": run_path,
+        "folders": [
+            row("a/b", None, 1),
+            row(TWO_LETTERS, Some(at(TWO_LETTERS)), 1),
+            row(ONE_LETTER, Some(at(ONE_LETTER)), 1),
+            row("Photos", Some(at("Photos")), 1),
+            row("Twins", Some(at("Twins")), 2),
+        ],
+        "truncated": false,
+    });
+    ensure!(
+        level == expected,
+        "folders list must give each name of the level one time, with no file: {level}"
+    );
+    let ambiguous = cli.run(&[
+        "folders",
+        "list",
+        "--provider",
+        "gdrive",
+        "--path",
+        &at(ONE_LETTER),
+        "--json",
+    ])?;
+    ensure!(
+        refusal_code(&ambiguous)? == constants::folders::REFUSAL_TWO_NAMES,
+        "a typed name that Drive has in two forms must be refused: {ambiguous:?}"
+    );
+    let exact = cli.json_given(
+        &["folders", "list", "--stdin", "--json"],
+        &json!({ "provider": "gdrive", "path": at(TWO_LETTERS) }),
+    )?;
+    ensure!(
+        exact["path"] == at(TWO_LETTERS) && exact["folders"] == json!([]),
+        "a path on stdin keeps its letters: {exact}"
+    );
+
+    let account = cli.json(&["auth", "account", "--json"])?;
+    ensure!(
+        account["profileId"] == constants::profile::DEFAULT_PROFILE_ID
+            && account["provider"] == constants::provider::GDRIVE
+            && account["email"]
+                .as_str()
+                .is_some_and(|email| email.contains('@')),
+        "auth account must name the account of the sign-in with no profile (fields: {:?})",
+        account
+            .as_object()
+            .map(|fields| fields.keys().collect::<Vec<_>>())
+    );
+
+    let local = home.local.to_string_lossy().into_owned();
+    let checked = cli.json(&[
+        "profiles",
+        "check",
+        "--provider",
+        "gdrive",
+        "--local",
+        &local,
+        "--cloud",
+        &cloud_root,
+        "--json",
+    ])?;
+    ensure!(
+        checked["local"]["state"] == constants::folders::STATE_NEW
+            && checked["cloud"]["state"] == constants::folders::STATE_NEW
+            && checked["problems"] == json!([]),
+        "profiles check must find two new folders and no problem: {checked}"
+    );
+    let photos = cli.json(&[
+        "profiles",
+        "check",
+        "--provider",
+        "gdrive",
+        "--cloud",
+        &at("Photos"),
+        "--json",
+    ])?;
+    ensure!(
+        photos["cloud"]["state"] == constants::folders::STATE_EXISTS,
+        "profiles check must find the folder that Drive has: {photos}"
+    );
+    ensure!(
+        written()? == before && !home.local.exists(),
+        "a look at the folders wrote on this device"
+    );
+    ensure!(
+        drive.folder_id(&cloud_root)?.is_none(),
+        "a look at the folders made the cloud folder before the start"
+    );
+
+    // The start. The daemon is the harness's own, so `--auto-launch off`.
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, false)?;
+    cli.wait_run_state(
+        constants::run_state::UNCONFIGURED,
+        crate::scenario::STARTUP_TIMEOUT,
+    )?;
+    let started = cli.json(&[
+        "init",
+        "--provider",
+        "gdrive",
+        "--local",
+        &local,
+        "--cloud",
+        &cloud_root,
+        "--auto-launch",
+        "off",
+        "--json",
+    ])?;
+    ensure!(
+        started["steps"][1] == json!({ "step": "sign-in", "state": "done" }),
+        "init must take the sign-in that was made before it: {started}"
+    );
+    let begun = Instant::now();
+    cli.wait_run_state(constants::run_state::RUNNING, TO_THE_CLOUD)?;
+    measured(ctx, "init to running with a new cloud folder", begun);
+    ensure!(
+        drive.folder_id(&cloud_root)?.is_some(),
+        "the daemon did not make the cloud folder at its first contact"
+    );
+    let side = Arc::new(drive.cloud_side(&cloud_root, &ctx.sandbox.root.join("new-folder-side"))?);
+    ctx.replace_cloud_side(&home, side.clone());
+    write_file(&home.local.join("kept.txt"), document("kept"))?;
+    wait_for_the_cloud(TO_THE_CLOUD, "kept.txt in the new cloud folder", || {
+        Ok(side.read("kept.txt")?.as_deref() == Some(document("kept").as_slice()))
+    })
 }
 
 #[cfg(test)]

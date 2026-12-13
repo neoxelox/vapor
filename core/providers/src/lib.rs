@@ -19,6 +19,7 @@ use vapor_shared::{ProviderErrorKind, ThrottleState};
 pub mod bandwidth;
 mod deletion_checks;
 pub mod filesystem;
+pub mod folders;
 pub mod gdrive;
 pub mod http;
 pub mod logging;

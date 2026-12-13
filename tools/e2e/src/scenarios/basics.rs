@@ -10,6 +10,7 @@ use crate::daemon::DaemonKind;
 use crate::host::Need;
 use crate::logs;
 use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
+use crate::scenarios::cli::refusal_code;
 use crate::{Failure, ensure};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -263,9 +264,9 @@ fn init_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     // written.
     let no_folders = cli.run(&["init", "--auto-launch", "off", "--json"])?;
     ensure!(
-        !no_folders.success() && no_folders.stderr.contains("--local <path> --cloud <path>"),
-        "init with no folders and no terminal must refuse: {}",
-        no_folders.stderr
+        refusal_code(&no_folders)? == constants::auth::REFUSAL_INVALID_REQUEST
+            && no_folders.stdout.contains("--local <path> --cloud <path>"),
+        "init with no folders and no terminal must refuse: {no_folders:?}"
     );
     ensure!(
         cli.json(&["profiles", "list", "--json"])?["profiles"] == serde_json::json!([]),
@@ -563,9 +564,9 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     // the install stays as it was.
     let no_folders = cli.run(&["profiles", "add", "--json"])?;
     ensure!(
-        !no_folders.success() && no_folders.stderr.contains("--local <path> --cloud <path>"),
-        "profiles add with no folders and no terminal must refuse: {}",
-        no_folders.stderr
+        refusal_code(&no_folders)? == constants::auth::REFUSAL_INVALID_REQUEST
+            && no_folders.stdout.contains("--local <path> --cloud <path>"),
+        "profiles add with no folders and no terminal must refuse: {no_folders:?}"
     );
     let listed = cli.json(&["profiles", "list", "--json"])?;
     ensure!(

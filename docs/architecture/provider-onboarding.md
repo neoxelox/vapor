@@ -222,12 +222,26 @@ text and stores it whole.
    it whether a removed file stays in a trash of the provider. A question
    reads that to say what an answer loses (`data-flow.md` §Decisions),
    and a provider with no line there counts as one with no trash.
-6. **Contract suite.** Run the parameterized provider contract tests
+6. **Folder browser.** Implement `FolderBrowser`
+   (`core/providers/src/folders.rs`): the folders in one folder of
+   the whole account, what is at a path, and the stored letters of a
+   typed path. An onboarding chooses the cloud folder with it before
+   the profile exists, so it looks outside every cloud root, and the
+   engine never calls it. It only reads. Wire it into
+   `core/daemon/src/cloud_look.rs`, which `vapord cloud` serves, and
+   run its contract (`folders::tests::contract`) against the provider
+   over its offline backend: one level sorted by name, files left
+   out, what is at a path, a folder that is gone, a file in the way,
+   and the letters of a typed path. Where the backend allows them,
+   test the rest offline too: one row for two folders of one name, a
+   name that no `cloudRoot` can name, and the limit of one level
+   (`LEVEL_MAX`).
+7. **Contract suite.** Run the parameterized provider contract tests
    (`core/providers/tests/provider_contract.rs`) against the new
    provider (with a scripted/in-memory backend). This is the gate for
    making the provider selectable: the Google Drive provider was kept
    inert until it passed.
-7. **Offline behavior tests.** Scripted-transport tests for: root
+8. **Offline behavior tests.** Scripted-transport tests for: root
    ensure/create, upload (small + chunked/resumable if applicable),
    download, delete, changes mapping, cursor expiry, rate-limit
    classification, auth-failure classification. An upload whose file
@@ -241,7 +255,7 @@ text and stores it whole.
    with ids tests a start:
    a new provider that got its ids back reports a renamed folder and a
    renamed file with both paths, and a removal by its path.
-8. **Docs + tasks.** Update `docs/architecture/README.md` if you add
+9. **Docs + tasks.** Update `docs/architecture/README.md` if you add
    docs, the per-surface task file, and `CHANGELOG.md` in the same
    change set (AGENTS.md §10).
 
