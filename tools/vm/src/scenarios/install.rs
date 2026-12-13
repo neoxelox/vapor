@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
-use vapor_e2e::{Failure, ensure};
+use vapor_e2e::{Failure, ensure, fail};
 use vapor_platform::service::contract::{LABEL_PREFIX, POINTS};
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
@@ -37,7 +37,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V01",
             name: "install",
-            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, and starts nothing",
+            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Lucide icons and of each Rust crate in the app, and starts nothing",
             guest: GuestKind::Fresh,
             run: install,
         },
@@ -136,6 +136,7 @@ fn install(ctx: &mut Ctx) -> Result<(), Failure> {
         "{CLI_PATH} must link to the CLI inside the app, it links to `{}`",
         link.trim()
     );
+    ensure_notices(ctx)?;
     // A new login shell of the user finds `vapor` by name. The shell
     // starts with an empty environment, so the search path is the one
     // macOS gives a user, not one that the harness set.
@@ -163,6 +164,48 @@ fn install(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
     ctx.shot("installed")
+}
+
+/// The licence notices of the work of other projects in the installed
+/// app: the Lucide icons, then a line and a text for each Rust crate
+/// that the two binaries link. `clap` is in the CLI, and `ring` and
+/// `rusqlite` are in both.
+fn ensure_notices(ctx: &Ctx) -> Result<(), Failure> {
+    let notices = ctx.guest.sh_ok(&format!(
+        "cat '{APP_PATH}/Contents/Resources/Acknowledgments.txt'"
+    ))?;
+    ensure!(
+        notices.contains("Lucide (https://lucide.dev)") && notices.contains("ISC License"),
+        "the notices in the app do not hold the licence of the Lucide icons"
+    );
+    let Some((_, rust)) = notices.split_once("\nRust crates\n") else {
+        fail!("the notices in the app do not hold the notices of the Rust crates");
+    };
+    let count: Option<usize> = rust
+        .lines()
+        .find_map(|line| line.strip_prefix("The programs hold the code of the "))
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|number| number.parse().ok());
+    let index: Vec<&str> = rust
+        .split("\n====")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.ends_with(']') && line.contains(": "))
+        .collect();
+    ensure!(
+        count.is_some_and(|count| count > 0 && count == index.len()),
+        "the notices in the app say {count:?} crates and list {}",
+        index.len()
+    );
+    for linked in ["clap ", "ring ", "rusqlite "] {
+        ensure!(
+            index.iter().any(|line| line.starts_with(linked)),
+            "the notices in the app list no crate `{}`",
+            linked.trim()
+        );
+    }
+    Ok(())
 }
 
 fn first_start(ctx: &mut Ctx) -> Result<(), Failure> {

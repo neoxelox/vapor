@@ -43,9 +43,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 pkgutil --expand-full "$PACKAGE" "$work/expanded"
 # A file with another text in the place of the notices is no notice.
-grep -q "ISC License" \
-  "$work/expanded/Vapor.pkg/Payload/Applications/Vapor.app/Contents/Resources/Acknowledgments.txt" \
+# `ring` is a crate that both binaries link.
+notices="$work/expanded/Vapor.pkg/Payload/Applications/Vapor.app/Contents/Resources/Acknowledgments.txt"
+grep -q "ISC License" "$notices" \
   || fail "the notices in the installer do not hold the licence of the Lucide icons"
+grep -qx "Rust crates" "$notices" && grep -Eq '^ring [0-9][^ ]*: ' "$notices" \
+  || fail "the notices in the installer do not hold the notices of the Rust crates"
 [[ -x "$work/expanded/Vapor.pkg/Scripts/postinstall" ]] \
   || fail "the installer has no postinstall script, so nothing links the CLI"
 grep -q 'hostArchitectures="arm64"' "$work/expanded/Distribution" \

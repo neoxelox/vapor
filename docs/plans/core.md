@@ -186,6 +186,13 @@ signs (`AGENTS.md` §7).
   surfaces. Environment: `release-linux`.
 - CLI: no artifact of its own. It ships inside each package.
 
+Each package carries the licence notices of the Rust crates that its
+binaries link. `tools/notices` writes them for the target of the
+package, from the crate sources that its build fetched, with no
+network. The Mac app keeps them in
+`Contents/Resources/Acknowledgments.txt`; the Windows and the Linux
+packages run the same tool with their target.
+
 ## 7) The `vapor` CLI
 
 Binary name: **`vapor`** (the daemon binary stays `vapord`). The CLI is the

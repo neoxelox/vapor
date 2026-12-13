@@ -383,23 +383,6 @@ runners. What remains before Linux ships a surface:
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
-- [ ] P-79 Put the licence notices of the code of other projects into
-      each install package. The Rust crates that `vapor` and `vapord`
-      link have licences that ask for their notice with each copy, and
-      the Mac app carries none of them. Its file for such notices is
-      `Contents/Resources/Acknowledgments.txt`, which
-      `apps/macos/scripts/package.sh` writes. It holds the notice of
-      the Lucide icons today.
-      - Not checked: which licences the crates of the two binaries
-        have, and which tool writes their texts from `Cargo.lock`.
-        `cargo deny` reads the licences for the lint, and it writes no
-        text.
-      - Done when: a package build writes the notice of each crate in
-        the two binaries into that file, with no network; the build
-        fails for a crate with no licence text; and the Windows and the
-        Linux packages carry the same notices when they ship. Found
-        while the signs of the menu bar mark took their glyphs from
-        Lucide, 2026-12-11.
 
 ## Backlog
 

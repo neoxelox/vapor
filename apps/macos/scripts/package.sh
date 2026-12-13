@@ -163,10 +163,20 @@ echo "[package] Building release daemon + CLI executables"
 source "$ROOT_DIR/scripts/dotenv.sh"
 vapor_load_build_env "$ROOT_DIR"
 vapor_report_build_env "package"
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" \
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
   --package vapor-daemon --bin vapord \
   --package vapor-cli --bin vapor \
   --release
+
+# The notices of the Rust crates that the two binaries link, from the
+# licence files of the sources that the build fetched. It reads no
+# network, and it stops the package for a crate with no licence text
+# (tools/README.md).
+echo "[package] Writing the notices of the Rust crates"
+rust_notices="$(cargo run --manifest-path "$ROOT_DIR/Cargo.toml" --locked --offline --quiet \
+  --package vapor-notices -- \
+  --manifest-path "$ROOT_DIR/Cargo.toml" --target aarch64-apple-darwin \
+  --package vapor-cli --package vapor-daemon)"
 
 binary_path="$ROOT_DIR/apps/macos/.build/release/$EXECUTABLE_NAME"
 if [[ ! -f "$binary_path" ]]; then
@@ -323,6 +333,8 @@ iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
   echo "Lucide (https://lucide.dev): the glyphs of the signs on the menu bar icon."
   echo
   cat "$LUCIDE_LICENSE"
+  echo
+  echo "$rust_notices"
 } >"$resources_dir/Acknowledgments.txt"
 
 # Inside-out signing: the daemon and the CLI are signed first, each with

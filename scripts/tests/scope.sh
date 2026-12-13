@@ -134,6 +134,7 @@ case_core_files_of_the_runtime() {
 case_core_files_of_the_build() {
   expect_core_files \
     scripts/lint.sh \
+    tools/notices/src/lib.rs \
     .github/workflows/test.yml \
     Cargo.lock \
     VERSION

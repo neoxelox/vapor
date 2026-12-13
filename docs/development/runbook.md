@@ -2,7 +2,7 @@
 
 ## Repository bootstrap
 
-- Rust workspace: root `Cargo.toml` with crates in `core/daemon`, `core/providers`, `core/shared`, `core/ipc`, `core/platform`, `core/lifecycle`, and `core/cli`, plus the development tools under `tools/` (`tools/e2e` and `tools/soak`, never shipped; see `tools/README.md`).
+- Rust workspace: root `Cargo.toml` with crates in `core/daemon`, `core/providers`, `core/shared`, `core/ipc`, `core/platform`, `core/lifecycle`, and `core/cli`, plus the development tools under `tools/`, never shipped (see `tools/README.md`).
 - Daemon binary: `vapord`.
 - CLI binary: `vapor` (`core/cli`).
 - Swift package: `apps/macos/Package.swift` (`Vapor`, `VaporCore`); macOS-only.

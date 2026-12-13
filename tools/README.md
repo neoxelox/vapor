@@ -25,6 +25,18 @@ and `test` cover them, but never ship in a release artifact.
   point `./scripts/fuzz.sh`; process doc
   `docs/architecture/testing-strategy.md` (Fuzz tests).
 
+- `notices/`: `vapor-notices`, which writes the licence notices of the
+  Rust crates that a program links, from the licence files of their
+  sources, with no network. It reads `cargo tree`, which needs only the
+  crates that the build of that program fetched. In an `OR` it takes
+  the first licence of its order (MIT first). It stops for a crate with
+  no licence text, a licence text that is not what the crate says, and
+  a licence that `deny.toml` does not accept; a test keeps its list and
+  the list of `deny.toml` the same. `apps/macos/scripts/package.sh`
+  runs it for `Contents/Resources/Acknowledgments.txt`, and its Tier 1
+  test runs it for the host on every pull request, so a new crate with
+  no licence text fails there.
+
 - `soak/`: `vapor-soak`, the Tier S driver: hours of seeded file
   churn on both sides of a real daemon, fault injection, and a
   model-checked no-loss oracle after every phase. Reuses the harness

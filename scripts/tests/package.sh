@@ -31,7 +31,8 @@ expect() {
 make_app() {
   local app="$1" executable
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-  echo "ISC License" >"$app/$NOTICES"
+  printf 'ISC License\n\nRust crates\n\nring 0.17.14: Apache-2.0 AND ISC [Apache-2.0 AND ISC]\n' \
+    >"$app/$NOTICES"
   cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -147,6 +148,11 @@ an_installer_without_the_notices_fails() {
   make_installer "$work" other false
   check "$SCRIPTS/verify-package.sh" "$work/other.pkg"
   expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
+
+  echo "ISC License" >"$notices"
+  make_installer "$work" lucide false
+  check "$SCRIPTS/verify-package.sh" "$work/lucide.pkg"
+  expect 1 "the notices in the installer do not hold the notices of the Rust crates"
 
   rm "$notices"
   make_installer "$work" none false
