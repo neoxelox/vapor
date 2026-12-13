@@ -239,6 +239,59 @@ impl ListedCloudTrash {
         restore(edge, id, &self.files, &tags)
     }
 
+    /// Takes the file `id` out of the trash, when the trash held it at
+    /// the list, for a place that is not in the cloud folder. `bring`
+    /// gets the path of the file, copies it, and returns where the copy
+    /// is; it fails when the file left the trash before the copy was
+    /// whole. The file leaves the trash only once `bring` made the copy.
+    /// A file that leaves the trash after that, by an empty, a purge, or
+    /// another restore, leaves the copy as it is: it can be the last
+    /// one. A file that stays in the trash takes its copy away again, so
+    /// that no second restore makes a second copy.
+    pub fn take_out(
+        &self,
+        id: &str,
+        bring: impl FnOnce(&Path) -> io::Result<PathBuf>,
+    ) -> Result<PathBuf, ProviderError> {
+        self.take_out_with(id, bring, |file| fs::remove_file(file))
+    }
+
+    /// [`Self::take_out`], which removes the file from the trash with
+    /// `remove`.
+    fn take_out_with(
+        &self,
+        id: &str,
+        bring: impl FnOnce(&Path) -> io::Result<PathBuf>,
+        remove: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<PathBuf, ProviderError> {
+        let edge = self.edge.as_ref().ok_or_else(|| no_edge(&self.root, id))?;
+        let (file, _) = file_to_restore(edge, id, &self.files)?;
+        let copy = bring(&file).map_err(|error| {
+            if fs::symlink_metadata(&file).is_err() {
+                no_file(&self.root, id)
+            } else {
+                not_put_back(id, &error)
+            }
+        })?;
+        let copied = fs::symlink_metadata(&copy)
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .map(|metadata| SeenFile::of(&metadata));
+        let seen = self.files.get(&file).copied();
+        let still_held = || seen.is_some_and(|seen| is_the_file_read(&file, seen));
+        if still_held()
+            && let Err(error) = remove(&file)
+            // A removal can fail after it took the file, as on a mount
+            // that lost the answer: the copy is the last one then.
+            && still_held()
+        {
+            return Err(copy_taken_back(id, &copy, copied, &error));
+        }
+        let tags = OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()));
+        tidy_after(edge, &file, &copy, &tags);
+        Ok(copy)
+    }
+
     /// Removes the files that the trash held at the list, for good.
     /// Returns how many went.
     pub fn empty(&self) -> usize {
@@ -329,6 +382,59 @@ fn restore(
     seen: &ReadFiles,
     tags: &OpIdTagStore,
 ) -> Result<RemotePath, ProviderError> {
+    let (file, wanted) = file_to_restore(edge, id, seen)?;
+    let day = id.split('/').next().unwrap_or(id);
+    let restored =
+        place_back(edge, &file, &wanted, day).map_err(|error| not_put_back(id, &error))?;
+    tidy_after(edge, &file, &root_path(edge.root(), &restored), tags);
+    Ok(restored)
+}
+
+fn not_put_back(id: &str, error: &io::Error) -> ProviderError {
+    ProviderError::permanent(format!("cannot put {id} back: {error}"))
+}
+
+/// The answer when the file `id` stays in the trash after its copy at
+/// `copy` was made: the copy goes again, when `copy` is still the file
+/// `copied` that the restore made, and the answer says so.
+fn copy_taken_back(
+    id: &str,
+    copy: &Path,
+    copied: Option<SeenFile>,
+    error: &io::Error,
+) -> ProviderError {
+    let stays = format!("cannot take {id} out of the trash: {error}; it stays there");
+    if !copied.is_some_and(|copied| is_the_file_read(copy, copied)) {
+        return ProviderError::permanent(format!(
+            "{stays}, and {} is not the copy that the restore made, so it stays as it is",
+            copy.display()
+        ));
+    }
+    match fs::remove_file(copy) {
+        Ok(()) => ProviderError::permanent(stays),
+        Err(left) => ProviderError::permanent(format!(
+            "{stays}, and a copy of it stays at {} ({left})",
+            copy.display()
+        )),
+    }
+}
+
+/// Ends a restore of `file`, which left the trash and is at `restored`
+/// now. A tag in an attribute went with the file; a tag in a side file
+/// stayed at the old path, and would keep its folder in the trash.
+fn tidy_after(edge: &TrashEdge, file: &Path, restored: &Path, tags: &OpIdTagStore) {
+    let _ = tags.remove(restored);
+    let _ = tags.remove(file);
+    remove_empty_trash_folders(edge.trash(), file);
+}
+
+/// The file `id` of the trash that `edge` reads, and the path that it
+/// had in the cloud folder. Only a file in `seen` is one.
+fn file_to_restore(
+    edge: &TrashEdge,
+    id: &str,
+    seen: &ReadFiles,
+) -> Result<(PathBuf, RemotePath), ProviderError> {
     let root = edge.root();
     let not_there = || no_file(root, id);
     let names: Vec<&str> = id.split('/').collect();
@@ -364,14 +470,7 @@ fn restore(
         return Err(not_there());
     }
     let wanted = RemotePath::new(original.join("/")).map_err(|_| not_there())?;
-    let restored = place_back(edge, &file, &wanted, names[0])
-        .map_err(|error| ProviderError::permanent(format!("cannot put {id} back: {error}")))?;
-    // A tag in an attribute moved with the file; a tag in a side file
-    // stayed at the old path, and would keep its folder in the trash.
-    let _ = tags.remove(&root_path(root, &restored));
-    let _ = tags.remove(&file);
-    remove_empty_trash_folders(&trash, &file);
-    Ok(restored)
+    Ok((file, wanted))
 }
 
 /// Removes `files` of the trash that `edge` reads, and then the
@@ -943,6 +1042,132 @@ mod tests {
             "the empty folders of the trash stay"
         );
         assert!(cloud.trash().is_dir(), "the trash folder itself stays");
+    }
+
+    #[test]
+    fn a_file_leaves_the_trash_for_another_folder_only_once_its_copy_is_there() {
+        let cloud = Cloud::new();
+        let file = cloud.discarded("2026-12-06/docs/a.txt", b"a");
+        let tags = cloud.provider.tag_store();
+        tags.write_op_id(&file, "op-of-the-last-upload")
+            .expect("tag");
+        let copy = cloud._dir.path().join("copy.txt");
+        let trash = cloud.listed();
+        let id = "2026-12-06/docs/a.txt";
+
+        let error = trash
+            .take_out(id, |_| Err(io::Error::other("the disk is full")))
+            .expect_err("no copy");
+        assert!(error.message.contains("the disk is full"), "{error:?}");
+        assert_eq!(fs::read(&file).expect("kept"), b"a");
+
+        let taken = trash.take_out(id, |from| {
+            assert_eq!(from, file);
+            fs::copy(from, &copy).map(|_| copy.clone())
+        });
+        assert_eq!(taken.expect("taken out"), copy);
+        assert_eq!(tags.read_op_id(&copy), None, "it is nobody's upload");
+        assert!(!cloud.trash().join("2026-12-06").exists(), "it stays");
+
+        // A file that took the path during the copy is another deletion.
+        cloud.discarded(id, b"a");
+        let trash = cloud.listed();
+        trash
+            .take_out(id, |from| {
+                fs::remove_file(from)?;
+                fs::write(from, b"another").map(|()| copy.clone())
+            })
+            .expect("taken out");
+        assert_eq!(fs::read(&file).expect("kept"), b"another");
+        let gone = cloud.listed().take_out("2026-12-06/b.txt", |_| {
+            panic!("no file to copy");
+        });
+        assert_eq!(gone.expect_err("no item").kind, ProviderErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_file_that_leaves_the_trash_after_its_copy_keeps_the_copy_and_one_before_gives_none() {
+        let cloud = Cloud::new();
+        let id = "2026-12-06/docs/a.txt";
+        let file = cloud.discarded(id, b"a");
+        let copy = cloud._dir.path().join("copy.txt");
+
+        // An empty or a purge took it once the copy was whole: the copy
+        // is the last one.
+        let taken = cloud.listed().take_out(id, |from| {
+            fs::copy(from, &copy)?;
+            fs::remove_file(from).map(|()| copy.clone())
+        });
+        assert_eq!(taken.expect("the copy stays"), copy);
+        assert_eq!(fs::read(&copy).expect("copy"), b"a");
+        assert!(!file.exists());
+
+        // A removal that took the file and then failed, as on a mount
+        // that lost the answer.
+        fs::remove_file(&copy).expect("a new start");
+        cloud.discarded(id, b"a");
+        let taken = cloud.listed().take_out_with(
+            id,
+            |from| fs::copy(from, &copy).map(|_| copy.clone()),
+            |file| {
+                fs::remove_file(file)?;
+                Err(io::Error::other("the answer was lost"))
+            },
+        );
+        assert_eq!(taken.expect("the copy stays"), copy);
+        assert_eq!(fs::read(&copy).expect("copy"), b"a");
+        assert!(!file.exists());
+
+        cloud.discarded(id, b"a");
+        let gone = cloud.listed().take_out(id, |from| {
+            fs::remove_file(from)?;
+            Err(io::Error::new(io::ErrorKind::NotFound, "it went"))
+        });
+        assert_eq!(gone.expect_err("no copy").kind, ProviderErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_leave_the_trash_takes_its_copy_away_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let cloud = Cloud::new();
+        let id = "2026-12-06/docs/a.txt";
+        let file = cloud.discarded(id, b"a");
+        let folder = file.parent().expect("folder").to_path_buf();
+        let copy = cloud._dir.path().join("copy.txt");
+        let trash = cloud.listed();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).expect("read only");
+
+        let refused = trash.take_out(id, |from| fs::copy(from, &copy).map(|_| copy.clone()));
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("writable");
+        let error = refused.expect_err("it stays in the trash");
+        assert!(error.message.contains("it stays there"), "{error:?}");
+        assert!(!copy.exists(), "a second restore makes no second copy");
+        assert_eq!(fs::read(&file).expect("kept"), b"a");
+        assert_eq!(cloud.listed().entries().len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_took_the_path_of_the_copy_stays_when_the_restore_takes_the_copy_back() {
+        let cloud = Cloud::new();
+        let id = "2026-12-06/docs/a.txt";
+        let file = cloud.discarded(id, b"a");
+        let copy = cloud._dir.path().join("copy.txt");
+        let other = cloud._dir.path().join("other.txt");
+
+        let refused = cloud.listed().take_out_with(
+            id,
+            |from| fs::copy(from, &copy).map(|_| copy.clone()),
+            |_| {
+                fs::write(&other, b"the user's")?;
+                fs::rename(&other, &copy)?;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"))
+            },
+        );
+        let error = refused.expect_err("it stays in the trash");
+        assert!(error.message.contains("not the copy"), "{error:?}");
+        assert_eq!(fs::read(&copy).expect("kept"), b"the user's");
+        assert_eq!(fs::read(&file).expect("kept"), b"a");
     }
 
     #[test]

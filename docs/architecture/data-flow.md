@@ -392,6 +392,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    runtime of a profile asks its provider (`purge_trash`), also for a
    paused profile and one held behind a question, once its cloud root
    is taken and while it holds it: not while it asks about the root.
+   A `pull-only` profile, with or without a runtime, does not purge
+   that trash, because it deletes nothing in the cloud: a device that
+   can put a file there purges it by its own `trash.retentionDays`.
    The provider purges only while the marker of the folder at the
    path holds the identity that it took the root with, one day at a
    time under the lock that a take of room holds, so a take waits for
@@ -434,6 +437,37 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    made. A new file at the path with the same node, size, and time is
    not told apart. Windows gives no node, and there the size and the
    time decide.
+   The mode of the profile says what this device may do with its
+   trash. In `pull-only` the cloud decides what the device has: a
+   restore of an item of either place refuses with the code
+   `trash-pull-only` and changes nothing, `empty --location cloud`
+   refuses with it too, and a plain `empty` passes over the trash of
+   the cloud folder and names it in `passedOver`. In `push-only` an
+   item of the trash of the cloud folder comes back to the local
+   folder, as a copy, and the mirror sends it: back in the cloud folder
+   alone, the mirror would remove it again. The copy and its name are
+   durable before the file leaves the trash, with one flush of the
+   drive for the copy and one for its name, so a loss of power loses
+   neither; on Windows the name has no flush of its own. A file that
+   cannot leave the trash takes its copy away again, so no second
+   restore makes a second copy. A file that left the trash before the
+   copy was whole leaves no copy, and the restore answers `trash-gone`.
+   A file that an empty, a purge, or another restore takes after that
+   leaves the copy: it can be the last one. With no local folder, the
+   restore refuses. `list` gives each item its `restoresTo`, the path
+   that a restore puts it at while that path is free, or its
+   `refusal`, and each place its `refusal`, so a surface needs no rule
+   of its own. A profile in `pull-only` restores nothing, wherever the
+   path of the item is. Otherwise nothing mirrors the path of an item
+   of this device that is not in the local folder of its profile now
+   (a profile that left `vapor.json`, or one that moved its folder): it
+   goes back to its path, except into the local folder of a
+   `pull-only` profile, as `vapor.json` names it or with its links
+   resolved. With a `vapor.json` that cannot be used, the daemon syncs
+   nothing and the mode of no profile is known: a restore of any item
+   and `empty --location cloud` refuse with `configuration-unreadable`
+   before they look for anything, and the trash of this device can
+   still be emptied.
    A file on a disk mounted in the trash is neither listed, restored,
    nor removed: a walk of the trash never enters a disk. The command
    holds no lock of the daemon. A take of room or the purge that
@@ -443,7 +477,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    a full volume. A restored file comes back at its path, or next to
    it when the path is taken, with no op-id, and syncs as a file that
    is new in the cloud: a daemon that runs the profile brings it to
-   this device as a change of the cloud. A restore makes no folder on
+   this device as a change of the cloud. In `push-only` it comes to
+   the same path in the local folder, or next to it, and syncs as a
+   file that is new on this device. A restore makes no folder on
    a disk mounted in the cloud folder: the file stays in the trash.
    `empty` asks once for this device and once for each cloud folder.
    `list` names each place that it could not read, with the reason,

@@ -107,7 +107,9 @@ public enum AccessibilityID {
     public static let count = "trash.count"
     public static let empty = "trash.empty"
     public static let emptying = "trash.emptying"
-    public static let restoredBeside = "trash.restored-beside"
+    public static let restoredElsewhere = "trash.restored-elsewhere"
+    /// Why no item of a `pull-only` profile has a Restore.
+    public static let pullOnly = "trash.pull-only"
     public static let notRestored = "trash.not-restored"
     /// The trash of this device, or the one of the cloud folder, could
     /// not be read.

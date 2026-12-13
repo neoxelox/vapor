@@ -719,6 +719,9 @@ pub mod trash {
     pub const REFUSED_GONE: &str = "trash-gone";
     pub const REFUSED_BLOCKED: &str = "trash-blocked";
     pub const REFUSED_RESTORE: &str = "trash-restore-failed";
+    /// The profile is `pull-only`: this device restores nothing, and
+    /// deletes nothing in the cloud.
+    pub const REFUSED_PULL_ONLY: &str = "trash-pull-only";
 }
 
 pub mod sync_mode {

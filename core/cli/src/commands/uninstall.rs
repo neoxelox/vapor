@@ -1082,14 +1082,18 @@ impl Found {
         if empty {
             // A folder of a profile can be a link, which the removal
             // below takes as a link.
-            trash_cmd::empty(trash_cmd::empty_places(
-                &self.config.config,
-                &root,
-                &self.device_id,
-                &target.state_directory(),
-                None,
-                Some(Location::Device),
-            ));
+            trash_cmd::empty(
+                trash_cmd::empty_places(
+                    &self.config.config,
+                    super::refusal::configuration_problems(&self.config).is_empty(),
+                    &root,
+                    &self.device_id,
+                    &target.state_directory(),
+                    None,
+                    Some(Location::Device),
+                )
+                .places,
+            );
         }
         for place in places {
             if !is_there(&place)

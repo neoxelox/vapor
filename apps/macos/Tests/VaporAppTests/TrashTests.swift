@@ -14,7 +14,8 @@ private func item(
 ) -> TrashItem {
   TrashItem(
     id: TrashItem.ID(profileId: profile, location: location, entry: entry),
-    originalPath: path ?? "/\(profile)/\(entry).txt")
+    originalPath: path ?? "/\(profile)/\(entry).txt",
+    restoresTo: path ?? "/\(profile)/\(entry).txt")
 }
 
 private func refusal(_ reason: String) -> VaporCLIServiceError {
@@ -216,9 +217,9 @@ func aRestoredItemLeavesTheListAndOnlyATakenPathIsTold() async throws {
   let app = try await TrashApp([
     item("2", path: "/home/plan.txt"), item("2026-12-06/b", in: .cloud), item("1"),
   ])
-  let beside = "/home/plan~restored-2.txt"
+  let beside = RestoredItem(aimedAt: "/home/plan.txt", path: "/home/plan~restored-2.txt")
   let taken = item("2", path: "/home/plan.txt")
-  app.controller.restoredPaths = [taken.id: beside]
+  app.controller.restored = [taken.id: beside]
 
   app.viewModel.restore(taken)
   app.viewModel.restore(taken)
@@ -229,13 +230,78 @@ func aRestoredItemLeavesTheListAndOnlyATakenPathIsTold() async throws {
   #expect(app.shown == ["2026-12-06/b", "1"])
   #expect(app.viewModel.trash.restoring.isEmpty)
   #expect(
-    app.viewModel.trash.restoredBeside == [TrashPane.RestoredBeside(item: taken, path: beside)])
+    app.viewModel.trash.restoredElsewhere
+      == [TrashPane.RestoredElsewhere(item: taken, restored: beside)])
+  #expect(app.viewModel.trash.restoredElsewhere.allSatisfy { $0.isBeside })
 
   app.viewModel.restore(item("2026-12-06/b", in: .cloud))
   await app.settle()
   #expect(app.controller.operations.contains("restore(home cloud 2026-12-06/b)"))
   #expect(app.shown == ["1"])
-  #expect(app.viewModel.trash.restoredBeside.isEmpty, "it is back at its old path")
+  #expect(app.viewModel.trash.restoredElsewhere.isEmpty, "it is back at its old path")
+}
+
+@MainActor
+@Test
+func anItemOfTheCloudFolderThatComesBackToTheLocalFolderIsTold() async throws {
+  var mirrored = item("2026-12-06/b", in: .cloud, path: "/cloud/b.txt")
+  mirrored.restoresTo = "/home/b.txt"
+  let app = try await TrashApp([mirrored])
+
+  app.viewModel.restore(mirrored)
+  await app.settle()
+
+  let told = try #require(app.viewModel.trash.restoredElsewhere.first)
+  #expect(told.path == "/home/b.txt")
+  #expect(!told.isBeside, "nothing was in its way")
+}
+
+@MainActor
+@Test
+func aRestoreTellsWhereItAimedAlsoWhenTheModeChangedSinceTheList() async throws {
+  // Listed in two-way; the profile was push-only when the restore ran.
+  let listed = item("2026-12-06/b", in: .cloud, path: "/cloud/b.txt")
+  let app = try await TrashApp([listed])
+  app.controller.restored = [
+    listed.id: RestoredItem(aimedAt: "/home/b.txt", path: "/home/b.txt")
+  ]
+
+  app.viewModel.restore(listed)
+  await app.settle()
+
+  let told = try #require(app.viewModel.trash.restoredElsewhere.first)
+  #expect(told.path == "/home/b.txt")
+  #expect(!told.isBeside, "no item was at the path that the restore aimed at")
+}
+
+@MainActor
+@Test
+func aPullOnlyProfileRestoresNothingAndEmptiesTheTrashOfThisDeviceOnly() async throws {
+  var onDevice = item("1")
+  var inCloud = item("2026-12-06/b", in: .cloud)
+  onDevice.restoresTo = nil
+  inCloud.restoresTo = nil
+  onDevice.refusal = VaporConstants.Trash.refusedPullOnly
+  inCloud.refusal = VaporConstants.Trash.refusedPullOnly
+  let app = try await TrashApp([onDevice, inCloud], onScreen: false)
+  app.controller.keptPlaces = [inCloud.id.place]
+  app.viewModel.setTrashOnScreen(true)
+  await app.settle()
+  app.controller.operations = []
+
+  app.viewModel.restore(onDevice)
+  app.viewModel.restore(inCloud)
+  #expect(app.viewModel.trash.restoring.isEmpty)
+  #expect(app.viewModel.trash.canDelete(anyOf: [inCloud, onDevice]))
+
+  app.viewModel.askToEmptyTrash()
+  #expect(app.question == "device 1")
+  app.viewModel.emptyTrash()
+  await app.settle()
+  #expect(app.trashOperations == ["empty-trash(home device)", "trash"])
+  #expect(app.question == nil, "no question about the cloud folder")
+  #expect(app.shown == ["2026-12-06/b"])
+  #expect(!app.viewModel.trash.canDelete(anyOf: [inCloud]), "nothing is left to delete")
 }
 
 @MainActor
@@ -270,7 +336,9 @@ func restoresThatRunSideBySideHaveAResultEach() async throws {
   let app = try await TrashApp([item("4"), item("3"), item("2"), item("1")])
   app.controller.failures["restore(home device 1)"] = refusal("the disk is full")
   app.controller.failures["restore(home device 2)"] = RestoreRefusal.blocked
-  app.controller.restoredPaths = [item("3").id: "/home/3~restored.txt"]
+  app.controller.restored = [
+    item("3").id: RestoredItem(aimedAt: "/home/3.txt", path: "/home/3~restored.txt")
+  ]
 
   // The last two clicks come when the first restore has failed and the
   // second one runs.
@@ -288,7 +356,7 @@ func restoresThatRunSideBySideHaveAResultEach() async throws {
     app.refused == [
       "1": "the disk is full", "2": app.viewModel.localized("failure_reason_trash_blocked"),
     ])
-  #expect(app.viewModel.trash.restoredBeside.map(\.path) == ["/home/3~restored.txt"])
+  #expect(app.viewModel.trash.restoredElsewhere.map(\.path) == ["/home/3~restored.txt"])
 }
 
 @MainActor

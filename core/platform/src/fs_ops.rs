@@ -127,6 +127,98 @@ pub fn make_durable(file: &std::fs::File) -> io::Result<()> {
     make_durable_impl(file)
 }
 
+/// [`make_durable`] for a copy at `path` that the caller does not hold
+/// open: a file, or a folder with all that it holds. Each file and, on
+/// Unix, each folder goes to the drive, and then one flush of the drive
+/// covers them all, so a copy of many files pays one flush. A link
+/// holds nothing of its own. On Windows a folder does not open as a
+/// file, so there the content of each file is durable, and the names in
+/// a folder are not.
+pub fn make_tree_durable(path: &Path) -> io::Result<()> {
+    sync_tree(path)?;
+    // The folder that holds the copy is on its drive, also when the copy
+    // is a link that leads nowhere.
+    flush_the_drive_of(folder_of(path))
+}
+
+/// Makes the name `path` durable in its folder after a rename put it
+/// there: the folder goes to the drive, then one flush of the drive. On
+/// Windows it does nothing, for the reason that [`make_tree_durable`]
+/// gives.
+pub fn make_name_durable(path: &Path) -> io::Result<()> {
+    let folder = folder_of(path);
+    sync_folder(folder)?;
+    flush_the_drive_of(folder)
+}
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn sync_tree(path: &Path) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_file() {
+        return sync_file(path);
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            sync_tree(&entry?.path())?;
+        }
+        return sync_folder(path);
+    }
+    Ok(())
+}
+
+/// `fsync` needs no right to write.
+#[cfg(unix)]
+fn sync_file(path: &Path) -> io::Result<()> {
+    sync_to_drive(&std::fs::File::open(path)?)
+}
+
+/// `FlushFileBuffers` needs a handle that can write, and a file with the
+/// read-only attribute gives none: the attribute is off for the flush
+/// only.
+#[cfg(windows)]
+// Here `set_readonly(false)` clears that attribute; the lint is about
+// the mode bits of Unix.
+#[allow(clippy::permissions_set_readonly_false)]
+fn sync_file(path: &Path) -> io::Result<()> {
+    let flush = || sync_to_drive(&std::fs::OpenOptions::new().write(true).open(path)?);
+    let mut permissions = std::fs::symlink_metadata(path)?.permissions();
+    if !permissions.readonly() {
+        return flush();
+    }
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions.clone())?;
+    let flushed = flush();
+    permissions.set_readonly(true);
+    flushed.and(std::fs::set_permissions(path, permissions))
+}
+
+#[cfg(unix)]
+fn sync_folder(path: &Path) -> io::Result<()> {
+    sync_to_drive(&std::fs::File::open(path)?)
+}
+
+#[cfg(windows)]
+fn sync_folder(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn flush_the_drive_of(path: &Path) -> io::Result<()> {
+    flush_the_drive(&std::fs::File::open(path)?)
+}
+
+/// `fsync` on Linux and `FlushFileBuffers` on Windows flush the drive
+/// too.
+#[cfg(not(target_os = "macos"))]
+fn flush_the_drive_of(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(target_os = "macos"))]
 fn make_durable_impl(file: &std::fs::File) -> io::Result<()> {
     file.sync_all()
@@ -134,11 +226,25 @@ fn make_durable_impl(file: &std::fs::File) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn make_durable_impl(file: &std::fs::File) -> io::Result<()> {
+    sync_to_drive(file)?;
+    flush_the_drive(file)
+}
+
+/// One flush of the drive that holds `file`. It covers every file that
+/// [`sync_to_drive`] moved to that drive before the call.
+#[cfg(target_os = "macos")]
+fn flush_the_drive(file: &std::fs::File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    sync_to_drive(file)?;
     let device = file.metadata()?.dev();
     drive_flushes(device).flushed_after_now(|| file.sync_all())
+}
+
+/// `fsync` on Linux and `FlushFileBuffers` on Windows: the content goes
+/// to the drive, and the drive writes it.
+#[cfg(not(target_os = "macos"))]
+fn sync_to_drive(file: &std::fs::File) -> io::Result<()> {
+    file.sync_all()
 }
 
 /// `fsync(2)`: the file's data and attributes go to the drive. The
@@ -589,6 +695,39 @@ mod tests {
         std::io::Write::write_all(&mut file, b"payload").expect("write");
         make_durable(&file).expect("durable");
         assert_eq!(std::fs::read(&path).expect("read"), b"payload");
+    }
+
+    #[test]
+    fn a_tree_and_its_name_made_durable_keep_what_they_hold_and_a_read_only_file_stays_so() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(copy.join("inner")).expect("folders");
+        std::fs::write(copy.join("a.txt"), b"a").expect("a");
+        let locked = copy.join("inner").join("locked.txt");
+        std::fs::write(&locked, b"locked").expect("locked");
+        let mut permissions = std::fs::metadata(&locked).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&locked, permissions).expect("read-only");
+
+        #[cfg(unix)]
+        {
+            let link = copy.join("link");
+            std::os::unix::fs::symlink("nowhere", &link).expect("a link that leads nowhere");
+            make_tree_durable(&link).expect("a link alone");
+        }
+        make_tree_durable(&copy).expect("the folder");
+        make_tree_durable(&copy.join("a.txt")).expect("one file");
+        make_name_durable(&copy).expect("the name");
+
+        assert_eq!(std::fs::read(copy.join("a.txt")).expect("a"), b"a");
+        assert_eq!(std::fs::read(&locked).expect("locked"), b"locked");
+        assert!(
+            std::fs::metadata(&locked)
+                .expect("metadata")
+                .permissions()
+                .readonly(),
+            "the flush must leave a read-only file read-only"
+        );
     }
 
     #[test]

@@ -975,21 +975,41 @@ impl LocalTrash {
         let beside = restored_beside(&original, &entry.id);
         self.make_the_folder_of(&original)?;
         self.run_before_move();
-        let names = [original.as_path(), beside.as_path()];
+        let names = [original.clone(), beside];
         // Both names are in one folder. It can be a link since it was
         // made.
         let still_in_the_root = || self.refuse_a_link_above(&original);
         let renamed = still_in_the_root()
-            .and_then(|()| to_a_free_name(&payload, names, |from, to| self.rename(from, to)));
+            .and_then(|()| to_a_free_name(&payload, &names, |from, to| self.rename(from, to)));
         let target = match renamed {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                copy_back(&payload, names, &entry.id, &still_in_the_root)?
+                copy_back(&payload, &names, &entry.id, &entry.id, &still_in_the_root)?
             }
             Err(error) => return Err(error),
         };
         let _ = remove_entry_dir(&entry_dir);
         Ok(target)
+    }
+
+    /// Copies `file`, the item `id` of the trash of a cloud folder that
+    /// went there on `day`, to `target` in the sync root, or next to it
+    /// when that path is taken. Returns where the copy is. Nothing is
+    /// replaced, and `file` stays for the caller to remove.
+    pub fn bring_in(&self, file: &Path, target: &Path, id: &str, day: &str) -> io::Result<PathBuf> {
+        self.make_the_folder_of(target)?;
+        let names: Vec<PathBuf> = std::iter::once(target.to_path_buf())
+            .chain(
+                (1..=constants::provider::CLOUD_TRASH_PLACE_ATTEMPTS).map(|attempt| {
+                    let label = match attempt {
+                        1 => day.to_string(),
+                        _ => format!("{day}-{attempt}"),
+                    };
+                    restored_beside(target, &label)
+                }),
+            )
+            .collect();
+        copy_back(file, &names, id, day, &|| self.refuse_a_link_above(target))
     }
 
     /// Removes the entries discarded before `now - retention`. Returns
@@ -1631,23 +1651,28 @@ fn copy_then_remove(
 /// Copies the item `payload` of the entry `id` from a trash on another
 /// volume back to the first of `names` that is free, and returns where
 /// it landed. The caller removes the entry after. The copy goes to a
-/// name next to `names` that sync passes over, and takes a name only
-/// when it is whole and the name is still free. A removal claims its
-/// entry before it removes anything in it, so an item that left the
-/// entry during the copy fails the restore. An item that is still there
-/// is placed as the entry holds it, also when a removal with no hold
-/// took a part of it and gave the entry its name back. A copy that
-/// fails part way leaves nothing in the folder, and an item that took a
-/// name in the meantime stays as it is. Each restore stages under a
-/// name of its own: with no lock, two restores of one entry can copy at
-/// the same time. The copy takes time, and `still_in_the_root` looks
-/// again before the copy gets its name: when the folder is a link by
-/// then, nothing more happens where the link leads, and the copy stays
-/// there under the name that sync passes over.
+/// name next to `names` that sync passes over, made of `label`, and
+/// takes a name only when it is whole and durable, and the name is
+/// still free. That name is durable too when the copy returns, so the
+/// entry can go then, also when the power goes off; on Windows only
+/// the content is. An item that left its place during the copy fails
+/// the restore: a removal of the trash of this device claims its entry
+/// before it removes anything in it, and a file of the trash of a cloud
+/// folder is gone or is another file. An item that is still there is
+/// placed as the entry holds it, also when a removal with no hold took
+/// a part of it and gave the entry its name back. A copy that fails
+/// part way leaves nothing in the folder, and an item that took a name
+/// in the meantime stays as it is. Each restore stages under a name of
+/// its own: with no lock, two restores of one entry can copy at the
+/// same time. The copy takes time, and `still_in_the_root` looks again
+/// before the copy gets its name: when the folder is a link by then,
+/// nothing more happens where the link leads, and the copy stays there
+/// under the name that sync passes over.
 fn copy_back(
     payload: &Path,
-    names: [&Path; 2],
+    names: &[PathBuf],
     id: &str,
+    label: &str,
     still_in_the_root: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
     let volume = fs_ops::volume_of(payload)?;
@@ -1657,7 +1682,7 @@ fn copy_back(
             .map(|metadata| fs_ops::node_of_metadata(&metadata))
     };
     let before = node();
-    let staging = staging_path(names[0], id);
+    let staging = staging_path(&names[0], label);
     let landed = fs_ops::copy_on_volume(payload, &staging, &volume).and_then(|record| {
         // A restore puts the whole item back, or nothing of it.
         if let Some(why) = record.kept_an_entry() {
@@ -1679,8 +1704,17 @@ fn copy_back(
                 format!("trash entry {id} was removed while it was copied back"),
             ));
         }
+        fs_ops::make_tree_durable(&staging)?;
         still_in_the_root()?;
-        to_a_free_name(&staging, names, fs_ops::atomic_noclobber_rename)
+        let name = to_a_free_name(&staging, names, fs_ops::atomic_noclobber_rename)?;
+        fs_ops::make_name_durable(&name).map_err(|error| {
+            io::Error::other(format!(
+                "trash entry {id} is back at {}, but its name is not durable ({error}); \
+                 it stays in the trash too",
+                name.display()
+            ))
+        })?;
+        Ok(name)
     });
     if landed.is_err() && still_in_the_root().is_ok() {
         let _ = remove_staging(&staging);
@@ -1692,26 +1726,31 @@ fn copy_back(
 /// rename that never replaces, and returns the name it took.
 fn to_a_free_name(
     from: &Path,
-    names: [&Path; 2],
+    names: &[PathBuf],
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    match rename(from, names[0]) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            rename(from, names[1]).map(|()| names[1].to_path_buf())
+    for name in names {
+        match rename(from, name) {
+            Ok(()) => return Ok(name.clone()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
-        moved => moved.map(|()| names[0].to_path_buf()),
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free name is left next to its path",
+    ))
 }
 
-/// A name next to `path` for the staging copy of a restore of the entry
-/// `id`, which no other restore uses. A name that a restore which
+/// A name next to `path` for the staging copy of a restore, made of
+/// `label`, which no other restore uses. A name that a restore which
 /// stopped part way left is passed over; the reconcile walk removes
 /// that folder once it is stale.
-fn staging_path(path: &Path, id: &str) -> PathBuf {
+fn staging_path(path: &Path, label: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let staging = path.with_file_name(format!(
-            "{}restore-{id}-{}-{}",
+            "{}restore-{label}-{}-{}",
             constants::provider::TEMP_FILE_PREFIX,
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

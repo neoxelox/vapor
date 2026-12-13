@@ -317,7 +317,10 @@ enum TrashAction {
         json: bool,
     },
     /// Put an item back where it was, or next to it when that path is
-    /// taken again.
+    /// taken again. In a `push-only` profile an item of the cloud folder
+    /// comes back to the local folder, and syncs from there. A
+    /// `pull-only` profile restores nothing: the cloud decides what this
+    /// device has.
     Restore {
         id: String,
         /// The profile the id belongs to; needed only when several
@@ -335,6 +338,7 @@ enum TrashAction {
     },
     /// Delete everything in the trash, for good. Asks first on a
     /// terminal, once for each place; anywhere else it needs `--yes`.
+    /// The trash of the cloud folder of a `pull-only` profile stays.
     Empty {
         /// Only this profile's trash (default: every profile).
         #[arg(long, value_name = "ID")]
@@ -1484,6 +1488,7 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
         TrashAction::List { location, json } => {
             let mut report = trash_cmd::list_trash(
                 &loaded.config,
+                problems.is_empty(),
                 &trash_root,
                 &device_id,
                 &state_directory,
@@ -1550,22 +1555,43 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
                     );
                 }
             }
-            let places = trash_cmd::empty_places(
+            let to_empty = trash_cmd::empty_places(
                 &loaded.config,
+                problems.is_empty(),
                 &trash_root,
                 &device_id,
                 &state_directory,
                 profile.as_deref(),
                 location,
             );
+            if let Some(refusal) = to_empty.refusal(location) {
+                return refuse(refusal, json);
+            }
+            let trash_cmd::ToEmpty {
+                places,
+                passed_over,
+                ..
+            } = to_empty;
             if let (Some(mark), Some(profile), Some(location)) = (&mark, &profile, location)
                 && let Err(refusal) =
                     trash_cmd::refuse_another_set(&places, profile, location, mark)
             {
                 return refuse(refusal, json);
             }
+            if !json {
+                for place in &passed_over {
+                    println!("Passed over: {}", place.reason);
+                }
+            }
             if places.is_empty() && !json {
-                println!("The trash is empty.");
+                println!(
+                    "{}",
+                    if passed_over.is_empty() {
+                        "The trash is empty."
+                    } else {
+                        "Nothing was removed."
+                    }
+                );
                 return Ok(ExitCode::SUCCESS);
             }
             let mut confirmed = Vec::new();
@@ -1584,7 +1610,8 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
                 println!("Nothing was removed.");
                 return Ok(ExitCode::SUCCESS);
             }
-            let report = trash_cmd::empty(confirmed);
+            let mut report = trash_cmd::empty(confirmed);
+            report.passed_over = passed_over;
             if json {
                 println!(
                     "{}",

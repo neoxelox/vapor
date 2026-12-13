@@ -104,7 +104,7 @@ extension AppShellViewModel {
   // MARK: - Restore
 
   public func restore(_ item: TrashItem) {
-    guard !trash.isEmptying, !trash.restoring.contains(item.id) else {
+    guard item.restoresTo != nil, !trash.isEmptying, !trash.restoring.contains(item.id) else {
       return
     }
     if trash.restoring.isEmpty {
@@ -120,10 +120,11 @@ extension AppShellViewModel {
       }
       self.trash.restoring.remove(item.id)
       switch outcome {
-      case .success(let path):
+      case .success(let restored):
         self.trash.endChange(of: item.id.place, without: [item.id])
-        if path != item.originalPath {
-          self.trash.restoredBeside.append(TrashPane.RestoredBeside(item: item, path: path))
+        if restored.path != item.originalPath {
+          self.trash.restoredElsewhere.append(
+            TrashPane.RestoredElsewhere(item: item, restored: restored))
         }
       case .failure(let error):
         self.trash.endChange(of: item.id.place)
@@ -135,9 +136,9 @@ extension AppShellViewModel {
 
   // MARK: - Empty
 
-  /// Asks about each place of the selected profile that holds items, one
-  /// after the other. Nothing is deleted before a yes, and a yes is for
-  /// its place alone.
+  /// Asks about each place of the selected profile that holds items that
+  /// this device may delete, one after the other. Nothing is deleted
+  /// before a yes, and a yes is for its place alone.
   public func askToEmptyTrash() {
     guard let profile = selectedProfile, trash.canBeEmptied, trash.question == nil,
       case .read(let found) = trash.listing

@@ -185,7 +185,15 @@ needs its room (`data-flow.md` §Room in a cloud folder on a disk),
 unless the user turned the trash off. A file whose name cannot be a
 sync path goes there with its folder, under the same name, and waits
 there as long as the other files. `vapor trash list` does not show it:
-that command names each file by its sync path. The rules:
+that command names each file by its sync path. In `pull-only` this
+device restores no item of either trash, and does not empty or purge
+the trash of the cloud folder: the cloud decides what the device has,
+and the device deletes nothing in the cloud. In `push-only` an item of
+the trash of the cloud folder comes back to the local folder, and the
+mirror sends it; back in the cloud folder alone, the mirror would
+remove it again (`data-flow.md` §Remote to local). With a `vapor.json`
+that cannot be used, no mode is known, so the device restores nothing
+and does not empty the trash of a cloud folder. The rules:
 
 - **Opt-in, per profile.** A profile is `two-way` unless the user explicitly
   sets `syncMode` to `pull-only` or `push-only`. The mode is never inferred,

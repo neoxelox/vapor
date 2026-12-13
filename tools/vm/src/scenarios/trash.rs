@@ -24,7 +24,9 @@ const SWITCHER: &str = "id=sidebar.profile-switcher";
 const MESSAGE: &str = "id=trash.message";
 const COUNT: &str = "id=trash.count";
 const EMPTY: &str = "id=trash.empty";
-const RESTORED_BESIDE: &str = "id=trash.restored-beside";
+const RESTORED_ELSEWHERE: &str = "id=trash.restored-elsewhere";
+/// Why no item of a `pull-only` profile has a Restore.
+const PULL_ONLY: &str = "id=trash.pull-only";
 const UNREAD_CLOUD: &str = "id=trash.unread.cloud";
 /// The question of Empty, which macOS puts over the window.
 const QUESTION: &str = "role=AXSheet";
@@ -78,7 +80,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V85",
             name: "trash-empty",
-            proves: "Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each; a cancel deletes nothing, and after both confirmations the list is empty and the files are gone",
+            proves: "Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each; a cancel and the Escape key delete nothing, and after both confirmations the list is empty and the files are gone",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_empty,
         },
@@ -95,6 +97,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "with the daemon stopped the Trash pane lists the trash and says that it could not read the one of a cloud folder that is not there; a restore and an Empty that do not work each show the reason, and both work once nothing is in their way",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_with_no_daemon,
+        },
+        Scenario {
+            id: "V102",
+            name: "trash-of-a-mirror",
+            proves: "in push-only, Restore puts an item of the cloud folder in the local folder and says so, and the mirror sends it; in pull-only no row has a Restore, one line says why, and Empty asks about the trash of this Mac alone and leaves the one of the cloud folder",
+            guest: GuestKind::Shared(Start::Profile),
+            run: trash_of_a_mirror,
         },
     ]
 }
@@ -324,7 +333,7 @@ fn trash_restore(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     wait_message(ctx, "trash_empty_title")?;
     ensure!(
-        ctx.app().lacks(RESTORED_BESIDE, Some(MAIN_WINDOW)),
+        ctx.app().lacks(RESTORED_ELSEWHERE, Some(MAIN_WINDOW)),
         "the pane says that the file is next to its old path, and it is at it"
     );
     wait_until(
@@ -343,7 +352,7 @@ fn trash_restore(ctx: &mut Ctx) -> Result<(), Failure> {
     restore(ctx, &item)?;
     let beside = format!("meeting-notes~restored-{}.txt", text(&item, "id"));
     let notice = ctx.app().wait(
-        RESTORED_BESIDE,
+        RESTORED_ELSEWHERE,
         Some(MAIN_WINDOW),
         READ_TIMEOUT,
         &format!("the pane to name `{beside}`"),
@@ -414,11 +423,12 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
     answer(ctx, CANCEL_EMPTY)?;
     wait_question(ctx, "trash_confirm_cloud_one", 1)?;
     ctx.shot("the-question-about-the-cloud-folder")?;
-    answer(ctx, CANCEL_EMPTY)?;
+    // Escape answers a question as Cancel does.
+    crate::ui::press_escape(ctx.guest)?;
     wait_no_question(ctx)?;
     ensure!(
         items(ctx, &DEFAULT)?.len() == FILES.len() && payloads(ctx)? == FILES.len(),
-        "a cancel deleted something"
+        "a cancel or Escape deleted something"
     );
 
     click_uncovered(ctx, EMPTY)?;
@@ -611,5 +621,110 @@ fn trash_with_no_daemon(ctx: &mut Ctx) -> Result<(), Failure> {
         "the reason of the first Empty is still on the screen"
     );
     ensure!(!ctx.process_runs("vapord"), "a daemon ran meanwhile");
+    Ok(())
+}
+
+/// Sets the sync mode of the one profile, which holds it behind a
+/// question, and confirms the mode as the CLI does.
+fn set_mode(ctx: &Ctx, mode: &str) -> Result<(), Failure> {
+    ctx.vapor_ok(&format!("config set syncMode {mode}"))?;
+    let question = super::decisions::wait_question(ctx, DEFAULT.id, "one-way-mode")?;
+    ctx.vapor_ok(&format!(
+        "decisions resolve {} --choose enable",
+        question["id"]
+    ))?;
+    wait_running(ctx, &DEFAULT)
+}
+
+fn trash_of_a_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
+    const BACK: &str = "notes/back.txt";
+    ctx.restart_daemon_on_neutral_inputs()?;
+    wait_running(ctx, &DEFAULT)?;
+    let mut rows = Vec::new();
+    for (file, place) in [
+        (BACK, CLOUD),
+        ("old-draft.txt", CLOUD),
+        ("old-list.txt", DEVICE),
+    ] {
+        sync_file(ctx, &DEFAULT, file, file)?;
+        rows.push(delete(ctx, &DEFAULT, file, place)?);
+    }
+    let [back, draft, list] = rows.as_slice() else {
+        unreachable!("three files went to the trash")
+    };
+
+    // The local folder is the source of truth of a push-only mirror,
+    // which would remove a file that came back in the cloud folder alone.
+    set_mode(ctx, "push-only")?;
+    open_trash(ctx)?;
+    wait_row(ctx, back)?;
+    restore(ctx, back)?;
+    let local = format!("~/{LOCAL_ROOT}/{BACK}");
+    let expected = ctx
+        .copy
+        .get("trash_restored_here_format")?
+        .replacen("%@", "back.txt", 1)
+        .replacen("%@", &local, 1);
+    ctx.app().wait(
+        RESTORED_ELSEWHERE,
+        Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        &format!("the pane to say \"{expected}\""),
+        |node| node.text() == expected,
+    )?;
+    ctx.shot("restored-to-the-local-folder")?;
+    wait_until(SYNC_TIMEOUT, "the mirror to send the restored file", || {
+        ctx.guest
+            .succeeds(&format!("cmp -s {local} ~/{CLOUD_ROOT}/{BACK}"))
+    })?;
+    ensure!(
+        content(ctx, &local).as_deref() == Some(BACK),
+        "the restored file does not hold what it held"
+    );
+
+    // The cloud decides what the device of a pull-only mirror has.
+    set_mode(ctx, "pull-only")?;
+    ctx.wait_text(
+        PULL_ONLY,
+        Some(MAIN_WINDOW),
+        "trash_pull_only_cloud",
+        STATUS_TIMEOUT,
+    )?;
+    for item in [draft, list] {
+        wait_row(ctx, item)?;
+        ensure!(
+            ctx.app().lacks(&row("restore", item), Some(MAIN_WINDOW)),
+            "the row of `{}` has a Restore in pull-only",
+            text(item, "originalPath")
+        );
+    }
+    ctx.shot("pull-only")?;
+
+    empty_the_trash_of_this_mac(ctx)?;
+    wait_no_question(ctx)?;
+    ctx.app().wait_gone(&row("name", list), Some(MAIN_WINDOW))?;
+    wait_row(ctx, draft)?;
+    // Empty takes the row away and asks about the next place in one
+    // step. A question that the window shows late still comes in this
+    // look, and the app must answer at its end.
+    let asked = wait_until(
+        Duration::from_secs(3),
+        "a question about the trash of the cloud folder",
+        || ctx.app().exists(QUESTION, None),
+    );
+    ensure!(
+        asked.is_err() && ctx.app().lacks(QUESTION, None),
+        "Empty asked about the trash of the cloud folder in pull-only"
+    );
+    ensure!(
+        ctx.app().lacks(EMPTY, Some(MAIN_WINDOW)),
+        "the pane offers Empty for the trash of the cloud folder alone"
+    );
+    ctx.shot("pull-only-after-empty")?;
+    let left = items(ctx, &DEFAULT)?;
+    ensure!(
+        left.len() == 1 && left[0]["id"] == draft["id"] && left[0]["location"] == CLOUD,
+        "Empty in pull-only left {left:?}"
+    );
     Ok(())
 }

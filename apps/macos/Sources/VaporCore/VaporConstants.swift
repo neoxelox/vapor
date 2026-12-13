@@ -348,6 +348,7 @@ public enum VaporConstants {
     public static let refusedGone = "trash-gone"
     public static let refusedBlocked = "trash-blocked"
     public static let refusedRestore = "trash-restore-failed"
+    public static let refusedPullOnly = "trash-pull-only"
 
     /// How long the app waits for a restore and for an empty. A restore
     /// between two disks copies the item, and an empty removes each file

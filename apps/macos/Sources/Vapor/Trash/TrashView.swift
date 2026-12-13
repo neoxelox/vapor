@@ -59,7 +59,7 @@ struct TrashView: View {
     case .items(let items, let unread, let problems):
       VStack(alignment: .leading, spacing: 0) {
         if !items.isEmpty {
-          header(count: items.count)
+          header(of: items)
         }
         TrashNotices(viewModel: viewModel, items: items, unread: unread, problems: problems)
         if viewModel.trashContent.isEmptyTrash {
@@ -82,8 +82,9 @@ struct TrashView: View {
 
   /// The count and the one action on all of them, above the list, as the
   /// Trash of the Finder has them.
-  private func header(count: Int) -> some View {
-    HStack {
+  private func header(of items: [TrashItem]) -> some View {
+    let count = items.count
+    return HStack {
       Text(
         count == 1
           ? viewModel.localized("trash_count_one")
@@ -99,9 +100,11 @@ struct TrashView: View {
           .foregroundStyle(.secondary)
           .accessibilityIdentifier(AccessibilityID.Trash.emptying)
       }
-      Button(viewModel.localized("trash_empty_action")) { viewModel.askToEmptyTrash() }
-        .disabled(!viewModel.trash.canBeEmptied)
-        .accessibilityIdentifier(AccessibilityID.Trash.empty)
+      if viewModel.trash.canDelete(anyOf: items) {
+        Button(viewModel.localized("trash_empty_action")) { viewModel.askToEmptyTrash() }
+          .disabled(!viewModel.trash.canBeEmptied)
+          .accessibilityIdentifier(AccessibilityID.Trash.empty)
+      }
     }
     .padding(.horizontal)
     .padding(.vertical, 10)
@@ -129,9 +132,10 @@ struct TrashView: View {
   }
 }
 
-/// What no row can say: a trash that could not be read, an empty that did
-/// not work, a restore that failed and whose item is gone, and an item
-/// that came back under another name.
+/// What no row can say: a trash that could not be read, a profile whose
+/// items this device may not restore, an empty that did not work, a
+/// restore that failed and whose item is gone, and an item that came back
+/// at another path.
 private struct TrashNotices: View {
   @ObservedObject var viewModel: AppShellViewModel
   let items: [TrashItem]
@@ -156,6 +160,12 @@ private struct TrashNotices: View {
             missing("trash_unread_cloud", id: AccessibilityID.Trash.unreadCloud, reason: reason)
           }
         }
+        if items.contains(where: \.isPulledOnly) {
+          result(
+            viewModel.localized(
+              keepsACloudItem ? "trash_pull_only_cloud" : "trash_pull_only"),
+            id: AccessibilityID.Trash.pullOnly)
+        }
         ActionFailureNotice(viewModel: viewModel, actions: [.emptyTrash], profile: profile)
         ForEach(refusedWithNoRow, id: \.item.id) { refused in
           result(
@@ -163,11 +173,12 @@ private struct TrashNotices: View {
               "trash_not_restored_format", refused.item.name, refused.reason),
             id: AccessibilityID.Trash.notRestored)
         }
-        ForEach(restoredBeside, id: \.item.id) { restored in
+        ForEach(restoredElsewhere, id: \.item.id) { restored in
           result(
             viewModel.localized(
-              "trash_restored_beside_format", restored.item.name, shortened(restored.path)),
-            id: AccessibilityID.Trash.restoredBeside)
+              restored.isBeside ? "trash_restored_beside_format" : "trash_restored_here_format",
+              restored.item.name, shortened(restored.path)),
+            id: AccessibilityID.Trash.restoredElsewhere)
         }
       }
       .padding(.vertical, 8)
@@ -185,8 +196,13 @@ private struct TrashNotices: View {
     }
   }
 
-  private var restoredBeside: [TrashPane.RestoredBeside] {
-    viewModel.trash.restoredBeside.filter { $0.item.id.profileId == profile }
+  private var restoredElsewhere: [TrashPane.RestoredElsewhere] {
+    viewModel.trash.restoredElsewhere.filter { $0.item.id.profileId == profile }
+  }
+
+  /// An item of the list is in a trash that Empty leaves as it is.
+  private var keepsACloudItem: Bool {
+    items.contains { !viewModel.trash.canDelete(anyOf: [$0]) }
   }
 
   /// A part of the trash that the list does not have, and why.

@@ -341,6 +341,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       TrashItem(
         id: TrashItem.ID(profileId: $0.profileId, location: $0.location, entry: $0.id),
         originalPath: $0.originalPath,
+        restoresTo: $0.restoresTo,
+        refusal: $0.refusal,
         isFolder: $0.kind == VaporConstants.Trash.folderKind,
         reason: $0.reason,
         removedAtMs: $0.discardedAtMs,
@@ -349,23 +351,26 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let marks = response.places.map {
       (TrashPlace(profileId: $0.profileId, location: $0.location), $0.mark)
     }
+    let kept = response.places.filter { $0.refusal != nil }.map {
+      TrashPlace(profileId: $0.profileId, location: $0.location)
+    }
     let unread = response.unread.map {
       UnreadTrash(
         place: TrashPlace(profileId: $0.profileId, location: $0.location),
         path: $0.path, reason: $0.reason)
     }
     return TrashListing(
-      items: items, marks: Dictionary(marks) { first, _ in first }, unread: unread,
-      problems: response.problems)
+      items: items, marks: Dictionary(marks) { first, _ in first }, keptPlaces: Set(kept),
+      unread: unread, problems: response.problems)
   }
 
-  public func restore(_ item: TrashItem.ID) throws -> String {
+  public func restore(_ item: TrashItem.ID) throws -> RestoredItem {
     let arguments = [
       "trash", "restore", item.entry, "--profile", item.profileId,
       "--location", item.location.rawValue, "--json",
     ]
     let response: RestoreResponse = try changeTrash(arguments)
-    return response.restoredTo
+    return RestoredItem(aimedAt: response.restoresTo, path: response.restoredTo)
   }
 
   public func emptyTrash(in place: TrashPlace, mark: String) throws -> Int {
@@ -511,12 +516,15 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let reason: String
       let discardedAtMs: UInt64
       let sizeBytes: UInt64
+      let restoresTo: String?
+      let refusal: String?
     }
 
     struct Place: Decodable {
       let profileId: String
       let location: TrashLocation
       let mark: String
+      let refusal: String?
     }
 
     struct Unread: Decodable {
@@ -534,6 +542,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
   /// Mirrors `core/cli/src/commands/trash.rs::RestoreReport`.
   private struct RestoreResponse: Decodable {
+    let restoresTo: String
     let restoredTo: String
   }
 

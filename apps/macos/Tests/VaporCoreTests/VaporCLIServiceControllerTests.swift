@@ -504,16 +504,18 @@ func trashListingDecodesTheListOfTheCLI() throws {
         "entries": [
           {"profileId": "default", "location": "device", "id": "1700000000000-0001",
            "originalPath": "/r/Photos 2025", "kind": "directory", "reason": "cloud-delete",
-           "discardedAtMs": 1700000000000, "sizeBytes": 12},
+           "discardedAtMs": 1700000000000, "sizeBytes": 12,
+           "restoresTo": "/r/Photos 2025", "refusal": null},
           {"profileId": "work", "location": "cloud", "id": "2023-11-14/docs/a.txt",
            "originalPath": "/c/docs/a.txt", "kind": "file", "reason": "",
-           "discardedAtMs": 1699920000000, "sizeBytes": 5}
+           "discardedAtMs": 1699920000000, "sizeBytes": 5,
+           "restoresTo": null, "refusal": "trash-pull-only"}
         ],
         "places": [
           {"profileId": "default", "location": "device", "count": 1, "sizeBytes": 12,
-           "mark": "9f2c"},
+           "mark": "9f2c", "refusal": null},
           {"profileId": "work", "location": "cloud", "count": 1, "sizeBytes": 5,
-           "mark": "41ab"}
+           "mark": "41ab", "refusal": "trash-pull-only"}
         ],
         "unread": [
           {"profileId": "work", "location": "device", "path": "/w/.vapor-trash",
@@ -531,6 +533,7 @@ func trashListingDecodesTheListOfTheCLI() throws {
       TrashPlace(profileId: "default", location: .device): "9f2c",
       TrashPlace(profileId: "work", location: .cloud): "41ab",
     ])
+  #expect(listing.keptPlaces == [TrashPlace(profileId: "work", location: .cloud)])
   #expect(
     listing.unread == [
       UnreadTrash(
@@ -543,11 +546,13 @@ func trashListingDecodesTheListOfTheCLI() throws {
       TrashItem(
         id: TrashItem.ID(
           profileId: "default", location: .device, entry: "1700000000000-0001"),
-        originalPath: "/r/Photos 2025", isFolder: true, reason: "cloud-delete",
+        originalPath: "/r/Photos 2025", restoresTo: "/r/Photos 2025", isFolder: true,
+        reason: "cloud-delete",
         removedAtMs: 1_700_000_000_000, sizeBytes: 12),
       TrashItem(
         id: TrashItem.ID(profileId: "work", location: .cloud, entry: "2023-11-14/docs/a.txt"),
-        originalPath: "/c/docs/a.txt", removedAtMs: 1_699_920_000_000, sizeBytes: 5),
+        originalPath: "/c/docs/a.txt", restoresTo: nil, refusal: "trash-pull-only",
+        removedAtMs: 1_699_920_000_000, sizeBytes: 5),
     ])
   #expect(listing.items.map(\.name) == ["Photos 2025", "a.txt"])
 }
@@ -564,11 +569,14 @@ func aTrashListOfAnotherShapeIsNoEmptyTrash() {
 func aRestoreAndAnEmptyNameTheirProfileAndTheirPlace() throws {
   let runner = ScriptedCLIRunner(
     standardOutput:
-      #"{"profileId":"work","location":"cloud","id":"2026-12-06/a.txt","restoredTo":"/c/a.txt"}"#)
+      #"{"profileId":"work","location":"cloud","id":"2026-12-06/a.txt","restoresTo":"/l/a.txt","restoredTo":"/l/a~restored-2026-12-06.txt"}"#
+  )
   let controller = VaporCLIServiceController(runner: runner)
 
   let item = TrashItem.ID(profileId: "work", location: .cloud, entry: "2026-12-06/a.txt")
-  #expect(try controller.restore(item) == "/c/a.txt")
+  #expect(
+    try controller.restore(item)
+      == RestoredItem(aimedAt: "/l/a.txt", path: "/l/a~restored-2026-12-06.txt"))
   runner.standardOutput = #"{"removed":3,"device":3,"cloud":0}"#
   let device = TrashPlace(profileId: "work", location: .device)
   #expect(try controller.emptyTrash(in: device, mark: "9f2c") == 3)
@@ -605,7 +613,7 @@ func theIdOfAnItemReachesTheCommandWithItsAccentsDecomposed() throws {
   try Data(
     #"""
     #!/bin/sh
-    printf '{"restoredTo":"%s"}' "$(printf %s "$3" | od -An -v -tx1 | tr -d ' \n')"
+    printf '{"restoresTo":"","restoredTo":"%s"}' "$(printf %s "$3" | od -An -v -tx1 | tr -d ' \n')"
     """#.utf8
   ).write(to: cli)
   try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
@@ -613,7 +621,7 @@ func theIdOfAnItemReachesTheCommandWithItsAccentsDecomposed() throws {
 
   for name in ["caf\u{E9}", "cafe\u{301}"] {
     let item = TrashItem.ID(profileId: "work", location: .cloud, entry: name)
-    #expect(try controller.restore(item) == "63616665cc81")
+    #expect(try controller.restore(item).path == "63616665cc81")
   }
 }
 
@@ -629,6 +637,7 @@ func aRefusedTrashCommandSaysWhyOnEitherOutput() throws {
 
   for (code, refusal) in [
     ("trash-in-use", RestoreRefusal.inUse), ("trash-gone", .gone), ("trash-blocked", .blocked),
+    ("trash-pull-only", .pullOnly),
   ] {
     runner.standardOutput = #"{"code":"\#(code)","message":"Not a directory (os error 20)"}"#
     #expect(throws: refusal) { try controller.restore(item) }
