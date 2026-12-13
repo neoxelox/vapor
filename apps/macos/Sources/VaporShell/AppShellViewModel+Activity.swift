@@ -195,8 +195,8 @@ extension AppShellViewModel {
 
   /// An open run stays open while files join it and its oldest ones fall
   /// off: it takes the file entries of the run that has one of its own
-  /// now. A run of another profile keeps its entries until that profile
-  /// shows again, and one whose files the daemon no longer lists goes.
+  /// now. A run of another profile keeps the entries that the daemon
+  /// still lists until that profile shows again, and one with none goes.
   /// The sequences of another daemon name other entries, so none is open.
   private func keepOpenRuns(in answer: TimelineEventList) {
     if let before = activity.answer, answer.isOfAnotherDaemon(than: before) {
@@ -214,7 +214,8 @@ extension AppShellViewModel {
       if let run = runs.first(where: { !$0.isDisjoint(with: open) }) {
         return run
       }
-      return open.isDisjoint(with: listed) ? nil : open
+      let kept = open.intersection(listed)
+      return kept.isEmpty ? nil : kept
     }
   }
 }

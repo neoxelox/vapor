@@ -74,8 +74,9 @@ public enum AccessibilityID {
     public static let eventKind = "activity.event-kind"
     public static let eventTime = "activity.event-time"
     public static let eventMessage = "activity.event-message"
-    /// A run of synced files: the control that opens it, with the count
-    /// and the side as its label and the open state as its value.
+    /// A run of synced files: the label of its row, with the count and
+    /// the side as its label and the open state as its value. The
+    /// disclosure triangle of the row opens and closes it.
     public static let fileRun = "activity.file-run"
     /// The row of one synced file also has a time and a message.
     public static let fileName = "activity.file-name"

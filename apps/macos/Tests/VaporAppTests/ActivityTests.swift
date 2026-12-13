@@ -309,6 +309,28 @@ func aRunThatIsOpenInOneProfileOpensNoRunOfAnother() async throws {
 
 @MainActor
 @Test
+func anOpenRunOfAnotherProfileKeepsOnlyTheEntriesThatTheDaemonStillLists() async throws {
+  let app = try await fixture()
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(1, "a.txt"), file(2, "b.txt", profile: "work"), file(3, "c.txt"),
+    file(4, "d.txt", profile: "work"),
+  ])
+  app.viewModel.setActivityOnScreen(true)
+  await app.settleActivity()
+  app.viewModel.setOpen(try #require(app.runs.first), true)
+  app.viewModel.selectProfile("work")
+  await app.settleActivity()
+
+  // The daemon no longer lists the first file of the open run of home.
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(2, "b.txt", profile: "work"), file(3, "c.txt"), file(4, "d.txt", profile: "work"),
+  ])
+  await app.readDaemon()
+  #expect(app.viewModel.activity.openRuns == [[3]])
+}
+
+@MainActor
+@Test
 func aDaemonThatStartsAgainClosesEveryRun() async throws {
   let app = try await fixture()
   app.controller.timelineAnswer = TimelineEventList(oldestFirst: [

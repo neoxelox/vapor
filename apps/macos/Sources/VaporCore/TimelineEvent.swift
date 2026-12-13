@@ -74,13 +74,15 @@ public struct TimelineEvent: Equatable, Identifiable, Sendable {
   public var date: Date { Date(timeIntervalSince1970: Double(timestampMs) / 1000) }
 }
 
-/// Synced files that came one after the other, each at most `maxGap`
-/// from the one before. A change of the pace or of the state of the
+/// Synced files that came one after the other, each at most
+/// `maxGapMilliseconds` from the one before. A change of the pace or of the state of the
 /// profile between two of them stays in the run, in its place, because
 /// under load the pace can change every few seconds. Any other event
 /// ends the run.
 public struct FileRun: Equatable, Sendable {
-  public static let maxGap: TimeInterval = 10 * 60
+  /// In the milliseconds of the daemon, so a gap of exactly ten minutes
+  /// is in, whatever its seconds.
+  public static let maxGapMilliseconds: UInt64 = 10 * 60 * 1000
   static let ridingKinds: Set<String> = [
     VaporConstants.TimelineKind.throttle.rawValue, VaporConstants.TimelineKind.runState.rawValue,
   ]
@@ -100,17 +102,34 @@ public struct FileRun: Equatable, Sendable {
   }
 
   /// The files and the folders, each once: one that synced twice, or
-  /// that moved, is one.
+  /// that moved, is one. A file and a folder at the same path are two.
   public var count: (files: Int, folders: Int) {
-    var names: [String: Bool] = [:]
+    struct Entry: Hashable {
+      var path: String
+      var isFolder: Bool
+    }
+    var seen: Set<Entry> = []
     var count = (files: 0, folders: 0)
     for change in changes.reversed() {
-      if change.action == .moved, let oldPath = change.oldPath,
-        let isFolder = names.removeValue(forKey: oldPath)
-      {
-        names[change.path] = isFolder
-      } else if names[change.path] == nil {
-        names[change.path] = change.isFolder
+      let entry = Entry(path: change.path, isFolder: change.isFolder)
+      if change.action == .moved, let oldPath = change.oldPath {
+        if change.isFolder {
+          // What a folder holds moves with it, with no row of its own.
+          let prefix = oldPath + "/"
+          let inside = seen.filter { $0.path.hasPrefix(prefix) }
+          seen.subtract(inside)
+          seen.formUnion(
+            inside.map {
+              let name = $0.path.dropFirst(prefix.count)
+              return Entry(path: change.path + "/" + name, isFolder: $0.isFolder)
+            })
+        }
+        if seen.remove(Entry(path: oldPath, isFolder: change.isFolder)) != nil {
+          seen.insert(entry)
+          continue
+        }
+      }
+      if seen.insert(entry).inserted {
         if change.isFolder { count.folders += 1 } else { count.files += 1 }
       }
     }
@@ -182,7 +201,10 @@ public enum ActivityItem: Equatable, Identifiable, Sendable {
     }
     for event in events {
       if event.file != nil {
-        if let last = run.last, abs(last.date.timeIntervalSince(event.date)) <= FileRun.maxGap {
+        if let last = run.last,
+          max(last.timestampMs, event.timestampMs) - min(last.timestampMs, event.timestampMs)
+            <= FileRun.maxGapMilliseconds
+        {
           run += riders + [event]
           riders = []
         } else {
@@ -258,7 +280,8 @@ public struct TimelineEventList: Equatable, Sendable {
   }
 
   /// A daemon that starts counts its entries from 1 again, so a
-  /// sequence of `before` names another entry here.
+  /// sequence that both answers list can name two entries: one with
+  /// another time or kind shows it.
   public func isOfAnotherDaemon(than before: TimelineEventList) -> Bool {
     guard let newest = before.events.first, let now = events.first else {
       return false
@@ -266,9 +289,12 @@ public struct TimelineEventList: Equatable, Sendable {
     if now.sequence < newest.sequence {
       return true
     }
-    return events.first { $0.sequence == newest.sequence }.map {
-      $0.timestampMs != newest.timestampMs || $0.kind != newest.kind
-    } ?? false
+    let kept = Dictionary(before.events.map { ($0.sequence, $0) }, uniquingKeysWith: { a, _ in a })
+    return events.contains { event in
+      kept[event.sequence].map {
+        $0.timestampMs != event.timestampMs || $0.kind != event.kind
+      } ?? false
+    }
   }
 
   /// What one profile shows of it: its own and those of the whole daemon.

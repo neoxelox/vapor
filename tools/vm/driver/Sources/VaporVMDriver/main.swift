@@ -234,7 +234,7 @@ func row(of element: AXUIElement) -> AXUIElement? {
 /// to one control.
 func locate(_ arguments: [String]) -> AXUIElement {
   guard arguments.count >= 2 else {
-    fail(.usage, "expected <app> <selector> [--within <selector>]")
+    fail(.usage, "expected <app> <selector> [--within <selector>] [--row <selector>]")
   }
   var searchRoots = roots(of: pid(of: arguments[0]))
   if let flag = arguments.firstIndex(of: "--within"), flag + 1 < arguments.count {

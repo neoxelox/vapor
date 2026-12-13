@@ -189,12 +189,13 @@ private struct FileRunRow: View {
     }
   }
 
-  /// From the first file to the last, or one time when both are in the
-  /// same minute.
+  /// One time when the first and the last file give the same text, else
+  /// the interval from the first to the last.
   private var time: String {
     let interval = run.interval
-    if Calendar.current.isDate(interval.start, equalTo: interval.end, toGranularity: .minute) {
-      return interval.end.formatted(.dateTime.hour().minute().locale(locale))
+    let style = Date.FormatStyle.dateTime.hour().minute().locale(locale)
+    if interval.start.formatted(style) == interval.end.formatted(style) {
+      return interval.end.formatted(style)
     }
     return (interval.start..<interval.end).formatted(
       Date.IntervalFormatStyle(date: .omitted, time: .shortened, locale: locale))

@@ -115,10 +115,12 @@ func aProfileShowsItsOwnEventsAndThoseOfTheWholeDaemonByDay() {
 
 @Test
 func filesThatFollowEachOtherWithinTenMinutesAreOneRun() {
-  let gap = UInt64(FileRun.maxGap * 1000)
+  let gap = FileRun.maxGapMilliseconds
+  // A time with a part of a second, which a gap in seconds can round.
+  let start = newYearMs + 999
   let list = answer([
-    file("a.txt"), file("b.txt", at: newYearMs + gap), file("c.txt", at: newYearMs + 2 * gap),
-    file("alone.txt", at: newYearMs + 3 * gap + 1),
+    file("a.txt", at: start), file("b.txt", at: start + gap), file("c.txt", at: start + 2 * gap),
+    file("alone.txt", at: start + 3 * gap + 1),
   ])
 
   #expect(
@@ -187,6 +189,55 @@ func aRunCountsItsFilesAndFoldersAndNotItsRows() throws {
   #expect(
     FileChange.Action.allCases.map(run.rows(that:)) == [2, 2, 2, 1],
     "added, changed, moved, removed")
+}
+
+@Test
+func whatAFolderHoldsMovesWithItAndCountsOnce() throws {
+  let moved = file("papers", action: .moved, oldPath: "docs", isFolder: true)
+  let count = { (events: [TimelineEvent]) in try #require(runs(answer(events)).first).count }
+
+  #expect(
+    try count([file("docs/a.txt"), moved, file("papers/a.txt", action: .changed)])
+      == (files: 1, folders: 1))
+  #expect(
+    try count([file("docs/a.txt"), moved, file("papers/a.txt", action: .removed)])
+      == (files: 1, folders: 1))
+  #expect(
+    try count([moved, file("papers/a.txt", action: .removed)]) == (files: 1, folders: 1))
+  #expect(
+    try count([
+      file("docs/a.txt"), file("docs/b.txt"), moved,
+      file("notes", action: .moved, oldPath: "papers", isFolder: true),
+      file("notes/a.txt", action: .changed), file("notes/b.txt", action: .changed),
+    ]) == (files: 2, folders: 1))
+}
+
+@Test
+func aFileAndAFolderAtTheSamePathAreTwo() throws {
+  let list = answer([file("drafts", action: .removed), file("drafts", isFolder: true)])
+
+  #expect(try #require(runs(list).first).count == (files: 1, folders: 1))
+}
+
+@Test
+func anEntryThatBothAnswersListWithAnotherTimeShowsAnotherDaemon() {
+  func list(_ times: [(sequence: UInt64, ms: UInt64)]) -> TimelineEventList {
+    TimelineEventList(
+      oldestFirst: times.map {
+        var event = file("\($0.sequence).txt", at: $0.ms)
+        event.sequence = $0.sequence
+        return event
+      })
+  }
+  let before = list([(5, newYearMs), (6, newYearMs + 1), (7, newYearMs + 2)])
+
+  #expect(!list([(6, newYearMs + 1), (8, newYearMs + 3)]).isOfAnotherDaemon(than: before))
+  // The new daemon no longer lists its own entry 7, and its entry 6 is
+  // another one.
+  #expect(
+    list([(6, newYearMs + minuteMs), (8, newYearMs + minuteMs + 1)])
+      .isOfAnotherDaemon(than: before))
+  #expect(list([(1, newYearMs + minuteMs)]).isOfAnotherDaemon(than: before))
 }
 
 @Test
