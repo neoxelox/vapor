@@ -309,24 +309,41 @@ fn end(child: &mut Child, clock: &dyn Clock) {
 #[cfg(all(test, unix))]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
 
-    /// A clock that stands still until `file` exists, and then reads a
-    /// day later: the program under test reached the point that the
-    /// test is about, and its time is over.
-    struct DayLaterOnce {
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// A clock that stands still until `file` exists: the program under
+    /// test reached the point that the test is about. Then each look at
+    /// it is a day later than the one before. The program can reach that
+    /// point before the harness reads the clock for the limit, and a
+    /// clock that went on only once would never reach that limit.
+    struct DaysGoByOnce {
         file: PathBuf,
         start: Instant,
+        days: AtomicU32,
     }
 
-    impl Clock for DayLaterOnce {
-        fn now(&self) -> Instant {
-            if self.file.exists() {
-                self.start + Duration::from_secs(86_400)
-            } else {
-                self.start
+    impl DaysGoByOnce {
+        fn exists(file: PathBuf) -> Self {
+            Self {
+                file,
+                start: Instant::now(),
+                days: AtomicU32::new(0),
             }
+        }
+    }
+
+    impl Clock for DaysGoByOnce {
+        fn now(&self) -> Instant {
+            let days = if self.file.exists() {
+                self.days.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                0
+            };
+            self.start + DAY * days
         }
 
         fn sleep(&self, _time: Duration) {
@@ -371,7 +388,7 @@ mod tests {
         let output = output_within(
             &mut sh(script, directory.path()),
             Printed::Kept,
-            Duration::from_secs(86_400),
+            DAY,
             &ThisMac,
         )
         .expect("the shell starts")
@@ -395,10 +412,7 @@ mod tests {
     #[test]
     fn a_program_over_its_limit_is_killed_with_the_programs_it_started() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        let clock = DayLaterOnce {
-            file: directory.path().join("runs"),
-            start: Instant::now(),
-        };
+        let clock = DaysGoByOnce::exists(directory.path().join("runs"));
         let output = output_within(
             &mut sh(
                 "sleep 86400 & echo $$ $! > pids; mv pids runs; wait",
@@ -426,10 +440,7 @@ mod tests {
     #[test]
     fn a_program_that_leaves_its_output_open_does_not_hang_the_caller() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        let clock = DayLaterOnce {
-            file: directory.path().join("ended"),
-            start: Instant::now(),
-        };
+        let clock = DaysGoByOnce::exists(directory.path().join("ended"));
         // The program ends, and a child of it keeps the output open
         // until the directory of the test goes. The time is over only
         // after the end of the program.
