@@ -151,16 +151,22 @@ to Notification Center.
 - Each profile and kind has one entry in Notification Center, which a
   new post replaces. A read that finds new things of several profiles or
   kinds gives one notification, "Vapor needs you", with a count of each.
+  That entry changes with what it names: when one of those things ends
+  or its count changes, it shows the new counts, and with one thing left
+  that thing gets its own entry. A click on it opens the profile of all
+  those things, if they have one.
 - One entry gets at most one banner in 10 minutes
   (`bannerIntervalSeconds`). A new thing inside that time changes the
   entry with no banner (a passive notification). Files that cannot sync
-  get a banner when a profile goes from none to some, and a rise only
-  changes the entry.
+  get a banner when a profile goes from none to some. A count that
+  changes later, up or down, only changes the entry.
 - `app.json` holds what was told: the questions by profile, the
   sign-ins, the count of files that cannot sync, the pause, and the time
   of each banner. A new start tells what came while the app did not
   run, and nothing that it told before. A read with no status, as while
-  the daemon is stopped, changes none of it.
+  the daemon is stopped, changes none of it. Nor does a profile that
+  starts, or that starts again with new settings: until its first check
+  of the cloud folder it does not know whether a sign-in waits.
 - When a thing ends, its entry leaves Notification Center.
 - While the main window is open and in front, a notification goes to
   Notification Center with no banner.

@@ -12,6 +12,9 @@ use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::engine::THROTTLE_INPUTS_STATIC;
 use vapor_shared::constants::env::VAPOR_THROTTLE_INPUTS;
+use vapor_shared::constants::runtime::{
+    APP_LOG_FILE_NAME, LOGS_DIRECTORY_NAME, VAPOR_DIRECTORY_NAME,
+};
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 use vapor_shared::constants::throttle_state;
 
@@ -586,13 +589,11 @@ impl<'a> Ctx<'a> {
 
     /// Answers that question: "Allow" or "Don’t Allow".
     pub fn answer_notifications_question(&self, answer: &str) -> Result<(), Failure> {
-        wait_until(
+        self.notification_action(
+            ui::NOTIFICATIONS_QUESTION,
+            answer,
             STATUS_TIMEOUT,
             &format!("macOS to take the answer \"{answer}\" about notifications"),
-            || {
-                ui::notification_action(self.guest, ui::NOTIFICATIONS_QUESTION, answer)
-                    .unwrap_or(false)
-            },
         )
     }
 
@@ -614,11 +615,57 @@ impl<'a> Ctx<'a> {
 
     /// Clicks the banner of Vapor with this title, as a user does.
     pub fn click_banner(&self, title: &str) -> Result<(), Failure> {
-        wait_until(
+        self.notification_action(
+            title,
+            "AXPress",
             READ_TIMEOUT,
             &format!("a click on the banner \"{title}\""),
-            || ui::notification_action(self.guest, title, "AXPress").unwrap_or(false),
         )
+    }
+
+    /// Performs an action on a notification until macOS takes it. A
+    /// timeout names the last refusal of macOS, if there was one.
+    fn notification_action(
+        &self,
+        desc: &str,
+        action: &str,
+        timeout: Duration,
+        description: &str,
+    ) -> Result<(), Failure> {
+        let mut refusal = None;
+        wait_until(timeout, description, || {
+            ui::notification_action(self.guest, desc, action).unwrap_or_else(|failure| {
+                refusal = Some(failure);
+                false
+            })
+        })
+        .map_err(|failure| match refusal {
+            Some(refusal) => Failure::new(format!("{failure}; the last refusal: {refusal}")),
+            None => failure,
+        })
+    }
+
+    /// The lines of the app log that say the app notified the user of
+    /// this kind of thing.
+    pub fn notified(&self, kind: &str) -> Result<Vec<String>, Failure> {
+        let log = self.app_log()?;
+        Ok(log
+            .lines()
+            .filter(|line| {
+                line.contains("Notified the user.")
+                    && line
+                        .split_whitespace()
+                        .any(|word| word == format!("kind={kind}"))
+            })
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// The log of the app in the guest.
+    pub fn app_log(&self) -> Result<String, Failure> {
+        self.guest.sh_ok(&format!(
+            "cat ~/{VAPOR_DIRECTORY_NAME}/{LOGS_DIRECTORY_NAME}/{APP_LOG_FILE_NAME}"
+        ))
     }
 
     /// Opens the main window from the menu, as a user does.

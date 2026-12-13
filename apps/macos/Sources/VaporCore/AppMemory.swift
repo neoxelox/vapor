@@ -51,12 +51,15 @@ public struct AppMemoryStore {
   public func load() -> AppMemory {
     do {
       return try JSONDecoder().decode(AppMemory.self, from: Data(contentsOf: fileURL))
-    } catch {
+    } catch CocoaError.fileReadNoSuchFile {
       logger.info(
-        "The app remembers nothing of an earlier start",
+        "The app remembers nothing of an earlier start", metadata: ["path": fileURL.path])
+    } catch {
+      logger.error(
+        "The app could not read what it remembers",
         metadata: ["path": fileURL.path, "reason": error.localizedDescription])
-      return AppMemory()
     }
+    return AppMemory()
   }
 
   /// Writes the file whole or not at all, for the user alone. The

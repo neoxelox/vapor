@@ -734,7 +734,12 @@ case "notification-action":
     fail(.notFound, "the notification has no action \(rest[1]): \(actions(alert))")
   }
   let status = AXUIElementPerformAction(alert, action as CFString)
-  printJSON(["performed": status == .success])
+  if status != .success {
+    fail(
+      .actionFailed,
+      "the action \(rest[1]) failed with the accessibility error \(status.rawValue)")
+  }
+  printJSON(["performed": true])
 
 case "allow-screen-capture":
   // macOS asks once in a while whether the guest agent may capture

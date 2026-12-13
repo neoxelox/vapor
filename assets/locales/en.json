@@ -280,7 +280,6 @@
   "notification_questions_named_body_format": "The newest is about “%@”.",
   "notification_several_title": "Vapor needs you",
   "notification_several_body_format": "Open Vapor to see %@.",
-  "notification_part_crash_pause": "why sync stopped",
   "notification_part_questions_one": "1 question",
   "notification_part_questions_format": "%lld questions",
   "notification_part_sign_ins_one": "1 sign-in",

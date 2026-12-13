@@ -14,6 +14,9 @@ public struct NotificationMemory: Equatable, Codable, Sendable {
   /// When each entry of Notification Center last came with a banner, by
   /// `UserNotice.identifier`.
   public var banners: [String: Date] = [:]
+  /// What the one entry for several things names, by
+  /// `UserNotice.identifier`. Those things have no entry of their own.
+  public var several: Set<String> = []
 
   public init() {}
 
@@ -36,7 +39,8 @@ public struct UserNotice: Equatable, Sendable {
   }
 
   public var kind: Kind
-  /// `nil` for what is not about one profile.
+  /// `nil` for what is not about one profile. For several things, the
+  /// profile of all of them, if they have one.
   public var profileId: String?
   public var title: String
   /// The name of the profile when there is more than one.
@@ -45,14 +49,17 @@ public struct UserNotice: Equatable, Sendable {
   /// False when the entry in Notification Center changes with no banner.
   public var showsBanner: Bool
 
-  /// One entry in Notification Center for each profile and kind, so a
-  /// new post replaces the one before.
+  /// One entry in Notification Center for each profile and kind, and one
+  /// for several things, so a new post replaces the one before.
   public var identifier: String {
     Self.identifier(kind, profileId)
   }
 
   static func identifier(_ kind: Kind, _ profileId: String?) -> String {
-    profileId.map { "\(kind.rawValue)/\($0)" } ?? kind.rawValue
+    guard kind != .several, let profileId else {
+      return kind.rawValue
+    }
+    return "\(kind.rawValue)/\(profileId)"
   }
 }
 
@@ -74,6 +81,8 @@ public enum NotificationPlanner {
   private struct Group: Equatable {
     var kind: UserNotice.Kind
     var profileId: String?
+
+    var identifier: String { UserNotice.identifier(kind, profileId) }
   }
 
   public static func plan(
@@ -82,8 +91,9 @@ public enum NotificationPlanner {
   ) -> NotificationPlan {
     var next = memory
     var new: [Group] = []
+    // Groups that were told and whose count or named file changed.
+    var changed: [Group] = []
     var removals: [String] = []
-    var risen: [String] = []
 
     let isPaused = reading.service.health == .crashLoopPaused
     if isPaused, !memory.crashLoopPause {
@@ -96,7 +106,18 @@ public enum NotificationPlanner {
     // With no status nothing else is known. A daemon that the user
     // stopped is such a case, and nothing counts as waiting then.
     if let status = reading.status {
+      // A profile that starts, or starts again with new settings, does
+      // not know yet what waits for the user: it keeps what was told.
+      let rows = Dictionary(status.profiles.map { ($0.id, $0) }) { first, _ in first }
+      let keeps = { (profile: String) -> Bool in
+        if let row = rows[profile] {
+          return row.runState == VaporConstants.RunState.starting
+        }
+        return reading.profiles?.contains { $0.id == profile && $0.isEnabled } ?? true
+      }
+
       let waiting = Set(status.profiles.filter(\.signInRequired).map(\.id))
+        .union(memory.signIns.filter(keeps))
       new += waiting.subtracting(memory.signIns).sorted().map {
         Group(kind: .signIn, profileId: $0)
       }
@@ -105,14 +126,16 @@ public enum NotificationPlanner {
       }
       next.signIns = waiting
 
-      var blocked: [String: UInt64] = [:]
+      var blocked = memory.blockedFiles.filter { keeps($0.key) }
       for row in status.profiles where row.blocked > 0 {
         blocked[row.id] = row.blocked
-        let before = memory.blockedFiles[row.id] ?? 0
+      }
+      for (profile, count) in blocked.sorted(by: { $0.key < $1.key }) {
+        let before = memory.blockedFiles[profile] ?? 0
         if before == 0 {
-          new.append(Group(kind: .blockedFiles, profileId: row.id))
-        } else if row.blocked > before {
-          risen.append(row.id)
+          new.append(Group(kind: .blockedFiles, profileId: profile))
+        } else if count != before {
+          changed.append(Group(kind: .blockedFiles, profileId: profile))
         }
       }
       removals += memory.blockedFiles.keys.filter { blocked[$0] == nil }.sorted().map {
@@ -130,9 +153,16 @@ public enum NotificationPlanner {
         for profile in list.skippedProfiles {
           listed[profile] = memory.questions[profile]
         }
-        for (profile, keys) in listed.sorted(by: { $0.key < $1.key })
-        where !keys.subtracting(memory.questions[profile] ?? []).isEmpty {
-          new.append(Group(kind: .question, profileId: profile))
+        for (profile, told) in memory.questions where listed[profile] == nil && keeps(profile) {
+          listed[profile] = told
+        }
+        for (profile, keys) in listed.sorted(by: { $0.key < $1.key }) {
+          let told = memory.questions[profile] ?? []
+          if !keys.subtracting(told).isEmpty {
+            new.append(Group(kind: .question, profileId: profile))
+          } else if keys != told {
+            changed.append(Group(kind: .question, profileId: profile))
+          }
         }
         removals += memory.questions.keys.filter { listed[$0] == nil }.sorted().map {
           UserNotice.identifier(.question, $0)
@@ -141,41 +171,84 @@ public enum NotificationPlanner {
       }
     }
 
-    let words = Words(reading: reading, memory: memory, copy: copy)
+    let words = Words(reading: reading, told: memory, now: next, copy: copy)
     var posts: [UserNotice] = []
+    // The entries that this read posts already.
+    var posted: Set<String> = []
+    let waiting = groups(of: next)
+    let newIdentifiers = Set(new.map(\.identifier))
+    // What the entry for several things names and still waits, unless it
+    // is new again and gets its own words.
+    let covered = memory.several
+      .intersection(waiting.map(\.identifier))
+      .subtracting(newIdentifiers)
     if new.count > 1 {
-      // A banner when one of the groups has had none in its time.
-      var notice = words.several(new)
-      let identifiers = new.map { UserNotice.identifier($0.kind, $0.profileId) }
-      notice.showsBanner = identifiers.contains { bannerIsDue($0, in: next, at: now) }
+      // One entry for all that is new and all that the entry named.
+      let named = waiting.filter {
+        covered.contains($0.identifier) || newIdentifiers.contains($0.identifier)
+      }
+      var notice = words.several(named)
+      // A banner when one of the new groups has had none in its time.
+      notice.showsBanner = newIdentifiers.contains { bannerIsDue($0, in: next, at: now) }
       if notice.showsBanner {
-        for identifier in identifiers {
+        for identifier in newIdentifiers {
           next.banners[identifier] = now
         }
       }
       posts.append(notice)
-    } else if let group = new.first, var notice = words.notice(for: group) {
-      notice.showsBanner = bannerIsDue(notice.identifier, in: next, at: now)
-      if notice.showsBanner {
-        next.banners[notice.identifier] = now
-      }
-      posts.append(notice)
-    }
-    // More files that cannot sync change the entry, with no banner: the
-    // group was told when it began.
-    for profile in risen {
-      if var notice = words.notice(for: Group(kind: .blockedFiles, profileId: profile)) {
-        notice.showsBanner = false
+      posted.formUnion(named.map(\.identifier))
+      next.several = Set(named.map(\.identifier))
+    } else {
+      if let group = new.first, var notice = words.notice(for: group) {
+        notice.showsBanner = bannerIsDue(notice.identifier, in: next, at: now)
+        if notice.showsBanner {
+          next.banners[notice.identifier] = now
+        }
         posts.append(notice)
+        posted.insert(notice.identifier)
       }
+      // The entry for several things changes with what it names, with no
+      // banner. With one thing left, that thing gets its own entry.
+      let named = waiting.filter { covered.contains($0.identifier) }
+      if covered != memory.several || changed.contains(where: { covered.contains($0.identifier) }) {
+        if named.count > 1 {
+          posts.append(passive(words.several(named)))
+        } else {
+          removals.append(UserNotice.identifier(.several, nil))
+          if let only = named.first, let notice = words.notice(for: only) {
+            posts.append(passive(notice))
+          }
+        }
+        posted.formUnion(covered)
+      }
+      next.several = named.count > 1 ? covered : []
     }
-    if next.isEmpty, !memory.isEmpty {
-      removals.append(UserNotice.identifier(.several, nil))
+    // A new count changes the entry, with no banner: the group was told
+    // when it began.
+    for group in changed where !posted.contains(group.identifier) {
+      if let notice = words.notice(for: group) {
+        posts.append(passive(notice))
+      }
     }
     next.banners = next.banners.filter {
       now.timeIntervalSince($0.value) < VaporConstants.Notification.bannerIntervalSeconds
     }
     return NotificationPlan(posts: posts, removals: removals, memory: next)
+  }
+
+  /// Each group that waits and was told.
+  private static func groups(of memory: NotificationMemory) -> [Group] {
+    var groups: [Group] = memory.crashLoopPause ? [Group(kind: .crashLoopPause)] : []
+    groups += memory.signIns.sorted().map { Group(kind: .signIn, profileId: $0) }
+    groups += memory.blockedFiles.keys.sorted().map { Group(kind: .blockedFiles, profileId: $0) }
+    groups += memory.questions.keys.sorted().map { Group(kind: .question, profileId: $0) }
+    return groups
+  }
+
+  private static func passive(_ notice: UserNotice) -> UserNotice {
+    var notice = notice
+    notice.showsBanner = false
+    return notice
   }
 
   /// A clock that was set back counts as a time that is over.
@@ -191,7 +264,10 @@ public enum NotificationPlanner {
   /// The words of each notice, from what the read says now.
   private struct Words {
     let reading: DaemonReading
-    let memory: NotificationMemory
+    /// What was told before this read.
+    let told: NotificationMemory
+    /// What waits after this read.
+    let now: NotificationMemory
     let copy: VaporLocalizedCatalog
 
     private var rows: [ProfileStatusSnapshot] { reading.status?.profiles ?? [] }
@@ -236,10 +312,15 @@ public enum NotificationPlanner {
       let questions = (reading.questions?.questions ?? []).filter {
         $0.profileId == group.profileId
       }
-      let told = memory.questions[group.profileId ?? ""] ?? []
-      // The newest of the questions that are new names the file.
-      let newest = questions.filter { !told.contains(NotificationMemory.questionKey(of: $0)) }
-        .max { $0.createdAtMs < $1.createdAtMs }
+      let told = self.told.questions[group.profileId ?? ""] ?? []
+      // The newest of the questions that are new names the file. With
+      // none new, the count changed, and the newest of all names it.
+      let byAge = { (first: OpenQuestion, second: OpenQuestion) in
+        first.createdAtMs < second.createdAtMs
+      }
+      let newest =
+        questions.filter { !told.contains(NotificationMemory.questionKey(of: $0)) }.max(by: byAge)
+        ?? questions.max(by: byAge)
       guard let newest else { return nil }
       let file =
         newest.kind == VaporConstants.Decision.conflict ? newest.path.map(fileName(of:)) : nil
@@ -260,32 +341,26 @@ public enum NotificationPlanner {
       return make(group, title, copy.formatted("notification_questions_named_body_format", file))
     }
 
+    /// The counts are of what waits now. The pause after repeated crashes
+    /// is never one of several things: a paused daemon gives no status.
     func several(_ groups: [Group]) -> UserNotice {
       var questions = 0
       var signIns = 0
       var blocked: UInt64 = 0
-      var isPaused = false
       for group in groups {
+        let profile = group.profileId ?? ""
         switch group.kind {
         case .question:
-          questions +=
-            (reading.questions?.questions ?? []).filter {
-              $0.profileId == group.profileId
-            }.count
+          questions += now.questions[profile]?.count ?? 0
         case .signIn:
           signIns += 1
         case .blockedFiles:
-          blocked += rows.first { $0.id == group.profileId }?.blocked ?? 0
-        case .crashLoopPause:
-          isPaused = true
-        case .several:
+          blocked += now.blockedFiles[profile] ?? 0
+        case .crashLoopPause, .several:
           break
         }
       }
       var parts: [String] = []
-      if isPaused {
-        parts.append(copy.text("notification_part_crash_pause"))
-      }
       if questions > 0 {
         parts.append(counted(questions, "notification_part_questions"))
       }
@@ -297,9 +372,13 @@ public enum NotificationPlanner {
       }
       let formatter = ListFormatter()
       formatter.locale = Locale(identifier: copy.effectiveLanguageCode)
+      // A click opens the one profile of all these things, if they have
+      // one.
+      let profiles = Set(groups.map(\.profileId))
+      let profile = profiles.count == 1 ? profiles.first ?? nil : nil
       return UserNotice(
-        kind: .several, profileId: nil, title: copy.text("notification_several_title"),
-        subtitle: "",
+        kind: .several, profileId: profile, title: copy.text("notification_several_title"),
+        subtitle: subtitle(of: profile),
         body: copy.formatted(
           "notification_several_body_format", formatter.string(from: parts) ?? ""),
         showsBanner: true)
@@ -329,12 +408,5 @@ public enum NotificationPlanner {
     private func fileName(of path: String) -> String {
       path.split(separator: "/").last.map(String.init) ?? path
     }
-  }
-}
-
-extension NotificationMemory {
-  /// Nothing waits that was told.
-  var isEmpty: Bool {
-    questions.isEmpty && signIns.isEmpty && !crashLoopPause && blockedFiles.isEmpty
   }
 }

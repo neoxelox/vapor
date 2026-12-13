@@ -85,7 +85,7 @@ extension AppShellViewModel {
         return
       }
       logger.info(
-        "The user answered the question about notifications",
+        "macOS answered the request to notify",
         metadata: ["allowed": String(allowed)])
       guard allowed else {
         return
@@ -109,7 +109,8 @@ extension AppShellViewModel {
     case .signIn, .blockedFiles:
       openMainWindow(onProfile: profile, pane: AccessibilityID.Sidebar.overview)
     case .crashLoopPause, .several:
-      openMainWindow(onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.overview)
+      openMainWindow(
+        onProfile: profile ?? state.worstProfile?.id, pane: AccessibilityID.Sidebar.overview)
     }
   }
 }

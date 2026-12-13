@@ -432,7 +432,8 @@ pub const NOTIFICATIONS_QUESTION: &str = "“Vapor” Notifications";
 /// Performs `action` on the first notification of macOS whose
 /// description holds `desc`: "Allow" or "Don’t Allow" on the question
 /// about notifications, AXPress on a banner. Returns false when no such
-/// notification is on the screen.
+/// notification is on the screen, and an error when macOS refused the
+/// action, so a wait for it tries again and never counts it as done.
 pub fn notification_action(guest: &Guest, desc: &str, action: &str) -> Result<bool, Failure> {
     let command = format!(
         "'{}/{DRIVER}' notification-action {} {}",

@@ -20,7 +20,7 @@ use crate::scenario::{
     MENU_STATUS, MENU_SYNC_NOW, NOTICE_SIGN_IN_BUTTON, NOTICE_START_AT_LOGIN_OFF, OVERVIEW_STATUS,
     PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::ui::Node;
+use crate::ui::{self, Node};
 
 /// What a menu item has while its setting is on.
 const CHECKMARK: &str = "mark=✓";
@@ -44,7 +44,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V49",
             name: "menu-files-cannot-sync",
-            proves: "a file that the daemon cannot read comes as a banner that names it and shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs",
+            proves: "a file that the daemon cannot read comes as a banner that names it and shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs; a second such file changes the notification with no banner",
             guest: GuestKind::Shared(Start::Profile),
             run: files_cannot_sync,
         },
@@ -350,7 +350,45 @@ fn files_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
             .succeeds(&format!("test -e ~/{CLOUD_ROOT}/open.txt")),
         "the other file must sync while one cannot"
     );
-    expect_no_item(ctx, MENU_STATE_ACTION)
+    expect_no_item(ctx, MENU_STATE_ACTION)?;
+    ctx.close_menu()?;
+
+    // A second file inside the ten minutes changes the entry in
+    // Notification Center, and shows no banner.
+    let before = ctx.notified("blocked-files")?.len();
+    ctx.guest.sh_ok(&format!(
+        "cd ~/{LOCAL_ROOT} && echo shut > shut.txt && chmod 000 shut.txt"
+    ))?;
+    let title = ctx
+        .copy
+        .get("notification_blocked_title_format")?
+        .replace("%lld", "2");
+    let shows_banner = || {
+        ui::notifications(ctx.guest)
+            .is_ok_and(|shown| shown.iter().any(|notification| notification.title == title))
+    };
+    let mut banner = false;
+    wait_until(STATUS_TIMEOUT, "the app to tell the second file", || {
+        banner |= shows_banner();
+        ctx.notified("blocked-files")
+            .is_ok_and(|told| told.len() > before)
+    })?;
+    // A banner stays on the screen for about five seconds.
+    hold_for(
+        Duration::from_secs(8),
+        "no banner for the second file",
+        || !shows_banner(),
+    )?;
+    ensure!(!banner, "the second file must show no banner \"{title}\"");
+    let told = ctx.notified("blocked-files")?;
+    ensure!(
+        told[before..]
+            .iter()
+            .all(|line| line.contains("banner=false")),
+        "the app must tell the second file with no banner: {}",
+        told[before..].join(" | ")
+    );
+    Ok(())
 }
 
 fn pause_and_resume(ctx: &mut Ctx) -> Result<(), Failure> {

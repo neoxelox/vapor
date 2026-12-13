@@ -153,7 +153,9 @@ func anAppWithNoProfileAsksNothingAndARefusalPostsNothing() async throws {
   await app.read()
   #expect(notifier.posts.isEmpty)
   #expect(notifier.asks == 0)
-  #expect(app.viewModel.memory.notifications.isEmpty, "allowed later, the app tells what waits")
+  #expect(
+    app.viewModel.memory.notifications == NotificationMemory(),
+    "allowed later, the app tells what waits")
 }
 
 @MainActor
@@ -173,6 +175,13 @@ func aClickOpensTheWindowWhereTheThingWaits() async throws {
   #expect(app.viewModel.selectedPane == AccessibilityID.Sidebar.decisions)
 
   app.viewModel.openFromNotification(kind: .signIn, profile: "home")
+  #expect(app.viewModel.selectedProfile == home)
+  #expect(app.viewModel.selectedPane == AccessibilityID.Sidebar.overview)
+
+  // Several things open their one profile, and else the one that waits.
+  app.viewModel.openFromNotification(kind: .several, profile: nil)
+  #expect(app.viewModel.selectedProfile == work)
+  app.viewModel.openFromNotification(kind: .several, profile: "home")
   #expect(app.viewModel.selectedProfile == home)
   #expect(app.viewModel.selectedPane == AccessibilityID.Sidebar.overview)
 }

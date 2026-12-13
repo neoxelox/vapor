@@ -27,7 +27,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V103",
             name: "notifications-allow",
-            proves: "the first start of the app with a profile asks whether Vapor may notify; after Allow the question that waits comes as a banner, and a new start of the app asks nothing and shows that question no second time",
+            proves: "the first start of the app with a profile asks whether Vapor may notify; after Allow the question that waits comes as a banner, and a new start of the app asks nothing and tells that question no second time, with a banner or without",
             guest: GuestKind::Fresh,
             run: allow,
         },
@@ -48,7 +48,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V106",
             name: "notifications-refused",
-            proves: "after Don't Allow no banner comes for a question that waits, and the menu still says Needs you",
+            proves: "after Don't Allow the app posts nothing for a question that waits, and the menu still says Needs you",
             guest: GuestKind::Fresh,
             run: refused,
         },
@@ -100,7 +100,17 @@ fn allow(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // macOS keeps the answer, and the app remembers what it told.
     ctx.restart_app()?;
-    expect_no_banner(ctx, &title, "after a new start of the app")
+    expect_no_banner(ctx, &title, "after a new start of the app")?;
+    // A second notice within ten minutes changes the entry with no
+    // banner, so the log of the app counts the notices.
+    let told = ctx.notified("question")?;
+    ensure!(
+        told.len() == 1,
+        "the app must tell the question one time over both starts, not {}: {}",
+        told.len(),
+        told.join(" | ")
+    );
+    Ok(())
 }
 
 fn click(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -186,6 +196,14 @@ fn refused(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.answer_notifications_question("Don’t Allow")?;
     let title = ctx.copy.get("notification_question_title")?.to_string();
     expect_no_banner(ctx, &title, "after Don't Allow")?;
+    // macOS shows nothing that the app posts now, so the log says whether
+    // the app posted.
+    let told = ctx.notified("question")?;
+    ensure!(
+        told.is_empty(),
+        "the app must post nothing after Don't Allow: {}",
+        told.join(" | ")
+    );
     // The menu says what the banner would have said.
     expect_status(
         ctx,
