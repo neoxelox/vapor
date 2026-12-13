@@ -135,6 +135,11 @@ pub mod state {
     /// adopted local root, when a worker last read it there. The tick
     /// compares the file with them and reads no content.
     pub const LOCAL_ROOT_MARKER_KEY: &str = "root_identity.local_marker";
+    /// The number and the creation time of the adopted local root, for
+    /// a root whose marker could not be written (a full disk, a quota,
+    /// a read-only volume). Each check tries the marker again, and the
+    /// key goes when it lands.
+    pub const LOCAL_ROOT_FOLDER_KEY: &str = "root_identity.local_folder";
     pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
     /// The cloud place where the profile found no folder and makes
     /// one, and the identity of that folder once a try learned it.

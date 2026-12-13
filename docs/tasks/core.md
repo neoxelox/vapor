@@ -245,7 +245,16 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       device holds stays under the old name. A local root with no
       marker is known by its creation time alone there, so two folders
       that one clock step or a copy tool gives one time read as one
-      root. macOS and Linux read the device and the inode.
+      root. NTFS tunneling does the same: a folder made at a path
+      within 15 seconds of the removal of another one there gets its
+      creation time. macOS and Linux read the device and the inode.
+- [ ] P-84 The volume serial of a local root on Windows
+      (`GetVolumeInformationByHandleW`), as the identity of a top folder
+      with no creation time: the root of a FAT or exFAT drive. Such a
+      folder that takes no marker (a read-only drive, or a full one at
+      the first contact) has nothing else that tells it from another
+      drive at its letter. Found by the review of the pull request,
+      2026-12-13.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and
@@ -836,12 +845,6 @@ is not counted as open work (`README.md`).
       its folder. On Windows, extended attributes on NTFS remove the
       cause. Found by a read of the side files that a cloud folder
       keeps, 2026-12-07.
-- [ ] E-154 A local root that could hold no marker is known by its
-      path alone, so another folder at that path syncs as the same
-      folder. It takes an identity when its folder can hold a marker,
-      and starts from an empty index. A root that can never hold a
-      marker needs an identity that needs no write. Found by the
-      review of the empty identity of a root, 2026-12-07.
 - [ ] E-155 On Google Drive, a compared deletion whose answer was
       lost opens no question for the files that do not sync; the next
       removal asks. A poll ends the lost comparison and can put the
@@ -911,6 +914,13 @@ is not counted as open work (`README.md`).
       The sync index has `updated_at_ms` for each file, so a later stage
       could fill the list at the start, with no direction and no
       removals.
+- [ ] P-80 Keep the timeline cut for memory while any profile needs
+      it. The cut is one flag that each profile sets from its own
+      share of memory (on over the share, off under half of it), so
+      two profiles whose shares are more than twice apart can cut and
+      restore every list in turn, and each cut drops rows. Found by the
+      report on the pull request that gives each synced file a row,
+      2026-12-13.
 - [ ] P-82 Show the shared drives in the folder list of Google Drive.
       The list shows My Drive only, so a folder of a shared drive
       cannot be chosen as the cloud folder of a profile, and the

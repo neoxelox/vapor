@@ -822,6 +822,12 @@ impl MultiProfileRuntime {
                     self.compose_parked_again(slot_index, &recreate.root, false, now);
                     continue;
                 }
+                // Nothing but a marker would tell the folder from another
+                // one later: the answer waits for room.
+                LocalRootLook::Adopted(Err(no_marker)) if no_marker.waits_for_room() => (
+                    RootHold::Take,
+                    format!("the disk is full ({})", no_marker.cause),
+                ),
                 LocalRootLook::Adopted(adopted) => {
                     let sync_mode = self.slots[slot_index].profile.scope.sync_mode;
                     match self.record_parked_recreate(&recreate, &adopted, sync_mode, now) {
@@ -983,7 +989,7 @@ impl MultiProfileRuntime {
     fn record_parked_recreate(
         &self,
         recreate: &ParkedRecreate,
-        adopted: &Result<crate::root_identity::MarkerSeen, String>,
+        adopted: &Result<crate::root_identity::MarkerSeen, crate::root_identity::NoMarker>,
         sync_mode: vapor_shared::SyncMode,
         now: SystemTime,
     ) -> Result<(), String> {
@@ -2768,6 +2774,7 @@ impl MultiProfileRuntime {
                 mirror: vapor_ipc::MirrorCounts { reverts, deletes },
                 suspended: slot.failed.is_some(),
                 sign_in_required: slot.runtime.sign_in_required(),
+                local_root_full: slot.runtime.local_root_full(),
                 ignored_paths: slot.runtime.ignored_paths(),
                 other_volume_folder_count,
                 other_volume_folders,

@@ -919,6 +919,7 @@ mod tests {
   },
   "suspended": false,
   "signInRequired": true,
+  "localRootFull": false,
   "waitingForWriter": {
     "local": 0,
     "cloud": 0
