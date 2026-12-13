@@ -349,9 +349,10 @@ pub mod config {
     pub const DEFAULT_USE_VAPORIGNORE: bool = true;
     pub const DEFAULT_LANGUAGE: &str = "en";
     pub const DEFAULT_TIMELINE_LIMIT: i64 = 1_000;
-    /// The most timeline entries the daemon keeps. The whole timeline
+    /// The most entries that each list of the timeline keeps: the
+    /// events, and the synced files of one profile. The timeline
     /// answers `vapor timeline` in one IPC frame, and a frame has a
-    /// size limit: a larger buffer could not be read back.
+    /// size limit: a larger list could not be read back.
     pub const MAX_TIMELINE_LIMIT: i64 = 10_000;
 }
 
@@ -891,9 +892,9 @@ pub mod timeline {
     /// A download discarded because its name would collide with a
     /// differently-cased local file.
     pub const KIND_COLLISION: &str = "collision";
-    pub const KIND_MIRROR: &str = "mirror";
-    /// Vapor removed a file or a folder from the cloud.
-    pub const KIND_CLOUD_DELETE: &str = "cloud-delete";
+    /// A file that synced: one row for each, in a list of its own next
+    /// to the other events.
+    pub const KIND_FILE: &str = "file";
     /// Work that failed for good (retries exhausted or a permanent error).
     pub const KIND_FAILURE: &str = "failure";
     pub const KIND_RECONCILE: &str = "reconcile";
@@ -911,6 +912,19 @@ pub mod timeline {
     /// The oldest days of Vapor's trash went to make room for a
     /// transfer.
     pub const KIND_TRASH_ROOM: &str = "trash-room";
+
+    /// The side that a file row changed: the cloud, or this device.
+    pub const DIRECTION_UP: &str = "up";
+    pub const DIRECTION_DOWN: &str = "down";
+    /// What a file row did on that side.
+    pub const ACTION_ADDED: &str = "added";
+    pub const ACTION_CHANGED: &str = "changed";
+    pub const ACTION_MOVED: &str = "moved";
+    pub const ACTION_REMOVED: &str = "removed";
+
+    /// The fewest entries a list of the timeline keeps: what is left
+    /// when memory is short, and what a smaller `timelineLimit` gets.
+    pub const MIN_ENTRIES: usize = 64;
 }
 
 /// `vapor init`: the steps of a first run, and the state of each.

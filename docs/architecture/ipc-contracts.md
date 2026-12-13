@@ -108,12 +108,14 @@ Concretely:
   response (carrying the declared size) before any allocation or
   deserialization attempt, then the session is closed.
 - Every answer is one frame. The timeline answer keeps the newest
-  entries that fit the frame and sets `truncated: true` when it left
-  older ones out; `timelineLimit` (at most 10 000) bounds the buffer
-  itself. The diagnostics answer is bounded the same way and has its
-  own `truncated`. An answer that still does not fit in a frame goes
-  as a short `Backend` error that gives its size and the limit, and
-  the session goes on.
+  events that fit in half of a frame, and the newest files of each
+  profile that fit in three eighths of one, shared so that a busy
+  profile takes only what the others leave. It sets `truncated: true`
+  when it left out entries that the daemon still holds.
+  `timelineLimit` (at most 10 000) bounds each list itself. The
+  diagnostics answer is bounded too and has its own `truncated`. An
+  answer that still does not fit in a frame goes as a short `Backend`
+  error that gives its size and the limit, and the session goes on.
 - Server-side connection hygiene: at most
   `MAX_CONCURRENT_CONNECTIONS` concurrent sessions are served (excess
   connections are dropped at accept), and a session idle longer than
@@ -335,20 +337,43 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
 ### Timeline
 
-- `Timeline` returns the bounded activity buffer: `entries` of
-  `{timestampMs, kind, message, profileId}`, newest last, and
-  `truncated`. `profileId` is `daemon` for an event of the whole
+- `Timeline` returns the recent activity: `entries` of
+  `{sequence, timestampMs, kind, message, profileId}`, newest last,
+  `truncated`, and `olderFiles`. `sequence` counts up over every entry
+  of one run of the daemon, so it orders the entries and tells two of
+  them apart. `profileId` is `daemon` for an event of the whole
   install, and no profile can have that id.
+- The answer merges two kinds of list by `sequence`: one list of events
+  for the whole daemon, and one list of synced files for each profile.
+  Each list keeps `timelineLimit` entries of its own, so a large sync
+  pushes no event out. `olderFiles` counts the files that synced
+  before the ones in the answer, over the profiles that have files in
+  it. A profile that leaves the configuration takes its list with it.
 - `kind` is one of `run-state`, `throttle`, `profile`, `config`,
   `decision`, `conflict` (a file Vapor kept both versions of; the
   message names it, and says how many more when a tick made several),
-  `collision`, `mirror`, `cloud-delete` (a file
-  Vapor removed in the cloud, with the cause), `failure`, `reconcile`,
+  `collision`, `file` (below), `failure` (work that failed for good;
+  the message names the first path and counts the rest), `reconcile` (a
+  scan of the whole folder; a scan of one folder gives none),
   `feed`, `cloud-root`, `sign-in`, `cloud-full`, `device-full`
   (downloads wait for room on this device; one entry when the wait
   starts and one when it ends), and `trash-room` (the oldest days of
   Vapor's trash went to make room for a download; the message says
   how many days and how many bytes) (`constants::timeline`).
+- `path` is the file that an entry is about, relative to the local
+  folder of the profile, with `/` between the names. An entry of the
+  kind `file`, `conflict`, or `failure` has it, and its `message` names
+  the file the same way.
+- An entry of the kind `file` is one file that synced, and it has
+  fields that no other kind has. `direction` is the side that changed:
+  `up` for the cloud, `down` for this device. `action` is `added`,
+  `changed`, `moved`, or `removed`. `oldPath` is the place that a moved
+  file had. `size` is the size in bytes of a file whose content was
+  transferred. `folder: true` marks a folder that moved, or that left
+  this device, as a whole. `message` says the same in words, with the
+  cause of a removal and of a mirror revert.
+  What gives a row, and what gives none: `data-flow.md` §Control and
+  observability.
 
 ### Diagnostics (per item of work)
 
@@ -401,6 +426,7 @@ The IPC implementation must include:
 - Payload bounds: a `payload_bytes` value above the cap is rejected before
   deserialization.
 - Timeline bound: an answer that would pass the frame cap keeps its
-  newest entries and sets `truncated`.
+  newest events and the newest files of each profile, sets
+  `truncated`, and counts the other files in `olderFiles`.
 - Transport matrix: the same test cases run on every supported transport
   (UDS on macOS/Linux, named pipe on Windows).

@@ -13,6 +13,7 @@
 //! the report). The budgets below come from those figures; the process
 //! document lists them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,10 +22,12 @@ use std::time::{Duration, Instant};
 use vapor_shared::constants;
 
 use crate::cloud::CloudSide;
+use crate::daemon::Signal;
 use crate::drive::SignIn;
 use crate::host::Need;
 use crate::sandbox::Home;
 use crate::scenario::{Ctx, Expect, Scenario, conflict_copies, conflict_copy_exists, write_file};
+use crate::scenarios::sync::timeline_of;
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -60,6 +63,10 @@ const SIGN_IN_TAKES_EFFECT: Duration = Duration::from_secs(35);
 /// seconds later lets the provider move the files. A first figure, two
 /// times [`FROM_THE_CLOUD`], until runs give samples.
 const TWO_ROOTS_MERGED: Duration = Duration::from_secs(110);
+/// From the moment a daemon stands still with uploads on their way to a
+/// file of them in the cloud: the requests are sent, and only Drive
+/// works on them.
+const SENT_REQUESTS_LAND: Duration = Duration::from_secs(5);
 /// How often a wait asks the cloud. Each question is a request or two
 /// to an account that other runs use too, so it is slower than the
 /// polls of this machine.
@@ -283,6 +290,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| {
                 with_the_cloud_in_mind(saves_around_a_cloud_rename_of_their_folder_stay_in_it(ctx))
             },
+        },
+        Scenario {
+            id: "S217",
+            name: "drive-each-synced-file-has-a-row",
+            proves: "with Google Drive, a file that another device makes, renames, and removes has a row in vapor timeline for each of the three, and so has a file that this device sent when the daemon was killed before it read the answer of Drive: after the restart it has one row, with no second upload",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(each_synced_file_has_a_row(ctx)),
         },
     ]
 }
@@ -2662,6 +2677,131 @@ fn cloud_root_made_twice_is_merged(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     // The oracle compares the device with the folder that it syncs now.
     ctx.replace_cloud_side(&home, other);
+    Ok(())
+}
+
+fn each_synced_file_has_a_row(ctx: &mut Ctx) -> Result<(), Failure> {
+    use constants::timeline::{
+        ACTION_ADDED, ACTION_MOVED, ACTION_REMOVED, DIRECTION_DOWN, DIRECTION_UP, KIND_FILE,
+    };
+    const SAVES: usize = 12;
+    const ROUNDS: usize = 5;
+
+    let (home, cloud, daemon) = signed_in_device(ctx)?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let cli = ctx.cli_for(&home);
+    let wait_row = |message: &str, action: &str| {
+        wait::wait_until(
+            FROM_THE_CLOUD,
+            &format!("the timeline to have the row '{message}'"),
+            || {
+                timeline_of(&cli, KIND_FILE).is_ok_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["message"] == message
+                            && row["direction"] == DIRECTION_DOWN
+                            && row["action"] == action
+                    })
+                })
+            },
+        )
+    };
+    cloud.write("from-cloud.txt", &document("born in the cloud"))?;
+    wait_row("downloaded from-cloud.txt", ACTION_ADDED)?;
+    cloud.rename("from-cloud.txt", "renamed.txt")?;
+    wait_row(
+        "renamed from-cloud.txt to renamed.txt on this device",
+        ACTION_MOVED,
+    )?;
+    cloud.remove("renamed.txt")?;
+    wait_row(
+        "removed renamed.txt from this device: it was deleted in the cloud",
+        ACTION_REMOVED,
+    )?;
+
+    // The daemon stands still with uploads on their way: Drive takes a
+    // file, and nobody reads its answer. Which upload is at that point
+    // is chance, so there are many, and more than one round.
+    let db = ctx.db_for(&home);
+    let recorded = || -> BTreeSet<String> {
+        db.rows("SELECT path_text FROM sync_index")
+            .iter()
+            .filter_map(|path| Some(Path::new(path).file_name()?.to_string_lossy().into_owned()))
+            .collect()
+    };
+    let mut saved = BTreeSet::new();
+    let mut lost = BTreeMap::new();
+    for round in 0..ROUNDS {
+        for index in 0..SAVES {
+            let name = format!("save-{round}-{index:02}.txt");
+            write_file(&home.local.join(&name), document(&name))?;
+            saved.insert(name);
+        }
+        ctx.wait_until(TO_THE_CLOUD, "an upload to be on its way", || {
+            cli.json(&["diagnostics", "--json"]).is_ok_and(|report| {
+                report["items"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["stage"] == constants::intent::STAGE_UPLOADING)
+                })
+            })
+        })?;
+        ctx.daemon(daemon).signal(Signal::Stop)?;
+        let known = recorded();
+        let deadline = Instant::now() + SENT_REQUESTS_LAND;
+        while lost.is_empty() && Instant::now() < deadline {
+            lost = cloud.listing()?.files;
+            lost.retain(|name, _| !known.contains(name));
+        }
+        if !lost.is_empty() {
+            break;
+        }
+        ctx.daemon(daemon).signal(Signal::Cont)?;
+        ctx.settle(TO_THE_CLOUD)?;
+    }
+    ensure!(
+        !lost.is_empty(),
+        "in {ROUNDS} rounds the daemon never stood still between an upload and its answer"
+    );
+    ctx.kill_daemon(daemon)?;
+    let known = recorded();
+    let open: Vec<String> = saved.difference(&known).cloned().collect();
+    ctx.note(format!(
+        "{} uploads were not recorded at the kill, and {} of them are in the cloud",
+        open.len(),
+        lost.len()
+    ));
+
+    start(ctx, &home)?;
+    let rows = || -> Vec<String> {
+        let mut paths: Vec<String> = timeline_of(&cli, KIND_FILE)
+            .unwrap_or_default()
+            .iter()
+            .filter(|row| row["direction"] == DIRECTION_UP && row["action"] == ACTION_ADDED)
+            .filter_map(|row| row["path"].as_str().map(str::to_string))
+            .collect();
+        paths.sort();
+        paths
+    };
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "a row for each upload that the killed daemon did not record",
+        || open.iter().all(|name| rows().contains(name)),
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let rows = rows();
+    ensure!(
+        rows == open,
+        "the uploads that the killed daemon did not record are {open:?}, and the rows are of \
+         {rows:?}"
+    );
+    let after = cloud.listing()?.files;
+    for (name, sent) in &lost {
+        ensure!(
+            after.get(name) == Some(sent),
+            "{name} went to the cloud a second time: {:?}, and {sent:?} before the kill",
+            after.get(name)
+        );
+    }
     Ok(())
 }
 

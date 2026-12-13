@@ -525,7 +525,8 @@ mod tests {
              path=/Users/sam/Family Photos/summer 2025/beach day.jpg remote_path=summer 2025/beach day.jpg\n",
         )
         .expect("log");
-        let live = || LiveCaptures {
+        let live = || {
+            LiveCaptures {
             status_json: Some(
                 r#"{"run":{"state":"running","reason":"watching /Users/sam/Family Photos"}}"#
                     .to_string(),
@@ -534,15 +535,20 @@ mod tests {
                 r#"{"items":[{"path":"/Users/sam/Family Photos/summer 2025/beach day.jpg"}]}"#
                     .to_string(),
             ),
-            // A question names the file with no folder in front of it,
-            // and an error names the socket under the home directory.
+            // A question names the file with no folder in front of it, a
+            // row of a file that synced has its paths in fields of
+            // their own, and an error names the socket under the home
+            // directory.
             timeline_json: Some(
-                r#"{"entries":[{"message":"Keep only beach day.jpg? (beach day.jpg | other)"}]}"#
+                r#"{"entries":[{"message":"Keep only beach day.jpg? (beach day.jpg | other)"},
+                     {"kind":"file","message":"renamed divorce papers.pdf to sale of the flat.pdf in the cloud",
+                      "path":"sale of the flat.pdf","oldPath":"divorce papers.pdf"}]}"#
                     .to_string(),
             ),
             capture_errors: vec![
                 "diagnostics: no answer on /Users/sam/.vapor/vapord.sock".to_string(),
             ],
+        }
         };
         let everything = |report: &SupportReport| {
             [
@@ -569,7 +575,10 @@ mod tests {
         .expect("report");
         assert!(redacted.paths_redacted);
         let text = everything(&redacted);
-        for name in ["sam", "Family", "Photos", "summer", "beach", "2025"] {
+        for name in [
+            "sam", "Family", "Photos", "summer", "beach", "2025", "divorce", "papers", "sale",
+            "flat",
+        ] {
             assert!(
                 !text.contains(name),
                 "{name} is still in the report:\n{text}"

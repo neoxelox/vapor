@@ -13,16 +13,17 @@
 //! - the sync roots, the home directory, and the device id, by a tag
 //!   that says what stood there (`<local-root:default>`);
 //! - the whole value of a field that holds a path or a name, spaces
-//!   included, component by component, by `p-<code>` and the extension;
+//!   included, component by component, by `p-<code>` and the extension,
+//!   and the same path in the other texts of a JSON record;
 //! - each word with a path separator in it, the same way;
 //! - each learned name where it stands alone in a sentence (a question
 //!   that names a file, an error that names it without its folder);
 //! - each ignore rule that is not one of the rules Vapor ships with.
 //!
 //! What can remain, and the report says so: a name that stands alone in
-//! a sentence when it is one plain lowercase word (`notes`), which
-//! cannot be told from the sentence's own words, or when no path in the
-//! report holds it.
+//! a sentence when it is one plain lowercase word (`notes`) that no path
+//! field of the same record holds, which cannot be told from the
+//! sentence's own words, or when no path in the report holds it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -262,7 +263,17 @@ impl Redactor {
                 }
             }
             Value::Object(map) => {
+                let paths = paths_of(map);
                 for (key, item) in map.iter_mut() {
+                    if let Value::String(text) = item
+                        && !holds_a_path(key)
+                    {
+                        for path in &paths {
+                            *text = replace_whole(text, path, &|| {
+                                redact_path(&self.replace_exact(path))
+                            });
+                        }
+                    }
                     self.json_under(Some(key.as_str()), item);
                 }
             }
@@ -357,6 +368,42 @@ impl Redactor {
             }
         }
     }
+}
+
+/// The paths that the fields of a JSON record hold, the longest first.
+/// Such a field says where a path ends, which a sentence that names the
+/// same path does not: `a b/c d.txt`, or a file with the name `notes`.
+fn paths_of(record: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut paths: Vec<String> = record
+        .iter()
+        .filter(|(key, _)| key.to_ascii_lowercase().ends_with("path"))
+        .filter_map(|(_, value)| value.as_str())
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect();
+    paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    paths
+}
+
+/// `text` with `path` replaced wherever it stands by itself, between the
+/// spaces and the punctuation of the sentence.
+fn replace_whole(text: &str, path: &str, replacement: &dyn Fn() -> String) -> String {
+    let ends_a_word = |character: Option<char>| {
+        character.is_none_or(|c| c == ' ' || WRAPPERS.contains(&c) || SENTENCE_ENDS.contains(&c))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, _) in text.match_indices(path) {
+        let end = start + path.len();
+        if ends_a_word(text[..start].chars().next_back()) && ends_a_word(text[end..].chars().next())
+        {
+            out.push_str(&text[copied..start]);
+            out.push_str(&replacement());
+            copied = end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// Whether a field of this name holds a path or a file name: `path`,
@@ -728,6 +775,56 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("plan"), "{message}");
+    }
+
+    #[test]
+    fn the_text_of_a_synced_file_loses_the_names_that_its_path_field_holds() {
+        let redactor = redactor();
+        let row = |path: &str, old_path: &str, message: &str| {
+            let mut document = serde_json::json!({ "entries": [{
+                "kind": "file", "message": message, "path": path, "oldPath": old_path,
+            }] });
+            redactor.json(&mut document);
+            let entry = &document["entries"][0];
+            (
+                entry["message"].as_str().expect("message").to_string(),
+                entry["path"].as_str().expect("path").to_string(),
+            )
+        };
+        // Spaces in the names, where no word of the sentence says which
+        // of them belong to the path.
+        let (message, path) = row(
+            "my taxes/final return 2025.pdf",
+            "my taxes/draft return.pdf",
+            "renamed my taxes/draft return.pdf to my taxes/final return 2025.pdf in the cloud",
+        );
+        for name in ["my", "taxes", "final", "draft", "return", "2025"] {
+            assert!(!message.contains(name), "{name} is still in: {message}");
+        }
+        assert!(message.starts_with("renamed p-"), "{message}");
+        assert!(
+            message.ends_with(&format!(" to {path} in the cloud")),
+            "{message}"
+        );
+
+        // An event about one file names it as its path field does.
+        let (message, path) = row(
+            "my taxes/final return 2025.pdf",
+            "",
+            "the change to my taxes/final return 2025.pdf and 2 more path(s) failed for good",
+        );
+        assert_eq!(
+            message,
+            format!("the change to {path} and 2 more path(s) failed for good")
+        );
+
+        // One plain word, which a sentence alone cannot give away.
+        let (message, path) = row("diary", "", "removed diary from the cloud: it was deleted");
+        assert_eq!(
+            message,
+            format!("removed {path} from the cloud: it was deleted")
+        );
+        assert_eq!(path, redact_component("diary"));
     }
 
     #[test]

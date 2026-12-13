@@ -1092,6 +1092,8 @@ impl MultiProfileRuntime {
             .collect();
         self.local_roots = local_roots_of(&set.profiles);
         self.cloud_folders = crate::profiles::cloud_folders_on_a_disk(&set.profiles);
+        self.timeline
+            .keep_files_of(|id| set.profiles.iter().any(|profile| profile.id == id));
         let wanted: Vec<ResolvedProfile> = set
             .profiles
             .into_iter()
@@ -7056,6 +7058,17 @@ mod tests {
                 .map(|profile| profile.id)
                 .collect()
         };
+        // The profiles whose synced files the timeline holds.
+        let synced_files = |multi: &MultiProfileRuntime| -> Vec<(&'static str, usize)> {
+            let files = multi.timeline().read().files;
+            ["home", "work"]
+                .into_iter()
+                .filter_map(|id| {
+                    let list = files.iter().find(|list| list.profile_id == id)?;
+                    Some((id, list.rows.len()))
+                })
+                .collect()
+        };
 
         // A second profile, written before the first one: it starts
         // with no restart, and status lists it where the file has it.
@@ -7075,6 +7088,10 @@ mod tests {
             "the profile that joined syncs"
         );
 
+        clock.advance(Duration::from_secs(6));
+        clock.advance_system(Duration::from_secs(6));
+        multi.tick_all(clock.now_system());
+
         // Disabled: its runtime ends, and nothing of it syncs. The
         // other profile goes on.
         write(
@@ -7085,6 +7102,7 @@ mod tests {
         multi.tick_all(clock.now_system());
         assert_eq!(ids(&multi), ["home"]);
         assert!(multi.restart_required().is_empty());
+        assert_eq!(synced_files(&multi), [("home", 1), ("work", 1)]);
         std::fs::write(root("work-local").join("while-off.txt"), b"x").expect("seed");
         std::fs::write(root("home-local").join("b.txt"), b"b").expect("seed");
         control.request_reconcile();
@@ -7150,12 +7168,15 @@ mod tests {
             "a new name starts no scan"
         );
 
-        // Taken out of the file: the same as disabled.
+        // Taken out of the file: the same as disabled, and the timeline
+        // forgets the files that it synced.
+        assert_eq!(synced_files(&multi), [("home", 2), ("work", 2)]);
         write(vec![profile("home", true, Some("Home"))], 25);
         clock.advance(Duration::from_secs(2));
         multi.tick_all(clock.now_system());
         assert_eq!(ids(&multi), ["home"]);
         assert!(multi.restart_required().is_empty());
+        assert_eq!(synced_files(&multi), [("home", 2)]);
     }
 
     #[test]

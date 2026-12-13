@@ -64,7 +64,7 @@ vapor service uninstall                 # stops the daemon and removes the servi
 vapor service start|stop|restart|status
 vapor service check [--loop]            # one crash-loop supervision tick; the supervisor job runs the loop
 vapor service acknowledge               # clear a crash-loop pause
-vapor timeline [--json]                 # recent daemon activity
+vapor timeline [--files|--events] [--json]  # recent daemon activity, with each file that synced
 vapor diagnostics [--json]              # per-intent "why is this stuck"
 vapor logs [--tail N]
 vapor doctor [--json]                   # sanity checks, exit 1 on failure

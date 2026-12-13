@@ -290,66 +290,175 @@ impl Service for DaemonIpcService {
 
     fn timeline(&self) -> TimelineResponse {
         let (current, _) = daemon_supported_versions();
-        let mut entries: Vec<TimelineEntry> = self
+        let snapshot = self
             .timeline
             .as_ref()
-            .map(|timeline| {
-                timeline
-                    .snapshot(None)
-                    .into_iter()
-                    .map(|record| TimelineEntry {
-                        timestamp_ms: record
-                            .timestamp
-                            .duration_since(SystemTime::UNIX_EPOCH)
-                            .map(|duration| duration.as_millis() as u64)
-                            .unwrap_or(0),
-                        kind: record.kind,
-                        message: record.message,
-                        profile_id: record.profile_id,
-                    })
-                    .collect()
-            })
+            .map(|timeline| timeline.read())
             .unwrap_or_default();
-        let truncated = keep_newest_that_fit(&mut entries, TIMELINE_RESPONSE_BUDGET_BYTES);
-        TimelineResponse {
-            schema_version: current,
-            entries,
-            truncated,
+        answer_timeline(current, snapshot)
+    }
+}
+
+/// The room that the events of a timeline response may take: half of one
+/// IPC frame.
+const TIMELINE_EVENTS_BUDGET_BYTES: usize = constants::ipc::MAX_PAYLOAD_BYTES / 2;
+
+/// The room that the synced files of every profile may take together.
+/// What the two budgets leave of the frame is for the envelope.
+const TIMELINE_FILES_BUDGET_BYTES: usize = constants::ipc::MAX_PAYLOAD_BYTES / 8 * 3;
+
+/// The events and the synced files as one list, by sequence. A response
+/// larger than a frame cannot be written at all: the session would close
+/// and the client would see an end-of-file. So the oldest entries stay
+/// out where they do not fit, the events and the files each within their
+/// own room.
+fn answer_timeline(
+    schema_version: u32,
+    snapshot: crate::timeline::TimelineSnapshot,
+) -> TimelineResponse {
+    let held_events = snapshot.events.len();
+    let events = newest_that_fit(
+        snapshot.events.into_iter().rev().map(event_entry),
+        TIMELINE_EVENTS_BUDGET_BYTES,
+    );
+    let mut truncated = events.entries.len() < held_events;
+    let mut entries = events.entries;
+    let mut older_files = 0;
+
+    let mut lists: Vec<(Fitting, usize, u64)> = snapshot
+        .files
+        .into_iter()
+        .map(|files| {
+            let (held, recorded) = (files.rows.len(), files.recorded);
+            let profile_id = files.profile_id;
+            let rows = files.rows.into_iter().rev();
+            let fitting = newest_that_fit(
+                rows.map(|row| file_entry(row, &profile_id)),
+                TIMELINE_FILES_BUDGET_BYTES,
+            );
+            (fitting, held, recorded)
+        })
+        .collect();
+    // The shortest list first: what it leaves of its share goes to the
+    // others, so the files of a busy profile never push out those of a
+    // quiet one.
+    lists.sort_by_key(|(fitting, ..)| fitting.bytes);
+    let mut room = TIMELINE_FILES_BUDGET_BYTES;
+    let mut lists_left = lists.len();
+    for (mut fitting, held, recorded) in lists {
+        fitting.cut_to(room / lists_left);
+        lists_left -= 1;
+        room -= fitting.bytes;
+        truncated |= fitting.entries.len() < held;
+        older_files += recorded - fitting.entries.len() as u64;
+        entries.append(&mut fitting.entries);
+    }
+    entries.sort_unstable_by_key(|entry| entry.sequence);
+    TimelineResponse {
+        schema_version,
+        entries,
+        truncated,
+        older_files,
+    }
+}
+
+/// The newest entries of one list that fit in their room, newest first,
+/// with the bytes of JSON that they take.
+struct Fitting {
+    entries: Vec<TimelineEntry>,
+    sizes: Vec<usize>,
+    bytes: usize,
+}
+
+impl Fitting {
+    /// Drops the oldest entries until the rest fit in `budget` bytes.
+    fn cut_to(&mut self, budget: usize) {
+        while self.bytes > budget
+            && let Some(size) = self.sizes.pop()
+        {
+            self.entries.pop();
+            self.bytes -= size;
         }
     }
 }
 
-/// The room a timeline response may take: half of one IPC frame, which
-/// leaves the rest for the envelope and for the escapes JSON adds.
-const TIMELINE_RESPONSE_BUDGET_BYTES: usize = vapor_shared::constants::ipc::MAX_PAYLOAD_BYTES / 2;
-
-/// Drops the oldest entries until the rest fit in `budget` bytes of
-/// JSON, by a generous estimate. A response larger than a frame cannot
-/// be written at all: the session would close and the client would see
-/// an end-of-file. Returns whether anything was dropped.
-fn keep_newest_that_fit(entries: &mut Vec<TimelineEntry>, budget: usize) -> bool {
-    // Field names, quotes, the timestamp, and separators.
-    const PER_ENTRY_OVERHEAD: usize = 96;
-    let mut used = 0usize;
-    let mut kept = 0usize;
-    for entry in entries.iter().rev() {
-        // An escape can double a character, so text counts twice.
-        let size = PER_ENTRY_OVERHEAD
-            + 2 * (entry.kind.len() + entry.message.len() + entry.profile_id.len());
-        if used + size > budget {
+fn newest_that_fit(newest_first: impl Iterator<Item = TimelineEntry>, budget: usize) -> Fitting {
+    let mut fitting = Fitting {
+        entries: Vec::new(),
+        sizes: Vec::new(),
+        bytes: 0,
+    };
+    for entry in newest_first {
+        // The comma after it counts.
+        let size = json_size(&entry) + 1;
+        if fitting.bytes + size > budget {
             break;
         }
-        used += size;
-        kept += 1;
+        fitting.entries.push(entry);
+        fitting.sizes.push(size);
+        fitting.bytes += size;
     }
-    let dropped = entries.len() - kept;
-    entries.drain(..dropped);
-    dropped > 0
+    fitting
+}
+
+/// How many bytes of JSON an entry takes, escapes included.
+fn json_size(entry: &TimelineEntry) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, entry) {
+        Ok(()) => count.0,
+        // An entry that cannot be written fits in no frame.
+        Err(_) => usize::MAX / 2,
+    }
+}
+
+fn epoch_ms(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn event_entry(record: crate::timeline::TimelineEventRecord) -> TimelineEntry {
+    TimelineEntry {
+        sequence: record.sequence,
+        timestamp_ms: epoch_ms(record.timestamp),
+        kind: record.kind,
+        message: record.message,
+        profile_id: record.profile_id,
+        path: record.path.map(|path| path.to_string()),
+        ..TimelineEntry::default()
+    }
+}
+
+fn file_entry(record: crate::timeline::FileRecord, profile_id: &str) -> TimelineEntry {
+    TimelineEntry {
+        sequence: record.sequence,
+        timestamp_ms: epoch_ms(record.timestamp),
+        kind: constants::timeline::KIND_FILE.to_string(),
+        message: record.message(),
+        profile_id: profile_id.to_string(),
+        path: Some(record.path.to_string()),
+        old_path: record.old_path.map(|path| path.to_string()),
+        direction: Some(record.direction.wire_name().to_string()),
+        action: Some(record.action.wire_name().to_string()),
+        size: record.size_bytes,
+        folder: record.is_folder,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timeline::{FileAction, FileDirection, SyncedFile};
 
     fn snapshot(run_state: &str, throttle: ThrottleState, reason: &str) -> DaemonStatusSnapshot {
         DaemonStatusSnapshot {
@@ -475,44 +584,105 @@ mod tests {
         assert!(control.take_reconcile_request());
     }
 
+    /// Gives `profile_id` `count` synced files, each with a name of
+    /// about `name_length` characters that JSON escapes.
+    fn push_files(timeline: &TimelineBuffer, profile_id: &str, count: usize, name_length: usize) {
+        let files: Vec<SyncedFile> = (0..count)
+            .map(|index| {
+                SyncedFile::transferred(
+                    std::path::Path::new(&format!("{}{index}", "\"".repeat(name_length))),
+                    FileDirection::Up,
+                    FileAction::Added,
+                    1,
+                )
+            })
+            .collect();
+        timeline.push_files(profile_id, None, &files, SystemTime::UNIX_EPOCH);
+    }
+
+    fn given_files(response: &TimelineResponse, profile_id: &str) -> usize {
+        response
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_FILE)
+            .filter(|entry| entry.profile_id == profile_id)
+            .count()
+    }
+
     #[test]
-    fn a_timeline_that_would_not_fit_one_frame_keeps_its_newest_entries() {
-        let entry = |index: usize| TimelineEntry {
-            timestamp_ms: index as u64,
-            kind: "cloud-delete".to_string(),
-            message: format!("{index} {}", "x".repeat(400)),
-            profile_id: "default".to_string(),
-        };
-        let mut entries: Vec<TimelineEntry> = (0..20_000).map(entry).collect();
-        assert!(keep_newest_that_fit(
-            &mut entries,
-            TIMELINE_RESPONSE_BUDGET_BYTES
-        ));
+    fn a_timeline_of_the_default_size_is_given_whole_and_says_what_fell_off() {
+        let timeline = TimelineBuffer::new(constants::config::DEFAULT_TIMELINE_LIMIT as usize);
+        for index in 0..1_000 {
+            timeline.push(
+                "decision",
+                "home",
+                format!("{index} {}", "x".repeat(200)),
+                SystemTime::UNIX_EPOCH,
+            );
+        }
+        push_files(&timeline, "home", 1_004, 50);
+        push_files(&timeline, "work", 10, 50);
+        let response = answer_timeline(5, timeline.read());
+        assert_eq!(response.entries.len(), 2_010);
+        assert!(!response.truncated);
+        assert_eq!(response.older_files, 4);
         assert!(
-            entries.len() < 20_000 && entries.len() > 1_000,
-            "{}",
-            entries.len()
+            response
+                .entries
+                .is_sorted_by(|one, next| one.sequence < next.sequence)
         );
-        assert_eq!(entries.last().expect("newest").timestamp_ms, 19_999);
-        let response = TimelineResponse {
-            schema_version: 5,
-            entries,
-            truncated: true,
-        };
+    }
+
+    #[test]
+    fn a_timeline_that_would_not_fit_one_frame_keeps_the_newest_of_each_list() {
+        let timeline = TimelineBuffer::new(constants::config::MAX_TIMELINE_LIMIT as usize);
+        for index in 0..10_000 {
+            timeline.push(
+                "decision",
+                "home",
+                format!("{index} {}", "\"".repeat(400)),
+                SystemTime::UNIX_EPOCH,
+            );
+        }
+        push_files(&timeline, "quiet", 100, 100);
+        push_files(&timeline, "busy", 10_000, 200);
+        push_files(&timeline, "other", 10_000, 200);
+        let response = answer_timeline(5, timeline.read());
+
         let frame = serde_json::to_vec(&response).expect("serialize");
         assert!(
-            frame.len() < vapor_shared::constants::ipc::MAX_PAYLOAD_BYTES,
+            frame.len() < constants::ipc::MAX_PAYLOAD_BYTES - 64 * 1_024,
             "the response fits one frame: {} bytes",
             frame.len()
         );
-
-        // A timeline of the default size is never cut.
-        let mut small: Vec<TimelineEntry> = (0..1_000).map(entry).collect();
-        assert!(!keep_newest_that_fit(
-            &mut small,
-            TIMELINE_RESPONSE_BUDGET_BYTES
-        ));
-        assert_eq!(small.len(), 1_000);
+        assert!(response.truncated);
+        let mut events = response
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "decision");
+        assert!(events.clone().count() > 1_000);
+        assert!(
+            events
+                .next_back()
+                .is_some_and(|newest| newest.message.starts_with("9999 "))
+        );
+        // Two busy profiles share what the quiet one leaves.
+        let (busy, other) = (
+            given_files(&response, "busy"),
+            given_files(&response, "other"),
+        );
+        assert_eq!(given_files(&response, "quiet"), 100);
+        assert!(busy > 500 && busy.abs_diff(other) < 10, "{busy} {other}");
+        assert_eq!(response.older_files, (20_000 - busy - other) as u64);
+        assert!(
+            response
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| entry.profile_id == "busy")
+                .and_then(|entry| entry.path.as_deref())
+                .is_some_and(|path| path.ends_with("9999"))
+        );
     }
 
     #[test]
@@ -524,10 +694,11 @@ mod tests {
             "running",
             SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_000),
         );
-        timeline.push(
+        timeline.push_about(
             "conflict",
             "default",
-            "kept both versions of docs/a.txt",
+            (None, std::path::Path::new("docs/a.txt")),
+            |path| format!("kept both versions of {path}"),
             SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(2_000),
         );
         let service = DaemonIpcService::with_timeline(
@@ -539,6 +710,8 @@ mod tests {
         assert_eq!(response.entries.len(), 2);
         assert_eq!(response.entries[0].kind, "run-state");
         assert_eq!(response.entries[1].kind, "conflict");
+        assert_eq!(response.entries[0].path, None);
+        assert_eq!(response.entries[1].path.as_deref(), Some("docs/a.txt"));
         assert!(response.entries[0].timestamp_ms < response.entries[1].timestamp_ms);
         assert_eq!(response.entries[0].profile_id, "default");
     }

@@ -200,8 +200,14 @@ what no rule can change, and how to see what the rules hold back:
 
 ### `timelineLimit`
 
-How many entries the in-memory activity timeline (`vapor timeline`)
-keeps. Default `1000`. A positive integer, at most `10000`.
+How many entries each list of the activity timeline (`vapor timeline`)
+keeps. Default `1000`. A positive integer, at most `10000`; a value
+under `64` keeps `64`. The timeline has one list of events, such as a
+conflict or a failure, and one list for each profile of the files that
+synced. Each list has the whole limit, so a large sync never pushes a
+conflict out, and a busy profile never pushes out the files of a quiet
+one. The lists are in memory and start empty with each start of the
+daemon.
 
 ### `language`
 

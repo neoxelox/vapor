@@ -323,6 +323,17 @@ mode came before the start, and no command signed in with no profile.
 |---|---|
 | D61 | A sign-in with no profile is stored under the id that the first profile gets. `vapor auth login --provider` makes it, `vapor auth status` lists it as `pending`, and the first profile takes it. `vapor init` asks for the provider, the sign-in, the two folders, the mode, and the start at login, shows a summary, and asks `Start now`. Before that yes it writes the sign-in and nothing else. The question of a one-way mode comes right after the start, also in a terminal: "Enable <mode>", and after a no the profile syncs nothing and `init` offers `two-way`. `init` finds the question of the daemon or opens it, in one write, so there is one question. `init` never writes the acknowledgement: a yes on the terminal is the answer of `vapor decisions resolve --mark`, and with `--json` the question is in the report (coordinator, 2026-12-11). |
 
+A user who saves a file looks at the activity for its name, and no
+entry named it. The timeline had an event for a removal in the cloud
+and for a mirror revert, and one for each scan of a folder. Those
+events grew with the size of a sync, in the one list that also holds
+the conflicts and the failures.
+
+| # | Decision |
+|---|---|
+| D59 | Each file that synced gets a row. The daemon keeps the last uploads, downloads, and removals in a list of their own, apart from the other events of the timeline, with the same limit (`timelineLimit`). So a large sync never pushes a conflict or a failure out of the timeline. `vapor timeline` shows these rows under a kind of their own. The Activity pane of the Mac app shows both lists as one, by time, and a run of many files as one group that opens (owner, 2026-12-11). |
+| D60 | The `cloud-delete` and `mirror` events go, and the scan of one folder gives no event. Each of them grew with the size of a sync, so a large sync could push a conflict out of the list of events. A removal has its row with the cause, and `vapor status` still counts the mirror reverts and the mirror removals (coordinator, 2026-12-11). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -828,6 +839,27 @@ Built 2026-12-07.
   Drive can read a folder inside a folder in the trash as not in the
   trash, so the read of the end of a merge goes up to the first folder
   in the trash.
+
+D59 and D60 are built as the coordinator approved them on 2026-12-11,
+but for one part of D59: the Activity pane shows a row for each file,
+and not yet a run of many files as one group. Built 2026-12-11.
+
+- Each profile has a list of its own, so a busy profile takes no row of
+  a quiet one. A disabled profile keeps its list, and a profile that
+  leaves the configuration takes its list with it (coordinator,
+  2026-12-11).
+- A row takes no look at the disk and no request: the transfer, the
+  move, or the removal that landed writes it from what it read already.
+- An answer of the daemon has room for 2 MiB of events and 1.5 MiB of
+  files. The newest rows that fit go in, and `truncated` and
+  `olderFiles` say what stayed out, so each `timelineLimit` that Vapor
+  accepts gives an answer. These are design values of the build.
+- At the default limit, with two profiles of 1000 files each and 1000
+  events, one answer took 0.7 MiB and about 13 ms of CPU in the CLI and
+  the daemon together (measured 2026-12-11).
+- A failure names the first path of its tick. It named none before.
+- A folder that the user removed here has no row of its own. Each of
+  its files has one (coordinator, 2026-12-11).
 
 ## Verification
 

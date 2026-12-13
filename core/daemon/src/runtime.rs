@@ -28,6 +28,7 @@ use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableIntentRecord, DurableStateDb, StateDbError};
 use crate::sync_directories::SyncScope;
 use crate::throttle::ThrottleInputs;
+use crate::timeline::{FileDirection, SyncedFile};
 use crate::{DaemonApp, event_intents::PendingIntentKind};
 
 /// The profile id of a runtime that no profile set names (a runtime on
@@ -1032,6 +1033,8 @@ pub struct RuntimeTickReport {
     pub requeued_intents: usize,
     /// Intents finalized as terminal failures this tick.
     pub failed_intents: usize,
+    /// The path of the first of them.
+    pub first_failed: Option<PathBuf>,
     /// Strict-mirror reverts observed this tick (one-way modes).
     pub mirror_reverts: usize,
     /// Strict-mirror deletions performed this tick (one-way modes).
@@ -1043,8 +1046,6 @@ pub struct RuntimeTickReport {
     /// Renames carried out as moves (server-side or local) instead of
     /// transfers.
     pub moves: usize,
-    /// What this tick removed from the cloud, each with the cause.
-    pub cloud_deletes: Vec<(PathBuf, &'static str)>,
     pub started_reconcile_root: Option<PathBuf>,
     pub completed_reconcile_root: Option<PathBuf>,
     pub staged_executor: StagedExecutorSnapshot,
@@ -1389,6 +1390,9 @@ pub struct DaemonRuntime {
     conflict_count: u64,
     /// Daemon-wide activity timeline; shared across profiles.
     timeline: Option<Arc<crate::timeline::TimelineBuffer>>,
+    /// The files that the tick synced so far. They reach the timeline
+    /// when the tick is saved.
+    synced_files: Vec<SyncedFile>,
     /// Daemon-wide resource budget; shared across profiles.
     resource_budget: Arc<Mutex<crate::resource_budget::ResourceBudget>>,
     /// Daemon-wide bandwidth state (the two buckets and the measured
@@ -1412,9 +1416,6 @@ pub struct DaemonRuntime {
     /// activity on the shared multi-profile timeline; defaults to the
     /// implicit `default` profile.
     profile_id: String,
-    /// Timeline capacity captured before the first memory-pressure
-    /// squeeze, so the configured limit is restored once pressure clears.
-    timeline_default_entries: Option<usize>,
     /// Where a file Vapor removes on this device goes. `None` until
     /// the profile runtime attaches one; the bare fixtures unlink.
     trash: Option<Arc<crate::trash::LocalTrash>>,
@@ -1707,6 +1708,19 @@ impl DaemonRuntime {
         if follow_ups_written && committed.is_ok() {
             self.unsaved_follow_ups.clear();
         }
+        // A tick that is not saved runs its work again, and that run
+        // gives the rows. What landed before an error or a panic is saved.
+        let synced_files = std::mem::take(&mut self.synced_files);
+        if committed.is_ok()
+            && let Some(timeline) = &self.timeline
+        {
+            timeline.push_files(
+                &self.profile_id,
+                self.sync_scope.local_root.as_deref(),
+                &synced_files,
+                now,
+            );
+        }
         match outcome {
             Ok(report) => {
                 if let Err(error) = committed {
@@ -1867,6 +1881,7 @@ impl DaemonRuntime {
             report.mirror_reverts += report.remote_poll.mirror_reverts;
             report.mirror_deletes += report.remote_poll.mirror_deletes;
             report.moves += report.remote_poll.renamed_on_device;
+            self.synced_files.append(&mut report.remote_poll.renames);
             if report.remote_poll.observed_changes > 0 {
                 // The cloud is busy: the next change is likely near.
                 self.remote_poller.note_activity(self.clock.now());
@@ -1952,6 +1967,7 @@ impl DaemonRuntime {
                 syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
+                synced_files: &mut self.synced_files,
             };
             self.staged_executor.let_owed_transfers_start(!paused);
             self.staged_executor
@@ -2132,11 +2148,17 @@ impl DaemonRuntime {
                         // name or a place that the cloud changed. The
                         // watcher reports each one as the old path
                         // leaving and the new one coming.
-                        for (old_path, new_path) in walker.take_renamed() {
+                        for (old_path, new_path, is_folder) in walker.take_renamed() {
                             self.spelling_waits.renamed(&new_path);
                             self.folder_waits.left(&old_path);
                             self.local_echoes.record_rename(&old_path, &new_path, now);
                             report.moves += 1;
+                            self.synced_files.push(SyncedFile::moved(
+                                &old_path,
+                                &new_path,
+                                FileDirection::Down,
+                                is_folder,
+                            ));
                         }
                         let waiting = walker.take_renames_to_wait_for();
                         self.wait_for_the_renames_of_a_walk(waiting, now)?;
@@ -2360,6 +2382,7 @@ impl DaemonRuntime {
                 syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
+                synced_files: &mut self.synced_files,
             };
             if !started_intent_ids.is_empty() {
                 // Freshly-leased intents start planning in their lease
@@ -2426,6 +2449,9 @@ impl DaemonRuntime {
         report.completed_intents += executor_report.completed;
         report.requeued_intents += executor_report.retried;
         report.failed_intents += executor_report.failed;
+        if report.first_failed.is_none() {
+            report.first_failed = executor_report.first_failed;
+        }
         report.mirror_deletes += executor_report.mirror_deletes;
         self.mirror_delete_count += executor_report.mirror_deletes as u64;
         report.mirror_reverts += executor_report.mirror_reverts;
@@ -2434,7 +2460,6 @@ impl DaemonRuntime {
         self.conflict_count += executor_report.conflict_paths.len() as u64;
         report.conflict_paths.extend(executor_report.conflict_paths);
         report.moves += executor_report.moves;
-        report.cloud_deletes.extend(executor_report.cloud_deletes);
         self.remote_poller
             .forget_cloud_sizes(&executor_report.downloads_ended);
         if executor_report.cloud_root_unavailable > 0 {
@@ -3341,7 +3366,6 @@ impl DaemonRuntime {
             last_root_check_inst: None,
             reconcile_after_root_check: false,
             profile_id: DEFAULT_PROFILE_ID.to_string(),
-            timeline_default_entries: None,
             cloud_root_ready,
             came_up_with_cloud_ancestry: !known_cloud_ancestry.is_empty(),
             known_cloud_ancestry,
@@ -3380,6 +3404,7 @@ impl DaemonRuntime {
             mirror_delete_count: 0,
             conflict_count: 0,
             timeline: None,
+            synced_files: Vec::new(),
             resource_budget: Arc::new(Mutex::new(crate::resource_budget::ResourceBudget::new(
                 crate::resource_budget::EffectiveBudgetConfig::resolve(
                     &vapor_shared::config::VaporConfig::default(),
@@ -3797,7 +3822,7 @@ impl DaemonRuntime {
             return;
         };
         let profile_id = self.profile_id.as_str();
-
+        let local_root = self.sync_scope.local_root.as_deref();
         let run_state = self.app.snapshot().run_state;
         if self.last_timeline_run_state != Some(run_state) {
             timeline.push(
@@ -3827,53 +3852,35 @@ impl DaemonRuntime {
         }
         if let Some(path) = report.conflict_paths.first() {
             let others = report.conflict_paths.len() - 1;
-            let message = if others == 0 {
-                format!("kept both versions of {}", path.display())
-            } else {
-                format!(
-                    "kept both versions of {} and {others} more path(s)",
-                    path.display()
-                )
-            };
-            timeline.push(constants::timeline::KIND_CONFLICT, profile_id, message, now);
+            timeline.push_about(
+                constants::timeline::KIND_CONFLICT,
+                profile_id,
+                (local_root, path),
+                |path| match others {
+                    0 => format!("kept both versions of {path}"),
+                    _ => format!("kept both versions of {path} and {others} more path(s)"),
+                },
+                now,
+            );
         }
-        if report.failed_intents > 0 {
-            timeline.push(
+        if let Some(path) = &report.first_failed {
+            let others = report.failed_intents - 1;
+            timeline.push_about(
                 constants::timeline::KIND_FAILURE,
                 profile_id,
-                format!("{} change(s) failed for good", report.failed_intents),
+                (local_root, path),
+                |path| match others {
+                    0 => format!("the change to {path} failed for good"),
+                    _ => format!("the change to {path} and {others} more path(s) failed for good"),
+                },
                 now,
             );
         }
-        if report.mirror_reverts > 0 || report.mirror_deletes > 0 {
-            timeline.push(
-                constants::timeline::KIND_MIRROR,
-                profile_id,
-                format!(
-                    "strict mirror reverted {} and removed {} path(s)",
-                    report.mirror_reverts, report.mirror_deletes
-                ),
-                now,
-            );
-        }
-        if let Some((path, cause)) = report.cloud_deletes.first() {
-            let others = report.cloud_deletes.len() - 1;
-            let message = if others == 0 {
-                format!("removed {} from the cloud: {cause}", path.display())
-            } else {
-                format!(
-                    "removed {} and {others} more path(s) from the cloud: {cause}",
-                    path.display()
-                )
-            };
-            timeline.push(
-                constants::timeline::KIND_CLOUD_DELETE,
-                profile_id,
-                message,
-                now,
-            );
-        }
-        if let Some(root) = &report.completed_reconcile_root {
+        // The scan of one folder follows a busy sync, many times over, and
+        // tells the user nothing: only a scan of everything gets an entry.
+        if let Some(root) = &report.completed_reconcile_root
+            && self.sync_scope.local_root.as_ref() == Some(root)
+        {
             timeline.push(
                 constants::timeline::KIND_RECONCILE,
                 profile_id,
@@ -6764,13 +6771,7 @@ impl DaemonRuntime {
             self.remote_echoes
                 .set_bounds(squeezed_ttl, squeezed_entries);
             if let Some(timeline) = &self.timeline {
-                // Capture the configured capacity once so it can be
-                // restored when pressure clears (without it, a single
-                // transient squeeze permanently shrank the timeline).
-                let configured = *self
-                    .timeline_default_entries
-                    .get_or_insert(timeline.max_entries());
-                timeline.set_max_entries(configured / 4);
+                timeline.squeeze(true);
             }
         } else if resident < share / 2 {
             let default_ttl = Duration::from_millis(
@@ -6779,10 +6780,8 @@ impl DaemonRuntime {
             let default_entries = vapor_shared::constants::self_write_cache::MAX_ENTRIES;
             self.local_echoes.set_bounds(default_ttl, default_entries);
             self.remote_echoes.set_bounds(default_ttl, default_entries);
-            if let (Some(timeline), Some(default)) =
-                (&self.timeline, self.timeline_default_entries.take())
-            {
-                timeline.set_max_entries(default);
+            if let Some(timeline) = &self.timeline {
+                timeline.squeeze(false);
             }
         }
     }
@@ -18672,32 +18671,129 @@ mod tests {
         assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
+    /// The file rows that a fixture's timeline holds, as
+    /// (direction, action, text, size).
+    fn file_rows(
+        timeline: &crate::timeline::TimelineBuffer,
+    ) -> Vec<(&'static str, &'static str, String, Option<u64>)> {
+        timeline
+            .read()
+            .files
+            .iter()
+            .flat_map(|list| &list.rows)
+            .map(|row| {
+                (
+                    row.direction.wire_name(),
+                    row.action.wire_name(),
+                    row.message(),
+                    row.size_bytes,
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_cloud_deletion_is_named_in_the_timeline_with_its_cause() {
+    fn each_file_that_synced_gets_a_row_with_its_side_and_what_happened() {
         let mut fixture = BidirectionalFixture::new();
-        let timeline = crate::timeline::TimelineBuffer::new(64);
+        let timeline = crate::timeline::TimelineBuffer::new(1_000);
         fixture.runtime.attach_timeline(timeline.clone());
         fixture.tick(6_000); // baseline
-        let local_file = fixture.watch_root.join("old-plan.txt");
-        std::fs::write(&local_file, b"payload").expect("seed local");
-        fixture.record_local_event(&local_file, FsEventKind::Created, fixture.now_ms);
-        fixture.converge(12);
-        std::fs::remove_file(&local_file).expect("local delete");
-        fixture.record_local_event(&local_file, FsEventKind::Removed, fixture.now_ms);
-        fixture.converge(12);
-        assert!(!fixture.cloud_root.join("old-plan.txt").exists());
+        let docs = fixture.watch_root.join("docs");
+        let plan = docs.join("plan.txt");
+        let up = constants::timeline::DIRECTION_UP;
+        let down = constants::timeline::DIRECTION_DOWN;
 
-        let entries = timeline.snapshot(None);
-        let entry = entries
-            .iter()
-            .find(|entry| entry.kind == constants::timeline::KIND_CLOUD_DELETE)
-            .expect("the cloud deletion has a timeline entry");
-        assert!(entry.message.contains("old-plan.txt"), "{}", entry.message);
-        assert!(
-            entry.message.contains("it was deleted on this device"),
-            "{}",
-            entry.message
+        // A new file, then a save of it, then another name, then gone.
+        std::fs::create_dir(&docs).expect("folder");
+        std::fs::write(&plan, b"one").expect("new file");
+        fixture.record_local_event(&plan, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        std::fs::write(&plan, b"three").expect("save");
+        fixture.record_local_event(&plan, FsEventKind::Modified, fixture.now_ms);
+        fixture.converge(12);
+        let renamed = docs.join("final.txt");
+        std::fs::rename(&plan, &renamed).expect("rename");
+        fixture.record_local_event(&plan, FsEventKind::Removed, fixture.now_ms);
+        fixture.record_local_event(&renamed, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        std::fs::remove_file(&renamed).expect("local delete");
+        fixture.record_local_event(&renamed, FsEventKind::Removed, fixture.now_ms);
+        fixture.converge(12);
+        assert_eq!(
+            file_rows(&timeline),
+            [
+                (up, "added", "uploaded docs/plan.txt".to_string(), Some(3)),
+                (up, "changed", "uploaded docs/plan.txt".to_string(), Some(5)),
+                (
+                    up,
+                    "moved",
+                    "renamed docs/plan.txt to docs/final.txt in the cloud".to_string(),
+                    None
+                ),
+                (
+                    up,
+                    "removed",
+                    "removed docs/final.txt from the cloud: it was deleted on this device"
+                        .to_string(),
+                    None
+                ),
+            ]
         );
+
+        // The same from the other side.
+        let seen = file_rows(&timeline).len();
+        let object = fixture.cloud_root.join("photo.jpg");
+        std::fs::write(&object, b"1234").expect("object");
+        fixture
+            .feed
+            .emit_created(object.clone(), timestamp_ms(fixture.now_ms));
+        fixture.converge(12);
+        std::fs::write(&object, b"123456").expect("a change in the cloud");
+        fixture
+            .feed
+            .emit_modified(object.clone(), timestamp_ms(fixture.now_ms));
+        fixture.converge(12);
+        std::fs::remove_file(&object).expect("removed in the cloud");
+        fixture
+            .feed
+            .emit_removed(object, timestamp_ms(fixture.now_ms));
+        fixture.converge(12);
+        assert_eq!(
+            file_rows(&timeline)[seen..],
+            [
+                (down, "added", "downloaded photo.jpg".to_string(), Some(4)),
+                (down, "changed", "downloaded photo.jpg".to_string(), Some(6)),
+                (
+                    down,
+                    "removed",
+                    "removed photo.jpg from this device: it was deleted in the cloud".to_string(),
+                    None
+                ),
+            ]
+        );
+
+        // A scan of everything finds both sides the same: no row more,
+        // and the scan is one event.
+        let seen = file_rows(&timeline).len();
+        std::fs::write(fixture.watch_root.join("same.txt"), b"same").expect("here");
+        std::fs::write(fixture.cloud_root.join("same.txt"), b"same").expect("there");
+        fixture
+            .runtime
+            .enqueue_whole_scope_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a scan");
+        fixture.converge(24);
+        assert_eq!(
+            file_rows(&timeline).len(),
+            seen,
+            "{:?}",
+            file_rows(&timeline)
+        );
+        let scans = timeline
+            .snapshot(None)
+            .iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_RECONCILE)
+            .count();
+        assert_eq!(scans, 1, "{:?}", timeline.snapshot(None));
     }
 
     /// The pass of the tick and the pass that starts the intents leased
@@ -19413,6 +19509,45 @@ mod tests {
         // Clearly under: restored.
         sample(&mut fixture, Some(device / 1_000));
         assert_eq!(timeline.max_entries(), 256);
+    }
+
+    /// Every profile measures the memory of the one daemon, and all of
+    /// them cut the one timeline.
+    #[test]
+    fn two_profiles_that_cut_the_timeline_give_the_configured_size_back() {
+        let timeline = crate::timeline::TimelineBuffer::new(1_000);
+        let mut profiles = [BidirectionalFixture::new(), BidirectionalFixture::new()];
+        for fixture in &mut profiles {
+            fixture.runtime.attach_timeline(timeline.clone());
+        }
+        let device = 16_u64 * 1024 * 1024 * 1024;
+        let mut sample = |resident: u64| {
+            for fixture in &mut profiles {
+                fixture.clock.advance(Duration::from_secs(2));
+                fixture.now_ms += 2_000;
+                fixture
+                    .runtime
+                    .tick_with_inputs(
+                        timestamp_ms(fixture.now_ms),
+                        ThrottleInputs {
+                            vapor_memory_bytes: Some(resident),
+                            device_memory_bytes: Some(device),
+                            ..ThrottleInputs::default()
+                        },
+                    )
+                    .expect("tick");
+            }
+        };
+        sample(device / 2);
+        assert_eq!(timeline.max_entries(), 250);
+        sample(device / 1_000);
+        assert_eq!(timeline.max_entries(), 1_000);
+
+        // `timelineLimit` changes while the cut lasts.
+        sample(device / 2);
+        timeline.set_max_entries(400);
+        sample(device / 1_000);
+        assert_eq!(timeline.max_entries(), 400);
     }
 
     #[cfg(unix)]
