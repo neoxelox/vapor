@@ -151,7 +151,8 @@ to Notification Center.
 - Each profile and kind has one entry in Notification Center, which a
   new post replaces. A read that finds new things of several profiles or
   kinds gives one notification, "Vapor needs you", with a count of each.
-  That entry changes with what it names: when one of those things ends
+  A group that it names loses its own entry. That entry changes with
+  what it names: when one of those things ends
   or its count changes, it shows the new counts, and with one thing left
   that thing gets its own entry. A click on it opens the profile of all
   those things, if they have one.

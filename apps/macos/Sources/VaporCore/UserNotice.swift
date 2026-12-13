@@ -198,6 +198,8 @@ public enum NotificationPlanner {
       posts.append(notice)
       posted.formUnion(named.map(\.identifier))
       next.several = Set(named.map(\.identifier))
+      // A group that had an entry of its own has it no more.
+      removals += named.map(\.identifier).filter { !memory.several.contains($0) }
     } else {
       if let group = new.first, var notice = words.notice(for: group) {
         notice.showsBanner = bannerIsDue(notice.identifier, in: next, at: now)

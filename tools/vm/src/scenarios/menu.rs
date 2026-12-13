@@ -367,7 +367,17 @@ fn files_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
         ui::notifications(ctx.guest)
             .is_ok_and(|shown| shown.iter().any(|notification| notification.title == title))
     };
+    // The daemon counts the file first, and the app tells it at its next
+    // read, within one tick.
     let mut banner = false;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the daemon to count the second file",
+        || {
+            banner |= shows_banner();
+            ctx.status().is_some_and(|status| status["blocked"] == 2)
+        },
+    )?;
     wait_until(STATUS_TIMEOUT, "the app to tell the second file", || {
         banner |= shows_banner();
         ctx.notified("blocked-files")

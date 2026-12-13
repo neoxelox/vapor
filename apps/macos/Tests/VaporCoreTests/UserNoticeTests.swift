@@ -383,6 +383,26 @@ func theEntryForSeveralThingsChangesWithWhatItNames() {
 }
 
 @Test
+func theEntryForSeveralThingsTakesTheEntryOfAGroupThatItNames() {
+  var reads = Reads()
+  _ = reads.plan(reading([profile("home"), profile("work")], questions: [conflict(1)]))
+
+  let several = reads.plan(
+    reading(
+      [profile("home"), profile("work", blocked: 1)],
+      questions: [conflict(1), conflict(2, file: "notes.txt")]),
+    at: minutes(1))
+  #expect(several.posts.map(\.identifier) == ["several"])
+  #expect(several.removals.contains("question/home"), "the question has no entry of its own now")
+
+  let answered = reads.plan(
+    reading([profile("home"), profile("work", blocked: 1)], questions: [conflict(2)]),
+    at: minutes(2))
+  #expect(answered.posts.map(\.identifier) == ["several"])
+  #expect(answered.removals.isEmpty)
+}
+
+@Test
 func aQuestionThatIsAnsweredChangesTheCountOfItsEntry() {
   var reads = Reads()
   _ = reads.plan(
