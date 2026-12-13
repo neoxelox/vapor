@@ -1836,6 +1836,22 @@ impl ReconcileWalker {
             );
             return Ok(());
         }
+        // The folders above this one: where the walk starts it listed
+        // none of them, and a walk that spans ticks listed them at an
+        // earlier one. An ignore file there that the rules in force were
+        // not read from holds this folder until they are. So does a
+        // read of the rules that runs (a rule that `vapor.json`
+        // changed): the rules in force may be out of date.
+        if self.path_filter.as_ref().is_some_and(|filter| {
+            !filter.holds_the_rules_above(directory) || filter.rebuild_pending()
+        }) {
+            crate::logging::info(
+                "The ignore rules for this folder are not loaded; walking it after the reload",
+                &[("directory", directory.display().to_string())],
+            );
+            self.dirs_waiting_for_rules.push(directory.to_path_buf());
+            return Ok(());
+        }
         // The names that the provider left out of the cloud listing: a
         // disk is mounted at that folder of the cloud folder. What the
         // folder holds is on the disk, or is hidden by it. Not listed
@@ -5853,10 +5869,12 @@ mod tests {
     #[test]
     fn walk_applies_ignore_rules_to_both_sides() {
         let mut fixture = Fixture::new();
-        let filter = Arc::new(crate::fs_events::SharedEventPathFilter::new(
-            &fixture.local_root,
-            crate::path_filter::EventPathFilterOptions::default(),
-        ));
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ),
+        );
 
         // Divergent Finder metadata on both sides: without symmetric
         // filtering this pairs as content divergence and manufactures a
@@ -5911,10 +5929,12 @@ mod tests {
     #[test]
     fn a_folder_with_an_ignore_file_that_is_not_loaded_waits_for_the_reload() {
         let mut fixture = Fixture::new();
-        let filter = Arc::new(crate::fs_events::SharedEventPathFilter::new(
-            &fixture.local_root,
-            crate::path_filter::EventPathFilterOptions::default(),
-        ));
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ),
+        );
         // After the rules were built, a project arrives with rules of
         // its own, and no watcher event tells of it.
         let project = fixture.local_root.join("project");
@@ -5973,6 +5993,98 @@ mod tests {
             !queued.iter().any(|(path, _)| path.ends_with("secret.env")),
             "{queued:?}"
         );
+    }
+
+    /// A walk that spans calls lists a folder at one call and its
+    /// subfolders at a later one. An ignore file that comes above a
+    /// subfolder in between, with no event, holds that subfolder until
+    /// the reload.
+    #[test]
+    fn a_folder_whose_rules_above_change_between_two_calls_of_a_walk_waits_for_the_reload() {
+        let mut fixture = Fixture::new();
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ),
+        );
+        let sub = fixture.local_root.join("project/sub");
+        std::fs::create_dir_all(&sub).expect("dirs");
+        std::fs::write(sub.join("secret.env"), b"TOKEN").expect("secret");
+        let mut walker =
+            ReconcileWalker::new(&fixture.local_root, &fixture.local_root, Some(filter));
+        let step = |fixture: &mut Fixture, walker: &mut ReconcileWalker| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    2,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        };
+
+        // The root and `project`; `project/sub` is for the next call.
+        assert!(!step(&mut fixture, &mut walker));
+        std::fs::write(
+            fixture.local_root.join("project/.gitignore"),
+            "secret.env\n",
+        )
+        .expect("rules");
+        let done = (0..64).any(|_| step(&mut fixture, &mut walker));
+
+        assert!(done, "the walk ends");
+        assert_eq!(walker.take_dirs_waiting_for_rules(), vec![sub]);
+        let queued = fixture.queued_kinds();
+        assert!(
+            !queued.iter().any(|(path, _)| path.ends_with("secret.env")),
+            "{queued:?}"
+        );
+    }
+
+    /// A rule that `vapor.json` adds is in force when its rebuild lands.
+    /// A walk meanwhile compares no folder: under the rules in force, a
+    /// `push-only` mirror would remove the cloud file that the new rule
+    /// hides.
+    #[test]
+    fn a_walk_compares_no_folder_while_the_rules_are_read_again() {
+        let mut fixture = Fixture::new();
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ),
+        );
+        std::fs::write(fixture.cloud_root.join("secret.env"), b"TOKEN").expect("cloud file");
+        filter.replace_options(crate::path_filter::EventPathFilterOptions {
+            post_user_rules: vec!["secret.env".to_string()],
+            ..Default::default()
+        });
+        let mut walker =
+            ReconcileWalker::new(&fixture.local_root, &fixture.local_root, Some(filter));
+        let done = (0..64).any(|_| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::PushOnly,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        });
+
+        assert!(done, "the walk ends");
+        assert_eq!(
+            walker.take_dirs_waiting_for_rules(),
+            vec![fixture.local_root.clone()]
+        );
+        assert_eq!(fixture.queued_kinds(), Vec::new());
     }
 
     #[test]
@@ -6500,10 +6612,12 @@ mod tests {
         put(&ignored, Some(true));
         put(&fixture.cloud_root.join("node_modules"), Some(false));
         ask(&mut fixture, &ignored);
-        let filter = Arc::new(crate::fs_events::SharedEventPathFilter::new(
-            &fixture.local_root,
-            crate::path_filter::EventPathFilterOptions::default(),
-        ));
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ),
+        );
         let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, Some(filter));
         assert_eq!(
             walker.take_type_mismatches_gone(),
@@ -6788,10 +6902,12 @@ mod tests {
             if removed_under_the_rule {
                 std::fs::remove_dir_all(fixture.local_root.join("node_modules")).expect("removed");
             }
-            let filter = Arc::new(crate::fs_events::SharedEventPathFilter::new(
-                &fixture.local_root,
-                crate::path_filter::EventPathFilterOptions::default(),
-            ));
+            let filter = Arc::new(
+                crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                    &fixture.local_root,
+                    crate::path_filter::EventPathFilterOptions::default(),
+                ),
+            );
             walk_and_keep(&mut fixture, SyncMode::TwoWay, Some(filter));
             assert_eq!(fixture.queued_kinds(), vec![]);
             assert!(

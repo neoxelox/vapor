@@ -916,3 +916,10 @@ is not counted as open work (`README.md`).
       cannot be chosen as the cloud folder of a profile, and the
       provider syncs My Drive only. Found while the folder list was
       built, 2026-12-13.
+- [ ] P-83 Mark in `vapor ignored` each hidden file that this device
+      sent to the cloud before a rule hid it, from the row that the
+      sync index keeps for the file, so that the user sees which
+      hidden files have a copy in the cloud and can remove it there.
+      Vapor never removes such a copy on the word of a rule
+      (`docs/product/ignore-rules.md`). Found by the fix that makes a
+      file wait for the ignore rules of its folder, 2026-12-13.

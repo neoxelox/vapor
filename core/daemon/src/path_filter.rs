@@ -589,7 +589,7 @@ fn collect_ignore_files(
 /// directory walk on massive dependency folders, not correctness. `.git`
 /// is the one exception: it syncs by default (not rule-ignored) but never
 /// carries user ignore files, so discovery still skips walking it.
-fn is_heavy_ignore_discovery_skip_dir(name: Option<&str>) -> bool {
+pub(crate) fn is_heavy_ignore_discovery_skip_dir(name: Option<&str>) -> bool {
     const SKIP_DIRS: &[&str] = &[
         ".git",
         ".npm",

@@ -1705,10 +1705,18 @@ pub mod engine {
             + super::provider::HTTP_SOCKET_TIMEOUT_SECONDS
             + CLOUD_ROOT_ENSURE_RETRY_SECONDS;
     /// A read of the ignore files that failed is tried again after
-    /// this long. Until it works, no local change is released: a name
-    /// that an ignore file hides must not sync on the word of rules
-    /// that are out of date.
+    /// this long. Until it works, no local change and no transfer is
+    /// released: a name that an ignore file hides must not sync on the
+    /// word of rules that are out of date.
     pub const IGNORE_RULES_RETRY_SECONDS: u64 = 60;
+    /// The stored reason of work whose ignore rules are not in force: a
+    /// folder above its path holds an ignore file that the rules were
+    /// not read from (a folder that moved in), or the rules are being
+    /// read again. The read is asked for, and the planner holds the
+    /// work until the rules decide for its path. It counts no try.
+    pub const IGNORE_RULES_WAIT_REASON: &str = "waits for the ignore rules to load";
+    /// How long such work waits before the planner looks again.
+    pub const IGNORE_RULES_WAIT_MILLIS: u64 = 1_000;
     /// How often a running daemon re-checks both sync roots (present,
     /// and carrying the identity the profile adopted).
     pub const ROOT_CHECK_INTERVAL_SECONDS: u64 = 15;
