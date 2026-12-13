@@ -189,9 +189,11 @@ signs (`AGENTS.md` §7).
 Each package carries the licence notices of the Rust crates that its
 binaries link. `tools/notices` writes them for the target of the
 package, from the crate sources that its build fetched, with no
-network. The Mac app keeps them in
-`Contents/Resources/Acknowledgments.txt`; the Windows and the Linux
-packages run the same tool with their target.
+network. Next to them goes `COPYRIGHT-library.html` of the toolchain
+that builds the package, the notices of the Rust standard library. The
+Mac app keeps them in `Contents/Resources/Acknowledgments.txt` and
+`Contents/Resources/Acknowledgments-RustStandardLibrary.html`; the
+Windows and the Linux packages do the same for their target.
 
 ## 7) The `vapor` CLI
 

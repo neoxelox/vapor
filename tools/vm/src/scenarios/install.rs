@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
-use vapor_e2e::{Failure, ensure, fail};
+use vapor_e2e::{Failure, ensure};
 use vapor_platform::service::contract::{LABEL_PREFIX, POINTS};
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
@@ -37,7 +37,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V01",
             name: "install",
-            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Lucide icons and of each Rust crate in the app, and starts nothing",
+            proves: "the installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Lucide icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing",
             guest: GuestKind::Fresh,
             run: install,
         },
@@ -168,19 +168,36 @@ fn install(ctx: &mut Ctx) -> Result<(), Failure> {
 
 /// The licence notices of the work of other projects in the installed
 /// app: the Lucide icons, then a line and a text for each Rust crate
-/// that the two binaries link. `clap` is in the CLI, and `ring` and
-/// `rusqlite` are in both.
+/// that the two binaries link, and the file of the Rust project for its
+/// standard library. `clap` is in the CLI, `ring` and `rusqlite` are in
+/// both, and `hashbrown` is in the standard library.
 fn ensure_notices(ctx: &Ctx) -> Result<(), Failure> {
     let notices = ctx.guest.sh_ok(&format!(
         "cat '{APP_PATH}/Contents/Resources/Acknowledgments.txt'"
     ))?;
+    let (head, rust) = notices
+        .split_once("\nRust crates\n")
+        .unwrap_or((notices.as_str(), ""));
     ensure!(
-        notices.contains("Lucide (https://lucide.dev)") && notices.contains("ISC License"),
+        head.contains("Lucide (https://lucide.dev)") && head.contains("ISC License"),
         "the notices in the app do not hold the licence of the Lucide icons"
     );
-    let Some((_, rust)) = notices.split_once("\nRust crates\n") else {
-        fail!("the notices in the app do not hold the notices of the Rust crates");
-    };
+    ensure!(
+        !rust.is_empty(),
+        "the notices in the app do not hold the notices of the Rust crates"
+    );
+    ensure!(
+        head.contains("Acknowledgments-RustStandardLibrary.html"),
+        "the notices in the app do not name the file of the Rust standard library"
+    );
+    let standard_library = ctx.guest.sh_ok(&format!(
+        "f='{APP_PATH}/Contents/Resources/Acknowledgments-RustStandardLibrary.html'; \
+         if [ -s \"$f\" ] && grep -q hashbrown \"$f\"; then echo held; fi"
+    ))?;
+    ensure!(
+        standard_library.trim() == "held",
+        "the app holds no notices of the Rust standard library"
+    );
     let count: Option<usize> = rust
         .lines()
         .find_map(|line| line.strip_prefix("The programs hold the code of the "))

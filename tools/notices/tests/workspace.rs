@@ -17,7 +17,9 @@ fn every_crate_that_vapor_and_vapord_link_has_its_notice() {
         packages: &packages,
     })
     .unwrap_or_else(|error| panic!("{error}"));
-    for linked in ["clap ", "rusqlite ", "serde "] {
+    // The package checks of the Mac app and its guest scenario look for
+    // the same three crates.
+    for linked in ["clap ", "ring ", "rusqlite "] {
         assert!(
             text.lines().any(|line| line.starts_with(linked)),
             "the notices name no crate `{}`",

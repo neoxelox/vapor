@@ -19,6 +19,11 @@ ACCENT_COLOR_NAME="${ACCENT_COLOR_NAME:-AccentColor}"
 # The licence of the icon set that the signs of the menu bar mark come
 # from (assets/README.md).
 LUCIDE_LICENSE="$ROOT_DIR/assets/source/lucide/LICENSE"
+# Both binaries hold the Rust standard library. The rustc component of
+# the toolchain that builds them ships the notices of the Rust project
+# for it, and the app keeps that file as it is.
+RUST_LIBRARY_NOTICES="$("${RUSTC:-rustc}" --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+RUST_LIBRARY_NOTICES_NAME="Acknowledgments-RustStandardLibrary.html"
 DIST_DIR="${DIST_DIR:-dist}"
 VAPOR_SIGN_IDENTITY="${VAPOR_SIGN_IDENTITY:-}"
 VAPOR_INSTALLER_SIGN_IDENTITY="${VAPOR_INSTALLER_SIGN_IDENTITY:-}"
@@ -101,6 +106,11 @@ fi
 
 if [[ ! -s "$LUCIDE_LICENSE" ]]; then
   echo "[package] Missing the licence of the Lucide icons at $LUCIDE_LICENSE"
+  exit 1
+fi
+
+if [[ ! -s "$RUST_LIBRARY_NOTICES" ]]; then
+  echo "[package] Missing the notices of the Rust standard library at $RUST_LIBRARY_NOTICES"
   exit 1
 fi
 
@@ -329,6 +339,8 @@ iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
 # then gives its licence text.
 {
   echo "Vapor includes work of other projects. Their licence notices follow."
+  echo "The programs also hold the Rust standard library. Its notices are in"
+  echo "$RUST_LIBRARY_NOTICES_NAME, next to this file."
   echo
   echo "Lucide (https://lucide.dev): the glyphs of the signs on the menu bar icon."
   echo
@@ -336,6 +348,7 @@ iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
   echo
   echo "$rust_notices"
 } >"$resources_dir/Acknowledgments.txt"
+cp "$RUST_LIBRARY_NOTICES" "$resources_dir/$RUST_LIBRARY_NOTICES_NAME"
 
 # Inside-out signing: the daemon and the CLI are signed first, each with
 # its own invocation, then the app bundle, whose seal covers both. Apple

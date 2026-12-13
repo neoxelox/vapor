@@ -285,10 +285,12 @@ fn render(mut entries: Vec<Entry>) -> String {
 
     let mut out = format!(
         "Rust crates\n\n\
-         The programs hold the code of the {} crates below. Each line names\n\
-         a crate, its version, the licences that it offers, and in brackets\n\
-         the licence that Vapor takes it under. The texts of the licences\n\
-         follow the list, each with the crates that ship it.\n\n",
+         The programs hold the code of the {} crates below: each crate that\n\
+         Vapor depends on, directly or through another crate. The Rust\n\
+         standard library is not one of them. Each line names a crate, its\n\
+         version, the licences that it offers, and in brackets the licence\n\
+         that Vapor takes it under. The texts of the licences follow the\n\
+         list, each with the crates that ship it.\n\n",
         entries.len()
     );
     for entry in &entries {
@@ -464,10 +466,12 @@ mod tests {
         ]);
         let expected = format!(
             "Rust crates\n\n\
-             The programs hold the code of the 5 crates below. Each line names\n\
-             a crate, its version, the licences that it offers, and in brackets\n\
-             the licence that Vapor takes it under. The texts of the licences\n\
-             follow the list, each with the crates that ship it.\n\n\
+             The programs hold the code of the 5 crates below: each crate that\n\
+             Vapor depends on, directly or through another crate. The Rust\n\
+             standard library is not one of them. Each line names a crate, its\n\
+             version, the licences that it offers, and in brackets the licence\n\
+             that Vapor takes it under. The texts of the licences follow the\n\
+             list, each with the crates that ship it.\n\n\
              aho-corasick 1.1.4: Unlicense OR MIT [MIT]\n\
              clap 4.5.50: MIT OR Apache-2.0 [MIT]\n\
              memchr 2.7.6: Unlicense OR MIT [MIT]\n\

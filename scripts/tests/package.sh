@@ -11,6 +11,9 @@ explain_failures
 SCRIPTS="$ROOT_DIR/apps/macos/scripts"
 EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
 NOTICES=Contents/Resources/Acknowledgments.txt
+LIBRARY_NOTICES=Contents/Resources/Acknowledgments-RustStandardLibrary.html
+LUCIDE_PART='Lucide (https://lucide.dev): the glyphs.\n\nISC License\n\n'
+CRATES_PART='Rust crates\n\nclap 4.5.50: MIT OR Apache-2.0 [MIT]\nring 0.17.14: Apache-2.0 AND ISC [Apache-2.0 AND ISC]\nrusqlite 0.37.0: MIT [MIT]\n'
 ENTITLEMENT="com.apple.security.cs.disable-library-validation"
 
 TEST_ROOT="$(mktemp -d)"
@@ -31,8 +34,8 @@ expect() {
 make_app() {
   local app="$1" executable
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-  printf 'ISC License\n\nRust crates\n\nring 0.17.14: Apache-2.0 AND ISC [Apache-2.0 AND ISC]\n' \
-    >"$app/$NOTICES"
+  printf '%b' "$LUCIDE_PART$CRATES_PART" >"$app/$NOTICES"
+  echo '<p>hashbrown</p>' >"$app/$LIBRARY_NOTICES"
   cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -139,20 +142,43 @@ an_installer_that_refuses_a_rollback_fails() {
 }
 
 # The licences of the work of other projects ask for their notice in
-# each copy of the app: the file, with the text of the licence in it.
+# each copy of the app: the files, with the text of each licence in them.
 an_installer_without_the_notices_fails() {
   local work="$TEST_ROOT/notices"
   local notices="$work/root/Applications/Vapor.app/$NOTICES"
+  local library="$work/root/Applications/Vapor.app/$LIBRARY_NOTICES"
   make_app "$work/root/Applications/Vapor.app"
   echo "another text" >"$notices"
   make_installer "$work" other false
   check "$SCRIPTS/verify-package.sh" "$work/other.pkg"
   expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
 
-  echo "ISC License" >"$notices"
+  # The ISC text of a crate is not the licence of the Lucide icons.
+  printf '%b' "Lucide (https://lucide.dev): the glyphs.\n\n$CRATES_PART\nISC License\n" >"$notices"
+  make_installer "$work" crate-isc false
+  check "$SCRIPTS/verify-package.sh" "$work/crate-isc.pkg"
+  expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
+
+  printf '%b' "$LUCIDE_PART" >"$notices"
   make_installer "$work" lucide false
   check "$SCRIPTS/verify-package.sh" "$work/lucide.pkg"
   expect 1 "the notices in the installer do not hold the notices of the Rust crates"
+
+  printf '%b' "${LUCIDE_PART}Rust crates\n\nserde 1.0.228: MIT OR Apache-2.0 [MIT]\n" >"$notices"
+  make_installer "$work" no-clap false
+  check "$SCRIPTS/verify-package.sh" "$work/no-clap.pkg"
+  expect 1 "the notices in the installer list no crate clap"
+
+  printf '%b' "$LUCIDE_PART$CRATES_PART" >"$notices"
+  echo '<p>another text</p>' >"$library"
+  make_installer "$work" library-text false
+  check "$SCRIPTS/verify-package.sh" "$work/library-text.pkg"
+  expect 1 "the installer holds no notices of the Rust standard library"
+
+  rm "$library"
+  make_installer "$work" no-library false
+  check "$SCRIPTS/verify-package.sh" "$work/no-library.pkg"
+  expect 1 "the installer does not hold ./Applications/Vapor.app/$LIBRARY_NOTICES"
 
   rm "$notices"
   make_installer "$work" none false

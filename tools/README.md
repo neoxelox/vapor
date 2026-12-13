@@ -29,7 +29,10 @@ and `test` cover them, but never ship in a release artifact.
   Rust crates that a program links, from the licence files of their
   sources, with no network. It reads `cargo tree`, which needs only the
   crates that the build of that program fetched. In an `OR` it takes
-  the first licence of its order (MIT first). It stops for a crate with
+  the first licence of its order (MIT first), and keeps the copyright
+  lines that only the licence files that it leaves out hold. Each
+  licence file in a folder of a crate goes in too: it covers code that
+  the crate took from another project. It stops for a crate with
   no licence text, a licence text that is not what the crate says, and
   a licence that `deny.toml` does not accept; a test keeps its list and
   the list of `deny.toml` the same. `apps/macos/scripts/package.sh`

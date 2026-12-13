@@ -265,7 +265,10 @@ impl fmt::Display for TextError {
 
 /// The notice of a crate whose source is `folder` and that Vapor takes
 /// under the licences `chosen` (indexes in [`LICENCES`]): the text of
-/// each licence, then each `NOTICE` and `COPYRIGHT` file.
+/// each licence, the copyright lines that only a licence that Vapor does
+/// not take names, each `NOTICE` and `COPYRIGHT` file, then each licence
+/// file in a folder of the source, which covers code that the crate took
+/// from another project.
 ///
 /// A file named for a licence holds its text (`LICENSE-MIT`). When a
 /// licence has no such file, each licence file of the crate goes in. The
@@ -273,29 +276,16 @@ impl fmt::Display for TextError {
 pub fn notice_text(folder: &Path, chosen: &[usize]) -> Result<String, TextError> {
     let mut texts = Vec::new();
     let mut notices = Vec::new();
-    let entries = fs::read_dir(folder).map_err(|error| TextError::Io {
-        file: folder.display().to_string(),
-        error,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|error| TextError::Io {
-            file: folder.display().to_string(),
-            error,
-        })?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if !entry.path().is_file() {
+    let mut below = Vec::new();
+    for (name, is_folder) in entries(folder, "")? {
+        if is_folder {
+            below.extend(licence_files_in(folder, &name)?);
             continue;
         }
-        if lower.starts_with("notice") || lower.starts_with("copyright") {
-            notices.push(name);
-        } else if ["license", "licence", "copying", "unlicense"]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
-        {
-            texts.push(name);
+        match kind(&name) {
+            Some(Kind::Licence) => texts.push(name),
+            Some(Kind::Notice) => notices.push(name),
+            None => {}
         }
     }
     if texts.is_empty() {
@@ -303,6 +293,7 @@ pub fn notice_text(folder: &Path, chosen: &[usize]) -> Result<String, TextError>
     }
     texts.sort();
     notices.sort();
+    below.sort();
 
     let named: Vec<Option<&String>> = chosen
         .iter()
@@ -315,7 +306,7 @@ pub fn notice_text(folder: &Path, chosen: &[usize]) -> Result<String, TextError>
     let mut files: Vec<String> = if named.iter().all(Option::is_some) {
         named.into_iter().flatten().cloned().collect()
     } else {
-        texts
+        texts.clone()
     };
     files.dedup();
 
@@ -337,9 +328,35 @@ pub fn notice_text(folder: &Path, chosen: &[usize]) -> Result<String, TextError>
             });
         }
     }
-    for name in &notices {
-        parts.push((name.clone(), read(folder, name)?));
+    let mut later = Vec::new();
+    for name in notices.iter().chain(&below) {
+        later.push((name.clone(), read(folder, name)?));
     }
+
+    // A licence that Vapor does not take can be the one file that names
+    // a holder: an MIT text with no copyright line next to a Zlib text
+    // with one.
+    let mut shipped = bare(
+        &parts
+            .iter()
+            .chain(&later)
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    for name in texts.iter().filter(|name| !files.contains(*name)) {
+        let mut lines = Vec::new();
+        for line in read(folder, name)?.lines().map(str::trim) {
+            if names_holder(line) && !shipped.contains(&bare(line)) {
+                shipped.push_str(&bare(line));
+                lines.push(line.to_string());
+            }
+        }
+        if !lines.is_empty() {
+            parts.push((format!("{name}, copyright lines"), lines.join("\n")));
+        }
+    }
+    parts.extend(later);
 
     Ok(if parts.len() == 1 {
         parts.remove(0).1
@@ -350,6 +367,102 @@ pub fn notice_text(folder: &Path, chosen: &[usize]) -> Result<String, TextError>
             .collect::<Vec<_>>()
             .join("\n\n")
     })
+}
+
+enum Kind {
+    Licence,
+    Notice,
+}
+
+/// What a file of a source is by its name. A Rust file named like a
+/// licence is code.
+fn kind(name: &str) -> Option<Kind> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".rs") {
+        None
+    } else if lower.starts_with("notice") || lower.starts_with("copyright") {
+        Some(Kind::Notice)
+    } else if ["license", "licence", "copying", "unlicense"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        Some(Kind::Licence)
+    } else {
+        None
+    }
+}
+
+/// The files and folders of the folder `relative` (`/` between names)
+/// of the source, with `true` for a folder. A link is left out.
+fn entries(folder: &Path, relative: &str) -> Result<Vec<(String, bool)>, TextError> {
+    let path = folder.join(relative);
+    let failed = |error| TextError::Io {
+        file: path.display().to_string(),
+        error,
+    };
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&path).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let file_type = entry.file_type().map_err(failed)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if file_type.is_dir() || file_type.is_file() {
+            found.push((name, file_type.is_dir()));
+        }
+    }
+    Ok(found)
+}
+
+/// Each licence and notice file in the folder `relative` of the source
+/// and in its folders, as a path with `/`.
+fn licence_files_in(folder: &Path, relative: &str) -> Result<Vec<String>, TextError> {
+    let mut found = Vec::new();
+    for (name, is_folder) in entries(folder, relative)? {
+        let path = format!("{relative}/{name}");
+        if is_folder {
+            found.extend(licence_files_in(folder, &path)?);
+        } else if kind(&name).is_some() {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// A line that names a holder: `Copyright 2020 A. Person`, `Copyright
+/// (c) A. Person`, `(c) 2020 A. Person`. The terms of a licence
+/// ("copyright license to ...") and a template ("Copyright [yyyy] ...")
+/// name none.
+fn names_holder(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    if lower.contains("yyyy") || lower.contains("<year>") {
+        return false;
+    }
+    if let Some(rest) = lower.strip_prefix("copyright") {
+        let mark = rest.trim_start();
+        mark.starts_with("(c)")
+            || mark.starts_with('©')
+            || (mark.len() < rest.len() && mark.starts_with(|c: char| c.is_ascii_digit()))
+    } else if let Some(rest) = lower
+        .strip_prefix("(c)")
+        .or_else(|| lower.strip_prefix('©'))
+    {
+        rest.trim_start().starts_with(|c: char| c.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+/// The letters and digits of a text, so that two spellings of one
+/// copyright line compare equal: `Copyright (c) 2016, A. Person` and
+/// `Copyright 2016 A. Person`.
+fn bare(text: &str) -> String {
+    text.to_lowercase()
+        .replace("(c)", "")
+        .replace('©', "")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
 }
 
 /// A file named for one licence: `LICENSE-<key>`, also with `.md` or
@@ -468,10 +581,12 @@ mod tests {
 
     fn source(files: &[(&str, &[u8])]) -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
-        for (name, text) in files {
-            fs::write(folder.path().join(name), text).unwrap();
-        }
         fs::create_dir(folder.path().join("src")).unwrap();
+        for (name, text) in files {
+            let path = folder.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
         fs::write(folder.path().join("Cargo.toml"), "[package]").unwrap();
         folder
     }
@@ -535,6 +650,64 @@ mod tests {
             format!(
                 "[LICENSE-MIT]\n{MIT}\n\n[COPYRIGHT]\nCopyrights are kept by the authors.\n\n\
                  [NOTICE]\nParts are by C. Person."
+            )
+        );
+    }
+
+    #[test]
+    fn a_copyright_line_that_only_a_licence_not_taken_holds_goes_in() {
+        let mit = "MIT License\n\nPermission is hereby granted, free of charge, to any person";
+        let apache = format!(
+            "{APACHE}\n\ncopyright license to reproduce, prepare Derivative Works of,\n\
+             (c) You must retain, in the Source form of any Derivative Works\n\n   \
+             Copyright [yyyy] [name of copyright owner]"
+        );
+        let folder = source(&[
+            ("LICENSE-MIT", mit.as_bytes()),
+            ("LICENSE-APACHE", apache.as_bytes()),
+            (
+                "LICENSE-ZLIB",
+                b"Copyright (c) 2019 B. Person\n\nPermission is granted to anyone to use \
+                  this software for any purpose",
+            ),
+        ]);
+        assert_eq!(
+            notice_text(folder.path(), &[index("MIT")]).unwrap(),
+            format!(
+                "[LICENSE-MIT]\n{mit}\n\n[LICENSE-ZLIB, copyright lines]\n\
+                 Copyright (c) 2019 B. Person"
+            )
+        );
+    }
+
+    #[test]
+    fn a_copyright_line_that_the_text_holds_in_another_spelling_stays_out() {
+        let folder = source(&[
+            ("LICENSE-MIT", MIT.as_bytes()),
+            (
+                "LICENSE-ISC",
+                b"Copyright 2020, A. Person\n\nPermission to use, copy, modify",
+            ),
+        ]);
+        assert_eq!(notice_text(folder.path(), &[index("MIT")]).unwrap(), MIT);
+    }
+
+    #[test]
+    fn a_licence_file_in_a_folder_of_the_source_goes_in_after_the_top() {
+        let folder = source(&[
+            ("LICENSE-MIT", MIT.as_bytes()),
+            ("NOTICE", b"Parts are by C. Person."),
+            ("third_party/fiat/LICENSE", b"Code of fiat."),
+            ("src/polyfill/LICENSE-MIT", b"Code of a polyfill."),
+            ("src/licence.rs", b"pub fn licence() {}"),
+            ("src/lib.rs", b"mod licence;"),
+        ]);
+        assert_eq!(
+            notice_text(folder.path(), &[index("MIT")]).unwrap(),
+            format!(
+                "[LICENSE-MIT]\n{MIT}\n\n[NOTICE]\nParts are by C. Person.\n\n\
+                 [src/polyfill/LICENSE-MIT]\nCode of a polyfill.\n\n\
+                 [third_party/fiat/LICENSE]\nCode of fiat."
             )
         );
     }
