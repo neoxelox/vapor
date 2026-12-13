@@ -208,8 +208,53 @@ func theSwitcherSaysWhyItHasNoProfile() async throws {
 }
 
 @MainActor
+@Test
+func aWindowThatTheUserOpensAsksForTheFrontOneMoreTime() async throws {
+  let fixture = try await app([home])
+  let runtime = RecordingRuntimeController()
+  let viewModel = fixture.viewModel
+  viewModel.configureAppRuntimeControllerIfNeeded(runtime)
+  runtime.isInFront = false
+  func requests(_ steps: () -> Void) -> Int {
+    runtime.operations = []
+    steps()
+    return runtime.operations.count { $0 == "front" }
+  }
+
+  #expect(
+    requests {
+      viewModel.openMainWindow()
+      viewModel.handleMainWindowShown()
+      viewModel.handleMainWindowShown()
+    } == 1)
+  #expect(
+    requests {
+      viewModel.openMainWindow()
+      viewModel.handleMainWindowShown()
+    } == 0, "the window was open, so the first request came after it")
+  viewModel.handleMainWindowClosed()
+  #expect(
+    requests {
+      viewModel.openMainWindow(byUser: false)
+      viewModel.handleMainWindowShown()
+    } == 0)
+  viewModel.handleMainWindowClosed()
+  #expect(
+    requests {
+      viewModel.openMainWindow()
+      viewModel.handleMainWindowClosed()
+      viewModel.handleMainWindowShown()
+    } == 0)
+}
+
+@MainActor
 private final class RecordingRuntimeController: AppRuntimeControlling {
   var operations: [String] = []
+  var isInFront = true
+
+  func askForFront() {
+    operations.append("front")
+  }
 
   func setDockVisible(_ isVisible: Bool) {
     operations.append("dock:\(isVisible)")

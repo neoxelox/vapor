@@ -27,7 +27,15 @@ extension AppShellViewModel {
 
   public func handleMainWindowClosed() {
     isMainWindowOpen = false
+    userOpensMainWindow = false
     lifecycleCoordinator?.handleMainWindowClosed()
+  }
+
+  /// The window that `openMainWindow` opened is on the screen.
+  public func handleMainWindowShown() {
+    let asksForFront = userOpensMainWindow
+    userOpensMainWindow = false
+    lifecycleCoordinator?.handleMainWindowShown(asksForFront: asksForFront)
   }
 
   /// Opens the main window, or brings the open one to the front. The one
@@ -37,13 +45,20 @@ extension AppShellViewModel {
   /// and an open one stays on its profile. `pane` is the sidebar item to
   /// show, by its accessibility identifier. With none the window stays on
   /// its pane. One that this build does not have gives the first pane,
-  /// the Overview, which says the most about every profile.
-  public func openMainWindow(onProfile profile: SyncProfile.ID? = nil, pane: String? = nil) {
+  /// the Overview, which says the most about every profile. `byUser` is
+  /// false when no click on Vapor asked for the window. Such a window
+  /// gets no second request for the front.
+  public func openMainWindow(
+    onProfile profile: SyncProfile.ID? = nil, pane: String? = nil, byUser: Bool = true
+  ) {
     if profile != nil || !isMainWindowOpen {
       profileSelection.open(on: profile, states: state.profiles)
     }
     if let pane {
       selectedPane = panes.contains(pane) ? pane : panes.first
+    }
+    if byUser, !isMainWindowOpen {
+      userOpensMainWindow = true
     }
     isMainWindowOpen = true
     lifecycleCoordinator?.handleOpenFromMenuBar()

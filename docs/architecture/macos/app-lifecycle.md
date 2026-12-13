@@ -59,13 +59,20 @@
   menubar status/control.
 - Reopening from menubar focuses the existing main window when present, or
   restores it when closed. Everything that leads to the window goes
-  through `AppShellViewModel.openMainWindow(onProfile:pane:)`. The window
-  stays on its pane when the caller names none, also after a close. A
-  pane that the build does not have gives the Overview.
+  through `AppShellViewModel.openMainWindow(onProfile:pane:byUser:)`.
+  The window stays on its pane when the caller names none, also after a
+  close. A pane that the build does not have gives the Overview.
 - A browser sign-in that the user started from the app and that ends well
   does the same, so the app is in front of the browser again.
 - A start of Vapor while it runs (Finder, Spotlight) opens the main
   window the same way. A start at login opens none.
+- For a window that the user opens, Vapor asks macOS for the front at
+  the click, and one more time when the window shows and another app is
+  in front. macOS can refuse the first request, and another app can come
+  to the front before the window is there. The window would then stay
+  behind that app. A window that a sign-in opens gets no second request.
+  An app that comes to the front after the window shows stays there. For
+  each opening the log says `Main window shows` with `inFront`.
 - Quitting from menubar performs full shutdown semantics (stop daemon,
   then terminate app process). The daemon installs SIGTERM/SIGINT handlers
   via `core/platform/process::macos` so `launchctl kill TERM` (or Ctrl-C

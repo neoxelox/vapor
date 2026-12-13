@@ -13,7 +13,7 @@
 //   vapor-vm-driver find  <app> <selector> [--within <selector>]
 //   vapor-vm-driver press <app> <selector> [--within <selector>]
 //   vapor-vm-driver click <app> <selector> [--within <selector>] [--hold <ms>]
-//                         [--until <selector>]
+//                         [--until <selector>] [--stop-at <text> <file>]
 //   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
 //   vapor-vm-driver type <text>
 //   vapor-vm-driver notifications
@@ -253,6 +253,77 @@ func milliseconds(since start: DispatchTime) -> Int {
   Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
 }
 
+// MARK: - A stop of the app
+
+/// The app that `click --stop-at` stops, and the watch of the file that
+/// the app adds the text to. It is made before the press, so that the
+/// release leaves nothing to look up or set up before the stop.
+struct StopWatch {
+  let target: pid_t
+  let text: Data
+  let file: FileHandle
+  let queue: Int32
+
+  init(target: pid_t, text: String, file: FileHandle) {
+    file.seekToEndOfFile()
+    let queue = kqueue()
+    guard queue >= 0 else {
+      fail(.actionFailed, "no kqueue: errno \(errno)")
+    }
+    var change = kevent(
+      ident: UInt(file.fileDescriptor), filter: Int16(EVFILT_VNODE),
+      flags: UInt16(EV_ADD | EV_CLEAR), fflags: UInt32(NOTE_WRITE | NOTE_EXTEND), data: 0,
+      udata: nil)
+    guard kevent(queue, &change, 1, nil, 0, nil) == 0 else {
+      fail(.actionFailed, "the file of --stop-at cannot be watched: errno \(errno)")
+    }
+    self.target = target
+    self.text = Data(text.utf8)
+    self.file = file
+    self.queue = queue
+  }
+}
+
+/// Gives this thread a real-time priority, so a busy Mac does not delay
+/// the stop.
+func runInRealTime() {
+  var base = mach_timebase_info_data_t()
+  mach_timebase_info(&base)
+  let slice = UInt32(50_000_000 * UInt64(base.denom) / UInt64(base.numer))
+  var policy = thread_time_constraint_policy(
+    period: 0, computation: slice, constraint: slice, preemptible: 1)
+  let size = MemoryLayout<thread_time_constraint_policy>.size / MemoryLayout<integer_t>.size
+  let status = withUnsafeMutablePointer(to: &policy) {
+    $0.withMemoryRebound(to: integer_t.self, capacity: size) {
+      thread_policy_set(
+        mach_thread_self(), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0,
+        mach_msg_type_number_t(size))
+    }
+  }
+  guard status == KERN_SUCCESS else {
+    fail(.actionFailed, "no real-time priority: the kernel error \(status)")
+  }
+}
+
+/// Stops the app at the moment the text is added to the file, and says
+/// whether the text came.
+func stop(at watch: StopWatch) -> Bool {
+  let start = DispatchTime.now()
+  var added = Data()
+  while milliseconds(since: start) < Int(untilSeconds * 1000) {
+    added.append(watch.file.availableData)
+    if added.range(of: watch.text) != nil {
+      return kill(watch.target, SIGSTOP) == 0
+    }
+    var event = kevent()
+    var wait = timespec(tv_sec: 0, tv_nsec: 5_000_000)
+    guard kevent(watch.queue, nil, 0, &event, 1, &wait) >= 0 || errno == EINTR else {
+      fail(.actionFailed, "the watch of the file of --stop-at failed: errno \(errno)")
+    }
+  }
+  return false
+}
+
 // MARK: - Notifications of macOS
 
 let notificationCenter = "name:NotificationCenter"
@@ -375,7 +446,8 @@ case "open-menu":
 case "click":
   // The button is down for the hold. With `--until` it also stays down
   // until that control, one inside the clicked control, is on the
-  // screen.
+  // screen. With `--stop-at` the click stops the app, at the moment the
+  // app adds the text to the file, and SIGCONT lets it go on.
   let element = locate(rest)
   let hold = holdMilliseconds(rest)
   var until: Selector?
@@ -384,6 +456,13 @@ case "click":
       fail(.usage, "--until expects a selector")
     }
     until = Selector(rest[flag + 1])
+  }
+  var stopWatch: StopWatch?
+  if let flag = rest.firstIndex(of: "--stop-at") {
+    guard flag + 2 < rest.count, let file = FileHandle(forReadingAtPath: rest[flag + 2]) else {
+      fail(.usage, "--stop-at expects a text and a file that exists")
+    }
+    stopWatch = StopWatch(target: pid(of: rest[0]), text: rest[flag + 1], file: file)
   }
   guard let rect = frame(element), rect.width > 0, rect.height > 0 else {
     fail(.actionFailed, "the control has no area on the screen")
@@ -402,10 +481,21 @@ case "click":
   while let until, !appeared, milliseconds(since: start) < Int(untilSeconds * 1000) {
     appeared = first(until, under: [element]).flatMap(frame).map { $0.height > 0 } ?? false
   }
+  if stopWatch != nil {
+    runInRealTime()
+  }
   events[1].post(tap: .cghidEventTap)
   let pressed = milliseconds(since: start)
   guard appeared else {
     fail(.actionFailed, "the control of --until did not appear in a press of \(pressed) ms")
+  }
+  if let stopWatch {
+    guard stop(at: stopWatch) else {
+      fail(.actionFailed, "the app did not write the text of --stop-at")
+    }
+    // A stopped app answers no question about its controls.
+    printJSON(["pressMs": pressed])
+    break
   }
   // The app needs a moment with the release before its state is read.
   usleep(clickHoldMilliseconds * 1000)

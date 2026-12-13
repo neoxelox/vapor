@@ -392,7 +392,7 @@ fn wait_for_the_front(ctx: &Ctx, app: &str) -> Result<(), Failure> {
 
 /// Waits until macOS has the app in front, and the main window of the
 /// app before the windows of every other app.
-fn wait_for_the_app_in_front(ctx: &Ctx) -> Result<(), Failure> {
+pub fn wait_for_the_app_in_front(ctx: &Ctx) -> Result<(), Failure> {
     wait_for_the_front(ctx, APP_BUNDLE_ID)?;
     wait_until(PROCESS_TIMEOUT, "the main window to be in front", || {
         let first = ui::windows(ctx.guest)

@@ -9,7 +9,7 @@ use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::DAEMON_LABEL;
 
-use super::app::CLOSE_BUTTON;
+use super::app::{CLOSE_BUTTON, finder_to_the_front};
 use super::decisions::{wait_question, wait_row};
 use super::keychain::{add_drive_profile, restore_keychain};
 use super::states::wait_run_state;
@@ -596,10 +596,7 @@ fn settings(ctx: &mut Ctx) -> Result<(), Failure> {
     for step in ["settings", "settings-again"] {
         // Another app is in front, as it is when a person works, and
         // the second time it covers the window.
-        ctx.guest.sh_ok("open -a Finder ~")?;
-        wait_until(PROCESS_TIMEOUT, "Finder to be in front", || {
-            in_front(ctx, "Finder")
-        })?;
+        finder_to_the_front(ctx)?;
         ctx.click_menu_item(MENU_SETTINGS)?;
         ctx.app().wait(
             SETTINGS_AUTO_LAUNCH,

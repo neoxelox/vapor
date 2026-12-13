@@ -43,6 +43,8 @@ public final class AppShellViewModel: ObservableObject {
   /// `nil`.
   @Published public var selectedPane: String?
   var isMainWindowOpen = false
+  /// The user opened the main window in Vapor, and it does not show yet.
+  var userOpensMainWindow = false
   var hasScheduledBootstrap = false
   /// Changes of the start-at-login setting that have not ended.
   var autoLaunchChangesInProgress = 0

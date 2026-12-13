@@ -13,8 +13,16 @@ struct MacAppRuntimeController: AppRuntimeControlling {
     // Also with the Dock icon there already: the window can be open
     // behind another app.
     if isVisible {
-      application.activate(ignoringOtherApps: true)
+      askForFront()
     }
+  }
+
+  var isInFront: Bool {
+    NSWorkspace.shared.frontmostApplication == .current
+  }
+
+  func askForFront() {
+    (NSApp ?? NSApplication.shared).activate(ignoringOtherApps: true)
   }
 
   func terminateApplication() {
