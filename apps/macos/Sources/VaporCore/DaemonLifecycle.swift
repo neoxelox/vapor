@@ -272,6 +272,11 @@ public protocol LaunchAgentControlling {
   /// What the running daemon did of late (`vapor timeline --json`).
   /// Throws when the daemon is not running.
   func timeline() throws -> TimelineEventList
+  /// Answers a question (`vapor decisions resolve --json`) with the key
+  /// of one of its options. Works with the daemon stopped too. Throws
+  /// when the CLI refuses the answer, which changes nothing: so it does
+  /// for a question that is not the same any more.
+  func answer(_ question: OpenQuestion, with option: String) throws
   /// What Vapor removed and keeps, of every profile (`vapor trash list
   /// --json`). Needs no daemon, as the two below.
   func trashListing() throws -> TrashListing
@@ -370,6 +375,8 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   public func openQuestions() throws -> OpenQuestionList { OpenQuestionList() }
 
   public func timeline() throws -> TimelineEventList { TimelineEventList() }
+
+  public func answer(_: OpenQuestion, with _: String) throws {}
 
   public func trashListing() throws -> TrashListing { TrashListing() }
 
@@ -534,6 +541,15 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// What the daemon did of late. Read-only, as `daemonStatus`.
   public func timeline() throws -> TimelineEventList {
     try launchAgentController.timeline()
+  }
+
+  /// Answers a question. Stays off the lifecycle queue: an answer can
+  /// move files for a while, and supervision must keep ticking.
+  public func answer(_ question: OpenQuestion, with option: String) throws {
+    let metadata = ["profile": question.profileId, "question": String(question.number)]
+    logger.info("Answering a question", metadata: metadata)
+    try launchAgentController.answer(question, with: option)
+    logger.info("The answer was taken", metadata: metadata)
   }
 
   /// What the trash holds. Read-only, as `daemonStatus`.

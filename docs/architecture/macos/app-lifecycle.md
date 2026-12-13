@@ -182,6 +182,11 @@ of every profile, so another selected profile starts no process. While
 the pane is not on the screen (another pane shows, or the window is
 closed, minimized, or covered), or with no profile, it starts nothing.
 
+The Decisions pane lists the questions itself, with one `vapor
+decisions list --json`: when it comes on the screen, when another
+profile is selected, after an answer, and with a read above that no
+further one follows. While it is not on the screen it starts nothing.
+
 The Trash pane lists the trash itself, with one `vapor trash list
 --json`: when it comes on the screen, when another profile is selected,
 and with the last of several reads above that follow each other. After a
@@ -222,6 +227,15 @@ Each profile has its own Sign In, and more than one can fail. So that
 message shows at the button of its profile, and another action leaves
 it: only a new sign-in of that profile, or the read in the table, ends
 it.
+
+An answer to a question runs next to the other actions, for minutes when
+it copies a large file to a trash. So its message shows at its question,
+it replaces no message of another action, and another action leaves it.
+It goes with the next answer to that question, with the question when
+that one closes later, and when the user leaves the pane. The app has
+its own words for a question that changed and for one that is closed,
+because those of the CLI name a command, and shows the words of the CLI
+for each other cause.
 
 A setting that could not be written keeps its message until the next
 action, because no read of the daemon speaks of it.

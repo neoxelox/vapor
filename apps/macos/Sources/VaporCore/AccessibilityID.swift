@@ -80,6 +80,23 @@ public enum AccessibilityID {
     public static let lastRead = "activity.last-read"
   }
 
+  /// The parts of one question carry its number, which is unique in a
+  /// profile, and the pane shows one profile.
+  public enum Decisions {
+    /// What the pane says when it has no question to show.
+    public static let message = "decisions.message"
+    public static let tryAgain = "decisions.try-again"
+    public static let confirmAnswer = "decisions.confirm-answer"
+    public static let cancelAnswer = "decisions.cancel-answer"
+
+    public static func question(_ number: Int64) -> String { "decisions.question.\(number)" }
+    public static func option(_ key: String, of number: Int64) -> String {
+      "decisions.option.\(number).\(key)"
+    }
+    public static func reveal(_ number: Int64) -> String { "decisions.reveal.\(number)" }
+    public static func answering(_ number: Int64) -> String { "decisions.answering.\(number)" }
+  }
+
   /// The parts of a row carry the entry of its item, which is unique in
   /// a profile, and the pane shows one profile.
   public enum Trash {
@@ -141,6 +158,7 @@ public enum AccessibilityID {
       "notice.sign-in-profile.\(profileId)"
     }
     public static let decisions = "notice.decisions"
+    public static let showDecisions = "notice.show-decisions"
     public static let startAtLoginOff = "notice.start-at-login-off"
     public static let loginItemApproval = "notice.login-item-approval"
     public static let openLoginItemSettings = "notice.open-login-item-settings"

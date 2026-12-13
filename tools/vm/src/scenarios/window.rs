@@ -18,8 +18,8 @@ const NO_PROFILE: &str = "id=overview.no-profile";
 
 /// The two profiles of these scenarios, in their order: the id and the
 /// name.
-const WORK: (&str, &str) = ("work", "Work");
-const HOME: (&str, &str) = ("home", "Home");
+pub const WORK: (&str, &str) = ("work", "Work");
+pub const HOME: (&str, &str) = ("home", "Home");
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -84,7 +84,7 @@ fn folders(id: &str) -> [String; 2] {
 }
 
 /// Adds both profiles and waits until the daemon runs them.
-fn add_two_profiles(ctx: &Ctx) -> Result<(), Failure> {
+pub fn add_two_profiles(ctx: &Ctx) -> Result<(), Failure> {
     for (id, name) in [WORK, HOME] {
         let [local, cloud] = folders(id);
         ctx.vapor_ok(&format!(
@@ -98,7 +98,7 @@ fn add_two_profiles(ctx: &Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-fn wait_profile_state(ctx: &Ctx, id: &str, state: &str) -> Result<(), Failure> {
+pub fn wait_profile_state(ctx: &Ctx, id: &str, state: &str) -> Result<(), Failure> {
     wait_until(
         PROCESS_TIMEOUT,
         &format!("the daemon to report the profile `{id}` as `{state}`"),
@@ -106,7 +106,7 @@ fn wait_profile_state(ctx: &Ctx, id: &str, state: &str) -> Result<(), Failure> {
     )
 }
 
-fn profile_state(ctx: &Ctx, id: &str) -> Option<String> {
+pub fn profile_state(ctx: &Ctx, id: &str) -> Option<String> {
     ctx.status()?["profiles"]
         .as_array()?
         .iter()
@@ -143,7 +143,7 @@ fn open_switcher(ctx: &Ctx) -> Result<[Node; 2], Failure> {
 
 /// Chooses a profile in the open menu of the switcher. The menu takes a
 /// moment to go, and a click in that moment reaches no other control.
-fn choose_profile(ctx: &Ctx, (id, name): (&str, &str)) -> Result<(), Failure> {
+pub fn choose_profile(ctx: &Ctx, (id, name): (&str, &str)) -> Result<(), Failure> {
     ctx.app().click(&switcher_item(id), None)?;
     ctx.app().wait_gone(&switcher_item(id), None)?;
     wait_switcher(ctx, name).map(drop)

@@ -230,6 +230,24 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return timelineAnswer
   }
 
+  /// An answer that is taken closes its question. One for a question
+  /// that is closed, or is not the same any more, is refused, as the CLI
+  /// does it.
+  public func answer(_ question: OpenQuestion, with option: String) throws {
+    try record("answer(\(question.profileId) \(question.number) \(option))")
+    try lock.withLock {
+      guard let open = answers.questions.firstIndex(where: { $0.id == question.id }) else {
+        throw AnswerRefused(
+          code: VaporConstants.Decision.refusalQuestionClosed, message: "it is closed")
+      }
+      guard answers.questions[open].mark == question.mark else {
+        throw AnswerRefused(
+          code: VaporConstants.Decision.refusalVersionsChanged, message: "it changed")
+      }
+      answers.questions.remove(at: open)
+    }
+  }
+
   public func trashListing() throws -> TrashListing {
     try record("trash")
     return lock.withLock {

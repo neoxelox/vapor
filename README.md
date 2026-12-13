@@ -49,7 +49,7 @@ Available now:
 - 🔁 **Two-way sync.** A local folder and a cloud folder stay in step, usually within seconds.
 - 🧠 **Crash-safe queue.** Every change is saved to disk before it moves, so a crash or a reboot loses nothing.
 - 🛡 **Keep-both conflicts.** When two devices edit the same file, every version is kept and you pick the one to keep.
-- ❓ **Decisions.** When Vapor is not sure, it holds only those files and asks you a plain question.
+- ❓ **Decisions.** When Vapor is not sure, it holds only those files and asks you a plain question. You answer with a button in the Mac app, or with `vapor decisions`.
 - 🔌 **Unplug-safe.** An unplugged drive, a swapped sync folder, or a disk mounted inside it never turns into deletions.
 - 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from. A cloud folder on a disk keeps what a deletion removes there too. The Mac app and `vapor trash` restore from both.
 - ✂️ **Move detection.** A file or a whole folder that you rename or move syncs as a move, never as a new upload.
@@ -79,7 +79,7 @@ Available now:
 
 In flight and coming next:
 
-- 🪟 **Diagnostics window.** Throttle reason, queue, and open questions in the Mac app.
+- 🪟 **Diagnostics window.** Throttle reason and queue in the Mac app.
 - 🚪 **First-run setup.** The Mac app asks for the cloud and the two folders, in place of the terminal command.
 - 🔔 **Notifications.** A system notification when Vapor has a question for you.
 - 🖥️ **Windows and Linux apps.** The same runtime as the Mac app.

@@ -55,6 +55,9 @@ or durable state in Swift.
    - Activity pane: the recent events of the selected profile, newest
      first, as the daemon holds them. The app writes none of them down,
      so a daemon that starts again starts an empty list.
+   - Decisions pane: the questions of the selected profile, answered with
+     a button. The CLI and the daemon decide what an answer does and say
+     which one has no undo; the app confirms that one first.
    - Trash pane: what Vapor removed for the selected profile, with a
      Restore for each item and one Empty that asks first, once for each
      place. The CLI moves and deletes; the app names the item and the

@@ -42,30 +42,17 @@ colour while something waits for the user.
       state of a profile gives their count and the first one with its
       reason; the diagnostics panel has to name each of them.
 - [ ] M3-8 Conflict notification: native user notification on
-      `conflict` timeline events, opening the M3-9 pane. Timeline events
+      `conflict` timeline events, opening the Decisions pane. Timeline events
       are the trigger, never the ledger: the pane always lists from
       `vapor decisions list`, so the timeline's cap can never hide a
       conflict. The event's message names the file, and says how many
       more when one tick made several.
-- [ ] M3-9 Decisions pane: every question waiting on the user, driving
-      `vapor decisions list --json` / `show` / `resolve --json`
-      (`docs/architecture/data-flow.md` §Decisions): one row per open
-      decision with its plain-language question and its short option
-      list as buttons, a Reveal in Finder affordance for a `conflict`
-      row (its `evidence` names the original and the copy), and a native
-      notification on `decision` timeline events. Kinds today:
-      `conflict`, `root-missing`, `root-replaced`, `type-mismatch`,
-      `unsyncable-name`, `one-way-mode`, `cloud-only-files`. No
-      matching or resolution logic in Swift; the CLI and the daemon are the
-      single engine (`docs/architecture/conflict-resolution.md`).
+- [ ] M3-9 Decision notification: a native user notification on
+      `decision` timeline events, opening the Decisions pane on the
+      profile of the question. The pane itself is built.
 - [ ] M3-10 The `trash` settings in Settings: `enabled`,
       `retentionDays`, `useSystem`. The Trash pane itself is built: it
       lists, restores, and empties.
-- [ ] M3-11 The options of a question about a sync root. A profile
-      held on a missing or replaced root has its own state, with the
-      question of the daemon as the reason. The window has to offer
-      the decision's options there, which comes with the decisions
-      pane (M3-9).
 - [ ] M3-13 Sign-in notification: a native user notification when a
       profile starts needing a sign-in (the `sign-in` timeline event),
       opening the app at the sign-in notice. Shares the notification
@@ -120,9 +107,9 @@ Exit gate:
       coordination").
 - [ ] M4-5 Strict-mirror safety UX for the one-way modes. The daemon
       already holds a one-way profile behind a `one-way-mode` decision
-      until its warning is acknowledged, so the app's part is to show
-      that question where the mode is chosen and in the decisions pane,
-      with the destructive-action confirmation that Apple HIG asks for.
+      until its warning is acknowledged. The Decisions pane shows that
+      question, with the destructive-action confirmation that Apple HIG
+      asks for. What is left is the same where the mode is chosen.
       The copy states what cannot be undone, in the words of
       `docs/architecture/sync-modes.md` §Safety: the local trash keeps
       what a mirror removes on this device, each provider keeps what a
@@ -267,6 +254,12 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       editor and the language picker of Settings, the action Sync now,
       and the login item approval hint. The upgrade
       and the removal scenarios belong to M5-3 and M5-5.
+- [ ] MT-11 A click on a control that is out of sight. The driver of
+      Tier VM clicks at the position that accessibility gives, also for
+      a control that is scrolled out of its window. The click then
+      reaches the desktop or another window, the step passes, and the
+      scenario fails later at something else. Such a click must fail
+      with the name of the control (`click` in `tools/vm/driver`).
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg

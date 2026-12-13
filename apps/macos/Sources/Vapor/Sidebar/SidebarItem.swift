@@ -25,8 +25,7 @@ struct SidebarItem: Identifiable {
     self.pane = { AnyView(pane($0)) }
   }
 
-  /// The order is fixed: Overview, Activity, Decisions, Trash,
-  /// Diagnostics. An item is in the list once its pane exists.
+  /// The order is fixed.
   static let all = [
     SidebarItem(AccessibilityID.Sidebar.overview, "nav_overview", "square.grid.2x2") {
       OverviewView(viewModel: $0)
@@ -34,6 +33,10 @@ struct SidebarItem: Identifiable {
     SidebarItem(AccessibilityID.Sidebar.activity, "nav_activity", "clock.arrow.circlepath") {
       ActivityView(viewModel: $0)
     },
+    SidebarItem(
+      AccessibilityID.Sidebar.decisions, "nav_decisions", "questionmark.bubble",
+      count: { $0.openQuestionCount },
+      pane: { DecisionsView(viewModel: $0) }),
     SidebarItem(AccessibilityID.Sidebar.trash, "nav_trash", "trash") {
       TrashView(viewModel: $0)
     },
