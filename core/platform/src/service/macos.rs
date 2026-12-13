@@ -128,6 +128,13 @@ impl NativeServiceInstaller {
         push_bool_entry(&mut buffer, "RunAtLoad", true);
         push_bool_entry(&mut buffer, "KeepAlive", self.descriptor.keep_alive);
         push_string_entry(&mut buffer, "ProcessType", "Background");
+        // Login Items in System Settings lists the job under the app
+        // that this names, not under the developer.
+        push_string_entry(
+            &mut buffer,
+            "AssociatedBundleIdentifiers",
+            vapor_shared::constants::install::MACOS_BUNDLE_ID,
+        );
 
         if !self.descriptor.environment.is_empty() {
             buffer.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
@@ -611,7 +618,11 @@ mod tests {
         let contents = fs::read_to_string(&plist_path).expect("read plist");
         assert!(contents.contains("<key>KeepAlive</key>\n  <true/>"));
         assert!(contents.contains("<string>--loop</string>"));
+        assert!(contents.contains(ASSOCIATED_WITH_THE_APP));
     }
+
+    const ASSOCIATED_WITH_THE_APP: &str =
+        "<key>AssociatedBundleIdentifiers</key>\n  <string>sh.arn.vapor</string>";
 
     #[test]
     fn write_plist_emits_policy_approved_keys_with_correct_values() {
@@ -644,6 +655,7 @@ mod tests {
         assert!(contents.contains("<key>RunAtLoad</key>\n  <true/>"));
         assert!(contents.contains("<key>KeepAlive</key>\n  <false/>"));
         assert!(contents.contains("<key>ProcessType</key>\n  <string>Background</string>"));
+        assert!(contents.contains(ASSOCIATED_WITH_THE_APP));
         assert!(contents.contains("<key>EnvironmentVariables</key>"));
         assert!(contents.contains("<key>VAPOR_DIR</key>"));
         assert!(contents.contains("<key>StandardOutPath</key>"));

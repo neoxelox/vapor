@@ -315,6 +315,17 @@ pub fn windows(guest: &Guest) -> Result<Vec<Window>, Failure> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// Types `text`, lowercase letters, into the control that has the focus.
+pub fn type_text(guest: &Guest, text: &str) -> Result<(), Failure> {
+    guest
+        .sh_ok(&format!(
+            "'{}/{DRIVER}' type {}",
+            guest_stage(),
+            quote(text)
+        ))
+        .map(drop)
+}
+
 /// The notifications of macOS that are on the screen of the guest.
 pub fn notifications(guest: &Guest) -> Result<Vec<Notification>, Failure> {
     let text = guest.sh_ok(&format!("'{}/{DRIVER}' notifications", guest_stage()))?;

@@ -19,7 +19,7 @@ use vapor_cli::{
     commands::{
         auth as auth_cmd, config as config_cmd, decisions as decisions_cmd, doctor as doctor_cmd,
         init as init_cmd, ipc as ipc_cmd, profiles as profiles_cmd, providers as providers_cmd,
-        refusal, run as run_cmd, trash as trash_cmd,
+        refusal, run as run_cmd, trash as trash_cmd, uninstall as uninstall_cmd,
     },
     resolve_configuration_path,
 };
@@ -219,6 +219,34 @@ enum Command {
         // mode. Still parses (the e2e harness passes it).
         #[arg(long, hide = true)]
         foreground: bool,
+    },
+    /// Remove Vapor from this device: the background jobs, the
+    /// sign-ins, the settings, the sync state, the logs, the app, and
+    /// this command. Every synced folder stays with its files. The trash
+    /// stays too, so nothing in it is lost. With `VAPOR_DIR` set to
+    /// another runtime directory, only that directory goes, with its
+    /// sign-ins and its jobs.
+    Uninstall {
+        /// Remove the trash of this device too. Its files cannot be
+        /// restored after that. The trash that Vapor keeps in a cloud
+        /// folder on a disk stays.
+        #[arg(long)]
+        empty_trash: bool,
+        /// Show what would go and what would stay, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the confirmation question. The question for the
+        /// administrator password stays.
+        #[arg(long)]
+        yes: bool,
+        /// Ask for the administrator password in a dialog of macOS, for
+        /// a caller with no terminal.
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        dialog: bool,
+        /// Print JSON. Needs `--yes` or `--dry-run`.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the version and the git commit.
     Version,
@@ -816,6 +844,25 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         } => dispatch_report(output, keep_paths, json),
         Command::Decisions { action } => dispatch_decisions(action),
         Command::Trash { action } => dispatch_trash(action),
+        Command::Uninstall {
+            empty_trash,
+            dry_run,
+            yes,
+            #[cfg(target_os = "macos")]
+            dialog,
+            json,
+        } => dispatch_uninstall(
+            uninstall_cmd::Options {
+                yes,
+                dry_run,
+                empty_trash,
+                #[cfg(target_os = "macos")]
+                dialog,
+                #[cfg(not(target_os = "macos"))]
+                dialog: false,
+            },
+            json,
+        ),
         Command::Profiles { action } => dispatch_profiles(action),
         Command::Ignored { profile, json } => {
             use vapor_cli::commands::ignored;
@@ -1516,6 +1563,46 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn dispatch_uninstall(options: uninstall_cmd::Options, json: bool) -> Result<ExitCode, String> {
+    use std::io::IsTerminal;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let open_service = || {
+        // No daemon binary: nothing is registered here.
+        service_cmd::native_service(PathBuf::new())
+            .map(Some)
+            .map_err(|e| e.to_string())
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let open_service = || Ok(None);
+    let report = match uninstall_cmd::Target::of_this_process(open_service) {
+        Ok(target) => {
+            let mut terminal = profiles_cmd::TerminalPrompter;
+            let prompter = (!json && std::io::stdin().is_terminal())
+                .then_some(&mut terminal as &mut dyn profiles_cmd::Prompter);
+            uninstall_cmd::run(&target, &options, prompter, std::time::Instant::now())
+        }
+        Err(refusal) => {
+            uninstall_cmd::Report::refused(vapor_shared::runtime_paths::vapor_directory(), refusal)
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else if let Some(message) = report.message {
+        return Err(message);
+    } else {
+        println!("{}", uninstall_cmd::render_text(&report, &options));
+    }
+    Ok(if report.code.is_none() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn dispatch_report(

@@ -345,9 +345,39 @@ fn device_trashes(
     }
 }
 
+/// A folder of the trash of this device, with what it holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceFolder {
+    pub profile_id: String,
+    pub path: PathBuf,
+    pub count: usize,
+    pub size_bytes: u64,
+}
+
+/// Every folder of the trash of this device, and what could not be read.
+pub fn device_folders(
+    config: &VaporConfig,
+    trash_root: &Path,
+    device_id: &str,
+    state_directory: &Path,
+) -> (Vec<DeviceFolder>, Vec<UnreadPlaceJson>) {
+    let look = device_trashes(config, trash_root, device_id, state_directory, None);
+    let folders = look
+        .trashes
+        .into_iter()
+        .map(|held| DeviceFolder {
+            path: held.trash.root().to_path_buf(),
+            count: held.entries.len(),
+            size_bytes: held.entries.iter().map(|entry| entry.size_bytes).sum(),
+            profile_id: held.profile_id,
+        })
+        .collect();
+    (folders, look.unread)
+}
+
 /// Why the folder `path` of the trash is out of reach, when it is a link
 /// to a folder that is not there or that the system does not show.
-fn why_a_link_leads_nowhere(path: &Path) -> Option<(UnreadCode, String)> {
+pub(super) fn why_a_link_leads_nowhere(path: &Path) -> Option<(UnreadCode, String)> {
     if !std::fs::symlink_metadata(path).ok()?.is_symlink() {
         return None;
     }

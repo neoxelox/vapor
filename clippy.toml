@@ -10,4 +10,8 @@ disallowed-methods = [
   # only, hence `allow-invalid`.
   { path = "vapor_platform::service::macos::NativeServiceInstaller::for_current_user", reason = "use vapor_cli::commands::service::native_service", allow-invalid = true },
   { path = "vapor_platform::service::linux::NativeServiceInstaller::for_current_user", reason = "use vapor_cli::commands::service::native_service", allow-invalid = true },
+  # The installed app is reached from one place in the CLI, for the
+  # install of the account only (see `native_app` in
+  # `core/cli/src/commands/uninstall.rs`).
+  { path = "vapor_platform::app_install::macos::NativeAppInstall::for_current_user", reason = "use vapor_cli::commands::uninstall", allow-invalid = true },
 ]

@@ -375,19 +375,35 @@ fn service_round_trip(ctx: &mut Ctx) -> Result<(), Failure> {
 /// each point. On a contributor's Mac the program refuses to run: its
 /// jobs are real, and a fresh guest is the machine it needs.
 fn service_contract(ctx: &mut Ctx) -> Result<(), Failure> {
+    run_contract(ctx, "run --work \"$HOME/contract/work\"", &POINTS)?;
+    ensure!(
+        !ctx.guest
+            .succeeds(&format!("launchctl list | grep -qF '{LABEL_PREFIX}'")),
+        "launchd still has a job of the contract after the run"
+    );
+    Ok(())
+}
+
+/// Runs the contract program in the guest with `arguments`, and fails
+/// unless every one of `points` passed and nothing was left behind.
+pub(super) fn run_contract(
+    ctx: &mut Ctx,
+    arguments: &str,
+    points: &[(&str, &str)],
+) -> Result<(), Failure> {
     let staged = format!("{}/{PROGRAM}", guest_stage());
     ensure!(
         ctx.guest.succeeds(&format!("test -x '{staged}'")),
         "the stage has no {PROGRAM}; run the tier through ./scripts/vm.sh, which builds it"
     );
     let evidence = format!("{}/{}", guest_results(), ctx.slug);
-    let home = "$HOME/service-contract";
+    let home = "$HOME/contract";
     ctx.guest.sh_ok(&format!(
         "mkdir -p \"{home}\" && cp '{staged}' \"{home}/{PROGRAM}\""
     ))?;
     let output = ctx.guest.sh_within(
         &format!(
-            "\"{home}/{PROGRAM}\" run --work \"{home}/work\" --report '{evidence}/contract.json' \
+            "\"{home}/{PROGRAM}\" {arguments} --report '{evidence}/contract.json' \
              > '{evidence}/contract-output.txt' 2>&1"
         ),
         CONTRACT_TIMEOUT,
@@ -408,7 +424,7 @@ fn service_contract(ctx: &mut Ctx) -> Result<(), Failure> {
         .iter()
         .map(|point| point.point.as_str())
         .collect();
-    let contract: Vec<&str> = POINTS.iter().map(|(point, _)| *point).collect();
+    let contract: Vec<&str> = points.iter().map(|(point, _)| *point).collect();
     ensure!(
         reported == contract,
         "the program reported the points {reported:?}, and the contract has {contract:?}"
@@ -435,11 +451,6 @@ fn service_contract(ctx: &mut Ctx) -> Result<(), Failure> {
         output.status.success(),
         "the program ended with {}; see contract-output.txt",
         output.status
-    );
-    ensure!(
-        !ctx.guest
-            .succeeds(&format!("launchctl list | grep -qF '{LABEL_PREFIX}'")),
-        "launchd still has a job of the contract after the run"
     );
     Ok(())
 }

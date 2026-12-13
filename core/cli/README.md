@@ -13,7 +13,7 @@ Tasks: `docs/tasks/cli.md`.
 `profiles list|add|enable|disable|rename|set|remove`, `decisions list|show|resolve`, `ignored`,
 `trash list|restore|empty`, `config get|set`,
 `providers`, `auth login|logout|status`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
-`timeline`, `diagnostics`, `logs`, `doctor`, `report`, `run`, `version`.
+`timeline`, `diagnostics`, `logs`, `doctor`, `report`, `uninstall`, `run`, `version`.
 `run` becomes the `vapord` next to the CLI (its sibling in a build
 directory, `Contents/MacOS/vapord` in the app), so one binary is the
 daemon however it was started. A CLI with no `vapord` next to it runs
@@ -123,6 +123,45 @@ values kebab-case, the same shape the daemon's IPC status uses. The
 shapes are locked by assertion tests in each command module. `vapor
 --help` is the reference.
 
+`uninstall --json` needs `--yes` or `--dry-run`. It gives
+`{"uninstalled", "scope", "directory", "code", "message", "steps",
+"kept"}`. `scope` is `install` or, with another runtime directory than
+the default one, `directory`. `steps` is in the order of a run. Each
+has a `step` (`service`, `app-process`, `sign-ins`, `trash`,
+`directory`, `preferences`, `package`, `link`, `app`), a `state`, and a
+`detail` or `null`; the scope `directory` has the four of a runtime
+directory. `kept` names what stays, each with a `kind`
+(`local-folder`, `cloud-folder`, `trash`, `other`), a `path`, and the
+`profileId` or `null`, and a trash with its `items` and its
+`sizeBytes`, or with the `reason` why it could not be read. A synced
+folder that `vapor.json` does not name any more is an `other`.
+
+| `state` | Meaning |
+|---|---|
+| `removed` | The run removed it. For `directory`: the settings, the state, and the logs. The folder itself stays when something in it is in `kept`, and the `detail` says so. |
+| `absent` | It was not there. |
+| `kept` | It is there and stays. |
+| `failed` | The removal failed. The run stopped there, except that `package`, `link`, and `app` are each tried. |
+| `not-run` | It is there, and no run reached it: a dry run, a refusal, or a step after the failed one. |
+
+`code` is `null` when the command did what it was asked. A refusal and
+a failed step print the same report on stdout, with the exit code `1`.
+With every code but `step-failed`, nothing on the device changed:
+
+| `code` | Meaning |
+|---|---|
+| `needs-confirmation` | Nobody confirmed: no `--yes`, and no terminal or another answer than yes. |
+| `not-the-installed-app` | The default directory, and this is not the CLI of the installed app, it runs as root (a command under `sudo`), or `HOME` is not the home of the account. |
+| `other-install` | The background jobs belong to another runtime directory. |
+| `other-account` | Vapor runs for another account of the device. |
+| `daemon-by-hand` | A daemon that no background job started runs on the directory. |
+| `look-failed` | Something could not be read, a locked keychain for example. |
+| `administrator-cancelled` | The person closed the dialog for the password. |
+| `administrator-refused` | The terminal question gave no administrator rights. |
+| `administrator-dialog-failed` | `--dialog` could not ask. `vapor uninstall` in a terminal still can. |
+| `unsupported` | This OS has no install package of Vapor yet. |
+| `step-failed` | A step failed. `steps` says which one and what is removed, and a second run does the rest. |
+
 ## Exit codes
 
 Three codes, the same for every command. A script and an app read the
@@ -137,7 +176,7 @@ code first and the output second.
 A command that needs the daemon exits with `1` within seconds when no
 daemon answers; it never waits for one. `core/cli/tests/binary.rs`
 asserts the codes on the commands that need no service of the host
-(`service`, `report`, and `run` are not among them), and
+(`service`, `report`, `uninstall`, and `run` are not among them), and
 `core/cli/tests/fake_daemon.rs` asserts the commands that talk to the
 daemon against a stand-in for it.
 

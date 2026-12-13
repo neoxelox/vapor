@@ -86,41 +86,70 @@ that state aside and compares both sides again:
 
 ## Remove
 
-The installer has no uninstaller, so a removal is by hand. Quit Vapor
-from the menu bar, then run these in this order. The first two need
-the CLI, and the CLI goes with the app.
+One command removes Vapor from a Mac:
 
 ```sh
-vapor service uninstall
-vapor auth logout
-sudo rm -rf /Applications/Vapor.app /usr/local/bin/vapor
-sudo pkgutil --forget sh.arn.vapor.pkg
-defaults delete sh.arn.vapor
-rm -rf ~/.vapor
+vapor uninstall
 ```
 
-What each line removes:
+It shows what goes and what stays, asks one question, and then asks for
+an administrator password, because the app belongs to the system. No
+change comes before the password, so you can stop at each of the two.
+`vapor uninstall --dry-run` shows the same list and removes nothing.
+Run it as yourself, without `sudo`: as root it is refused.
 
-1. The background service. `vapor service uninstall` stops the daemon
-   and removes the two background jobs, the daemon and its supervisor.
-2. The sign-in in the login keychain. With more than one profile,
-   `vapor auth logout` needs `--profile <id>`, once for each profile
-   that signs in.
-3. The app, with the daemon and the CLI inside it, and the link on the
-   `PATH`. If `/usr/local/bin/vapor` is another program, which the
-   installer left alone, take it out of the line.
-4. The record that macOS keeps of the installed package.
-5. The preferences file of the app.
-6. The runtime directory: settings, logs, sync state, and Vapor's
-   trash. The trash holds the files that Vapor removed from this device
-   in the retention window, unless a download needed their room, so
-   look there first if you miss one.
+What goes:
+
+- the background jobs, the daemon, and the app when it runs
+- the sign-ins in the login keychain
+- the settings, the sync state, the logs, and the support reports in
+  `~/.vapor`
+- the preferences of the app
+- the record that macOS keeps of the installed package
+- the link at `/usr/local/bin/vapor`, when it leads to Vapor
+- `/Applications/Vapor.app`
 
 What stays:
 
-- Your synced folders, on the Mac and in the cloud.
-- A sync folder on another drive keeps its part of the trash in a
-  `.vapor` folder at the top of that drive. Delete that folder too.
+- **Your synced folders**, with every file, on the Mac and in the
+  cloud.
+- **The trash of this Mac**, in `~/.vapor/trash`, and in a `.vapor`
+  folder at the top of another drive that holds a sync folder. The
+  command names each place with the number of files and their size.
+  `vapor uninstall --empty-trash` removes them too. If you install
+  Vapor again, it deletes what is in `~/.vapor/trash` at the end of the
+  retention time. The part on another drive is yours to delete.
+- The trash that Vapor keeps inside a cloud folder on a disk. It
+  belongs to that folder, and other devices use it.
+- A file in `~/.vapor` that Vapor did not make. In its own folders
+  `logs`, `state`, and `reports` every file goes, except a folder that
+  Vapor syncs or synced before.
+- What nothing on the Mac names any more: the trash on a drive that no
+  sync folder is on now, and sign-ins in the login keychain from before
+  you set `VAPOR_SECRETS_COMMAND`. Delete the folder
+  `.vapor/volume-trash` on that drive when no other Mac or account uses
+  Vapor with it, and the `sh.arn.vapor` items in Keychain Access. With
+  a `vapor.json` that cannot be read, this is true for the trash on
+  every other drive.
+- Lists that macOS keeps itself. Vapor can stay under "Open at Login"
+  in System Settings > General > Login Items & Extensions. It starts
+  nothing: select it and press the minus button. The answers that you
+  gave about access to your folders stay in Privacy & Security. The Dock
+  can show the icon for a while among the apps that you used last.
+
+When a step fails, the command stops, says what it removed already, and
+says what to do. Run it again when the cause is gone: it does what is
+left. If the command itself was ended in the middle, and your sign-ins
+are in a secrets program, set `VAPOR_SECRETS_COMMAND` to that program
+for the second run. The background job that named it can be gone.
+
+On a Mac with several accounts, the app goes for all of them, and the
+settings and the sign-ins of the other accounts stay. Quit Vapor in
+the other accounts first.
+
+With `VAPOR_DIR` set to another folder than `~/.vapor`, the command
+removes that folder, its sign-ins, and its background jobs, and leaves
+the app alone.
 
 ## The first run
 

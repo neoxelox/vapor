@@ -13,6 +13,7 @@ pub mod resilience;
 pub mod service;
 pub mod structure;
 pub mod sync;
+pub mod uninstall;
 
 pub fn all() -> Vec<Scenario> {
     let mut list = Vec::new();
@@ -25,6 +26,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(drive::scenarios());
     list.extend(disks::scenarios());
     list.extend(service::scenarios());
+    list.extend(uninstall::scenarios());
     // Stable run order: S scenarios by their number, then the R phase.
     list.sort_by_key(|scenario| {
         (

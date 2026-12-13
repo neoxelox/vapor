@@ -1,9 +1,10 @@
-//! `vapor-service-contract`: runs the contract of `ServiceInstaller`
-//! against the native installer inside a Tier VM guest. See
-//! `vapor_vm::service_contract`.
+//! `vapor-service-contract`: runs the contract of `ServiceInstaller` or
+//! of `AppInstall` against the native one inside a Tier VM guest. See
+//! `vapor_vm::service_contract` and `vapor_vm::app_contract`.
 //!
 //! ```text
 //! vapor-service-contract run --work <directory> --report <file>
+//! vapor-service-contract app --installer <file> --report <file>
 //! ```
 //!
 //! Exit codes: 0 every point passed, 1 a point failed or a job was
@@ -13,7 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use vapor_platform::service::contract;
+use vapor_platform::{app_install, service};
+use vapor_vm::app_contract::NativeAppHost;
 use vapor_vm::service_contract::{
     NativeHost, PROGRAM, PointResult, Report, check_machine, run_job,
 };
@@ -31,8 +33,12 @@ fn main() -> ExitCode {
             eprintln!("[contract] {failure}");
             ExitCode::from(2)
         }
-        Some("run") => match options(&arguments[1..]) {
+        Some("run") => match options(&arguments[1..], "--work") {
             Some((work, report)) => run(&work, &report),
+            None => usage(),
+        },
+        Some("app") => match options(&arguments[1..], "--installer") {
+            Some((installer, report)) => app(installer, &report),
             None => usage(),
         },
         _ => usage(),
@@ -41,22 +47,37 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!("usage: {PROGRAM} run --work <directory> --report <file>");
+    eprintln!("       {PROGRAM} app --installer <file> --report <file>");
     ExitCode::from(2)
 }
 
-fn options(arguments: &[String]) -> Option<(PathBuf, PathBuf)> {
-    let mut work = None;
+/// The value of the option `first`, and the one of `--report`.
+fn options(arguments: &[String], first: &str) -> Option<(PathBuf, PathBuf)> {
+    let mut given = None;
     let mut report = None;
     let mut rest = arguments.iter();
     while let Some(option) = rest.next() {
         let value = PathBuf::from(rest.next()?);
         match option.as_str() {
-            "--work" => work = Some(value),
             "--report" => report = Some(value),
+            name if name == first => given = Some(value),
             _ => return None,
         }
     }
-    Some((work?, report?))
+    Some((given?, report?))
+}
+
+fn app(installer: PathBuf, report_path: &Path) -> ExitCode {
+    // The guard, before the first look at the app.
+    let host = match NativeAppHost::new(installer) {
+        Ok(host) => host,
+        Err(refusal) => {
+            eprintln!("[contract] {refusal}");
+            return ExitCode::from(2);
+        }
+    };
+    let verdicts = app_install::contract::run(&host);
+    report(&verdicts, Vec::new(), report_path)
 }
 
 fn run(work: &Path, report_path: &Path) -> ExitCode {
@@ -88,13 +109,21 @@ fn run(work: &Path, report_path: &Path) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut points = Vec::new();
-    for verdict in contract::run(&host) {
-        let result = PointResult::from(&verdict);
-        println!("[contract] {}", result.line());
-        points.push(result);
-    }
+    let verdicts = service::contract::run(&host);
     let leftovers = host.leftovers();
+    report(&verdicts, leftovers, report_path)
+}
+
+/// Prints each verdict, and writes all of them to `report_path`.
+fn report(
+    verdicts: &[service::contract::Verdict],
+    leftovers: Vec<String>,
+    report_path: &Path,
+) -> ExitCode {
+    let points: Vec<PointResult> = verdicts.iter().map(PointResult::from).collect();
+    for point in &points {
+        println!("[contract] {}", point.line());
+    }
     for leftover in &leftovers {
         println!("[contract] left behind: {leftover}");
     }
@@ -135,13 +164,21 @@ mod tests {
     fn a_run_needs_both_options_and_no_other() {
         let given = |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
         assert_eq!(
-            options(&given(&["--work", "/w", "--report", "/r.json"])),
+            options(&given(&["--work", "/w", "--report", "/r.json"]), "--work"),
             Some((PathBuf::from("/w"), PathBuf::from("/r.json")))
         );
-        assert_eq!(options(&given(&["--work", "/w"])), None);
-        assert_eq!(options(&given(&["--work"])), None);
+        assert_eq!(options(&given(&["--work", "/w"]), "--work"), None);
+        assert_eq!(options(&given(&["--work"]), "--work"), None);
         assert_eq!(
-            options(&given(&["--work", "/w", "--report", "/r", "--x", "y"])),
+            options(
+                &given(&["--work", "/w", "--report", "/r", "--x", "y"]),
+                "--work"
+            ),
+            None
+        );
+        // The option of one command is none of the other.
+        assert_eq!(
+            options(&given(&["--work", "/w", "--report", "/r"]), "--installer"),
             None
         );
     }

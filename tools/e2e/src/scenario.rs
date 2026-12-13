@@ -247,6 +247,14 @@ impl Ctx {
         self.secret_stores.get(&home.label)?.the_one_value()
     }
 
+    /// The names of the secrets that the store of `home` holds now.
+    pub fn stored_names(&self, home: &Home) -> Vec<String> {
+        self.secret_stores
+            .get(&home.label)
+            .map(crate::secret_agent::SandboxSecrets::names)
+            .unwrap_or_default()
+    }
+
     /// Signs the profile of `home` in with `document`, the JSON that
     /// `vapor auth login --token -` reads. The document goes to the
     /// command on its standard input and nowhere else.

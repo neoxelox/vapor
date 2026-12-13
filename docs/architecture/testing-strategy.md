@@ -325,9 +325,12 @@ Every trait has one. `ServiceInstaller` runs
 `core/platform/src/service/contract.rs` against the fake in Tier 1, and
 against the native installer and the real launchd in a fresh Tier VM
 guest (scenario `V28`): its native implementation registers real jobs,
-which no test does on a contributor's Mac (owner, 2026-11-29). The
-guest program `vapor-service-contract` (`tools/vm`) refuses to run on a
-machine that is not a virtual machine. `TrashBin`, `ProxySettings`,
+which no test does on a contributor's Mac (owner, 2026-11-29).
+`AppInstall` does the same for the same reason
+(`core/platform/src/app_install/contract.rs`, scenario `V97`): its
+native implementation removes the installed app. The guest program
+`vapor-service-contract` (`tools/vm`) runs both, and refuses to run on
+a machine that is not a virtual machine. `TrashBin`, `ProxySettings`,
 `MountTable`, `FilesystemCapabilities` (the tags of a file),
 `IdleNotifier`, `PlatformMetricsSampler`, and `ProcessSupervisor` each
 have one body
@@ -367,6 +370,11 @@ Trait-specific invariants:
   the output files of the definition exactly; an uninstall and a stop
   of a job that is not installed succeed, and a stop after an
   uninstall ends the process.
+- `AppInstall`: a look finds each thing that an install left; rights
+  that are dropped remove nothing; a removal takes the record, the
+  command, and the app, and a second one succeeds; the command of
+  another program stays; an app that is a link goes as a link, and the
+  folder that it leads to stays whole.
 - `SecretStore`: get-after-set returns the value; delete removes; list
   returns the keys we wrote.
 - `PlatformMetricsSampler`: returned values are within their declared

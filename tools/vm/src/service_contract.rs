@@ -5,6 +5,8 @@
 //! contributor's Mac, so it refuses to run on a machine that is not a
 //! virtual machine, before it touches the service manager at all. The
 //! harness stages it into a fresh guest, where scenario V28 runs it.
+//! Scenario V97 runs the contract of `AppInstall` with it, which needs
+//! the same guard ([`crate::app_contract`]).
 //!
 //! The program is also the job that it registers. Run as
 //! `vapor-service-contract job <directory> <end|hold> [arguments...]`,
@@ -30,8 +32,8 @@ use vapor_platform::{NativeServiceInstaller, ServiceDescriptor, ServiceInstaller
 /// The name of the program, as the harness stages it.
 pub const PROGRAM: &str = "vapor-service-contract";
 
-/// The scenario that runs the program, for the refusal to name.
-pub const SCENARIO: &str = "V28";
+/// The scenarios that run the program, for the refusal to name.
+pub const SCENARIOS: &str = "V28,V97";
 
 /// How long the service manager of a guest gets to do what it was
 /// asked. launchd starts a job that is kept alive again at most every
@@ -87,9 +89,9 @@ pub fn check_machine() -> Result<(), String> {
     match refusal(os, hypervisor.as_deref(), model.as_deref()) {
         None => Ok(()),
         Some(reason) => Err(format!(
-            "{PROGRAM} registers jobs with the service manager of the machine it runs on, \
+            "{PROGRAM} changes the jobs and the app of the machine that it runs on, \
              so it runs only inside a guest of Tier VM, and {reason}. \
-             Run it with `./scripts/vm.sh --only {SCENARIO}`."
+             Run it with `./scripts/vm.sh --only {SCENARIOS}`."
         )),
     }
 }

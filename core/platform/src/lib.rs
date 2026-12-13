@@ -23,6 +23,7 @@
 // `core/daemon`, `core/shared`, etc. continues to `forbid(unsafe_code)`.
 #![deny(unsafe_code)]
 
+pub mod app_install;
 pub mod fs_caps;
 pub mod fs_ops;
 pub mod fs_watch;
@@ -37,6 +38,7 @@ pub mod time;
 pub mod trash;
 pub mod volume_space;
 
+pub use app_install::{AppInstall, AppInstallError, InMemoryAppInstall, NativeAppInstall};
 pub use fs_caps::{
     CaseSensitivity, FilesystemCapabilities, InMemoryFilesystemCapabilities,
     NativeFilesystemCapabilities,
@@ -60,7 +62,7 @@ pub use proxy::{
 };
 pub use secrets::{
     CommandSecretStore, InMemorySecretStore, NativeSecretStore, ScopedSecretStore, SecretAccess,
-    SecretStore, SecretStoreError, open_store,
+    SecretStore, SecretStoreError, open_store, open_store_behind,
 };
 pub use service::{
     InMemoryServiceInstaller, NativeServiceInstaller, ServiceDescriptor, ServiceInstallError,

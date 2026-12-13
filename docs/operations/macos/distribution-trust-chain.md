@@ -106,9 +106,10 @@ Vapor takes the change.
   `Contents/Helpers/vapor` in the installed app, so the CLI is on the
   `PATH` and an update of the app updates it. It replaces a link of an
   earlier install and a link that leads nowhere; another program with
-  that name stays, and the install still succeeds. The script is the
-  one piece of the release that runs as root on a user's Mac: keep it
-  to the link, and test a change with `scripts/tests/installer.sh`.
+  that name stays, and the install still succeeds. The script runs as
+  root: keep it to the link, and test a change with
+  `scripts/tests/installer.sh`. The one other piece of the release that
+  runs as root is the helper of `vapor uninstall` (see "Removal").
 - `dist/Vapor.app` must include three executables:
   - `Contents/MacOS/Vapor`
   - `Contents/MacOS/vapord`
@@ -122,6 +123,52 @@ Vapor takes the change.
   app and a service definition pins the binary, not the link.
 - Xcode project/workspace support remains optional debugging convenience
   only.
+
+## Removal
+
+The app, the link, and the record of the package belong to root, so
+`vapor uninstall` needs an administrator for those three. One short
+shell text removes them. It runs as `/usr/bin/env -i /bin/bash -p -c`,
+two fixed system binaries, with no variable of the caller. It names
+`bash` because `/bin/sh` of a Mac can be set to another shell. Every path
+in it is a constant of Vapor: nothing from the user, from `vapor.json`,
+or from the bundle gets into it.
+
+The helper asks for the rights first, checks that it runs as root, and
+then waits for one word on its input. At the end of that input, or at
+another word, it removes nothing. So a closed password question, or a
+command that dies, leaves the install whole. After the word it checks
+by itself that the link leads to the CLI of Vapor. A part that cannot
+be removed keeps none of the others, and the message of the command
+names each part that stays, with the words of the program that failed.
+
+A terminal asks through `sudo`. A caller with no terminal passes
+`--dialog`, and macOS asks in a dialog of Authorization Services. The
+command starts the helper with `AuthorizationExecuteWithPrivileges`,
+which Apple deprecated in macOS 10.7 and still ships in macOS 27. That
+function makes root the effective user only: the real user stays the one
+of the account. A shell gives these rights up when it starts, unless it
+has the option `-p`. If a shell gives them up all the same, the check
+for root ends the helper, and nothing changes.
+
+The other ways to a dialog are worse:
+
+- Its successors (`SMJobBless`, `SMAppService`) install a helper that
+  stays on the Mac, for an app that does this one time and is gone.
+- `osascript` with administrator privileges needs no deprecated
+  function, but its dialog names a shell and says that Apple could not
+  check it for malware.
+
+The function is looked up at the time of use and not linked. On a macOS
+that removed it, `vapor` starts as before and only `--dialog` fails:
+the command changes nothing, ends with the code
+`administrator-dialog-failed`, and names `vapor uninstall` in a
+terminal. The dialog of an unsigned build has a line that Apple could
+not verify `vapor`. That a notarized build has none is not checked yet:
+no signing material exists (`docs/tasks/macos.md`). Not checked either:
+whether macOS lets root remove a notarized app from a terminal that has
+no permission for App Management. When it does not, the command names
+the app as the part that stays, with the reason.
 
 ## Secrets management
 

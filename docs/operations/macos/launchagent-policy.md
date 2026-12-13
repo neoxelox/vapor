@@ -18,6 +18,14 @@ surface produced by `core/platform/service::macos`.
 - `ProgramArguments`: absolute path to the bundled sibling daemon resolved
   at install-time via `Vapor.app/Contents/MacOS/vapord` (never a global
   install path; see `AGENTS.md §7`).
+- `AssociatedBundleIdentifiers`: `sh.arn.vapor`, in both job files. It
+  names the app that the job belongs to, so Login Items & Extensions
+  can list the two jobs under Vapor and not as items of an unknown
+  developer. macOS honours it when the app and the job's program carry
+  a signature of one team. An unsigned build carries the key and shows
+  no difference. A job file of an older version gets the key at the
+  next install, which the app runs at each of its starts; a daemon
+  that runs is restarted one time for it.
 
 ### Execution policy
 
@@ -279,7 +287,8 @@ candidate:
 
 - **Plist audit**: assert the installed plist at
   `~/Library/LaunchAgents/sh.arn.vapor.daemon.plist` contains exactly
-  `Label`, `ProgramArguments`, `RunAtLoad=true`, `KeepAlive=false`,
+  `Label`, `AssociatedBundleIdentifiers` (`sh.arn.vapor`),
+  `ProgramArguments`, `RunAtLoad=true`, `KeepAlive=false`,
   `StandardOutPath`, `StandardErrorPath`, `EnvironmentVariables`,
   `ProcessType=Background`, and no other keys; the supervisor's plist
   is the same shape with `KeepAlive=true`.

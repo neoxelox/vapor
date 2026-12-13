@@ -1087,7 +1087,74 @@ pub mod service {
     pub const HEALTH_NOT_REACHED: &str = "not-reached";
 }
 
+pub mod install {
+    /// The bundle identifier of the macOS app, which is also the domain
+    /// of its preferences. The LaunchAgents name it, so macOS lists them
+    /// under the app.
+    pub const MACOS_BUNDLE_ID: &str = "sh.arn.vapor";
+    /// The name of the installer in the package database of macOS.
+    pub const MACOS_PACKAGE_ID: &str = "sh.arn.vapor.pkg";
+    /// Where the installer puts the app, with no slash at the end.
+    pub const MACOS_APP_PATH: &str = "/Applications/Vapor.app";
+    pub const MACOS_APP_EXECUTABLE: &str = "/Applications/Vapor.app/Contents/MacOS/Vapor";
+    pub const MACOS_INSTALLED_CLI_PATH: &str = "/Applications/Vapor.app/Contents/Helpers/vapor";
+    /// The CLI in an app of Vapor, wherever the app is. The installer
+    /// links [`MACOS_COMMAND_PATH`] to one.
+    pub const MACOS_CLI_IN_AN_APP: &str = "Vapor.app/Contents/Helpers/vapor";
+    pub const MACOS_COMMAND_PATH: &str = "/usr/local/bin/vapor";
+}
+
+/// The words of `vapor uninstall --json`.
+pub mod uninstall {
+    /// The steps, in the order that they run.
+    pub const STEP_SERVICE: &str = "service";
+    pub const STEP_APP_PROCESS: &str = "app-process";
+    pub const STEP_SIGN_INS: &str = "sign-ins";
+    pub const STEP_TRASH: &str = "trash";
+    pub const STEP_DIRECTORY: &str = "directory";
+    pub const STEP_PREFERENCES: &str = "preferences";
+    pub const STEP_PACKAGE: &str = "package";
+    pub const STEP_LINK: &str = "link";
+    pub const STEP_APP: &str = "app";
+
+    pub const STATE_REMOVED: &str = "removed";
+    /// Nothing was there.
+    pub const STATE_ABSENT: &str = "absent";
+    /// It is there, and it stays on purpose.
+    pub const STATE_KEPT: &str = "kept";
+    pub const STATE_FAILED: &str = "failed";
+    /// It is there, and the command did not come to it.
+    pub const STATE_NOT_RUN: &str = "not-run";
+
+    /// Why the command ended with something left to remove. A step
+    /// failed under [`FAILED`] only: with every other code nothing
+    /// changed.
+    pub const FAILED: &str = "step-failed";
+    pub const REFUSED_CONFIRMATION: &str = "needs-confirmation";
+    pub const REFUSED_NOT_THE_APP: &str = "not-the-installed-app";
+    pub const REFUSED_OTHER_INSTALL: &str = "other-install";
+    pub const REFUSED_OTHER_ACCOUNT: &str = "other-account";
+    pub const REFUSED_DAEMON: &str = "daemon-by-hand";
+    /// What is there could not be read.
+    pub const REFUSED_LOOK: &str = "look-failed";
+    pub const REFUSED_CANCELLED: &str = "administrator-cancelled";
+    pub const REFUSED_NO_RIGHTS: &str = "administrator-refused";
+    pub const REFUSED_NO_DIALOG: &str = "administrator-dialog-failed";
+    pub const REFUSED_UNSUPPORTED: &str = "unsupported";
+
+    /// What stays on the device.
+    pub const KEPT_LOCAL_FOLDER: &str = "local-folder";
+    pub const KEPT_CLOUD_FOLDER: &str = "cloud-folder";
+    pub const KEPT_TRASH: &str = "trash";
+    /// An entry of the runtime directory that is not a part of Vapor: a
+    /// file that it did not make, or a synced folder that `vapor.json`
+    /// does not name.
+    pub const KEPT_OTHER: &str = "other";
+}
+
 pub mod secrets {
+    /// The start of the name of each sign-in: `auth.<profile>.<provider>`.
+    pub const SIGN_IN_PREFIX: &str = "auth.";
     /// Namespace under which every native secret store files Vapor's
     /// entries: the Keychain service name on macOS, the credential
     /// target prefix on Windows, the Secret Service attribute on Linux.
