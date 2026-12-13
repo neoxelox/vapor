@@ -148,9 +148,11 @@ profile without it.
   not have; the text form names the command that registers one. When
   the crash-loop guard holds the start, they answer
   `relaunch-deferred` or `crash-loop-paused`, and the supervisor
-  starts the daemon once the guard allows it. A `restart` answers
-  `stopped` when a `service stop` came while it waited for the old
-  daemon.
+  starts the daemon once the guard allows it. While `autoLaunch` is
+  `false` in an edited file, it does not: a start that the backoff
+  holds and `service acknowledge` then say so on stderr. A `restart`
+  answers `stopped` when a `service stop` came while it waited for the
+  old daemon.
 - `service bootstrap` / `check` / `acknowledge`: the shared lifecycle
   entry points (app startup, the supervision tick that the supervisor
   job runs, and clearing a crash-loop pause). The supervisor ends

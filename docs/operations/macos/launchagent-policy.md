@@ -194,7 +194,9 @@ daemon that has not answered since it started gets 5 minutes: a start
 can be slow (a large state database to check, a volume that wakes up),
 and a slow start is not a hang. When the daemon that takes its place
 does not answer either, the supervisor leaves it alone until it does:
-a daemon whose socket cannot open still syncs. `vapor service stop` and `restart` have the same last step: a
+a daemon whose socket cannot open still syncs. With `autoLaunch` off it
+ends no silent daemon, because no new one would follow.
+`vapor service stop` and `restart` have the same last step: a
 daemon that does not exit 10 seconds after `SIGTERM` is ended, so no
 second daemon ever starts beside a first one that still holds the
 runtime directory.
@@ -251,6 +253,19 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   hand edit of `vapor.json` changes no job; `vapor service status` and
   the `auto-launch` row of `vapor doctor` say when the key and the jobs
   disagree.
+- With the key off and the jobs still there, the supervisor restarts no
+  daemon that crashed, also not after the acknowledgement of a pause.
+  It counts no crash then, and `vapor service status` gives the health
+  `stopped-expected`. With the key on again, the next check does the
+  start that the key held: it counts an exit that it did not count
+  yet, and the backoff says when the start comes. After an
+  acknowledged pause the start comes at once. Starts that somebody
+  asked for go on with the key off: the end of a `vapor service
+  restart` or `start` whose old daemon exits late, and the replacement
+  of a running daemon of another build after an update. A key that is
+  missing or cannot be read is not off. `vapor service acknowledge`,
+  and a start that the backoff holds, say on stderr when the key is
+  why no start follows.
 - The login item of the app is an `SMAppService` item, and only the app
   can remove it. After `false` from a terminal, the app opens one more
   time at the next login, removes its login item, and starts no daemon.
