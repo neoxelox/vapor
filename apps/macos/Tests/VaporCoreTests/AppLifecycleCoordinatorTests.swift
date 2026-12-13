@@ -39,6 +39,22 @@ func openFromMenubarRestoresDockPresence() {
 }
 
 @MainActor
+@Test(arguments: [false, true])
+func aWindowThatShowsBehindAnotherAppAsksForTheFront(isInFront: Bool) {
+  let runtime = RecordingAppRuntimeController()
+  runtime.isInFront = isInFront
+  let coordinator = AppLifecycleCoordinator(
+    daemonLifecycleManager: DaemonLifecycleManager(
+      launchAgentController: RecordingServiceController()),
+    runtimeController: runtime
+  )
+
+  coordinator.handleMainWindowShown(asksForFront: true)
+
+  #expect(runtime.operations == (isInFront ? [] : ["front"]))
+}
+
+@MainActor
 @Test
 func quittingFromMenubarStopsDaemonBeforeAppTermination() async {
   let events = EventRecorder()
@@ -95,6 +111,7 @@ private final class EventRecorder {
 @MainActor
 private final class RecordingAppRuntimeController: AppRuntimeControlling {
   var operations: [String] = []
+  var isInFront = true
   private let eventRecorder: EventRecorder?
 
   init(eventRecorder: EventRecorder? = nil) {
@@ -103,6 +120,10 @@ private final class RecordingAppRuntimeController: AppRuntimeControlling {
 
   func setDockVisible(_ isVisible: Bool) {
     operations.append("dock:\(isVisible)")
+  }
+
+  func askForFront() {
+    operations.append("front")
   }
 
   func terminateApplication() {

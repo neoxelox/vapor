@@ -56,6 +56,10 @@ private final class RecordingRuntime: AppRuntimeControlling {
     dockVisible.append(isVisible)
   }
 
+  let isInFront = true
+
+  func askForFront() {}
+
   func terminateApplication() {}
 }
 

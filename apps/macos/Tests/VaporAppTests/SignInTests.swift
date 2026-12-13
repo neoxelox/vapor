@@ -107,6 +107,7 @@ func aSignInThatIsStoredBringsTheAppBackAndReadsTheDaemon() async throws {
   await app.settle()
 
   #expect(windowsShown == 1)
+  #expect(!app.viewModel.userOpensMainWindow, "the sign-in opened it")
   #expect(
     app.viewModel.selectedPane == AccessibilityID.Sidebar.overview,
     "the window says there that the sign-in is stored")

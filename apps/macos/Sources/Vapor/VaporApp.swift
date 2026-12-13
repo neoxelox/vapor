@@ -37,6 +37,9 @@ struct VaporApp: App {
       ContentView(viewModel: viewModel)
         .onAppear {
           viewModel.refresh()
+          // The window is on the screen one turn later, and what macOS
+          // said about the app in front until then is read.
+          DispatchQueue.main.async { viewModel.handleMainWindowShown() }
         }
         .onDisappear {
           viewModel.handleMainWindowClosed()

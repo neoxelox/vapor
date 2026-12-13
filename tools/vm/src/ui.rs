@@ -263,6 +263,24 @@ impl<'a> Ui<'a> {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Clicks a control and stops the process of the app at the moment
+    /// the app adds `text` to its log. `SIGCONT` lets it go on.
+    pub fn click_and_stop_at(
+        &self,
+        selector: &str,
+        within: Option<&str>,
+        text: &str,
+    ) -> Result<(), Failure> {
+        self.wait_enabled(selector, within)?;
+        self.guest
+            .sh_ok(&format!(
+                "{} --stop-at {} \"$HOME/.vapor/logs/vapor.log\"",
+                self.command("click", Some(selector), within),
+                quote(text)
+            ))
+            .map(drop)
+    }
+
     /// Opens the menu of a menu bar item through accessibility. macOS
     /// closes a menu at the release of a pointer button that was down
     /// for more than about half a second, and this press has no length.

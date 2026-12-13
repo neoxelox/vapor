@@ -63,17 +63,6 @@ colour while something waits for the user.
 - [ ] M3-14 Ignored paths: show the count that `vapor status --json`
       gives for each profile (`ignoredPaths`) and the list from `vapor
       ignored --json`, with the rule that hides each path.
-- [ ] M3-25 The first "Open Vapor" on a busy Mac can leave the main
-      window behind another app. `V11` of a Tier VM run found it (run
-      1796972857-63954, a load of 25 to 32 on 12 cores): the window
-      opened behind a Finder window, and the Finder was the active app
-      in both pictures, 24 seconds apart. The cause is not proved. The
-      suspect is `setDockVisible`, which asks macOS for the front in
-      the same turn as it makes the app a Dock app. To make it show:
-      load the CPUs inside a guest, press "Open Vapor" one time, and
-      read which app macOS says is in front. The second press did not
-      ask for the front at all. That was a fault of its own, and it is
-      fixed.
 
 Exit gate:
 

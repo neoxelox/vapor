@@ -3,6 +3,10 @@ import Foundation
 @MainActor
 public protocol AppRuntimeControlling {
   func setDockVisible(_ isVisible: Bool)
+  /// Whether macOS has the app in front of the others now.
+  var isInFront: Bool { get }
+  /// A request. macOS can refuse it, and it can come late.
+  func askForFront()
   func terminateApplication()
 }
 
@@ -11,6 +15,10 @@ public struct NoopAppRuntimeController: AppRuntimeControlling {
   public init() {}
 
   public func setDockVisible(_: Bool) {}
+
+  public var isInFront: Bool { true }
+
+  public func askForFront() {}
 
   public func terminateApplication() {}
 }
@@ -39,6 +47,18 @@ public final class AppLifecycleCoordinator {
   public func handleOpenFromMenuBar() {
     runtimeController.setDockVisible(true)
     logger.info("Main window opens; Vapor shows in the Dock")
+  }
+
+  /// The main window is on the screen. The request for the front came
+  /// before it, so a refusal, or another app that came to the front in
+  /// between, leaves the window behind that app. `asksForFront` says that
+  /// the user opened the window in Vapor, and gives one more request.
+  public func handleMainWindowShown(asksForFront: Bool) {
+    let isInFront = runtimeController.isInFront
+    logger.info("Main window shows", metadata: ["inFront": String(isInFront)])
+    if asksForFront, !isInFront {
+      runtimeController.askForFront()
+    }
   }
 
   /// Stops the daemon and then terminates the app. The stop runs on

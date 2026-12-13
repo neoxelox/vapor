@@ -17,8 +17,9 @@ use crate::scenario::{
     STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::menu::in_front;
+use crate::scenarios::sign_in::wait_for_the_app_in_front;
 use crate::scenarios::states::wait_run_state;
-use crate::ui::Node;
+use crate::ui::{self, Node};
 
 /// The close button of a window, a control of macOS.
 pub const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
@@ -28,6 +29,8 @@ const DIAGNOSTICS_PROVIDER: &str = "id=diagnostics.provider";
 /// of the app (`VaporConstants.Provider.displayName`), which no catalog
 /// holds.
 const GDRIVE_DISPLAY_NAME: &str = "Google Drive";
+/// What the app logs between its request for the front and its window.
+const WINDOW_OPENS: &str = "Main window opens; Vapor shows in the Dock";
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -51,6 +54,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "a first start of Vapor shows no window, and a start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only Settings open",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: second_start,
+        },
+        Scenario {
+            id: "V100",
+            name: "open-vapor-comes-to-the-front",
+            proves: "Open Vapor shows the main window in front of the other apps, also when another app takes the front before the window is there",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: comes_to_the_front,
         },
         Scenario {
             id: "V12",
@@ -194,10 +204,7 @@ fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
             ctx.click_menu_item(MENU_SETTINGS)?;
             ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
         }
-        ctx.guest.sh_ok("open -a Finder ~")?;
-        wait_until(PROCESS_TIMEOUT, "Finder to be in front", || {
-            in_front(ctx, "Finder")
-        })?;
+        finder_to_the_front(ctx)?;
         ctx.launch_app()?;
         ctx.app().wait_for(MAIN_WINDOW, None)?;
         wait_until(
@@ -214,6 +221,63 @@ fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().wait_gone(MAIN_WINDOW, None)?;
     }
     Ok(())
+}
+
+/// The time between the request for the front and the window is some
+/// milliseconds, so the scenario stops the app in it. The stop comes
+/// from outside the app and can be late. The list of windows shows a
+/// late stop before anything about the app is checked, so the scenario
+/// makes the state again. It checks the app one time only: a second
+/// check would hide an app that comes to the front now and then.
+fn comes_to_the_front(ctx: &mut Ctx) -> Result<(), Failure> {
+    let mut in_time = false;
+    for attempt in 1..=3 {
+        finder_to_the_front(ctx)?;
+        ctx.open_menu()?;
+        ctx.app()
+            .click_and_stop_at(MENU_OPEN, Some(MENU_BAR_ITEM), WINDOW_OPENS)?;
+        let taken = take_the_front(ctx);
+        // Also after a failure: a stopped app does not end, and the
+        // next scenario starts it again.
+        ctx.guest.sh_ok("pkill -CONT -x Vapor")?;
+        in_time = taken?;
+        if in_time {
+            break;
+        }
+        ctx.note(format!("stop {attempt} came after the window"));
+        ctx.app().wait_for(MAIN_WINDOW, None)?;
+        ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+        ctx.app().wait_gone(MAIN_WINDOW, None)?;
+    }
+    ensure!(
+        in_time,
+        "each of 3 stops came after the window, so Open Vapor was not checked"
+    );
+    wait_for_the_app_in_front(ctx)?;
+    ctx.shot("in-front")
+}
+
+/// Puts Finder in front of the app, which asked for the front and is
+/// stopped. Whether the app had no window yet. A window that shows
+/// already stays in front, so that the next try can close it.
+fn take_the_front(ctx: &Ctx) -> Result<bool, Failure> {
+    wait_until(PROCESS_TIMEOUT, "macOS to put Vapor in front", || {
+        in_front(ctx, "Vapor")
+    })?;
+    let shows = ui::windows(ctx.guest)?
+        .iter()
+        .any(|window| window.layer == 0 && window.owner == "Vapor");
+    if !shows {
+        finder_to_the_front(ctx)?;
+    }
+    Ok(!shows)
+}
+
+pub fn finder_to_the_front(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.guest.sh_ok("open -a Finder ~")?;
+    wait_until(PROCESS_TIMEOUT, "Finder to be in front", || {
+        in_front(ctx, "Finder")
+    })
 }
 
 fn settings(ctx: &mut Ctx) -> Result<(), Failure> {

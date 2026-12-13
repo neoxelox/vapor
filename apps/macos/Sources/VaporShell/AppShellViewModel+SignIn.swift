@@ -36,7 +36,8 @@ extension AppShellViewModel {
       logger.info(
         "A sign-in is stored; opening the main window", metadata: ["profile": profile])
       // The window says there that the sign-in is stored.
-      openMainWindow(onProfile: profile, pane: AccessibilityID.Sidebar.overview)
+      openMainWindow(
+        onProfile: profile, pane: AccessibilityID.Sidebar.overview, byUser: false)
       // The daemon takes it at its next check of the cloud folder.
       healthMonitor.readNow { reading, _ in
         reading.isSettled
