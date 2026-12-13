@@ -17,6 +17,9 @@ struct State {
     operations: Vec<&'static str>,
     authorize_fails: Option<AppInstallError>,
     end_app_fails: bool,
+    /// The login item of the app, which no look can see.
+    login_item: bool,
+    login_item_fails: bool,
     preferences_fail: bool,
     /// What of the install a removal cannot take.
     stays: Look,
@@ -29,25 +32,39 @@ impl InMemoryAppInstall {
         install
     }
 
-    /// The whole install, with the app that runs.
+    /// The whole install, with the app that runs and its login item.
     pub fn whole() -> Self {
-        Self::with(Look {
+        let install = Self::with(Look {
             app: true,
             command: Command::OfTheApp,
             package_record: true,
             preferences: true,
             app_process: AppProcess::Runs,
             ..Look::default()
-        })
+        });
+        install.set_login_item(true);
+        install
+    }
+
+    pub fn set_login_item(&self, there: bool) {
+        self.lock().login_item = there;
+    }
+
+    pub fn has_login_item(&self) -> bool {
+        self.lock().login_item
+    }
+
+    pub fn fail_login_item(&self, fails: bool) {
+        self.lock().login_item_fails = fails;
     }
 
     pub fn set_look(&self, look: Look) {
         self.lock().look = look;
     }
 
-    /// The operations so far, in order: `end-app`, `remove-preferences`,
-    /// `authorize`, `remove`, and `give-back` for rights that were
-    /// dropped.
+    /// The operations so far, in order: `end-app`, `remove-login-item`,
+    /// `remove-preferences`, `authorize`, `remove`, and `give-back` for
+    /// rights that were dropped.
     pub fn operations(&self) -> Vec<&'static str> {
         self.lock().operations.clone()
     }
@@ -92,6 +109,17 @@ impl AppInstall for InMemoryAppInstall {
             state.look.app_process = AppProcess::None;
         }
         Ok(())
+    }
+
+    fn remove_login_item(&self) -> Result<bool, AppInstallError> {
+        let mut state = self.lock();
+        state.operations.push("remove-login-item");
+        if state.login_item_fails {
+            return Err(AppInstallError::Failed(
+                "the login item cannot be removed".to_string(),
+            ));
+        }
+        Ok(std::mem::take(&mut state.login_item))
     }
 
     fn remove_preferences(&self) -> Result<(), AppInstallError> {
@@ -173,7 +201,12 @@ mod tests {
         fn install(&self) -> Result<(), String> {
             self.install
                 .set_look(InMemoryAppInstall::whole().lock().look);
+            self.install.set_login_item(true);
             Ok(())
+        }
+
+        fn login_item_registered(&self) -> bool {
+            self.install.has_login_item()
         }
 
         fn put_another_command(&self) -> Result<(), String> {
@@ -198,6 +231,6 @@ mod tests {
             .filter_map(|verdict| Some(format!("{}: {}", verdict.point, verdict.failure?)))
             .collect();
         assert_eq!(failures, Vec::<String>::new());
-        assert_eq!(POINTS.len(), 8);
+        assert_eq!(POINTS.len(), 9);
     }
 }

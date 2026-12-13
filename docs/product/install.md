@@ -98,9 +98,17 @@ change comes before the password, so you can stop at each of the two.
 `vapor uninstall --dry-run` shows the same list and removes nothing.
 Run it as yourself, without `sudo`: as root it is refused.
 
+The app does the same from **Settings > Uninstall Vapor…**. It shows
+what goes and what stays, with Cancel as the default button, and a box
+to empty the trash, which is off. After Uninstall, macOS asks for the
+password, and the app ends when the command is done. If you cancel the
+password, Vapor stays as it was.
+
 What goes:
 
 - the background jobs, the daemon, and the app when it runs
+- Vapor under "Open at Login" in System Settings > General > Login
+  Items & Extensions
 - the sign-ins in the login keychain
 - the settings, the sync state, the logs, and the support reports in
   `~/.vapor`
@@ -131,11 +139,12 @@ What stays:
   Vapor with it, and the `sh.arn.vapor` items in Keychain Access. With
   a `vapor.json` that cannot be read, this is true for the trash on
   every other drive.
-- Lists that macOS keeps itself. Vapor can stay under "Open at Login"
-  in System Settings > General > Login Items & Extensions. It starts
-  nothing: select it and press the minus button. The answers that you
-  gave about access to your folders stay in Privacy & Security. The Dock
-  can show the icon for a while among the apps that you used last.
+- Lists that macOS keeps itself. The answers that you gave about
+  access to your folders stay in Privacy & Security. The Dock can show
+  the icon for a while among the apps that you used last. When the
+  command could not remove Vapor from "Open at Login", it says so and
+  goes on. The item starts nothing: select it and press the minus
+  button.
 
 When a step fails, the command stops, says what it removed already, and
 says what to do. Run it again when the cause is gone: it does what is

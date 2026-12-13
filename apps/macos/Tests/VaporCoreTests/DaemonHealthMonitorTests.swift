@@ -315,6 +315,25 @@ func aStoppedMonitorReadsNothingMore() {
   #expect(reads.controller.operations == before)
 }
 
+@Test
+func aPausedMonitorReadsNothingAndReadsAtOnceWhenItGoesOn() {
+  let reads = MonitorFixture()
+
+  reads.monitor.pause()
+  reads.monitor.readNow()
+  reads.monitor.refresh()
+  reads.drain()
+  // A read runs the CLI, and the CLI can make the runtime directory
+  // that `vapor uninstall` removes.
+  #expect(reads.controller.operations.isEmpty)
+  #expect(reads.readings.isEmpty)
+
+  reads.monitor.resume()
+  reads.drain()
+  #expect(reads.controller.operations == ["service-status", "status"])
+  #expect(reads.readings.count == 1)
+}
+
 private func reading(
   _ health: ServiceHealthOutcome, _ status: DaemonStatusSnapshot?, isFollowedUp: Bool = false
 ) -> DaemonReading {

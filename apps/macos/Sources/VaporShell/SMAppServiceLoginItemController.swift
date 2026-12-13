@@ -1,3 +1,4 @@
+import Foundation
 import VaporCore
 
 #if canImport(ServiceManagement)
@@ -54,6 +55,27 @@ import VaporCore
 
     func openLoginItemSettings() {
       SMAppService.openSystemSettingsLoginItems()
+    }
+  }
+
+  /// The mode of the app binary that `vapor uninstall` starts before it
+  /// removes the app: macOS lets only the app remove its login item. It
+  /// writes no file and shows nothing.
+  public enum LoginItemRemoval {
+    /// Prints whether an item was there, and returns the exit code.
+    public static func run() -> Int32 {
+      let controller = SMAppServiceLoginItemController()
+      let wasThere = controller.currentOutcome() != nil
+      do {
+        try controller.unregister()
+      } catch {
+        FileHandle.standardError.write(
+          Data("the login item of Vapor was not removed: \(error)\n".utf8))
+        return 1
+      }
+      print(
+        wasThere ? VaporConstants.Uninstall.stateRemoved : VaporConstants.Uninstall.stateAbsent)
+      return 0
     }
   }
 #endif

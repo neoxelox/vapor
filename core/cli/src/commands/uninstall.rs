@@ -191,6 +191,7 @@ fn label(step: &str) -> &'static str {
     match step {
         words::STEP_SERVICE => "the background jobs",
         words::STEP_APP_PROCESS => "the app that runs",
+        words::STEP_LOGIN_ITEM => "the login item of the app",
         words::STEP_SIGN_INS => "the sign-ins",
         words::STEP_TRASH => "the trash",
         words::STEP_DIRECTORY => "the settings, the sync state, and the logs",
@@ -533,6 +534,18 @@ fn remove_what(
         app.map_or(Ok(()), |app| app.end_app())
             .map_err(|error| error.to_string())
     })?;
+    // The line that stays starts nothing, so a failure here stops no
+    // other step. The text of the command then says how to remove it.
+    if let Some(app) = app.filter(|_| report.waits(words::STEP_LOGIN_ITEM)) {
+        match app.remove_login_item() {
+            Ok(true) => report.set(words::STEP_LOGIN_ITEM, words::STATE_REMOVED),
+            Ok(false) => report.set(words::STEP_LOGIN_ITEM, words::STATE_ABSENT),
+            Err(error) => {
+                report.set(words::STEP_LOGIN_ITEM, words::STATE_FAILED);
+                report.explain(words::STEP_LOGIN_ITEM, &error.to_string());
+            }
+        }
+    }
     report.run(words::STEP_SIGN_INS, || found.remove_sign_ins())?;
 
     let mut others = Vec::new();
@@ -950,6 +963,8 @@ impl Found {
                 (app_process == words::STATE_KEPT)
                     .then_some("the app started this command, and ends itself"),
             ),
+            // No look can see the item: the app says it when it removes it.
+            (words::STEP_LOGIN_ITEM, there(app.app), None),
             (words::STEP_SIGN_INS, there(sign_ins), None),
             (words::STEP_TRASH, trash, None),
             (
@@ -1507,7 +1522,8 @@ fn question(found: &Found, report: &Report, options: &Options) -> String {
 }
 
 /// macOS keeps the entry of an app in its login items after the app is
-/// gone, and only that app could take it away.
+/// gone, and only that app could take it away: the text of a run whose
+/// app could not.
 const LOGIN_ITEM_NOTE: &str = "macOS can still show Vapor in System Settings > General > Login Items & Extensions, under \
      \"Open at Login\". It starts nothing. To remove the line, select it and press the minus \
      button.";
@@ -1537,7 +1553,11 @@ pub fn render_text(report: &Report, options: &Options) -> String {
             .into_iter()
             .map(|line| format!("Kept: {line}")),
     );
-    if removed && report.scope == Some(Scope::Install) {
+    let login_item_stays = report
+        .steps
+        .iter()
+        .any(|step| step.step == words::STEP_LOGIN_ITEM && step.state == words::STATE_FAILED);
+    if login_item_stays {
         lines.push(LOGIN_ITEM_NOTE.to_string());
     }
     lines.join("\n")
@@ -2008,6 +2028,7 @@ mod tests {
             [
                 ("service", "removed"),
                 ("app-process", "removed"),
+                ("login-item", "removed"),
                 ("sign-ins", "removed"),
                 ("trash", "kept"),
                 ("directory", "removed"),
@@ -2020,8 +2041,15 @@ mod tests {
         // The rights come before the first change, and the app goes last.
         assert_eq!(
             device.app.operations(),
-            ["authorize", "end-app", "remove-preferences", "remove"]
+            [
+                "authorize",
+                "end-app",
+                "remove-login-item",
+                "remove-preferences",
+                "remove"
+            ]
         );
+        assert!(!device.app.has_login_item());
         for job in [&device.daemon, &device.supervisor] {
             assert_eq!(job.status().expect("status"), ServiceStatus::NotInstalled);
         }
@@ -2045,7 +2073,7 @@ mod tests {
             text.contains("Kept: the trash, 1 item(s) (5 B) in "),
             "{text}"
         );
-        assert!(text.ends_with(LOGIN_ITEM_NOTE), "{text}");
+        assert!(!text.contains(LOGIN_ITEM_NOTE), "{text}");
 
         // Nothing is left to do, so a second run asks for nothing.
         let again = device.run(Options::default());
@@ -2055,6 +2083,7 @@ mod tests {
             [
                 ("service", "absent"),
                 ("app-process", "absent"),
+                ("login-item", "absent"),
                 ("sign-ins", "absent"),
                 ("trash", "kept"),
                 ("directory", "kept"),
@@ -2064,7 +2093,35 @@ mod tests {
                 ("app", "absent"),
             ]
         );
-        assert_eq!(device.app.operations().len(), 4);
+        assert_eq!(device.app.operations().len(), 5);
+    }
+
+    #[test]
+    fn a_login_item_that_stays_stops_no_other_step() {
+        let device = Device::new(Scope::Install);
+        device.app.fail_login_item(true);
+        let report = device.run(YES);
+        assert_eq!(report.code, None, "{:?}", report.message);
+        assert!(report.uninstalled);
+        assert_eq!(
+            report.state(words::STEP_LOGIN_ITEM),
+            Some(words::STATE_FAILED)
+        );
+        let failed = report
+            .steps
+            .iter()
+            .find(|step| step.step == words::STEP_LOGIN_ITEM)
+            .expect("the step");
+        assert!(failed.detail.is_some());
+        for step in &report.steps {
+            if step.step != words::STEP_LOGIN_ITEM {
+                assert_ne!(step.state, words::STATE_FAILED, "{step:?}");
+            }
+        }
+        assert_eq!(device.app.look().expect("look"), AppLook::default());
+        assert!(device.secrets.held.get(SIGN_IN).is_err());
+        device.assert_the_folders_are_whole();
+        assert!(render_text(&report, &YES).ends_with(LOGIN_ITEM_NOTE));
     }
 
     #[test]
@@ -2722,7 +2779,12 @@ mod tests {
         assert_eq!(report.state(words::STEP_APP), Some(words::STATE_REMOVED));
         assert_eq!(
             device.app.operations(),
-            ["authorize", "remove-preferences", "remove"]
+            [
+                "authorize",
+                "remove-login-item",
+                "remove-preferences",
+                "remove"
+            ]
         );
     }
 

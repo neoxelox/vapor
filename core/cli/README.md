@@ -233,10 +233,13 @@ shapes are locked by assertion tests in each command module. `vapor
 `{"uninstalled", "scope", "directory", "code", "message", "steps",
 "kept"}`. `scope` is `install` or, with another runtime directory than
 the default one, `directory`. `steps` is in the order of a run. Each
-has a `step` (`service`, `app-process`, `sign-ins`, `trash`,
-`directory`, `preferences`, `package`, `link`, `app`), a `state`, and a
-`detail` or `null`; the scope `directory` has the four of a runtime
-directory. `kept` names what stays, each with a `kind`
+has a `step` (`service`, `app-process`, `login-item`, `sign-ins`,
+`trash`, `directory`, `preferences`, `package`, `link`, `app`), a
+`state`, and a `detail` or `null`; the scope `directory` has the four
+of a runtime directory. Only the app can remove its own login item, so
+the step `login-item` starts the app binary with
+`--remove-login-item`. In that mode the app opens no window, changes
+nothing else, prints `removed` or `absent`, and ends. `kept` names what stays, each with a `kind`
 (`local-folder`, `cloud-folder`, `trash`, `other`), a `path`, and the
 `profileId` or `null`, and a trash with its `items` and its
 `sizeBytes`, or with the `reason` why it could not be read. A synced
@@ -247,11 +250,13 @@ folder that `vapor.json` does not name any more is an `other`.
 | `removed` | The run removed it. For `directory`: the settings, the state, and the logs. The folder itself stays when something in it is in `kept`, and the `detail` says so. |
 | `absent` | It was not there. |
 | `kept` | It is there and stays. |
-| `failed` | The removal failed. The run stopped there, except that `package`, `link`, and `app` are each tried. |
+| `failed` | The removal failed. The run stopped there, except at `login-item`, which stops nothing, and at `package`, `link`, and `app`, which are each tried. |
 | `not-run` | It is there, and no run reached it: a dry run, a refusal, or a step after the failed one. |
 
-`code` is `null` when the command did what it was asked. A refusal and
-a failed step print the same report on stdout, with the exit code `1`.
+`code` is `null` when the command did what it was asked. A failed
+`login-item` keeps it `null`: the item starts nothing, and the text of
+the command says how to remove it. A refusal and a failed step print
+the same report on stdout, with the exit code `1`.
 With every code but `step-failed`, nothing on the device changed:
 
 | `code` | Meaning |

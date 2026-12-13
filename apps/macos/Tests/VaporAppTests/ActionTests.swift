@@ -61,6 +61,8 @@ private final class RecordingRuntime: AppRuntimeControlling {
   func askForFront() {}
 
   func terminateApplication() {}
+
+  func endAfterUninstall() {}
 }
 
 @MainActor

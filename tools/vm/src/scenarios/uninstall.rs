@@ -17,23 +17,25 @@ use super::install::run_contract;
 use super::keychain::{GUEST_PASSWORD, LOGIN_KEYCHAIN};
 use crate::guest::guest_stage;
 use crate::scenario::{
-    CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, PROCESS_TIMEOUT, Scenario,
+    CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, MENU_SETTINGS, PROCESS_TIMEOUT,
+    SETTINGS_UNINSTALL, SETTINGS_UNINSTALLING, Scenario, UNINSTALL_CONFIRM, UNINSTALL_EMPTY_TRASH,
+    UNINSTALL_REFUSED_OK,
 };
-use crate::ui::{self, Ui};
+use crate::ui::{self, Node, Ui};
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
             id: "V90",
             name: "uninstall-in-a-terminal",
-            proves: "`vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the sign-in, the settings, the preferences, the record of the installer, the command, and the app; the synced folders and the trash stay as they were, and after a restart nothing of Vapor runs; a copy of the CLI, another HOME, and `sudo`, also with the HOME of root, are refused before that, with nothing changed",
+            proves: "`vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the sign-in, the settings, the preferences, the record of the installer, the command, the app, and the login item of the app; the synced folders and the trash stay as they were, and after a restart nothing of Vapor runs or is registered to start; a copy of the CLI, another HOME, and `sudo`, also with the HOME of root, are refused before that, with nothing changed",
             guest: GuestKind::Fresh,
             run: uninstall_in_a_terminal,
         },
         Scenario {
             id: "V91",
             name: "uninstall-with-the-dialog",
-            proves: "`vapor uninstall --dialog` asks for the password in one dialog of macOS that names vapor; a locked login keychain stops it before the dialog, and Don’t Allow in the dialog ends it, each with a code of its own and nothing changed; with the password, and with --empty-trash, everything of Vapor goes and the synced folders stay",
+            proves: "`vapor uninstall --dialog` asks for the password in one dialog of macOS that names vapor; a locked login keychain stops it before the dialog, and Don’t Allow in the dialog ends it, each with a code of its own and nothing changed; with the password, and with --empty-trash, everything of Vapor goes, the login item of the app too, and the synced folders stay",
             guest: GuestKind::Fresh,
             run: uninstall_with_the_dialog,
         },
@@ -43,6 +45,27 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "both job files name the app as the owner of the job, launchd runs both jobs with that key, and the next start of the app writes it into job files of an older version",
             guest: GuestKind::Fresh,
             run: jobs_name_the_app,
+        },
+        Scenario {
+            id: "V109",
+            name: "uninstall-in-settings-changes-nothing-until-allowed",
+            proves: "\"Uninstall Vapor…\" in Settings asks in one alert that lists what goes and what stays, with Cancel as the default button and the box for the trash off; Return in the alert, and Don’t Allow in the password dialog after Uninstall, each leave everything as it was, and the app has its login item again",
+            guest: GuestKind::Fresh,
+            run: uninstall_in_settings_changes_nothing_until_allowed,
+        },
+        Scenario {
+            id: "V110",
+            name: "uninstall-in-settings",
+            proves: "Uninstall in the alert of Settings, with the box for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app; the synced folders stay, and after a restart nothing of Vapor runs or is registered to start",
+            guest: GuestKind::Fresh,
+            run: uninstall_in_settings,
+        },
+        Scenario {
+            id: "V111",
+            name: "uninstall-in-settings-refused",
+            proves: "when `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, an alert says why, and everything stays as it was, the login item of the app too",
+            guest: GuestKind::Fresh,
+            run: uninstall_in_settings_refused,
         },
         Scenario {
             id: "V97",
@@ -141,7 +164,7 @@ fn sign_in_there(ctx: &Ctx) -> bool {
 
 /// What an install leaves outside the runtime directory, each with
 /// whether it is there.
-fn install_of(ctx: &Ctx) -> [(&'static str, bool); 8] {
+fn install_of(ctx: &Ctx) -> [(&'static str, bool); 9] {
     let there = |script: String| ctx.guest.succeeds(&script);
     [
         (
@@ -173,6 +196,7 @@ fn install_of(ctx: &Ctx) -> [(&'static str, bool); 8] {
             "a process",
             ctx.process_runs("Vapor") || ctx.process_runs("vapord"),
         ),
+        ("the login item of the app", ctx.login_item_registered()),
     ]
 }
 
@@ -423,6 +447,221 @@ fn uninstall_with_the_dialog(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         synced_files(ctx)? == files,
         "a file of the synced folders is missing or changed"
+    );
+    ctx.shot("after")
+}
+
+/// Opens Settings, when it is not open, and the question of "Uninstall
+/// Vapor…".
+fn ask_in_settings(ctx: &Ctx) -> Result<(), Failure> {
+    if ctx.app().lacks(SETTINGS_UNINSTALL, None) {
+        ctx.click_menu_item(MENU_SETTINGS)?;
+    }
+    ctx.app().wait(
+        SETTINGS_UNINSTALL,
+        None,
+        UNINSTALL_TIMEOUT,
+        "Settings to offer the removal",
+        |node: &Node| node.is_on_screen() && node.is_enabled(),
+    )?;
+    ctx.app().click(SETTINGS_UNINSTALL, None)?;
+    ctx.app().wait_for(UNINSTALL_CONFIRM, None).map(drop)
+}
+
+/// The texts of the alert that is a sheet on Settings.
+fn sheet_texts(ctx: &Ctx) -> Result<String, Failure> {
+    let nodes = ctx.app().tree()?;
+    let Some(at) = nodes.iter().position(|node| node.role == "AXSheet") else {
+        return Err(Failure::new("the alert must be a sheet on Settings"));
+    };
+    let depth = nodes[at].depth;
+    Ok(nodes[at + 1..]
+        .iter()
+        .take_while(|node| node.depth > depth)
+        .map(|node| node.text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Waits until the app has its login item again, as the app does after
+/// a removal that changed nothing.
+fn login_item_back(ctx: &Ctx) -> Result<(), Failure> {
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the app to register its login item again",
+        || ctx.login_item_registered(),
+    )
+}
+
+fn uninstall_in_settings_changes_nothing_until_allowed(ctx: &mut Ctx) -> Result<(), Failure> {
+    install_in_use(ctx)?;
+    let files = synced_files(ctx)?;
+
+    ask_in_settings(ctx)?;
+    let said = sheet_texts(ctx)?;
+    for key in [
+        "uninstall_confirm_title",
+        "uninstall_step_login_item",
+        "uninstall_step_app",
+        "uninstall_confirm_stays_folders",
+        "uninstall_confirm_password",
+    ] {
+        let text = ctx.copy.get(key)?;
+        ensure!(said.contains(text), "the alert must say \"{text}\": {said}");
+    }
+    ensure!(
+        said.contains(&format!("~/{LOCAL_ROOT}")) && said.contains(&format!("~/{CLOUD_ROOT}")),
+        "the alert must name both synced folders: {said}"
+    );
+    ensure!(
+        !ctx.app().wait_for(UNINSTALL_EMPTY_TRASH, None)?.is_on(),
+        "the box for the trash must be off when the alert opens"
+    );
+    ctx.shot("question")?;
+
+    // Return goes to the default button.
+    ui::press_return(ctx.guest)?;
+    ctx.app().wait_gone(UNINSTALL_CONFIRM, None)?;
+    hold_for(
+        Duration::from_secs(5),
+        "no password dialog comes after Return",
+        || no_dialog(ctx),
+    )?;
+    everything_is_there(ctx, "after Return in the alert")?;
+
+    // Escape goes to Cancel too.
+    ask_in_settings(ctx)?;
+    ui::press_escape(ctx.guest)?;
+    ctx.app().wait_gone(UNINSTALL_CONFIRM, None)?;
+    hold_for(
+        Duration::from_secs(5),
+        "no password dialog comes after Escape",
+        || no_dialog(ctx),
+    )?;
+    everything_is_there(ctx, "after Escape in the alert")?;
+
+    ask_in_settings(ctx)?;
+    ctx.app().click(UNINSTALL_CONFIRM, None)?;
+    dialog(ctx)?;
+    // Only the app can remove its login item, so it goes first.
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the app to remove its login item before the command",
+        || !ctx.login_item_registered(),
+    )?;
+    ctx.app().wait_for(SETTINGS_UNINSTALLING, None)?;
+    ctx.shot("password")?;
+    Ui::new(ctx.guest, DIALOG).press(DIALOG_REFUSE, None)?;
+    ctx.app().wait(
+        SETTINGS_UNINSTALL,
+        None,
+        UNINSTALL_TIMEOUT,
+        "Settings to offer the removal again",
+        |node: &Node| node.is_enabled(),
+    )?;
+    ensure!(
+        ctx.app().lacks(SETTINGS_UNINSTALLING, None),
+        "Settings still says that Vapor is being removed"
+    );
+    login_item_back(ctx)?;
+    everything_is_there(ctx, "after Don’t Allow")?;
+    ensure!(
+        synced_files(ctx)? == files && ctx.guest.succeeds("grep -rqx removed ~/.vapor/trash"),
+        "a removal that was not allowed changed a synced folder or the trash"
+    );
+    ctx.shot("after")
+}
+
+fn uninstall_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
+    install_in_use(ctx)?;
+    let files = synced_files(ctx)?;
+
+    ask_in_settings(ctx)?;
+    ctx.app().click(UNINSTALL_EMPTY_TRASH, None)?;
+    ctx.app().wait(
+        UNINSTALL_EMPTY_TRASH,
+        None,
+        PROCESS_TIMEOUT,
+        "the box for the trash to be on",
+        |node: &Node| node.is_on(),
+    )?;
+    ctx.shot("question")?;
+    ctx.app().click(UNINSTALL_CONFIRM, None)?;
+    dialog(ctx)?;
+    ui::type_text(ctx.guest, GUEST_PASSWORD)?;
+    Ui::new(ctx.guest, DIALOG).press(DIALOG_ALLOW, None)?;
+    wait_until(
+        UNINSTALL_TIMEOUT,
+        "the app to end after the removal",
+        || !ctx.process_runs("Vapor"),
+    )?;
+    ensure!(no_dialog(ctx), "a dialog is still on the screen");
+
+    let as_the_user_left_it = |ctx: &Ctx, when: &str| -> Result<(), Failure> {
+        nothing_is_left(ctx, when)?;
+        ensure!(
+            !ctx.guest.succeeds("test -e ~/.vapor"),
+            "{when}, with the box on the whole runtime directory must go"
+        );
+        ensure!(
+            synced_files(ctx)? == files,
+            "{when}, a file of the synced folders is missing or changed"
+        );
+        Ok(())
+    };
+    as_the_user_left_it(ctx, "after the removal")?;
+    ctx.shot("after")?;
+
+    ctx.restart_guest()?;
+    hold_for(
+        Duration::from_secs(20),
+        "nothing of Vapor starts after a restart of the Mac",
+        || !ctx.process_runs("Vapor") && !ctx.process_runs("vapord"),
+    )?;
+    as_the_user_left_it(ctx, "after a restart of the Mac")?;
+    ctx.shot("after-restart")
+}
+
+fn uninstall_in_settings_refused(ctx: &mut Ctx) -> Result<(), Failure> {
+    install_in_use(ctx)?;
+    let files = synced_files(ctx)?;
+
+    ask_in_settings(ctx)?;
+    // The keychain locks while the alert is open. The command looks
+    // again before it asks for a password, and refuses.
+    ctx.guest
+        .sh_ok(&format!("security lock-keychain {LOGIN_KEYCHAIN}"))?;
+    let refused = ctx.app().click(UNINSTALL_CONFIRM, None).and_then(|_| {
+        ctx.app().wait(
+            UNINSTALL_REFUSED_OK,
+            None,
+            UNINSTALL_TIMEOUT,
+            "an alert that says why nothing was removed",
+            |_| true,
+        )
+    });
+    let quiet = no_dialog(ctx);
+    ctx.guest.sh_ok(&format!(
+        "security unlock-keychain -p {GUEST_PASSWORD} {LOGIN_KEYCHAIN}"
+    ))?;
+    refused?;
+    ensure!(quiet, "the command must refuse before a password dialog");
+    let said = sheet_texts(ctx)?;
+    let title = ctx.copy.get("uninstall_refused_title")?;
+    ensure!(
+        said.contains(title),
+        "the alert must say \"{title}\": {said}"
+    );
+    ctx.note(format!("the alert: {}", said.replace('\n', " | ")));
+    ctx.shot("refused")?;
+
+    ctx.app().click(UNINSTALL_REFUSED_OK, None)?;
+    ctx.app().wait_gone(UNINSTALL_REFUSED_OK, None)?;
+    login_item_back(ctx)?;
+    everything_is_there(ctx, "after the refusal")?;
+    ensure!(
+        synced_files(ctx)? == files,
+        "a refused removal changed a synced folder"
     );
     ctx.shot("after")
 }

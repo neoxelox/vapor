@@ -182,27 +182,6 @@ func aRefusedChangeLeavesTheLoginItemAlone() {
 
 // MARK: - Fakes
 
-final class RecordingLoginItemController: LoginItemControlling {
-  var operations: [String] = []
-  var registrationOutcome: LoginItemRegistrationOutcome = .registered
-
-  @discardableResult
-  func register() -> LoginItemRegistrationOutcome {
-    operations.append("register")
-    return registrationOutcome
-  }
-
-  func currentOutcome() -> LoginItemRegistrationOutcome? { registrationOutcome }
-
-  func unregister() {
-    operations.append("unregister")
-  }
-
-  func openLoginItemSettings() {
-    operations.append("openSettings")
-  }
-}
-
 private final class ThrowingLoginItemController: LoginItemControlling {
   struct LoginItemError: Error {}
 

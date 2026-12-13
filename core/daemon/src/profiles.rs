@@ -380,7 +380,7 @@ pub fn is_valid_profile_id(id: &str) -> bool {
 
 /// What the name of every secret of the profile starts with.
 pub(crate) fn secrets_prefix(profile_id: &str) -> String {
-    format!("auth.{profile_id}.")
+    format!("{}{profile_id}.", constants::secrets::SIGN_IN_PREFIX)
 }
 
 /// The item of [`secret_key`] that holds the sign-in to a provider.

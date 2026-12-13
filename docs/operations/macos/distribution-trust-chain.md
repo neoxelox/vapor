@@ -137,7 +137,10 @@ or from the bundle gets into it.
 The helper asks for the rights first, checks that it runs as root, and
 then waits for one word on its input. At the end of that input, or at
 another word, it removes nothing. So a closed password question, or a
-command that dies, leaves the install whole. After the word it checks
+command that dies, leaves the install whole. A command that stops
+before the word closes that input and waits a few seconds at most for
+the helper to end. A `sudo` helper that it cannot kill then stays, with
+no input, and removes nothing. After the word it checks
 by itself that the link leads to the CLI of Vapor. A part that cannot
 be removed keeps none of the others, and the message of the command
 names each part that stays, with the words of the program that failed.

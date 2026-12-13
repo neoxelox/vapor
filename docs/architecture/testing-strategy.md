@@ -371,7 +371,8 @@ Trait-specific invariants:
   of a job that is not installed succeed, and a stop after an
   uninstall ends the process.
 - `AppInstall`: a look finds each thing that an install left; rights
-  that are dropped remove nothing; a removal takes the record, the
+  that are dropped remove nothing; a removal of the login item leaves
+  none and the rest whole; a removal takes the record, the
   command, and the app, and a second one succeeds; the command of
   another program stays; an app that is a link goes as a link, and the
   folder that it leads to stays whole.

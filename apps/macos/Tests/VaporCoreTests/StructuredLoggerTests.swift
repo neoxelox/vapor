@@ -175,3 +175,41 @@ private func waitForLogWrites() {
 private func posixPermissions(for url: URL, fileManager: FileManager) -> NSNumber? {
   (try? fileManager.attributesOfItem(atPath: url.path)[.posixPermissions]) as? NSNumber
 }
+
+@Test
+func aSilencedRuntimeDirectoryGetsNoLineAndNoFolderUntilTheLoggerSpeaks() throws {
+  let fileManager = FileManager.default
+  let base = fileManager.temporaryDirectory
+    .appendingPathComponent("vapor-logger-tests")
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? fileManager.removeItem(at: base) }
+  let silent = base.appendingPathComponent("silent", isDirectory: true)
+  let other = base.appendingPathComponent("other", isDirectory: true)
+  func logText(in directory: URL) throws -> String {
+    try String(
+      contentsOf: VaporPaths.logsDirectoryURL(vaporDirectoryURL: directory)
+        .appendingPathComponent(VaporPaths.appLogFileName),
+      encoding: .utf8)
+  }
+
+  StructuredLogger.silence(in: silent)
+  defer { StructuredLogger.speak(in: silent) }
+  let quiet = StructuredLogger(
+    component: "tests", minLevel: .debug, environment: ["VAPOR_DIR": silent.path])
+  let loud = StructuredLogger(
+    component: "tests", minLevel: .debug, environment: ["VAPOR_DIR": other.path])
+  quiet.info("dropped")
+  loud.info("kept")
+  waitForLogWrites()
+
+  // `vapor uninstall` removes this directory, and nothing makes it again.
+  #expect(!fileManager.fileExists(atPath: silent.path))
+  #expect(try logText(in: other).contains("kept"))
+
+  StructuredLogger.speak(in: silent)
+  quiet.info("written again")
+  waitForLogWrites()
+  let text = try logText(in: silent)
+  #expect(text.contains("written again"))
+  #expect(!text.contains("dropped"))
+}

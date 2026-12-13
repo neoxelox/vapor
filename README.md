@@ -29,7 +29,7 @@ Vapor is an invisible-first cloud sync app that stays out of your way. It keeps 
 
 Prereleases are not signed, so macOS blocks the installer the first time. Allow it under System Settings > Privacy & Security > Open Anyway.
 
-To remove Vapor, run `vapor uninstall`. It shows what goes and what stays, asks once, and asks for your password. Your synced folders stay, locally and in the cloud, and so does Vapor's trash unless you add `--empty-trash`. See [Install and first launch](docs/product/install.md) for more info.
+To remove Vapor, run `vapor uninstall`, or choose Uninstall Vapor… in the app's Settings. It shows what goes and what stays, asks once, and asks for your password. Your synced folders stay, locally and in the cloud, and so does Vapor's trash unless you add `--empty-trash`. See [Install and first launch](docs/product/install.md) for more info.
 
 ## Features
 
@@ -46,7 +46,7 @@ Available now:
 - 🔂 **Loop prevention.** Vapor's own writes never bounce back as new changes.
 - ⏮️ **Offline catch-up.** Edits, renames, and deletions made while Vapor was off sync at the next start.
 - 🔀 **Sync modes.** Two-way, or a one-way mirror for backups, which runs only after you confirm it.
-- 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall` takes Vapor off a Mac again, and leaves your folders alone.
+- 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall`, or Uninstall Vapor… in Settings, takes Vapor off a Mac again, and leaves your folders alone.
 - 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (`vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
 - 💽 **Room-aware downloads.** A download that your disk has no room for waits, the rest go on, and it lands by itself once you free space. Finder can show more free space than Vapor counts, because it includes space that macOS frees later.

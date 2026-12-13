@@ -130,4 +130,6 @@ private final class RecordingAppRuntimeController: AppRuntimeControlling {
     operations.append("terminate")
     eventRecorder?.append("app.terminate")
   }
+
+  func endAfterUninstall() {}
 }

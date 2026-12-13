@@ -395,6 +395,14 @@ pub fn press_escape(guest: &Guest) -> Result<(), Failure> {
         .map(drop)
 }
 
+/// Presses the Return key for the control that has the focus: in an
+/// alert, its default button.
+pub fn press_return(guest: &Guest) -> Result<(), Failure> {
+    guest
+        .sh_ok(&format!("'{}/{DRIVER}' key return", guest_stage()))
+        .map(drop)
+}
+
 /// The notifications of macOS that are on the screen of the guest.
 pub fn notifications(guest: &Guest) -> Result<Vec<Notification>, Failure> {
     let text = guest.sh_ok(&format!("'{}/{DRIVER}' notifications", guest_stage()))?;

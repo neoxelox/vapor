@@ -209,6 +209,73 @@ func unknownResultValueSurfacesAsMalformedResponse() {
   }
 }
 
+@Test
+func theRemovalReadsItsPlanAndRunsWithTheDialogOfMacOS() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "uninstalled": false,
+        "scope": "install",
+        "directory": "/Users/ana/.vapor",
+        "code": null,
+        "message": null,
+        "steps": [
+          { "step": "service", "state": "not-run", "detail": null },
+          { "step": "login-item", "state": "not-run", "detail": null },
+          { "step": "trash", "state": "kept", "detail": null }
+        ],
+        "kept": [
+          {
+            "kind": "local-folder", "profileId": "default", "path": "/Users/ana/Sync",
+            "items": null, "sizeBytes": null, "reason": null
+          },
+          {
+            "kind": "trash", "profileId": null, "path": "/Users/ana/.vapor/trash",
+            "items": 3, "sizeBytes": 12, "reason": null
+          }
+        ]
+      }
+      """)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let plan = try controller.uninstallPlan()
+  _ = try controller.uninstall(emptyTrash: false)
+  _ = try controller.uninstall(emptyTrash: true)
+
+  #expect(plan.code == nil)
+  #expect(plan.goes.map(\.step) == ["service", "login-item"])
+  #expect(plan.trash == UninstallReport.Trash(items: 3, sizeBytes: 12))
+  #expect(plan.kept.first?.profileId == "default")
+  #expect(
+    runner.invocations == [
+      ["uninstall", "--dry-run", "--json"],
+      ["uninstall", "--dialog", "--yes", "--json"],
+      ["uninstall", "--dialog", "--yes", "--json", "--empty-trash"],
+    ])
+  // A person types the password while the command runs.
+  #expect(runner.timeouts == [nil, 600, 600])
+}
+
+@Test
+func aRemovalThatStoppedStillReportsAndACrashIsAFailure() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {"uninstalled": false, "scope": "install", "directory": "/v", "code": "step-failed",
+       "message": "the package record stayed", "steps": [], "kept": []}
+      """,
+    exitCode: 1)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let report = try controller.uninstall(emptyTrash: false)
+  #expect(report.code == VaporConstants.Uninstall.stepFailed)
+  #expect(report.message == "the package record stayed")
+
+  runner.exitCode = 101
+  #expect(throws: VaporCLIServiceError.self) {
+    try controller.uninstall(emptyTrash: false)
+  }
+}
+
 // MARK: - Fakes
 
 private final class ScriptedCLIRunner: VaporCLIRunning {

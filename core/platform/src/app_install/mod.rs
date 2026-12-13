@@ -164,6 +164,10 @@ pub trait AppInstall: Send + Sync {
     /// gone. Never the app that started this process. Succeeds when no
     /// app runs.
     fn end_app(&self) -> Result<(), AppInstallError>;
+    /// Removes the login item of the app of this account, and says
+    /// whether there was one. Only the app itself can remove it, so the
+    /// app does it, with no window. Changes nothing else.
+    fn remove_login_item(&self) -> Result<bool, AppInstallError>;
     /// Removes the preferences of the app of this account. Succeeds
     /// when there are none.
     fn remove_preferences(&self) -> Result<(), AppInstallError>;

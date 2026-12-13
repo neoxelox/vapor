@@ -14,11 +14,16 @@ use crate::service::contract::Verdict;
 
 /// The points of the contract, in the order of a run: the name that a
 /// verdict carries, and the promise of the trait that it checks.
-pub const POINTS: [(&str, &str); 8] = [
+pub const POINTS: [(&str, &str); 9] = [
     ("look", "a look finds each thing that an install left"),
     (
         "end-app",
         "the process of the app is gone when the end returns, and an end with no app succeeds",
+    ),
+    (
+        "login-item",
+        "a removal of the login item leaves none and the rest of the install whole, and a \
+         second one finds none",
     ),
     (
         "preferences",
@@ -50,8 +55,12 @@ pub trait AppInstallHost {
 
     fn app_install(&self) -> &Self::Install;
 
-    /// Installs the app, starts it, and gives it a preference.
+    /// Installs the app, starts it, and gives it a preference. The app
+    /// registers its login item.
     fn install(&self) -> Result<(), String>;
+
+    /// Whether the OS has the login item of the app.
+    fn login_item_registered(&self) -> bool;
 
     /// Puts something that is not of Vapor at the path of the command.
     fn put_another_command(&self) -> Result<(), String>;
@@ -72,6 +81,7 @@ pub fn run<H: AppInstallHost>(host: &H) -> Vec<Verdict> {
     let checks: [Check<H>; POINTS.len()] = [
         look,
         end_app,
+        login_item,
         preferences,
         dropped_rights,
         remove,
@@ -123,6 +133,43 @@ fn end_app<H: AppInstallHost>(host: &H) -> Result<(), String> {
     expect(found.app && found.preferences, || {
         format!("an end removes nothing, and the look is {found:?}")
     })
+}
+
+fn login_item<H: AppInstallHost>(host: &H) -> Result<(), String> {
+    host.install()?;
+    expect(host.login_item_registered(), || {
+        "after an install the app has no login item".to_string()
+    })?;
+    done("the end of the app", host.app_install().end_app())?;
+    let removed = host
+        .app_install()
+        .remove_login_item()
+        .map_err(|error| format!("the removal failed: {error}"))?;
+    expect(removed && !host.login_item_registered(), || {
+        format!(
+            "the removal said {removed}, and the login item is {}",
+            if host.login_item_registered() {
+                "still there"
+            } else {
+                "gone"
+            }
+        )
+    })?;
+    let again = host
+        .app_install()
+        .remove_login_item()
+        .map_err(|error| format!("the second removal failed: {error}"))?;
+    expect(!again, || {
+        "the second removal found a login item".to_string()
+    })?;
+    let found = look_of(host)?;
+    expect(
+        found.app
+            && found.preferences
+            && found.package_record
+            && found.command == Command::OfTheApp,
+        || format!("the removal of the login item took more, and the look is {found:?}"),
+    )
 }
 
 fn preferences<H: AppInstallHost>(host: &H) -> Result<(), String> {

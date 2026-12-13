@@ -145,6 +145,17 @@ public enum AccessibilityID {
     public static let postIgnoreRules = "settings.post-ignore-rules"
     public static let saveIgnoreRules = "settings.save-ignore-rules"
     public static let language = "settings.language"
+    public static let uninstall = "settings.uninstall"
+    /// What the section says while the command runs.
+    public static let uninstalling = "settings.uninstalling"
+    /// The alert that asks: its box for the trash and its two buttons.
+    public static let uninstallEmptyTrash = "settings.uninstall.empty-trash"
+    public static let uninstallConfirm = "settings.uninstall.confirm"
+    public static let uninstallCancel = "settings.uninstall.cancel"
+    /// The alert that says why nothing changed.
+    public static let uninstallRefusedOK = "settings.uninstall.refused-ok"
+    /// The alert after a removal that stopped, and its one button.
+    public static let uninstallQuit = "settings.uninstall.quit"
   }
 
   /// Notices that the Overview, Diagnostics, and Settings share.
