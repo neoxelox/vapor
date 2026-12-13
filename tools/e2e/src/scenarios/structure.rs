@@ -357,6 +357,27 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: file_back_in_a_folder_that_left_both_sides,
         },
+        Scenario {
+            id: "S231",
+            name: "respelling-into-a-hidden-spelling-is-a-removal",
+            proves: "a synced folder that gets capitals on this device that a .vaporignore rule hides is a removal and not a move: its files leave the cloud folder for the trash of that folder, the folder stays on this device with its files, and nothing under the hidden spelling reaches the cloud",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::Unix,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: respelling_into_a_hidden_spelling_is_a_removal,
+        },
+        Scenario {
+            id: "S232",
+            name: "both-sides-rename-to-a-hidden-name",
+            proves: "a synced folder that the cloud renames while this device gives it a name that a .vaporignore rule hides is no move in the cloud: the cloud keeps its name and its files, which come down as a new folder, the folder of this device stays as it is, nothing under the hidden name reaches the cloud, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: both_sides_rename_to_a_hidden_name,
+        },
     ]
 }
 
@@ -2407,6 +2428,123 @@ fn cloud_rename_meets_a_respelled_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "the copy must reach the cloud as it is on this device"
     );
     ensure_nothing_but_a_rename(ctx)
+}
+
+fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join(".vaporignore"), "archive/\n")?;
+    write_file(&home.local.join("Archive/a.txt"), "the first page\n")?;
+    write_file(&home.local.join("Archive/b.txt"), "the second page\n")?;
+    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Archive/b.txt"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+
+    // The new capitals are a name that the rule hides: the folder stays
+    // here, out of sync, and the oracle leaves it out.
+    ctx.oracle_ignore("archive/");
+    fs::rename(home.local.join("Archive"), home.local.join("archive"))?;
+    let cloud = home.cloud.clone();
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "the cloud folder holds the folder under neither spelling",
+        || stored_names(&cloud).is_empty(),
+    )?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    ensure!(
+        stored_names(&home.local) == ["archive"],
+        "the folder must stay on this device under its new capitals: {:?}",
+        stored_names(&home.local)
+    );
+    ensure!(
+        read_string(&home.local.join("archive/a.txt"))? == "the first page\n"
+            && read_string(&home.local.join("archive/b.txt"))? == "the second page\n",
+        "the files must stay on this device as they are"
+    );
+    let in_the_cloud_trash = |name: &str| {
+        fs::read_dir(home.cloud.join(".vapor/cloud-trash"))
+            .map(|days| days.flatten().any(|day| day.path().join(name).is_file()))
+            .unwrap_or(false)
+    };
+    ensure!(
+        in_the_cloud_trash("Archive/a.txt") && in_the_cloud_trash("Archive/b.txt"),
+        "the files must leave the cloud folder for its trash"
+    );
+    let trash = ctx.cli().json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(|entry| entry["location"] == "cloud")),
+        "nothing goes to the trash of this device: {trash}"
+    );
+    Ok(())
+}
+
+fn both_sides_rename_to_a_hidden_name(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join(".vaporignore"), "drafts/\n")?;
+    write_file(&home.local.join("Photos/a.txt"), "the first photo\n")?;
+    write_file(&home.local.join("Photos/b.txt"), "the second photo\n")?;
+    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Photos/b.txt"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+
+    // Vapor is paused, so the rename in the cloud reaches the daemon
+    // with the rename of this device, before it syncs either.
+    ctx.cli().pause()?;
+    fs::rename(home.cloud.join("Photos"), home.cloud.join("Pictures"))?;
+    let local = home.local.clone();
+    wait::hold_for(
+        Duration::from_secs(6),
+        "a paused Vapor leaves the folder of this device under its name",
+        || stored_names(&local) == ["Photos"],
+    )?;
+    // The name of this device is one that the rule hides: the folder
+    // stays here, out of sync, and the oracle leaves it out.
+    ctx.oracle_ignore("drafts/");
+    fs::rename(home.local.join("Photos"), home.local.join("drafts"))?;
+    ctx.cli().resume()?;
+
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "this device holds the folder of the cloud next to its own",
+        || stored_names(&local) == ["Pictures", "drafts"],
+    )?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    ensure!(
+        stored_names(&home.cloud) == ["Pictures"],
+        "the cloud must keep its name, and hold nothing under the hidden name: {:?}",
+        stored_names(&home.cloud)
+    );
+    for root in [&home.cloud, &home.local] {
+        ensure!(
+            read_string(&root.join("Pictures/a.txt"))? == "the first photo\n"
+                && read_string(&root.join("Pictures/b.txt"))? == "the second photo\n",
+            "the folder of the cloud must hold its files on both sides"
+        );
+    }
+    ensure!(
+        read_string(&home.local.join("drafts/a.txt"))? == "the first photo\n"
+            && read_string(&home.local.join("drafts/b.txt"))? == "the second photo\n",
+        "the folder of this device must stay as it is"
+    );
+    let trash = ctx.cli().json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "nothing goes to the trash of this device: {trash}"
+    );
+    ensure!(
+        fs::read_dir(home.cloud.join(".vapor/cloud-trash"))
+            .map(|mut days| days.next().is_none())
+            .unwrap_or(true),
+        "nothing goes to the trash of the cloud folder"
+    );
+    Ok(())
 }
 
 fn cloud_rename_meets_a_folder_moved_here(ctx: &mut Ctx) -> Result<(), Failure> {

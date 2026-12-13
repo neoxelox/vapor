@@ -188,6 +188,7 @@ in its pull request and in the documents under `docs/`.
 - An answer that waits for a folder that the system refused, or for a route to the cloud, is tried again soon after you repair the cause: within 15 seconds for a folder on this device, within a minute for the cloud folder, and at once on Sync now, `vapor reconcile`, or `vapor resume`. A file that failed for good no longer counts as failed in the status once it syncs, or once a scan finds it in sync or gone on both sides.
 - In `pull-only`, a change that the system reports at a file that still holds the bytes of the cloud no longer downloads the file again. Vapor compares the file with the last sync first, by its size and its time, and reads a file of up to 8 MiB whose time changed.
 - Commands that only read the sync state, such as `vapor blocked` and `vapor decisions list`, no longer wait for the daemon's writes or hold them up.
+- A rename to a name that an ignore rule hides no longer moves the file or the folder to that name in the cloud, also when only the capitals change or the rule came after the rename. The cloud copy goes to the trash of the cloud when it is unchanged since the last sync, and the file stays here. When the cloud renamed it too, the cloud copy keeps its name and comes down as a new one. A file that leaves a hidden name syncs as a new file.
 
 ### Docs
 

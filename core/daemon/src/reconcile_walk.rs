@@ -1166,6 +1166,7 @@ impl ReconcileWalker {
                     sync_mode,
                     now,
                     volumes: Some(&self.volumes),
+                    path_filter: self.path_filter.as_deref(),
                 }
                 .settle(&known_at, &here, is_folder, Some(&id))?
             };
@@ -2647,6 +2648,24 @@ impl ReconcileWalker {
                     }
                     if let Some(existing) = crate::name_collision::colliding_local_path(&local_path)
                     {
+                        // This device gave a synced folder capitals
+                        // that a rule hides. A name that a rule hides
+                        // never syncs: the folder of the cloud goes as
+                        // a removal, each file under the evidence of
+                        // its row. With no row, nothing says that this
+                        // device had it, and the collision stays.
+                        if sync_mode == SyncMode::TwoWay
+                            && !self.merge_without_deletions
+                            && remote.kind == RemoteEntryKind::Directory
+                            && self
+                                .path_filter
+                                .as_ref()
+                                .is_some_and(|filter| filter.should_ignore_kind(&existing, true))
+                            && state_db.sync_index_has_unhidden_rows_under(&local_path)?
+                        {
+                            batch.push((local_path, PendingIntentKind::Delete, now));
+                            continue;
+                        }
                         self.materialize_colliding_remote(
                             state_db,
                             &local_path,
@@ -6085,6 +6104,66 @@ mod tests {
             vec![fixture.local_root.clone()]
         );
         assert_eq!(fixture.queued_kinds(), Vec::new());
+    }
+
+    /// While no daemon ran, this device gave synced folders capitals
+    /// that a rule hides. A name that a rule hides never syncs: the walk
+    /// queues the removal of the cloud folder whose files the index
+    /// holds, which removes each file on the evidence of its row. A
+    /// folder that the index holds nothing of stays a collision.
+    #[test]
+    fn a_synced_folder_given_capitals_that_a_rule_hides_is_a_removal() {
+        let mut fixture = Fixture::new();
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        seed_synced_on_both_sides(&mut fixture, "Build/out.txt", b"built");
+        std::fs::create_dir_all(fixture.cloud_root.join("Cache")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("Cache/c.bin"), b"cached").expect("cloud");
+        std::fs::create_dir_all(fixture.local_root.join("cache")).expect("local folder");
+        std::fs::rename(
+            fixture.local_root.join("Build"),
+            fixture.local_root.join("build"),
+        )
+        .expect("local rename");
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions {
+                    post_user_rules: vec!["build/".to_string(), "cache/".to_string()],
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut walker =
+            ReconcileWalker::new(&fixture.local_root, &fixture.local_root, Some(filter));
+        let done = (0..64).any(|_| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        });
+
+        assert!(done, "the walk ends");
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(fixture.local_root.join("Build"), PendingIntentKind::Delete)]
+        );
+        assert_eq!(
+            walker.take_name_collisions(),
+            vec![(
+                fixture.local_root.join("Cache"),
+                fixture.local_root.join("cache")
+            )]
+        );
     }
 
     #[test]

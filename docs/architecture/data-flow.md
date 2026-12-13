@@ -1565,8 +1565,14 @@ walk of the folder that held it and of the one that holds it now, for
 a file the removal of the old name and the download of the new one,
 where the planner still turns a moved file into a local rename. A move
 to a name that an ignore rule hides, or from one, is a removal or a
-new entry. A file that the rename took out of its folder leaves the
-folder to the check of §Directory and symlink semantics.
+new entry. That holds for a change of capitals only, for a move that
+the cloud is owed, for a move that an upload or a download finds, and
+when both sides renamed the entry. Vapor reads the rules when it would make the move,
+so a rule that comes after the rename still stops it. A scan that
+finds a synced folder under capitals that a rule hides queues the
+removal of the cloud folder. A file that the rename took out of its
+folder leaves the folder to the check of §Directory and symlink
+semantics.
 
 **Work under the folder.** A folder that gets another name in the
 cloud while a file in it uploads, or just before a save in it goes up,

@@ -1617,6 +1617,7 @@ fn settle_entry(
         sync_mode: env.sync_mode,
         now,
         volumes: env.volumes,
+        path_filter: env.path_filter,
     }
     .settle(from_local, to_local, is_folder, change.id.as_deref())?;
     for (old_path, new_path) in renamed {
