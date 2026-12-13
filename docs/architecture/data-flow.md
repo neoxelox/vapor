@@ -2799,6 +2799,30 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   has the name, the marker is renamed into place, and of two adopters
   that reach that step at the same moment the last one wins. The
   marker is flushed to disk before it gets its name.
+- **A local root that takes no marker.** A full disk, a quota that is
+  used up, or a read-only volume can refuse the marker. The profile
+  then knows the folder by its number on the volume and its creation
+  time (`root_identity.local_folder`), and syncs on. The daemon logs one
+  WARNING when this starts. Each root check tries the marker again,
+  into that folder only, and logs a try that fails at DEBUG. When the
+  marker lands, the profile records its identity, keeps its sync index,
+  and logs one INFO line. Until then another folder at the path is
+  another root: the check asks the `root-replaced` question, and the
+  guards of the tick and of a worker hold the work, as for a root with
+  a marker. An answer whose marker does not fit records the folder the
+  same way. FAT and exFAT keep no creation time for their top folder,
+  so such a folder has nothing but a marker. When its disk is full at
+  the first contact, the profile waits for room and syncs nothing: the
+  status says that the disk is full, and `vapor status --json` sets
+  `localRootFull` on the profile. When its volume is read-only, it can
+  never take a marker: the profile adopts it with nothing to compare,
+  and another disk at its path reads as the same root. A root that a
+  build before this one adopted with no marker and no record of its
+  folder gets either one at the first check that can make it, and its
+  sync index starts again: nothing told that folder from another one
+  before. At a start, such a profile leases nothing before that check.
+  The empty folder that a waiting `recreate` answer made is the
+  answer's: a check only reads it, and the answer gives it its marker.
 - **Where the adopted root is.** Next to each identity the profile
   records the place of the root (`root_identity.local_path`,
   `root_identity.cloud_path`): the local root with its links resolved,
@@ -3100,7 +3124,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   so after a restart it counts for as long as the marker has the same
   size and time; a marker that was rewritten in the meantime is read
   again first. A root that is not the adopted one defers the work and
-  marks the root suspect, and the next check opens the decision. The cloud side has the same check before each
+  marks the root suspect, and the next check opens the decision. A
+  root with no marker is compared, on the tick and on a worker, by the
+  number and the creation time of its folder, which its metadata
+  gives. The cloud side has the same check before each
   local removal that a cloud state asks for: the worker that finds the
   cloud object gone then reads the identity of the cloud root
   (`Provider::root_identity`), after that answer and never before it.

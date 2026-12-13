@@ -160,7 +160,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "reconcile": { "state": "idle", "detail": "" },
       "queued": 0, "failed": 0, "blocked": 1, "decisions": 1,
       "mirror": { "reverts": 0, "deletes": 0 },
-      "suspended": false, "signInRequired": false, "ignoredPaths": 214,
+      "suspended": false, "signInRequired": false, "localRootFull": false,
+      "ignoredPaths": 214,
       "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Vapor/Backup"],
       "waitingForWriter": { "local": 1, "cloud": 0 },
       "requests": [
@@ -232,6 +233,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   missing and Vapor waits for it (`run.reason` says which). A profile
   that could not be composed at all is listed the same way.
   `signInRequired` means the provider refused its sign-in.
+  `localRootFull` means the disk of the local folder was full at the
+  first contact, and only a root marker would tell the folder from
+  another one: nothing syncs until the disk has room, and
+  `run.reason` says that the disk is full (`data-flow.md` §Root
+  identity).
 - `reconcile.state` is `idle`, `waiting` (a scan is queued and `detail`
   says what it waits for, or a folder that took a burst waits for its
   scan and `detail` says how many changes it holds and when the scan

@@ -80,6 +80,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: upload_takes_room_from_the_cloud_trash,
         },
+        Scenario {
+            id: "S222",
+            name: "local-root-on-a-full-disk",
+            proves: "a local folder whose root marker does not fit on a full disk syncs and is known by its folder: another folder at its path asks root-replaced and no file leaves the cloud, the folder that comes back syncs on with no question, and the marker lands once the disk has room",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: local_root_on_a_full_disk,
+        },
     ]
 }
 
@@ -97,9 +105,115 @@ fn fill_volume_but(image: &DiskImage, left: u64) -> Result<(), Failure> {
         filled += 1;
         ensure!(filled < 128, "a 64 MiB volume took more than 128 MiB");
     }
-    let full = file.metadata()?.len();
-    file.set_len(full.saturating_sub(left))?;
+    if left > 0 {
+        // Before the last blocks go: with no free block, APFS refuses even
+        // to make a file shorter.
+        let full = file.metadata()?.len();
+        file.set_len(full.saturating_sub(left))?;
+    } else {
+        // The last blocks too, so that no small file fits either. The
+        // volume holds blocks back for writes that are not on the disk
+        // yet, and gives them back at a sync.
+        for _ in 0..2 {
+            file.sync_all()?;
+            for _ in 0..MIB / 4096 {
+                if file.write_all(&chunk[..4096]).is_err() {
+                    break;
+                }
+            }
+        }
+    }
     file.sync_all()?;
+    Ok(())
+}
+
+fn local_root_on_a_full_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The local folder is on a disk with no room left at its first
+    // contact, so its root marker cannot be written.
+    let mut home = ctx.primary.clone();
+    let mut image = DiskImage::create(&ctx.sandbox.root, "local-volume", 64, ImageFs::Apfs)?;
+    home.local = image.mount_point.join("local");
+    let names = ["a.txt", "docs/b.txt", "c.txt"];
+    for name in names {
+        write_file(&home.local.join(name), format!("{name}\n"))?;
+    }
+    ctx.register_home(home.clone());
+    let filler = image.mount_point.join("filler.bin");
+    fill_volume_but(&image, 0)?;
+    let probe = image.mount_point.join("probe.txt");
+    if fs::write(&probe, "probe\n").is_ok() {
+        let _ = fs::remove_file(&probe);
+        return Err(Failure::new("the full disk image still takes a small file"));
+    }
+    ctx.allow_warning("Cannot write the root marker into the local root");
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    for name in names {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let marker = home.local.join(constants::provider::ROOT_MARKER_FILE_NAME);
+    ensure!(!marker.exists(), "a root marker fit on a full disk");
+
+    // The disk goes, and another folder takes its place at the path.
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("Local root is missing");
+    ctx.allow_warning("Sync root replaced");
+    ctx.allow_warning("Sync root changed while its question was open");
+    image.disconnect();
+    write_file(&home.local.join("only-in-second.txt"), "another folder\n")?;
+    let cli = ctx.cli();
+    crate::scenarios::resilience::wait_open_decision(
+        &cli,
+        constants::decision::KIND_ROOT_REPLACED,
+        Duration::from_secs(60),
+    )?;
+    wait::hold_for(
+        Duration::from_secs(5),
+        "the cloud keeps the files of the first folder",
+        || {
+            names.iter().all(|name| home.cloud.join(name).is_file())
+                && !home.cloud.join("only-in-second.txt").exists()
+        },
+    )?;
+    ensure!(
+        !marker.exists(),
+        "a root marker went into a folder that the profile did not adopt"
+    );
+
+    // The folder comes back, on a disk that is still full: the question
+    // goes, and sync goes on with no marker.
+    fs::remove_dir_all(&home.local)?;
+    image.connect()?;
+    ctx.wait_until(
+        Duration::from_secs(60),
+        "the question to go when the folder is back",
+        || {
+            cli.json(&["decisions", "list", "--json"])
+                .is_ok_and(|report| {
+                    report["decisions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|decision| !decision["choice"].is_null())
+                })
+        },
+    )?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+
+    // Room comes back. The marker lands at a check, with no question.
+    fs::remove_file(&filler)?;
+    ctx.wait_exists(&marker, Duration::from_secs(60))?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("after.txt"), "after the marker\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(image));
     Ok(())
 }
 

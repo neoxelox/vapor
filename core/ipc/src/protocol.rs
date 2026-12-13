@@ -412,6 +412,11 @@ pub struct ProfileStatus {
     /// `vapor auth login --profile <id>`; queued work is kept.
     #[serde(default)]
     pub sign_in_required: bool,
+    /// The disk of the local folder is full at the first contact, and
+    /// only a root marker would tell the folder from another one: sync
+    /// waits until the disk has room. `run.reason` says so in words.
+    #[serde(default)]
+    pub local_root_full: bool,
     /// How many entries on this device the ignore rules keep out of
     /// sync, as the last whole-scope scan counted them: a file, or a
     /// folder with everything under it, is one. Absent until a scan
