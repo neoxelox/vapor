@@ -6,10 +6,14 @@
 //! into a non-zero exit code.
 
 pub mod auth;
+pub mod browse;
+pub mod check;
+pub mod cloud;
 pub mod config;
 pub mod daemon_binary;
 pub mod decisions;
 pub mod doctor;
+pub mod folders;
 pub mod ignored;
 pub mod init;
 pub mod ipc;
@@ -23,6 +27,7 @@ pub mod run;
 pub mod service;
 pub mod trash;
 pub mod uninstall;
+pub mod values;
 pub mod version;
 pub mod when;
 

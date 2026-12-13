@@ -2791,7 +2791,7 @@ pub(crate) fn temp_file_name(op_id: &str) -> String {
 /// filesystem provider (reinterpretation): `~`-prefixed values
 /// expand against the home directory; everything else must already be
 /// absolute.
-fn expand_cloud_directory(raw: &str) -> Result<PathBuf, ProviderError> {
+pub(crate) fn expand_cloud_directory(raw: &str) -> Result<PathBuf, ProviderError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ProviderError::permanent(
@@ -2935,7 +2935,7 @@ fn marker_identity(folder: &Path) -> Result<Option<String>, ProviderError> {
 /// other failure (a refused permission, a file where a folder of the
 /// path should be, a volume that is read-only or full) stays until
 /// someone acts on it.
-fn root_failure(error: &io::Error, message: String) -> ProviderError {
+pub(crate) fn root_failure(error: &io::Error, message: String) -> ProviderError {
     let failure = ProviderError::transient(message);
     match error.kind() {
         io::ErrorKind::TimedOut

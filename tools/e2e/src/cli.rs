@@ -13,6 +13,10 @@ use crate::Failure;
 use crate::sandbox::Home;
 use crate::wait;
 
+/// How long a command may take that gets its values on standard input.
+/// The product ends a look into a cloud after one minute on its own.
+const GIVEN_LIMIT: Duration = Duration::from_secs(90);
+
 #[derive(Clone, Debug)]
 pub struct CliOutput {
     pub code: Option<i32>,
@@ -57,6 +61,44 @@ impl Cli {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    /// Runs `vapor <args>` with `values` as one JSON object on its
+    /// standard input, as `--stdin` reads them.
+    pub fn given(&self, args: &[&str], values: &Value) -> Result<CliOutput, Failure> {
+        let mut command = Command::new(&self.bin);
+        command.args(args);
+        self.home.apply_env(&mut command);
+        let finished = crate::process::run_bounded(
+            command,
+            Some(values.to_string().as_bytes()),
+            GIVEN_LIMIT,
+            &format!("vapor {}", args.join(" ")),
+        )?;
+        Ok(CliOutput {
+            code: finished.status.code(),
+            stdout: finished.stdout,
+            stderr: finished.stderr,
+        })
+    }
+
+    /// [`Cli::given`] for a command that answers with JSON.
+    pub fn json_given(&self, args: &[&str], values: &Value) -> Result<Value, Failure> {
+        let output = self.given(args, values)?;
+        crate::ensure!(
+            output.success(),
+            "vapor {} exited {:?} for {values}: {}",
+            args.join(" "),
+            output.code,
+            output.combined().trim()
+        );
+        serde_json::from_str(&output.stdout).map_err(|error| {
+            Failure::new(format!(
+                "vapor {} did not print JSON ({error}): {}",
+                args.join(" "),
+                output.stdout.trim()
+            ))
         })
     }
 

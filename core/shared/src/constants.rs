@@ -589,6 +589,9 @@ pub mod profile {
     pub const REFUSED_NOT_WRITTEN: &str = "removal-not-written";
     /// A profile with this id was removed, and the removal is not over.
     pub const REFUSED_REMOVAL_OPEN: &str = "removal-open";
+    /// The profile could not be read or written, for a cause that has no
+    /// code of its own. The message names it.
+    pub const REFUSED_FAILED: &str = "profile-failed";
 
     /// What the removal of a profile waits for, as the `code` of its
     /// `waitsFor` names it: the last call of the profile to its
@@ -1017,7 +1020,65 @@ pub mod auth {
     pub const REFUSAL_SIGN_IN_FAILED: &str = "sign-in-failed";
 }
 
-/// `vapor doctor` check names and outcomes.
+/// The lists of folders that a person chooses the two folders of a
+/// profile from, and why a list or a folder is refused.
+pub mod folders {
+    /// The most folders of one level that a list has. A path that is
+    /// typed reaches the rest.
+    pub const LEVEL_MAX: usize = 5_000;
+    /// How long a look into a cloud can take, each request of it
+    /// counted.
+    pub const LOOK_TIMEOUT_SECONDS: u64 = 60;
+
+    /// What is at the path of a folder (`vapor profiles check`).
+    pub const STATE_EXISTS: &str = "exists";
+    /// Nothing is there, and the daemon makes the folder.
+    pub const STATE_NEW: &str = "new";
+    pub const STATE_NOT_A_FOLDER: &str = "not-a-folder";
+    /// The system does not let Vapor in.
+    pub const STATE_REFUSED: &str = "refused";
+    /// Nobody could look.
+    pub const STATE_UNCHECKED: &str = "unchecked";
+
+    /// The folder of a profile that a problem is about.
+    pub const LOCAL: &str = "local";
+    pub const CLOUD: &str = "cloud";
+
+    /// Why a folder cannot be a folder of the profile, as the `code` of
+    /// a problem names it, next to [`REFUSAL_REFUSED`] and
+    /// [`REFUSAL_TWO_NAMES`]. The path cannot be a synced folder.
+    pub const PROBLEM_UNUSABLE: &str = "folder-unusable";
+    /// The folder is inside or around one that Vapor has in use: the
+    /// other folder of the profile, the folder of another profile, or
+    /// the files of Vapor.
+    pub const PROBLEM_OVERLAP: &str = "folder-overlap";
+    /// Another profile has the folder, and the two cannot share it.
+    pub const PROBLEM_SHARED: &str = "folder-shared";
+
+    /// Why a look into a cloud has no answer, as the `code` of its JSON
+    /// names it, next to the codes of [`super::auth`] about the sign-in
+    /// and the store.
+    ///
+    /// Nobody is signed in, or the cloud takes the sign-in no more.
+    pub const REFUSAL_SIGN_IN_REQUIRED: &str = "sign-in-required";
+    /// The folder to list is not there.
+    pub const REFUSAL_GONE: &str = "folder-gone";
+    /// A file has the name of the folder.
+    pub const REFUSAL_NOT_A_FOLDER: &str = "not-a-folder";
+    /// The system does not let Vapor into the folder.
+    pub const REFUSAL_REFUSED: &str = "folder-refused";
+    /// Two folders have the name, each in another Unicode form.
+    pub const REFUSAL_TWO_NAMES: &str = "folder-ambiguous";
+    /// The cloud wants fewer requests.
+    pub const REFUSAL_RATE_LIMITED: &str = "rate-limited";
+    /// No route to the cloud, or an error of its server.
+    pub const REFUSAL_UNREACHABLE: &str = "unreachable";
+    /// The look took longer than [`LOOK_TIMEOUT_SECONDS`].
+    pub const REFUSAL_NO_ANSWER: &str = "no-answer";
+    /// Each other cause. The message names it.
+    pub const REFUSAL_FAILED: &str = "folders-failed";
+}
+
 /// What to tell a user whose sync folder the OS will not let Vapor
 /// read. macOS asks for consent before a background process reads
 /// Documents, Desktop, Downloads, iCloud Drive, or a removable or
@@ -1026,6 +1087,7 @@ pub mod auth {
 pub const FOLDER_ACCESS_HINT: &str = "on macOS, allow Vapor to read the folder in System Settings > \
      Privacy & Security > Files and Folders (or Full Disk Access)";
 
+/// `vapor doctor` check names and outcomes.
 pub mod doctor {
     pub const CHECK_VAPOR_DIR: &str = "vapor-dir";
     /// The profile set as a whole: none yet, or what stops the file

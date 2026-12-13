@@ -1804,6 +1804,7 @@ mod tests {
     }
 
     impl Prompter for Answer {
+        fn show(&mut self, _: &str) {}
         fn ask(&mut self, _question: &str, _default: &str) -> io::Result<String> {
             unreachable!("the command asks for a yes only")
         }

@@ -2,6 +2,7 @@
 //! step of an onboarding needs to know about each.
 
 use serde::Serialize;
+use vapor_providers::gdrive::oauth;
 use vapor_shared::constants::{filtering, provider as kinds};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -54,8 +55,7 @@ fn report(google_client: bool) -> ProvidersReport {
             .iter()
             .copied()
             .map(|id| {
-                let reason =
-                    (id == kinds::GDRIVE && !google_client).then(super::auth::no_google_client);
+                let reason = (id == kinds::GDRIVE && !google_client).then(oauth::no_client);
                 ProviderRow {
                     id,
                     name: kinds::display_name(id),
@@ -72,7 +72,7 @@ fn report(google_client: bool) -> ProvidersReport {
 
 /// `vapor providers`.
 pub fn list() -> ProvidersReport {
-    report(vapor_providers::gdrive::oauth::client_credentials().is_some())
+    report(oauth::client_credentials().is_some())
 }
 
 #[cfg(test)]

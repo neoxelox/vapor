@@ -43,12 +43,14 @@ recompile + CI job once those waves land, not a rewrite.
 ## 3) Command surface
 
 ```
-vapor init [--name --provider --local --cloud --mode --token - --auto-launch on|off] [--json]
+vapor init [--name --provider --local --cloud --mode --token - --auto-launch on|off] [--stdin] [--json]
                                         # the first run: profile, sign-in, background service
 vapor status [--json]                   # what the daemon does and why
 vapor pause|resume [--json]
 vapor reconcile [--json]                # scan now: any throttle state but suspended, plus the boost
-vapor profiles list|add|enable|disable|rename|set|remove   # the folders Vapor syncs; `init` runs the first add
+vapor profiles list|add|check|enable|disable|rename|set|remove   # the folders Vapor syncs; `init` runs the first add
+vapor folders list [--provider <provider>] [--profile <id>] [--path <path>] [--stdin] [--json]
+                                        # one level of folders, in the cloud or on this device; changes nothing
 vapor decisions list|show|resolve       # conflicts and parked questions (resolve --choose <option>)
 vapor ignored [--profile <id>] [--json] # what the ignore rules keep out of sync, with the rule
 vapor trash list|restore|empty          # what Vapor removed, on this device and in a cloud folder on a disk (empty asks, or --yes)
@@ -58,6 +60,7 @@ vapor auth login [--profile <id>] [--provider <provider>] [--json]
                                         # signs a profile in, also one that does not exist yet (--token - reads stdin)
 vapor auth logout [--profile <id>]
 vapor auth status [--profile <id>] [--json]  # signed-in / signed-out / not-needed, and what waits for its profile; never the token
+vapor auth account [--profile <id>] [--json] # the account of the sign-in, as the cloud says it
 vapor service bootstrap                 # install+start only when autolaunch is enabled
 vapor service install                   # native ServiceInstaller, with the supervisor (--linger on|off on Linux)
 vapor service uninstall                 # stops the daemon and removes the service
@@ -100,8 +103,17 @@ profile without it.
   one-way question: `--json` gives it, for `decisions resolve`. `init`
   never records the acknowledgement itself; the daemon does, when it
   applies the answer. Exit code 0 when initialized, 1 when a step failed
-  or waits for a person. Open work: a menu of the cloud's folders in
-  place of the typed folder (`docs/tasks/cli.md`).
+  or waits for a person. On a terminal both folder steps show the
+  folders of one place to choose from, or a new folder, which stays a
+  path until the daemon makes it at the start.
+
+- `folders list`, `profiles check`, `auth account`: what an onboarding
+  asks before the profile exists, with no terminal. They change
+  nothing. A look into an account runs in `vapord cloud`, one request
+  on stdin and one answer on stdout, because only `vapord` reads a
+  stored sign-in on every build. `init`, `profiles add`, `profiles
+  check`, and `folders list` take `--stdin`, a JSON object of their
+  values, so that a path from an app keeps its letters.
 
 - `run`: runs the daemon in the current process (useful for Docker / WSL /
   servers / devs). Exits non-zero if another daemon is already attached to

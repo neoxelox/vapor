@@ -205,8 +205,9 @@ for tests; the app never assumes it.
       stays that way: the onboarding of the app and `vapor init` are
       the same onboarding, and a change to the steps of one changes
       the other in the same change set (`AGENTS.md` §2). The cloud
-      folder step gets a menu of the account's folders, from the same
-      listing as the CLI's (`cli.md` L1-8). More settings and options join the sequence
+      folder step lists the account's folders (`vapor folders list`),
+      and both folder steps check the choice (`vapor profiles
+      check`). More settings and options join the sequence
       as the owner defines them at the pass. Follows Apple HIG for
       onboarding: a single window, native controls, one decision per
       step, a Back path, no custom chrome.

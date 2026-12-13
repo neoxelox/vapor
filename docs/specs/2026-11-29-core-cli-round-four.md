@@ -318,10 +318,17 @@ the folders. Nothing exists on the device before Start." (owner,
 first already. But it wrote the profile before its last question, and
 a running daemon then made the folders. Its question about a one-way
 mode came before the start, and no command signed in with no profile.
+The owner decided the folder steps too: "even if we have a default, i
+want to show to the user a browser of directories so the user can
+select (or create a new folder) for the cloud folder, btw for the
+local folder we also must show a browser of directories" (owner,
+2026-12-11; D22 in the spec of the Mac app). `vapor init` took a typed
+path for each folder, and no command listed the folders of an account.
 
 | # | Decision |
 |---|---|
 | D61 | A sign-in with no profile is stored under the id that the first profile gets. `vapor auth login --provider` makes it, `vapor auth status` lists it as `pending`, and the first profile takes it. `vapor init` asks for the provider, the sign-in, the two folders, the mode, and the start at login, shows a summary, and asks `Start now`. Before that yes it writes the sign-in and nothing else. The question of a one-way mode comes right after the start, also in a terminal: "Enable <mode>", and after a no the profile syncs nothing and `init` offers `two-way`. `init` finds the question of the daemon or opens it, in one write, so there is one question. `init` never writes the acknowledgement: a yes on the terminal is the answer of `vapor decisions resolve --mark`, and with `--json` the question is in the report (coordinator, 2026-12-11). |
+| D62 | Both folder steps show the folders of one place, in the app and in `vapor init`. A new folder is a path until the start: the daemon makes it at its first contact, as it makes `/Vapor`, so a user who stops leaves no folder. `vapor folders list` gives one level: folders only, sorted by name, at most 5 000. Two folders of one name are one row, and its path stands for the folder that the cloud made first. A name that no path can name, such as a `/` in a Google Drive name, cannot be chosen. A look into an account runs in `vapord cloud`, because only `vapord` reads a stored sign-in on every build, and it writes its lines in the log and no other file, the secret store included. `vapor profiles check` says what is at each folder and what would stop the profile, with the rules of `profiles add`, and `vapor auth account` names the account. A path from an app comes on `--stdin`, which keeps its letters. A path on the command line takes the letters of the folder that the cloud has, and it is refused when the cloud has the text in two Unicode forms (coordinator, 2026-12-11). |
 
 A user who saves a file looks at the activity for its name, and no
 entry named it. The timeline had an event for a removal in the cloud
@@ -861,6 +868,22 @@ and not yet a run of many files as one group. Built 2026-12-11.
 - A folder that the user removed here has no row of its own. Each of
   its files has one (coordinator, 2026-12-11).
 
+D61 and D62 are built as the coordinator approved them on 2026-12-11.
+Built 2026-12-13.
+
+- A look into an account is one request of a person, a few calls that
+  end, so no throttle state holds it. It runs in a process of its
+  own, never on the tick thread of a daemon. A look ends after 60
+  seconds, a page has 1 000 folders, and a level 5 000. These are
+  design values of the build.
+- The folder on this device has the same list in a terminal: hidden
+  folders and links are left out, and a typed path reaches them. The
+  app uses the folder panel of macOS, and `profiles check` for the
+  rest.
+- A `vapor` with no `vapord` next to it looks in its own process. A
+  `vapord` that is only on the `PATH` is never asked, because it can be
+  of another build.
+
 ## Verification
 
 Each change proves its part: Tier 1, a Tier E2E scenario that fails on
@@ -869,5 +892,4 @@ Drive test account where the provider changes.
 
 ## Open points
 
-1. The menu of cloud folders in `vapor init` and in the app
-   onboarding (`cli.md` L1-8).
+None.

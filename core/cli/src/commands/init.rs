@@ -21,12 +21,16 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use serde::Serialize;
+use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest, Spelling};
 use vapor_daemon::profile_removal::SignInWatch;
 use vapor_platform::SecretStore;
-use vapor_shared::config::VaporConfigLoadResult;
+use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants::{self, init as names};
 
 use super::auth::{self, Account, AuthError};
+use super::browse::{self, Chosen};
+use super::check::{self, CheckRequest, FolderCheck};
+use super::cloud::Ask;
 use super::decisions::DecisionJson;
 use super::mirror::Mirror;
 use super::profiles::{
@@ -42,6 +46,8 @@ pub struct InitRequest {
     pub provider: Option<String>,
     pub local: Option<String>,
     pub cloud: Option<String>,
+    /// How the letters of `cloud` came here.
+    pub spelling: Spelling,
     pub mode: Option<String>,
     /// Whether Vapor starts at login. Left out, a terminal asks and a
     /// run with no terminal takes yes.
@@ -59,16 +65,6 @@ impl InitRequest {
             || self.cloud.is_some()
             || self.mode.is_some()
     }
-}
-
-/// Whether the cloud folder is in the account already.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CloudFolder {
-    Exists,
-    /// Not there: the daemon creates it at the first sync.
-    New,
-    /// Nobody looked, and why.
-    Unchecked(String),
 }
 
 /// What is true of the background service.
@@ -90,18 +86,8 @@ pub trait InitHost {
     fn can_sign_in(&self, provider: &str) -> bool;
     /// Signs in to `provider` and gives the sign-in to store.
     fn sign_in(&mut self, provider: &str) -> Result<auth::NewSignIn, Refusal>;
-    /// Looks for the cloud folder in the account of `profile_id`.
-    /// `sign_in` is the token this run has just stored, when it made
-    /// the sign-in itself: the look then needs no read of the secret
-    /// store, which on a build with no team signature gives a token
-    /// only to the daemon binary that wrote it.
-    fn cloud_folder(
-        &mut self,
-        provider: &str,
-        profile_id: &str,
-        cloud_root: &str,
-        sign_in: Option<&str>,
-    ) -> CloudFolder;
+    /// Looks into the cloud once.
+    fn look(&mut self, request: &CloudRequest) -> CloudAnswer;
     fn service(&mut self) -> ServiceState;
     /// Registers the background service and starts the daemon. `Ok`
     /// may carry a line for the user.
@@ -138,6 +124,21 @@ impl Display for InitError {
 }
 
 impl std::error::Error for InitError {}
+
+impl From<InitError> for Refusal {
+    fn from(error: InitError) -> Self {
+        let code = match error {
+            InitError::Profiles(error) => return error.into(),
+            InitError::Auth(error) => return error.into(),
+            InitError::Io(_) => constants::profile::REFUSED_FAILED,
+            InitError::Config(_) => constants::config::REFUSAL_UNREADABLE,
+        };
+        Self {
+            code,
+            message: error.to_string(),
+        }
+    }
+}
 
 impl From<ProfilesError> for InitError {
     fn from(error: ProfilesError) -> Self {
@@ -387,65 +388,63 @@ fn first_profile(
         profile_id: id.to_string(),
         provider: profiles::known_provider(&provider)?,
     };
-    let SignIn {
-        step: sign_in,
-        made,
-    } = sign_in_step(
-        config_path,
-        storage,
-        secrets,
-        host,
-        std::slice::from_ref(&account),
-        false,
-    )?;
+    let sign_in = first_sign_in(config_path, storage, secrets, host, &account)?;
     if sign_in.state == names::STATE_FAILED {
         return Ok(FirstProfile::Stopped(vec![sign_in]));
     }
 
-    let mut add = AddRequest {
-        name: request.name.clone(),
+    let config = vapor_shared::config::load_from(config_path).config;
+    let mut profile = CheckRequest {
+        id: Some(id.to_string()),
         provider: Some(account.provider.clone()),
         local: request.local.clone(),
         cloud: request.cloud.clone(),
         mode: request.mode.clone(),
+        spelling: request.spelling,
+    };
+    let mut look = |request: &CloudRequest| {
+        if sign_in.state == names::STATE_WAITS {
+            return CloudAnswer::Refused(CloudRefusal::new(
+                constants::folders::REFUSAL_SIGN_IN_REQUIRED,
+                "not signed in yet",
+            ));
+        }
+        host.look(request)
+    };
+    let mut chosen = None;
+    if let Some(prompter) = prompter.as_deref_mut() {
+        if profile.local.is_none() {
+            let local = browse::local_folder(prompter, &config, &profile, &mut look)?;
+            profile.local = Some(local.path);
+        }
+        if profile.cloud.is_none() {
+            let cloud = browse::cloud_folder(prompter, &config, &profile, &mut look)?;
+            profile.cloud = Some(cloud.path.clone());
+            chosen = Some(cloud);
+        }
+    }
+    let mut add = AddRequest {
+        name: request.name.clone(),
+        provider: Some(account.provider.clone()),
+        local: profile.local.clone(),
+        cloud: profile.cloud.clone(),
+        mode: request.mode.clone(),
         ..AddRequest::default()
     };
-    if let Some(prompter) = prompter.as_deref_mut() {
-        if add.local.is_none() {
-            add.local = Some(profiles::ask_local(prompter)?);
-        }
-        if add.cloud.is_none() {
-            add.cloud = Some(profiles::ask_cloud(prompter, &account.provider)?);
-        }
-    }
     // Planned before the mode is asked for: a folder that cannot be a
-    // sync root is refused here, and the cloud folder is looked up as
-    // the daemon will resolve it.
-    let preview = profiles::preview(config_path, storage, &add)?;
-    let found = if sign_in.state == names::STATE_WAITS {
-        CloudFolder::Unchecked("not signed in yet".to_string())
-    } else {
-        let token = made
-            .iter()
-            .find(|(profile_id, _)| *profile_id == preview.id)
-            .map(|(_, token)| token.as_str());
-        host.cloud_folder(&preview.provider, &preview.id, &preview.cloud_root, token)
-    };
-    let folder = match &found {
-        CloudFolder::Exists => format!(
-            "{} exists in the cloud: Vapor syncs with what is in it",
-            preview.cloud_root
-        ),
-        CloudFolder::New => format!("{} is new: Vapor creates it", preview.cloud_root),
-        CloudFolder::Unchecked(reason) => {
-            format!("{} was not looked up: {reason}", preview.cloud_root)
+    // sync root is refused here.
+    profiles::preview(config_path, storage, &add)?;
+    let given = chosen.is_none();
+    let cloud = checked_folders(&config, &profile, chosen, &mut look)?;
+    if given {
+        add.cloud = Some(cloud.path);
+        // On a terminal the answer comes before the next question. With
+        // no terminal the report carries it.
+        if prompter.is_some() {
+            host.note(&cloud.remark);
         }
-    };
-    // On a terminal the answer comes right after the folder was typed.
-    // With no terminal the report carries it.
-    if prompter.is_some() {
-        host.note(&folder);
     }
+    let folder = cloud.remark;
 
     if let Some(prompter) = prompter.as_deref_mut()
         && add.mode.is_none()
@@ -480,6 +479,102 @@ fn first_profile(
         folder,
         service,
     }))
+}
+
+/// The two folders with the rules of `profiles check`: each problem
+/// that it finds stops the run, but a folder that this process may not
+/// read, since the system can judge the daemon in another way. A cloud
+/// folder that the browser gave, `chosen`, is not asked for again.
+/// Gives the cloud folder, as it is stored, and what is true of it.
+fn checked_folders(
+    config: &VaporConfig,
+    profile: &CheckRequest,
+    chosen: Option<Chosen>,
+    look: &mut Ask<'_>,
+) -> Result<Chosen, InitError> {
+    let given = profile.cloud.clone().unwrap_or_default();
+    let request = CheckRequest {
+        cloud: profile.cloud.clone().filter(|_| chosen.is_none()),
+        ..profile.clone()
+    };
+    let report = check::check(config, &request, look)?;
+    let mut not_read = None;
+    for problem in report.problems {
+        if problem.code != constants::folders::REFUSAL_REFUSED {
+            return Err(ProfilesError::Folder(problem).into());
+        }
+        if problem.folder == constants::folders::CLOUD {
+            not_read = Some(format!("{given} was not looked up: {}", problem.message));
+        }
+    }
+    if let Some(chosen) = chosen {
+        return Ok(chosen);
+    }
+    let remark = not_read.unwrap_or_else(|| {
+        report
+            .cloud
+            .as_ref()
+            .map(FolderCheck::remark)
+            .unwrap_or_default()
+    });
+    Ok(Chosen {
+        path: report
+            .cloud
+            .map_or(given.clone(), |folder| folder.to_write(&given)),
+        remark,
+    })
+}
+
+/// The sign-in step of the first profile. A sign-in from an earlier run
+/// can be one that the cloud takes no more. The steps after this one
+/// look into the account, so it is made again here, before they ask for
+/// anything.
+fn first_sign_in(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    secrets: &Secrets<'_>,
+    host: &mut dyn InitHost,
+    account: &Account,
+) -> Result<InitStep, InitError> {
+    let held = auth::signed_in(secrets.store, account).unwrap_or(false);
+    let accounts = std::slice::from_ref(account);
+    let step = sign_in_step(config_path, storage, secrets, host, accounts, false)?;
+    if !held || step.state != names::STATE_DONE {
+        return Ok(step);
+    }
+    let answer = host.look(&CloudRequest {
+        provider: account.provider.clone(),
+        profile_id: account.profile_id.clone(),
+        look: CloudLook::Account,
+    });
+    let CloudAnswer::Refused(refusal) = answer else {
+        return Ok(step);
+    };
+    if refusal.code != constants::folders::REFUSAL_SIGN_IN_REQUIRED {
+        // Nobody could look, and the next look says why.
+        return Ok(step);
+    }
+    let provider = constants::provider::display_name(&account.provider);
+    if !host.can_sign_in(&account.provider) {
+        return Ok(sign_in(
+            names::STATE_WAITS,
+            Some(format!(
+                "{provider} takes the sign-in no more: {}",
+                how_to_sign_in(std::slice::from_ref(&account.profile_id))
+            )),
+        ));
+    }
+    host.note(&format!(
+        "{provider} takes the sign-in no more, so Vapor signs in again."
+    ));
+    let made = make_sign_in(config_path, storage, secrets, host, account, false);
+    Ok(match made {
+        Ok(()) => sign_in(names::STATE_DONE, None),
+        Err(refusal) => sign_in(
+            names::STATE_FAILED,
+            Some(format!("{}: {}", account.provider, refusal.message)),
+        ),
+    })
 }
 
 /// The provider that an earlier run signed in to, when that run wrote
@@ -670,23 +765,42 @@ fn sign_in_existing(
         .iter()
         .map(Account::of)
         .collect();
-    Ok(sign_in_step(config_path, storage, secrets, host, &accounts, true)?.step)
+    sign_in_step(config_path, storage, secrets, host, &accounts, true)
 }
 
-/// The sign-in step, and the tokens it stored: `(profile id, token)`
-/// for each sign-in this run made.
-struct SignIn {
-    step: InitStep,
-    made: Vec<(String, String)>,
+fn sign_in(state: &'static str, detail: Option<String>) -> InitStep {
+    InitStep::new(names::STEP_SIGN_IN, state, detail)
 }
 
-impl SignIn {
-    fn of(state: &'static str, detail: Option<String>) -> Self {
-        Self {
-            step: InitStep::new(names::STEP_SIGN_IN, state, detail),
-            made: Vec::new(),
-        }
-    }
+/// What to do when this run cannot sign in by itself.
+fn how_to_sign_in(profiles: &[String]) -> String {
+    format!(
+        "sign in on a terminal with `vapor init`, or pipe a token: \
+         `<command that prints the token> | vapor init --token -` (profile {})",
+        profiles.join(", ")
+    )
+}
+
+/// Signs in for `account`. `is_a_profile` is whether `vapor.json` named
+/// it.
+fn make_sign_in(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    secrets: &Secrets<'_>,
+    host: &mut dyn InitHost,
+    account: &Account,
+    is_a_profile: bool,
+) -> Result<(), Refusal> {
+    let watch = SignInWatch::begin(
+        &storage.state,
+        config_path,
+        &account.profile_id,
+        is_a_profile,
+    )
+    .map_err(AuthError::from)?;
+    auth::login_with(secrets.store, account, &watch, || {
+        host.sign_in(&account.provider)
+    })
 }
 
 /// Signs in each account whose provider needs it and that holds no
@@ -698,7 +812,7 @@ fn sign_in_step(
     host: &mut dyn InitHost,
     accounts: &[Account],
     are_profiles: bool,
-) -> Result<SignIn, InitError> {
+) -> Result<InitStep, InitError> {
     let store = secrets.store;
     let accounts: Vec<&Account> = accounts
         .iter()
@@ -707,10 +821,9 @@ fn sign_in_step(
         })
         .collect();
     if accounts.is_empty() {
-        return Ok(SignIn::of(names::STATE_NOT_NEEDED, None));
+        return Ok(sign_in(names::STATE_NOT_NEEDED, None));
     }
     let mut waiting = Vec::new();
-    let mut made = Vec::new();
     for account in accounts {
         let provider = &account.provider;
         if auth::signed_in(store, account)? {
@@ -720,7 +833,7 @@ fn sign_in_step(
             // Nothing here keeps a sign-in, so none is made: a browser
             // round whose token is gone when this command ends would
             // read as done and leave the daemon signed out.
-            return Ok(SignIn::of(
+            return Ok(sign_in(
                 names::STATE_FAILED,
                 Some(format!(
                     "{provider}: this host keeps no sign-in ({problem})"
@@ -731,37 +844,21 @@ fn sign_in_step(
             waiting.push(account.profile_id.clone());
             continue;
         }
-        let signed_in = SignInWatch::begin(
-            &storage.state,
-            config_path,
-            &account.profile_id,
-            are_profiles,
-        )
-        .map_err(|removed| AuthError::from(removed).into())
-        .and_then(|watch| auth::login_with(store, account, &watch, || host.sign_in(provider)));
-        match signed_in {
-            Ok(token) => made.push((account.profile_id.clone(), token)),
+        match make_sign_in(config_path, storage, secrets, host, account, are_profiles) {
+            Ok(()) => {}
             Err(refusal) => {
-                return Ok(SignIn::of(
+                return Ok(sign_in(
                     names::STATE_FAILED,
                     Some(format!("{provider}: {}", refusal.message)),
                 ));
             }
         }
     }
-    let ended = if waiting.is_empty() {
-        SignIn::of(names::STATE_DONE, None)
+    Ok(if waiting.is_empty() {
+        sign_in(names::STATE_DONE, None)
     } else {
-        SignIn::of(
-            names::STATE_WAITS,
-            Some(format!(
-                "sign in on a terminal with `vapor init`, or pipe a token: \
-                 `<command that prints the token> | vapor init --token -` (profile {})",
-                waiting.join(", ")
-            )),
-        )
-    };
-    Ok(SignIn { made, ..ended })
+        sign_in(names::STATE_WAITS, Some(how_to_sign_in(&waiting)))
+    })
 }
 
 /// What the run does about the background service. It is decided with
@@ -842,6 +939,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
     use vapor_platform::InMemorySecretStore;
+    use vapor_providers::folders::FolderState;
 
     /// A host that answers from a script and records what it was asked.
     struct Scripted {
@@ -849,7 +947,10 @@ mod tests {
         sign_in: Option<Result<String, String>>,
         /// The sign-in of a browser, in place of `sign_in`.
         browser: Option<auth::NewSignIn>,
-        folder: CloudFolder,
+        /// What a look at a folder finds.
+        folder: Result<FolderState, CloudRefusal>,
+        /// The cloud takes no sign-in but one that this run makes.
+        stale: bool,
         service: ServiceState,
         install: Result<Option<String>, String>,
         calls: Vec<String>,
@@ -861,7 +962,8 @@ mod tests {
             Self {
                 sign_in: None,
                 browser: None,
-                folder: CloudFolder::New,
+                folder: Ok(FolderState::New),
+                stale: false,
                 service: ServiceState::NotInstalled,
                 install: Ok(None),
                 calls: Vec::new(),
@@ -877,6 +979,7 @@ mod tests {
 
         fn sign_in(&mut self, provider: &str) -> Result<auth::NewSignIn, Refusal> {
             self.calls.push(format!("sign-in {provider}"));
+            self.stale = false;
             if let Some(browser) = self.browser.take() {
                 return Ok(browser);
             }
@@ -889,18 +992,32 @@ mod tests {
                 })
         }
 
-        fn cloud_folder(
-            &mut self,
-            provider: &str,
-            profile_id: &str,
-            _: &str,
-            sign_in: Option<&str>,
-        ) -> CloudFolder {
-            self.calls.push(match sign_in {
-                Some(token) => format!("folder {provider} {profile_id} with {token}"),
-                None => format!("folder {provider} {profile_id}"),
-            });
-            self.folder.clone()
+        fn look(&mut self, request: &CloudRequest) -> CloudAnswer {
+            let (at, answer) = match &request.look {
+                CloudLook::Account => ("account", Ok(CloudAnswer::Account { email: None })),
+                CloudLook::Level { path, .. } => {
+                    let level = serde_json::json!({
+                        "path": path, "parent": null, "folders": [], "truncated": false,
+                    });
+                    let level = serde_json::from_value(level).expect("a level");
+                    ("level", Ok(CloudAnswer::Level(level)))
+                }
+                CloudLook::Folder { path, .. } => {
+                    let path = path.clone();
+                    let folder = self.folder.clone();
+                    (
+                        "folder",
+                        folder.map(|state| CloudAnswer::Folder { path, state }),
+                    )
+                }
+            };
+            self.calls
+                .push(format!("{at} {} {}", request.provider, request.profile_id));
+            if self.stale {
+                let code = constants::folders::REFUSAL_SIGN_IN_REQUIRED;
+                return CloudAnswer::Refused(CloudRefusal::new(code, "expired"));
+            }
+            answer.unwrap_or_else(CloudAnswer::Refused)
         }
 
         fn service(&mut self) -> ServiceState {
@@ -932,6 +1049,7 @@ mod tests {
     struct Answers {
         answers: Vec<&'static str>,
         asked: Vec<String>,
+        shown: Vec<String>,
     }
 
     const LEAVES: &str = "(the user leaves)";
@@ -941,11 +1059,16 @@ mod tests {
             Self {
                 answers: answers.to_vec(),
                 asked: Vec::new(),
+                shown: Vec::new(),
             }
         }
     }
 
     impl Prompter for Answers {
+        fn show(&mut self, text: &str) {
+            self.shown.push(text.to_string());
+        }
+
         fn ask(&mut self, question: &str, default: &str) -> io::Result<String> {
             self.asked.push(question.to_string());
             let answer = if self.answers.is_empty() {
@@ -1175,7 +1298,7 @@ mod tests {
         let install = Install::fresh();
         let mut host = Scripted {
             sign_in: Some(Ok("ya29.test".to_string())),
-            folder: CloudFolder::Exists,
+            folder: Ok(FolderState::Exists),
             ..Scripted::default()
         };
         let local = install.typed_folder("local");
@@ -1198,27 +1321,28 @@ mod tests {
                 "Start now (yes, no)",
             ]
         );
-        // The sign-in comes before the folders, so the cloud folder is
-        // looked up in the account, with the sign-in of this run and no
-        // read of the secret store.
+        // The sign-in comes before the folders, so the folders of the
+        // account are there to choose from.
         assert_eq!(
             host.calls,
             [
                 "sign-in gdrive",
-                "folder gdrive default with ya29.test",
+                "level gdrive default",
+                "folder gdrive default",
                 "service",
                 "install None",
             ]
         );
         assert_eq!(
+            answers.shown.last().map(String::as_str),
+            Some("/Vapor exists: Vapor syncs with what is in it")
+        );
+        assert_eq!(
             host.notes,
-            [
-                "/Vapor exists in the cloud: Vapor syncs with what is in it".to_string(),
-                format!(
-                    "Vapor is ready to start:\n  on this device: {local}\n  in the cloud: /Vapor \
-                     (Google Drive)\n  sync mode: two-way\n  start at login: yes"
-                ),
-            ]
+            [format!(
+                "Vapor is ready to start:\n  on this device: {local}\n  in the cloud: /Vapor \
+                 (Google Drive)\n  sync mode: two-way\n  start at login: yes"
+            )]
         );
         assert!(install.holds_a_sign_in());
     }
@@ -1252,6 +1376,8 @@ mod tests {
 
             assert_eq!(install.holds_a_sign_in(), stops_at > 0);
             assert!(!install.config().exists(), "stopped at {stops_at}");
+            let lock = install.config().with_extension("json.lock");
+            assert!(!lock.exists(), "stopped at {stops_at}");
             assert!(!install.storage().state.exists(), "stopped at {stops_at}");
             assert!(
                 !host
@@ -1331,15 +1457,12 @@ mod tests {
         };
 
         let (ended, page) = sign_in(&InMemorySecretStore::new());
-        assert_eq!(
-            ended.made,
-            [("default".to_string(), "ya29.test".to_string())]
-        );
+        assert_eq!(ended.state, names::STATE_DONE);
         assert!(page.contains("Vapor is authorized"), "{page}");
 
         let (ended, page) = sign_in(&Refusing(InMemorySecretStore::new()));
-        assert_eq!(ended.step.state, names::STATE_FAILED);
-        let refused = ended.step.detail.expect("the reason");
+        assert_eq!(ended.state, names::STATE_FAILED);
+        let refused = ended.detail.expect("the reason");
         assert!(refused.contains("remove the item first"), "{refused}");
         assert!(page.contains("did not complete"), "{page}");
     }
@@ -1371,14 +1494,15 @@ mod tests {
             (step.expect("the step"), host.calls)
         };
         let (ended, calls) = sign_in(true);
-        assert_eq!(ended.step.state, names::STATE_FAILED);
-        let why = ended.step.detail.expect("a reason");
+        assert_eq!(ended.state, names::STATE_FAILED);
+        let why = ended.detail.expect("a reason");
         assert!(why.contains("was removed meanwhile"), "{why}");
-        assert!(ended.made.is_empty() && calls.is_empty(), "{calls:?}");
+        assert!(calls.is_empty(), "{calls:?}");
         assert!(install.store.list().expect("names").is_empty());
 
         // A profile that `init` makes is not in the file yet.
-        assert_eq!(sign_in(false).0.made.len(), 1);
+        assert_eq!(sign_in(false).0.state, names::STATE_DONE);
+        assert_eq!(install.store.list().expect("names").len(), 1);
     }
 
     #[test]
@@ -1466,8 +1590,120 @@ mod tests {
         assert!(report.initialized, "{report:?}");
         assert_eq!(
             host.calls,
-            ["folder gdrive default", "service", "install None"]
+            [
+                "account gdrive default",
+                "folder gdrive default",
+                "service",
+                "install None"
+            ]
         );
+    }
+
+    /// The cloud can end a sign-in between two runs. A run that can sign
+    /// in does it again, before it asks for a folder. One that cannot
+    /// leaves the sign-in as a step that waits.
+    #[test]
+    fn a_sign_in_that_the_cloud_takes_no_more_is_made_again_or_waits() {
+        let request = |install: &Install| InitRequest {
+            provider: Some("gdrive".to_string()),
+            local: Some(install.folder("local")),
+            cloud: Some("/Vapor".to_string()),
+            ..InitRequest::default()
+        };
+        let run = |sign_in: Option<Result<String, String>>| {
+            let install = Install::fresh();
+            install.sign_in_before();
+            let mut host = Scripted {
+                stale: true,
+                sign_in,
+                ..Scripted::default()
+            };
+            let report = install
+                .run(&request(&install), None, &mut host)
+                .expect("init");
+            (install, host, report)
+        };
+
+        let (_, host, report) = run(Some(Ok("ya29.again".to_string())));
+        assert!(report.initialized, "{report:?}");
+        assert_eq!(
+            host.calls[..3],
+            [
+                "account gdrive default",
+                "sign-in gdrive",
+                "folder gdrive default"
+            ]
+        );
+        assert!(host.notes[0].contains("takes the sign-in no more"));
+
+        let (_, host, report) = run(None);
+        assert_eq!(states(&report)[1], ("sign-in", "waits"), "{report:?}");
+        assert!(
+            !host.calls.contains(&"folder gdrive default".to_string()),
+            "a look that cannot succeed: {:?}",
+            host.calls
+        );
+
+        let (install, _, report) = run(Some(Err("the browser gave no answer".to_string())));
+        assert_eq!(states(&report), [("sign-in", "failed")]);
+        assert!(!install.config().exists());
+        assert!(install.holds_a_sign_in(), "nothing is taken away");
+    }
+
+    /// What a look at a given cloud folder finds decides whether the run
+    /// goes on. Only a folder that no daemon could use stops it.
+    #[test]
+    fn a_cloud_folder_that_cannot_be_one_is_refused_before_anything_is_written() {
+        use constants::folders as codes;
+        let refusal = |code| Err(CloudRefusal::new(code, "the reason"));
+        for (folder, ends) in [
+            (Ok(FolderState::NotAFolder), Some(codes::PROBLEM_UNUSABLE)),
+            (
+                refusal(codes::REFUSAL_TWO_NAMES),
+                Some(codes::REFUSAL_TWO_NAMES),
+            ),
+            (refusal(codes::REFUSAL_UNREACHABLE), None),
+            (refusal(codes::REFUSAL_REFUSED), None),
+        ] {
+            let install = Install::fresh();
+            let mut host = Scripted {
+                folder: folder.clone(),
+                ..Scripted::default()
+            };
+            let ended = install.run(&install.flags(), None, &mut host);
+            match ends {
+                Some(code) => {
+                    let refused = Refusal::from(ended.expect_err("no such folder"));
+                    assert_eq!(refused.code, code);
+                    assert!(!install.config().exists());
+                }
+                None => {
+                    let report = ended.expect("init");
+                    let detail = report.steps[0].detail.as_deref().unwrap_or_default();
+                    assert!(
+                        detail.ends_with("was not looked up: the reason"),
+                        "{folder:?}: {detail}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A local folder that a file stands in the way of stops the run as
+    /// a cloud folder does.
+    #[test]
+    fn a_local_folder_that_cannot_be_one_is_refused_before_anything_is_written() {
+        let install = Install::fresh();
+        let file = install.folder("notes.txt");
+        std::fs::write(&file, "notes").expect("a file");
+        let request = InitRequest {
+            local: Some(format!("{file}/in")),
+            ..install.flags()
+        };
+        let ended = install.run(&request, None, &mut Scripted::default());
+        let refused = Refusal::from(ended.expect_err("a file on the way"));
+        assert_eq!(refused.code, constants::folders::PROBLEM_UNUSABLE);
+        assert!(!install.config().exists());
     }
 
     /// A run with no terminal and no provider takes the one that the

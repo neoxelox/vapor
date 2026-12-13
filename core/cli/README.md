@@ -10,9 +10,9 @@ Tasks: `docs/tasks/cli.md`.
 ## Commands
 
 `init`, `status`, `pause`, `resume`, `reconcile`,
-`profiles list|add|enable|disable|rename|set|remove`, `decisions list|show|resolve`, `ignored`,
+`profiles list|add|check|enable|disable|rename|set|remove`, `folders list`, `decisions list|show|resolve`, `ignored`,
 `trash list|restore|empty`, `config get|set`,
-`providers`, `auth login|logout|status`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
+`providers`, `auth login|logout|status|account`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
 `timeline`, `diagnostics`, `logs`, `doctor`, `report`, `uninstall`, `run`, `version`.
 `run` becomes the `vapord` next to the CLI (its sibling in a build
 directory, `Contents/MacOS/vapord` in the app), so one binary is the
@@ -62,6 +62,69 @@ is `{"code", "message"}` with `--json`:
 | `removal-open` | `auth login`: a profile with this id was removed, and the removal is not over. |
 | `sign-in-failed` | Any other cause; the `message` has it. The removal of the profile while the sign-in ran is one. |
 | `configuration-unreadable` | `vapor.json` cannot be read; the `message` has the reason. |
+
+`folders list --json` gives one level of folders, to choose the cloud
+folder of a profile before the profile exists: `provider`, `path`,
+`parent` (`null` at the top), `folders`, and `truncated`. Each row of
+`folders` has `name`, `path`, and `sameName`. `path` is `null` when no
+`cloudRoot` can name the folder, such as a Google Drive name with a
+`/` in it. `sameName` counts the folders of the level with that name;
+the path stands for the one that the cloud made first. Files are left
+out, and on a disk hidden folders and links too. A list holds 5 000
+folders at most, and `truncated` says that there are more: a typed
+path reaches them. With no `--path` it lists the top: My Drive, or the
+home directory for `filesystem`. It uses the sign-in of `--profile`,
+or the one that waits for the first profile. `vapord cloud` reads the
+sign-in and asks the cloud, so no token leaves `vapord`. A look writes
+its lines in the log and no other file, and it ends after 60 seconds.
+`profiles check --json` checks the folders of a profile with the rules
+of `profiles add`, and changes nothing. Each folder is optional, so an
+onboarding checks one step at a time. It gives `local` and `cloud`,
+each with `path`, `state`, and when they apply `unchecked` (the refusal
+of the look) and `sharedWith` (the profiles that sync the same local
+folder). `state` is `exists`, `new`, `not-a-folder`, `refused`, or
+`unchecked`. `problems` has a row for each reason that would stop the
+profile: `code`, `folder` (`local` or `cloud`), and `message`. The
+exit code is 0 also with a problem.
+`auth account --json` gives `profileId`, `provider`, and `email`: the
+account of the sign-in, as the cloud says it. `email` is `null` for a
+provider with no account. No file and no log keeps it. With no
+profile of the id, it is the sign-in that waits for one. With no such
+sign-in it refuses with `sign-in-required`, or with `invalid-request`
+when other profiles exist and none has the id.
+`init`, `profiles add`, `profiles check`, and `folders list` take
+`--stdin`: their values as one JSON object, with the names of the
+options as keys (`{"local": "...", "cloud": "..."}`). The letters of a
+path stay as they are. An app on macOS needs it, because the system
+decomposes the accents of each argument. A cloud path on the command
+line takes the letters of the folder that the cloud has, and it is
+refused when the cloud has the text in two Unicode forms.
+A refusal of the three looks is `{"code", "message"}` with `--json`,
+with the codes of `auth` above and these:
+
+| `code` | Meaning |
+|---|---|
+| `sign-in-required` | No sign-in for the profile, or the cloud refuses it now. `auth login` makes one. |
+| `folder-gone` | The folder to list is not there. |
+| `not-a-folder` | A file has the name of the folder to list. |
+| `folder-refused` | The system does not let Vapor into the folder. |
+| `folder-ambiguous` | Two folders have the typed name, each in another Unicode form. Choose from the list. |
+| `rate-limited` | The cloud wants fewer requests. `retryAfterSeconds` says when to ask again, when the cloud gives it. |
+| `unreachable` | No route to the cloud, or an error of its server. |
+| `no-answer` | The look took more than 60 seconds. |
+| `folders-failed` | Any other cause; the `message` has it. |
+
+The `code` of a problem of `profiles check` is `folder-unusable` (the
+path cannot be a synced folder: a file is in its place or on the way
+to it, or it is the top of a cloud account), `folder-overlap` (it is
+inside or around the other folder of the profile, a folder of another
+profile, or the files of Vapor; for the other folder of the profile,
+each of the two folders has the problem), `folder-shared` (another
+profile has the folder, and the two cannot share it),
+`folder-refused`, or `folder-ambiguous`. `profiles add` and `init`
+run the same check and refuse a folder with the code of its problem,
+but for `folder-refused`: the system can let the daemon read a folder
+that the command may not read.
 
 `init --json` gives `initialized`, the `steps` (`step`, `state`, and a
 `detail`), the `profiles`, and the `daemon` when one answers. With a
@@ -119,8 +182,8 @@ too:
 
 A command fails when it can give nothing, and it names the problems
 when it can give a part. With a `vapor.json` that cannot be read or
-that is empty, `decisions`, `ignored`, `auth`, and `init` fail with
-`configuration-unreadable`, and `trash list` and `profiles list` give
+that is empty, `decisions`, `ignored`, `auth`, `init`, `folders list`,
+and `profiles check` fail with `configuration-unreadable`, and `trash list` and `profiles list` give
 the reason in `problems`.
 
 `timeline` merges two lists by time: the events, and the files that
@@ -155,9 +218,11 @@ A refusal is `{"code", "message"}` with `--json`:
 |---|---|
 | `removal-unconfirmed` | `profiles remove`: no `--yes`, and no terminal to ask on. |
 | `profile-unknown` | `profiles remove`: no profile has this id, and Vapor keeps nothing about one. |
-| `configuration-unreadable` | `profiles remove`, `profiles add`: `vapor.json` cannot be read, so nobody knows which profiles it names. An empty file stops `remove` too; `add` repairs it. |
+| `configuration-unreadable` | `profiles remove`, `profiles add`: `vapor.json` cannot be read, so nobody knows which profiles it names. `add` refuses it before it asks for a folder or looks at one. An empty file stops `remove` too; `add` repairs it. |
 | `removal-not-written` | `profiles remove`: the removal could not be written, or `vapor.json` changed while the question was open. The profile stays. |
 | `removal-open` | `profiles add`, `init`, and `auth login` (above): a profile with this id was removed, and the removal is not over. |
+| `invalid-request` | `profiles add`, `profiles check`: the provider, the mode, or the id does not fit. |
+| `profile-failed` | `profiles add`, `init`: any other cause; the `message` has it. |
 
 Every command that reports state takes `--json`: keys are camelCase and
 values kebab-case, the same shape the daemon's IPC status uses. The

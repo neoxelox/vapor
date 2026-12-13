@@ -4,8 +4,9 @@
 //! throwaway runtime directory. No daemon is started, so every test
 //! runs on every CI OS; the daemon paths belong to Tier E2E.
 
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
@@ -82,6 +83,7 @@ fn help_names_every_command() {
         "run",
         "status",
         "profiles",
+        "folders",
         "ignored",
         "config",
         "service",
@@ -149,6 +151,9 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["version"], 0),
         (&["config", "get", "provider"], 0),
         (&["profiles", "list"], 0),
+        // A check that finds a problem did its work.
+        (&["profiles", "check", "--local", "Cargo.toml/below"], 0),
+        (&["folders", "list", "--provider", "filesystem"], 0),
         (&["decisions", "list"], 0),
         (&["trash", "list"], 0),
         (&["trash", "empty", "--yes"], 0),
@@ -176,6 +181,8 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["decisions", "resolve", "99", "--choose", "skip"], 1),
         (&["trash", "restore", "99"], 1),
         (&["init"], 1),
+        (&["folders", "list"], 1),
+        (&["auth", "account"], 1),
         // 1: the commands that need the daemon, with none running.
         (&["status"], 1),
         (&["pause"], 1),
@@ -190,6 +197,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["profiles", "set", "default", "two-way"], 2),
         (&["profiles", "set", "default", "--idle-boost-enabled"], 2),
         (&["config", "set", "provider"], 2),
+        (&["init", "--stdin", "--token", "-"], 2),
     ];
     for (args, expected) in cases {
         let output = vapor(home.path(), args);
@@ -461,6 +469,138 @@ fn a_folder_that_overlaps_the_runtime_files_is_refused_in_a_command_and_in_the_f
     );
 }
 
+/// `vapor <args>` with `input` on its standard input.
+fn vapor_given(home: &Path, args: &[&str], input: &serde_json::Value) -> Output {
+    let mut child = command(home, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("vapor binary runs");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin
+        .write_all(input.to_string().as_bytes())
+        .expect("stdin is read");
+    drop(stdin);
+    child.wait_with_output().expect("vapor binary ends")
+}
+
+#[test]
+fn the_folders_of_a_profile_are_listed_and_checked_before_anything_is_written() {
+    let temp = TempDir::new().expect("temp");
+    let home = temp.path().join("vapor-data");
+    let disk = vapor_shared::paths::canonicalize(temp.path())
+        .expect("the test folder")
+        .join("disk");
+    let at = |name: &str| disk.join(name).display().to_string();
+    for folder in ["Caf\u{e9}/menu", "Photos", ".settings"] {
+        std::fs::create_dir_all(disk.join(folder)).expect("folder");
+    }
+    std::fs::write(disk.join("notes.txt"), "notes").expect("file");
+    let top = disk.display().to_string();
+
+    let listed = json(&vapor(
+        &home,
+        &[
+            "folders",
+            "list",
+            "--provider",
+            "filesystem",
+            "--path",
+            &top,
+            "--json",
+        ],
+    ));
+    assert_eq!(
+        listed,
+        serde_json::json!({
+            "provider": "filesystem",
+            "path": top,
+            "parent": disk.parent().expect("a parent").display().to_string(),
+            "folders": [
+                { "name": "Caf\u{e9}", "path": at("Caf\u{e9}"), "sameName": 1 },
+                { "name": "Photos", "path": at("Photos"), "sameName": 1 },
+            ],
+            "truncated": false,
+        })
+    );
+    // An argument can have its accents in another form; a value on
+    // stdin is the name.
+    let typed = json(&vapor(
+        &home,
+        &[
+            "folders",
+            "list",
+            "--provider",
+            "filesystem",
+            "--path",
+            &at("Cafe\u{301}"),
+            "--json",
+        ],
+    ));
+    assert_eq!(typed["path"], at("Caf\u{e9}"));
+    let list = |values: &serde_json::Value| {
+        vapor_given(&home, &["folders", "list", "--stdin", "--json"], values)
+    };
+    let given = json(&list(
+        &serde_json::json!({ "provider": "filesystem", "path": at("Caf\u{e9}") }),
+    ));
+    assert_eq!(given["path"], at("Caf\u{e9}"));
+    assert_eq!(given["folders"][0]["name"], "menu");
+    for (values, code) in [
+        (
+            serde_json::json!({ "provider": "filesystem", "path": at("gone") }),
+            "folder-gone",
+        ),
+        (
+            serde_json::json!({ "provider": "filesystem", "path": at("notes.txt") }),
+            "not-a-folder",
+        ),
+        (serde_json::json!({ "folder": top }), "invalid-request"),
+        (serde_json::json!({}), "invalid-request"),
+    ] {
+        let refused = list(&values);
+        assert_eq!(refused.status.code(), Some(1), "{values}");
+        assert_eq!(stderr(&refused), "", "{values}");
+        assert_eq!(json(&refused)["code"], code, "{values}");
+    }
+
+    let check = |values: &serde_json::Value| {
+        let checked = vapor_given(&home, &["profiles", "check", "--stdin", "--json"], values);
+        assert!(checked.status.success(), "{}", stderr(&checked));
+        json(&checked)
+    };
+    assert_eq!(
+        check(&serde_json::json!({ "local": at("Photos"), "cloud": at("new/inside") })),
+        serde_json::json!({
+            "local": { "path": at("Photos"), "state": "exists" },
+            "cloud": { "path": at("new/inside"), "state": "new" },
+            "problems": [],
+        })
+    );
+    let one_in_the_other = serde_json::json!({ "local": top, "cloud": at("Photos") });
+    let problems = check(&one_in_the_other);
+    assert_eq!(problems["problems"][0]["code"], "folder-overlap");
+    assert!(!home.exists(), "a look writes nothing");
+
+    // What the check says is what the command that writes refuses.
+    let refused = vapor_given(
+        &home,
+        &["profiles", "add", "--stdin", "--json"],
+        &one_in_the_other,
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(stderr(&refused), "");
+    assert_eq!(
+        json(&refused),
+        serde_json::json!({
+            "code": problems["problems"][0]["code"],
+            "message": problems["problems"][0]["message"],
+        })
+    );
+    assert!(!home.join("vapor.json").exists());
+}
+
 #[test]
 fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
     let home = TempDir::new().expect("home");
@@ -472,15 +612,17 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
     // The service manager is reached only from the home of the account,
     // so from this home an off writes the key and says so.
 
-    // Nobody to ask and no folders: a refusal on stderr, nothing on
-    // stdout, nothing written.
+    // Nobody to ask and no folders: a refusal, and nothing written.
     let refused = vapor(home.path(), &["init", "--auto-launch", "off", "--json"]);
     assert_eq!(refused.status.code(), Some(1));
-    assert!(stdout(&refused).is_empty(), "{}", stdout(&refused));
+    assert_eq!(stderr(&refused), "");
+    let refusal = json(&refused);
+    assert_eq!(refusal["code"], "invalid-request");
     assert!(
-        stderr(&refused).contains("--local <path> --cloud <path>"),
-        "{}",
-        stderr(&refused)
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--local <path> --cloud <path>")),
+        "{refusal}"
     );
     assert!(!home.path().join("vapor.json").exists());
 
@@ -635,9 +777,6 @@ fn init_exits_one_when_nobody_can_sign_in_here() {
 #[cfg(unix)]
 #[test]
 fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let home = TempDir::new().expect("home");
     // Next to the test binaries: a temporary directory of the host can
     // be on a volume that runs no program.
@@ -1442,6 +1581,9 @@ fn a_list_says_that_the_configuration_cannot_be_read() {
             &["ignored"],
             &["auth", "status"],
             &["auth", "login"],
+            &["auth", "account"],
+            &["folders", "list"],
+            &["profiles", "check"],
         ] {
             let output = vapor(home.path(), &[args, &["--json"]].concat());
             assert_eq!(output.status.code(), Some(1), "{args:?}");
@@ -1611,7 +1753,6 @@ fn a_closed_stdout_pipe_ends_the_process_quietly() {
     // must die on SIGPIPE like any Unix tool, not panic with a
     // backtrace on stderr.
     use std::io::Read;
-    use std::process::Stdio;
     let home = TempDir::new().expect("home");
     let mut child = Command::new(env!("CARGO_BIN_EXE_vapor"))
         .args(["--help"])

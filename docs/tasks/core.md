@@ -911,3 +911,8 @@ is not counted as open work (`README.md`).
       The sync index has `updated_at_ms` for each file, so a later stage
       could fill the list at the start, with no direction and no
       removals.
+- [ ] P-82 Show the shared drives in the folder list of Google Drive.
+      The list shows My Drive only, so a folder of a shared drive
+      cannot be chosen as the cloud folder of a profile, and the
+      provider syncs My Drive only. Found while the folder list was
+      built, 2026-12-13.
