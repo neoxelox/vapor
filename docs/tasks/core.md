@@ -242,8 +242,10 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       `filesystem` provider pairs no folder that gets another name in
       a cloud folder on a disk there: the device moves the files one by
       one, with no transfer, and a folder with a file that only this
-      device holds stays under the old name. macOS and Linux read the
-      device and the inode.
+      device holds stays under the old name. A local root with no
+      marker is known by its creation time alone there, so two folders
+      that one clock step or a copy tool gives one time read as one
+      root. macOS and Linux read the device and the inode.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and
