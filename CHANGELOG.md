@@ -62,6 +62,7 @@ in its pull request and in the documents under `docs/`.
 - `vapor trash list` names what it could not read, such as a disk that is not connected, and `vapor trash empty` leaves a file that no list can show. `empty --yes --mark` deletes nothing when the items changed since the list. With `--json`, a refused `restore` or `empty --mark` gives a code.
 - `vapor decisions resolve --mark` answers only the question that you read, and Vapor asks again when an answer would lose more than it said. With a `vapor.json` that cannot be read, `decisions`, `ignored`, and `auth status` fail with the reason. Names with accents match in each Unicode form.
 - `vapor timeline` has a line for each file that synced, with its side and what happened. `--files` shows only those, `--events` the rest, and a large sync no longer pushes out a conflict. Breaking: `--json` has the kind `file` in place of `cloud-delete` and `mirror`, and the count `olderFiles`.
+- The Activity list of the Mac app shows a run of synced files as one row, such as "12 files synced to the cloud", that opens to the files, and it says how many older events and files of the profile it no longer has. Breaking: `vapor timeline --json` counts them for each profile in `olderEvents` and `olderFiles` (IPC schema 6).
 
 ### Changed
 

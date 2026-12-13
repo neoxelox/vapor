@@ -7,6 +7,7 @@
 //! when something observable changed; IPC handler threads never reach
 //! into the runtime itself.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -311,7 +312,8 @@ const TIMELINE_FILES_BUDGET_BYTES: usize = constants::ipc::MAX_PAYLOAD_BYTES / 8
 /// larger than a frame cannot be written at all: the session would close
 /// and the client would see an end-of-file. So the oldest entries stay
 /// out where they do not fit, the events and the files each within their
-/// own room.
+/// own room. What stays out, and what the buffer no longer holds, is
+/// counted for each profile.
 fn answer_timeline(
     schema_version: u32,
     snapshot: crate::timeline::TimelineSnapshot,
@@ -323,9 +325,16 @@ fn answer_timeline(
     );
     let mut truncated = events.entries.len() < held_events;
     let mut entries = events.entries;
-    let mut older_files = 0;
+    let mut older_events = snapshot.events_recorded;
+    for entry in &entries {
+        if let Some(count) = older_events.get_mut(&entry.profile_id) {
+            *count -= 1;
+        }
+    }
+    older_events.retain(|_, count| *count > 0);
+    let mut older_files = BTreeMap::new();
 
-    let mut lists: Vec<(Fitting, usize, u64)> = snapshot
+    let mut lists: Vec<(Fitting, usize, u64, String)> = snapshot
         .files
         .into_iter()
         .map(|files| {
@@ -336,7 +345,7 @@ fn answer_timeline(
                 rows.map(|row| file_entry(row, &profile_id)),
                 TIMELINE_FILES_BUDGET_BYTES,
             );
-            (fitting, held, recorded)
+            (fitting, held, recorded, profile_id)
         })
         .collect();
     // The shortest list first: what it leaves of its share goes to the
@@ -345,12 +354,15 @@ fn answer_timeline(
     lists.sort_by_key(|(fitting, ..)| fitting.bytes);
     let mut room = TIMELINE_FILES_BUDGET_BYTES;
     let mut lists_left = lists.len();
-    for (mut fitting, held, recorded) in lists {
+    for (mut fitting, held, recorded, profile_id) in lists {
         fitting.cut_to(room / lists_left);
         lists_left -= 1;
         room -= fitting.bytes;
         truncated |= fitting.entries.len() < held;
-        older_files += recorded - fitting.entries.len() as u64;
+        let older = recorded - fitting.entries.len() as u64;
+        if older > 0 {
+            older_files.insert(profile_id, older);
+        }
         entries.append(&mut fitting.entries);
     }
     entries.sort_unstable_by_key(|entry| entry.sequence);
@@ -358,6 +370,7 @@ fn answer_timeline(
         schema_version,
         entries,
         truncated,
+        older_events,
         older_files,
     }
 }
@@ -609,8 +622,14 @@ mod tests {
             .count()
     }
 
+    fn counts(of: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        of.iter()
+            .map(|(id, count)| (id.to_string(), *count))
+            .collect()
+    }
+
     #[test]
-    fn a_timeline_of_the_default_size_is_given_whole_and_says_what_fell_off() {
+    fn a_timeline_of_the_default_size_is_given_whole_and_counts_what_fell_off_for_each_profile() {
         let timeline = TimelineBuffer::new(constants::config::DEFAULT_TIMELINE_LIMIT as usize);
         for index in 0..1_000 {
             timeline.push(
@@ -620,12 +639,21 @@ mod tests {
                 SystemTime::UNIX_EPOCH,
             );
         }
+        for index in 0..3 {
+            timeline.push(
+                "config",
+                constants::timeline::INSTALL_PROFILE_ID,
+                format!("settings {index}"),
+                SystemTime::UNIX_EPOCH,
+            );
+        }
         push_files(&timeline, "home", 1_004, 50);
         push_files(&timeline, "work", 10, 50);
-        let response = answer_timeline(5, timeline.read());
+        let response = answer_timeline(6, timeline.read());
         assert_eq!(response.entries.len(), 2_010);
         assert!(!response.truncated);
-        assert_eq!(response.older_files, 4);
+        assert_eq!(response.older_events, counts(&[("home", 3)]));
+        assert_eq!(response.older_files, counts(&[("home", 4)]));
         assert!(
             response
                 .entries
@@ -647,7 +675,7 @@ mod tests {
         push_files(&timeline, "quiet", 100, 100);
         push_files(&timeline, "busy", 10_000, 200);
         push_files(&timeline, "other", 10_000, 200);
-        let response = answer_timeline(5, timeline.read());
+        let response = answer_timeline(6, timeline.read());
 
         let frame = serde_json::to_vec(&response).expect("serialize");
         assert!(
@@ -660,7 +688,12 @@ mod tests {
             .entries
             .iter()
             .filter(|entry| entry.kind == "decision");
-        assert!(events.clone().count() > 1_000);
+        let given_events = events.clone().count();
+        assert!(given_events > 1_000);
+        assert_eq!(
+            response.older_events,
+            counts(&[("home", 10_000 - given_events as u64)])
+        );
         assert!(
             events
                 .next_back()
@@ -673,7 +706,13 @@ mod tests {
         );
         assert_eq!(given_files(&response, "quiet"), 100);
         assert!(busy > 500 && busy.abs_diff(other) < 10, "{busy} {other}");
-        assert_eq!(response.older_files, (20_000 - busy - other) as u64);
+        assert_eq!(
+            response.older_files,
+            counts(&[
+                ("busy", 10_000 - busy as u64),
+                ("other", 10_000 - other as u64)
+            ])
+        );
         assert!(
             response
                 .entries

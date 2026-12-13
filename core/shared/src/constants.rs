@@ -1337,15 +1337,14 @@ pub mod ipc {
     /// Windows / Linux apps, the daemon). Bump on any backwards-
     /// incompatible payload shape change. Pre-GA the sliding tolerance
     /// is `|N - M| <= 1`; see `docs/architecture/ipc-contracts.md`.
-    pub const SCHEMA_VERSION_CURRENT: u32 = 5;
+    pub const SCHEMA_VERSION_CURRENT: u32 = 6;
     /// Minimum peer schema version this build can interoperate with.
     /// Together with [`SCHEMA_VERSION_CURRENT`] this defines the local
     /// support window; the handshake fails when both sides cannot find
-    /// an overlapping version. Version 5 lets a control request name
-    /// one profile. A version 4 daemon would not read the name and
-    /// would pause, resume, or scan every profile, so the window
-    /// starts at 5.
-    pub const SCHEMA_VERSION_MIN_SUPPORTED: u32 = 5;
+    /// an overlapping version. Version 6 counts the older entries of
+    /// the timeline for each profile, where version 5 gave one number
+    /// that a version 6 reader cannot take, so the window starts at 6.
+    pub const SCHEMA_VERSION_MIN_SUPPORTED: u32 = 6;
     /// Maximum size of a single IPC frame in bytes. Frames whose
     /// declared length exceeds this cap are rejected before any
     /// deserialization attempt.

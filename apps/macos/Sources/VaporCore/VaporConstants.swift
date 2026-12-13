@@ -329,6 +329,25 @@ public enum VaporConstants {
     public static let installProfileId = "daemon"
   }
 
+  /// What an entry of the kind `file` says. Mirrors the `DIRECTION_*`
+  /// and `ACTION_*` values of `core/shared/src/constants.rs::timeline`.
+  public enum TimelineFile {
+    /// The side that the sync of the file changed.
+    public enum Direction: String, CaseIterable, Sendable {
+      /// This device changed the cloud.
+      case up
+      /// The cloud changed this device.
+      case down
+    }
+
+    public enum Action: String, CaseIterable, Sendable {
+      case added
+      case changed
+      case moved
+      case removed
+    }
+  }
+
   /// What `vapor trash` says about an item, and why it refuses. The
   /// reasons and the codes mirror `core/shared/src/constants.rs::trash::*`
   /// per AGENTS.md §8.6.

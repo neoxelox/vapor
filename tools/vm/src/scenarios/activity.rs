@@ -1,20 +1,23 @@
 //! The Activity pane: the events of the selected profile, in the words
-//! of the daemon. The installed `vapor timeline --json` gives every
-//! expected text, so a scenario compares the screen with the answer
-//! that the app reads too.
+//! of the daemon, with a run of synced files as one group. The
+//! installed `vapor timeline --json` gives every expected text, so a
+//! scenario compares the screen with the answer that the app reads too.
 
 use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::config::{DEFAULT_TIMELINE_LIMIT, KEY_TIMELINE_LIMIT};
 use vapor_shared::constants::timeline::{
-    ACTION_ADDED, ACTION_REMOVED, INSTALL_PROFILE_ID, KIND_CONFIG, KIND_FILE, KIND_RECONCILE,
+    ACTION_ADDED, ACTION_MOVED, ACTION_REMOVED, INSTALL_PROFILE_ID, KIND_CONFIG, KIND_FILE,
+    KIND_RECONCILE, MIN_ENTRIES,
 };
 
 use crate::scenario::{
     APP_PATH, CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, OVERVIEW_STATUS,
     PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
+use crate::ui::Node;
 
 const SIDEBAR_ACTIVITY: &str = "id=sidebar.activity";
 const SWITCHER: &str = "id=sidebar.profile-switcher";
@@ -24,6 +27,14 @@ const MESSAGE_DETAIL: &str = "id=activity.message-detail";
 const EVENT_MESSAGE: &str = "id=activity.event-message";
 const EVENT_KIND: &str = "id=activity.event-kind";
 const OUTDATED: &str = "id=activity.outdated";
+/// The row of a group of files, and the name and the size of a file.
+const FILE_RUN: &str = "id=activity.file-run";
+/// The control of macOS that opens and closes a group of files.
+const DISCLOSURE: &str = "role=AXDisclosureTriangle";
+const FILE_NAME: &str = "id=activity.file-name";
+const FILE_SIZE: &str = "id=activity.file-size";
+/// The line under the list: how many older files it no longer has.
+const OLDER_FILES: &str = "id=activity.older-files";
 /// The buttons of a window, controls of macOS.
 const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
 const MINIMIZE_BUTTON: &str = "subrole=AXMinimizeButton";
@@ -39,7 +50,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V72",
             name: "activity-of-a-file",
-            proves: "the Activity pane lists the events of the daemon with the newest first, and names a file that reached the cloud folder and, after its deletion on this Mac, the file that left it",
+            proves: "the Activity pane lists the events of the daemon with the newest first and names a file that reached the cloud folder; after its deletion on this Mac the two rows of the file are one closed group that says what they did, and it opens to the deletion above the upload",
             guest: GuestKind::Shared(Start::Profile),
             run: activity_of_a_file,
         },
@@ -64,6 +75,20 @@ pub fn scenarios() -> Vec<Scenario> {
             guest: GuestKind::Shared(Start::Profile),
             run: activity_off_the_screen,
         },
+        Scenario {
+            id: "V107",
+            name: "activity-of-a-group-of-files",
+            proves: "files that sync one after the other are one row that gives their number, their direction, and what they did; it opens to the files and closes again, and it stays open while more files join it",
+            guest: GuestKind::Shared(Start::Profile),
+            run: activity_of_a_group_of_files,
+        },
+        Scenario {
+            id: "V108",
+            name: "activity-of-a-file-alone",
+            proves: "a file alone is a plain row with its name, its size, and the words of the daemon; a move names the old place; when the timeline no longer has older files, the group of the oldest one says \"At least\" and the line under the list gives their number",
+            guest: GuestKind::Shared(Start::Profile),
+            run: activity_of_a_file_alone,
+        },
     ]
 }
 
@@ -85,13 +110,18 @@ fn wait_running(ctx: &Ctx, id: &str) -> Result<(), Failure> {
     )
 }
 
-/// The events that the pane shows for a profile, the newest first.
-fn events(ctx: &Ctx, profile: &str) -> Option<Vec<Value>> {
+/// The answer of `vapor timeline --json`.
+fn timeline(ctx: &Ctx) -> Option<Value> {
     let output = ctx.vapor("timeline --json").ok()?;
     if !output.status.success() {
         return None;
     }
-    let answer: Value = serde_json::from_slice(&output.stdout).ok()?;
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+/// The events that the pane shows for a profile, the newest first.
+fn events(ctx: &Ctx, profile: &str) -> Option<Vec<Value>> {
+    let answer = timeline(ctx)?;
     let mut events = answer["entries"].as_array()?.clone();
     events
         .retain(|event| event["profileId"] == profile || event["profileId"] == INSTALL_PROFILE_ID);
@@ -129,6 +159,48 @@ fn wait_file(ctx: &Ctx, profile: &str, path: &str, action: &str) -> Result<Value
     )
 }
 
+/// Starts the daemon again on neutral inputs, so that the timeline holds
+/// the events of this scenario alone, and waits for the scan at its
+/// start, whose row would end a group of files.
+fn fresh_timeline(ctx: &Ctx) -> Result<(), Failure> {
+    wait_running(ctx, DEFAULT)?;
+    ctx.restart_daemon_on_neutral_inputs()?;
+    wait_running(ctx, DEFAULT)?;
+    wait_event(ctx, DEFAULT, KIND_RECONCILE, LOCAL_ROOT).map(drop)
+}
+
+/// Writes each file in the local folder, and waits for its row.
+fn write_files(ctx: &Ctx, names: &[&str]) -> Result<(), Failure> {
+    let writes: Vec<String> = names
+        .iter()
+        .map(|name| format!("echo {name} > ~/{LOCAL_ROOT}/{name}"))
+        .collect();
+    ctx.guest.sh_ok(&writes.join(" && "))?;
+    for name in names {
+        wait_file(ctx, DEFAULT, name, ACTION_ADDED)?;
+    }
+    Ok(())
+}
+
+/// Removes files of the local folder and waits until they left the cloud
+/// folder too, so that no row of theirs comes into the next scenario.
+fn remove_files(ctx: &Ctx, names: &[&str]) -> Result<(), Failure> {
+    let paths: Vec<String> = names
+        .iter()
+        .map(|name| format!("~/{LOCAL_ROOT}/{name}"))
+        .collect();
+    ctx.guest.sh_ok(&format!("rm -r {}", paths.join(" ")))?;
+    let checks: Vec<String> = names
+        .iter()
+        .map(|name| format!("test ! -e ~/{CLOUD_ROOT}/{name}"))
+        .collect();
+    wait_until(
+        STATUS_TIMEOUT,
+        "the files to leave the cloud folder",
+        || ctx.guest.succeeds(&checks.join(" && ")),
+    )
+}
+
 fn stop_daemon(ctx: &Ctx) -> Result<(), Failure> {
     ctx.vapor_ok("service stop")?;
     wait_until(PROCESS_TIMEOUT, "the daemon to stop", || {
@@ -145,29 +217,161 @@ fn open_activity(ctx: &Ctx) -> Result<(), Failure> {
         .map(drop)
 }
 
-/// The messages that the pane shows, from the top.
-fn shown(ctx: &Ctx) -> Option<Vec<String>> {
-    let identifier = EVENT_MESSAGE.trim_start_matches("id=");
+/// The controls of the app with this identifier, from the top.
+fn nodes(ctx: &Ctx, selector: &str) -> Option<Vec<Node>> {
+    let identifier = selector.trim_start_matches("id=");
     Some(
         ctx.app()
             .tree()
             .ok()?
-            .iter()
+            .into_iter()
             .filter(|node| node.id.as_deref() == Some(identifier))
+            .collect(),
+    )
+}
+
+/// The messages that the pane shows, from the top.
+fn shown(ctx: &Ctx) -> Option<Vec<String>> {
+    Some(
+        nodes(ctx, EVENT_MESSAGE)?
+            .iter()
             .map(|node| node.text().to_string())
             .collect(),
     )
 }
 
+/// The names of the files that the pane shows, from the top.
+fn names(ctx: &Ctx) -> Option<Vec<String>> {
+    Some(
+        nodes(ctx, FILE_NAME)?
+            .iter()
+            .filter(|node| node.is_on_screen())
+            .map(|node| node.text().to_string())
+            .collect(),
+    )
+}
+
+/// Waits until the pane shows the names of these files.
+fn wait_names(ctx: &Ctx, files: &[&str]) -> Result<(), Failure> {
+    let mut last = Vec::new();
+    wait_for(
+        READ_TIMEOUT,
+        &format!("the pane to name the files {files:?}"),
+        || {
+            last = names(ctx)?;
+            files
+                .iter()
+                .all(|file| last.iter().any(|name| name == file))
+                .then_some(())
+        },
+    )
+    .map_err(|failure| Failure::new(format!("{failure}; the pane names {last:?}")))
+}
+
+/// What VoiceOver reads for a group of files: its title, what its files
+/// did, and its time.
+fn label(run: &Node) -> &str {
+    run.desc
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or(run.title.as_deref())
+        .unwrap_or_default()
+}
+
+/// Whether a group gives this title and each of these actions.
+fn says(run: &Node, title: &str, actions: &[String]) -> bool {
+    let label = label(run);
+    label.starts_with(&format!("{title}, "))
+        && actions.iter().all(|action| label.contains(action.as_str()))
+}
+
+/// The title of a group of `files` files that went to the cloud.
+fn title_up(ctx: &Ctx, files: usize) -> Result<String, Failure> {
+    let files = match files {
+        1 => ctx.copy.get("activity_run_files_one")?.to_string(),
+        count => ctx
+            .copy
+            .get("activity_run_files_format")?
+            .replace("%lld", &count.to_string()),
+    };
+    Ok(ctx
+        .copy
+        .get("activity_run_up_format")?
+        .replace("%@", &files))
+}
+
+/// What `count` files of a group did, in the words of `key`.
+fn did(ctx: &Ctx, key: &str, count: usize) -> Result<String, Failure> {
+    Ok(ctx.copy.get(key)?.replace("%lld", &count.to_string()))
+}
+
+/// Waits until the pane shows a group of files that `accept` takes.
+fn wait_run(ctx: &Ctx, what: &str, accept: impl Fn(&Node) -> bool) -> Result<Node, Failure> {
+    let mut last = Vec::new();
+    wait_for(STATUS_TIMEOUT, what, || {
+        let runs = nodes(ctx, FILE_RUN)?;
+        last = runs
+            .iter()
+            .map(|run| {
+                format!(
+                    "{} ({})",
+                    label(run),
+                    run.value.as_deref().unwrap_or_default()
+                )
+            })
+            .collect();
+        runs.into_iter().find(|run| accept(run))
+    })
+    .map_err(|failure| Failure::new(format!("{failure}; the pane shows the groups {last:?}")))
+}
+
+/// Opens or closes a group of files through accessibility, as VoiceOver
+/// does: a press on the disclosure triangle in the row of the group,
+/// which the driver finds by the label of the group.
+fn press_run(ctx: &Ctx, run: &Node) -> Result<(), Failure> {
+    let attribute = if run.desc.as_deref().is_some_and(|text| !text.is_empty()) {
+        "desc"
+    } else {
+        "title"
+    };
+    ctx.app()
+        .press_in_row(
+            DISCLOSURE,
+            &format!("{attribute}={}", label(run)),
+            Some(MAIN_WINDOW),
+        )
+        .map(drop)
+}
+
+/// Opens each closed group of files, so that each event has a row of its
+/// own. Gives whether every group was open already.
+fn open_runs(ctx: &Ctx) -> Option<bool> {
+    let closed = ctx.copy.get("activity_run_closed").ok()?;
+    let mut were_open = true;
+    for run in nodes(ctx, FILE_RUN)? {
+        if run.value.as_deref() == Some(closed) {
+            press_run(ctx, &run).ok()?;
+            were_open = false;
+        }
+    }
+    Some(were_open)
+}
+
 /// Waits until the pane shows the events of `profile` from the newest
-/// on. macOS gives only the rows that are on the screen, so a long list
-/// is compared as far as it shows.
+/// on, with each group of files open. macOS gives only the rows that are
+/// on the screen, so a long list is compared as far as it shows.
 fn wait_list(ctx: &Ctx, profile: &str) -> Result<Vec<String>, Failure> {
     let mut last = (Vec::new(), Vec::new());
+    let mut opening = false;
     wait_for(
         STATUS_TIMEOUT,
         &format!("the pane to list the events of `{profile}`"),
         || {
+            // A group that opens now shows its rows at a later read.
+            opening = !open_runs(ctx)?;
+            if opening {
+                return None;
+            }
             let expected: Vec<String> = events(ctx, profile)?
                 .iter()
                 .map(|event| message(event).to_string())
@@ -179,8 +383,13 @@ fn wait_list(ctx: &Ctx, profile: &str) -> Result<Vec<String>, Failure> {
         },
     )
     .map_err(|failure| {
+        let closed = if opening {
+            "; a group stays closed after a press"
+        } else {
+            ""
+        };
         Failure::new(format!(
-            "{failure}; the pane shows {:?}, the CLI gives {:?}",
+            "{failure}{closed}; the pane shows {:?}, the CLI gives {:?}",
             last.0, last.1
         ))
     })
@@ -221,9 +430,7 @@ fn reason_of_no_answer(ctx: &Ctx) -> Result<String, Failure> {
 
 fn activity_of_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
     const FILE: &str = "meeting-notes.txt";
-    wait_running(ctx, DEFAULT)?;
-    ctx.restart_daemon_on_neutral_inputs()?;
-    wait_running(ctx, DEFAULT)?;
+    fresh_timeline(ctx)?;
     ctx.guest
         .sh_ok(&format!("echo draft > ~/{LOCAL_ROOT}/{FILE}"))?;
     wait_until(STATUS_TIMEOUT, "the file to reach the cloud folder", || {
@@ -236,6 +443,7 @@ fn activity_of_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
 
     open_activity(ctx)?;
     let before = wait_list(ctx, DEFAULT)?;
+    wait_names(ctx, &[FILE])?;
     ctx.shot("after-the-upload")?;
     ensure!(
         before.iter().any(|shown| shown == message(&upload)),
@@ -244,21 +452,39 @@ fn activity_of_a_file(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     ctx.guest.sh_ok(&format!("rm ~/{LOCAL_ROOT}/{FILE}"))?;
-    let event = wait_file(ctx, DEFAULT, FILE, ACTION_REMOVED)?;
-    ctx.app().wait(
-        &format!("value={}", message(&event)),
-        Some(MAIN_WINDOW),
-        STATUS_TIMEOUT,
-        &format!("the pane to show \"{}\"", message(&event)),
-        |node| node.is_on_screen(),
+    let removal = wait_file(ctx, DEFAULT, FILE, ACTION_REMOVED)?;
+    // Two rows of one file, a moment apart: one group that counts one
+    // file, closed until the user opens it.
+    let closed = ctx.copy.get("activity_run_closed")?;
+    let title = title_up(ctx, 1)?;
+    let actions = [
+        did(ctx, "activity_run_added_format", 1)?,
+        did(ctx, "activity_run_removed_format", 1)?,
+    ];
+    let run = wait_run(
+        ctx,
+        &format!("the pane to show one closed group \"{title}\""),
+        |run| run.value.as_deref() == Some(closed) && says(run, &title, &actions),
     )?;
-    let after = wait_list(ctx, DEFAULT)?;
-    ctx.shot("after-the-deletion")?;
     ensure!(
-        after.len() > before.len() && after.ends_with(&before),
-        "the new events are not above the earlier ones: {after:?} after {before:?}"
+        names(ctx).is_some_and(|names| names.is_empty()),
+        "a closed group shows the names of its files"
     );
-    ctx.note(format!("the pane shows: {}", message(&event)));
+    ctx.shot("after-the-deletion")?;
+
+    let after = wait_list(ctx, DEFAULT)?;
+    let open = ctx.copy.get("activity_run_open")?;
+    wait_run(ctx, "the group to say that it is open", |run| {
+        run.value.as_deref() == Some(open) && says(run, &title, &actions)
+    })?;
+    ctx.shot("the-group-open")?;
+    ensure!(
+        after.len() > before.len()
+            && after.ends_with(&before)
+            && after.iter().any(|shown| shown == message(&removal)),
+        "the open group does not show the deletion above the earlier events: {after:?} after {before:?}"
+    );
+    ctx.note(format!("the group says: {}", label(&run)));
     Ok(())
 }
 
@@ -462,4 +688,198 @@ fn activity_off_the_screen(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app()
         .wait_for(OVERVIEW_STATUS, Some(MAIN_WINDOW))
         .map(drop)
+}
+
+fn activity_of_a_group_of_files(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILES: [&str; 5] = [
+        "group-1.txt",
+        "group-2.txt",
+        "group-3.txt",
+        "group-4.txt",
+        "group-5.txt",
+    ];
+    fresh_timeline(ctx)?;
+    let closed = ctx.copy.get("activity_run_closed")?;
+    let open = ctx.copy.get("activity_run_open")?;
+
+    write_files(ctx, &FILES[..3])?;
+    open_activity(ctx)?;
+    let three = title_up(ctx, 3)?;
+    let added = [did(ctx, "activity_run_added_format", 3)?];
+    let run = wait_run(
+        ctx,
+        &format!("the pane to show one closed group \"{three}\""),
+        |run| run.value.as_deref() == Some(closed) && says(run, &three, &added),
+    )?;
+    ensure!(
+        names(ctx).is_some_and(|names| names.is_empty()),
+        "a closed group shows the names of its files"
+    );
+    ctx.shot("a-closed-group")?;
+
+    press_run(ctx, &run)?;
+    wait_run(ctx, "the group to open", |run| {
+        run.value.as_deref() == Some(open) && says(run, &three, &added)
+    })?;
+    wait_names(ctx, &FILES[..3])?;
+    ctx.shot("an-open-group")?;
+
+    write_files(ctx, &FILES[3..])?;
+    let five = title_up(ctx, 5)?;
+    let added = [did(ctx, "activity_run_added_format", 5)?];
+    let run = wait_run(ctx, &format!("the open group to say \"{five}\""), |run| {
+        run.value.as_deref() == Some(open) && says(run, &five, &added)
+    })?;
+    wait_names(ctx, &FILES)?;
+    ctx.shot("more-files-in-the-open-group")?;
+
+    press_run(ctx, &run)?;
+    wait_run(ctx, "the group to close", |run| {
+        run.value.as_deref() == Some(closed) && says(run, &five, &added)
+    })?;
+    wait_until(READ_TIMEOUT, "the names of the files to go away", || {
+        names(ctx).is_some_and(|names| names.is_empty())
+    })?;
+    ctx.shot("closed-again")?;
+    ctx.note(format!("the group says: {}", label(&run)));
+    remove_files(ctx, &FILES)
+}
+
+fn activity_of_a_file_alone(ctx: &mut Ctx) -> Result<(), Failure> {
+    const ALONE: &str = "alone.txt";
+    const MOVED: &str = "moved.txt";
+    const MANY: &str = "many";
+    /// A size and the way macOS writes it for a file.
+    const SIZE: (u64, &str) = (5_000, "5 kB");
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    fresh_timeline(ctx)?;
+
+    ctx.guest.sh_ok(&format!(
+        "head -c {} /dev/zero > ~/{LOCAL_ROOT}/{ALONE}",
+        SIZE.0
+    ))?;
+    let added = wait_file(ctx, DEFAULT, ALONE, ACTION_ADDED)?;
+    open_activity(ctx)?;
+    wait_names(ctx, &[ALONE])?;
+    ctx.app().wait(
+        FILE_SIZE,
+        Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        &format!("the row to give the size \"{}\"", SIZE.1),
+        |node| words(node.text()) == SIZE.1,
+    )?;
+    ctx.app()
+        .wait_for(&format!("value={}", message(&added)), Some(MAIN_WINDOW))?;
+    ensure!(
+        nodes(ctx, FILE_RUN).is_some_and(|runs| runs.is_empty()),
+        "a file alone is in a group"
+    );
+    ctx.shot("a-file-alone")?;
+
+    // The move joins the row of the upload: one group of one file.
+    ctx.guest
+        .sh_ok(&format!("mv ~/{LOCAL_ROOT}/{ALONE} ~/{LOCAL_ROOT}/{MOVED}"))?;
+    let moved = wait_file(ctx, DEFAULT, MOVED, ACTION_MOVED)?;
+    ensure!(
+        message(&moved).contains(ALONE),
+        "the row of the move does not name the old place: {}",
+        message(&moved)
+    );
+    let closed = ctx.copy.get("activity_run_closed")?;
+    let one = title_up(ctx, 1)?;
+    let actions = [
+        did(ctx, "activity_run_added_format", 1)?,
+        did(ctx, "activity_run_moved_format", 1)?,
+    ];
+    let run = wait_run(
+        ctx,
+        &format!("the pane to show one closed group \"{one}\""),
+        |run| run.value.as_deref() == Some(closed) && says(run, &one, &actions),
+    )?;
+    press_run(ctx, &run)?;
+    let open = ctx.copy.get("activity_run_open")?;
+    wait_run(ctx, "the group to say that it is open", |run| {
+        run.value.as_deref() == Some(open) && says(run, &one, &actions)
+    })?;
+    wait_names(ctx, &[MOVED])?;
+    ctx.app()
+        .wait_for(&format!("value={}", message(&moved)), Some(MAIN_WINDOW))?;
+    ctx.shot("a-move")?;
+
+    // More files than the list keeps.
+    let count = MIN_ENTRIES + 6;
+    ctx.vapor_ok(&format!("config set {KEY_TIMELINE_LIMIT} {MIN_ENTRIES}"))?;
+    wait_event(ctx, INSTALL_PROFILE_ID, KIND_CONFIG, KEY_TIMELINE_LIMIT)?;
+    ctx.guest.sh_ok(&format!(
+        "mkdir ~/{LOCAL_ROOT}/{MANY} && for i in $(seq 1 {count}); do echo $i > ~/{LOCAL_ROOT}/{MANY}/$i.txt; done"
+    ))?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "every file to have a row, listed or no longer listed",
+        || {
+            timeline(ctx).is_some_and(|answer| {
+                let listed = answer["entries"].as_array().map_or(0, |entries| {
+                    entries
+                        .iter()
+                        .filter(|entry| entry["kind"] == KIND_FILE && entry["profileId"] == DEFAULT)
+                        .count()
+                });
+                let older = answer["olderFiles"][DEFAULT].as_u64().unwrap_or_default();
+                listed as u64 + older >= count as u64 + 2
+            })
+        },
+    )?;
+
+    let format = ctx.copy.get("activity_run_at_least_format")?;
+    let at_least = format.split("%@").next().unwrap_or_default();
+    let format = ctx.copy.get("activity_run_up_format")?;
+    let up = format.split("%@").last().unwrap_or_default();
+    let run = wait_run(
+        ctx,
+        "the pane to show a group that says it may have had more files",
+        |run| label(run).starts_with(at_least) && label(run).contains(up),
+    )?;
+    let one = ctx.copy.get("activity_older_files_one")?;
+    let format = ctx.copy.get("activity_older_files_format")?;
+    let mut last = (String::new(), String::new());
+    wait_for(
+        STATUS_TIMEOUT,
+        "the line under the list to give the number of the older files",
+        || {
+            let older = timeline(ctx)?["olderFiles"][DEFAULT]
+                .as_u64()
+                .filter(|older| *older > 0)?;
+            let expected = match older {
+                1 => one.to_string(),
+                older => format.replace("%lld", &older.to_string()),
+            };
+            let shown = ctx
+                .app()
+                .find(OLDER_FILES, Some(MAIN_WINDOW))
+                .ok()
+                .flatten()
+                .map(|node| node.text().to_string())
+                .unwrap_or_default();
+            let is_same = shown == expected;
+            last = (shown, expected);
+            is_same.then_some(())
+        },
+    )
+    .map_err(|failure| {
+        Failure::new(format!(
+            "{failure}; the pane says \"{}\", the CLI counts \"{}\"",
+            last.0, last.1
+        ))
+    })?;
+    ctx.shot("what-the-pane-no-longer-has")?;
+    ctx.note(format!(
+        "the group says: {}; and under the list: {}",
+        label(&run),
+        last.0
+    ));
+
+    ctx.vapor_ok(&format!(
+        "config set {KEY_TIMELINE_LIMIT} {DEFAULT_TIMELINE_LIMIT}"
+    ))?;
+    remove_files(ctx, &[MANY, MOVED])
 }

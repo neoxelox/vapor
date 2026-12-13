@@ -217,6 +217,9 @@ pub struct ProfileFiles {
 pub struct TimelineSnapshot {
     /// Oldest first.
     pub events: Vec<TimelineEventRecord>,
+    /// Every event that each profile id gave since the daemon started,
+    /// the events that fell off included.
+    pub events_recorded: BTreeMap<String, u64>,
     pub files: Vec<ProfileFiles>,
 }
 
@@ -229,6 +232,8 @@ struct FileList {
 #[derive(Debug)]
 struct TimelineInner {
     events: VecDeque<TimelineEventRecord>,
+    /// The events that each profile id gave, by profile id.
+    events_recorded: BTreeMap<String, u64>,
     /// The synced files, by profile id.
     files: BTreeMap<String, FileList>,
     next_sequence: u64,
@@ -283,6 +288,7 @@ impl TimelineBuffer {
         Arc::new(Self {
             inner: Mutex::new(TimelineInner {
                 events: VecDeque::new(),
+                events_recorded: BTreeMap::new(),
                 files: BTreeMap::new(),
                 next_sequence: 1,
                 limit: max_entries.max(1),
@@ -327,6 +333,7 @@ impl TimelineBuffer {
         let mut inner = self.lock();
         let sequence = inner.take_sequence();
         let max_entries = inner.max_entries();
+        *inner.events_recorded.entry(profile_id.clone()).or_default() += 1;
         inner.events.push_back(TimelineEventRecord {
             sequence,
             timestamp: now,
@@ -410,6 +417,7 @@ impl TimelineBuffer {
         let inner = self.lock();
         TimelineSnapshot {
             events: inner.events.iter().cloned().collect(),
+            events_recorded: inner.events_recorded.clone(),
             files: inner
                 .files
                 .iter()

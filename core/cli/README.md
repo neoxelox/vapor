@@ -189,9 +189,12 @@ the reason in `problems`.
 `timeline` merges two lists by time: the events, and the files that
 synced. `--files` gives the entries of the kind `file` only, and
 `--events` the others. The fields of an entry and the meaning of
-`truncated` and `olderFiles` are in `docs/architecture/ipc-contracts.md`
-(Timeline). With a flag the filter runs in the CLI, so `truncated` and
-`olderFiles` still speak of the whole answer.
+`truncated`, `olderEvents`, and `olderFiles` are in
+`docs/architecture/ipc-contracts.md` (Timeline). `olderEvents` and
+`olderFiles` give a number for each profile that lost entries, so a
+quiet profile next to a busy one shows that its older events are
+gone. With a flag the filter runs in the CLI, so the three still speak
+of the whole answer.
 
 The option of `decisions resolve` and the id of `trash restore` can be
 file names, and they match in each Unicode form of an accent. When two
