@@ -308,6 +308,27 @@ pub fn dispatch(
     }
 }
 
+/// What a command that leaves the start to the supervisor adds when
+/// the supervisor does not do it, because auto-launch is off.
+pub fn start_that_does_not_follow(
+    outcome: &ServiceCommandOutcome,
+    manager: &DaemonLifecycleManager,
+    now: Instant,
+) -> Option<&'static str> {
+    let left_to_the_supervisor = matches!(
+        outcome,
+        ServiceCommandOutcome::Acknowledged
+            | ServiceCommandOutcome::Action(DaemonLifecycleActionResult::RelaunchDeferred(_))
+    );
+    let stays_down = left_to_the_supervisor
+        && manager.auto_launch_is_off()
+        && matches!(manager.start_held_by_auto_launch(now), Ok(true));
+    stays_down.then_some(
+        "autoLaunch is false, so the supervisor does not start the daemon; \
+         `vapor config set autoLaunch true` does",
+    )
+}
+
 fn seconds(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 10.0).round() / 10.0
 }
@@ -501,10 +522,16 @@ pub fn render_text(outcome: &ServiceCommandOutcome) -> String {
             // Out of reach, the note says why, and nothing was asked
             // about the supervisor.
             if report.reached {
-                line.push_str(if report.supervisor_installed {
-                    "\nsupervisor: installed (it restarts a daemon that exited on its own)"
-                } else {
-                    "\nsupervisor: not installed (`vapor service install` registers it)"
+                line.push_str(match (report.supervisor_installed, report.auto_launch) {
+                    (true, true) => {
+                        "\nsupervisor: installed (it restarts a daemon that exited on its own)"
+                    }
+                    (true, false) => {
+                        "\nsupervisor: installed (while autoLaunch is false it restarts no daemon that exited on its own)"
+                    }
+                    (false, _) => {
+                        "\nsupervisor: not installed (`vapor service install` registers it)"
+                    }
                 });
             }
             if let Some(store) = &report.secret_store {
@@ -1334,7 +1361,8 @@ impl SupervisorWatch {
 /// exits, so a crash is seen within a second and not at the next tick.
 /// A daemon whose job runs and which gives no answer for
 /// `UNRESPONSIVE_KILL_SECONDS` is ended; the tick after that counts
-/// the exit and starts a new one under the crash-loop guard.
+/// the exit and starts a new one under the crash-loop guard. While
+/// auto-launch is off no new one follows, so the silence is not timed.
 pub fn check_loop(
     manager: &DaemonLifecycleManager,
     installer: &dyn ServiceInstaller,
@@ -1387,6 +1415,10 @@ pub fn check_loop(
             silent_since = None;
             answered = true;
             ended_before_an_answer = 0;
+        } else if manager.auto_launch_is_off() {
+            // No new daemon would follow an end, so the silence is not
+            // timed. With the key on again it is timed from then.
+            silent_since = None;
         } else {
             // The job runs and nobody answers. A daemon that answered
             // before hangs, or it stops. One that has not answered yet
@@ -2338,11 +2370,11 @@ mod tests {
     /// seconds pass, which only ends a run that never gets there).
     fn run_loop_until(
         installer: &Arc<InMemoryServiceInstaller>,
+        settings: Arc<InMemoryAutoLaunchSettingStore>,
         watch: SupervisorWatch,
         answers: impl Fn() -> bool + Sync,
         done: impl Fn(&InMemoryServiceInstaller) -> bool + Send + 'static,
     ) {
-        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
         let manager = DaemonLifecycleManager::new(installer.clone(), settings);
         manager
             .start_daemon_if_allowed(Instant::now())
@@ -2398,6 +2430,7 @@ mod tests {
         };
         run_loop_until(
             &installer,
+            Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true))),
             watch,
             || !crashed.load(std::sync::atomic::Ordering::SeqCst),
             started,
@@ -2429,7 +2462,13 @@ mod tests {
         };
         let looks = std::sync::atomic::AtomicUsize::new(0);
         let answers_at_first = move || looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3;
-        run_loop_until(&installer, watch, answers_at_first, replaced);
+        run_loop_until(
+            &installer,
+            Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true))),
+            watch,
+            answers_at_first,
+            replaced,
+        );
         assert!(
             replaced(&installer),
             "a daemon that hangs is ended and a new one started: {:?}",
@@ -2506,7 +2545,13 @@ mod tests {
             );
             now >= at_the_kill.load(std::sync::atomic::Ordering::SeqCst) + 60
         };
-        run_loop_until(&installer, watch, never, long_after_the_kill);
+        run_loop_until(
+            &installer,
+            Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true))),
+            watch,
+            never,
+            long_after_the_kill,
+        );
         let kills = installer
             .operations()
             .iter()
@@ -2517,6 +2562,75 @@ mod tests {
             1,
             "a slow start gets one new try, not a kill at every limit: {:?}",
             installer.operations()
+        );
+    }
+
+    /// The end of a silent daemon is there for the new one that follows,
+    /// and a daemon whose socket cannot open still syncs. The silence
+    /// is timed from when the key is on again, not from before.
+    #[test]
+    fn a_daemon_that_never_answers_is_left_alone_while_auto_launch_is_off() {
+        let installer = fake_installer();
+        installer.install_and_enable().expect("install");
+        let limit = Duration::from_millis(200);
+        let watch = SupervisorWatch {
+            interval: Duration::from_millis(5),
+            look: Duration::from_millis(1),
+            silence_limit: limit,
+            start_limit: limit,
+        };
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(false)));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = looks.clone();
+        let never = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            false
+        };
+        // When the key came on, whether a kill came before it, and when
+        // the kill was seen.
+        let marks = Arc::new(std::sync::Mutex::new((None, false, None)));
+        let (key, seen, noted, started) = (
+            settings.clone(),
+            looks.clone(),
+            marks.clone(),
+            Instant::now(),
+        );
+        let ended_after_the_key_came_on = move |installer: &InMemoryServiceInstaller| {
+            let killed = installer.operations().contains(&"kill");
+            let mut marks = noted.lock().expect("marks");
+            match marks.0 {
+                None if seen.load(Ordering::SeqCst) >= 60 && started.elapsed() > limit * 2 => {
+                    // The time is taken first: the loop can time the
+                    // silence only after the write.
+                    marks.0 = Some(Instant::now());
+                    marks.1 = killed;
+                    key.write(true).expect("key");
+                    false
+                }
+                Some(_) if killed => {
+                    marks.2.get_or_insert_with(Instant::now);
+                    true
+                }
+                _ => false,
+            }
+        };
+        run_loop_until(
+            &installer,
+            settings,
+            watch,
+            never,
+            ended_after_the_key_came_on,
+        );
+        let (on, killed_while_off, killed) = *marks.lock().expect("marks");
+        let (on, killed) = (
+            on.expect("the key came on"),
+            killed.expect("a kill with the key on"),
+        );
+        assert!(!killed_while_off, "{:?}", installer.operations());
+        assert!(
+            killed - on >= limit,
+            "ended {:?} after the key came on",
+            killed - on
         );
     }
 
@@ -2619,8 +2733,8 @@ mod tests {
 
     /// Auto-launch off with the daemon job still registered: the user
     /// set `autoLaunch` to false by hand, so the job stayed. A
-    /// bootstrap installs and starts no daemon, and the job keeps the
-    /// supervisor that restarts it after a crash.
+    /// bootstrap installs and starts no daemon, and the job keeps its
+    /// supervisor, which restarts it once the key is on again.
     #[test]
     fn with_auto_launch_off_a_bootstrap_starts_no_daemon_and_supervises_a_registered_job() {
         let installer = fake_installer();
@@ -3166,6 +3280,74 @@ mod tests {
             )
             .expect("acknowledge"),
             ServiceCommandOutcome::Acknowledged
+        );
+    }
+
+    #[test]
+    fn a_start_left_to_the_supervisor_says_that_it_does_not_follow_while_the_key_is_off() {
+        let now = Instant::now();
+        let notes = |key, status, stopped_by_hand| {
+            let doors = doors(Some(key));
+            doors.daemon.install_and_enable().expect("install");
+            let manager = &doors.service.manager;
+            manager.start_daemon_if_allowed(now).expect("start");
+            doors.daemon.set_status_for_testing(status);
+            if stopped_by_hand {
+                manager.stop_daemon_for_termination(now).expect("stop");
+                // The supervisor sees the daemon down at its next check.
+                manager.check_daemon_health(now).expect("check");
+            }
+            [
+                ServiceCommandOutcome::Acknowledged,
+                ServiceCommandOutcome::Action(DaemonLifecycleActionResult::RelaunchDeferred(
+                    Duration::from_secs(2),
+                )),
+                ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Stopped),
+            ]
+            .map(|outcome| start_that_does_not_follow(&outcome, manager, now))
+        };
+        assert_eq!(notes(true, ServiceStatus::Stopped, false), [None; 3]);
+        // The login job started the daemon during the pause.
+        assert_eq!(notes(false, ServiceStatus::Running, false), [None; 3]);
+        // A person stopped it: with the key on, no start follows either.
+        assert_eq!(notes(false, ServiceStatus::Stopped, true), [None; 3]);
+        let [acknowledged, held, stopped] = notes(false, ServiceStatus::Stopped, false);
+        assert_eq!((acknowledged, stopped), (held, None));
+        let words = acknowledged.expect("a note");
+        assert!(
+            words.contains("autoLaunch is false")
+                && words.contains("`vapor config set autoLaunch true`"),
+            "{words}"
+        );
+    }
+
+    /// The key edited by hand, with both jobs registered.
+    #[test]
+    fn the_status_names_a_key_that_is_off_over_registered_jobs() {
+        let doors = doors(Some(false));
+        for job in [&doors.daemon, &doors.supervisor] {
+            job.install_and_enable().expect("install");
+        }
+        let Ok(jobs) = &doors.service.jobs else {
+            unreachable!()
+        };
+        let mut outcome = dispatch(
+            ServiceCommand::Status,
+            &doors.service.manager,
+            jobs.daemon.as_ref(),
+            Instant::now(),
+        )
+        .expect("status");
+        let ServiceCommandOutcome::Status(report) = &mut outcome else {
+            panic!("a status");
+        };
+        complete_status(report, jobs).expect("complete");
+        assert_eq!(render_json(&outcome)["autoLaunchAgrees"], false);
+        let text = render_text(&outcome);
+        assert!(text.contains(disagreement(false)), "{text}");
+        assert!(
+            text.contains("while autoLaunch is false it restarts no daemon that exited on its own"),
+            "{text}"
         );
     }
 
