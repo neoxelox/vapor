@@ -689,8 +689,7 @@ value", the test is not worth writing.
   a contributor's Mac: required for a change to the Mac app or its
   install, and a leg of `./scripts/release.sh`. Tier 1 still
   compiles the harness and its driver on every pull request that
-  changes code, and runs
-  the harness's own unit tests.
+  changes code, and runs their own unit tests.
 
 ## Per-surface scope
 

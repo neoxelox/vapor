@@ -11,6 +11,9 @@ let package = Package(
       name: "vapor-vm-driver",
       path: "Sources/VaporVMDriver",
       swiftSettings: [.swiftLanguageMode(.v5)]
-    )
+    ),
+    .testTarget(
+      name: "VaporVMDriverTests", dependencies: ["vapor-vm-driver"],
+      swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )

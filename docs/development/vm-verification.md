@@ -193,9 +193,8 @@ a transition, a state that changes while you look.
 
 The harness closes the notifications of macOS before a screenshot, so
 they do not cover the app. The scenario that asserts a notification
-keeps them. A click goes to what is on top, so a scenario that clicks
-at the right edge of the window closes them first
-(`scenarios/trash.rs`, `click_uncovered`).
+keeps them. A click closes a notification that covers its control
+itself ([How the harness clicks](#how-the-harness-clicks)).
 
 A scenario of the menu bar mark takes a second screenshot of the menu
 bar around the item only, so a reader finds the mark. With the pinned
@@ -618,6 +617,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V85 `trash-empty` | shared | Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each. A cancel and the Escape key delete nothing. After both confirmations the list is empty and the files are gone. |
 | V86 `trash-of-one-profile` | shared | With no profile the Trash pane says so. With two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only. |
 | V87 `trash-with-no-daemon` | shared | With the daemon stopped the Trash pane lists the trash, and says that it could not read the one of a cloud folder that is not there. A restore and an Empty that do not work each show the reason, and both work once nothing is in their way. |
+| V101 `click-on-a-covered-control` | shared | The harness clicks a control only where macOS has that control. A control under a notification of macOS gets its click after the notification is closed. A click on a control under a window of another app fails and names that app. |
 
 The app reads the daemon's state when it starts, after each action in
 the app, and on a 30-second timer. A scenario that changes the state
@@ -737,10 +737,28 @@ length does not matter. A scenario opens the menu with
 `ctx.open_menu()` or `ctx.click_menu_item()`, never with a click on the
 menu bar item.
 
-Two scenarios keep this true. `V10` proves that the pointer opens the
+The driver clicks only where macOS has the control. Right before the
+press it asks macOS which element is at the middle of the control, in
+any app. When the answer is the control or a part of it, the button goes
+down. When a notification of macOS covers the control, the driver closes
+it with its Close action, waits until the control is at the point, and
+then clicks. The run prints which notification it closed. When something
+else covers the control, the driver waits until it is gone, as a menu
+that fades is, for 15 seconds at most. Then the step fails, clicks
+nothing, and names the element and the app at the point. A control
+that is scrolled out of its window fails in the same way, because macOS
+has something else at its point. So a scenario brings its window to
+the front before it clicks, and it never aims at a control outside the
+visible part of its window. An accessibility press has no point and
+needs no check.
+
+Three scenarios keep this true. `V10` proves that the pointer opens the
 menu: it holds the button down until the menu is on the screen, so the
 length of the press does not matter there either. `V71` makes every
-click last 900 ms.
+click last 900 ms. `V101` puts a Finder window and a real notification
+over a control. The notification comes from a new background job: macOS
+shows it 11 to 21 seconds after the registration, one time for each name
+of a program.
 
 The message of a failure about the menu says how long the click was, or
 whether the app answered the accessibility press. An app does not

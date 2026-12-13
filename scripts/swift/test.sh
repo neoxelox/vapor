@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SWIFT_DIR="$ROOT_DIR/apps/macos"
-# The Tier VM driver has no tests of its own: it needs a guest to act
-# on. Compiling it here keeps it buildable on every pull request.
+# The Tier VM driver acts on a guest only. Its tests cover what it
+# decides, and compiling them keeps it buildable on every pull request.
 DRIVER_DIR="$ROOT_DIR/tools/vm/driver"
 DRIVER_BUILD_DIR="$ROOT_DIR/.vapor/vm/driver-build"
 
@@ -37,16 +37,21 @@ if [[ ! -f "$SWIFT_DIR/Package.swift" ]]; then
   exit 0
 fi
 
-if [[ "$MODE" != "run" && -f "$DRIVER_DIR/Package.swift" ]]; then
+if [[ "$MODE" != "run" ]]; then
+  # `./scripts/vm.sh` stages the release build of the driver.
   echo "[swift-test] swift build -c release --package-path $DRIVER_DIR"
   swift build --quiet -c release --package-path "$DRIVER_DIR" --scratch-path "$DRIVER_BUILD_DIR"
 fi
 
 if [[ "$MODE" == "build" ]]; then
+  echo "[swift-test] swift build --build-tests --package-path $DRIVER_DIR"
+  swift build --quiet --build-tests --package-path "$DRIVER_DIR" --scratch-path "$DRIVER_BUILD_DIR"
   echo "[swift-test] swift build --build-tests --package-path $SWIFT_DIR"
   swift build --build-tests --package-path "$SWIFT_DIR"
   exit 0
 fi
 
+echo "[swift-test] swift test --package-path $DRIVER_DIR"
+swift test --package-path "$DRIVER_DIR" --scratch-path "$DRIVER_BUILD_DIR"
 echo "[swift-test] swift test --package-path $SWIFT_DIR"
 swift test --package-path "$SWIFT_DIR"

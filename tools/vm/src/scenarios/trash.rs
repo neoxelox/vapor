@@ -16,7 +16,7 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
     READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::ui::{self, Node};
+use crate::ui::Node;
 
 const SIDEBAR_TRASH: &str = "id=sidebar.trash";
 const SWITCHER: &str = "id=sidebar.profile-switcher";
@@ -250,24 +250,10 @@ fn window_size(ctx: &Ctx) -> Result<[i64; 2], Failure> {
     }
 }
 
-/// Clicks a control at the right edge of the pane once macOS shows no
-/// notification there. Some time after an install of the service, macOS
-/// tells about its background items, and a notification over the control
-/// takes the click.
-fn click_uncovered(ctx: &Ctx, selector: &str) -> Result<(), Failure> {
-    wait_until(
-        PROCESS_TIMEOUT,
-        "the notifications of macOS to leave the screen",
-        || {
-            ui::close_notifications(ctx.guest);
-            ui::notifications(ctx.guest).is_ok_and(|shown| shown.is_empty())
-        },
-    )?;
-    ctx.app().click(selector, Some(MAIN_WINDOW)).map(drop)
-}
-
 fn restore(ctx: &Ctx, item: &Value) -> Result<(), Failure> {
-    click_uncovered(ctx, &row("restore", item))
+    ctx.app()
+        .click(&row("restore", item), Some(MAIN_WINDOW))
+        .map(drop)
 }
 
 /// Waits for the question about one place: it names the place and the
@@ -417,7 +403,7 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.shot("both-places")?;
 
-    click_uncovered(ctx, EMPTY)?;
+    ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
     wait_question(ctx, "trash_confirm_device_format", 2)?;
     ctx.shot("the-question-about-this-device")?;
     answer(ctx, CANCEL_EMPTY)?;
@@ -431,7 +417,7 @@ fn trash_empty(ctx: &mut Ctx) -> Result<(), Failure> {
         "a cancel or Escape deleted something"
     );
 
-    click_uncovered(ctx, EMPTY)?;
+    ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
     wait_question(ctx, "trash_confirm_device_format", 2)?;
     answer(ctx, CONFIRM_EMPTY)?;
     wait_question(ctx, "trash_confirm_cloud_one", 1)?;
@@ -498,7 +484,7 @@ fn trash_of_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.shot(&format!("the-trash-of-{}", profile.id))?;
     }
 
-    click_uncovered(ctx, EMPTY)?;
+    ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
     wait_question(ctx, "trash_confirm_device_one", 1)?;
     answer(ctx, CONFIRM_EMPTY)?;
     wait_message(ctx, "trash_empty_title")?;
@@ -526,7 +512,7 @@ fn wait_failure(ctx: &mut Ctx, sentence: &str, reason: &str) -> Result<(), Failu
 /// Asks to empty the trash, which holds one item of this Mac, and
 /// confirms it.
 fn empty_the_trash_of_this_mac(ctx: &Ctx) -> Result<(), Failure> {
-    click_uncovered(ctx, EMPTY)?;
+    ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
     wait_question(ctx, "trash_confirm_device_one", 1)?;
     answer(ctx, CONFIRM_EMPTY)
 }
