@@ -38,11 +38,13 @@ struct TrashRow: View {
         }
       }
       Spacer(minLength: 12)
-      Button(viewModel.localized(isRestoring ? "trash_restoring" : "trash_restore")) {
-        viewModel.restore(item)
+      if item.restoresTo != nil {
+        Button(viewModel.localized(isRestoring ? "trash_restoring" : "trash_restore")) {
+          viewModel.restore(item)
+        }
+        .disabled(isRestoring || viewModel.trash.isEmptying)
+        .accessibilityIdentifier(AccessibilityID.Trash.restore(entry))
       }
-      .disabled(isRestoring || viewModel.trash.isEmptying)
-      .accessibilityIdentifier(AccessibilityID.Trash.restore(entry))
     }
   }
 

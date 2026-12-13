@@ -91,6 +91,7 @@ extension VaporLocalizedCatalog {
       case .inUse: text("failure_reason_trash_in_use")
       case .gone: text("failure_reason_trash_gone")
       case .blocked: text("failure_reason_trash_blocked")
+      case .pullOnly: text("failure_reason_trash_pull_only")
       }
     }
     if let left = error as? TrashItemsLeft {

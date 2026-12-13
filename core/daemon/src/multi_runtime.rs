@@ -324,7 +324,8 @@ pub struct MultiProfileRuntime {
     local_roots: Vec<PathBuf>,
     /// The id and the cloud folder of every profile on a disk that the
     /// configuration names, enabled or not: the purge reaches the trash
-    /// of the cloud folder of one that has no runtime.
+    /// of the cloud folder of one that has no runtime. A `pull-only`
+    /// profile is not in it, because it deletes nothing in the cloud.
     cloud_folders: Vec<(String, PathBuf)>,
     /// The `userActivity` setting that the idle sources of this host
     /// read; a live change of the key sets it.
@@ -588,7 +589,7 @@ impl MultiProfileRuntime {
             .map(|profile| profile.id.clone())
             .collect();
         let local_roots = local_roots_of(&profiles);
-        let cloud_folders = crate::profiles::cloud_folders_on_a_disk(&profiles);
+        let cloud_folders = cloud_folders_to_purge(&profiles);
         // A profile whose id is the one of a removal that is not over
         // must not start on what the removal still deletes.
         let removals: BTreeMap<String, OpenRemoval> =
@@ -1144,7 +1145,7 @@ impl MultiProfileRuntime {
             .map(|profile| profile.id.clone())
             .collect();
         self.local_roots = local_roots_of(&set.profiles);
-        self.cloud_folders = crate::profiles::cloud_folders_on_a_disk(&set.profiles);
+        self.cloud_folders = cloud_folders_to_purge(&set.profiles);
         self.timeline
             .keep_files_of(|id| set.profiles.iter().any(|profile| profile.id == id));
         let wanted: Vec<ResolvedProfile> = set
@@ -3056,6 +3057,17 @@ fn purge_cloud_trashes(
             ))
         })
         .sum()
+}
+
+/// The id and the cloud folder of each profile of `profiles` whose trash
+/// in a cloud folder on a disk this device purges.
+fn cloud_folders_to_purge(profiles: &[ResolvedProfile]) -> Vec<(String, PathBuf)> {
+    let deletes_in_the_cloud: Vec<ResolvedProfile> = profiles
+        .iter()
+        .filter(|profile| profile.scope.sync_mode.allows_local_to_remote())
+        .cloned()
+        .collect();
+    crate::profiles::cloud_folders_on_a_disk(&deletes_in_the_cloud)
 }
 
 /// The local folders of `profiles`, each one time.
@@ -9708,8 +9720,19 @@ mod tests {
         assert!(!old_day.exists(), "the day past the retention went");
     }
 
-    #[test]
-    fn the_trash_of_a_profile_whose_runtime_still_ends_waits_for_its_end() {
+    /// A profile in `mode` that is turned off, with a day in the trash
+    /// of its cloud folder and an entry in the trash of this device.
+    /// Both are past the retention once the clock goes on for 8 days.
+    struct OffWithTrash {
+        _temp: TempDir,
+        clock: Arc<ManualClock>,
+        profile: ResolvedProfile,
+        multi: MultiProfileRuntime,
+        old_day: PathBuf,
+        entry: PathBuf,
+    }
+
+    fn off_with_trash(mode: SyncMode) -> OffWithTrash {
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
         let cloud = temp.path().join("off-cloud");
@@ -9741,12 +9764,12 @@ mod tests {
             scope: SyncScope {
                 local_root: Some(temp.path().join("off-local")),
                 cloud_root: cloud.to_string_lossy().into_owned(),
-                sync_mode: SyncMode::TwoWay,
+                sync_mode: mode,
             },
             enabled: false,
             invalid: None,
         };
-        let mut multi = MultiProfileRuntime::start_with_state_root(
+        let multi = MultiProfileRuntime::start_with_state_root(
             vec![profile.clone()],
             EventPathFilterOptions::default(),
             Arc::new(StaticMetricsSampler::default()),
@@ -9759,6 +9782,26 @@ mod tests {
             ),
         )
         .expect("multi runtime");
+        OffWithTrash {
+            _temp: temp,
+            clock,
+            profile,
+            multi,
+            old_day,
+            entry,
+        }
+    }
+
+    #[test]
+    fn the_trash_of_a_profile_whose_runtime_still_ends_waits_for_its_end() {
+        let OffWithTrash {
+            _temp,
+            clock,
+            profile,
+            mut multi,
+            old_day,
+            entry,
+        } = off_with_trash(SyncMode::TwoWay);
         // The runtime of the profile, turned off a moment ago, still
         // ends: its thread waits for a call in flight. Both trashes are
         // past the retention.
@@ -9789,6 +9832,20 @@ mod tests {
         multi.tick_all(clock.now_system());
         assert!(!old_day.exists(), "the cloud trash after the end");
         assert!(!entry.exists(), "the trash after the end");
+    }
+
+    /// The trash of a cloud folder is the one of every device, and a
+    /// `pull-only` device deletes nothing in the cloud.
+    #[test]
+    fn the_purge_of_a_pull_only_profile_that_is_off_leaves_the_trash_of_its_cloud_folder() {
+        for (mode, purges) in [(SyncMode::PullOnly, false), (SyncMode::PushOnly, true)] {
+            let mut off = off_with_trash(mode);
+            off.clock.advance_system(Duration::from_secs(8 * 86_400));
+            off.multi.tick_all(off.clock.now_system());
+            off.multi.tick_all(off.clock.now_system());
+            assert!(!off.entry.exists(), "{mode:?}: the trash of this device");
+            assert_eq!(!off.old_day.exists(), purges, "{mode:?}: the cloud trash");
+        }
     }
 
     #[test]

@@ -974,11 +974,12 @@ fn a_refused_trash_command_gives_a_code_on_stdout_with_json() {
         );
     }
 
-    // With no `vapor.json` to read, no one knows every place.
+    // With no `vapor.json` to read, no one knows the mode of a profile,
+    // so a restore refuses before it looks.
     std::fs::write(home.path().join("vapor.json"), "{").expect("damage");
     let answer = vapor(home.path(), &["trash", "restore", "nope", "--json"]);
     assert_eq!(answer.status.code(), Some(1));
-    assert_eq!(json(&answer)["code"], "trash-restore-failed");
+    assert_eq!(json(&answer)["code"], "configuration-unreadable");
 }
 
 /// A removal that is refused, and an id that a removal still holds, give
@@ -1471,10 +1472,11 @@ fn a_list_says_that_the_configuration_cannot_be_read() {
         assert_eq!(json(&trash)["problems"], *problems);
         let trash = stdout(&vapor(home.path(), &["trash", "list"]));
         assert!(trash.contains(problem), "{trash}");
-        // The trash of a cloud folder can hold it: it is not gone.
+        // No mode is known, so a restore refuses before it looks: it
+        // does not say that the item is gone.
         let restore = vapor(home.path(), &["trash", "restore", "nope", "--json"]);
         assert_eq!(stderr(&restore), "");
-        assert_eq!(json(&restore)["code"], "trash-restore-failed");
+        assert_eq!(json(&restore)["code"], "configuration-unreadable");
     }
 
     // The next write repairs the file that is empty.

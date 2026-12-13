@@ -344,6 +344,13 @@ pub fn type_text(guest: &Guest, text: &str) -> Result<(), Failure> {
         .map(drop)
 }
 
+/// Presses the Escape key for the control that has the focus.
+pub fn press_escape(guest: &Guest) -> Result<(), Failure> {
+    guest
+        .sh_ok(&format!("'{}/{DRIVER}' key escape", guest_stage()))
+        .map(drop)
+}
+
 /// The notifications of macOS that are on the screen of the guest.
 pub fn notifications(guest: &Guest) -> Result<Vec<Notification>, Failure> {
     let text = guest.sh_ok(&format!("'{}/{DRIVER}' notifications", guest_stage()))?;

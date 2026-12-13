@@ -208,8 +208,12 @@ nothing. When it refuses because the place changed, the app lists the
 trash again and asks again, also behind another window. The pane names
 each trash folder that the CLI could not read, and each reason why the
 CLI could not tell every place, such as a `vapor.json` that cannot be
-read; with one of them, a list with no item is no empty trash. While
-the pane is not on the screen it starts nothing else.
+read; with one of them, a list with no item is no empty trash. A row
+has Restore only when the list gives its item a `restoresTo`, and Empty
+asks only about a place that the list gives no `refusal`: the CLI
+decides what the sync mode of the profile allows, and the app has no
+rule of its own. While the pane is not on the screen it starts nothing
+else.
 
 An action that the CLI refuses shows the CLI's own message at the
 place of the action: under its button or toggle, or as the second line

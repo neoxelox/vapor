@@ -31,6 +31,12 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
   public var id: ID
   /// Where the item was before Vapor removed it.
   public var originalPath: String
+  /// Where a restore puts the item, when nothing is at that path. `nil`
+  /// when the CLI restores nothing, with a `refusal`.
+  public var restoresTo: String?
+  /// The code with which a restore of the item refuses: in a
+  /// `pull-only` profile the cloud decides what this device has.
+  public var refusal: String?
   public var isFolder: Bool
   /// Why Vapor removed it (`VaporConstants.Trash`). Empty for an item of a cloud folder, whose
   /// trash keeps no reason.
@@ -43,6 +49,8 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
   public init(
     id: ID,
     originalPath: String,
+    restoresTo: String?,
+    refusal: String? = nil,
     isFolder: Bool = false,
     reason: String = "",
     removedAtMs: UInt64 = 0,
@@ -50,6 +58,8 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
   ) {
     self.id = id
     self.originalPath = originalPath
+    self.restoresTo = restoresTo
+    self.refusal = refusal
     self.isFolder = isFolder
     self.reason = reason
     self.removedAtMs = removedAtMs
@@ -57,6 +67,10 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
   }
 
   public var name: String { URL(filePath: originalPath).lastPathComponent }
+
+  /// The profile only receives files from the cloud, so this device
+  /// restores nothing of it.
+  public var isPulledOnly: Bool { refusal == VaporConstants.Trash.refusedPullOnly }
 
   /// When Vapor removed the item: the day and the time, or the day alone
   /// where the trash keeps no time.
@@ -106,6 +120,9 @@ public struct TrashListing: Equatable, Sendable {
   public var items: [TrashItem]
   /// What names the set of items that a place held at this read.
   public var marks: [TrashPlace: String]
+  /// The places that the CLI does not empty: the trash of the cloud
+  /// folder of a `pull-only` profile, which deletes nothing in the cloud.
+  public var keptPlaces: Set<TrashPlace>
   public var unread: [UnreadTrash]
   /// Why the CLI could not tell every place, such as a `vapor.json` that
   /// cannot be read, in its own words. Items can be missing then, of any
@@ -113,28 +130,43 @@ public struct TrashListing: Equatable, Sendable {
   public var problems: [String]
 
   public init(
-    items: [TrashItem] = [], marks: [TrashPlace: String] = [:], unread: [UnreadTrash] = [],
-    problems: [String] = []
+    items: [TrashItem] = [], marks: [TrashPlace: String] = [:],
+    keptPlaces: Set<TrashPlace> = [], unread: [UnreadTrash] = [], problems: [String] = []
   ) {
     self.items = items
     self.marks = marks
+    self.keptPlaces = keptPlaces
     self.unread = unread
     self.problems = problems
   }
 
   /// The question of Empty about one place, `nil` when it holds nothing
-  /// or changed since this list.
+  /// that this device may delete, or changed since this list.
   public func question(about place: TrashPlace) -> TrashPane.EmptyQuestion? {
     let items = items.map(\.id).filter { $0.place == place }
-    guard !items.isEmpty, let mark = marks[place] else {
+    guard !items.isEmpty, !keptPlaces.contains(place), let mark = marks[place] else {
       return nil
     }
     return TrashPane.EmptyQuestion(place: place, items: Set(items), mark: mark)
   }
 }
 
-/// Why the CLI did not restore an item, where it gives a cause that the
-/// app has its own words for.
+/// Where a restore put an item (`vapor trash restore --json`).
+public struct RestoredItem: Equatable, Sendable {
+  /// The path that the restore aimed at.
+  public var aimedAt: String
+  /// Where the item is: `aimedAt`, or a path next to it when that one
+  /// was taken.
+  public var path: String
+
+  public init(aimedAt: String, path: String) {
+    self.aimedAt = aimedAt
+    self.path = path
+  }
+}
+
+/// Why the CLI did not restore an item, or did not empty a place, where
+/// it gives a cause that the app has its own words for.
 public enum RestoreRefusal: Error {
   /// Another command restores or removes the item at this moment.
   case inUse
@@ -142,12 +174,15 @@ public enum RestoreRefusal: Error {
   case gone
   /// Something that is no folder is where a folder of the old path was.
   case blocked
+  /// The profile became `pull-only` since the list.
+  case pullOnly
 
   init?(code: String) {
     switch code {
     case VaporConstants.Trash.refusedInUse: self = .inUse
     case VaporConstants.Trash.refusedGone: self = .gone
     case VaporConstants.Trash.refusedBlocked: self = .blocked
+    case VaporConstants.Trash.refusedPullOnly: self = .pullOnly
     default: return nil
     }
   }
@@ -205,15 +240,21 @@ public struct TrashPane: Equatable, Sendable {
     }
   }
 
-  /// An item that came back next to its old path, because that path was
-  /// taken.
-  public struct RestoredBeside: Equatable, Sendable {
+  /// An item that came back at another path than its old one.
+  public struct RestoredElsewhere: Equatable, Sendable {
     public var item: TrashItem
-    public var path: String
+    public var restored: RestoredItem
 
-    public init(item: TrashItem, path: String) {
+    public var path: String { restored.path }
+
+    /// The path where it goes back was taken. Without this, the item was
+    /// in a cloud folder that a mirror fills from this device, so it came
+    /// back to the local folder.
+    public var isBeside: Bool { restored.path != restored.aimedAt }
+
+    public init(item: TrashItem, restored: RestoredItem) {
       self.item = item
-      self.path = path
+      self.restored = restored
     }
   }
 
@@ -236,7 +277,7 @@ public struct TrashPane: Equatable, Sendable {
   /// What the last restores did, where the list alone does not say it.
   /// Two that ran side by side have a result each.
   public var refused: [RefusedRestore] = []
-  public var restoredBeside: [RestoredBeside] = []
+  public var restoredElsewhere: [RestoredElsewhere] = []
   /// What Empty asks now.
   public var question: EmptyQuestion?
   /// What Empty asks after it, one for each place that held items when
@@ -277,6 +318,14 @@ public struct TrashPane: Equatable, Sendable {
     return found.items.contains { found.marks[$0.id.place] == nil }
   }
 
+  /// Whether this device may delete one of these items.
+  public func canDelete(anyOf items: [TrashItem]) -> Bool {
+    guard case .read(let found) = listing else {
+      return false
+    }
+    return items.contains { !found.keptPlaces.contains($0.id.place) }
+  }
+
   /// Empty can ask: no other change of the trash runs, and the list is
   /// what the CLI compares with.
   public var canBeEmptied: Bool {
@@ -290,7 +339,7 @@ public struct TrashPane: Equatable, Sendable {
 
   public mutating func forgetRestores() {
     refused = []
-    restoredBeside = []
+    restoredElsewhere = []
   }
 
   /// A restore or an Empty of this place ended and took these items out

@@ -60,7 +60,8 @@ or durable state in Swift.
      which one has no undo; the app confirms that one first.
    - Trash pane: what Vapor removed for the selected profile, with a
      Restore for each item and one Empty that asks first, once for each
-     place. The CLI moves and deletes; the app names the item and the
+     place, where the sync mode allows them. The CLI moves and deletes,
+     and says what the mode allows; the app names the item and the
      place.
    - Consumes Keychain via macOS-native APIs (production `SecretStore`
      implementation in `core/platform/secrets/macos.rs`).

@@ -15,6 +15,7 @@
 //   vapor-vm-driver click <app> <selector> [--within <selector>] [--hold <ms>]
 //                         [--until <selector>] [--stop-at <text> <file>]
 //   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
+//   vapor-vm-driver key escape
 //   vapor-vm-driver type <text>
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
@@ -528,6 +529,21 @@ case "type":
     }
   }
   printJSON(["typed": typed.count])
+
+case "key":
+  // Goes where `type` goes. Escape has the same code on every keyboard.
+  let keys: [String: CGKeyCode] = ["escape": 53]
+  guard let name = rest.first, let code = keys[name] else {
+    fail(.usage, "key expects one of: \(keys.keys.sorted().joined(separator: ", "))")
+  }
+  for down in [true, false] {
+    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+      fail(.actionFailed, "could not make the key events")
+    }
+    event.post(tap: .cghidEventTap)
+    usleep(20_000)
+  }
+  printJSON(["key": name])
 
 case "notifications":
   printJSON(

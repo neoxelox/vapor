@@ -289,6 +289,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: trash_keeps_cloud_deletions,
         },
         Scenario {
+            id: "S221",
+            name: "a-mirror-and-the-trash",
+            proves: "in push-only, vapor trash list says that an item of the cloud folder goes back to the local folder, and vapor trash restore puts it there: the mirror sends it, and it stays in both folders; in pull-only, the list gives no path and the code trash-pull-only for each item, a restore of an item of either place and an empty of the cloud folder refuse with that code and change nothing, and a plain empty removes what is on this device only and names the place that it passed over",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_mirror_and_the_trash,
+        },
+        Scenario {
             id: "S72",
             name: "sync-now-after-a-full-cloud",
             proves: "an upload that finds the cloud folder's volume full is not failed: the profile reports that uploads wait; once there is room, vapor reconcile tries the waiting upload at once, with no wait for the next automatic try",
@@ -552,6 +560,135 @@ fn one_way_mode_asks_first(ctx: &mut Ctx) -> Result<(), Failure> {
         CONVERGE_TIMEOUT,
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn a_mirror_and_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    let names = ["back.txt", "cloud.txt", "device.txt"];
+    for name in names {
+        write_file(&home.local.join("docs").join(name), format!("{name}\n"))?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The one entry of `name`, which is in the trash at `location`.
+    let entry_of = |location: &str, name: &str| -> Option<serde_json::Value> {
+        let listed = cli.json(&["trash", "list", "--json"]).ok()?;
+        listed["entries"]
+            .as_array()?
+            .iter()
+            .find(|entry| {
+                entry["location"] == location
+                    && entry["originalPath"]
+                        .as_str()
+                        .is_some_and(|path| std::path::Path::new(path).ends_with(name))
+            })
+            .cloned()
+    };
+    let entry = |location: &str, name: &str| {
+        entry_of(location, name).ok_or_else(|| Failure::new(format!("{name} is in no trash")))
+    };
+    fs::remove_file(home.local.join("docs/back.txt"))?;
+    fs::remove_file(home.local.join("docs/cloud.txt"))?;
+    fs::remove_file(home.cloud.join("docs/device.txt"))?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the three files in the trash", || {
+        entry_of("cloud", "back.txt").is_some()
+            && entry_of("cloud", "cloud.txt").is_some()
+            && entry_of("device", "device.txt").is_some()
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+
+    // In push-only the local folder is the source of truth: the mirror
+    // would remove a file that came back in the cloud folder alone.
+    cli.config_set("syncMode", "push-only")?;
+    let second = ctx.start_daemon_confirming_one_way()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let back = entry("cloud", "back.txt")?;
+    let local = home.local.join("docs/back.txt");
+    let names_the_local_file = |path: &serde_json::Value| {
+        path.as_str()
+            .is_some_and(|path| std::path::Path::new(path) == local)
+    };
+    ensure!(
+        names_the_local_file(&back["restoresTo"]) && back["refusal"].is_null(),
+        "the list must say that the item goes back to the local folder: {back}"
+    );
+    let id = back["id"].as_str().unwrap_or_default();
+    let restored = cli.json(&["trash", "restore", id, "--json"])?;
+    ensure!(
+        restored["location"] == "cloud" && names_the_local_file(&restored["restoredTo"]),
+        "the item of the cloud folder must come back to the local folder: {restored}"
+    );
+    ctx.wait_same_content(&local, &home.cloud.join("docs/back.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for copy in [&local, &home.cloud.join("docs/back.txt")] {
+        ensure!(
+            read_string(copy)? == "back.txt\n",
+            "the mirror changed {} after the restore",
+            copy.display()
+        );
+    }
+    ensure!(
+        entry_of("cloud", "back.txt").is_none(),
+        "the restored item is in the trash of the cloud folder still"
+    );
+    ctx.stop_daemon(second)?;
+
+    // In pull-only the cloud decides what this device has.
+    cli.config_set("syncMode", "pull-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let refused = |args: &[&str]| -> Result<(), Failure> {
+        let answer = cli.run(args)?;
+        let refusal: serde_json::Value = serde_json::from_str(&answer.stdout).unwrap_or_default();
+        ensure!(
+            !answer.success() && refusal["code"] == "trash-pull-only",
+            "{args:?} must refuse with the code trash-pull-only: {}{}",
+            answer.stdout,
+            answer.stderr
+        );
+        Ok(())
+    };
+    for (location, name) in [("cloud", "cloud.txt"), ("device", "device.txt")] {
+        let item = entry(location, name)?;
+        ensure!(
+            item["restoresTo"].is_null() && item["refusal"] == "trash-pull-only",
+            "the list must say that no restore of {name} is there: {item}"
+        );
+        let id = item["id"].as_str().unwrap_or_default();
+        refused(&["trash", "restore", id, "--json"])?;
+    }
+    let cloud_only = ["trash", "empty", "--location", "cloud", "--yes", "--json"];
+    refused(&cloud_only)?;
+    ensure!(
+        entry_of("cloud", "cloud.txt").is_some() && entry_of("device", "device.txt").is_some(),
+        "a refusal changed the trash: {}",
+        cli.ok(&["trash", "list", "--json"])?
+    );
+
+    let emptied = cli.json(&["trash", "empty", "--yes", "--json"])?;
+    ensure!(
+        emptied["device"] == 1
+            && emptied["cloud"] == 0
+            && emptied["passedOver"][0]["refusal"] == "trash-pull-only",
+        "a plain empty must remove the item of this device only: {emptied}"
+    );
+    entry("cloud", "cloud.txt")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !home.local.join("docs/cloud.txt").exists()
+            && !home.cloud.join("docs/cloud.txt").exists()
+            && !home.local.join("docs/device.txt").exists()
+            && !home.cloud.join("docs/device.txt").exists(),
+        "a refused restore put a file back"
+    );
     Ok(())
 }
 

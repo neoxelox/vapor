@@ -2753,7 +2753,9 @@ impl DaemonRuntime {
     /// paused profile, and one held behind a question, purge too. The
     /// trash of the cloud root waits for the root: before its first take
     /// and while it is held behind a question about it, the folder at
-    /// its path can be another one.
+    /// its path can be another one. A `pull-only` profile leaves that
+    /// trash as it is, because it deletes nothing in the cloud: a device
+    /// that can put a file there purges it.
     fn purge_trash_if_due(&mut self, now: SystemTime) {
         if let Some(purged) = self.trash_purge.as_mut().and_then(|call| call.take()) {
             self.trash_purge = None;
@@ -2785,7 +2787,9 @@ impl DaemonRuntime {
             last.is_none_or(|last| now_inst.saturating_duration_since(last) >= interval)
         };
         let local_due = due(self.last_trash_purge_inst);
-        let cloud_due = self.cloud_root_ready && due(self.last_cloud_trash_purge_inst);
+        let cloud_due = self.cloud_root_ready
+            && self.sync_scope.sync_mode.allows_local_to_remote()
+            && due(self.last_cloud_trash_purge_inst);
         if local_due {
             self.last_trash_purge_inst = Some(now_inst);
         }
@@ -29562,6 +29566,32 @@ mod tests {
             trash_root.join("1970-01-01").exists(),
             "inside the retention"
         );
+    }
+
+    /// The trash of a cloud folder is the one of every device, and a
+    /// `pull-only` device deletes nothing in the cloud.
+    #[test]
+    fn a_pull_only_profile_does_not_purge_the_trash_of_the_cloud_folder() {
+        for (mode, purges) in [
+            (vapor_shared::SyncMode::PullOnly, false),
+            (vapor_shared::SyncMode::PushOnly, true),
+        ] {
+            let mut fixture = BidirectionalFixture::new_with_mode(mode);
+            let old_day = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root)
+                .join("1969-11-01");
+            std::fs::create_dir_all(&old_day).expect("day");
+            std::fs::write(old_day.join("f.bin"), b"f").expect("file");
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                fixture._temp.path().join("trash/default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+
+            fixture.converge(4);
+
+            assert_eq!(!old_day.exists(), purges, "{mode:?}");
+        }
     }
 
     #[test]

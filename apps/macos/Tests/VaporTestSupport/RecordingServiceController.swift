@@ -23,8 +23,9 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var trash: [TrashItem] = []
     var unreadTrash: [UnreadTrash] = []
     var trashProblems: [String] = []
-    var restoredPaths: [TrashItem.ID: String] = [:]
+    var restored: [TrashItem.ID: RestoredItem] = [:]
     var itemsInUse: Set<TrashItem.ID> = []
+    var keptPlaces: Set<TrashPlace> = []
     var autoLaunchEnabled = true
     var profiles: [SyncProfile] = []
 
@@ -113,10 +114,17 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     set { lock.withLock { answers.trashProblems = newValue } }
   }
 
-  /// Where a restore puts an item, when that is not its old path.
-  public var restoredPaths: [TrashItem.ID: String] {
-    get { lock.withLock { answers.restoredPaths } }
-    set { lock.withLock { answers.restoredPaths = newValue } }
+  /// What a restore answers, when it is not the path that the list
+  /// gave for the item.
+  public var restored: [TrashItem.ID: RestoredItem] {
+    get { lock.withLock { answers.restored } }
+    set { lock.withLock { answers.restored = newValue } }
+  }
+
+  /// The places whose trash this device does not empty.
+  public var keptPlaces: Set<TrashPlace> {
+    get { lock.withLock { answers.keptPlaces } }
+    set { lock.withLock { answers.keptPlaces = newValue } }
   }
 
   /// The items that an empty passes over.
@@ -252,19 +260,20 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     try record("trash")
     return lock.withLock {
       TrashListing(
-        items: answers.trash, marks: answers.marks,
+        items: answers.trash, marks: answers.marks, keptPlaces: answers.keptPlaces,
         unread: answers.unreadTrash, problems: answers.trashProblems)
     }
   }
 
-  public func restore(_ item: TrashItem.ID) throws -> String {
+  public func restore(_ item: TrashItem.ID) throws -> RestoredItem {
     try record("restore(\(item.profileId) \(item.location.rawValue) \(item.entry))")
     return try lock.withLock {
       guard let index = answers.trash.firstIndex(where: { $0.id == item }) else {
         throw Failure()
       }
-      let old = answers.trash.remove(at: index).originalPath
-      return answers.restoredPaths[item] ?? old
+      let removed = answers.trash.remove(at: index)
+      let aimedAt = removed.restoresTo ?? removed.originalPath
+      return answers.restored[item] ?? RestoredItem(aimedAt: aimedAt, path: aimedAt)
     }
   }
 

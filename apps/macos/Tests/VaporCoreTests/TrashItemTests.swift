@@ -13,7 +13,7 @@ func aDayOfTheCloudTrashIsTheSameDayInEveryTimeZone() throws {
   func time(_ location: TrashLocation) -> String {
     TrashItem(
       id: TrashItem.ID(profileId: "work", location: location, entry: "1"),
-      originalPath: "/w/a.txt", removedAtMs: day
+      originalPath: "/w/a.txt", restoresTo: "/w/a.txt", removedAtMs: day
     )
     .removalTime(in: locale, timeZone: newYork)
     .replacingOccurrences(of: "\u{202F}", with: " ")

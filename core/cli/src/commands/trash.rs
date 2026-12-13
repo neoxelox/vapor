@@ -11,6 +11,13 @@
 //! reach: the one of a
 //! profile that is disabled, and on this device the one of a profile
 //! that left `vapor.json`, hold the user's files as much as the others.
+//!
+//! The sync mode of a profile says what this device may do with its
+//! trash. In `pull-only` the cloud decides what the device has, so
+//! nothing is restored, and the trash of the cloud folder is not
+//! emptied. In `push-only` a file of the cloud folder comes back to the
+//! local folder, and the mirror sends it to the cloud: a file that came
+//! back in the cloud alone would go again.
 //! Design: `docs/architecture/data-flow.md` §Remote to local.
 
 use std::collections::BTreeMap;
@@ -18,13 +25,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use vapor_daemon::profiles::resolve_profiles;
+use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
 use vapor_daemon::root_identity::{RootSide, stored_identity};
 use vapor_daemon::trash::{LocalTrash, RestoreRefusal, TrashEntry, mark_of, restore_refusal};
 use vapor_platform::fs_ops::FirstFailure;
 use vapor_providers::filesystem::{
     CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, cloud_trash_root,
 };
+use vapor_shared::SyncMode;
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::trash as codes;
 use vapor_shared::paths::stored_name;
@@ -52,6 +60,11 @@ pub struct TrashEntryJson {
     pub reason: String,
     pub discarded_at_ms: u64,
     pub size_bytes: u64,
+    /// Where a restore puts the item, when nothing is at that path.
+    /// `None` with a `refusal`.
+    pub restores_to: Option<PathBuf>,
+    /// The code with which a restore of the item refuses.
+    pub refusal: Option<&'static str>,
 }
 
 /// What the trash of one profile in one place holds.
@@ -64,6 +77,8 @@ pub struct TrashPlaceJson {
     pub size_bytes: u64,
     /// Changes when the set of items changes. `empty --mark` takes it.
     pub mark: String,
+    /// The code with which an empty of the place refuses.
+    pub refusal: Option<&'static str>,
 }
 
 /// Why a place is not in the list, or not all of it.
@@ -106,6 +121,9 @@ pub struct RestoreReport {
     pub profile_id: String,
     pub location: Location,
     pub id: String,
+    /// The path that the restore aimed at. `restoredTo` is another one
+    /// when that path was taken.
+    pub restores_to: PathBuf,
     pub restored_to: PathBuf,
 }
 
@@ -117,10 +135,168 @@ pub struct EmptyReport {
     pub removed: usize,
     pub device: usize,
     pub cloud: usize,
+    pub passed_over: Vec<PassedOverPlaceJson>,
 }
 
-fn to_json(entry: TrashEntry) -> TrashEntryJson {
+/// A place that holds items and that `empty` leaves as it is.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassedOverPlaceJson {
+    pub profile_id: String,
+    pub location: Location,
+    pub refusal: &'static str,
+    pub reason: String,
+}
+
+/// What decides whether this device may put an item of a trash back,
+/// and where: the profiles of `vapor.json` and their sync modes.
+struct Rules {
+    profiles: Vec<ResolvedProfile>,
+    /// The local folder of each profile of `profiles`, as `vapor.json`
+    /// writes it and with its links resolved: the trash of this device
+    /// keeps the second form.
+    local_folders: Vec<Vec<PathBuf>>,
+    /// `false` with a `vapor.json` that cannot be used. The daemon syncs
+    /// nothing with it, so the mode of no profile is known.
+    modes_known: bool,
+}
+
+/// Why this device puts no item of a place back, or does not empty it.
+#[derive(Clone, Debug, PartialEq)]
+enum Held {
+    /// `vapor.json` cannot be used, so the mode of no profile is known.
+    ModesUnknown,
+    /// The profile is `pull-only`: the cloud decides what the device has.
+    PullOnly(String),
+    /// The profile is `push-only` and has no local folder for a file of
+    /// its cloud folder to come back to.
+    NoLocalFolder(String),
+}
+
+impl Held {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::ModesUnknown => vapor_shared::constants::config::REFUSAL_UNREADABLE,
+            Self::PullOnly(_) => codes::REFUSED_PULL_ONLY,
+            Self::NoLocalFolder(_) => codes::REFUSED_RESTORE,
+        }
+    }
+
+    /// The refusal of a restore of the item `id`.
+    fn restore_refusal(&self, id: &str) -> Refusal {
+        let message = match self {
+            Self::ModesUnknown => format!(
+                "vapor.json cannot be used, so the sync mode of the profile of trash entry {id} \
+                 is not known, and nothing was restored. Correct vapor.json, then restore it again"
+            ),
+            Self::PullOnly(profile) => format!(
+                "profile {profile} is pull-only: the cloud decides what this device has, so \
+                 nothing was restored. Restore the file in the cloud, or on a device that can \
+                 change the cloud folder"
+            ),
+            Self::NoLocalFolder(profile) => format!(
+                "profile {profile} is push-only and has no local folder, so nothing was restored: \
+                 a file that came back in the cloud folder alone would go again"
+            ),
+        };
+        Refusal {
+            code: self.code(),
+            message,
+        }
+    }
+}
+
+impl Rules {
+    fn new(config: &VaporConfig, modes_known: bool) -> Self {
+        let profiles = resolve_profiles(config);
+        let local_folders = profiles
+            .iter()
+            .map(|profile| {
+                let Some(written) = profile.scope.local_root.clone() else {
+                    return Vec::new();
+                };
+                let resolved = vapor_shared::paths::canonicalize(&written).ok();
+                std::iter::once(written).chain(resolved).collect::<Vec<_>>()
+            })
+            .collect();
+        Self {
+            profiles,
+            local_folders,
+            modes_known,
+        }
+    }
+
+    fn pulls(profile: &ResolvedProfile) -> bool {
+        profile.scope.sync_mode == SyncMode::PullOnly
+    }
+
+    /// Why this device does not change the trash of the cloud folder of
+    /// `profile_id`.
+    fn cloud_held(&self, profile_id: &str) -> Option<Held> {
+        if !self.modes_known {
+            return Some(Held::ModesUnknown);
+        }
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == profile_id && Self::pulls(profile))
+            .map(|profile| Held::PullOnly(profile.id.clone()))
+    }
+
+    /// Where a restore puts the item of the trash of `profile_id` in
+    /// `location` that was at `original`. A profile in `pull-only`
+    /// restores nothing, wherever the path is. Nothing mirrors the path
+    /// of an item of this device that is not in the local folder of its
+    /// profile now (a profile that left `vapor.json`, or one that moved
+    /// its folder), so it goes back, but not into the folder that a
+    /// `pull-only` profile has now.
+    fn restores_to(
+        &self,
+        profile_id: &str,
+        location: Location,
+        original: &Path,
+    ) -> Result<PathBuf, Held> {
+        if !self.modes_known {
+            return Err(Held::ModesUnknown);
+        }
+        let holds = |index: usize| {
+            self.local_folders[index]
+                .iter()
+                .any(|folder| original.starts_with(folder))
+        };
+        let own = self
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id);
+        if let Some(index) = own {
+            let profile = &self.profiles[index];
+            if Self::pulls(profile) {
+                return Err(Held::PullOnly(profile.id.clone()));
+            }
+            if location == Location::Cloud && profile.scope.sync_mode == SyncMode::PushOnly {
+                let Some(local_root) = &profile.scope.local_root else {
+                    return Err(Held::NoLocalFolder(profile.id.clone()));
+                };
+                if let Ok(relative) = original.strip_prefix(&profile.scope.cloud_root) {
+                    return Ok(local_root.join(relative));
+                }
+            }
+        }
+        if location == Location::Device && !own.is_some_and(holds) {
+            let holder = (0..self.profiles.len())
+                .find(|&index| Self::pulls(&self.profiles[index]) && holds(index));
+            if let Some(index) = holder {
+                return Err(Held::PullOnly(self.profiles[index].id.clone()));
+            }
+        }
+        Ok(original.to_path_buf())
+    }
+}
+
+fn to_json(entry: TrashEntry, rules: &Rules) -> TrashEntryJson {
+    let restores_to = rules.restores_to(&entry.profile_id, Location::Device, &entry.original_path);
     TrashEntryJson {
+        refusal: restores_to.as_ref().err().map(Held::code),
+        restores_to: restores_to.ok(),
         profile_id: entry.profile_id,
         location: Location::Device,
         id: entry.id,
@@ -272,12 +448,16 @@ impl CloudTrashOf {
         mark_of(self.trash.file_keys())
     }
 
-    fn to_json(&self, entry: CloudTrashEntry) -> TrashEntryJson {
+    fn to_json(&self, entry: CloudTrashEntry, rules: &Rules) -> TrashEntryJson {
+        let original_path = self.cloud_root.join(entry.original_path.as_str());
+        let restores_to = rules.restores_to(&self.profile_id, Location::Cloud, &original_path);
         TrashEntryJson {
+            refusal: restores_to.as_ref().err().map(Held::code),
+            restores_to: restores_to.ok(),
             profile_id: self.profile_id.clone(),
             location: Location::Cloud,
             id: entry.id,
-            original_path: self.cloud_root.join(entry.original_path.as_str()),
+            original_path,
             kind: "file".to_string(),
             reason: String::new(),
             discarded_at_ms: entry.discarded_at_ms,
@@ -312,9 +492,8 @@ fn cloud_trashes(
     let mut trashes = Vec::new();
     let mut unread = Vec::new();
     let mut complete = true;
-    for (profile_id, cloud_root) in
-        vapor_daemon::profiles::cloud_folders_on_a_disk(&resolve_profiles(config))
-    {
+    let profiles = resolve_profiles(config);
+    for (profile_id, cloud_root) in vapor_daemon::profiles::cloud_folders_on_a_disk(&profiles) {
         if profile.is_some_and(|profile| profile != profile_id) {
             continue;
         }
@@ -572,12 +751,14 @@ fn mark_of_entries<'a>(entries: impl Iterator<Item = &'a TrashEntry>) -> String 
 /// read.
 pub fn list_trash(
     config: &VaporConfig,
+    modes_known: bool,
     trash_root: &Path,
     device_id: &str,
     state_directory: &Path,
     location: Option<Location>,
 ) -> TrashListReport {
     let mut report = TrashListReport::default();
+    let rules = Rules::new(config, modes_known);
     if location != Some(Location::Cloud) {
         let look = device_trashes(config, trash_root, device_id, state_directory, None);
         report.unread.extend(look.unread);
@@ -596,8 +777,11 @@ pub fn list_trash(
                 count: entries.len(),
                 size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
                 mark: mark_of_entries(entries.iter()),
+                refusal: None,
             });
-            report.entries.extend(entries.into_iter().map(to_json));
+            report
+                .entries
+                .extend(entries.into_iter().map(|entry| to_json(entry, &rules)));
         }
     }
     if location != Some(Location::Device) {
@@ -611,10 +795,13 @@ pub fn list_trash(
                 count: entries.len(),
                 size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
                 mark: cloud.mark(),
+                refusal: rules.cloud_held(&cloud.profile_id).as_ref().map(Held::code),
             });
-            report
-                .entries
-                .extend(entries.into_iter().map(|entry| cloud.to_json(entry)));
+            report.entries.extend(
+                entries
+                    .into_iter()
+                    .map(|entry| cloud.to_json(entry, &rules)),
+            );
         }
     }
     report.places.retain(|place| place.count > 0);
@@ -639,9 +826,11 @@ fn is_blocked(path: &Path) -> bool {
 
 /// Puts one entry back. `profile` says which one when more than one
 /// profile holds the id, and `location` limits the search to one place.
-/// A refusal names its cause only where a look of its own found it.
-/// `config_was_read` is `false` with a `vapor.json` that names no
-/// profile because it cannot be read: then no one knows every place.
+/// A refusal names its cause only where a look of its own found it, and
+/// a restore that the mode of the profile does not allow changes
+/// nothing. `config_was_read` is `false` with a `vapor.json` that cannot
+/// be used: then no one knows every place, nor the mode of a profile,
+/// and the restore refuses before it looks for the item.
 #[allow(clippy::too_many_arguments)]
 pub fn restore(
     config: &VaporConfig,
@@ -653,8 +842,12 @@ pub fn restore(
     profile: Option<&str>,
     location: Option<Location>,
 ) -> Result<RestoreReport, Refusal> {
+    if !config_was_read {
+        return Err(Held::ModesUnknown.restore_refusal(id));
+    }
+    let rules = Rules::new(config, true);
     let mut on_device: Vec<(String, LocalTrash, PathBuf)> = Vec::new();
-    let mut all_read = config_was_read;
+    let mut all_read = true;
     if location != Some(Location::Cloud) {
         let look = device_trashes(config, trash_root, device_id, state_directory, profile);
         all_read &= look.complete;
@@ -689,7 +882,7 @@ pub fn restore(
                 })?
                 .and_then(|held| entries.iter().find(|entry| entry.id == held).cloned());
             if let Some(entry) = held {
-                let entry = cloud.to_json(entry);
+                let entry = cloud.to_json(entry, &rules);
                 in_cloud.push((cloud, entry));
             }
         }
@@ -717,6 +910,11 @@ pub fn restore(
             ),
         });
     }
+    let allowed = |profile_id: &str, location: Location, original: &Path| {
+        rules
+            .restores_to(profile_id, location, original)
+            .map_err(|held| held.restore_refusal(id))
+    };
     let cause_at = |original: &Path| {
         if is_blocked(original) {
             codes::REFUSED_BLOCKED
@@ -725,6 +923,7 @@ pub fn restore(
         }
     };
     if let Some((profile_id, trash, original)) = on_device.first() {
+        let restores_to = allowed(profile_id, Location::Device, original)?;
         let restored_to = trash.restore(id).map_err(|error| Refusal {
             code: match restore_refusal(&error) {
                 Some(RestoreRefusal::InUse) => codes::REFUSED_IN_USE,
@@ -737,6 +936,7 @@ pub fn restore(
             profile_id: profile_id.clone(),
             location: Location::Device,
             id: id.to_string(),
+            restores_to,
             restored_to,
         });
     }
@@ -754,11 +954,33 @@ pub fn restore(
             }
         });
     };
-    let restored_to = cloud.trash.restore(&entry.id).map_err(|error| Refusal {
+    let target = allowed(&cloud.profile_id, Location::Cloud, &entry.original_path)?;
+    let restored_to = if target == entry.original_path {
+        cloud
+            .trash
+            .restore(&entry.id)
+            .map(|restored| cloud.cloud_root.join(restored.as_str()))
+    } else {
+        let local = local_folder_of(
+            &rules.profiles,
+            &cloud.profile_id,
+            trash_root,
+            state_directory,
+        )
+        .map_err(|reason| Refusal {
+            code: codes::REFUSED_RESTORE,
+            message: format!("cannot restore trash entry {id}: {reason}"),
+        })?;
+        let day = entry.id.split('/').next().unwrap_or(&entry.id);
+        cloud.trash.take_out(&entry.id, |file| {
+            local.bring_in(file, &target, &entry.id, day)
+        })
+    }
+    .map_err(|error| Refusal {
         code: if error.kind == vapor_shared::ProviderErrorKind::NotFound {
             codes::REFUSED_GONE
         } else {
-            cause_at(&entry.original_path)
+            cause_at(&target)
         },
         message: format!("cannot restore trash entry {id}: {}", error.message),
     })?;
@@ -766,8 +988,36 @@ pub fn restore(
         profile_id: cloud.profile_id.clone(),
         location: Location::Cloud,
         id: entry.id.clone(),
-        restored_to: cloud.cloud_root.join(restored_to.as_str()),
+        restores_to: target,
+        restored_to,
     })
+}
+
+/// The local folder of `profile_id` for a file that comes from the trash
+/// of its cloud folder. The error says why nothing can go there: the
+/// folder is not there, or it is not the one that the profile syncs.
+fn local_folder_of(
+    profiles: &[ResolvedProfile],
+    profile_id: &str,
+    trash_root: &Path,
+    state_directory: &Path,
+) -> Result<LocalTrash, String> {
+    let local_root = profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .and_then(|profile| profile.scope.local_root.clone())
+        .ok_or_else(|| format!("profile {profile_id} has no local folder"))?;
+    let database =
+        vapor_shared::runtime_paths::profile_database_path_in(state_directory, profile_id);
+    match is_the_adopted_folder(&local_root, &database) {
+        Ok(true) => Ok(LocalTrash::open(profile_id, trash_root.join(profile_id))
+            .with_sync_root(Some(local_root))),
+        Ok(false) => Err(format!(
+            "{} is not the folder that profile {profile_id} synced",
+            local_root.display()
+        )),
+        Err((_, reason)) => Err(format!("{}: {reason}", local_root.display())),
+    }
 }
 
 /// One place that `empty` removes from, with what it holds now.
@@ -807,18 +1057,59 @@ impl EmptyPlace {
     }
 }
 
-/// What `empty` would remove, place by place: the trash of this device
-/// first, then the trash of each cloud folder on a disk. A place that
-/// holds nothing is left out.
+/// What `empty` would remove, place by place, and what it passes over.
+pub struct ToEmpty {
+    pub places: Vec<EmptyPlace>,
+    pub passed_over: Vec<PassedOverPlaceJson>,
+    modes_known: bool,
+}
+
+impl ToEmpty {
+    /// Why `empty` refuses, when the caller asked for `location` and it
+    /// may remove nothing that is there.
+    pub fn refusal(&self, location: Option<Location>) -> Option<Refusal> {
+        if location != Some(Location::Cloud) || !self.places.is_empty() {
+            return None;
+        }
+        if !self.modes_known {
+            return Some(Refusal {
+                code: vapor_shared::constants::config::REFUSAL_UNREADABLE,
+                message: "vapor.json cannot be used, so the sync mode of no profile is known: \
+                          no trash of a cloud folder was emptied. Correct vapor.json, then empty \
+                          it again"
+                    .to_string(),
+            });
+        }
+        let reasons: Vec<&str> = self
+            .passed_over
+            .iter()
+            .map(|place| place.reason.as_str())
+            .collect();
+        Some(Refusal {
+            code: self.passed_over.first()?.refusal,
+            message: reasons.join("; "),
+        })
+    }
+}
+
+/// What `empty` would remove: the trash of this device first, then the
+/// trash of each cloud folder on a disk. The cloud folder of a
+/// `pull-only` profile is passed over: its trash is the one of every
+/// device, and this device deletes nothing in the cloud. So is every
+/// cloud folder when `modes_known` is `false`, with a `vapor.json` that
+/// cannot be used; then an empty of the cloud folders alone looks for
+/// none, and refuses. A place that holds nothing is left out.
 pub fn empty_places(
     config: &VaporConfig,
+    modes_known: bool,
     trash_root: &Path,
     device_id: &str,
     state_directory: &Path,
     profile: Option<&str>,
     location: Option<Location>,
-) -> Vec<EmptyPlace> {
+) -> ToEmpty {
     let mut places = Vec::new();
+    let mut passed_over = Vec::new();
     if location != Some(Location::Cloud) {
         let trashes =
             device_trashes(config, trash_root, device_id, state_directory, profile).trashes;
@@ -831,9 +1122,34 @@ pub fn empty_places(
             cloud: None,
         });
     }
-    if location != Some(Location::Device) {
+    if location != Some(Location::Device) && (modes_known || location.is_none()) {
+        let rules = Rules::new(config, modes_known);
         for cloud in cloud_trashes(config, state_directory, profile).trashes {
             let entries = cloud.entries();
+            if let Some(held) = rules.cloud_held(&cloud.profile_id) {
+                if !entries.is_empty() {
+                    let folder = cloud.cloud_root.display();
+                    passed_over.push(PassedOverPlaceJson {
+                        reason: match &held {
+                            Held::PullOnly(profile) => format!(
+                                "profile {profile} is pull-only: it deletes nothing in the \
+                                 cloud, so it does not empty the trash of the cloud folder \
+                                 {folder}. Empty it on a device that can change the cloud folder"
+                            ),
+                            _ => format!(
+                                "vapor.json cannot be used, so the sync mode of profile {} is \
+                                 not known: the trash of the cloud folder {folder} was not \
+                                 emptied. Correct vapor.json, then empty it again",
+                                cloud.profile_id
+                            ),
+                        },
+                        refusal: held.code(),
+                        profile_id: cloud.profile_id,
+                        location: Location::Cloud,
+                    });
+                }
+                continue;
+            }
             places.push(EmptyPlace {
                 location: Location::Cloud,
                 count: entries.len(),
@@ -844,7 +1160,11 @@ pub fn empty_places(
         }
     }
     places.retain(|place| place.count > 0);
-    places
+    ToEmpty {
+        places,
+        passed_over,
+        modes_known,
+    }
 }
 
 /// Refuses `places`, what `empty` would remove of the trash of `profile`
@@ -894,13 +1214,23 @@ pub fn empty(places: Vec<EmptyPlace>) -> EmptyReport {
     report
 }
 
+/// Why an item has no restore, in the words of the text of `list`.
+fn refusal_words(code: &str) -> &str {
+    match code {
+        codes::REFUSED_PULL_ONLY => "pull-only",
+        vapor_shared::constants::config::REFUSAL_UNREADABLE => "vapor.json cannot be used",
+        codes::REFUSED_RESTORE => "push-only with no local folder",
+        other => other,
+    }
+}
+
 pub fn render_list(report: &TrashListReport) -> String {
     if report.entries.is_empty() && report.unread.is_empty() && report.problems.is_empty() {
         return "The trash is empty.".to_string();
     }
     let mut lines = Vec::new();
     for entry in &report.entries {
-        lines.push(match entry.location {
+        let line = match entry.location {
             Location::Device => format!(
                 "{} [{}] {} {} ({}, {})",
                 entry.id,
@@ -918,10 +1248,16 @@ pub fn render_list(report: &TrashListReport) -> String {
                 entry.original_path.display(),
                 vapor_shared::size_text(entry.size_bytes)
             ),
+        };
+        lines.push(match entry.refusal {
+            Some(code) => format!("{line}, no restore: {}", refusal_words(code)),
+            None => line,
         });
     }
     if report.entries.is_empty() {
         lines.push("No item in the places that were read.".to_string());
+    } else if report.entries.iter().all(|entry| entry.refusal.is_some()) {
+        lines.push(format!("{} item(s).", report.entries.len()));
     } else {
         lines.push(format!(
             "{} item(s). Restore one with: vapor trash restore <id>",
@@ -961,6 +1297,8 @@ mod tests {
         trash_root: PathBuf,
         state: PathBuf,
         config: VaporConfig,
+        /// `false` stands for a `vapor.json` that cannot be used.
+        modes_known: bool,
     }
 
     impl DiskProfiles {
@@ -1009,6 +1347,7 @@ mod tests {
                     profiles,
                     ..VaporConfig::default()
                 },
+                modes_known: true,
             };
             for id in ids {
                 disks.adopt_local(id);
@@ -1049,6 +1388,11 @@ mod tests {
             self.temp.path().join(format!("{id}-local"))
         }
 
+        fn set_mode(&mut self, id: &str, mode: SyncMode) {
+            let profile = self.config.profiles.iter_mut().find(|held| held.id == id);
+            profile.expect("a profile").sync_mode = Some(mode.as_config_value().to_string());
+        }
+
         /// Adopts the local folder of `id`, as its first start does.
         fn adopt_local(&self, id: &str) {
             let now = std::time::SystemTime::now();
@@ -1064,6 +1408,7 @@ mod tests {
         fn report(&self, location: Option<Location>) -> TrashListReport {
             list_trash(
                 &self.config,
+                self.modes_known,
                 &self.trash_root,
                 DEVICE_ID,
                 &self.state,
@@ -1106,12 +1451,14 @@ mod tests {
         ) -> Result<usize, &'static str> {
             let places = empty_places(
                 &self.config,
+                self.modes_known,
                 &self.trash_root,
                 DEVICE_ID,
                 &self.state,
                 Some(id),
                 Some(location),
-            );
+            )
+            .places;
             refuse_another_set(&places, id, location, mark).map_err(|refusal| refusal.code)?;
             Ok(empty(places).removed)
         }
@@ -1119,7 +1466,7 @@ mod tests {
         fn restore(&self, id: &str, profile: Option<&str>) -> Result<RestoreReport, Refusal> {
             restore(
                 &self.config,
-                true,
+                self.modes_known,
                 &self.trash_root,
                 DEVICE_ID,
                 &self.state,
@@ -1130,13 +1477,18 @@ mod tests {
         }
 
         fn empty_places(&self) -> Vec<EmptyPlace> {
+            self.to_empty(None).places
+        }
+
+        fn to_empty(&self, location: Option<Location>) -> ToEmpty {
             empty_places(
                 &self.config,
+                self.modes_known,
                 &self.trash_root,
                 DEVICE_ID,
                 &self.state,
                 None,
-                None,
+                location,
             )
         }
 
@@ -1185,7 +1537,7 @@ mod tests {
             ids.push(entry);
         }
 
-        let listed = list_trash(&config, &trash_root, DEVICE_ID, &state, None);
+        let listed = list_trash(&config, true, &trash_root, DEVICE_ID, &state, None);
         let mut profiles: Vec<&str> = listed
             .entries
             .iter()
@@ -1210,7 +1562,7 @@ mod tests {
         assert_eq!(restored.location, Location::Device);
         assert!(root.join("gone.txt").is_file());
 
-        let places = empty_places(&config, &trash_root, DEVICE_ID, &state, None, None);
+        let places = empty_places(&config, true, &trash_root, DEVICE_ID, &state, None, None).places;
         assert_eq!(places.len(), 1);
         assert_eq!((places[0].count, places[0].size_bytes), (2, 18));
         assert!(
@@ -1223,7 +1575,7 @@ mod tests {
         let report = empty(places);
         assert_eq!((report.removed, report.device, report.cloud), (2, 2, 0));
         assert!(
-            list_trash(&config, &trash_root, DEVICE_ID, &state, None)
+            list_trash(&config, true, &trash_root, DEVICE_ID, &state, None)
                 .entries
                 .is_empty()
         );
@@ -1239,6 +1591,7 @@ mod tests {
 
         let listed = list_trash(
             &disks.config,
+            true,
             &disks.trash_root,
             DEVICE_ID,
             &disks.state,
@@ -1919,12 +2272,14 @@ mod tests {
         let places = |profile: Option<&str>, location: Option<Location>| {
             empty_places(
                 &disks.config,
+                true,
                 &disks.trash_root,
                 DEVICE_ID,
                 &disks.state,
                 profile,
                 location,
             )
+            .places
             .len()
         };
         assert_eq!(places(None, Some(Location::Cloud)), 1);
@@ -1949,26 +2304,388 @@ mod tests {
         }
     }
 
+    /// The cloud decides what the device of a `pull-only` profile has, so
+    /// this device puts no item back, in either place, and deletes
+    /// nothing in the cloud.
+    #[test]
+    fn a_pull_only_profile_restores_nothing_and_empties_the_trash_of_this_device_only() {
+        let mut disks = DiskProfiles::new(&["mirror"]);
+        let on_device = disks.discarded_on_device("mirror", b"a");
+        let in_cloud = disks.discarded("mirror", "2026-12-06/b.txt", b"b");
+        disks.set_mode("mirror", SyncMode::PullOnly);
+
+        let report = disks.report(None);
+        assert_eq!(report.entries.len(), 2);
+        for entry in &report.entries {
+            assert_eq!(entry.refusal, Some("trash-pull-only"), "{entry:?}");
+            assert_eq!(entry.restores_to, None, "{entry:?}");
+        }
+        let refused_empty: Vec<_> = report
+            .places
+            .iter()
+            .map(|place| (place.location, place.refusal))
+            .collect();
+        assert_eq!(
+            refused_empty,
+            [
+                (Location::Device, None),
+                (Location::Cloud, Some("trash-pull-only"))
+            ]
+        );
+
+        for id in [on_device.as_str(), "2026-12-06/b.txt"] {
+            let refused = disks.restore(id, None).expect_err("pull-only");
+            assert_eq!(refused.code, "trash-pull-only");
+            assert!(refused.message.contains("profile mirror is pull-only"));
+        }
+        assert_eq!(disks.list(None).len(), 2, "a refusal changed the trash");
+        assert!(!disks.local("mirror").join("old.txt").exists());
+        assert!(!disks.cloud("mirror").join("b.txt").exists());
+
+        // Asked for the cloud folder alone, the empty refuses. Asked for
+        // the whole trash, it removes what is on this device.
+        let refused = disks
+            .to_empty(Some(Location::Cloud))
+            .refusal(Some(Location::Cloud))
+            .expect("refused");
+        assert_eq!(refused.code, "trash-pull-only");
+        let whole = disks.to_empty(None);
+        assert!(whole.refusal(None).is_none());
+        assert_eq!(
+            whole
+                .passed_over
+                .iter()
+                .map(|place| (place.profile_id.as_str(), place.location))
+                .collect::<Vec<_>>(),
+            [("mirror", Location::Cloud)]
+        );
+        assert_eq!(empty(whole.places).removed, 1);
+        assert_eq!(disks.list(Some(Location::Device)), vec![]);
+        assert!(in_cloud.is_file(), "the empty reached the cloud folder");
+        // Nothing is left that this device may remove.
+        assert!(disks.to_empty(None).places.is_empty());
+        std::fs::remove_file(&in_cloud).expect("another device empties it");
+        assert!(
+            disks
+                .to_empty(Some(Location::Cloud))
+                .refusal(Some(Location::Cloud))
+                .is_none(),
+            "an empty trash is no refusal"
+        );
+    }
+
+    /// The mirror would remove a file that came back in the cloud alone,
+    /// so it comes back to the folder that the mirror copies from.
+    #[test]
+    fn an_item_of_the_cloud_folder_of_a_push_only_profile_comes_back_to_the_local_folder() {
+        let mut disks = DiskProfiles::new(&["backup"]);
+        disks.set_mode("backup", SyncMode::PushOnly);
+        let file = disks.discarded("backup", "2026-12-06/docs/a.txt", b"first");
+        disks.discarded(
+            "backup",
+            "2026-12-06/~1765000000000-0/docs/a.txt",
+            b"second",
+        );
+        disks.discarded("backup", "2026-12-06/~1765000000000-1/docs/a.txt", b"third");
+        let saved = std::fs::metadata(&file)
+            .and_then(|metadata| metadata.modified())
+            .expect("a time");
+        let docs = disks.local("backup").join("docs");
+        for entry in disks.report(None).entries {
+            assert_eq!(entry.refusal, None);
+            assert_eq!(
+                entry.original_path,
+                disks.cloud("backup").join("docs/a.txt")
+            );
+            assert_eq!(entry.restores_to, Some(docs.join("a.txt")));
+        }
+
+        for (id, name, bytes) in [
+            ("2026-12-06/docs/a.txt", "a.txt", "first"),
+            (
+                "2026-12-06/~1765000000000-0/docs/a.txt",
+                "a~restored-2026-12-06.txt",
+                "second",
+            ),
+            (
+                "2026-12-06/~1765000000000-1/docs/a.txt",
+                "a~restored-2026-12-06-2.txt",
+                "third",
+            ),
+        ] {
+            let restored = disks.restore(id, None).expect("restore");
+            assert_eq!(restored.location, Location::Cloud);
+            assert_eq!(restored.restores_to, docs.join("a.txt"));
+            assert_eq!(restored.restored_to, docs.join(name));
+            assert_eq!(
+                std::fs::read_to_string(docs.join(name)).expect("restored"),
+                bytes
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(docs.join("a.txt"))
+                .and_then(|metadata| metadata.modified())
+                .expect("a time"),
+            saved
+        );
+        assert_eq!(disks.list(None), vec![], "the items stay in the trash");
+        assert_eq!(
+            std::fs::read_dir(&docs).expect("docs").count(),
+            3,
+            "a staging copy stays"
+        );
+        assert!(
+            !disks.cloud("backup").join("docs").exists(),
+            "the mirror would remove it there"
+        );
+
+        // An item of this device was in the local folder, and the mirror
+        // sends it from there.
+        let id = disks.discarded_on_device("backup", b"a");
+        let restored = disks.restore(&id, None).expect("restore");
+        assert_eq!(restored.restored_to, disks.local("backup").join("old.txt"));
+    }
+
+    #[test]
+    fn a_push_only_restore_that_cannot_reach_the_local_folder_keeps_the_item() {
+        let mut disks = DiskProfiles::new(&["backup"]);
+        disks.set_mode("backup", SyncMode::PushOnly);
+        let file = disks.discarded("backup", "2026-12-06/docs/a.txt", b"a");
+        let local = disks.local("backup");
+        let refused = |disks: &DiskProfiles, code: &str| {
+            let refused = disks
+                .restore("2026-12-06/docs/a.txt", None)
+                .expect_err("refused");
+            assert_eq!(refused.code, code, "{}", refused.message);
+            assert_eq!(std::fs::read(&file).expect("kept"), b"a");
+        };
+
+        std::fs::write(local.join("docs"), b"a file").expect("in the way");
+        refused(&disks, codes::REFUSED_BLOCKED);
+        std::fs::remove_file(local.join("docs")).expect("free");
+
+        // The folder is away, and then another folder is at its path.
+        let aside = disks.temp.path().join("aside");
+        std::fs::rename(&local, &aside).expect("away");
+        refused(&disks, codes::REFUSED_RESTORE);
+        assert!(!local.exists(), "a restore made the local folder");
+        std::fs::create_dir(&local).expect("another folder");
+        vapor_providers::root_marker::adopt(&local, "testdev", std::time::SystemTime::now())
+            .expect("marker");
+        refused(&disks, codes::REFUSED_RESTORE);
+        assert!(!local.join("docs").exists());
+
+        std::fs::remove_dir_all(&local).expect("it goes");
+        std::fs::rename(&aside, &local).expect("back");
+        disks
+            .restore("2026-12-06/docs/a.txt", None)
+            .expect("restore");
+        assert_eq!(std::fs::read(local.join("docs/a.txt")).expect("back"), b"a");
+    }
+
+    /// A profile that left `vapor.json` has no mode, and nothing mirrors
+    /// its folder, until another profile takes it.
+    #[test]
+    fn an_item_of_a_profile_that_left_goes_back_unless_a_pull_only_profile_has_its_folder() {
+        let mut disks = DiskProfiles::new(&["left", "now"]);
+        let id = disks.discarded_on_device("left", b"a");
+        let folder = disks.local("left");
+        disks.config.profiles.remove(0);
+        disks.config.profiles[0].local_root = Some(folder.display().to_string());
+        disks.set_mode("now", SyncMode::PullOnly);
+
+        let refused = disks.restore(&id, None).expect_err("pull-only");
+        assert_eq!(refused.code, "trash-pull-only");
+        assert!(refused.message.contains("profile now is pull-only"));
+        assert_eq!(
+            disks.report(None).entries[0].refusal,
+            Some("trash-pull-only")
+        );
+
+        disks.set_mode("now", SyncMode::TwoWay);
+        let restored = disks.restore(&id, None).expect("restore");
+        assert_eq!(restored.restored_to, folder.join("old.txt"));
+    }
+
+    /// The daemon syncs nothing with a `vapor.json` that cannot be used,
+    /// so no one knows the mode of a profile: this device puts nothing
+    /// back and deletes nothing in the cloud, in every mode.
+    #[test]
+    fn a_vapor_json_that_cannot_be_used_restores_nothing_and_empties_this_device_only() {
+        let mut disks = DiskProfiles::new(&["home"]);
+        let on_device = disks.discarded_on_device("home", b"a");
+        let in_cloud = disks.discarded("home", "2026-12-06/b.txt", b"b");
+        disks.modes_known = false;
+        let unusable = vapor_shared::constants::config::REFUSAL_UNREADABLE;
+
+        let report = disks.report(None);
+        assert_eq!(report.entries.len(), 2);
+        for entry in &report.entries {
+            assert_eq!(entry.refusal, Some(unusable), "{entry:?}");
+            assert_eq!(entry.restores_to, None, "{entry:?}");
+        }
+        let refused_empty: Vec<_> = report
+            .places
+            .iter()
+            .map(|place| (place.location, place.refusal))
+            .collect();
+        assert_eq!(
+            refused_empty,
+            [(Location::Device, None), (Location::Cloud, Some(unusable))]
+        );
+        for id in [on_device.as_str(), "2026-12-06/b.txt"] {
+            let refused = disks.restore(id, None).expect_err("no mode is known");
+            assert_eq!(refused.code, unusable, "{}", refused.message);
+        }
+        assert_eq!(disks.list(None).len(), 2, "a refusal changed the trash");
+
+        let refused = disks
+            .to_empty(Some(Location::Cloud))
+            .refusal(Some(Location::Cloud))
+            .expect("refused");
+        assert_eq!(refused.code, unusable);
+        let whole = disks.to_empty(None);
+        assert_eq!(
+            whole
+                .passed_over
+                .iter()
+                .map(|place| (place.location, place.refusal))
+                .collect::<Vec<_>>(),
+            [(Location::Cloud, unusable)]
+        );
+        assert_eq!(empty(whole.places).removed, 1);
+        assert!(in_cloud.is_file(), "the empty reached the cloud folder");
+
+        disks.modes_known = true;
+        disks
+            .restore("2026-12-06/b.txt", None)
+            .expect("a two-way restore once vapor.json can be used");
+    }
+
+    /// A `vapor.json` that does not parse names no profile, so no
+    /// cloud folder is found: a restore refuses before it looks.
+    #[test]
+    fn a_restore_refuses_before_any_search_when_vapor_json_does_not_parse() {
+        let mut disks = DiskProfiles::new(&["home"]);
+        disks.discarded("home", "2026-12-06/b.txt", b"b");
+        disks.config = VaporConfig::default();
+        disks.modes_known = false;
+
+        let refused = disks
+            .restore("2026-12-06/b.txt", None)
+            .expect_err("no mode is known");
+        assert_eq!(
+            refused.code,
+            vapor_shared::constants::config::REFUSAL_UNREADABLE,
+            "{}",
+            refused.message
+        );
+    }
+
+    #[test]
+    fn an_empty_of_the_cloud_refuses_before_any_search_when_vapor_json_does_not_parse() {
+        let mut disks = DiskProfiles::new(&["home"]);
+        let in_cloud = disks.discarded("home", "2026-12-06/b.txt", b"b");
+        disks.config = VaporConfig::default();
+        disks.modes_known = false;
+
+        let to_empty = disks.to_empty(Some(Location::Cloud));
+        assert!(to_empty.places.is_empty() && to_empty.passed_over.is_empty());
+        let refused = to_empty
+            .refusal(Some(Location::Cloud))
+            .expect("an empty of the cloud folders refuses");
+        assert_eq!(
+            refused.code,
+            vapor_shared::constants::config::REFUSAL_UNREADABLE
+        );
+        assert!(in_cloud.is_file());
+    }
+
+    /// The trash of this device keeps the real path of a file, and a
+    /// profile can move its folder: neither lets an item back into the
+    /// folder of a `pull-only` profile.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_a_pull_only_profile_counts_by_its_real_path_and_after_a_move() {
+        let mut disks = DiskProfiles::new(&["moved", "now"]);
+        let folder = vapor_shared::paths::canonicalize(&disks.local("moved")).expect("real");
+        let file = folder.join("old.txt");
+        std::fs::write(&file, b"a").expect("seed");
+        let disposition = LocalTrash::open("moved", disks.trash_root.join("moved"))
+            .discard(&file, "cloud-delete", std::time::SystemTime::now(), &|| {
+                true
+            })
+            .expect("discard");
+        let vapor_daemon::trash::Disposition::Managed(id) = disposition else {
+            panic!("managed trash expected");
+        };
+        let link = disks.temp.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).expect("link");
+        let elsewhere = disks.temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("another folder");
+        disks.config.profiles[0].local_root = Some(elsewhere.display().to_string());
+        disks.config.profiles[1].local_root = Some(link.display().to_string());
+        disks.set_mode("now", SyncMode::PullOnly);
+
+        let refused = disks.restore(&id, None).expect_err("pull-only");
+        assert_eq!(refused.code, "trash-pull-only", "{}", refused.message);
+        assert!(refused.message.contains("profile now is pull-only"));
+        assert!(!file.exists());
+    }
+
+    /// With no local folder, a file of the cloud folder of a `push-only`
+    /// profile has nowhere to go that the mirror keeps.
+    #[test]
+    fn a_push_only_profile_with_no_local_folder_restores_nothing_of_its_cloud_folder() {
+        let mut disks = DiskProfiles::new(&["backup"]);
+        disks.set_mode("backup", SyncMode::PushOnly);
+        let file = disks.discarded("backup", "2026-12-06/docs/a.txt", b"a");
+        disks.config.profiles[0].local_root = Some("not/a/full/path".to_string());
+
+        let report = disks.report(None);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].refusal, Some(codes::REFUSED_RESTORE));
+        assert_eq!(report.entries[0].restores_to, None);
+        let refused = disks
+            .restore("2026-12-06/docs/a.txt", None)
+            .expect_err("no local folder");
+        assert_eq!(refused.code, codes::REFUSED_RESTORE);
+        assert!(
+            refused.message.contains("has no local folder"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(std::fs::read(&file).expect("kept"), b"a");
+        assert!(!disks.cloud("backup").join("docs/a.txt").exists());
+    }
+
     #[test]
     fn restore_and_empty_json_shapes_are_locked() {
         let restored = RestoreReport {
             profile_id: "default".into(),
             location: Location::Cloud,
             id: "2026-12-06/docs/a.txt".into(),
-            restored_to: PathBuf::from("/c/docs/a.txt"),
+            restores_to: PathBuf::from("/l/docs/a.txt"),
+            restored_to: PathBuf::from("/l/docs/a~restored-2026-12-06.txt"),
         };
         assert_eq!(
             serde_json::to_string(&restored).expect("serialize"),
-            r#"{"profileId":"default","location":"cloud","id":"2026-12-06/docs/a.txt","restoredTo":"/c/docs/a.txt"}"#
+            r#"{"profileId":"default","location":"cloud","id":"2026-12-06/docs/a.txt","restoresTo":"/l/docs/a.txt","restoredTo":"/l/docs/a~restored-2026-12-06.txt"}"#
         );
         assert_eq!(
             serde_json::to_string(&EmptyReport {
                 removed: 3,
                 device: 1,
                 cloud: 2,
+                passed_over: vec![PassedOverPlaceJson {
+                    profile_id: "mirror".into(),
+                    location: Location::Cloud,
+                    refusal: codes::REFUSED_PULL_ONLY,
+                    reason: "why".into(),
+                }],
             })
             .expect("serialize"),
-            r#"{"removed":3,"device":1,"cloud":2}"#
+            r#"{"removed":3,"device":1,"cloud":2,"passedOver":[{"profileId":"mirror","location":"cloud","refusal":"trash-pull-only","reason":"why"}]}"#
         );
     }
 
@@ -1984,6 +2701,8 @@ mod tests {
                 reason: "cloud-delete".into(),
                 discarded_at_ms: 1_700_000_000_000,
                 size_bytes: 12,
+                restores_to: Some(PathBuf::from("/r/notes.txt")),
+                refusal: None,
             }],
             places: vec![TrashPlaceJson {
                 profile_id: "default".into(),
@@ -1991,6 +2710,7 @@ mod tests {
                 count: 1,
                 size_bytes: 12,
                 mark: "9f2c4be07a1d3358".into(),
+                refusal: Some(codes::REFUSED_PULL_ONLY),
             }],
             unread: vec![UnreadPlaceJson {
                 profile_id: "work".into(),
@@ -2014,7 +2734,9 @@ mod tests {
       "kind": "file",
       "reason": "cloud-delete",
       "discardedAtMs": 1700000000000,
-      "sizeBytes": 12
+      "sizeBytes": 12,
+      "restoresTo": "/r/notes.txt",
+      "refusal": null
     }
   ],
   "places": [
@@ -2023,7 +2745,8 @@ mod tests {
       "location": "device",
       "count": 1,
       "sizeBytes": 12,
-      "mark": "9f2c4be07a1d3358"
+      "mark": "9f2c4be07a1d3358",
+      "refusal": "trash-pull-only"
     }
   ],
   "unread": [
@@ -2062,12 +2785,14 @@ mod tests {
                 codes::REFUSED_GONE,
                 codes::REFUSED_BLOCKED,
                 codes::REFUSED_RESTORE,
+                codes::REFUSED_PULL_ONLY,
             ],
             [
                 "trash-in-use",
                 "trash-gone",
                 "trash-blocked",
                 "trash-restore-failed",
+                "trash-pull-only",
             ]
         );
     }
@@ -2085,6 +2810,8 @@ mod tests {
                     reason: "mirror-delete".into(),
                     discarded_at_ms: 1,
                     size_bytes: 3 * 1024 * 1024,
+                    restores_to: Some(PathBuf::from("/r/big.bin")),
+                    refusal: None,
                 },
                 TrashEntryJson {
                     profile_id: "disk".into(),
@@ -2095,6 +2822,8 @@ mod tests {
                     reason: String::new(),
                     discarded_at_ms: 0,
                     size_bytes: 1,
+                    restores_to: None,
+                    refusal: Some(codes::REFUSED_PULL_ONLY),
                 },
             ],
             ..TrashListReport::default()
@@ -2102,10 +2831,26 @@ mod tests {
         let rendered = render_list(&report);
         assert!(rendered.contains("3.0 MiB"), "{rendered}");
         assert!(
-            rendered.contains("2026-12-06/a.txt [disk, cloud folder] file /c/a.txt (1 B)"),
+            rendered.contains(
+                "2026-12-06/a.txt [disk, cloud folder] file /c/a.txt (1 B), no restore: pull-only"
+            ),
+            "{rendered}"
+        );
+        let mut report = report;
+        report.entries[1].refusal = Some(vapor_shared::constants::config::REFUSAL_UNREADABLE);
+        assert!(
+            render_list(&report).contains("no restore: vapor.json cannot be used"),
+            "a refusal that is not pull-only says so"
+        );
+        report.entries[1].refusal = Some(codes::REFUSED_PULL_ONLY);
+        assert!(
+            rendered.contains("(mirror-delete, 3.0 MiB)\n"),
             "{rendered}"
         );
         assert!(rendered.contains("vapor trash restore <id>"));
+        // No command to give when none of the items goes back.
+        report.entries.remove(0);
+        assert!(render_list(&report).ends_with("\n1 item(s)."));
         assert_eq!(
             render_list(&TrashListReport::default()),
             "The trash is empty."

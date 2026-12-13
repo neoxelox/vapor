@@ -71,19 +71,27 @@ the shape of `decisions list --json`. The profile syncs nothing until
 <mark>` answers it. `init` opens the question or finds the one that
 the daemon opened, so there is one, and it never answers by itself.
 `trash list --json` gives four lists. `entries` has the items, newest
-first. `places` has one row for each profile and place (`device` or
-`cloud`) that holds an item: `count`, `sizeBytes`, and a `mark`, which
-changes when the set of items changes. `unread` has one row for each
-place that could not be read, or not in full, with its `path`, a
-`reason`, and a `code`: `away` (the folder is not there, or has no
-marker) or `unreadable` (the system refused a read). `problems` has
-the reason when `vapor.json` cannot be read, as in `profiles list
---json`: what is in the trash of a cloud folder or of another volume is
-then missing from the list. The exit code is 0 with such a row or such
-a reason too.
+first. Each one has `restoresTo`, the path that a restore puts it at
+while that path is free, or `null` and a `refusal`, the code with
+which a restore of it refuses. `places` has one row for each profile
+and place (`device` or `cloud`) that holds an item: `count`,
+`sizeBytes`, a `mark`, which changes when the set of items changes,
+and a `refusal` when `empty` does not remove it. `unread` has one row
+for each place that could not be read, or not in full, with its
+`path`, a `reason`, and a `code`: `away` (the folder is not there, or
+has no marker) or `unreadable` (the system refused a read). `problems`
+has the reason when `vapor.json` cannot be read, as in `profiles list
+--json`: what is in the trash of a cloud folder or of another volume
+is then missing from the list. The exit code is 0 with such a row or
+such a reason too.
 `trash empty --yes --profile <id> --location <place> --mark <mark>`
-removes the set of items that had that mark, or nothing. A refusal of
-it and of `trash restore` is `{"code", "message"}` with `--json`:
+removes the set of items that had that mark, or nothing. A plain
+`empty` passes over a place that it may not remove, and names it in
+`passedOver` with its `refusal` and a `reason`. `trash restore --json`
+gives `restoresTo`, the path that the restore aimed at, and
+`restoredTo`, where the item is: another path when that one was
+taken. A refusal of `empty` and of `trash restore` is `{"code",
+"message"}` with `--json`:
 
 | `code` | Meaning |
 |---|---|
@@ -91,7 +99,9 @@ it and of `trash restore` is `{"code", "message"}` with `--json`:
 | `trash-in-use` | `restore`: another restore, an empty, or a removal holds the item now. |
 | `trash-gone` | `restore`: every place that was asked for was read, and none holds the item. |
 | `trash-blocked` | `restore`: something that is no folder stands where a folder of the old path must be. |
-| `trash-restore-failed` | `restore`: any other cause; the `message` has it. |
+| `trash-restore-failed` | `restore`: any other cause, also a `push-only` profile with no local folder for an item of its cloud folder; the `message` has it. |
+| `trash-pull-only` | `restore`: the profile is `pull-only`, so this device restores nothing. `empty --location cloud`: the trash of the cloud folder of a `pull-only` profile is the one of every device, and this one deletes nothing in the cloud. |
+| `configuration-unreadable` | `restore`, `empty --location cloud`: `vapor.json` cannot be used, so the mode of no profile is known. The trash of this device can still be emptied. |
 
 Each question of `decisions list|show|resolve --json` has a `mark`. It
 changes when the question changes: its text, its options, what an
