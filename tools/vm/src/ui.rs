@@ -49,6 +49,10 @@ pub struct Node {
     pub answered: Option<bool>,
     #[serde(rename = "answerMs")]
     pub answer_ms: Option<u64>,
+    /// The title of each notification of macOS that covered the control
+    /// and that the driver closed before the click.
+    #[serde(default, rename = "closedNotifications")]
+    pub closed_notifications: Vec<String>,
 }
 
 impl Node {
@@ -69,6 +73,23 @@ impl Node {
     /// Whether a checkbox or a toggle is on.
     pub fn is_on(&self) -> bool {
         self.value.as_deref() == Some("1")
+    }
+
+    fn area(&self) -> Result<[i64; 4], Failure> {
+        self.frame
+            .ok_or_else(|| Failure::new(format!("`{}` has no area on the screen", self.text())))
+    }
+
+    /// The top left corner of the control, in screen points.
+    pub fn corner(&self) -> Result<[i64; 2], Failure> {
+        let [x, y, _, _] = self.area()?;
+        Ok([x, y])
+    }
+
+    /// The middle of the control, in screen points. A click goes there.
+    pub fn middle(&self) -> Result<[i64; 2], Failure> {
+        let [x, y, width, height] = self.area()?;
+        Ok([x + width / 2, y + height / 2])
     }
 
     /// Whether the control takes space on the screen right now. An
@@ -104,6 +125,9 @@ pub struct Notification {
     pub title: String,
     #[serde(default)]
     pub body: String,
+    /// `x, y, width, height` in screen points.
+    #[serde(default)]
+    pub frame: [i64; 4],
 }
 
 /// The driver, bound to one app of one guest.
@@ -234,6 +258,11 @@ impl<'a> Ui<'a> {
 
     /// Sends a pointer click to the middle of a control, as a user does.
     ///
+    /// The driver clicks only where macOS has that control. It closes a
+    /// notification of macOS that covers it. When something else covers
+    /// it for longer than [`APPEAR_TIMEOUT`], the click fails and names
+    /// what macOS has there.
+    ///
     /// The time between the two events of a click is not certain: a
     /// guest on a loaded Mac can stand still between them. A button, a
     /// toggle, and an item of an open menu act at the release, whatever
@@ -253,6 +282,7 @@ impl<'a> Ui<'a> {
     ) -> Result<Node, Failure> {
         self.wait_enabled(selector, within)?;
         let mut command = self.command("click", Some(selector), within);
+        command.push_str(&format!(" --limit {}", APPEAR_TIMEOUT.as_millis()));
         if let Some(hold) = self.hold {
             command.push_str(&format!(" --hold {}", hold.as_millis()));
         }
@@ -260,7 +290,21 @@ impl<'a> Ui<'a> {
             command.push_str(&format!(" --until {}", quote(until)));
         }
         let text = self.guest.sh_ok(&command)?;
-        Ok(serde_json::from_str(&text)?)
+        let clicked: Node = serde_json::from_str(&text)?;
+        if !clicked.closed_notifications.is_empty() {
+            println!(
+                "[vm] closed what covered `{selector}`, a notification of macOS: {}",
+                clicked.closed_notifications.join(", ")
+            );
+        }
+        Ok(clicked)
+    }
+
+    /// Moves a window so that its top left corner is at a point of the
+    /// screen.
+    pub fn move_window(&self, selector: &str, [x, y]: [i64; 2]) -> Result<Node, Failure> {
+        let command = format!("{} {x} {y}", self.command("move", Some(selector), None));
+        Ok(serde_json::from_str(&self.guest.sh_ok(&command)?)?)
     }
 
     /// Clicks a control and stops the process of the app at the moment

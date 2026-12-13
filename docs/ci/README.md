@@ -74,7 +74,8 @@ Testing runs in five tiers. Authoritative definition:
   (`AGENTS.md §9.9`; process in
   `docs/development/vm-verification.md`). The `test` jobs still
   compile its harness and run the harness's unit tests, and the macOS
-  one compiles its driver. The macOS `lint` job lints the driver.
+  one does the same for its driver. The macOS `lint` job lints the
+  driver.
 
 `./scripts/test.sh` enforces the Tier 1 budget itself: when
 `VAPOR_TEST_MAX_SECONDS` is set (the `test` workflow sets `300`), the

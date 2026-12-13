@@ -6,6 +6,7 @@ use crate::scenario::Scenario;
 
 pub mod activity;
 pub mod app;
+pub mod click;
 pub mod decisions;
 pub mod finder;
 pub mod install;
@@ -22,6 +23,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(install::scenarios());
     list.extend(app::scenarios());
     list.extend(activity::scenarios());
+    list.extend(click::scenarios());
     list.extend(states::scenarios());
     list.extend(menu::scenarios());
     list.extend(window::scenarios());
@@ -31,7 +33,8 @@ pub fn all() -> Vec<Scenario> {
     list.extend(keychain::scenarios());
     list.extend(sign_in::scenarios());
     list.extend(uninstall::scenarios());
-    list.sort_by_key(|scenario| scenario.id);
+    // `V101` comes after `V99`, not after `V10`.
+    list.sort_by_key(|scenario| (scenario.id.len(), scenario.id));
     list
 }
 

@@ -104,8 +104,6 @@ decides the order; this is the order by what a user loses.
 - Real providers in a guest: `macos.md` MT-6.
 - Left by the status of an answer that waits (2026-12-11): `core.md`
   P-70 (the next try can come 10 minutes after the repair).
-- Left by the Decisions pane of the Mac app (2026-12-11): `macos.md`
-  MT-11 (Tier VM clicks a control that is out of sight).
 
 ### Wave 9: macOS app UX
 

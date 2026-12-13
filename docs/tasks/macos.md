@@ -262,12 +262,6 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       editor and the language picker of Settings, the action Sync now,
       and the login item approval hint. The upgrade
       and the removal scenarios belong to M5-3 and M5-5.
-- [ ] MT-11 A click on a control that is out of sight. The driver of
-      Tier VM clicks at the position that accessibility gives, also for
-      a control that is scrolled out of its window. The click then
-      reaches the desktop or another window, the step passes, and the
-      scenario fails later at something else. Such a click must fail
-      with the name of the control (`click` in `tools/vm/driver`).
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg

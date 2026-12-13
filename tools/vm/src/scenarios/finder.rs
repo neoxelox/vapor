@@ -12,7 +12,7 @@ use crate::scenario::{
 };
 use crate::ui::{self, APPEAR_TIMEOUT, Node, Ui};
 
-const FINDER: &str = "com.apple.finder";
+pub const FINDER: &str = "com.apple.finder";
 const CONTENT: &str = "a file that Vapor moved to the trash";
 /// The title of the Trash window.
 const TRASH: &str = "Trash";
@@ -188,16 +188,11 @@ fn leave_finder_clean(ctx: &Ctx, file: &str) -> Result<(), Failure> {
     let titles = [TRASH, local_folder()];
     let mut first = Ok(());
     if file_menu_open(ctx) {
-        // A menu closes at a click outside it, as for a user.
-        for title in titles {
-            let window = format!("title={title}");
-            if finder(ctx)
-                .click(&format!("value={title}"), Some(&window))
-                .is_ok()
-            {
-                break;
-            }
-        }
+        // An open menu closes at a click on its title, as for a user.
+        keep_first(
+            &mut first,
+            finder(ctx).click(FILE_MENU, Some(MENU_BAR)).map(drop),
+        );
         keep_first(
             &mut first,
             wait_until(APPEAR_TIMEOUT, "the File menu to close", || {

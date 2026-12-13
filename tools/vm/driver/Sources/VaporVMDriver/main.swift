@@ -13,9 +13,11 @@
 //   vapor-vm-driver find  <app> <selector> [--within <selector>]
 //   vapor-vm-driver press <app> <selector> [--within <selector>]
 //   vapor-vm-driver click <app> <selector> [--within <selector>] [--hold <ms>]
-//                         [--until <selector>] [--stop-at <text> <file>]
+//                         [--until <selector>] [--limit <ms>]
+//                         [--stop-at <text> <file>]
 //   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
 //   vapor-vm-driver type <text>
+//   vapor-vm-driver move  <app> <window selector> <x> <y>
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
 //   vapor-vm-driver allow-screen-capture
@@ -239,14 +241,19 @@ let openMenuAnswerSeconds: Float = 0.3
 /// not come.
 let untilSeconds = 10.0
 
-func holdMilliseconds(_ arguments: [String]) -> UInt32 {
-  guard let flag = arguments.firstIndex(of: "--hold") else {
-    return clickHoldMilliseconds
+/// How long `click` waits until its control is what macOS has at the
+/// point, with no `--limit`.
+let pointLimitMilliseconds: UInt32 = 15_000
+
+/// The milliseconds of `option`, or `standard` without it.
+func milliseconds(
+  _ option: String, of arguments: [String], standard: UInt32, most: UInt32
+) -> UInt32 {
+  guard let flag = arguments.firstIndex(of: option) else { return standard }
+  guard flag + 1 < arguments.count, let value = UInt32(arguments[flag + 1]), value <= most else {
+    fail(.usage, "\(option) expects milliseconds, \(most) at most")
   }
-  guard flag + 1 < arguments.count, let hold = UInt32(arguments[flag + 1]), hold <= 10_000 else {
-    fail(.usage, "--hold expects milliseconds, 10000 at most")
-  }
-  return hold
+  return value
 }
 
 func milliseconds(since start: DispatchTime) -> Int {
@@ -333,8 +340,7 @@ func notificationAlerts() -> [AXUIElement] {
   var count = 0
   for root in roots(of: pid(of: notificationCenter)) {
     walk(root, depth: 0, count: &count) { element, _ in
-      let subrole = text(element, kAXSubroleAttribute)
-      if subrole == "AXNotificationCenterAlert" || subrole == "AXNotificationCenterBanner" {
+      if let subrole = text(element, kAXSubroleAttribute), notificationSubroles.contains(subrole) {
         alerts.append(element)
       }
       return true
@@ -354,6 +360,94 @@ func childText(_ element: AXUIElement, identifier: String) -> String? {
     return true
   }
   return result
+}
+
+/// Closes a notification, as its close button does. Returns whether
+/// macOS took the action.
+func close(_ notification: AXUIElement) -> Bool {
+  // The close action has a name made of several lines; its first line
+  // is "Name:Close".
+  guard let close = actions(notification).first(where: { $0.contains("Close") }) else {
+    return false
+  }
+  return AXUIElementPerformAction(notification, close as CFString) == .success
+}
+
+// MARK: - What is at a point
+
+/// The element that macOS has at a point of the screen, whatever app
+/// it belongs to, then the element that holds it, and so on.
+func elements(at point: CGPoint) -> [AXUIElement] {
+  var chain: [AXUIElement] = []
+  var next: AXUIElement?
+  AXUIElementCopyElementAtPosition(
+    AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &next)
+  while let element = next, chain.count < maxDepth {
+    chain.append(element)
+    let parent = attribute(element, kAXParentAttribute)
+    // The type check makes the cast safe.
+    next = parent.flatMap {
+      CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil
+    }
+  }
+  return chain
+}
+
+/// Names an element and its app, for a reader of a failure.
+func name(_ element: AXUIElement) -> String {
+  var pid: pid_t = 0
+  AXUIElementGetPid(element, &pid)
+  let app = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "the process \(pid)"
+  // An identifier of macOS itself says little, so a text follows it.
+  let names = [
+    kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
+  ].compactMap { text(element, $0) }.prefix(2).map { String($0.prefix(60)) }
+  let role = text(element, kAXRoleAttribute) ?? "an element with no role"
+  return "\(role) \"\(names.joined(separator: ", "))\" of \(app)"
+}
+
+/// Waits until `control` is what macOS has at the middle of its area,
+/// and returns that point. A notification that covers it is closed. All
+/// else that covers it can go by itself, as a menu that fades does, so
+/// only the limit ends the wait. `closed` gets the title of each
+/// notification that was closed.
+func freePoint(of control: AXUIElement, limit: UInt32, closed: inout [String]) -> CGPoint {
+  let start = DispatchTime.now()
+  var closedElements: [AXUIElement] = []
+  while true {
+    guard let rect = frame(control), rect.width > 0, rect.height > 0 else {
+      fail(.actionFailed, "the control has no area on the screen")
+    }
+    let point = CGPoint(x: rect.midX, y: rect.midY)
+    let chain = elements(at: point)
+    switch target(
+      of: chain.map {
+        PointElement(
+          isControl: CFEqual($0, control), subrole: text($0, kAXSubroleAttribute))
+      })
+    {
+    case .control:
+      return point
+    case .notification(let index):
+      // A closed notification fades for a moment and takes the next
+      // Close too, so the list names it one time.
+      let notification = chain[index]
+      if close(notification), !closedElements.contains(where: { CFEqual($0, notification) }) {
+        closedElements.append(notification)
+        closed.append(childText(notification, identifier: "title") ?? "")
+      }
+    case .other:
+      break
+    }
+    guard milliseconds(since: start) < limit else {
+      let found = chain.first.map(name) ?? "no element"
+      fail(
+        .actionFailed,
+        "the control is not at \(Int(point.x)),\(Int(point.y)), the middle of its area: "
+          + "macOS has \(found) there after \(milliseconds(since: start)) ms")
+    }
+    usleep(100_000)
+  }
 }
 
 // MARK: - Commands
@@ -443,13 +537,32 @@ case "open-menu":
   }
   printJSON(node)
 
+case "move":
+  // macOS keeps a part of the window on the screen, so the window can
+  // end at another point. The answer has its frame.
+  let window = locate(rest)
+  guard rest.count >= 4, let x = Int(rest[2]), let y = Int(rest[3]) else {
+    fail(.usage, "expected <app> <window selector> <x> <y>")
+  }
+  var corner = CGPoint(x: x, y: y)
+  guard let position = AXValueCreate(.cgPoint, &corner) else {
+    fail(.actionFailed, "could not make the position")
+  }
+  let status = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+  if status != .success {
+    fail(.actionFailed, "the move failed with the accessibility error \(status.rawValue)")
+  }
+  printJSON(describe(window, depth: 0))
+
 case "click":
-  // The button is down for the hold. With `--until` it also stays down
-  // until that control, one inside the clicked control, is on the
-  // screen. With `--stop-at` the click stops the app, at the moment the
-  // app adds the text to the file, and SIGCONT lets it go on.
+  // The button goes down only where macOS has the control itself. It
+  // is down for the hold. With `--until` it also stays down until that
+  // control, one inside the clicked control, is on the screen. With
+  // `--stop-at` the click stops the app, at the moment the app adds the
+  // text to the file, and SIGCONT lets it go on.
   let element = locate(rest)
-  let hold = holdMilliseconds(rest)
+  let hold = milliseconds("--hold", of: rest, standard: clickHoldMilliseconds, most: 10_000)
+  let limit = milliseconds("--limit", of: rest, standard: pointLimitMilliseconds, most: 60_000)
   var until: Selector?
   if let flag = rest.firstIndex(of: "--until") {
     guard flag + 1 < rest.count else {
@@ -457,6 +570,10 @@ case "click":
     }
     until = Selector(rest[flag + 1])
   }
+  var closed: [String] = []
+  let point = freePoint(of: element, limit: limit, closed: &closed)
+  // The watch starts after the wait for the point, so a text that the
+  // app wrote during that wait does not stop it.
   var stopWatch: StopWatch?
   if let flag = rest.firstIndex(of: "--stop-at") {
     guard flag + 2 < rest.count, let file = FileHandle(forReadingAtPath: rest[flag + 2]) else {
@@ -464,10 +581,6 @@ case "click":
     }
     stopWatch = StopWatch(target: pid(of: rest[0]), text: rest[flag + 1], file: file)
   }
-  guard let rect = frame(element), rect.width > 0, rect.height > 0 else {
-    fail(.actionFailed, "the control has no area on the screen")
-  }
-  let point = CGPoint(x: rect.midX, y: rect.midY)
   let events = [CGEventType.leftMouseDown, .leftMouseUp].compactMap { type in
     CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
   }
@@ -502,6 +615,7 @@ case "click":
   var node = describe(element, depth: 0)
   node["pressMs"] = pressed
   node["clicked"] = [Int(point.x), Int(point.y)]
+  node["closedNotifications"] = closed
   printJSON(node)
 
 case "type":
@@ -532,21 +646,15 @@ case "type":
 case "notifications":
   printJSON(
     notificationAlerts().map { alert -> [String: Any] in
-      [
-        "title": childText(alert, identifier: "title") ?? "",
-        "body": childText(alert, identifier: "body") ?? "",
-        "desc": text(alert, kAXDescriptionAttribute) ?? "",
-      ]
+      var node = describe(alert, depth: 0)
+      node["title"] = childText(alert, identifier: "title") ?? ""
+      node["body"] = childText(alert, identifier: "body") ?? ""
+      return node
     })
 
 case "close-notifications":
   var closed = 0
-  for alert in notificationAlerts() {
-    // The close action has a name made of several lines; its first
-    // line is "Name:Close".
-    guard let close = actions(alert).first(where: { $0.contains("Close") }) else { continue }
-    if AXUIElementPerformAction(alert, close as CFString) == .success { closed += 1 }
-  }
+  for alert in notificationAlerts() where close(alert) { closed += 1 }
   if closed > 0 {
     // A closed notification fades out; a screenshot waits for it.
     for _ in 0..<20 where !notificationAlerts().isEmpty { usleep(100_000) }
