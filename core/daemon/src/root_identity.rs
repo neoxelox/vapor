@@ -36,10 +36,12 @@ pub enum RootStatus {
     Ready,
     /// Not there. Waited for; never re-created once adopted.
     Missing,
-    /// Present, but not the root the profile adopted.
+    /// Present, but not the root the profile adopted. `found` and
+    /// `folder` are the two parts of a [`FoundFolder`].
     Replaced {
         expected: String,
         found: Option<String>,
+        folder: Option<String>,
     },
     /// Could not be asked (a network failure, a permission); nothing
     /// changes until it can be.
@@ -433,6 +435,106 @@ pub struct LocalCreation {
     pub root_id: String,
 }
 
+/// The folder that is at a root in place of the adopted one. A question
+/// about a replaced root names it in its evidence, and the answer is for
+/// that folder only.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FoundFolder {
+    /// The id of its marker, or the id that the provider has for it.
+    /// `None` for a folder that Vapor never adopted.
+    pub identity: Option<String>,
+    /// What tells a local folder from another one at the same path, with
+    /// a marker in it or with none ([`folder_number_and_time`]).
+    pub folder: Option<String>,
+}
+
+impl FoundFolder {
+    /// A folder that is known by its identity alone.
+    pub fn with_identity(identity: Option<String>) -> Self {
+        Self {
+            identity,
+            folder: None,
+        }
+    }
+
+    /// The folder that the evidence of a question names. A question
+    /// about a missing root names none.
+    pub fn named_by(evidence: &serde_json::Value) -> Self {
+        let text = |key: &str| evidence[key].as_str().map(str::to_string);
+        Self {
+            identity: text(FOUND_IDENTITY),
+            folder: text(FOUND_FOLDER),
+        }
+    }
+
+    /// The evidence of the question about this folder at the root of
+    /// `side`.
+    pub fn evidence(&self, side: RootSide, root: &str) -> serde_json::Value {
+        serde_json::json!({
+            "side": side.label(),
+            "root": root,
+            FOUND_IDENTITY: self.identity,
+            FOUND_FOLDER: self.folder,
+        })
+    }
+
+    /// Whether this folder, which a question named, is the one that is
+    /// there `now`. One that had no marker is the same folder with a
+    /// marker in it: an answer whose write did not land gave it one, or
+    /// another profile on the folder did.
+    pub fn is_still(&self, now: &Self) -> bool {
+        match (&self.identity, &now.identity) {
+            (None, None) => self.folder == now.folder,
+            (None, Some(_)) => self.folder.is_some() && self.folder == now.folder,
+            (named, found) => named == found,
+        }
+    }
+}
+
+const FOUND_IDENTITY: &str = "found_identity";
+const FOUND_FOLDER: &str = "found_folder";
+
+/// What tells the folder at `root` from another one at the same path:
+/// its number on the volume and the time when it was made. The number
+/// alone does not: the top folder of each volume has the same one. The
+/// number of the volume is no part of it, because a disk can get another
+/// one each time that it is connected. `None` where the volume keeps no
+/// such time, as FAT and exFAT do for their top folder. A folder that the
+/// system does not show is an error, and never another folder.
+fn folder_number_and_time(root: &Path) -> std::io::Result<Option<String>> {
+    let metadata = std::fs::metadata(root)?;
+    let made = metadata
+        .created()
+        .ok()
+        .and_then(|made| made.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .filter(|made| !made.is_zero());
+    let number = vapor_platform::fs_ops::node_of_metadata(&metadata)
+        .map(|node| node.number_on_the_volume().to_string())
+        .unwrap_or_default();
+    Ok(made.map(|made| format!("{number}-{}", made.as_nanos())))
+}
+
+/// Makes a folder at `root` that is another one than the last folder
+/// there. A clock can give two folders one time, and the number of a
+/// folder that went can be given again, so it is made until the two are
+/// told apart.
+#[cfg(test)]
+pub(crate) fn another_folder_at(root: &Path) {
+    thread_local! {
+        static MADE: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    }
+    loop {
+        std::fs::create_dir_all(root).expect("another folder");
+        let folder = folder_number_and_time(root)
+            .expect("read")
+            .expect("its number and its time");
+        if MADE.with(|made| made.borrow_mut().insert(folder)) {
+            return;
+        }
+        std::fs::remove_dir(root).expect("made again");
+    }
+}
+
 /// Records, before a worker writes the marker, the id that the answer
 /// `decision_id` gives the local root that it makes at `root`. When the
 /// write of the answer does not land (a full disk, a stop before the
@@ -604,9 +706,18 @@ pub struct MarkerSeen {
     pub root_id: String,
     pub size: u64,
     pub modified_ns: u128,
+    /// The folder that carries it ([`FoundFolder::folder`]).
+    pub folder: Option<String>,
 }
 
 impl MarkerSeen {
+    fn found(&self) -> FoundFolder {
+        FoundFolder {
+            identity: Some(self.root_id.clone()),
+            folder: self.folder.clone(),
+        }
+    }
+
     /// The reading as the state database keeps it.
     fn stamp(&self) -> String {
         format!("{} {}", self.size, self.modified_ns)
@@ -671,6 +782,8 @@ fn read_marker_seen(root: &Path) -> Result<Option<MarkerSeen>, String> {
             root_id: marker.root_id,
             size,
             modified_ns,
+            folder: folder_number_and_time(root)
+                .map_err(|error| cannot_read_reason(root, root, &error))?,
         })),
         (Some(_), Some(None)) => Err(format!("{} has no modification time", path.display())),
         _ => Ok(None),
@@ -718,17 +831,20 @@ pub fn local_root_folder(root: &Path) -> LocalRootFolder {
 }
 
 /// What a worker does with the local root.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalRootTask {
     /// Read the marker. With no identity recorded yet, the first
     /// contact: make the folder when it is missing, and adopt it.
     Check { first_contact: bool },
-    /// Carry out an answer. `recreate` makes a folder that is missing,
-    /// and adopts it; a folder that is there now was not made by the
-    /// answer, and is only read. `reattach` adopts the folder that is
-    /// there. Either one adopts with the marker that the folder carries
-    /// by then, or a fresh one.
-    Answer { recreate: bool },
+    /// Carry out `recreate`: make a folder that is missing, and adopt
+    /// it. A folder that is there now was not made by the answer, and is
+    /// only read.
+    Recreate,
+    /// Carry out `reattach`: adopt the folder that the question named,
+    /// with the marker that it carries by then, or a fresh one. Another
+    /// folder can have taken its place since: the user did not answer
+    /// for that one, and it is only read.
+    Reattach(FoundFolder),
 }
 
 /// What a worker found at the local root.
@@ -737,9 +853,12 @@ pub enum LocalRootLook {
     Missing,
     /// The system did not let Vapor look at the folder, and why.
     Refused(String),
-    /// The folder is there, with this marker, with none, or with one
-    /// that cannot be read.
-    Present(Result<Option<MarkerSeen>, String>),
+    /// The folder is there, with this marker, or with one that cannot
+    /// be read.
+    Present(Result<MarkerSeen, String>),
+    /// The folder is there, with no marker. Carries what tells it from
+    /// another one ([`FoundFolder::folder`]).
+    Unmarked(Option<String>),
     /// The folder is adopted: the marker that it carries, or `Err` when
     /// it can hold none (read-only, an exotic filesystem).
     Adopted(Result<MarkerSeen, String>),
@@ -785,7 +904,7 @@ pub fn look_at_the_configured_local_root(
     device_id: &str,
     now: SystemTime,
 ) -> LocalRootLook {
-    let led = match task {
+    let led = match &task {
         LocalRootTask::Check {
             first_contact: true,
         } => None,
@@ -793,23 +912,18 @@ pub fn look_at_the_configured_local_root(
             configured.and_then(|configured| look_where_the_configured_path_leads(configured, root))
         }
     };
-    match (led, task) {
+    match (led, &task) {
         // The path leads to no folder while the watched folder is there:
         // a link whose target went. `recreate` makes no folder through
         // a link, and waits for a path that leads to one. Any other
         // answer finds the root missing.
-        (Some(LocalRootLook::Missing), LocalRootTask::Answer { recreate }) if root.is_dir() => {
-            if recreate {
-                LocalRootLook::CannotMake(
-                    "the path of the local root is a link to a folder that does not exist"
-                        .to_string(),
-                )
-            } else {
-                LocalRootLook::Missing
-            }
+        (Some(LocalRootLook::Missing), LocalRootTask::Recreate) if root.is_dir() => {
+            LocalRootLook::CannotMake(
+                "the path of the local root is a link to a folder that does not exist".to_string(),
+            )
         }
-        // The folder at the path went: an answer makes it again.
-        (Some(LocalRootLook::Missing), LocalRootTask::Answer { .. }) | (None, _) => {
+        // The folder at the path went: `recreate` makes it again.
+        (Some(LocalRootLook::Missing), LocalRootTask::Recreate) | (None, _) => {
             look_at_local_root(root, task, root_id, device_id, now)
         }
         (Some(look), _) => look,
@@ -881,6 +995,13 @@ pub fn look_at_local_root(
     now: SystemTime,
 ) -> LocalRootLook {
     let make = || make_local_root(root).map_err(LocalRootLook::CannotMake);
+    let there = |seen: Result<Option<MarkerSeen>, String>| match seen.transpose() {
+        Some(seen) => LocalRootLook::Present(seen),
+        None => match folder_number_and_time(root) {
+            Ok(folder) => LocalRootLook::Unmarked(folder),
+            Err(error) => LocalRootLook::Present(Err(cannot_read_reason(root, root, &error))),
+        },
+    };
     // Adopts the folder with the marker that it carries, or a fresh one
     // that the first of two adopters publishes. Only a marker that
     // cannot be written leaves the folder with no identity. A read after
@@ -909,7 +1030,7 @@ pub fn look_at_local_root(
             {
                 LocalRootLook::Adopted(Ok(seen))
             }
-            found => LocalRootLook::Present(found),
+            found => there(found),
         }
     };
     match (task, local_root_folder(root)) {
@@ -921,34 +1042,52 @@ pub fn look_at_local_root(
             },
             _,
         )
-        | (LocalRootTask::Answer { recreate: true }, LocalRootFolder::Gone) => match make() {
+        | (LocalRootTask::Recreate, LocalRootFolder::Gone) => match make() {
             Ok(()) => adopt(),
             Err(cannot) => cannot,
         },
         (_, LocalRootFolder::Gone) => LocalRootLook::Missing,
         (_, LocalRootFolder::Refused(reason)) => LocalRootLook::Refused(reason),
-        (LocalRootTask::Check { .. }, LocalRootFolder::There) => {
-            LocalRootLook::Present(read_marker_seen(root))
-        }
-        (LocalRootTask::Answer { recreate }, LocalRootFolder::There) => {
+        (LocalRootTask::Check { .. }, LocalRootFolder::There) => there(read_marker_seen(root)),
+        (LocalRootTask::Recreate, LocalRootFolder::There) => {
             match read_marker_seen(root) {
                 // The folder that this answer made, when a full drive or
                 // a stop came before its marker: it holds nothing, or
                 // only the marker that the answer staged.
                 Ok(None)
-                    if recreate
-                        && root_id
-                            .is_some_and(|root_id| holds_only_its_staged_marker(root, root_id)) =>
+                    if root_id
+                        .is_some_and(|root_id| holds_only_its_staged_marker(root, root_id)) =>
                 {
                     adopt()
                 }
-                found if recreate => LocalRootLook::Present(found),
-                Ok(Some(seen)) => LocalRootLook::Adopted(Ok(seen)),
-                Ok(None) => adopt(),
-                // A marker that cannot be read says nothing about which
-                // folder this is: the answer waits.
-                Err(error) => LocalRootLook::Present(Err(error)),
+                found => there(found),
             }
+        }
+        (LocalRootTask::Reattach(found), LocalRootFolder::There) => {
+            let look = match there(read_marker_seen(root)) {
+                LocalRootLook::Present(Ok(seen)) if found.is_still(&seen.found()) => {
+                    return LocalRootLook::Adopted(Ok(seen));
+                }
+                LocalRootLook::Unmarked(folder)
+                    if found.identity.is_none() && folder == found.folder =>
+                {
+                    adopt()
+                }
+                // Another folder, or a marker that cannot be read. The
+                // second one says nothing about which folder this is:
+                // the answer waits.
+                look => return look,
+            };
+            // The folder can go, and another one can come, while the
+            // marker is written. A write that failed for that is no
+            // folder that can hold no marker.
+            if folder_number_and_time(root).is_ok_and(|folder| folder == found.folder) {
+                return look;
+            }
+            let check = LocalRootTask::Check {
+                first_contact: false,
+            };
+            look_at_local_root(root, check, None, device_id, now)
         }
     }
 }
@@ -1028,14 +1167,14 @@ pub fn settle_local_look(
 ) -> Result<RootStatus, StateDbError> {
     let recorded = recorded_identity(state_db, RootSide::Local)?;
     let made_by_an_answer = match (&recorded, &look) {
-        (Some(expected), LocalRootLook::Present(Ok(Some(seen)))) if seen.root_id != *expected => {
+        (Some(expected), LocalRootLook::Present(Ok(seen))) if seen.root_id != *expected => {
             local_creation(state_db, root)?.is_some_and(|creation| creation.root_id == seen.root_id)
         }
         // A folder with no marker can be the one that the answer made
         // before a full drive or a stop kept its marker out. The look of
         // the answer, on a worker, tells: it takes a folder that holds
         // nothing, and closes the answer on any other.
-        (Some(expected), LocalRootLook::Present(Ok(None))) if !expected.is_empty() => {
+        (Some(expected), LocalRootLook::Unmarked(_)) if !expected.is_empty() => {
             local_creation(state_db, root)?.is_some()
         }
         _ => false,
@@ -1078,30 +1217,43 @@ pub fn settle_local_look(
         }
         // Adopted with no identity (the folder could hold no marker):
         // there is nothing to compare, and the folder is there.
-        (Some(expected), LocalRootLook::Present(_)) if expected.is_empty() => Ok(RootStatus::Ready),
+        (Some(expected), LocalRootLook::Present(_) | LocalRootLook::Unmarked(_))
+            if expected.is_empty() =>
+        {
+            Ok(RootStatus::Ready)
+        }
         // A marker that cannot be read (a privacy permission the user
         // refused, an I/O error) says nothing about which folder this
         // is. It is not a replacement.
         (Some(_), LocalRootLook::Present(Err(error))) => Ok(RootStatus::Unreachable(error)),
-        (Some(expected), LocalRootLook::Present(Ok(Some(seen)))) if seen.root_id == expected => {
+        (Some(expected), LocalRootLook::Present(Ok(seen))) if seen.root_id == expected => {
             record_marker_seen(state_db, Some(&seen), now)?;
             Ok(RootStatus::Ready)
         }
         // The folder that a `recreate` answer made, and whose write did
         // not land: the answer waits to be applied, and its question
         // stands.
-        (Some(_), LocalRootLook::Present(Ok(_))) if made_by_an_answer => Ok(RootStatus::Missing),
-        (Some(expected), LocalRootLook::Present(Ok(found))) => Ok(RootStatus::Replaced {
+        (Some(_), LocalRootLook::Present(Ok(_)) | LocalRootLook::Unmarked(_))
+            if made_by_an_answer =>
+        {
+            Ok(RootStatus::Missing)
+        }
+        (Some(expected), LocalRootLook::Present(Ok(seen))) => Ok(RootStatus::Replaced {
             expected,
-            found: found.map(|seen| seen.root_id),
+            found: Some(seen.root_id),
+            folder: seen.folder,
+        }),
+        (Some(expected), LocalRootLook::Unmarked(folder)) => Ok(RootStatus::Replaced {
+            expected,
+            found: None,
+            folder,
         }),
         // The identity changed while the worker looked (an answer): the
         // next check reads the root again.
-        (None, LocalRootLook::Present(_)) | (Some(_), LocalRootLook::Adopted(_)) => {
-            Ok(RootStatus::Unreachable(
-                "the identity of the local root changed while it was read".to_string(),
-            ))
-        }
+        (None, LocalRootLook::Present(_) | LocalRootLook::Unmarked(_))
+        | (Some(_), LocalRootLook::Adopted(_)) => Ok(RootStatus::Unreachable(
+            "the identity of the local root changed while it was read".to_string(),
+        )),
     }
 }
 
@@ -1280,7 +1432,7 @@ pub fn is_not_the_adopted_root(error: &std::io::Error) -> bool {
 }
 
 /// Re-adopts the local root after a `reattach` or a `recreate` answer:
-/// the folder that a worker adopted ([`LocalRootTask::Answer`]) becomes
+/// the folder that a worker adopted ([`LocalRootTask`]) becomes
 /// the profile's root, whatever marker it carried.
 ///
 /// The sync index goes in the same write. It describes the folder that
@@ -1394,6 +1546,7 @@ pub fn classify_cloud_probe(
         Ok(found) => RootStatus::Replaced {
             expected: recorded.to_string(),
             found,
+            folder: None,
         },
         Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
             RootStatus::Missing
@@ -1517,7 +1670,8 @@ pub fn refuse_recreate(
         // The folder that the refused answer was to make is no
         // folder of the profile.
         forget_local_creation_of(state_db, decision.id)?;
-        state_db.update_open_decision(decision.id, &question, &options, &decision.evidence)
+        state_db.update_open_decision(decision.id, &question, &options, &decision.evidence)?;
+        Ok(())
     })?;
     let reason = format!(
         "a {} profile makes no empty {} folder: the mirror would empty the other side",
@@ -1608,13 +1762,14 @@ mod tests {
         root: &Path,
         now: SystemTime,
     ) -> Result<bool, StateDbError> {
-        match look_at_local_root(
-            root,
-            LocalRootTask::Answer { recreate: false },
-            None,
-            "dev",
-            now,
-        ) {
+        let identity = root_marker::read_marker(root)
+            .expect("read")
+            .map(|marker| marker.root_id);
+        let found = FoundFolder {
+            folder: folder_number_and_time(root).expect("read"),
+            identity,
+        };
+        match look_at_local_root(root, LocalRootTask::Reattach(found), None, "dev", now) {
             LocalRootLook::Adopted(adopted) => reattach_local(state_db, root, &adopted, now),
             look => panic!("nothing to reattach: {look:?}"),
         }
@@ -1642,13 +1797,13 @@ mod tests {
             });
             let look = look_at_local_root(
                 &root,
-                LocalRootTask::Answer { recreate: true },
+                LocalRootTask::Recreate,
                 Some("recorded"),
                 "dev",
                 at(2),
             );
             assert!(
-                matches!(look, LocalRootLook::Present(Ok(Some(ref seen))) if seen.root_id != "recorded"),
+                matches!(look, LocalRootLook::Present(Ok(ref seen)) if seen.root_id != "recorded"),
                 "{look:?}"
             );
             assert_ne!(
@@ -1659,6 +1814,44 @@ mod tests {
                 "recorded",
                 "the marker of the other writer was replaced"
             );
+        }
+    }
+
+    #[test]
+    fn reattach_takes_no_folder_that_came_while_it_wrote_the_marker() {
+        // The folder that the question named goes between the look of
+        // the answer and the adoption, and another one can be there then.
+        for another in [true, false] {
+            let temp = TempDir::new().expect("temp");
+            let root = temp.path().join("Asked");
+            std::fs::create_dir_all(&root).expect("the folder that was asked about");
+            let named = FoundFolder {
+                identity: None,
+                folder: folder_number_and_time(&root).expect("read"),
+            };
+            let (path, aside) = (root.clone(), temp.path().join("aside"));
+            BEFORE_ADOPT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::rename(&path, aside).expect("the folder goes");
+                    if another {
+                        another_folder_at(&path);
+                    }
+                }))
+            });
+            let look = look_at_local_root(
+                &root,
+                LocalRootTask::Reattach(named.clone()),
+                None,
+                "dev",
+                at(2),
+            );
+            match look {
+                LocalRootLook::Missing => assert!(!another),
+                LocalRootLook::Present(Ok(seen)) => {
+                    assert!(another && !named.is_still(&seen.found()), "{seen:?}");
+                }
+                look => panic!("{look:?}"),
+            }
         }
     }
 
@@ -1688,10 +1881,7 @@ mod tests {
             "dev",
             at(2),
         );
-        assert!(
-            matches!(look, LocalRootLook::Present(Ok(Some(_)))),
-            "{look:?}"
-        );
+        assert!(matches!(look, LocalRootLook::Present(Ok(_))), "{look:?}");
         assert!(matches!(
             settle_local_look(&mut state_db, &root, look, at(2)).expect("settle"),
             RootStatus::Unreachable(_)
@@ -1728,17 +1918,8 @@ mod tests {
         // the profile had stays, so the check of the root stays on.
         std::fs::remove_dir_all(&root).expect("gone");
         another_writer(&root);
-        let look = look_at_local_root(
-            &root,
-            LocalRootTask::Answer { recreate: true },
-            None,
-            "dev",
-            at(5),
-        );
-        assert!(
-            matches!(look, LocalRootLook::Present(Ok(Some(_)))),
-            "{look:?}"
-        );
+        let look = look_at_local_root(&root, LocalRootTask::Recreate, None, "dev", at(5));
+        assert!(matches!(look, LocalRootLook::Present(Ok(_))), "{look:?}");
         assert_eq!(
             recorded_identity(&state_db, RootSide::Local)
                 .expect("read")
@@ -1999,15 +2180,11 @@ mod tests {
             let status = check_local_root(&mut state_db, &root, "dev", at(2)).expect("check");
             let at_start = local_root_at_start(&state_db, &root).expect("start");
             let adopted = local_root_is_adopted(&state_db, &root);
-            let answers = [true, false].map(|recreate| {
-                look_at_local_root(
-                    &root,
-                    LocalRootTask::Answer { recreate },
-                    None,
-                    "dev",
-                    at(3),
-                )
-            });
+            let answers = [
+                LocalRootTask::Recreate,
+                LocalRootTask::Reattach(FoundFolder::default()),
+            ]
+            .map(|answer| look_at_local_root(&root, answer, None, "dev", at(3)));
             std::fs::set_permissions(&home, mode(0o755)).expect("unlock");
 
             let says_why = |reason: &str| {
@@ -2047,7 +2224,8 @@ mod tests {
             check_local_root(&mut state_db, &root, "dev", at(2)).expect("check"),
             RootStatus::Replaced {
                 expected: recorded.clone(),
-                found: None
+                found: None,
+                folder: folder_number_and_time(&root).expect("read"),
             }
         );
 
@@ -2055,7 +2233,7 @@ mod tests {
         root_marker::write_marker(&root, "other", at(3)).expect("foreign marker");
         let status = check_local_root(&mut state_db, &root, "dev", at(3)).expect("check");
         assert!(
-            matches!(&status, RootStatus::Replaced { expected, found: Some(found) } if *expected == recorded && *found != recorded),
+            matches!(&status, RootStatus::Replaced { expected, found: Some(found), .. } if *expected == recorded && *found != recorded),
             "{status:?}"
         );
 
@@ -2486,14 +2664,16 @@ mod tests {
             classify_cloud_probe("abc", Ok(Some("xyz".into()))),
             RootStatus::Replaced {
                 expected: "abc".into(),
-                found: Some("xyz".into())
+                found: Some("xyz".into()),
+                folder: None,
             }
         );
         assert_eq!(
             classify_cloud_probe("abc", Ok(None)),
             RootStatus::Replaced {
                 expected: "abc".into(),
-                found: None
+                found: None,
+                folder: None,
             }
         );
         assert_eq!(

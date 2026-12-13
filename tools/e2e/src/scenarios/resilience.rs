@@ -16,6 +16,7 @@ use crate::oracle::sha256_of;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string, write_file,
 };
+use crate::scenarios::cli::{answer_with_its_mark, refusal_code};
 use crate::scenarios::sync::{set_mode, start_primary};
 use crate::wait;
 use crate::{Failure, ensure};
@@ -205,6 +206,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: replaced_cloud_root_set_back,
+        },
+        Scenario {
+            id: "S219",
+            name: "an-answer-reaches-the-root-it-names",
+            proves: "a root-replaced question names the folder that is there: when a third folder takes the place of the second one, the question is written again under its number with another mark, and the answer with the old mark is refused with the code `versions-changed`; an answer that was taken, and that waits while the daemon is stopped and a fourth folder takes the place, is not applied: the timeline says why, and a new question is about that folder; no file of a folder that the user did not answer for reaches the cloud, and the answer for the folder that is there merges the two sides",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: an_answer_reaches_the_root_it_names,
         },
         Scenario {
             id: "S121",
@@ -1175,6 +1184,134 @@ fn local_root_replaced(ctx: &mut Ctx) -> Result<(), Failure> {
         "the parked volume is untouched"
     );
     ctx.allow_warning("Sync root replaced");
+    Ok(())
+}
+
+/// A folder with one file, ready to take the place of a root. With an
+/// `identity` it is a sync folder of another profile.
+fn another_folder(
+    ctx: &Ctx,
+    name: &str,
+    identity: Option<&str>,
+) -> Result<std::path::PathBuf, Failure> {
+    let folder = ctx.sandbox.root.join(format!("folder-{name}"));
+    write_file(&folder.join(format!("only-in-{name}.txt")), name)?;
+    if let Some(identity) = identity {
+        let marker = serde_json::json!({
+            "rootId": identity,
+            "createdAtMs": 1,
+            "createdBy": "another-device",
+        });
+        write_file(&folder.join(".vapor-root"), marker.to_string())?;
+    }
+    Ok(folder)
+}
+
+/// The open root-replaced question, once it names the folder with
+/// `identity`, or a folder that has none.
+fn question_about(ctx: &Ctx, identity: Option<&str>) -> Result<serde_json::Value, Failure> {
+    let cli = ctx.cli();
+    let mut asked = None;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        &format!("a question about the folder {identity:?}"),
+        || {
+            asked = wait_open_decision(&cli, "root-replaced", Duration::from_secs(5))
+                .ok()
+                .filter(|asked| asked["evidence"]["found_identity"].as_str() == identity);
+            asked.is_some()
+        },
+    )?;
+    asked.ok_or_else(|| Failure::new(format!("no question about the folder {identity:?}")))
+}
+
+fn an_answer_reaches_the_root_it_names(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    let [second, third, fourth] = [
+        another_folder(ctx, "second", Some("identity-two"))?,
+        another_folder(ctx, "third", Some("identity-three"))?,
+        another_folder(ctx, "fourth", None)?,
+    ];
+    let swap = |parked: &Path, next: &Path| -> Result<(), Failure> {
+        fs::rename(&home.local, parked)?;
+        fs::rename(next, &home.local)?;
+        Ok(())
+    };
+    let only_the_kept_file_is_in_the_cloud = |when: &str| {
+        let files: Vec<String> = fs::read_dir(&home.cloud)?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        ensure!(files == ["kept.txt"], "{when}, the cloud holds {files:?}");
+        Ok::<(), Failure>(())
+    };
+
+    // The user reads the question about the second folder, and then the
+    // third one takes its place.
+    swap(&ctx.sandbox.root.join("parked-first"), &second)?;
+    let read = question_about(ctx, Some("identity-two"))?;
+    swap(&ctx.sandbox.root.join("parked-second"), &third)?;
+    let now = question_about(ctx, Some("identity-three"))?;
+    ensure!(
+        now["id"] == read["id"] && now["mark"] != read["mark"],
+        "the number stays and the mark changes: {read}, then {now}"
+    );
+    let refused = answer_with_its_mark(&cli, &read, "reattach")?;
+    let code = refusal_code(&refused)?;
+    ensure!(code == "versions-changed", "the code is {code}");
+    cli.wait_run_state("error", Duration::from_secs(30))?;
+    only_the_kept_file_is_in_the_cloud("after the refused answer")?;
+
+    // An answer about the third folder waits for the daemon, and the
+    // fourth folder takes the place before it starts.
+    ctx.stop_daemon(first)?;
+    let taken = answer_with_its_mark(&cli, &now, "reattach")?;
+    ensure!(
+        taken.code == Some(0),
+        "the answer with the mark of now is taken: {}",
+        taken.combined()
+    );
+    swap(&ctx.sandbox.root.join("parked-third"), &fourth)?;
+    ctx.start_daemon_in(&home, DaemonKind::CliRun, false)?;
+    let last = question_about(ctx, None)?;
+    ensure!(
+        last["id"] != now["id"],
+        "the answered question is closed, and another one asks: {last}"
+    );
+    let reason = format!("decision {} asks about it", last["id"]);
+    ctx.wait_until(CONVERGE_TIMEOUT, "the timeline to say why", || {
+        cli.json(&["timeline", "--json"])
+            .is_ok_and(|timeline| timeline.to_string().contains(&reason))
+    })?;
+    cli.wait_run_state("error", Duration::from_secs(30))?;
+    only_the_kept_file_is_in_the_cloud("after the answer that waited")?;
+
+    let taken = answer_with_its_mark(&cli, &last, "reattach")?;
+    ensure!(
+        taken.code == Some(0),
+        "the answer for the folder that is there is taken: {}",
+        taken.combined()
+    );
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("only-in-fourth.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.local.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in ["second", "third"] {
+        ensure!(
+            !home.cloud.join(format!("only-in-{name}.txt")).exists(),
+            "a file of the {name} folder is in the cloud"
+        );
+    }
+    ctx.allow_warning("Sync root replaced");
+    ctx.allow_warning("Sync root changed while its question was open");
     Ok(())
 }
 

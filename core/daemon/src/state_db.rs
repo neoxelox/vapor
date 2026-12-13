@@ -4740,24 +4740,27 @@ impl DurableStateDb {
 
     /// Rewrites an open decision's question, options, and evidence in
     /// place, so the id the user already saw stays valid while what it
-    /// asks about changes (a conflict gaining or losing a version).
+    /// asks about changes (a conflict gaining or losing a version, or
+    /// another folder at the path of a root). Returns whether the
+    /// question was still open: an answer can come first, from another
+    /// process.
     pub fn update_open_decision(
         &mut self,
         id: i64,
         question: &str,
         options: &[DecisionOption],
         evidence: &serde_json::Value,
-    ) -> Result<(), StateDbError> {
+    ) -> Result<bool, StateDbError> {
         let options_json = serde_json::to_string(options)
             .map_err(|error| StateDbError::InvalidStateValue(error.to_string()))?;
         let evidence_json = serde_json::to_string(evidence)
             .map_err(|error| StateDbError::InvalidStateValue(error.to_string()))?;
-        self.connection.execute(
+        let rewritten = self.connection.execute(
             "UPDATE pending_decisions SET question = ?, options_json = ?, evidence_json = ?
              WHERE id = ? AND resolved_at_ms IS NULL",
             params![question, options_json, evidence_json, id],
         )?;
-        Ok(())
+        Ok(rewritten > 0)
     }
 
     pub fn mark_decision_applied(&mut self, id: i64, now: SystemTime) -> Result<(), StateDbError> {
@@ -9063,8 +9066,10 @@ mod tests {
             ("Which one stays?", &options[..1], versions(1)),
             ("Which one?", &options[..], versions(1)),
         ] {
-            db.update_open_decision(id, question, options, &evidence)
-                .expect("rewrite");
+            assert!(
+                db.update_open_decision(id, question, options, &evidence)
+                    .expect("rewrite")
+            );
             assert!(matches!(
                 db.answer_question(&seen, "a.txt", None, timestamp_ms(2)),
                 Err(StateDbError::QuestionChanged(changed)) if changed == id
@@ -9079,6 +9084,16 @@ mod tests {
             db.answer_question(&seen, "a.txt", Some(Loss::None), timestamp_ms(4)),
             Err(StateDbError::QuestionClosed(_))
         ));
+
+        // The answer came first: the daemon rewrites nothing.
+        assert!(
+            !db.update_open_decision(id, "Which one?", &options, &versions(3))
+                .expect("rewrite")
+        );
+        assert_eq!(
+            db.decision(id).expect("read").expect("question").evidence,
+            versions(1)
+        );
 
         // What the user accepted goes with the answer.
         assert_eq!(db.accepted_loss(id).expect("read"), Some(Loss::Trash));

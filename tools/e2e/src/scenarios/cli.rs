@@ -1901,7 +1901,7 @@ fn a_second_version(ctx: &Ctx, stem: &str) -> Result<String, Failure> {
 }
 
 /// `vapor decisions resolve --json` with the mark of `question`.
-fn answer_with_its_mark(
+pub(crate) fn answer_with_its_mark(
     cli: &crate::cli::Cli,
     question: &serde_json::Value,
     choice: &str,
@@ -1919,7 +1919,7 @@ fn answer_with_its_mark(
 
 /// The code of a command that was refused: exit code 1, and the document
 /// on stdout alone.
-fn refusal_code(output: &crate::cli::CliOutput) -> Result<String, Failure> {
+pub(crate) fn refusal_code(output: &crate::cli::CliOutput) -> Result<String, Failure> {
     ensure!(
         output.code == Some(1) && output.stderr.is_empty(),
         "a refusal is exit code 1 and a document on stdout: {output:?}"
