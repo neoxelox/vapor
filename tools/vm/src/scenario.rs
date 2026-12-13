@@ -655,6 +655,7 @@ pub const UNINSTALL_CANCEL: &str = "id=settings.uninstall.cancel";
 pub const UNINSTALL_CONFIRM: &str = "id=settings.uninstall.confirm";
 pub const UNINSTALL_EMPTY_TRASH: &str = "id=settings.uninstall.empty-trash";
 pub const UNINSTALL_REFUSED_OK: &str = "id=settings.uninstall.refused-ok";
+pub const UNINSTALL_QUIT: &str = "id=settings.uninstall.quit";
 
 #[cfg(test)]
 mod tests {

@@ -8,6 +8,13 @@ import VaporCore
 /// command. With every code of the command but `step-failed` nothing
 /// changed, and the item comes back.
 extension AppShellViewModel {
+  /// Whether the app may start the CLI or write a file. Not while the
+  /// command runs: it removes the runtime directory, and either would
+  /// make it again. Each control, action, and read that does asks here.
+  public var mayUseTheRuntimeDirectory: Bool {
+    uninstallFlow != .removing
+  }
+
   /// Reads what a removal takes and keeps, for the question.
   public func prepareUninstall() {
     switch uninstallFlow {

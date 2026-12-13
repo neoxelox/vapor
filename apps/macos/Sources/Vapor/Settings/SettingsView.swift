@@ -16,6 +16,7 @@ struct SettingsView: View {
       Divider()
       UninstallSettings(viewModel: viewModel)
     }
+    .disabled(!viewModel.mayUseTheRuntimeDirectory)
     .padding(24)
     .frame(width: 420)
   }

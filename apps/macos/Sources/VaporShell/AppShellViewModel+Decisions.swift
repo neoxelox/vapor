@@ -70,7 +70,8 @@ extension AppShellViewModel {
   }
 
   public func readOpenQuestions() {
-    guard decisions.isOnScreen, selectedProfile?.isEnabled == true else {
+    guard decisions.isOnScreen, selectedProfile?.isEnabled == true, mayUseTheRuntimeDirectory
+    else {
       return
     }
     guard !decisions.isReading else {

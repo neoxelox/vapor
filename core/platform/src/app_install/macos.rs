@@ -538,14 +538,16 @@ fn output_of(program: &mut Program) -> Result<std::process::Output, AppInstallEr
 fn output_within(mut child: Child, limit: Duration) -> Result<std::process::Output, String> {
     match ended_within(&mut child, limit) {
         Ok(true) => child.wait_with_output().map_err(|error| error.to_string()),
-        Ok(false) => {
+        ended => {
             // A kill of a child that ended since the look fails, and
             // the wait below collects it either way.
             let _ = child.kill();
             let _ = child.wait();
-            Err(format!("it did not end in {} seconds", limit.as_secs()))
+            Err(match ended {
+                Err(error) => error.to_string(),
+                _ => format!("it did not end in {} seconds", limit.as_secs()),
+            })
         }
-        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -723,6 +725,38 @@ mod tests {
         assert!(
             !succeeds("/bin/ps", &["-p", &pid]).expect("ps runs"),
             "the helper is gone"
+        );
+    }
+
+    /// The app mode that removes the login item gets its time, and no
+    /// more.
+    #[test]
+    fn a_child_gets_its_time_and_is_then_killed() {
+        let spawn = |program: &str, argument: &str| {
+            Program::new(program)
+                .arg(argument)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the child starts")
+        };
+        let said = output_within(spawn("/bin/echo", "removed"), Duration::from_secs(10))
+            .expect("echo ends in time");
+        assert_eq!(text_of(&said.stdout), "removed");
+
+        let child = spawn("/bin/sleep", "60");
+        let pid = child.id().to_string();
+        let started = Instant::now();
+        let error = output_within(child, Duration::from_millis(100))
+            .expect_err("sleep 60 does not end in time");
+        assert!(error.contains("did not end"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it waited past its time"
+        );
+        assert!(
+            !succeeds("/bin/ps", &["-p", &pid]).expect("ps runs"),
+            "the child still runs"
         );
     }
 

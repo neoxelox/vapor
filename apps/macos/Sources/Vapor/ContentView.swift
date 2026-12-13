@@ -26,6 +26,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle(viewModel.localized(selectedItem.titleKey))
     }
+    .disabled(!viewModel.mayUseTheRuntimeDirectory)
   }
 
   private var selectedItem: SidebarItem {

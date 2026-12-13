@@ -13,13 +13,14 @@ use vapor_shared::constants::secrets::STORE_NAMESPACE;
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 use vapor_shared::constants::{install as names, uninstall as words};
 
+use super::app::CLOSE_BUTTON;
 use super::install::run_contract;
 use super::keychain::{GUEST_PASSWORD, LOGIN_KEYCHAIN};
 use crate::guest::guest_stage;
 use crate::scenario::{
     CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, MENU_SETTINGS, PROCESS_TIMEOUT,
     SETTINGS_UNINSTALL, SETTINGS_UNINSTALLING, Scenario, UNINSTALL_CONFIRM, UNINSTALL_EMPTY_TRASH,
-    UNINSTALL_REFUSED_OK,
+    UNINSTALL_QUIT, UNINSTALL_REFUSED_OK,
 };
 use crate::ui::{self, Node, Ui};
 
@@ -66,6 +67,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "when `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, an alert says why, and everything stays as it was, the login item of the app too",
             guest: GuestKind::Fresh,
             run: uninstall_in_settings_refused,
+        },
+        Scenario {
+            id: "V142",
+            name: "uninstall-in-settings-partly",
+            proves: "when a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on Settings says that and why, also when the person closed Settings while the password dialog waited; Quit in it ends the app, and `vapor.json` and the synced folders stay",
+            guest: GuestKind::Fresh,
+            run: uninstall_in_settings_partly,
         },
         Scenario {
             id: "V97",
@@ -339,6 +347,10 @@ const DIALOG_PASSWORD: &str = "subrole=AXSecureTextField";
 const DIALOG_ALLOW: &str = "desc=Allow Access";
 /// "Don’t Allow", whatever the apostrophe.
 const DIALOG_REFUSE: &str = "desc~=t Allow";
+/// What `vapor uninstall` says when its first step fails, and after
+/// each step that fails (`fail` and `label` in the command).
+const JOBS_NOT_REMOVED: &str = "could not remove the background jobs";
+const NOT_FULLY_REMOVED: &str = "Vapor is not fully removed";
 
 /// Starts the command with the dialog, in the background: it ends only
 /// once the dialog has an answer.
@@ -664,6 +676,74 @@ fn uninstall_in_settings_refused(ctx: &mut Ctx) -> Result<(), Failure> {
         "a refused removal changed a synced folder"
     );
     ctx.shot("after")
+}
+
+fn uninstall_in_settings_partly(ctx: &mut Ctx) -> Result<(), Failure> {
+    install_in_use(ctx)?;
+    let files = synced_files(ctx)?;
+
+    ask_in_settings(ctx)?;
+    let settings = settings_window(ctx)?;
+    ctx.app().click(UNINSTALL_CONFIRM, None)?;
+    dialog(ctx)?;
+    // A `vapor.json` that nobody can change makes a step fail: the
+    // first one writes the start-at-login setting into it.
+    ctx.guest.sh_ok("chflags uchg ~/.vapor/vapor.json")?;
+    ui::type_text(ctx.guest, GUEST_PASSWORD)?;
+    // The person closes Settings while macOS asks for the password.
+    ctx.app().press(CLOSE_BUTTON, Some(&settings))?;
+    ctx.app().wait_gone(SETTINGS_UNINSTALLING, None)?;
+    Ui::new(ctx.guest, DIALOG).press(DIALOG_ALLOW, None)?;
+
+    ctx.app().wait(
+        UNINSTALL_QUIT,
+        None,
+        UNINSTALL_TIMEOUT,
+        "an alert that says what stopped the removal",
+        |_| true,
+    )?;
+    let said = sheet_texts(ctx)?;
+    let title = ctx.copy.get("uninstall_partly_title")?;
+    ensure!(
+        said.contains(title) && said.contains(JOBS_NOT_REMOVED) && said.contains(NOT_FULLY_REMOVED),
+        "the alert must say \"{title}\" and why the removal stopped: {said}"
+    );
+    ctx.note(format!("the alert: {}", said.replace('\n', " | ")));
+    ctx.shot("partly")?;
+
+    ctx.app().click(UNINSTALL_QUIT, None)?;
+    wait_until(UNINSTALL_TIMEOUT, "the app to end after Quit", || {
+        !ctx.process_runs("Vapor")
+    })?;
+    ensure!(
+        ctx.guest.succeeds("test -e ~/.vapor/vapor.json"),
+        "`vapor.json` must stay after a removal that stopped"
+    );
+    ensure!(
+        synced_files(ctx)? == files,
+        "a removal that stopped changed a synced folder"
+    );
+    ctx.shot("after")
+}
+
+/// The window that shows "Uninstall Vapor…", as a selector of its title,
+/// which macOS gives it.
+fn settings_window(ctx: &Ctx) -> Result<String, Failure> {
+    let nodes = ctx.app().tree()?;
+    let id = SETTINGS_UNINSTALL.trim_start_matches("id=");
+    let title = nodes
+        .iter()
+        .position(|node| node.id.as_deref() == Some(id))
+        .and_then(|at| {
+            nodes[..at]
+                .iter()
+                .rev()
+                .find(|node| node.role == "AXWindow")
+        })
+        .and_then(|window| window.title.clone())
+        .filter(|title| !title.is_empty())
+        .ok_or_else(|| Failure::new("Settings must be a window with a title"))?;
+    Ok(format!("title={title}"))
 }
 
 fn job_file(label: &str) -> String {

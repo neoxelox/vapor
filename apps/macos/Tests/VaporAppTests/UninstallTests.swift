@@ -107,6 +107,12 @@ func aRemovalThatWorkedEndsTheAppWithNoLineAfterIt() async throws {
   let runtime = RecordingRuntime()
   app.viewModel.configureAppRuntimeControllerIfNeeded(runtime)
   try await app.ask()
+  // A read that comes while the command runs waits.
+  app.controller.onOperation = { [monitor = app.viewModel.healthMonitor] operation in
+    if operation == "removal" {
+      monitor.readNow()
+    }
+  }
 
   app.viewModel.uninstall(emptyTrash: false)
   await app.settle()
@@ -116,6 +122,43 @@ func aRemovalThatWorkedEndsTheAppWithNoLineAfterIt() async throws {
   #expect(StructuredLogger.isSilenced(in: app.rootURL))
   #expect(app.loginItem.operations == ["unregister"])
   #expect(!app.controller.operations.contains("service-status"))
+}
+
+@MainActor
+@Test
+func whileTheCommandRunsTheAppRunsNoCLIAndWritesNoFile() async throws {
+  let app = try AppFixture()
+  defer { StructuredLogger.speak(in: app.rootURL) }
+  app.controller.profileList = [
+    SyncProfile(id: "default", name: "Home", providerKind: "filesystem")
+  ]
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample()))
+  #expect(app.viewModel.menuContent.items[.syncNow]?.isEnabled == true)
+  #expect(app.viewModel.selectedProfile?.isEnabled == true)
+  try await app.ask()
+
+  app.viewModel.uninstall(emptyTrash: false)
+  let on = app.viewModel.menuContent.items.filter(\.value.isEnabled).map(\.key)
+  #expect(Set(on) == [.status, .openVapor, .settings])
+  app.viewModel.choose(.syncNow)
+  app.viewModel.setUseGitignore(!app.viewModel.configuration.useGitignore)
+  // A pane that comes on the screen reads nothing.
+  app.viewModel.setActivityOnScreen(true)
+  app.viewModel.setTrashOnScreen(true)
+  app.viewModel.setDecisionsOnScreen(true)
+  await app.settle()
+  await app.settle()
+
+  let ran = app.controller.operations
+  for read in ["reconcile", "timeline", "trash", "questions"] {
+    #expect(!ran.contains(read), "\(read)")
+  }
+  #expect(!FileManager.default.fileExists(atPath: app.configurationURL.path))
 }
 
 @MainActor

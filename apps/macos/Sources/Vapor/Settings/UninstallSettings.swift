@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import VaporCore
 import VaporShell
@@ -6,6 +7,7 @@ import VaporShell
 /// "Uninstall Vapor…": one alert says what goes and what stays, as
 /// `vapor uninstall --dry-run` reports it, and Cancel is its default
 /// button. After Uninstall, macOS asks for an administrator password.
+/// `UninstallAlerts` shows the alerts.
 struct UninstallSettings: View {
   @ObservedObject var viewModel: AppShellViewModel
 
@@ -24,28 +26,10 @@ struct UninstallSettings: View {
           .accessibilityIdentifier(AccessibilityID.Settings.uninstalling)
       }
     }
+    .background(SettingsWindowReader())
     Text(viewModel.localized("settings_uninstall_hint"))
       .font(.caption)
       .foregroundStyle(.secondary)
-      .onChange(of: viewModel.uninstallFlow) {
-        switch viewModel.uninstallFlow {
-        case .asking(let report):
-          UninstallQuestion(report: report, viewModel: viewModel).ask()
-        case .refused(let reason):
-          tell(
-            title: "uninstall_refused_title", detail: reason, button: "uninstall_refused_ok",
-            id: AccessibilityID.Settings.uninstallRefusedOK
-          ) { viewModel.dismissUninstall() }
-        case .partly(let reason):
-          tell(
-            title: "uninstall_partly_title",
-            detail: viewModel.localized("uninstall_partly_detail_format", reason),
-            button: "uninstall_partly_quit", id: AccessibilityID.Settings.uninstallQuit
-          ) { viewModel.endAfterPartialUninstall() }
-        case .idle, .looking, .removing:
-          break
-        }
-      }
   }
 
   private var isBusy: Bool {
@@ -54,6 +38,44 @@ struct UninstallSettings: View {
       true
     case .idle, .refused:
       false
+    }
+  }
+}
+
+/// The alerts of "Uninstall Vapor…", as sheets on Settings. They live as
+/// long as the app: the person can close Settings while the command
+/// runs, and the alert at its end must still come.
+@MainActor
+final class UninstallAlerts {
+  private let viewModel: AppShellViewModel
+  private var updates: AnyCancellable?
+
+  init(viewModel: AppShellViewModel) {
+    self.viewModel = viewModel
+    updates = viewModel.$uninstallFlow
+      .removeDuplicates()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] flow in self?.show(flow) }
+  }
+
+  private func show(_ flow: UninstallFlow) {
+    let viewModel = self.viewModel
+    switch flow {
+    case .asking(let report):
+      UninstallQuestion(report: report, viewModel: viewModel).ask(present)
+    case .refused(let reason):
+      tell(
+        title: "uninstall_refused_title", detail: reason, button: "uninstall_refused_ok",
+        id: AccessibilityID.Settings.uninstallRefusedOK
+      ) { viewModel.dismissUninstall() }
+    case .partly(let reason):
+      tell(
+        title: "uninstall_partly_title",
+        detail: viewModel.localized("uninstall_partly_detail_format", reason),
+        button: "uninstall_partly_quit", id: AccessibilityID.Settings.uninstallQuit
+      ) { viewModel.endAfterPartialUninstall() }
+    case .idle, .looking, .removing:
+      break
     }
   }
 
@@ -69,19 +91,52 @@ struct UninstallSettings: View {
     alert.addButton(withTitle: viewModel.localized(button)).setAccessibilityIdentifier(id)
     present(alert) { _ in then() }
   }
+
+  /// As a sheet on Settings, which comes to the front first: the person
+  /// can have closed it, or gone to another window, while the app waited.
+  private func present(
+    _ alert: NSAlert, then answer: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+  ) {
+    viewModel.openSettings()
+    // Settings is on the screen one turn later.
+    DispatchQueue.main.async {
+      guard let window = SettingsWindow.shown else {
+        answer(alert.runModal())
+        return
+      }
+      alert.beginSheetModal(for: window) { response in
+        MainActor.assumeIsolated { answer(response) }
+      }
+    }
+  }
 }
 
-/// As a sheet on the window in front, which is Settings.
+/// The window of Settings, which a reader in it names.
 @MainActor
-private func present(
-  _ alert: NSAlert, then answer: @escaping @MainActor (NSApplication.ModalResponse) -> Void
-) {
-  if let window = NSApp.keyWindow {
-    alert.beginSheetModal(for: window) { response in
-      MainActor.assumeIsolated { answer(response) }
+private enum SettingsWindow {
+  static weak var window: NSWindow?
+
+  /// Settings, when it is on the screen.
+  static var shown: NSWindow? {
+    window?.isVisible == true ? window : nil
+  }
+}
+
+/// Names the window that it is in as the one of Settings.
+private struct SettingsWindowReader: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSView {
+    Reader()
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {}
+
+  final class Reader: NSView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if let window {
+        SettingsWindow.window = window
+      }
     }
-  } else {
-    answer(alert.runModal())
   }
 }
 
@@ -92,7 +147,9 @@ private struct UninstallQuestion {
   let report: UninstallReport
   let viewModel: AppShellViewModel
 
-  func ask() {
+  func ask(
+    _ present: (NSAlert, @escaping @MainActor (NSApplication.ModalResponse) -> Void) -> Void
+  ) {
     let alert = NSAlert()
     alert.alertStyle = .warning
     alert.messageText = viewModel.localized("uninstall_confirm_title")
