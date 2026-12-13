@@ -1826,7 +1826,10 @@ mod tests {
         for another in [true, false] {
             let temp = TempDir::new().expect("temp");
             let root = temp.path().join("Asked");
-            std::fs::create_dir_all(&root).expect("the folder that was asked about");
+            // Where the volume gives no folder number (Windows), one
+            // clock step gives two folders one time: both folders come
+            // from `another_folder_at`, which tells them apart.
+            another_folder_at(&root);
             let named = FoundFolder {
                 identity: None,
                 folder: folder_number_and_time(&root).expect("read"),
