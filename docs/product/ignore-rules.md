@@ -123,9 +123,13 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
 - A folder that arrives with an ignore file of its own (a project that
   is moved in with its `.gitignore`) syncs by those rules from the
   start: Vapor loads them before it looks at the files.
-- Files that are written in the same seconds as a new ignore file next
-  to them can be picked up before its rules load. This is open work
-  (`docs/tasks/core.md`).
+- A file under a folder whose ignore file Vapor has not read yet waits
+  for those rules: it is not sent, fetched, or removed on this device
+  until they load, also when the system reports the file first or when
+  the file is written in the same seconds as the rule. Work in the
+  queue and the scans of folders also wait while Vapor reads the rules
+  again after a change.
+  A copy that went to the cloud before the rule existed stays there.
 
 ## When a folder leaves the cloud and ignored files stay
 

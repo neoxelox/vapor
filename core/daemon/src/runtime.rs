@@ -1401,6 +1401,11 @@ pub struct DaemonRuntime {
     /// files under them are reported once the rules of that file are in
     /// force; reported before, a file the rules hide would upload.
     folders_waiting_for_rules: Vec<(PathBuf, SystemTime)>,
+    /// Events under a folder whose ignore file the rules in force were
+    /// not read from: the watcher can report the files of a folder that
+    /// moved in, at their new paths. They go on with the first batch
+    /// after the rules are in.
+    events_waiting_for_rules: Vec<crate::debounce::StabilizedEvent>,
     /// Folders a reconcile walk left for the same reason: each gets a
     /// walk of its own when the rules are in.
     walks_waiting_for_rules: Vec<PathBuf>,
@@ -1709,6 +1714,9 @@ impl DaemonRuntime {
         // its name is never empty while its index row is on disk.
         self.state_db.begin_batch()?;
         self.staged_executor.hold_until_saved();
+        if let Some(filter) = &self.path_filter {
+            filter.forget_folder_answers();
+        }
         let mut follow_ups_written = false;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let report = self.tick_in_batch(now, throttle_inputs);
@@ -3428,6 +3436,7 @@ impl DaemonRuntime {
             walk_once_more: None,
             whole_scope_rescan_wanted: false,
             folders_waiting_for_rules: Vec::new(),
+            events_waiting_for_rules: Vec::new(),
             walks_waiting_for_rules: Vec::new(),
             mirror_revert_count: 0,
             mirror_delete_count: 0,
@@ -7077,12 +7086,18 @@ impl DaemonRuntime {
         {
             return (0, 0);
         }
+        // A flush at a stop comes after the tick: what it kept for the
+        // folders can be out of date.
+        if force && let Some(filter) = &path_filter {
+            filter.forget_folder_answers();
+        }
 
-        let stabilized = if force {
+        let mut stabilized = std::mem::take(&mut self.events_waiting_for_rules);
+        stabilized.extend(if force {
             self.debounce.drain_all_for_recorder(&recorder, now)
         } else {
             self.debounce.run_tick_for_recorder(&recorder, now)
-        };
+        });
         self.staged_executor.record_removals_of_workers(
             &self.tags,
             &mut self.local_echoes,
@@ -7095,6 +7110,21 @@ impl DaemonRuntime {
         // for a tick with events.
         let mut questions: Option<Vec<crate::type_mismatch::OpenQuestion>> = None;
         for mut event in stabilized {
+            // A folder above the path holds an ignore file that the
+            // rules in force were not read from. The check asks for the
+            // reload, and the event waits for the rules that decide for
+            // it. Asked first: such a file can also free a name.
+            if path_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.holds_the_rules_above(&event.path))
+            {
+                logging::debug(
+                    "An event waits for the ignore rules of a folder above it",
+                    &[("path", event.path.display().to_string())],
+                );
+                self.events_waiting_for_rules.push(event);
+                continue;
+            }
             // The watcher bridge let this event through under the rules
             // of its moment; the rules in force now decide.
             if path_filter
@@ -7148,8 +7178,18 @@ impl DaemonRuntime {
                             ("new_path", new_path.display().to_string()),
                         ],
                     );
-                    // The new path meets the rules of every event.
+                    // The new path meets the rules of every event. At
+                    // the next tick the event is at its new path, and
+                    // is the daemon's own only when the file is still
+                    // as its index row says.
                     event.path = new_path;
+                    if path_filter
+                        .as_ref()
+                        .is_some_and(|filter| !filter.holds_the_rules_above(&event.path))
+                    {
+                        self.events_waiting_for_rules.push(event);
+                        continue;
+                    }
                     if path_filter
                         .as_ref()
                         .is_some_and(|filter| filter.should_ignore(&event.path))
@@ -7548,8 +7588,8 @@ impl DaemonRuntime {
     /// one after a root came back): the next start then owes it too.
     /// Not while events wait for the ignore rules, which the last flush
     /// leaves in memory, and not while a scan that was put off, a
-    /// folder that waits for its rules, or a scan after a root check
-    /// exists only here.
+    /// folder or an event that waits for its rules, or a scan after a
+    /// root check exists only here.
     fn nothing_is_in_memory_only(&self) -> bool {
         let rules_are_read_again = self
             .path_filter
@@ -7565,6 +7605,7 @@ impl DaemonRuntime {
             && recorder_is_empty
             && self.scheduler.pending_count() == 0
             && self.folders_waiting_for_rules.is_empty()
+            && self.events_waiting_for_rules.is_empty()
             && self.walks_waiting_for_rules.is_empty()
             && !self.reconcile_after_root_check
     }
@@ -11479,7 +11520,16 @@ mod tests {
     fn timing_guardrail_composed_runtime_tick_stays_under_budget() {
         let temp_dir = TempDir::new().expect("temp dir");
         let watch_root = temp_dir.path().join("watch");
-        std::fs::create_dir_all(&watch_root).expect("create watch root");
+        // The events are deep, under an ignore file in each folder on
+        // the way: the tick looks at the ignore files of each folder
+        // above an event before it lets the event go.
+        let mut deep = PathBuf::from("src");
+        for level in 0..12 {
+            deep.push(format!("level-{level}"));
+            std::fs::create_dir_all(watch_root.join(&deep)).expect("create folder");
+            std::fs::write(watch_root.join(&deep).join(".gitignore"), "*.tmp\n")
+                .expect("write ignore file");
+        }
         let database_path = temp_dir.path().join("state/vapor.sqlite");
         let state_db = DurableStateDb::open(&database_path).expect("open durable state db");
         let mut runtime = DaemonRuntime::build(
@@ -11503,7 +11553,9 @@ mod tests {
             FsEventRecording::record_event(
                 recorder.as_ref(),
                 FsEventRecord {
-                    path: runtime_watch_root.join(format!("src/file-{index}.rs")),
+                    path: runtime_watch_root
+                        .join(&deep)
+                        .join(format!("file-{index}.rs")),
                     kind: FsEventKind::Modified,
                     observed_at: timestamp_ms(0),
                 },
@@ -24382,12 +24434,10 @@ mod tests {
         assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
-    #[test]
-    fn a_folder_that_moves_in_with_an_ignore_file_syncs_by_the_rules_of_that_file() {
-        let mut fixture = BidirectionalFixture::new();
-        fixture.tick(6_000);
-        // A project made elsewhere, then moved in: the watcher reports
-        // the folder, and nothing for the files under it.
+    /// A project made next to the local root, then moved in whole, with
+    /// a `.gitignore` that hides `secret.env` and `build-output/`. No
+    /// event is recorded.
+    fn move_in_a_project(fixture: &BidirectionalFixture) -> PathBuf {
         let staged = fixture
             .watch_root
             .parent()
@@ -24401,6 +24451,131 @@ mod tests {
         std::fs::write(staged.join("build-output/app.bin"), b"binary").expect("output");
         let project = fixture.watch_root.join("project");
         std::fs::rename(&staged, &project).expect("move in");
+        project
+    }
+
+    /// What of the project's hidden entries is in the cloud.
+    fn hidden_entries_in_the_cloud(fixture: &BidirectionalFixture) -> Vec<&'static str> {
+        ["project/secret.env", "project/build-output"]
+            .into_iter()
+            .filter(|entry| fixture.cloud_root.join(entry).exists())
+            .collect()
+    }
+
+    /// Whether the work of the fixture is done: an empty queue, and no
+    /// event, folder, or walk that still waits for ignore rules.
+    fn nothing_waits(fixture: &BidirectionalFixture) -> bool {
+        fixture.runtime.state_db().queue_depth().expect("depth") == 0
+            && fixture.runtime.events_waiting_for_rules.is_empty()
+            && fixture.runtime.folders_waiting_for_rules.is_empty()
+            && fixture.runtime.walks_waiting_for_rules.is_empty()
+    }
+
+    /// A rename of the daemon took a folder into one whose ignore file
+    /// this device has not read, and the user removed a file of the
+    /// folder in that moment. The report of the removal goes to the path
+    /// that the rename gave it, and waits for the rules of that path.
+    /// They hide it: the removal is no change that Vapor syncs, and the
+    /// cloud copy stays.
+    #[test]
+    fn a_removal_that_a_rename_of_the_daemon_takes_under_unread_rules_waits_for_them() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let root = fixture.watch_root.clone();
+        let cloud = fixture.cloud_root.clone();
+        std::fs::create_dir_all(root.join("a")).expect("folder");
+        std::fs::create_dir_all(root.join("project")).expect("folder");
+        std::fs::write(root.join("a/x.txt"), b"synced").expect("seed");
+        fixture.record_local_event(&root.join("a/x.txt"), FsEventKind::Created, fixture.now_ms);
+        fixture.converge(24);
+        assert!(cloud.join("a/x.txt").is_file());
+
+        // The daemon follows a move in the cloud: `a` goes into `project`.
+        let (from, to) = (root.join("a"), root.join("project/a"));
+        std::fs::create_dir_all(cloud.join("project")).expect("cloud folder");
+        std::fs::rename(cloud.join("a"), cloud.join("project/a")).expect("cloud move");
+        std::fs::rename(&from, &to).expect("local move");
+        fixture
+            .runtime
+            .state_db
+            .rekey_sync_index_under(&from, &to)
+            .expect("rows follow");
+        fixture
+            .runtime
+            .local_echoes
+            .record_rename(&from, &to, timestamp_ms(fixture.now_ms));
+        // Rules that no event reports, and the removal, reported at the
+        // path that the file had.
+        std::fs::write(root.join("project/.gitignore"), "x.txt\n").expect("rules");
+        std::fs::remove_file(to.join("x.txt")).expect("removed");
+        fixture.record_local_event(&from.join("x.txt"), FsEventKind::Removed, fixture.now_ms);
+        for _ in 0..4 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+
+        assert!(
+            cloud.join("project/a/x.txt").is_file(),
+            "the cloud copy of a hidden file stays"
+        );
+        assert!(nothing_waits(&fixture));
+    }
+
+    /// An ignore file that this device cannot read holds no work: the
+    /// rebuild lands without its rules, and the files in its folder and
+    /// in another folder sync.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_that_cannot_be_read_holds_no_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let project = fixture.watch_root.join("project");
+        let other = fixture.watch_root.join("other");
+        std::fs::create_dir_all(&project).expect("folder");
+        std::fs::create_dir_all(&other).expect("folder");
+        let rules = project.join(".gitignore");
+        std::fs::write(&rules, "*.txt\n").expect("rules");
+        std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        if std::fs::read(&rules).is_ok() {
+            // A test that runs as root reads the file all the same.
+            return;
+        }
+        let here = project.join("in-the-folder.txt");
+        let there = other.join("elsewhere.txt");
+        std::fs::write(&here, b"here").expect("file");
+        std::fs::write(&there, b"there").expect("file");
+        for file in [&here, &there] {
+            fixture.record_local_event(file, FsEventKind::Created, fixture.now_ms);
+        }
+        for _ in 0..4 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+
+        assert!(
+            fixture
+                .cloud_root
+                .join("project/in-the-folder.txt")
+                .is_file()
+        );
+        assert!(fixture.cloud_root.join("other/elsewhere.txt").is_file());
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        assert!(!filter.rebuild_pending());
+        assert!(
+            fixture.runtime.events_waiting_for_rules.is_empty()
+                && fixture.runtime.folders_waiting_for_rules.is_empty()
+                && fixture.runtime.walks_waiting_for_rules.is_empty()
+        );
+    }
+
+    #[test]
+    fn a_folder_that_moves_in_with_an_ignore_file_syncs_by_the_rules_of_that_file() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // The watcher reports the folder, and nothing for the files
+        // under it.
+        let project = move_in_a_project(&fixture);
         fixture.record_local_event(&project, FsEventKind::Created, fixture.now_ms);
         // The folder's event, the reload of the rules, then the events
         // of its files, each with a quiet window of its own.
@@ -24414,12 +24589,351 @@ mod tests {
             b"fn main() {}"
         );
         assert!(fixture.cloud_root.join("project/.gitignore").is_file());
-        assert!(
-            !fixture.cloud_root.join("project/secret.env").exists()
-                && !fixture.cloud_root.join("project/build-output").exists(),
-            "what the folder's own rules hide never reaches the cloud: {:?}",
-            files_in(&fixture.cloud_root)
+        assert_eq!(
+            hidden_entries_in_the_cloud(&fixture),
+            Vec::<&str>::new(),
+            "what the folder's own rules hide never reaches the cloud"
         );
+    }
+
+    /// The watcher can report a file under a folder that moved in, at
+    /// its new path, next to the report of the folder or before it.
+    /// Nothing reported the folder's ignore file, so the rules in force
+    /// do not hold it yet.
+    #[test]
+    fn a_file_reported_under_a_folder_whose_ignore_file_is_not_read_waits_for_its_rules() {
+        let outcomes: Vec<(bool, bool, Vec<&str>, bool, bool)> = [true, false]
+            .into_iter()
+            .map(|folder_reported| {
+                let mut fixture = BidirectionalFixture::new();
+                fixture.tick(6_000);
+                let project = move_in_a_project(&fixture);
+                if folder_reported {
+                    fixture.record_local_event(&project, FsEventKind::Created, fixture.now_ms);
+                }
+                for file in ["build-output/app.bin", "secret.env", "src/main.rs"] {
+                    fixture.record_local_event(
+                        &project.join(file),
+                        FsEventKind::Modified,
+                        fixture.now_ms,
+                    );
+                }
+                let mut waited = false;
+                for _ in 0..4 {
+                    fixture.tick(6_000);
+                    waited |= !fixture.runtime.events_waiting_for_rules.is_empty();
+                }
+                fixture.converge(24);
+                (
+                    folder_reported,
+                    waited,
+                    hidden_entries_in_the_cloud(&fixture),
+                    fixture.cloud_root.join("project/src/main.rs").is_file(),
+                    nothing_waits(&fixture),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            outcomes,
+            vec![
+                (true, true, Vec::new(), true, true),
+                (false, true, Vec::new(), true, true)
+            ],
+            "the events wait for the rules, what the folder's own rules hide \
+             never reaches the cloud, and the rest of the folder does, with \
+             the folder reported too and without it"
+        );
+    }
+
+    /// `pull-only` puts back what changes on this device, and moves a
+    /// file that only this device has to the trash. A file that the
+    /// rules of its folder hide is out of the mirror, also when the
+    /// watcher reports it before the rules are read.
+    #[test]
+    fn a_pull_only_mirror_removes_no_file_that_the_unread_rules_of_its_folder_hide() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        fixture.tick(6_000);
+        // The cloud has the files of the project that the rules do not
+        // hide, so the mirror has nothing else to put right.
+        std::fs::create_dir_all(fixture.cloud_root.join("project/src")).expect("cloud folders");
+        std::fs::write(
+            fixture.cloud_root.join("project/.gitignore"),
+            "secret.env\nbuild-output/\n",
+        )
+        .expect("cloud rules");
+        std::fs::write(
+            fixture.cloud_root.join("project/src/main.rs"),
+            b"fn main() {}",
+        )
+        .expect("cloud source");
+        let project = move_in_a_project(&fixture);
+        // A file that only this device has, and that no rule hides.
+        std::fs::write(project.join("notes.txt"), b"only here").expect("notes");
+        for file in ["build-output/app.bin", "secret.env", "notes.txt"] {
+            fixture.record_local_event(&project.join(file), FsEventKind::Modified, fixture.now_ms);
+        }
+        let mut waited = false;
+        for _ in 0..4 {
+            fixture.tick(6_000);
+            waited |= !fixture.runtime.events_waiting_for_rules.is_empty();
+        }
+        fixture.converge(24);
+        assert!(waited, "the events wait for the rules");
+
+        let removed: Vec<&str> = ["build-output/app.bin", "secret.env", "notes.txt"]
+            .into_iter()
+            .filter(|file| !project.join(file).is_file())
+            .collect();
+        assert_eq!(
+            removed,
+            vec!["notes.txt"],
+            "the mirror removes no file that the rules of its folder hide, \
+             and removes the one that they do not hide"
+        );
+        assert!(nothing_waits(&fixture));
+    }
+
+    /// A download that waits in the queue for a file under the moved-in
+    /// folder, which the rules of that folder hide: nothing reported the
+    /// folder's ignore file.
+    #[test]
+    fn a_download_under_a_folder_whose_ignore_file_is_not_read_waits_for_its_rules() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let project = move_in_a_project(&fixture);
+        std::fs::create_dir_all(fixture.cloud_root.join("project/build-output"))
+            .expect("cloud folder");
+        std::fs::write(
+            fixture
+                .cloud_root
+                .join("project/build-output/from-cloud.bin"),
+            b"cloud binary",
+        )
+        .expect("cloud file");
+        let target = project.join("build-output/from-cloud.bin");
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(target.clone(), PendingIntentKind::Download, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue");
+        fixture.converge(24);
+
+        assert!(
+            !target.exists(),
+            "a file that the rules of its folder hide never comes down"
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    /// A synced file that an ignore file hides from now on, written with
+    /// no event that the watcher reported, and that the cloud then
+    /// removes: the removal waits in the queue.
+    #[test]
+    fn a_cloud_deletion_under_a_folder_whose_ignore_file_is_not_read_waits_for_its_rules() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let project = fixture.watch_root.join("project");
+        std::fs::create_dir_all(&project).expect("folder");
+        let secret = project.join("secret.env");
+        std::fs::write(&secret, b"TOKEN=synced").expect("file");
+        fixture.record_local_event(&secret, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(24);
+        assert!(fixture.cloud_root.join("project/secret.env").is_file());
+        std::fs::write(project.join(".gitignore"), "secret.env\n").expect("rules");
+        std::fs::remove_file(fixture.cloud_root.join("project/secret.env")).expect("cloud removal");
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(secret.clone(), PendingIntentKind::ApplyRemoteDelete, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue");
+        fixture.converge(24);
+
+        assert!(
+            secret.is_file(),
+            "a file that the rules of its folder hide is not removed here"
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    /// A walk of a folder under the moved-in one: the walk lists that
+    /// folder, and not the one above it that holds the ignore file.
+    #[test]
+    fn a_walk_under_a_folder_whose_ignore_file_is_not_read_waits_for_its_rules() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let project = move_in_a_project(&fixture);
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intents_coalesced(
+                &[
+                    (
+                        project.join("build-output"),
+                        PendingIntentKind::ReconcileSubtree,
+                        now,
+                    ),
+                    (
+                        project.join("src"),
+                        PendingIntentKind::ReconcileSubtree,
+                        now,
+                    ),
+                ],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )
+            .expect("queue");
+        let mut waited = false;
+        for _ in 0..8 {
+            fixture.tick(6_000);
+            waited |= !fixture.runtime.walks_waiting_for_rules.is_empty();
+        }
+        fixture.converge(24);
+        assert!(waited, "the walks wait for the rules");
+
+        assert_eq!(
+            hidden_entries_in_the_cloud(&fixture),
+            Vec::<&str>::new(),
+            "what the folder's own rules hide never reaches the cloud"
+        );
+        assert!(
+            fixture.cloud_root.join("project/src/main.rs").is_file(),
+            "the walk of the other folder runs after the reload"
+        );
+        assert!(nothing_waits(&fixture));
+    }
+
+    /// A read of the ignore rules that fails holds the events, the work
+    /// in the queue, and the walks. A read that a change asks for lands
+    /// before the retry is due, and all three go on after it.
+    #[test]
+    fn events_work_and_walks_go_on_after_a_read_of_the_rules_that_follows_a_failure() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // As in the daemon: the read runs on a worker, which catches the
+        // fault.
+        fixture.runtime.provider_call_mode =
+            crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        let root = fixture.watch_root.clone();
+        std::fs::create_dir_all(root.join("walked")).expect("folder");
+        let files = ["event.txt", "queued.txt", "walked/found.txt"];
+        for file in files {
+            std::fs::write(root.join(file), file.as_bytes()).expect("file");
+        }
+        filter.fail_the_next_rebuild();
+        filter.request_reload();
+        crate::test_wait::until("the read that fails", || {
+            fixture.tick(6_000);
+            filter.waits_for_a_retry()
+        });
+
+        fixture.record_local_event(
+            &root.join("event.txt"),
+            FsEventKind::Created,
+            fixture.now_ms,
+        );
+        let now = timestamp_ms(fixture.now_ms);
+        for (path, kind, source) in [
+            (
+                root.join("queued.txt"),
+                PendingIntentKind::Upload,
+                crate::safeguards::IntentSource::Fresh,
+            ),
+            (
+                root.join("walked"),
+                PendingIntentKind::ReconcileSubtree,
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            ),
+        ] {
+            fixture
+                .runtime
+                .state_db
+                .enqueue_intents_coalesced(&[(path, kind, now)], source)
+                .expect("queue");
+        }
+        let (mut work_waited, mut walk_waited) = (false, false);
+        crate::test_wait::until("the work and the walk wait", || {
+            fixture.tick(6_000);
+            work_waited |= fixture
+                .runtime
+                .state_db
+                .list_queue_intents(8)
+                .expect("queue")
+                .iter()
+                .any(|intent| {
+                    intent.last_error.as_deref()
+                        == Some(constants::engine::IGNORE_RULES_WAIT_REASON)
+                });
+            walk_waited |= !fixture.runtime.walks_waiting_for_rules.is_empty();
+            work_waited && walk_waited
+        });
+        assert!(
+            files
+                .iter()
+                .all(|file| !fixture.cloud_root.join(file).exists()),
+            "nothing goes while the rules cannot be read"
+        );
+
+        let landed = filter.rebuilds_landed();
+        filter.request_reload();
+        crate::test_wait::until("the read that a change asks for", || {
+            fixture.tick(6_000);
+            filter.rebuilds_landed() > landed
+        });
+        assert!(!filter.rebuild_pending(), "no retry is waited for");
+        crate::test_wait::until("the three files in the cloud", || {
+            fixture.tick(6_000);
+            files
+                .iter()
+                .all(|file| fixture.cloud_root.join(file).is_file())
+        });
+        crate::test_wait::until("nothing waits", || {
+            fixture.tick(6_000);
+            nothing_waits(&fixture)
+        });
+    }
+
+    /// An upload that an earlier run queued under rules that did not
+    /// hold the folder's ignore file. The rules of this start hold it.
+    #[test]
+    fn an_upload_queued_before_its_folder_rules_were_read_does_not_run_after_a_restart() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let project = move_in_a_project(&fixture);
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(
+                    project.join("build-output/app.bin"),
+                    PendingIntentKind::Upload,
+                    now,
+                )],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue");
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        for _ in 0..4 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+
+        assert_eq!(
+            hidden_entries_in_the_cloud(&fixture),
+            Vec::<&str>::new(),
+            "what the folder's own rules hide never reaches the cloud"
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
     #[test]

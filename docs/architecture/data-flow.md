@@ -847,23 +847,66 @@ they were read from, with its modification time and size; a folder
 that holds an ignore file in another state, or one the rules do not
 know, is not compared until a reload that started after the request
 lands, and then it gets a walk of its own. If the rules still do not
-hold the file after that reload (a file that cannot be read), the walk
-goes on with the rules there are.
+hold the file after that reload (it is in a folder that the read cannot
+list), the walk goes on with the rules there are. A file that the
+reload did not find, because it left or changed, is waited for again
+when it is there.
+
+The same holds for the folders above a path, whatever reports the path
+first. The watcher can report a file of a folder that moved in, at its
+new path, before or with the folder itself, and a walk that spans ticks
+can reach a folder after an ignore file came above it. So before a
+watcher event becomes an intent (also one that a rename of the daemon
+took to a new path), before a walk lists a folder, and before the
+planner starts any work at a path, the move of a folder to its new
+place included (also when work under its old name carries the move),
+the daemon looks at the ignore files of each folder above the path, up
+to the root. One that the rules in force were not read
+from asks for the reload, and the work waits for it: the event waits in
+memory, the walk gets a walk of its own later, and queued work is held
+with the reason "waits for the ignore rules to load". Queued work and
+the walk also wait while the rules are read again for any other reason
+(an ignore file changed, a rule in `vapor.json`), as watcher events do:
+an upload of a file that the user just hid cannot be undone, and a
+`push-only` walk under the old rules would remove in the cloud a file
+that the new ones hide. Then
+the new rules decide. A queued upload, rename, download, or removal on
+this device whose path they hide completes with nothing done, as the
+walk leaves a hidden name alone on both sides; that also covers a queue
+that an earlier run left, and a rule added while a transfer waited. A
+removal that this device made while the path synced still reaches the
+cloud. A folder that the rules hide, a link, or a folder that the read
+of the ignore files skips holds no ignore file that is read, so nothing
+waits for one there, and nothing behind a link is looked at. The answer
+for each folder is kept until the end of the tick, or until a reload is
+asked for, so a storm in one folder looks at its chain of folders one
+time. A copy that reached the cloud before the rules were read stays
+there: Vapor deletes nothing in the cloud on the word of a rule.
 
 The rules are read off the tick thread, the first time included. A
 profile starts with the rules `vapor.json` gives, and the walk of the
 tree for its ignore files runs on a worker. Until those first rules
 are in, nothing is polled, walked, or leased for the profile. While
 any later reload is asked for or runs, no watcher event becomes an
-intent: the events wait in the recorder, and when the rules land each
-one is checked against the rules in force then, since the watcher
+intent, no walk compares a folder, and no queued work is planned: the
+events wait in the recorder, and when the rules land each one is
+checked against the rules in force then, since the watcher
 bridge let it through under the rules of its own moment. A file
 written next to a new `.gitignore` in the seconds before the reload
-lands is therefore never queued under the old rules. A read of the
-ignore files that fails puts no rules in force and is tried again each
-`IGNORE_RULES_RETRY_SECONDS` (60); until one works, the first rules
-are not in or the events keep waiting, because a name that an ignore
-file hides must not sync on rules that are out of date. While the first
+lands is therefore never queued under the old rules. An ignore file
+that cannot be read fails no read: the read logs a warning with its
+path and lands without its rules, so it holds nothing. A read of the
+ignore files fails only on a fault of the code. It puts no rules in
+force, writes one ERROR line for each new reason, and is tried again
+each `IGNORE_RULES_RETRY_SECONDS` (60); until one works, the first
+rules are not in or the events, the walks, and the queued work keep
+waiting, because a name that an ignore file hides must not sync on
+rules that are out of date. A read that a later change asks for can
+land before the retry; then nothing waits for the retry. An ignore
+file that changes without end asks for a read each time, so the
+profile keeps waiting, and its queued work gives the reason "waits
+for the ignore rules to load".
+While the first
 rules are read, `vapor status` gives the scan as `waiting` with that
 reason. Profiles with one local root share the rules, and each one
 releases its own waiting folders when a reload lands. A

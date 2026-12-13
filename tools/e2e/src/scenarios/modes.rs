@@ -489,6 +489,10 @@ fn moved_in_folder_keeps_its_rules(ctx: &mut Ctx) -> Result<(), Failure> {
     write_file(&staged.join("src/main.rs"), "fn main() {}\n")?;
     write_file(&staged.join("build-output/app.bin"), "binary\n")?;
     fs::rename(&staged, home.local.join("project"))?;
+    // The two hidden entries are on this device only, by the rules: the
+    // oracle leaves them out, and the check below names what leaked.
+    ctx.oracle_ignore("secret.env");
+    ctx.oracle_ignore("build-output/");
 
     ctx.wait_exists(
         &home.cloud.join("project/src/main.rs"),
@@ -499,14 +503,15 @@ fn moved_in_folder_keeps_its_rules(ctx: &mut Ctx) -> Result<(), Failure> {
         Duration::from_secs(60),
     )?;
     ctx.settle(Duration::from_secs(60))?;
+    let leaked: Vec<&str> = ["project/secret.env", "project/build-output"]
+        .into_iter()
+        .filter(|entry| home.cloud.join(entry).exists())
+        .collect();
     ensure!(
-        !home.cloud.join("project/secret.env").exists()
-            && !home.cloud.join("project/build-output").exists(),
-        "what the folder's own rules hide never reaches the cloud"
+        leaked.is_empty(),
+        "what the folder's own rules hide never reaches the cloud; in the cloud: {}",
+        leaked.join(", ")
     );
-    // The two hidden entries are on this device only, by the rules.
-    ctx.oracle_ignore("secret.env");
-    ctx.oracle_ignore("build-output/");
     Ok(())
 }
 

@@ -3933,10 +3933,12 @@ const FOLDER_WAIT_REASONS: [&str; 3] = [
 
 /// The stored reasons of the waits that end by themselves: those of a
 /// deletion, the wait of work for the capitals of its folder, the
-/// wait of a download for the move of its folder, and the waits for a
-/// folder that is not at its path in the cloud.
-const SELF_ENDING_WAIT_REASONS: [&str; 8] = [
+/// wait of a download for the move of its folder, the waits for a
+/// folder that is not at its path in the cloud, and the wait for the
+/// ignore rules of a folder.
+const SELF_ENDING_WAIT_REASONS: [&str; 9] = [
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
+    constants::engine::IGNORE_RULES_WAIT_REASON,
     constants::engine::RENAME_HALF_WAIT_REASON,
     constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
     constants::engine::SPELLING_WAIT_REASON,
@@ -3951,7 +3953,7 @@ const SELF_ENDING_WAIT_REASONS: [&str; 8] = [
 /// same, a cloud that is still removing, a transfer or a walk that can
 /// find the new name of the file, a folder that has to take the
 /// capitals of the cloud, a folder that can have another name here or
-/// in the cloud.
+/// in the cloud, the ignore rules of a folder that are not read yet.
 /// Such a row is never blocked, and a requeue that is no try keeps the
 /// mark, which the status, the blocked count, and the end of the wait
 /// read.

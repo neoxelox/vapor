@@ -1604,6 +1604,20 @@ impl StagedExecutor {
                 // the intent with no action.
                 let path_here = PathOnThisDevice::read(env, &intent.path);
                 let outside = path_here.outside;
+                // A walk checks the folders that it lists itself.
+                if !outside
+                    && intent.kind != PendingIntentKind::ReconcileSubtree
+                    && waits_for_the_ignore_rules(env, &intent.path)
+                {
+                    app.release_work(permit);
+                    state_db.requeue_leased(
+                        intent.id,
+                        now + Duration::from_millis(constants::engine::IGNORE_RULES_WAIT_MILLIS),
+                        Some(constants::engine::IGNORE_RULES_WAIT_REASON),
+                    )?;
+                    report.retried += 1;
+                    return Ok(None);
+                }
                 if !outside
                     && waits_for_a_folder(state_db, env, &intent, &[&intent.path], now, report)?
                 {
@@ -1620,6 +1634,20 @@ impl StagedExecutor {
                     && let Some((respelling, from, to)) =
                         respelling_to_carry(app, state_db, env, &intent, &path_here)
                 {
+                    // The move gives the entry a new place, whose rules
+                    // decide for it from then on.
+                    if waits_for_the_ignore_rules(env, &respelling.new) {
+                        app.release_work(permit);
+                        state_db.requeue_leased(
+                            intent.id,
+                            now + Duration::from_millis(
+                                constants::engine::IGNORE_RULES_WAIT_MILLIS,
+                            ),
+                            Some(constants::engine::IGNORE_RULES_WAIT_REASON),
+                        )?;
+                        report.retried += 1;
+                        return Ok(None);
+                    }
                     if self.respells_running.contains_key(&respelling.old) {
                         // Another intent carries this rename right now.
                         app.release_work(permit);
@@ -6153,6 +6181,20 @@ fn is_on_another_volume(env: &ExecutionEnv<'_>, path: &Path) -> bool {
         .is_some_and(|volumes| volumes.look().path_is_outside(path))
 }
 
+/// Whether work at `path` waits for the ignore rules: the rules in
+/// force were not read from an ignore file in a folder above the path,
+/// or they are being read again. Nothing is planned on the word of rules
+/// that may be out of date, also no move of a folder to its new place:
+/// an upload of a file that the user just hid cannot be undone, and a
+/// wait can.
+fn waits_for_the_ignore_rules(env: &ExecutionEnv<'_>, path: &Path) -> bool {
+    env.path_filter.is_some_and(|filter| {
+        // Asked first: the check of the folders asks for the reload that
+        // it needs.
+        !filter.holds_the_rules_above(path) || filter.rebuild_pending()
+    })
+}
+
 /// Whether an ignore rule hides the folder `folder`, a disk that is
 /// mounted inside the local root holds it, or a link is on the way to
 /// it. Such a folder takes part in no move of a folder in the cloud.
@@ -6279,6 +6321,25 @@ fn plan_intent(
     ) && !env.sync_mode.allows_remote_to_local()
     {
         return PlanOutcome::Noop("remote-to-local propagation is gated off in push-only mode");
+    }
+
+    // The ignore rules decide for a transfer when it is planned too: it
+    // can have been queued under other rules (a folder that moved in, a
+    // rule added since, a queue that an earlier run left). A path that
+    // they hide syncs in no direction, as the walk leaves a hidden name
+    // on both sides. A removal that this device made while the path
+    // synced still reaches the cloud.
+    if matches!(
+        intent.kind,
+        PendingIntentKind::Upload
+            | PendingIntentKind::Rename
+            | PendingIntentKind::Download
+            | PendingIntentKind::ApplyRemoteDelete
+    ) && env
+        .path_filter
+        .is_some_and(|filter| filter.should_ignore(&intent.path))
+    {
+        return PlanOutcome::Noop("an ignore rule hides the path");
     }
 
     match intent.kind {
@@ -21105,10 +21166,12 @@ mod tests {
     /// The ignore rules of a profile with no rule of its own: Vapor's
     /// own files are left out, as the daemon leaves them out.
     fn keep_vapor_files_out(fixture: &mut Fixture) {
-        fixture.path_filter = Some(Arc::new(crate::fs_events::SharedEventPathFilter::new(
-            &fixture.local_root,
-            crate::path_filter::EventPathFilterOptions::default(),
-        )));
+        fixture.path_filter = Some(Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ),
+        ));
     }
 
     /// The staging file that the plan of `download` names.
@@ -25757,6 +25820,158 @@ mod tests {
             StartDecision::Started
         );
         fixture.run_on_worker_threads();
+    }
+
+    /// The cloud is owed the move of a renamed folder, and the folder
+    /// above its new name holds an ignore file that the rules in force
+    /// were not read from. The move waits for the rules, and is made
+    /// when they are in.
+    #[test]
+    fn the_move_of_a_renamed_folder_waits_for_the_ignore_rules_above_it() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        keep_vapor_files_out(&mut fixture);
+        std::fs::rename(
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        )
+        .expect("local rename");
+        std::fs::write(fixture.local_root.join(".gitignore"), "*.tmp\n").expect("rules");
+
+        let carrier = start_the_move_of_the_renamed_folder(&mut fixture);
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 0);
+
+        assert!(held.moves().is_empty(), "the move is not sent");
+        let queued = fixture.state_db.list_queue_intents(8).expect("queue");
+        assert!(
+            queued.iter().any(|intent| intent.id == carrier.id
+                && intent.last_error.as_deref()
+                    == Some(constants::engine::IGNORE_RULES_WAIT_REASON)),
+            "{queued:?}"
+        );
+
+        let filter = fixture.path_filter.clone().expect("filter");
+        assert!(filter.rebuild_if_requested());
+        run_the_move_that_waited(&mut fixture, &carrier);
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "Pics".to_string())]
+        );
+    }
+
+    /// The cloud is owed the move of a folder to a place under a folder
+    /// whose ignore file the rules in force were not read from. A path
+    /// under the old name carries the move too, and it waits for the
+    /// rules of the new place, as the path under the new name does.
+    #[test]
+    fn the_move_that_a_path_under_the_old_name_carries_waits_for_the_rules_of_the_new_place() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        keep_vapor_files_out(&mut fixture);
+        let (photos, project) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("project"),
+        );
+        std::fs::create_dir_all(&project).expect("folder");
+        std::fs::rename(&photos, project.join("Photos")).expect("local move");
+        std::fs::write(project.join(".gitignore"), "*.tmp\n").expect("rules");
+        owe_the_move(&mut fixture, &project.join("Photos"), &photos, &photos);
+        // The intent under the new name stays leased: the path under the
+        // old name is the one that carries the move here.
+        let under_the_new_name = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the intent under the new name");
+        assert_eq!(under_the_new_name.path, project.join("Photos"));
+        fixture
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(
+                    photos.join("f00.txt"),
+                    PendingIntentKind::Delete,
+                    fixture_now(),
+                )],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue");
+        let carrier = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the intent under the old name");
+        assert_eq!(carrier.path, photos.join("f00.txt"));
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, carrier.clone(), timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 0);
+
+        assert!(held.moves().is_empty(), "the move is not sent");
+        let queued = fixture.state_db.list_queue_intents(8).expect("queue");
+        assert!(
+            queued.iter().any(|intent| intent.id == carrier.id
+                && intent.last_error.as_deref()
+                    == Some(constants::engine::IGNORE_RULES_WAIT_REASON)),
+            "{queued:?}"
+        );
+
+        let filter = fixture.path_filter.clone().expect("filter");
+        assert!(filter.rebuild_if_requested());
+        run_the_move_that_waited(&mut fixture, &carrier);
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "project/Photos".to_string())]
+        );
+    }
+
+    /// A rule that `vapor.json` adds is in force when its rebuild lands.
+    /// An upload in the queue waits for the rules meanwhile, and then the
+    /// rule decides: the file stays on this device.
+    #[test]
+    fn an_upload_waits_while_the_ignore_rules_load_again() {
+        let mut fixture = Fixture::new();
+        keep_vapor_files_out(&mut fixture);
+        let secret = fixture.local_root.join("secret.env");
+        std::fs::write(&secret, b"TOKEN=not-for-the-cloud").expect("local file");
+        let filter = fixture.path_filter.clone().expect("filter");
+        filter.replace_options(crate::path_filter::EventPathFilterOptions {
+            post_user_rules: vec!["secret.env".to_string()],
+            ..Default::default()
+        });
+
+        let upload = fixture.enqueue_and_lease(&secret, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        let report = fixture.run_to_quiescence(16);
+
+        assert_eq!((report.completed, report.failed, report.retried), (0, 0, 1));
+        let queued = fixture.state_db.list_queue_intents(8).expect("queue");
+        assert_eq!(
+            queued
+                .iter()
+                .map(|intent| (intent.last_error.as_deref(), intent.tries()))
+                .collect::<Vec<_>>(),
+            vec![(Some(constants::engine::IGNORE_RULES_WAIT_REASON), 0)],
+            "the upload waits, and a wait is no try"
+        );
+
+        assert!(filter.rebuild_if_requested());
+        let later = fixture_now() + Duration::from_secs(2);
+        let upload = fixture
+            .state_db
+            .lease_next_ready(later)
+            .expect("lease")
+            .expect("the upload");
+        start(&mut fixture, upload);
+        let report = fixture.run_to_quiescence_at(later, 16);
+
+        assert_eq!(report.failed, 0);
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+        assert!(!fixture.cloud_root.join("secret.env").exists());
     }
 
     #[test]

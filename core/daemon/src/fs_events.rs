@@ -173,9 +173,37 @@ pub struct SharedEventPathFilter {
     /// When a rebuild that failed is tried again. While it is set the
     /// rules in force are out of date, like while a rebuild runs.
     retry_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The reason of the last rebuild that failed, until one lands: a
+    /// failure with the same reason writes no new ERROR line.
+    last_failure: std::sync::Mutex<Option<String>>,
+    /// The answers of [`Self::holds_the_rules_above`] for folders, until
+    /// [`Self::forget_folder_answers`], a reload that is asked for, or a
+    /// rebuild that lands.
+    folder_answers: std::sync::Mutex<FolderAnswers>,
     /// Makes the next rebuild fail, to test what a failure does.
     #[cfg(test)]
     fail_next_rebuild: AtomicBool,
+}
+
+/// The answers kept for folders, and how many times they were
+/// forgotten: an answer looked up while they were forgotten is out of
+/// date, and is not kept.
+#[derive(Default)]
+struct FolderAnswers {
+    clears: u64,
+    by_folder: std::collections::HashMap<PathBuf, FolderAnswer>,
+}
+
+/// What [`SharedEventPathFilter::holds_the_rules_above`] found for a
+/// folder.
+#[derive(Clone, Copy, Debug)]
+struct FolderAnswer {
+    /// The rules in force were read from each ignore file of the folder
+    /// and of the folders above it.
+    held: bool,
+    /// A rebuild reads the ignore files of the folder: no folder on the
+    /// way to it is hidden, left out of the read, or a link.
+    read: bool,
 }
 
 impl std::fmt::Debug for SharedEventPathFilter {
@@ -207,6 +235,8 @@ impl SharedEventPathFilter {
             rules_generation: std::sync::atomic::AtomicU64::new(0),
             first_rules_landed: AtomicBool::new(false),
             retry_at: std::sync::Mutex::new(None),
+            last_failure: std::sync::Mutex::new(None),
+            folder_answers: std::sync::Mutex::new(FolderAnswers::default()),
             #[cfg(test)]
             fail_next_rebuild: AtomicBool::new(false),
         }
@@ -288,6 +318,115 @@ impl SharedEventPathFilter {
         false
     }
 
+    /// Whether the rules in force were read from each ignore file that
+    /// decides for `path`: the ones in its folder and in each folder
+    /// above it, up to the watch root. When one is not, a reload is
+    /// asked for ([`Self::covers_or_requests`]) and the answer is no:
+    /// the caller waits with `path` until the rules hold the file, as a
+    /// folder that appears with an ignore file waits. A folder that the
+    /// rules hide, a link, or a folder that the rebuild does not enter
+    /// has no ignore file that is read, so nothing waits for one there,
+    /// and nothing behind a link is looked at. The answer for each
+    /// folder is kept until [`Self::forget_folder_answers`], a reload
+    /// that is asked for, or a rebuild that lands, so many paths in one
+    /// folder stat its chain one time.
+    pub(crate) fn holds_the_rules_above(&self, path: &Path) -> bool {
+        match path.parent() {
+            Some(folder) if folder.starts_with(&self.watch_root) => self.folder_answer(folder).held,
+            _ => true,
+        }
+    }
+
+    /// Forgets the answers kept for folders. A runtime calls it at the
+    /// start of each tick: an ignore file can appear in a folder at any
+    /// time.
+    pub(crate) fn forget_folder_answers(&self) {
+        let mut answers = self
+            .folder_answers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        answers.clears += 1;
+        answers.by_folder.clear();
+    }
+
+    fn folder_answer(&self, folder: &Path) -> FolderAnswer {
+        let clears = {
+            let answers = self
+                .folder_answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(answer) = answers.by_folder.get(folder) {
+                return *answer;
+            }
+            answers.clears
+        };
+        let answer = match folder.parent() {
+            Some(parent) if folder != self.watch_root => {
+                let above = self.folder_answer(parent);
+                let read = above.read
+                    && !crate::path_filter::is_heavy_ignore_discovery_skip_dir(
+                        folder.file_name().and_then(|name| name.to_str()),
+                    )
+                    && !self.should_ignore_kind(folder, true)
+                    && !fs::symlink_metadata(folder)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+                FolderAnswer {
+                    held: above.held && (!read || self.holds_the_rules_of(folder)),
+                    read,
+                }
+            }
+            _ => FolderAnswer {
+                held: self.holds_the_rules_of(folder),
+                read: true,
+            },
+        };
+        self.keep_folder_answer(folder, answer, clears);
+        answer
+    }
+
+    /// Keeps `answer` for `folder`, unless the answers were forgotten
+    /// since `clears` was read: the watcher bridge can ask for a reload
+    /// while the answer is looked up.
+    fn keep_folder_answer(&self, folder: &Path, answer: FolderAnswer, clears: u64) {
+        let mut answers = self
+            .folder_answers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if answers.clears == clears {
+            answers.by_folder.insert(folder.to_path_buf(), answer);
+        }
+    }
+
+    /// Whether the rules in force were read from the ignore files that
+    /// `folder` itself holds.
+    fn holds_the_rules_of(&self, folder: &Path) -> bool {
+        let names: Vec<&str> = {
+            let options = self
+                .options
+                .read()
+                .expect("SharedEventPathFilter options lock poisoned");
+            [
+                (
+                    options.use_gitignore,
+                    constants::filtering::GIT_IGNORE_FILE_NAME,
+                ),
+                (
+                    options.use_vaporignore,
+                    constants::filtering::VAPOR_IGNORE_FILE_NAME,
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(used, name)| used.then_some(name))
+            .collect()
+        };
+        names.into_iter().all(|name| {
+            let path = folder.join(name);
+            // No ignore file: nothing to read. One that cannot be looked
+            // at cannot be read by a rebuild either.
+            ignore_file_state(&path).is_none_or(|state| self.covers_or_requests(&path, state))
+        })
+    }
+
     /// Takes the toggles and user rules of a live `vapor.json` change.
     /// The filter is rebuilt by the next [`Self::drive_rebuild`], so
     /// every holder of this shared instance, the watcher bridge
@@ -333,9 +472,11 @@ impl SharedEventPathFilter {
         &self.watch_root
     }
 
-    /// Called from the fs-watch bridge when an ignore file changed.
+    /// Called from the fs-watch bridge when an ignore file changed. The
+    /// answers kept for folders can be out of date from now on.
     pub fn request_reload(&self) {
         self.reload_requested.store(true, Ordering::Release);
+        self.forget_folder_answers();
     }
 
     /// Marks an observed path: when it names an *enabled* ignore-file
@@ -420,17 +561,22 @@ impl SharedEventPathFilter {
         let rebuilt = match outcome {
             Ok(rebuilt) => rebuilt,
             Err(panic) => {
-                logging::warning(
-                    "Could not read the ignore rules; no local change is released until they are read",
-                    &[
-                        ("watch_root", self.watch_root.display().to_string()),
-                        ("error", panic),
-                        (
-                            "retry_in_seconds",
-                            constants::engine::IGNORE_RULES_RETRY_SECONDS.to_string(),
-                        ),
-                    ],
-                );
+                let metadata = [
+                    ("watch_root", self.watch_root.display().to_string()),
+                    (
+                        "retry_in_seconds",
+                        constants::engine::IGNORE_RULES_RETRY_SECONDS.to_string(),
+                    ),
+                    ("error", panic.clone()),
+                ];
+                if self.note_failure(&panic) {
+                    logging::error(
+                        "Could not read the ignore rules; no local change and no transfer is released until they are read",
+                        &metadata,
+                    );
+                } else {
+                    logging::debug("The ignore rules still cannot be read", &metadata);
+                }
                 *self
                     .retry_at
                     .lock()
@@ -443,8 +589,6 @@ impl SharedEventPathFilter {
                 return;
             }
         };
-        self.rebuilds_landed.store(number, Ordering::Release);
-        let first = !self.first_rules_landed.swap(true, Ordering::AcqRel);
         let changed = {
             let mut filter = self
                 .filter
@@ -454,6 +598,40 @@ impl SharedEventPathFilter {
             *filter = rebuilt;
             changed
         };
+        {
+            // An ignore file that these rules hold is waited for no
+            // more. One that this rebuild did not find (it left the
+            // tree, or changed) is waited for again when it is there,
+            // and not let through on the word of this rebuild. One that
+            // is there as it was, and that this rebuild could not hold
+            // (a folder that it cannot list), keeps its entry, so it is
+            // not waited for again.
+            let filter = self
+                .filter
+                .read()
+                .expect("SharedEventPathFilter lock poisoned");
+            self.awaited_ignore_files
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|path, (state, _)| {
+                    !filter.has_loaded(path, *state) && ignore_file_state(path) == Some(*state)
+                });
+        }
+        // Counted only now: a check on another thread that sees this
+        // number finds these rules in force and the entries above.
+        self.rebuilds_landed.store(number, Ordering::Release);
+        let first = !self.first_rules_landed.swap(true, Ordering::AcqRel);
+        // The rules in force are the rules there are: a retry of a
+        // rebuild that failed before is waited for no more.
+        *self
+            .retry_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .last_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.forget_folder_answers();
         // The first rules replace nothing that was acted on, so they
         // free nothing a reconcile would have to find.
         if changed && !first {
@@ -476,6 +654,45 @@ impl SharedEventPathFilter {
         self.drive_rebuild(&crate::provider_jobs::ProviderCallMode::Inline);
         self.rebuilds_landed() != before
     }
+
+    /// Records the reason of a rebuild that failed. True when it differs
+    /// from the reason of the failure before, since the last rebuild that
+    /// landed: only such a failure writes an ERROR line, so a fault that
+    /// stays does not write one each retry.
+    fn note_failure(&self, reason: &str) -> bool {
+        let mut last = self
+            .last_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.as_deref() == Some(reason) {
+            return false;
+        }
+        *last = Some(reason.to_string());
+        true
+    }
+
+    /// Makes the next rebuild fail, as a fault in the code would.
+    #[cfg(test)]
+    pub(crate) fn fail_the_next_rebuild(&self) {
+        self.fail_next_rebuild.store(true, Ordering::Release);
+    }
+
+    /// Whether a rebuild failed and waits for its retry.
+    #[cfg(test)]
+    pub(crate) fn waits_for_a_retry(&self) -> bool {
+        self.retry_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+}
+
+/// The state of the ignore file at `path`, when a file is there.
+fn ignore_file_state(path: &Path) -> Option<IgnoreFileState> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| (metadata.modified().ok(), metadata.len()))
 }
 
 /// The daemon's local watch: the platform [`FsWatcher`] owns the OS
@@ -1112,6 +1329,262 @@ mod tests {
             let in_flight = path_filter.rebuild.lock().expect("rebuild").is_some();
             !in_flight && !path_filter.reload_requested.load(Ordering::Acquire)
         });
+    }
+
+    #[test]
+    fn only_an_ignore_file_that_a_rebuild_reads_is_waited_for() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(&watch_root).expect("create watch root");
+        fs::write(watch_root.join(".gitignore"), "hidden/\n").expect("write .gitignore");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        // A folder that came with its own ignore file.
+        fs::create_dir_all(watch_root.join("fresh")).expect("create folder");
+        fs::write(watch_root.join("fresh/.gitignore"), "*.log\n").expect("write .gitignore");
+
+        assert!(!path_filter.holds_the_rules_above(&watch_root.join("fresh/deep/file.txt")));
+        assert!(path_filter.rebuild_pending(), "the check asks for the read");
+        assert!(path_filter.rebuild_if_requested());
+        assert!(path_filter.holds_the_rules_above(&watch_root.join("fresh/deep/file.txt")));
+        assert!(path_filter.should_ignore(&watch_root.join("fresh/deep/file.log")));
+
+        // After that read: a folder that the rules hide, and one that the
+        // read of ignore files skips and that no rule hides. No rebuild
+        // reads their ignore files, so nothing waits for them.
+        for folder in ["hidden", ".yarn/pkg"] {
+            fs::create_dir_all(watch_root.join(folder)).expect("create folder");
+            fs::write(watch_root.join(folder).join(".gitignore"), "*.txt\n")
+                .expect("write .gitignore");
+        }
+        assert!(!path_filter.should_ignore_kind(&watch_root.join(".yarn"), true));
+        assert!(path_filter.holds_the_rules_above(&watch_root.join("hidden/file.txt")));
+        assert!(path_filter.holds_the_rules_above(&watch_root.join(".yarn/pkg/file.txt")));
+        assert!(!path_filter.rebuild_pending());
+    }
+
+    /// An ignore file whose folder leaves the tree, and comes back after
+    /// a rebuild that did not hold it: a rename keeps the time and the
+    /// size of the file, and its rules are not in force any more.
+    #[test]
+    fn an_ignore_file_that_comes_back_after_a_rebuild_left_it_out_is_waited_for_again() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(&watch_root).expect("create watch root");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        let project = watch_root.join("project");
+        fs::create_dir_all(&project).expect("create folder");
+        fs::write(project.join(".gitignore"), "secret.env\n").expect("write .gitignore");
+        let secret = project.join("secret.env");
+        assert!(!path_filter.holds_the_rules_above(&secret));
+        assert!(path_filter.rebuild_if_requested());
+        assert!(path_filter.should_ignore(&secret));
+
+        let away = temp_dir.path().join("away");
+        fs::rename(&project, &away).expect("move out");
+        path_filter.request_reload();
+        assert!(path_filter.rebuild_if_requested());
+        fs::rename(&away, &project).expect("move back");
+
+        assert!(
+            !path_filter.holds_the_rules_above(&secret),
+            "the rules of the file are not in force"
+        );
+        assert!(path_filter.rebuild_if_requested());
+        assert!(path_filter.holds_the_rules_above(&secret));
+        assert!(path_filter.should_ignore(&secret));
+    }
+
+    /// The answer for a folder is kept for a tick. An ignore file that
+    /// the watcher reports in that tick asks for a reload, and the answer
+    /// is looked up again.
+    #[test]
+    fn a_reload_that_is_asked_for_forgets_the_answers_kept_for_folders() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(watch_root.join("project")).expect("create folders");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        let file = watch_root.join("project/file.txt");
+        assert!(path_filter.holds_the_rules_above(&file));
+
+        fs::write(watch_root.join("project/.gitignore"), "file.txt\n").expect("write .gitignore");
+        path_filter.request_reload();
+
+        assert!(!path_filter.holds_the_rules_above(&file));
+        assert!(path_filter.rebuild_if_requested());
+        assert!(path_filter.holds_the_rules_above(&file));
+        assert!(path_filter.should_ignore(&file));
+    }
+
+    /// A rebuild enters no link, and the check looks at nothing behind
+    /// one.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_behind_a_link_is_waited_for() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(&watch_root).expect("create watch root");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        let elsewhere = temp_dir.path().join("elsewhere");
+        fs::create_dir_all(elsewhere.join("deep")).expect("create folders");
+        fs::write(elsewhere.join(".gitignore"), "*.log\n").expect("write .gitignore");
+        fs::write(elsewhere.join("deep/.gitignore"), "*.log\n").expect("write .gitignore");
+        std::os::unix::fs::symlink(&elsewhere, watch_root.join("link")).expect("link");
+
+        assert!(path_filter.holds_the_rules_above(&watch_root.join("link/file.txt")));
+        assert!(path_filter.holds_the_rules_above(&watch_root.join("link/deep/file.txt")));
+        assert!(!path_filter.rebuild_pending());
+    }
+
+    #[test]
+    fn a_failure_writes_an_error_line_for_each_new_reason_until_a_rebuild_lands() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(&watch_root).expect("create watch root");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+
+        assert!(path_filter.note_failure("first reason"));
+        assert!(!path_filter.note_failure("first reason"), "the same fault");
+        assert!(path_filter.note_failure("second reason"));
+        path_filter.request_reload();
+        assert!(path_filter.rebuild_if_requested());
+        assert!(
+            path_filter.note_failure("second reason"),
+            "a rebuild that landed ended the fault before"
+        );
+    }
+
+    /// A rebuild that a reload asks for lands before the retry of one
+    /// that failed is due. Its rules are the rules there are, so nothing
+    /// waits for the retry.
+    #[test]
+    fn a_rebuild_that_lands_before_the_retry_is_due_ends_the_wait() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(&watch_root).expect("create watch root");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        path_filter.fail_next_rebuild.store(true, Ordering::Release);
+        path_filter.request_reload();
+        drive_rebuild_on_a_worker(&path_filter);
+        assert!(
+            path_filter.rebuild_pending(),
+            "the failure waits for its retry"
+        );
+
+        path_filter.request_reload();
+        drive_rebuild_on_a_worker(&path_filter);
+        assert!(!path_filter.rebuild_pending());
+    }
+
+    /// An ignore file that is waited for, and whose folder leaves the
+    /// tree before a rebuild reads it: the rebuild did not leave the
+    /// file out, it found none. When the folder comes back, the file is
+    /// waited for again.
+    #[test]
+    fn an_ignore_file_that_left_before_the_rebuild_that_it_waited_for_is_waited_for_again() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(&watch_root).expect("create watch root");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        let project = watch_root.join("project");
+        fs::create_dir_all(&project).expect("create folder");
+        fs::write(project.join(".gitignore"), "secret.env\n").expect("write .gitignore");
+        let secret = project.join("secret.env");
+        assert!(!path_filter.holds_the_rules_above(&secret));
+
+        let away = temp_dir.path().join("away");
+        fs::rename(&project, &away).expect("move out");
+        assert!(path_filter.rebuild_if_requested());
+        fs::rename(&away, &project).expect("move back");
+
+        assert!(
+            !path_filter.holds_the_rules_above(&secret),
+            "the rules of the file are not in force"
+        );
+        assert!(path_filter.rebuild_if_requested());
+        assert!(path_filter.holds_the_rules_above(&secret));
+        assert!(path_filter.should_ignore(&secret));
+    }
+
+    /// An ignore file in a folder that a rebuild cannot list can be
+    /// looked at and not read. It is waited for one time, and not for
+    /// ever.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_in_a_folder_that_a_rebuild_cannot_list_is_waited_for_one_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        let locked = watch_root.join("locked");
+        fs::create_dir_all(&locked).expect("create folders");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        fs::write(locked.join(".gitignore"), "secret.env\n").expect("write .gitignore");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o311)).expect("lock");
+        let listed = fs::read_dir(&locked).is_ok();
+        let secret = locked.join("secret.env");
+        // As root every folder can be listed.
+        let outcome = (!listed).then(|| {
+            let waited = !path_filter.holds_the_rules_above(&secret);
+            let landed = path_filter.rebuild_if_requested();
+            (waited, landed, path_filter.holds_the_rules_above(&secret))
+        });
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+
+        if let Some(outcome) = outcome {
+            assert_eq!(outcome, (true, true, true), "waited, landed, the wait ends");
+            assert!(!path_filter.rebuild_pending());
+        }
+    }
+
+    /// The watcher bridge can ask for a reload while the tick thread
+    /// looks up the answer for a folder. An answer looked up before the
+    /// request is not kept after it.
+    #[test]
+    fn an_answer_looked_up_before_a_reload_request_is_not_kept() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        let project = watch_root.join("project");
+        fs::create_dir_all(&project).expect("create folders");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        let clears = path_filter.folder_answers.lock().expect("answers").clears;
+        fs::write(project.join(".gitignore"), "file.txt\n").expect("write .gitignore");
+        path_filter.request_reload();
+        path_filter.keep_folder_answer(
+            &project,
+            FolderAnswer {
+                held: true,
+                read: true,
+            },
+            clears,
+        );
+
+        assert!(!path_filter.holds_the_rules_above(&project.join("file.txt")));
     }
 
     #[test]
