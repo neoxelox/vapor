@@ -16,6 +16,9 @@ ICON_DOCUMENT="${ICON_DOCUMENT:-assets/macos/Vapor.icon}"
 ICONSET_DIR="${ICONSET_DIR:-assets/macos/Vapor.iconset}"
 ASSET_CATALOG="${ASSET_CATALOG:-assets/macos/Vapor.xcassets}"
 ACCENT_COLOR_NAME="${ACCENT_COLOR_NAME:-AccentColor}"
+# The licence of the icon set that the signs of the menu bar mark come
+# from (assets/README.md).
+LUCIDE_LICENSE="$ROOT_DIR/assets/source/lucide/LICENSE"
 DIST_DIR="${DIST_DIR:-dist}"
 VAPOR_SIGN_IDENTITY="${VAPOR_SIGN_IDENTITY:-}"
 VAPOR_INSTALLER_SIGN_IDENTITY="${VAPOR_INSTALLER_SIGN_IDENTITY:-}"
@@ -93,6 +96,11 @@ fi
 # the default multicolour.
 if [[ ! -f "$ASSET_CATALOG/$ACCENT_COLOR_NAME.colorset/Contents.json" ]]; then
   echo "[package] Missing accent colour set at $ASSET_CATALOG/$ACCENT_COLOR_NAME.colorset"
+  exit 1
+fi
+
+if [[ ! -s "$LUCIDE_LICENSE" ]]; then
+  echo "[package] Missing the licence of the Lucide icons at $LUCIDE_LICENSE"
   exit 1
 fi
 
@@ -304,6 +312,18 @@ cp "$icon_compile_dir/Assets.car" "$resources_dir/Assets.car"
 rm -rf "$icon_compile_dir"
 
 iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
+
+# The licences of the work of other projects ask that their notice goes
+# with each copy. One file holds them, under the name that Apple's own
+# apps use. Each part names the project and what the app takes from it,
+# then gives its licence text.
+{
+  echo "Vapor includes work of other projects. Their licence notices follow."
+  echo
+  echo "Lucide (https://lucide.dev): the glyphs of the signs on the menu bar icon."
+  echo
+  cat "$LUCIDE_LICENSE"
+} >"$resources_dir/Acknowledgments.txt"
 
 # Inside-out signing: the daemon and the CLI are signed first, each with
 # its own invocation, then the app bundle, whose seal covers both. Apple

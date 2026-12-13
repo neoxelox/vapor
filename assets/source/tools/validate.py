@@ -61,6 +61,32 @@ for p in ['background-light-1024.png', 'background-dark-1024.png']:
 report['native_layers'] = {'foreground_alpha_bounds': fg.getchannel('A').getbbox(), 'transparent_interior_holes': 0,
                            'foreground_variants_registered': True, 'backgrounds_full_bleed_opaque': True}
 
+# macOS menu bar: each face is a template image (black and clear only) at
+# the density that loads it at 22 x 18 points, and left of its sign the
+# mark is the one of the face with no sign. A sign is a solid disc around
+# the point (17.5, 13.5) with a glyph cut out of it, and no two faces are
+# the same picture.
+plain, pictures = {}, set()
+for face in ['', 'Syncing', 'NotRunning', 'NeedsYou']:
+    for scale in [1, 2]:
+        im = opened(f'macos/menubar/VaporMenuBar{face}Template{"@2x" if scale == 2 else ""}.png')
+        assert im.size == (22 * scale, 18 * scale) and im.mode == 'RGBA'
+        assert [round(d) for d in im.info['dpi']] == [72 * scale, 72 * scale]
+        px = np.asarray(im); alpha = px[..., 3]
+        assert not px[..., :3][alpha > 0].any(), 'A menu bar template holds a colour'
+        assert alpha.tobytes() not in pictures, 'Two menu bar faces are the same picture'
+        pictures.add(alpha.tobytes())
+        if not face: plain[scale] = alpha; continue
+        clear = 11 * scale  # the sign and its clear band start right of this column
+        assert np.array_equal(alpha[:, :clear], plain[scale][:, :clear]), 'The mark moved between two faces'
+        # Within 3.5 points of its centre a sign is disc and glyph only: the
+        # edge of the disc and the clear band around it are farther out.
+        y, x = np.mgrid[:18 * scale, :22 * scale]
+        sign = alpha[np.hypot((x + 0.5) / scale - 17.5, (y + 0.5) / scale - 13.5) < 3.5]
+        assert (sign == 255).any(), 'A menu bar face has no sign'
+        assert (sign < 64).any(), 'The sign of a menu bar face has no glyph'
+report['macos_menubar_faces'] = 4
+
 # Windows
 win_sizes = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256]
 for p in ['windows/Vapor.ico', 'windows/Vapor-unplated.ico']:

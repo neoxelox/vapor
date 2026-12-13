@@ -10,6 +10,7 @@ source "$ROOT_DIR/scripts/tests/cases.sh"
 explain_failures
 SCRIPTS="$ROOT_DIR/apps/macos/scripts"
 EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
+NOTICES=Contents/Resources/Acknowledgments.txt
 ENTITLEMENT="com.apple.security.cs.disable-library-validation"
 
 TEST_ROOT="$(mktemp -d)"
@@ -29,7 +30,8 @@ expect() {
 # entitlement. Each is a copy of a system tool that never runs.
 make_app() {
   local app="$1" executable
-  mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
+  echo "ISC License" >"$app/$NOTICES"
   cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -95,16 +97,14 @@ an_unreadable_signature_fails() {
   expect 1 "holds no executable"
 }
 
-# An installer with a version check on the app leaves a newer app where
-# it is. The host's pkgbuild writes both packages, so a new form of
-# PackageInfo that hides the version check from verify-package.sh fails
-# here.
-an_installer_that_refuses_a_rollback_fails() {
-  local work="$TEST_ROOT/installer" version_checked
-  make_app "$work/root/Applications/Vapor.app"
+# An installer at $1/$2.pkg of the app under $1/root. $3 says whether
+# Installer checks the version of the app bundle.
+make_installer() {
+  local work="$1" name="$2" version_checked="$3"
   mkdir -p "$work/packages"
   pkgbuild --analyze --root "$work/root" "$work/component.plist" >/dev/null
   plutil -replace 0.BundleIsRelocatable -bool false "$work/component.plist"
+  plutil -replace 0.BundleIsVersionChecked -bool "$version_checked" "$work/component.plist"
   cat >"$work/distribution.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
@@ -114,13 +114,22 @@ an_installer_that_refuses_a_rollback_fails() {
   <pkg-ref id="sh.arn.vapor.test.pkg">Vapor.pkg</pkg-ref>
 </installer-gui-script>
 XML
+  pkgbuild --root "$work/root" --component-plist "$work/component.plist" \
+    --identifier sh.arn.vapor.test.pkg --version 1.0 --install-location / \
+    --scripts "$SCRIPTS/installer" "$work/packages/Vapor.pkg" >/dev/null
+  productbuild --distribution "$work/distribution.xml" --package-path "$work/packages" \
+    "$work/$name.pkg" >/dev/null
+}
+
+# An installer with a version check on the app leaves a newer app where
+# it is. The host's pkgbuild writes both packages, so a new form of
+# PackageInfo that hides the version check from verify-package.sh fails
+# here.
+an_installer_that_refuses_a_rollback_fails() {
+  local work="$TEST_ROOT/installer" version_checked
+  make_app "$work/root/Applications/Vapor.app"
   for version_checked in true false; do
-    plutil -replace 0.BundleIsVersionChecked -bool "$version_checked" "$work/component.plist"
-    pkgbuild --root "$work/root" --component-plist "$work/component.plist" \
-      --identifier sh.arn.vapor.test.pkg --version 1.0 --install-location / \
-      --scripts "$SCRIPTS/installer" "$work/packages/Vapor.pkg" >/dev/null
-    productbuild --distribution "$work/distribution.xml" --package-path "$work/packages" \
-      "$work/$version_checked.pkg" >/dev/null
+    make_installer "$work" "$version_checked" "$version_checked"
   done
   check "$SCRIPTS/verify-package.sh" "$work/true.pkg"
   expect 1 "an older installer does not replace a newer app"
@@ -128,10 +137,28 @@ XML
   expect 0 "holds the app, the daemon, and the CLI"
 }
 
+# The licences of the work of other projects ask for their notice in
+# each copy of the app: the file, with the text of the licence in it.
+an_installer_without_the_notices_fails() {
+  local work="$TEST_ROOT/notices"
+  local notices="$work/root/Applications/Vapor.app/$NOTICES"
+  make_app "$work/root/Applications/Vapor.app"
+  echo "another text" >"$notices"
+  make_installer "$work" other false
+  check "$SCRIPTS/verify-package.sh" "$work/other.pkg"
+  expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
+
+  rm "$notices"
+  make_installer "$work" none false
+  check "$SCRIPTS/verify-package.sh" "$work/none.pkg"
+  expect 1 "the installer does not hold ./Applications/Vapor.app/$NOTICES"
+}
+
 run_cases package-test "$TEST_ROOT" \
   no_entitlement_passes \
   an_entitlement_fails \
   an_unreadable_signature_fails \
-  an_installer_that_refuses_a_rollback_fails
+  an_installer_that_refuses_a_rollback_fails \
+  an_installer_without_the_notices_fails
 
 echo "[package-test] OK"

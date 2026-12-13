@@ -4,20 +4,43 @@ import VaporCore
 
 @testable import Vapor
 
+// The image files of the menu bar mark as the app loads them. How a face
+// looks is for the pictures of a Tier VM run.
+
 @Test
-func menuBarIconLoadsAsATemplateImageAtMenuBarPointSize() throws {
-  let image = try #require(MenuBarIcon.load())
+func eachFaceLoadsAsATemplateImageAtMenuBarPointSize() throws {
+  for face in MenuBarFace.allCases {
+    let image = try #require(MenuBarIcon.load(face), "\(face)")
 
-  #expect(image.isTemplate)
-  #expect(image.size == NSSize(width: 22, height: 18))
+    #expect(image.isTemplate, "\(face)")
+    #expect(image.size == NSSize(width: 22, height: 18), "\(face)")
 
-  let pixelSizes = Set(image.representations.map { "\($0.pixelsWide)x\($0.pixelsHigh)" })
-  #expect(pixelSizes == ["22x18", "44x36"])
+    let pixelSizes = Set(image.representations.map { "\($0.pixelsWide)x\($0.pixelsHigh)" })
+    #expect(pixelSizes == ["22x18", "44x36"], "\(face)")
+  }
 }
 
 @Test
-func attentionIconKeepsTheMarkShapeInTheBrandColourAndIsNotATemplate() throws {
-  let template = try #require(MenuBarIcon.load())
+func eachFaceHasAnImageOfItsOwn() throws {
+  let pixels = try MenuBarFace.allCases.map { face in
+    try #require(MenuBarIcon.load(face)?.tiffRepresentation, "\(face)")
+  }
+  #expect(Set(pixels).count == MenuBarFace.allCases.count)
+}
+
+@Test
+func onlyTheFaceThatNeedsTheUserHasAColour() throws {
+  let icons = try #require(MenuBarIcon.loadSet())
+  for face in MenuBarFace.allCases {
+    let image = try #require(icons.image(of: face), "\(face)")
+    #expect(image.isTemplate == (face != .needsYou), "\(face)")
+    #expect(image.size == NSSize(width: 22, height: 18), "\(face)")
+  }
+}
+
+@Test
+func attentionIconKeepsTheShapeInTheBrandColourAndIsNotATemplate() throws {
+  let template = try #require(MenuBarIcon.load(.needsYou))
 
   let attention = MenuBarIcon.attention(from: template)
 
@@ -47,6 +70,6 @@ func attentionIconKeepsTheMarkShapeInTheBrandColourAndIsNotATemplate() throws {
         }
       }
     }
-    #expect(opaquePixels > 0, "the mark must have fully covered pixels to tint")
+    #expect(opaquePixels > 0, "the face must have fully covered pixels to tint")
   }
 }

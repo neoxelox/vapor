@@ -26,8 +26,9 @@ install a state with the reason of the daemon
 (`apps/macos/README.md` §The states). The menu of the menu bar item
 says the worst state, and offers its one action, Pause sync and Resume
 sync, Sync now, and Start Vapor at login. Every action drives the CLI
-and shows its reason when it fails. The menu bar mark turns the brand
-colour while something waits for the user.
+and shows its reason when it fails. The menu bar mark has a sign while
+sync is in progress and while sync does not run, and it has a sign and
+the brand colour while something waits for the user.
 
 - [ ] M3-3 Implement diagnostics panel (throttle reason, queue depth,
       conflicts, failures, effective ceilings, utilization, the

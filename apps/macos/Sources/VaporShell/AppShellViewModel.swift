@@ -154,6 +154,18 @@ public final class AppShellViewModel: ObservableObject {
     return statusSubject.map { localized("status_line_format", label, $0) } ?? label
   }
 
+  /// What assistive tools say for the menu bar item: the app, and the
+  /// state in the first line of the menu. While Vapor waits for the user
+  /// and that state does not say so, they say that it needs the user.
+  public var menuBarItemTitle: String {
+    let waits = state.needsUserAction && MenuBarFace(state.syncState) != .needsYou
+    let label =
+      waits
+      ? localized(SyncSurfaceState.needsYou.labelLocalizationKey)
+      : label(of: state.syncState, blockedFiles: state.blockedFiles)
+    return localized("menubar_item_title_format", localized("app_title"), label)
+  }
+
   private var statusSubject: String? {
     switch state.syncState {
     case .notSetUp, .turnedOff:

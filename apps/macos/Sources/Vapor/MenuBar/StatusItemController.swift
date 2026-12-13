@@ -100,9 +100,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
       row += 1
     }
 
-    let title = viewModel.localized("app_title")
+    let title = viewModel.menuBarItemTitle
     statusItem?.button?.image =
-      icons.map { viewModel.state.needsUserAction ? $0.attention : $0.template }
+      icons?.image(of: viewModel.state.menuBarFace)
       ?? NSImage(
         systemSymbolName: MenuBarIcon.fallbackSystemImage, accessibilityDescription: title)
     statusItem?.button?.setAccessibilityTitle(title)

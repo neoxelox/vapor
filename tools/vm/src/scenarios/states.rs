@@ -178,7 +178,7 @@ const LARGE_FILE_MEGABYTES: u32 = 3200;
 /// moves 25% of a link of 100 Mbit each second, which is 3.1 MB, on
 /// every host. So this file stays in the queue for about a minute:
 /// two reads of the app.
-const STEADY_FILE_MEGABYTES: u32 = 200;
+pub(super) const STEADY_FILE_MEGABYTES: u32 = 200;
 
 /// How often the scenario of a person at the Mac clicks. Well inside
 /// the time for which the daemon counts input, so the daemon sees a
@@ -221,7 +221,7 @@ impl Person {
 
 /// Puts a file of `megabytes` and a small one into the local folder,
 /// and waits until the daemon has them queued.
-fn make_work(ctx: &Ctx, megabytes: u32) -> Result<(), Failure> {
+pub(super) fn make_work(ctx: &Ctx, megabytes: u32) -> Result<(), Failure> {
     ctx.guest.sh_ok(&format!(
         "mkfile -n {megabytes}m ~/{LOCAL_ROOT}/large.bin && echo small > ~/{LOCAL_ROOT}/small.txt"
     ))?;
@@ -233,7 +233,7 @@ fn make_work(ctx: &Ctx, megabytes: u32) -> Result<(), Failure> {
 
 /// A failure of a wait for a label of the work, with what the daemon
 /// said of its pace: the app shows the pace that the daemon reports.
-fn with_pace(ctx: &Ctx, failure: Failure) -> Failure {
+pub(super) fn with_pace(ctx: &Ctx, failure: Failure) -> Failure {
     Failure::new(match ctx.throttle() {
         Some((state, reason)) => {
             format!("{failure}; the daemon's throttle state was `{state}`: {reason}")
@@ -242,9 +242,9 @@ fn with_pace(ctx: &Ctx, failure: Failure) -> Failure {
     })
 }
 
-/// Both files reach the cloud folder, byte for byte, and the app shows
-/// Idle again.
-fn expect_converged(ctx: &mut Ctx) -> Result<(), Failure> {
+/// Both files reach the cloud folder, byte for byte, and the queue of
+/// the daemon is empty.
+pub(super) fn wait_converged(ctx: &Ctx) -> Result<(), Failure> {
     wait_until(
         STATUS_TIMEOUT * 3,
         "the cloud folder to hold the same files as the local folder",
@@ -257,7 +257,12 @@ fn expect_converged(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_until(PROCESS_TIMEOUT, "the daemon's queue to be empty", || {
         ctx.status()
             .is_some_and(|status| status["queued"].as_u64() == Some(0))
-    })?;
+    })
+}
+
+/// The same, and the app shows Idle again.
+fn expect_converged(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_converged(ctx)?;
     expect_state(ctx, "sync_state_idle_label", "idle-again")
 }
 

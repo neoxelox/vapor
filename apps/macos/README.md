@@ -21,14 +21,14 @@ Current implementation notes:
 - `VaporCore` includes `AppLifecycleCoordinator` for app-window/menubar lifecycle actions (Dock presence, daemon stop on quit).
 - `VaporCore` includes `VaporConfigurationStore` + `VaporPaths` for runtime directory resolution and `vapor.json` persistence. A load writes nothing, and a save writes only the keys that the user changed, so a default that a later build improves reaches an install that never changed that setting.
 - `VaporCore` includes `VaporLocalizationStore` for JSON-catalog UI copy lookup with device-language selection and English fallback.
-- Locale catalogs (`assets/locales/*.json`) and the menu bar image (`assets/macos/menubar/VaporMenuBarTemplate*.png`) are mirrored by `scripts/swift/resources.sh` into `Sources/VaporCore/Resources/` before every Swift build, test, and package run; the mirror is gitignored. `VaporResourceBundle` finds that bundle at runtime for both the localization store and the menu bar icon.
+- Locale catalogs (`assets/locales/*.json`) and the menu bar images (`assets/macos/menubar/VaporMenuBar*Template.png` and their `@2x` siblings) are mirrored by `scripts/swift/resources.sh` into `Sources/VaporCore/Resources/` before every Swift build, test, and package run; the mirror is gitignored. `VaporResourceBundle` finds that bundle at runtime for both the localization store and the menu bar icon.
 - The LaunchAgent plist and `launchctl` interaction are owned by the Rust `NativeServiceInstaller` (`core/platform`), reached through `vapor service`; no Swift code writes the plist.
 - `AppShellViewModel` uses lifecycle defaults backed by `VaporCLIServiceController` and `SMAppService.mainApp` integration to restore Vapor at login in menubar-only mode.
 - The Settings window covers `autoLaunch` (Start at login), `useGitignore`, `useVaporignore`, `preIgnoreRules`, `postIgnoreRules` (one rule per line in the editor, a list in the file), and `language`, persisted in `vapor.json`; every other key is set with `vapor config set` or in the file. The running daemon applies a change within a few seconds, the sync folders, the provider, and the profiles included. Only `deviceId` needs a restart, which the daemon reports in its status and the app offers as "Restart sync" (the LaunchAgent environment carries only `VAPOR_DIR` and `VAPOR_ENV`; no environment variable overrides a `vapor.json` key).
 - The daemon creates a sync folder only on a profile's first contact with it, and a profile exists only when the user set its two folders. With no profile, or with every profile switched off, the daemon stays up and reports the run state `unconfigured`. The app shows the first as Not set up and the second as Turned off, each with the daemon's reason. It tells them apart by the list of `vapor profiles list`. A `vapor.json` that the daemon cannot read gives the run state `error`, which the app shows as Error with the reason. `vapor init` in a terminal sets the install up; the installer puts `vapor` on the `PATH`.
 - The Overview and the menu show the state of the install that the last read found, with the daemon's reason: see [The states](#the-states).
 - An action that the CLI refuses shows the CLI's message where the user started it: under the button or the toggle, or as the second line of the menu item. `AppShellViewModel.perform` runs each action on a background queue, reports its failure as an `ActionFailure`, and asks for a read. The text comes from the last `vapor: ...` line that the command wrote to stderr.
-- The menu bar mark has two faces. AppKit tints the template mark for the menu bar appearance; while `AppShellState.needsUserAction` holds (a profile that needs a new sign-in to its provider, a parked question, an unresolved conflict, a crash-loop pause, a blocked login item, a restart-required setting, an unreadable config file, a daemon that did not start with the app, or the Error state the status text labels "Action required") the app shows the same mark filled with the brand colour (`VaporConstants.Brand`, Aerospace International Orange) as a non-template image. While sync is stopped, a question and a sign-in that waited before do not count: the state says Stopped, and the next daemon asks again. `MenuBarIcon.attention(from:)` rasterises that face once per scale from the template at launch.
+- The menu bar mark has four faces, and every state has exactly one: see [The menu bar mark](#the-menu-bar-mark).
 - The switcher at the top of the sidebar selects one profile, `AppShellViewModel.selectedProfile`, which is the one that a pane about a single profile shows. The Overview shows every profile instead, and Diagnostics is about the whole install. The Overview has for each profile: its provider, its two folders, its state with the reason, and a pause that holds that profile alone (`vapor pause --profile`). The profiles come from `vapor profiles list --json`, because the status has no row for a disabled profile. Which profile the window opens on, and what the app keeps of the last selection: `docs/architecture/macos/app-lifecycle.md`.
 - The Decisions pane answers the questions that wait for the user (`docs/architecture/data-flow.md` §Decisions). It shows those of the selected profile, each in the words of `vapor decisions list --json`, with one button for each option, which runs `vapor decisions resolve`. A kind that the app does not know shows like each other. The CLI says of each option what it loses: an option with no undo (`loss` is `permanent`, or the app does not know the value) runs only after a confirmation, which repeats the question and has a destructive button and Cancel, as the HIG asks under Alerts. A refused answer shows the reason at its row and runs no second time by itself. The CLI gives a `code` and a `message`: the app has its own words for a question that changed and for one that is closed, because those of the CLI name a command, and shows the message for each other cause. Each question has a `mark`, and an answer carries the mark of the question that the user read: when the versions of a file, or what an answer loses, changed after that, the CLI refuses it, and the pane shows the question as it is now. A list that could not be read says so, and never "No questions". With a `vapor.json` that cannot be read, it gives the reason of the CLI. The pane lists the questions, one process each time, when it comes on the screen, when another profile is selected, after an answer, and after a look at the daemon, with the last of its reads. A window that is closed, minimized, or covered, and a window on another pane, start none.
 - `Sync now`, in the menu and on the Overview, runs `vapor reconcile --json`: a whole-scope scan is queued at once and deferred work is released. The button keeps the label Sync now; `reconcile` is the command behind it. While sync is suspended, the Overview adds one line that says when a waiting scan starts. The Overview shows the control only while the daemon answers, and the menu item is off while no daemon answers or no profile runs.
@@ -50,7 +50,8 @@ Current implementation notes:
 - Distribution artifacts are produced by `apps/macos/scripts/package.sh` (source of truth for app packaging, signing, and optional notarization).
 - `Vapor.app` bundles three executables: `Contents/MacOS/Vapor` (app), `Contents/MacOS/vapord` (daemon), and `Contents/Helpers/vapor` (CLI); `package.sh` builds, copies, signs, and asserts all three. The CLI lives in `Contents/Helpers/` because the default macOS filesystem is case-insensitive, so `vapor` cannot sit next to `Vapor`; the CLI resolves `vapord` first as a sibling, then at `../MacOS/vapord`.
 - Bundle identifier baseline is `sh.arn.vapor`.
-- The app icon has two sources, both documented in `assets/README.md`: `package.sh` compiles the Icon Composer document `assets/macos/Vapor.icon/` with `actool` into `Contents/Resources/Assets.car` (what macOS 26 renders, with `CFBundleIconName` in the Info.plist) and packs `assets/macos/Vapor.iconset/` into `Vapor.icns` with `iconutil` as the flat fallback behind `CFBundleIconFile`. The same `actool` call compiles `assets/macos/Vapor.xcassets/`, whose `AccentColor` set is the brand orange, and the Info.plist names it in `NSAccentColorName`, so the packaged app's controls take the brand colour whenever the user's system accent is the default multicolour (a user who picked another accent keeps theirs, as the HIG expects). The menu bar status item shows the template mark from `assets/macos/menubar/`, tinted by AppKit for the current appearance.
+- The app icon has two sources, both documented in `assets/README.md`: `package.sh` compiles the Icon Composer document `assets/macos/Vapor.icon/` with `actool` into `Contents/Resources/Assets.car` (what macOS 26 renders, with `CFBundleIconName` in the Info.plist) and packs `assets/macos/Vapor.iconset/` into `Vapor.icns` with `iconutil` as the flat fallback behind `CFBundleIconFile`. The same `actool` call compiles `assets/macos/Vapor.xcassets/`, whose `AccentColor` set is the brand orange, and the Info.plist names it in `NSAccentColorName`, so the packaged app's controls take the brand colour whenever the user's system accent is the default multicolour (a user who picked another accent keeps theirs, as the HIG expects). The menu bar status item shows the images of the mark from `assets/macos/menubar/`.
+- The bundle carries the licence notices of the work of other projects in `Contents/Resources/Acknowledgments.txt`, the name that Apple's own apps give such a file. `package.sh` writes it from the licence files in the tree, and `verify-package.sh` fails for an installer without it, or with a file there that does not hold the licence. Today it holds the notice of the Lucide icons, which the signs of the menu bar mark come from. The notices of the Rust crates are open work (`docs/tasks/core.md`).
 
 ## The states
 
@@ -159,6 +160,69 @@ and for [menus](https://developer.apple.com/design/human-interface-guidelines/me
 a menu and not a popover, an item that cannot work now is off and stays
 in its place, a checkmark for a setting that is on, and an ellipsis
 where the action needs more from the user.
+
+## The menu bar mark
+
+The mark in the menu bar has four faces. `MenuBarFace` in `VaporCore`
+gives every state exactly one, in one `switch` with no default, so a new
+state does not compile until it has a face.
+
+| Face | Sign | States |
+|---|---|---|
+| All in sync | none, the mark alone | Idle, Some files cannot sync |
+| Sync in progress | two circular arrows | Checking, Syncing, Throttled |
+| Sync does not run | a pause sign | Paused, Suspended, Stopped, Turned off |
+| Needs you | an exclamation mark, and the brand colour | Error, Sync folder not found, Needs you, Not set up |
+
+While `AppShellState.needsUserAction` holds, the face is "needs you" in
+every state. It holds for a profile that needs a new sign-in to its
+provider, a question that waits, the pause after repeated crashes, a
+login item that macOS blocks, a changed setting that needs a restart, a
+config file that the daemon cannot read, and a daemon that did not
+start with the app. Most of these give a state of the fourth row too.
+The two of [the menu](#the-menu) that wait while sync goes on do not:
+the state can be Idle, and the mark still asks. While sync is stopped,
+a question and a sign-in that waited before do not count. The state
+says Stopped, the face is "sync does not run", and the next daemon asks
+again.
+
+Two rows need a reason. A file that cannot sync can stay for days while
+every other file syncs, so the menu says it and the mark stays calm.
+Checking shows "sync in progress" because it ends by itself in a short
+time, and the daemon scans its folders in that time when both start at
+login.
+
+A sign is a solid disc at the lower right of the mark, with a glyph cut
+out of it. Each glyph is an icon of the Lucide icon set, and Vapor
+draws none. The first three faces are template images, which AppKit
+tints for the menu bar appearance and for a selected item. The fourth is the same kind of
+image filled with the brand colour (`VaporConstants.Brand`, Aerospace
+International Orange) as a non-template image, which
+`MenuBarIcon.attention(from:)` makes once per scale at launch. The
+exclamation mark is in that face too, so the state never rests on
+colour alone. The images, and the tool that draws them, are in
+`assets/README.md`.
+
+The app shows the four faces only when the resource bundle has them
+all. With one missing it shows a system symbol in every state, and the
+log names the image. `scripts/swift/resources.sh` refuses to build
+without a source image, so a package cannot lack one.
+
+Assistive tools hear the app and the state in the first line of the
+menu, "Vapor, Paused" for example. They hear "Vapor, Needs you" while
+Vapor waits for the user and the state does not say so. The text names
+the state and never the face, because "all in sync" is false for a
+file that cannot sync.
+
+The Human Interface Guidelines ask for a
+[template image](https://developer.apple.com/documentation/appkit/nsimage/istemplate)
+in [the menu bar](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar),
+for more than [colour](https://developer.apple.com/design/human-interface-guidelines/color)
+to carry a meaning, and for a text alternative to a custom
+[icon](https://developer.apple.com/design/human-interface-guidelines/icons).
+The menu bar page has no rule for a state sign on a menu bar item. SF
+Symbols set a badge into a symbol the same way, at a corner with a clear
+band around it.
 
 ## Source layout
 

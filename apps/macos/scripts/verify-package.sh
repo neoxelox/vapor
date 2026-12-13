@@ -28,17 +28,24 @@ fail() {
 
 [[ -f "$PACKAGE" ]] || fail "no installer at $PACKAGE"
 
+# The three executables, and the licence notices of the work of other
+# projects in the app.
 payload="$(pkgutil --payload-files "$PACKAGE")"
-for executable in \
+for file in \
   ./Applications/Vapor.app/Contents/MacOS/Vapor \
   ./Applications/Vapor.app/Contents/MacOS/vapord \
-  ./Applications/Vapor.app/Contents/Helpers/vapor; do
-  grep -qxF "$executable" <<<"$payload" || fail "the installer does not hold $executable"
+  ./Applications/Vapor.app/Contents/Helpers/vapor \
+  ./Applications/Vapor.app/Contents/Resources/Acknowledgments.txt; do
+  grep -qxF "$file" <<<"$payload" || fail "the installer does not hold $file"
 done
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-pkgutil --expand "$PACKAGE" "$work/expanded"
+pkgutil --expand-full "$PACKAGE" "$work/expanded"
+# A file with another text in the place of the notices is no notice.
+grep -q "ISC License" \
+  "$work/expanded/Vapor.pkg/Payload/Applications/Vapor.app/Contents/Resources/Acknowledgments.txt" \
+  || fail "the notices in the installer do not hold the licence of the Lucide icons"
 [[ -x "$work/expanded/Vapor.pkg/Scripts/postinstall" ]] \
   || fail "the installer has no postinstall script, so nothing links the CLI"
 grep -q 'hostArchitectures="arm64"' "$work/expanded/Distribution" \

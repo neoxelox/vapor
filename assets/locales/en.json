@@ -70,6 +70,7 @@
   "diagnostics_provider_format": "Provider: %@",
   "diagnostics_version_format": "Version: %@",
   "diagnostics_build_format": "Bundle build: %@",
+  "menubar_item_title_format": "%@, %@",
   "menubar_show_question": "Show the question",
   "menubar_sign_in_format": "Sign in to %@…",
   "menubar_start_sync": "Start sync",

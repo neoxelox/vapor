@@ -248,23 +248,49 @@ impl<'a> Ctx<'a> {
     /// the app.
     pub fn shot(&mut self, step: &str) -> Result<(), Failure> {
         ui::close_notifications(self.guest);
-        self.capture(step)
+        self.capture(step, None)
+    }
+
+    /// A screenshot of the menu bar around the menu bar item of Vapor
+    /// only, for a reader who judges its mark.
+    pub fn shot_menu_bar_item(&mut self, step: &str) -> Result<(), Failure> {
+        ui::close_notifications(self.guest);
+        let [x, y, width, height] = self
+            .app()
+            .find(MENU_BAR_ITEM, None)?
+            .and_then(|node| node.frame)
+            .ok_or_else(|| {
+                Failure::new("the menu bar item of Vapor has no place on the screen".to_string())
+            })?;
+        // The bar is as far below the item as above it.
+        let region = [
+            x - MENU_BAR_SHOT_MARGIN,
+            0,
+            width + 2 * MENU_BAR_SHOT_MARGIN,
+            height + 2 * y,
+        ];
+        self.capture(step, Some(region))
     }
 
     /// A screenshot that keeps the notifications of macOS, for the
     /// scenario that asserts them.
     pub fn shot_with_notifications(&mut self, step: &str) -> Result<(), Failure> {
-        self.capture(step)
+        self.capture(step, None)
     }
 
-    fn capture(&mut self, step: &str) -> Result<(), Failure> {
+    /// `region` is `x, y, width, height` in screen points, and `None`
+    /// is the whole screen.
+    fn capture(&mut self, step: &str, region: Option<[i64; 4]>) -> Result<(), Failure> {
         self.step += 1;
         let file = format!("{}/{:02}-{step}.png", self.guest_dir, self.step);
+        let region = region
+            .map(|[x, y, width, height]| format!("-R {x},{y},{width},{height} "))
+            .unwrap_or_default();
         // macOS can ask again whether the guest agent may capture the
         // screen; the dialog would be in the picture.
         ui::allow_screen_capture(self.guest);
         self.guest
-            .sh_ok(&format!("screencapture -x '{file}'"))
+            .sh_ok(&format!("screencapture -x {region}'{file}'"))
             .map(drop)
     }
 
@@ -582,6 +608,9 @@ impl<'a> Ctx<'a> {
 /// The menu bar item itself. The app has exactly one. Its menu is
 /// searched inside it.
 pub const MENU_BAR_ITEM: &str = "subrole=AXMenuExtra";
+/// How much of the menu bar a screenshot of the menu bar item shows on
+/// each side of the item, in screen points: its neighbours.
+const MENU_BAR_SHOT_MARGIN: i64 = 120;
 /// The items of that menu.
 pub const MENU_STATUS: &str = "id=menu.status";
 pub const MENU_STATE_ACTION: &str = "id=menu.state-action";

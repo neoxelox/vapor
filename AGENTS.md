@@ -499,6 +499,12 @@ how to read a red run: the `vapor-validate` skill.
   the master and through the tool, never into one platform's export by
   hand. A new raster joins the set with its generation prompt in
   `assets/source/GENERATION-NOTES.md`.
+- Artwork for a glyph or a status sign that Vapor ships takes an icon
+  of an existing icon set as its base. The Lucide set is in use, with
+  its files and its licence under `assets/source/lucide/`. A
+  contributor draws no glyph, and one set of signs takes all its glyphs
+  this way (owner, 2026-12-11). The notice of the set goes with each
+  copy of the app.
 
 ## 8.9) Code comment policy
 

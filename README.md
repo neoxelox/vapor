@@ -64,7 +64,7 @@ Available now:
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
 - 🔑 **Sign-in hold.** An expired cloud sign-in puts sync on hold, and signing in again resumes it where it stopped.
-- 🔕 **Menu bar app.** No window unless you ask, and the mark turns orange only when Vapor needs you.
+- 🔕 **Menu bar app.** No window unless you ask. The mark shows a sign while sync is in progress or does not run, and turns orange only when Vapor needs you.
 
 In flight and coming next:
 

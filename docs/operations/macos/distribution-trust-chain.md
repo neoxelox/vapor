@@ -186,6 +186,9 @@ to the Google Drive OAuth client (`VAPOR_GDRIVE_CLIENT_ID`,
   `vapor` on the `PATH` (`apps/macos/scripts/verify-package.sh
   --install`, which the `build` and `release` workflows run on their
   runners).
+- The installer holds the licence notices of the work of other
+  projects in the app, `Contents/Resources/Acknowledgments.txt`
+  (`apps/macos/scripts/verify-package.sh`).
 - LaunchAgent/login item behavior is stable across install/upgrade.
 - No executable has an entitlement
   (`apps/macos/scripts/verify-entitlements.sh`, in every package
