@@ -25,7 +25,8 @@ const SIGN={cx:17.5,cy:13.5,radius:4.5,gap:1.1};
 // the mark alone: with all in sync the menu bar shows no sign.
 //
 // A glyph is the `take` elements of a Lucide icon, with the centre of the
-// icon on the centre of the sign. `scale` is the size in points of one unit
+// icon on the centre of the sign. `leave` names the elements of the icon
+// that the glyph does not have. `scale` is the size in points of one unit
 // of the icon, which is 24 units wide. `line` is the width of its line in
 // points: Lucide draws 2 units, which is too thin to read at this size.
 // `fill` cuts out the inside of each shape and no line.
@@ -40,13 +41,18 @@ const FACES={
  // mark has less line than the arrows, so its line is heavier to look as
  // heavy. The scale makes the mark as tall as the two bars, which keeps
  // the dot apart from the line.
- VaporMenuBarNeedsYouTemplate:{icon:'circle-exclamation-point',take:'line',scale:0.5,line:1.25},
+ VaporMenuBarNeedsYouTemplate:{icon:'circle-exclamation-point',take:'line',leave:['circle'],scale:0.5,line:1.25},
 };
 
-function glyphBody({icon,take,scale,line=0,fill=false},paint){
- const file=path.join(root,'source/lucide',`${icon}.svg`);
- const shapes=fs.readFileSync(file,'utf8').match(new RegExp(`<${take} [^>]*/>`,'g'));
+// An icon that holds an element that its face neither takes nor leaves out
+// stops the tool: after an update of the set, a glyph loses no part without
+// a word.
+function glyphBody({icon,take,leave=[],scale,line=0,fill=false},paint){
+ const file=path.join(root,'source/lucide',`${icon}.svg`),source=fs.readFileSync(file,'utf8');
+ const shapes=source.match(new RegExp(`<${take} [^>]*/>`,'g'));
  if(!shapes)throw new Error(`${file} has no <${take}> element`);
+ const other=[...source.matchAll(/<([a-zA-Z]+)/g)].map(found=>found[1]).find(tag=>tag!=='svg'&&tag!==take&&!leave.includes(tag));
+ if(other)throw new Error(`${file} holds a <${other}> element, which its face neither takes nor leaves out`);
  const colour=fill?`fill="${paint}" stroke="none"`:`fill="none" stroke="${paint}" stroke-width="${n(line/scale)}" stroke-linecap="round" stroke-linejoin="round"`;
  return `<g transform="scale(${scale}) translate(-12 -12)" ${colour}>${shapes.join('')}</g>`;
 }

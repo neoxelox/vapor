@@ -204,6 +204,14 @@ menu bar are white over the wallpaper. The picture shows the 2x image
 of the mark in white. No picture of a guest shows the 1x image, or the
 dark mark of a light menu bar.
 
+A scenario of the menu bar mark also reads the log of the app. With no
+image of the mark the app shows a system symbol, the item says the same
+text, and the app writes a line at the WARNING level. So the scenario
+fails when the log holds a line that is not at the DEBUG or the INFO
+level. It goes by the level of a line and never by the message. `V94`
+reads the log before it starts the daemon again, because a read of the
+app during that start can write a WARNING line.
+
 ## Guests
 
 - **The prepared guests.** `--setup`, or the first run that needs one,

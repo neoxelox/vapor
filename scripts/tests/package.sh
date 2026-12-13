@@ -31,7 +31,7 @@ expect() {
 make_app() {
   local app="$1" executable
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-  echo "notices" >"$app/$NOTICES"
+  echo "ISC License" >"$app/$NOTICES"
   cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -138,13 +138,19 @@ an_installer_that_refuses_a_rollback_fails() {
 }
 
 # The licences of the work of other projects ask for their notice in
-# each copy of the app.
+# each copy of the app: the file, with the text of the licence in it.
 an_installer_without_the_notices_fails() {
   local work="$TEST_ROOT/notices"
+  local notices="$work/root/Applications/Vapor.app/$NOTICES"
   make_app "$work/root/Applications/Vapor.app"
-  rm "$work/root/Applications/Vapor.app/$NOTICES"
-  make_installer "$work" plain false
-  check "$SCRIPTS/verify-package.sh" "$work/plain.pkg"
+  echo "another text" >"$notices"
+  make_installer "$work" other false
+  check "$SCRIPTS/verify-package.sh" "$work/other.pkg"
+  expect 1 "the notices in the installer do not hold the licence of the Lucide icons"
+
+  rm "$notices"
+  make_installer "$work" none false
+  check "$SCRIPTS/verify-package.sh" "$work/none.pkg"
   expect 1 "the installer does not hold ./Applications/Vapor.app/$NOTICES"
 }
 

@@ -41,7 +41,11 @@ done
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-pkgutil --expand "$PACKAGE" "$work/expanded"
+pkgutil --expand-full "$PACKAGE" "$work/expanded"
+# A file with another text in the place of the notices is no notice.
+grep -q "ISC License" \
+  "$work/expanded/Vapor.pkg/Payload/Applications/Vapor.app/Contents/Resources/Acknowledgments.txt" \
+  || fail "the notices in the installer do not hold the licence of the Lucide icons"
 [[ -x "$work/expanded/Vapor.pkg/Scripts/postinstall" ]] \
   || fail "the installer has no postinstall script, so nothing links the CLI"
 grep -q 'hostArchitectures="arm64"' "$work/expanded/Distribution" \
@@ -82,8 +86,6 @@ done
 [[ -L "$link" ]] || fail "the install left no link at $link"
 [[ "$(readlink "$link")" == "$app/Contents/Helpers/vapor" ]] \
   || fail "$link points at $(readlink "$link")"
-grep -q "ISC License" "$app/Contents/Resources/Acknowledgments.txt" \
-  || fail "the installed notices do not hold the licence of the Lucide icons"
 
 # The link is on the PATH of a new shell, and the CLI behind it is this
 # version.

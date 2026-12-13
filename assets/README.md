@@ -128,8 +128,10 @@ the circle of its icon, because the disc is that circle.
 The tool draws the four faces from the flat mark path, the Lucide
 files, and the numbers of each sign. A change to the mark or to a sign
 goes into that tool, never into one export. A newer release of Lucide
-replaces the three files and the licence together. The licence goes
-with the app: `apps/macos/scripts/package.sh` puts it into
+replaces the three files and the licence together. The tool stops when
+an icon holds an element that its face neither takes nor leaves out, so
+a glyph loses no part without a word. The licence goes with the app:
+`apps/macos/scripts/package.sh` puts it into
 `Contents/Resources/Acknowledgments.txt`. Which state shows which face
 is in `apps/macos/README.md`.
 

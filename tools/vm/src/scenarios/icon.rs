@@ -2,9 +2,16 @@
 //! pictures of its mark in each of the four kinds of state. The app
 //! takes the text and the mark from the same state. How the mark looks
 //! is for the reader of the pictures.
+//!
+//! With no image of the mark the app shows a system symbol, and the item
+//! says the same text. The app writes a WARNING line then, so each
+//! scenario also reads the log of the app.
 
-use vapor_e2e::Failure;
 use vapor_e2e::wait::wait_until;
+use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::runtime::{
+    APP_LOG_FILE_NAME, LOGS_DIRECTORY_NAME, VAPOR_DIRECTORY_NAME,
+};
 
 use super::states::{STEADY_FILE_MEGABYTES, make_work, wait_converged, wait_run_state, with_pace};
 use crate::scenario::{
@@ -66,13 +73,52 @@ fn expect_item(ctx: &mut Ctx, key: &str, step: &str) -> Result<(), Failure> {
     ctx.shot_menu_bar_item(&format!("{step}-menu-bar"))
 }
 
+/// The lines of a log of the app that are not at the DEBUG or the INFO
+/// level. The app writes a line as `<time> [<LEVEL>] (<part>): <message>`
+/// and keeps a message on one line. A line counts by its level and never
+/// by its message, and a line with no level in that place counts too: a
+/// log that this check cannot read is not a pass.
+fn faults(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| !matches!(line.split_whitespace().nth(1), Some("[DEBUG]" | "[INFO]")))
+        .collect()
+}
+
+/// The log of the app holds its start, and no line at the WARNING or the
+/// ERROR level.
+fn expect_no_fault_in_app_log(ctx: &mut Ctx) -> Result<(), Failure> {
+    let log = ctx.guest.sh_ok(&format!(
+        "cat ~/{VAPOR_DIRECTORY_NAME}/{LOGS_DIRECTORY_NAME}/{APP_LOG_FILE_NAME}"
+    ))?;
+    ensure!(
+        !log.trim().is_empty(),
+        "the log of the app is empty, so it does not say how the app started"
+    );
+    let faults = faults(&log);
+    ensure!(
+        faults.is_empty(),
+        "the log of the app holds lines that are not at the DEBUG or the INFO level: {}",
+        faults.join(" | ")
+    );
+    ctx.note(format!(
+        "the log of the app has {} lines, none at the WARNING or the ERROR level",
+        log.lines().count()
+    ));
+    Ok(())
+}
+
 fn all_in_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
-    expect_item(ctx, "sync_state_idle_label", "all-in-sync")
+    expect_item(ctx, "sync_state_idle_label", "all-in-sync")?;
+    expect_no_fault_in_app_log(ctx)
 }
 
 fn sync_in_progress(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
+    // The scenario starts the daemon again below, and a read of the app
+    // during that start can write a WARNING line. So the log is read
+    // here, with the start of the app in it.
+    expect_no_fault_in_app_log(ctx)?;
     // On neutral inputs the daemon works at one pace on every host, so
     // the state is Syncing and never Throttled.
     ctx.restart_daemon_on_neutral_inputs()?;
@@ -93,7 +139,8 @@ fn sync_does_not_run(ctx: &mut Ctx) -> Result<(), Failure> {
 
     ctx.vapor_ok("resume")?;
     wait_run_state(ctx, "running")?;
-    expect_item(ctx, "sync_state_idle_label", "after-the-resume")
+    expect_item(ctx, "sync_state_idle_label", "after-the-resume")?;
+    expect_no_fault_in_app_log(ctx)
 }
 
 fn needs_you(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -113,5 +160,31 @@ fn needs_you(ctx: &mut Ctx) -> Result<(), Failure> {
 
     ctx.vapor_ok("config set syncMode two-way")?;
     wait_run_state(ctx, "running")?;
-    expect_item(ctx, "sync_state_idle_label", "after-the-mode-is-back")
+    expect_item(ctx, "sync_state_idle_label", "after-the-mode-is-back")?;
+    expect_no_fault_in_app_log(ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::faults;
+
+    #[test]
+    fn a_fault_is_a_line_that_is_not_at_the_debug_or_the_info_level() {
+        let log = "\
+1700000000001 [INFO] (app-lifecycle): Vapor app launched.
+1700000000002 [DEBUG] (app-shell): A message that names [ERROR] and WARNING.
+1700000000003 [WARNING] (app-lifecycle): An image is missing. resources=one
+1700000000004 [ERROR] (daemon-health): A read failed. error=[INFO]
+a line in another form
+";
+        assert_eq!(
+            faults(log),
+            [
+                "1700000000003 [WARNING] (app-lifecycle): An image is missing. resources=one",
+                "1700000000004 [ERROR] (daemon-health): A read failed. error=[INFO]",
+                "a line in another form",
+            ]
+        );
+        assert!(faults("1700000000001 [INFO] (app-lifecycle): Vapor app launched.\n").is_empty());
+    }
 }
