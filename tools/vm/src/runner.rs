@@ -23,8 +23,7 @@ use crate::guest::{Guest, Session, guest_results, guest_stage};
 use crate::host::Load;
 use crate::places::{self, Claim, Files, Place, Places, Processes, Ps};
 use crate::scenario::{
-    APP_PATH, Build, CLI_PATH, CLOUD_ROOT, Copy, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, Scenario,
-    Start,
+    APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, Scenario, Start,
 };
 use crate::scenarios::{self, install::E2E_BINARIES};
 use crate::service_contract;
@@ -538,15 +537,24 @@ fn reset(ctx: &Ctx, start: Start) -> Result<(), Failure> {
         || !ctx.process_runs("Vapor") && !ctx.process_runs("vapord"),
     )?;
     if start == Start::Profile {
-        ctx.guest
-            .sh_ok(&format!("mkdir -p ~/{LOCAL_ROOT} ~/{CLOUD_ROOT}"))?;
-        ctx.vapor_ok(&format!("config set localRoot \"$HOME/{LOCAL_ROOT}\""))?;
-        ctx.vapor_ok(&format!("config set cloudRoot \"$HOME/{CLOUD_ROOT}\""))?;
+        ctx.set_profile()?;
     }
     ctx.launch_app()?;
     ctx.wait_service_running()?;
     ui::close_notifications(ctx.guest);
     Ok(())
+}
+
+/// Answers once, for the shared guest, the question in which macOS asks
+/// whether Vapor may notify. macOS keeps the answer, and the question
+/// would otherwise come in the middle of a scenario, over the app. The
+/// app asks once it has a profile.
+fn allow_notifications(guest: &mut Guest, copy: &Copy, build: &Build) -> Result<(), Failure> {
+    let ctx = Ctx::new(guest, copy, build, "shared-notifications")?;
+    ctx.set_profile()?;
+    ctx.launch_app()?;
+    ctx.wait_notifications_question()?;
+    ctx.answer_notifications_question("Allow")
 }
 
 // -- One scenario -----------------------------------------------------
@@ -678,11 +686,13 @@ impl Run<'_> {
         let name = self.guest_name("shared");
         let started = ensure_prepared(&claim, self.paths)
             .and_then(|()| start_guest(&claim, &name, self.paths, self.dir, Session::Run))
-            .and_then(|guest| {
-                let installed = guest.sh_ok(&format!(
-                    "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
-                    guest_stage()
-                ));
+            .and_then(|mut guest| {
+                let installed = guest
+                    .sh_ok(&format!(
+                        "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
+                        guest_stage()
+                    ))
+                    .and_then(|_| allow_notifications(&mut guest, self.copy, self.build));
                 match installed {
                     Ok(_) => Ok(guest),
                     Err(failure) => {

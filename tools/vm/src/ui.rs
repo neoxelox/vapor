@@ -425,6 +425,32 @@ pub fn notifications(guest: &Guest) -> Result<Vec<Notification>, Failure> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// The title of the question in which macOS asks whether Vapor may
+/// notify. macOS names the app in it.
+pub const NOTIFICATIONS_QUESTION: &str = "“Vapor” Notifications";
+
+/// Performs `action` on the first notification of macOS whose
+/// description holds `desc`: "Allow" or "Don’t Allow" on the question
+/// about notifications, AXPress on a banner. Returns false when no such
+/// notification is on the screen.
+pub fn notification_action(guest: &Guest, desc: &str, action: &str) -> Result<bool, Failure> {
+    let command = format!(
+        "'{}/{DRIVER}' notification-action {} {}",
+        guest_stage(),
+        quote(desc),
+        quote(action)
+    );
+    let output = guest.sh(&command)?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(EXIT_NOT_FOUND) => Ok(false),
+        _ => Err(Failure::new(format!(
+            "the driver failed on `{command}`: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
+}
+
 /// Closes the notifications of macOS, so that they do not cover the
 /// app in a screenshot. Best effort: a guest with none is fine.
 pub fn close_notifications(guest: &Guest) {

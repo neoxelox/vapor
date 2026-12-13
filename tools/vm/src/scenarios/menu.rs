@@ -37,14 +37,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V48",
             name: "menu-sign-in",
-            proves: "a profile with no sign-in shows Needs you in the menu, and the item that names its provider opens the window at the Sign In button",
+            proves: "a profile with no sign-in comes as a banner that names its provider and shows Needs you in the menu, and the item that names the provider opens the window at the Sign In button",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_in,
         },
         Scenario {
             id: "V49",
             name: "menu-files-cannot-sync",
-            proves: "a file that the daemon cannot read shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs",
+            proves: "a file that the daemon cannot read comes as a banner that names it and shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs",
             guest: GuestKind::Shared(Start::Profile),
             run: files_cannot_sync,
         },
@@ -281,6 +281,15 @@ fn sign_in_steps(ctx: &mut Ctx) -> Result<(), Failure> {
                 .is_some_and(|status| status["profiles"][0]["signInRequired"] == true)
         },
     )?;
+    let banner = ctx.copy.get("notification_sign_in_title_format")?;
+    let banner = ctx.wait_banner(&banner.replace("%@", "Google Drive"))?;
+    ctx.shot_with_notifications("the-sign-in-banner")?;
+    let detail = ctx.copy.get("sign_in_required_detail")?;
+    ensure!(
+        banner.body == detail,
+        "the banner must say \"{detail}\", not \"{}\"",
+        banner.body
+    );
     expect_status(ctx, "sync_state_needs_you_label", "", "sign-in")?;
     let title = ctx
         .copy
@@ -319,6 +328,17 @@ fn files_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
                     .is_some_and(|path| path.ends_with("/closed.txt"))
         },
     )?;
+    let banner = ctx.wait_banner(ctx.copy.get("notification_blocked_title_one")?)?;
+    ctx.shot_with_notifications("the-banner-of-the-file")?;
+    let body = ctx
+        .copy
+        .get("notification_blocked_one_named_body_format")?
+        .replace("%@", "closed.txt");
+    ensure!(
+        banner.body == body,
+        "the banner must say \"{body}\", not \"{}\"",
+        banner.body
+    );
     expect_status(
         ctx,
         "sync_state_files_cannot_sync_label_one",

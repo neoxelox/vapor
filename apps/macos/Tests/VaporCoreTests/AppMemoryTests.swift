@@ -58,3 +58,20 @@ func theAppMakesNoDirectoryForItsMemory() throws {
   #expect(!FileManager.default.fileExists(atPath: fixture.directoryURL.path))
   #expect(fixture.store.load() == AppMemory())
 }
+
+@Test
+func whatWasNotifiedOutlivesTheAppAndAnOlderFileKeepsItsProfile() throws {
+  let fixture = try MemoryFixture()
+  try Data(#"{"selectedProfile":"work"}"#.utf8).write(to: fixture.fileURL)
+  #expect(
+    fixture.store.load() == AppMemory(selectedProfile: "work"), "a file with no notifications")
+
+  var memory = AppMemory(selectedProfile: "work")
+  memory.notifications.questions = ["work": ["3/1700000000000"]]
+  memory.notifications.signIns = ["home"]
+  memory.notifications.blockedFiles = ["home": 2]
+  memory.notifications.banners = ["question/work": Date(timeIntervalSince1970: 1_800_000_000)]
+  fixture.store.save(memory)
+
+  #expect(fixture.store.load() == memory)
+}

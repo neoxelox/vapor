@@ -31,6 +31,11 @@ struct VaporApp: App {
     logger.info("Vapor app launched")
     appDelegate.viewModel = viewModel
     viewModel.panes = SidebarItem.all.map(\.id)
+    // Notification Center serves an app bundle only, and `swift run`
+    // starts the app with none.
+    if Bundle.main.bundleURL.pathExtension == "app" {
+      viewModel.notifier = MacUserNotifier(viewModel: viewModel)
+    }
     viewModel.configureAppRuntimeControllerIfNeeded(MacAppRuntimeController())
     viewModel.prepareMenubarOnlyStartupSurface()
     viewModel.bootstrapDaemonLifecycleIfNeeded()

@@ -21,6 +21,7 @@
 //   vapor-vm-driver move  <app> <window selector> <x> <y>
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
+//   vapor-vm-driver notification-action <desc part> <action>
 //   vapor-vm-driver allow-screen-capture
 //
 // <app> is a bundle identifier, `name:<process name>`, or `pid:<n>`.
@@ -709,6 +710,31 @@ case "close-notifications":
     usleep(400_000)
   }
   printJSON(["closed": closed])
+
+case "notification-action":
+  // Acts on the first alert or banner whose description holds the given
+  // text. A named action, such as "Allow" on the question about
+  // notifications, has a name whose first line is "Name:<action>"; a
+  // press on a banner is AXPress.
+  guard rest.count == 2 else {
+    fail(.usage, "usage: notification-action <desc part> <action>")
+  }
+  guard
+    let alert = notificationAlerts().first(where: {
+      (text($0, kAXDescriptionAttribute) ?? "").contains(rest[0])
+    })
+  else {
+    fail(.notFound, "no notification of macOS shows \(rest[0])")
+  }
+  guard
+    let action = actions(alert).first(where: {
+      $0 == rest[1] || $0.split(separator: "\n").first == "Name:\(rest[1])"
+    })
+  else {
+    fail(.notFound, "the notification has no action \(rest[1]): \(actions(alert))")
+  }
+  let status = AXUIElementPerformAction(alert, action as CFString)
+  printJSON(["performed": status == .success])
 
 case "allow-screen-capture":
   // macOS asks once in a while whether the guest agent may capture

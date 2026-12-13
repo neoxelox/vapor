@@ -29,10 +29,10 @@ const CONFIRM_ANSWER: &str = "id=decisions.confirm-answer";
 const CANCEL_ANSWER: &str = "id=decisions.cancel-answer";
 
 /// The one profile of a guest that starts with one.
-const DEFAULT: &str = "default";
+pub(super) const DEFAULT: &str = "default";
 
 const CONFLICT: &str = "conflict";
-const ONE_WAY_MODE: &str = "one-way-mode";
+pub(super) const ONE_WAY_MODE: &str = "one-way-mode";
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -170,7 +170,7 @@ fn wait_same(ctx: &Ctx, file: &str) -> Result<(), Failure> {
 
 /// Each file syncs, then changes on both sides while the profile is
 /// paused. Returns the questions about them.
-fn make_conflicts(ctx: &Ctx, files: &[&str]) -> Result<Vec<Value>, Failure> {
+pub(super) fn make_conflicts(ctx: &Ctx, files: &[&str]) -> Result<Vec<Value>, Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.restart_daemon_on_neutral_inputs()?;
     wait_profile_state(ctx, DEFAULT, "running")?;

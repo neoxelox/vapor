@@ -79,7 +79,7 @@ fn row(part: &str, id: &str) -> String {
 }
 
 /// The folders of a profile under the home directory of the guest.
-fn folders(id: &str) -> [String; 2] {
+pub(super) fn folders(id: &str) -> [String; 2] {
     [format!("VaporTest/{id}"), format!("VaporTest/{id}-cloud")]
 }
 

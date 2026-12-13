@@ -6,9 +6,27 @@ import Foundation
 public struct AppMemory: Equatable, Codable, Sendable {
   /// The profile that the user selected last in the window.
   public var selectedProfile: String?
+  /// What the notifications of macOS told the user.
+  public var notifications: NotificationMemory
 
-  public init(selectedProfile: String? = nil) {
+  public init(
+    selectedProfile: String? = nil, notifications: NotificationMemory = NotificationMemory()
+  ) {
     self.selectedProfile = selectedProfile
+    self.notifications = notifications
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case selectedProfile, notifications
+  }
+
+  /// A file of a build that knew fewer keys keeps what it has.
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    selectedProfile = try container.decodeIfPresent(String.self, forKey: .selectedProfile)
+    notifications =
+      try container.decodeIfPresent(NotificationMemory.self, forKey: .notifications)
+      ?? NotificationMemory()
   }
 }
 
@@ -58,7 +76,7 @@ public struct AppMemoryStore {
       }
     } catch {
       try? fileManager.removeItem(at: temporaryURL)
-      logger.info(
+      logger.error(
         "The app could not write what it remembers",
         metadata: ["path": fileURL.path, "reason": error.localizedDescription])
     }

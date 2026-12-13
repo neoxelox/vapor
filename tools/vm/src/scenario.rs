@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
-use vapor_e2e::wait::wait_until;
+use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::engine::THROTTLE_INPUTS_STATIC;
 use vapor_shared::constants::env::VAPOR_THROTTLE_INPUTS;
@@ -554,6 +554,71 @@ impl<'a> Ctx<'a> {
     /// means by "no window".
     pub fn main_window_absent(&self) -> bool {
         self.process_runs("Vapor") && self.app().lacks(MAIN_WINDOW, None)
+    }
+
+    /// Gives Vapor the one profile of `Start::Profile`: two folders of
+    /// the guest.
+    pub fn set_profile(&self) -> Result<(), Failure> {
+        self.guest
+            .sh_ok(&format!("mkdir -p ~/{LOCAL_ROOT} ~/{CLOUD_ROOT}"))?;
+        self.vapor_ok(&format!("config set localRoot \"$HOME/{LOCAL_ROOT}\""))?;
+        self.vapor_ok(&format!("config set cloudRoot \"$HOME/{CLOUD_ROOT}\""))
+            .map(drop)
+    }
+
+    // -- The notifications of macOS ---------------------------------
+
+    /// Waits for the question in which macOS asks whether Vapor may
+    /// notify.
+    pub fn wait_notifications_question(&self) -> Result<(), Failure> {
+        wait_until(
+            STATUS_TIMEOUT,
+            "macOS to ask whether Vapor may notify",
+            || {
+                ui::notifications(self.guest).is_ok_and(|shown| {
+                    shown
+                        .iter()
+                        .any(|notification| notification.title == ui::NOTIFICATIONS_QUESTION)
+                })
+            },
+        )
+    }
+
+    /// Answers that question: "Allow" or "Don’t Allow".
+    pub fn answer_notifications_question(&self, answer: &str) -> Result<(), Failure> {
+        wait_until(
+            STATUS_TIMEOUT,
+            &format!("macOS to take the answer \"{answer}\" about notifications"),
+            || {
+                ui::notification_action(self.guest, ui::NOTIFICATIONS_QUESTION, answer)
+                    .unwrap_or(false)
+            },
+        )
+    }
+
+    /// Waits for a banner of Vapor with this title and gives it. The app
+    /// reads the daemon within one tick, and a banner stays on the screen
+    /// for about five seconds.
+    pub fn wait_banner(&self, title: &str) -> Result<ui::Notification, Failure> {
+        wait_for(
+            STATUS_TIMEOUT,
+            &format!("a banner of Vapor that says \"{title}\""),
+            || {
+                ui::notifications(self.guest)
+                    .ok()?
+                    .into_iter()
+                    .find(|notification| notification.title == title)
+            },
+        )
+    }
+
+    /// Clicks the banner of Vapor with this title, as a user does.
+    pub fn click_banner(&self, title: &str) -> Result<(), Failure> {
+        wait_until(
+            READ_TIMEOUT,
+            &format!("a click on the banner \"{title}\""),
+            || ui::notification_action(self.guest, title, "AXPress").unwrap_or(false),
+        )
     }
 
     /// Opens the main window from the menu, as a user does.

@@ -259,7 +259,11 @@ app during that start can write a WARNING line.
   test the screens and the states of the installed app run in it, one
   after the other. Before each of them the harness removes what the
   earlier one left (the service, `~/.vapor`, the sync folders) and
-  starts the app again, so their order does not matter.
+  starts the app again, so their order does not matter. After the
+  install the harness answers Allow, one time, to the question of macOS
+  about the notifications of Vapor. macOS keeps the answer, and the
+  question would otherwise come in the middle of a scenario, over the
+  app. Its evidence is in `shared-notifications/`.
 - **Two guests at a time.** Apple permits two macOS guests on one
   host. The shared guest and the fresh guests run side by side. Each
   has a prepared guest of its own, because two clones of one saved
@@ -555,10 +559,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
 | V42 `state-checking` | shared | Until the daemon answers, an app that starts says Checking in the menu and on the Overview, with no provider. With a daemon that is up it shows the daemon's state right after its start. |
 | V43 `state-after-an-action` | shared | A click that switches the background service off and one that switches it on each show the new state of the daemon at once, both inside the time between two reads of the timer. |
-| V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause. The app shows Needs you, also after Quit Vapor and a new start, says why nothing starts, and offers no restart. Acknowledge and resume ends the pause and starts the daemon. |
+| V46 `state-crash-loop-pause` | shared | A daemon that crashes again and again ends in the crash-loop pause, which comes as a banner. The app shows Needs you, also after Quit Vapor and a new start, says why nothing starts, and offers no restart. Acknowledge and resume ends the pause and starts the daemon. |
 | V47 `menu-folder-not-found` | shared | A local folder that is gone shows in the menu as Sync folder not found, with the start of the daemon's question, and Show the question opens the window at that question in the Decisions pane. |
-| V48 `menu-sign-in` | shared | A profile with no sign-in shows Needs you in the menu, and the item that names its provider opens the window at the Sign In button. |
-| V49 `menu-files-cannot-sync` | shared | A file that the daemon cannot read shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs. |
+| V48 `menu-sign-in` | shared | A profile with no sign-in comes as a banner that names its provider and shows Needs you in the menu, and the item that names its provider opens the window at the Sign In button. |
+| V49 `menu-files-cannot-sync` | shared | A file that the daemon cannot read comes as a banner that names it and shows in the menu as 1 file cannot sync, with its name and the reason, and never as Syncing, while another file syncs. |
 | V50 `menu-pause-and-resume` | shared | Pause sync holds a new file back and becomes Resume sync, which sends the file and becomes Pause sync again. |
 | V51 `menu-start-at-login` | shared | The checkmark of Start Vapor at login follows the setting, after a click on it and after a change from a terminal. |
 | V52 `diagnostics-restart` | shared | Restart sync on the Diagnostics page replaces the daemon process, and the menu has no such item. |
@@ -573,6 +577,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V96 `icon-needs-you` | shared | A one-way mode that the user did not confirm makes the menu bar item say "Vapor, Needs you", and with the mode set back it says "Vapor, Idle" again. |
 | V98 `menu-start-at-login-off` | shared | Start Vapor at login off ends the daemon. The menu says Stopped and why, and a new start of the app starts no sync. The Overview and Settings say under the switch what off does. The one action of the menu turns the setting on and starts sync again. |
 | V99 `menu-restart-needed` | shared | A setting that needs a restart shows in the menu under Idle with the daemon's reason, and a click on it restarts the daemon and ends it. |
+| V103 `notifications-allow` | fresh | The first start of the app with a profile asks whether Vapor may notify. After Allow the question that waits comes as a banner, and a new start of the app asks nothing and shows that question no second time. |
+| V104 `notification-click` | shared | A conflict comes as one banner that names the file, and a click on the banner opens the window at the question in the Decisions pane. |
+| V105 `notification-several` | shared | What came while the app did not run comes at its next start as one banner for all of it, and a click on the banner opens the window at the Overview. |
+| V106 `notifications-refused` | fresh | After Don't Allow no banner comes for a question that waits, and the menu still says Needs you. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
 | V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Overview names its folder and says why. |
 | V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Overview says so while it waits, and the file syncs once its writes stop. |
