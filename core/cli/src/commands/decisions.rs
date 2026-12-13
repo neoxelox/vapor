@@ -109,11 +109,11 @@ pub(super) fn to_json(profile_id: &str, trashes: Trashes, record: DecisionRecord
 }
 
 fn open_profile_db(profile_id: &str) -> Result<DurableStateDb, String> {
-    let path = vapor_shared::runtime_paths::profile_database_path(profile_id);
-    if !path.exists() {
-        return Err(format!("profile {profile_id} has no state database yet"));
-    }
-    DurableStateDb::open(&path).map_err(|error| format!("profile {profile_id}: {error}"))
+    DurableStateDb::open_existing(vapor_shared::runtime_paths::profile_database_path(
+        profile_id,
+    ))
+    .map_err(|error| format!("profile {profile_id}: {error}"))?
+    .ok_or_else(|| format!("profile {profile_id} has no state database yet"))
 }
 
 /// Every decision of every enabled profile (open ones first).
@@ -125,12 +125,10 @@ pub fn list_decisions(load: &VaporConfigLoadResult, include_closed: bool) -> Dec
         .filter(|profile| profile.enabled)
     {
         let path = vapor_shared::runtime_paths::profile_database_path(&profile.id);
-        if !path.exists() {
-            continue;
-        }
         let trashes = Trashes::of_profile(load, &profile.id);
-        match DurableStateDb::open(&path) {
-            Ok(db) => match db.decisions(include_closed) {
+        match DurableStateDb::open_existing(&path) {
+            Ok(None) => {}
+            Ok(Some(db)) => match db.decisions(include_closed) {
                 Ok(records) => decisions.extend(
                     records
                         .into_iter()
@@ -437,10 +435,9 @@ fn pick_profile(config: &VaporConfig, id: i64, profile: Option<&str>) -> Result<
         .filter(|profile| profile.enabled)
     {
         let path = vapor_shared::runtime_paths::profile_database_path(&profile.id);
-        if !path.exists() {
-            continue;
-        }
-        match DurableStateDb::open(&path).and_then(|db| db.decision(id)) {
+        let held = DurableStateDb::open_existing(&path)
+            .and_then(|db| db.map_or(Ok(None), |db| db.decision(id)));
+        match held {
             Ok(Some(_)) => holders.push(profile.id.clone()),
             Ok(None) => {}
             Err(error) => unread.push(format!("{}: {error}", profile.id)),

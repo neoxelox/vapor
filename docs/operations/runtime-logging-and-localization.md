@@ -14,10 +14,12 @@
     generations
   - durable state: `<vapor_dir>/state/vapor.sqlite` for the implicit
     `default` profile, `<vapor_dir>/state/profiles/<id>/vapor.sqlite`
-    per configured profile, and `<vapor_dir>/state/lifecycle.json` for
-    crash-loop bookkeeping; `<vapor_dir>/state/app.json` holds what the
-    Mac app remembers between two starts (the profile selected last),
-    and losing it loses nothing else; a corrupt database is quarantined next to
+    per configured profile, `<vapor_dir>/state/removals/<id>.json` for
+    a removal of a profile that is not over, and
+    `<vapor_dir>/state/lifecycle.json` for crash-loop bookkeeping;
+    `<vapor_dir>/state/app.json` holds what the Mac app remembers
+    between two starts (the profile selected last), and losing it loses
+    nothing else; a corrupt database is quarantined next to
     itself as `vapor.sqlite.corrupt-<ms>` before a fresh one is created
 
 Runtime directory is not a `vapor.json` option and is resolved by precedence:

@@ -84,18 +84,7 @@ pub fn with_config_lock<T, E>(
 where
     E: From<std::io::Error>,
 {
-    let mut lock_path = config_path.as_os_str().to_owned();
-    lock_path.push(".lock");
-    let lock_path = PathBuf::from(lock_path);
-    if let Some(parent) = lock_path.parent() {
-        ensure_private_directory(parent).map_err(E::from)?;
-    }
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(E::from)?;
+    let lock_file = open_config_lock(config_path).map_err(E::from)?;
     // Blocking exclusive advisory lock (flock on Unix, LockFileEx on
     // Windows).
     lock_file.lock().map_err(E::from)?;
@@ -104,6 +93,37 @@ where
     // until its exec, so only an explicit unlock frees the lock at once.
     let _ = lock_file.unlock();
     result
+}
+
+/// [`with_config_lock`] for a thread that must not wait: `None` while
+/// another writer holds the lock.
+pub fn try_with_config_lock<T>(
+    config_path: &std::path::Path,
+    body: impl FnOnce() -> T,
+) -> std::io::Result<Option<T>> {
+    let lock_file = open_config_lock(config_path)?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+    let result = body();
+    let _ = lock_file.unlock();
+    Ok(Some(result))
+}
+
+fn open_config_lock(config_path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut lock_path = config_path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    if let Some(parent) = lock_path.parent() {
+        ensure_private_directory(parent)?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
 }
 
 /// Reads the text of `vapor.json`. Every reader goes through here. An
@@ -117,15 +137,24 @@ pub fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Writes a whole `vapor.json` document atomically with private
-/// permissions: 0700 parent, pretty JSON plus a trailing newline staged
-/// in a per-writer temp file created 0600, synced to disk, then renamed
-/// into place. Without the sync a power loss after the rename can leave
-/// an empty file under the real name. Every writer (CLI, daemon,
-/// lifecycle store, device-id persistence) goes through here so the
-/// file mode and the staging discipline cannot drift. Callers hold
-/// [`with_config_lock`] around their read-modify-write.
+/// Writes a whole `vapor.json` document with [`write_private_document`].
+/// Every writer (CLI, daemon, lifecycle store, device-id persistence)
+/// goes through here so the file mode and the staging discipline cannot
+/// drift. Callers hold [`with_config_lock`] around their
+/// read-modify-write.
 pub fn write_config_document(
+    path: &std::path::Path,
+    document: &serde_json::Value,
+) -> std::io::Result<()> {
+    write_private_document(path, document)
+}
+
+/// Writes a JSON document atomically with private permissions: 0700
+/// parent, pretty JSON plus a trailing newline staged in a per-writer
+/// temp file created 0600, synced to disk, then renamed into place.
+/// Without the sync a power loss after the rename can leave an empty
+/// file under the real name.
+pub fn write_private_document(
     path: &std::path::Path,
     document: &serde_json::Value,
 ) -> std::io::Result<()> {
@@ -138,14 +167,19 @@ pub fn write_config_document(
     let temp = unique_temp_path(path);
     write_private_file(&temp, serialized.as_bytes())?;
     fs::rename(&temp, path)?;
-    // The rename is durable once the directory is; a directory cannot
-    // be opened for a sync on every OS, so this part is best effort.
+    sync_directory_of(path);
+    Ok(())
+}
+
+/// Makes a rename or a removal in the directory of `path` durable. A
+/// directory cannot be opened for a sync on every OS, so this is best
+/// effort.
+pub fn sync_directory_of(path: &std::path::Path) {
     if let Some(parent) = path.parent()
         && let Ok(directory) = fs::File::open(parent)
     {
         let _ = directory.sync_all();
     }
-    Ok(())
 }
 
 fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {

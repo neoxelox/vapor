@@ -155,6 +155,10 @@ impl ConfigReloader {
         &self.applied
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn read_version(&self) -> Arc<ReadVersion> {
         self.read.clone()
     }

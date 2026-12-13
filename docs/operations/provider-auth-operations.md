@@ -420,6 +420,13 @@ file, so it holds the profile instead of failing work
   store that holds no tokens or the tokens of another sign-in, and a
   sign-in with another account replaces the tokens in memory at the
   next look.
+- `vapor profiles remove <id>` removes every credential of the profile
+  with its sync state. A store that cannot be asked keeps the removal
+  open, and `vapor profiles list` says so; the next start of the daemon
+  tries again. Until the removal is over, `vapor auth login` refuses
+  the id, because the removal would delete the new sign-in. A sign-in
+  that waited in the browser when its profile was removed keeps no
+  token.
 - `--profile` names the profile; its provider decides what signing in
   means. With one profile the flag is optional; with several, a command
   that acts on one profile refuses without it and lists the ids.

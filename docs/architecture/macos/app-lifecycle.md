@@ -149,11 +149,13 @@ when the menu or the window opens.
 
 The status has no row for a disabled profile, and no row at all while
 the daemon is stopped. So a read also has the list of the profiles
-(`vapor profiles list --json`), which depends on `vapor.json` alone:
-the command runs again only when that file is another one or changed
-(`SyncProfileReader`). A read at rest looks at the file and starts no
-process for the list. A command that failed for a reason outside the
-file, such as its time limit, runs again at the next read.
+(`vapor profiles list --json`), whose `profiles` depend on `vapor.json`
+alone: the command runs again only when that file is another one or
+changed (`SyncProfileReader`). A read at rest looks at the file and
+starts no process for the list. A command that failed for a reason
+outside the file, such as its time limit, runs again at the next read.
+The same answer has `removals`, which the app does not read: a removal
+of a profile ends with no change of `vapor.json`.
 
 The timer finds no change on a quiet device, and its read stays at two
 processes.

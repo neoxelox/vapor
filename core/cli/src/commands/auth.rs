@@ -14,6 +14,7 @@ use std::error::Error;
 use std::fmt::{self, Display};
 
 use serde::Serialize;
+use vapor_daemon::profile_removal::{RemovalOrder, SignInRefused, SignInWatch};
 use vapor_daemon::profiles::{
     ResolvedProfile, profile_id_problem, resolve_profiles, secret_key_parts,
 };
@@ -78,6 +79,8 @@ pub enum AuthError {
         profile: String,
         reason: String,
     },
+    /// The profile was removed, so its sign-in is not kept.
+    Removed(SignInRefused),
     Store(SecretStoreError),
 }
 
@@ -121,6 +124,7 @@ impl Display for AuthError {
                 f,
                 "the sign-in of profile '{profile}' cannot be stored: {reason}"
             ),
+            Self::Removed(refused) => write!(f, "{refused}"),
             Self::Store(error) => write!(f, "secret store error: {error}"),
         }
     }
@@ -141,6 +145,12 @@ impl From<SecretStoreError> for AuthError {
     }
 }
 
+impl From<SignInRefused> for AuthError {
+    fn from(refused: SignInRefused) -> Self {
+        Self::Removed(refused)
+    }
+}
+
 impl From<AuthError> for Refusal {
     fn from(error: AuthError) -> Self {
         let code = match &error {
@@ -149,6 +159,12 @@ impl From<AuthError> for Refusal {
                 codes::REFUSAL_STORE_UNAVAILABLE
             }
             AuthError::CannotStore { .. } | AuthError::Store(_) => codes::REFUSAL_STORE_FAILED,
+            AuthError::Removed(SignInRefused::RemovalOpen { .. }) => {
+                constants::profile::REFUSED_REMOVAL_OPEN
+            }
+            AuthError::Removed(SignInRefused::ProfileRemoved { .. }) => {
+                codes::REFUSAL_SIGN_IN_FAILED
+            }
             AuthError::UnknownProfile { .. }
             | AuthError::AmbiguousProfile(_)
             | AuthError::NoProfile
@@ -362,18 +378,31 @@ impl From<String> for NewSignIn {
 /// sign-in, or a read of stdin. The store is asked first, so a store
 /// that cannot take the sign-in now says why before the browser opens
 /// or a token is read. The write refuses it all the same when the store
-/// changed in the meantime. The browser hears that it is signed in when
-/// the store holds the sign-in. Returns the token that was stored.
+/// changed in the meantime, and `watch` refuses it when the profile was
+/// removed. The browser hears that it is signed in when the store holds
+/// the sign-in. Returns the token that was stored.
 pub fn login_with(
     store: &dyn SecretStore,
     account: &Account,
+    watch: &SignInWatch,
     sign_in: impl FnOnce() -> Result<NewSignIn, Refusal>,
 ) -> Result<String, Refusal> {
     store
         .ready_for_write()
         .map_err(|error| refused(&account.profile_id, error))?;
     let sign_in = sign_in()?;
-    store_sign_in(store, account, sign_in.token())?;
+    let stored = key(&account.profile_id, &account.provider);
+    watch.keep(
+        || {
+            store
+                .set(&stored, sign_in.token())
+                .map_err(|error| refused(&account.profile_id, error))
+        },
+        || match store.delete(&stored) {
+            Ok(()) | Err(SecretStoreError::NotFound(_)) => Ok(()),
+            Err(error) => Err(AuthError::Store(error)),
+        },
+    )?;
     Ok(sign_in.stored())
 }
 
@@ -389,12 +418,6 @@ fn refused(profile_id: &str, error: SecretStoreError) -> AuthError {
         },
         error => AuthError::Store(error),
     }
-}
-
-fn store_sign_in(store: &dyn SecretStore, account: &Account, token: &str) -> Result<(), AuthError> {
-    store
-        .set(&key(&account.profile_id, &account.provider), token)
-        .map_err(|error| refused(&account.profile_id, error))
 }
 
 /// Whether a sign-in is stored for this account. The store is asked for
@@ -482,15 +505,23 @@ pub struct AuthStatusReport {
 }
 
 /// The sign-in state of `profile`, or of every profile when `None`.
+/// A sign-in of one of the `removals` waits for no profile: it goes when
+/// the removal ends.
 pub fn status_from(
     store: &dyn SecretStore,
     config: &VaporConfig,
+    removals: &[RemovalOrder],
     profile: Option<&str>,
 ) -> Result<AuthStatusReport, AuthError> {
     // Whether a credential is stored, and never the credential: the
     // store is asked for names only.
     let stored = stored_names(store)?;
     let mut pending = pending_sign_ins(&stored, config);
+    pending.retain(|account| {
+        !removals
+            .iter()
+            .any(|removal| removal.profile_id == account.profile_id)
+    });
     let profiles = match profile {
         Some(id) => {
             pending.retain(|account| account.profile_id == id);
@@ -945,7 +976,8 @@ pub(super) mod tests {
 
     /// Puts a sign-in into the store.
     pub fn signed_in_as(store: &dyn SecretStore, account: &Account, token: &str) {
-        login_with(store, account, || Ok(token.to_string().into())).expect("login");
+        let name = token_name(&account.profile_id, &account.provider);
+        store.set(&name, token).expect("stored");
     }
 
     /// A sign-in whose browser waits, and the page that it gets in the
@@ -1092,8 +1124,9 @@ pub(super) mod tests {
         drop(browser);
 
         let store = InMemorySecretStore::new();
+        let temp = tempfile::TempDir::new().expect("temp");
         let work = account("work", "gdrive");
-        login_with(&store, &work, || Ok(sign_in)).expect("login");
+        login_with(&store, &work, &watch_in(&temp), || Ok(sign_in)).expect("login");
         assert!(signed_in(&store, &work).expect("store"));
     }
 
@@ -1248,7 +1281,7 @@ pub(super) mod tests {
         store.set("device", "not a sign-in").expect("set");
 
         let none = VaporConfig::default();
-        let report = status_from(&store, &none, None).expect("status");
+        let report = status_from(&store, &none, &[], None).expect("status");
         assert_eq!(
             serde_json::to_string(&report).expect("json"),
             r#"{"profiles":[],"pending":[{"profileId":"default","provider":"gdrive"}]}"#
@@ -1267,12 +1300,22 @@ pub(super) mod tests {
             None
         );
         // One id alone can be asked for, with a profile or with none.
-        let one = status_from(&store, &none, Some("default")).expect("status");
+        let one = status_from(&store, &none, &[], Some("default")).expect("status");
         assert_eq!(one.pending, report.pending);
-        assert!(status_from(&store, &none, Some("photos")).is_err());
+        assert!(status_from(&store, &none, &[], Some("photos")).is_err());
+
+        // The removal of a profile with this id is not over: the sign-in
+        // is the one of that profile, and nothing goes on from it.
+        let leaving = [RemovalOrder {
+            profile_id: "default".to_string(),
+            ..RemovalOrder::default()
+        }];
+        let report = status_from(&store, &none, &leaving, None).expect("status");
+        assert!(report.pending.is_empty(), "{report:?}");
+        assert!(status_from(&store, &none, &leaving, Some("default")).is_err());
 
         let written = config_with(&[("default", "gdrive")]);
-        let report = status_from(&store, &written, None).expect("status");
+        let report = status_from(&store, &written, &[], None).expect("status");
         assert!(report.pending.is_empty(), "{report:?}");
         assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_IN);
     }
@@ -1368,7 +1411,7 @@ pub(super) mod tests {
         let work = login_target(&config, Some("work"), None).expect("work");
         signed_in_as(&store, &work, "ya29.work");
 
-        let report = status_from(&store, &config, None).expect("status");
+        let report = status_from(&store, &config, &[], None).expect("status");
         let states: Vec<_> = report
             .profiles
             .iter()
@@ -1389,14 +1432,41 @@ pub(super) mod tests {
         );
     }
 
+    /// A sign-in for `work`, which `vapor.json` names.
+    fn watch_in(temp: &tempfile::TempDir) -> SignInWatch {
+        let config_path = temp.path().join("vapor.json");
+        std::fs::write(&config_path, r#"{"profiles": [{"id": "work"}]}"#).expect("config");
+        SignInWatch::begin(&temp.path().join("state"), &config_path, "work", true).expect("watch")
+    }
+
+    #[test]
+    fn a_sign_in_whose_profile_was_removed_meanwhile_is_not_kept() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let store = InMemorySecretStore::new();
+        let (sign_in, page) = sign_in_of_a_browser("ya29.late");
+        let work = account("work", "gdrive");
+        let refused = login_with(&store, &work, &watch_in(&temp), || {
+            std::fs::write(temp.path().join("vapor.json"), "{}").expect("removed");
+            Ok(sign_in)
+        })
+        .expect_err("the profile is gone");
+        let page = page.join().expect("browser");
+        assert!(page.contains("did not complete"), "{page}");
+        assert_eq!(refused.code, codes::REFUSAL_SIGN_IN_FAILED);
+        assert!(refused.message.contains("was removed"), "{refused:?}");
+        assert!(store.list().expect("names").is_empty());
+    }
+
     #[test]
     fn a_store_that_cannot_take_the_sign_in_says_so_before_the_token() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let watch = watch_in(&temp);
         let store = InMemorySecretStore::new();
         let work = account("work", "gdrive");
         signed_in_as(&store, &work, "ya29.before");
         store.refuse_writes(Some("the login keychain is locked"));
 
-        let refused = login_with(&store, &work, || {
+        let refused = login_with(&store, &work, &watch, || {
             panic!("no browser opens and no token is read")
         })
         .expect_err("the store refuses");
@@ -1413,7 +1483,7 @@ pub(super) mod tests {
 
         store.refuse_writes(None);
         let (sign_in, page) = sign_in_of_a_browser("ya29.after");
-        let token = login_with(&store, &work, || Ok(sign_in)).expect("login");
+        let token = login_with(&store, &work, &watch, || Ok(sign_in)).expect("login");
         assert_eq!(token, "ya29.after");
         let page = page.join().expect("browser");
         assert!(page.contains("Vapor is authorized"), "{page}");
@@ -1431,8 +1501,10 @@ pub(super) mod tests {
         let work = account("work", "gdrive");
         signed_in_as(&store.0, &work, "ya29.before");
 
+        let temp = tempfile::TempDir::new().expect("temp");
         let (sign_in, page) = sign_in_of_a_browser("ya29.after");
-        let refused = login_with(&store, &work, || Ok(sign_in)).expect_err("the store refuses");
+        let refused = login_with(&store, &work, &watch_in(&temp), || Ok(sign_in))
+            .expect_err("the store refuses");
         let page = page.join().expect("browser");
         assert!(page.contains("did not complete"), "{page}");
         assert_eq!(refused.code, codes::REFUSAL_STORE_FAILED);
@@ -1463,7 +1535,7 @@ pub(super) mod tests {
         assert!(logout_from(&store, "work").expect("logout"));
         assert!(!logout_from(&store, "work").expect("second logout"));
 
-        let report = status_from(&store, &config, None).expect("status");
+        let report = status_from(&store, &config, &[], None).expect("status");
         let signed_in: Vec<_> = report
             .profiles
             .iter()
@@ -1507,7 +1579,7 @@ pub(super) mod tests {
         };
         signed_in_as(&store, &account("work", "gdrive"), "ya29.test");
 
-        let report = status_from(&store, &config, None).expect("status");
+        let report = status_from(&store, &config, &[], None).expect("status");
         assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_IN);
 
         // The credential is there and cannot be removed: that is not
@@ -1516,7 +1588,7 @@ pub(super) mod tests {
         assert!(refused.to_string().contains("refused"), "{refused}");
         store.refuse_delete = false;
         assert!(logout_from(&store, "work").expect("logout"));
-        let report = status_from(&store, &config, None).expect("status");
+        let report = status_from(&store, &config, &[], None).expect("status");
         assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_OUT);
     }
 
@@ -1525,7 +1597,7 @@ pub(super) mod tests {
         let store = InMemorySecretStore::new();
         let config = config_with(&[("work", "gdrive")]);
         signed_in_as(&store, &account("work", "gdrive"), "ya29.secret-value");
-        let report = status_from(&store, &config, None).expect("status");
+        let report = status_from(&store, &config, &[], None).expect("status");
         let json = serde_json::to_string(&report).expect("serialize");
         assert!(!json.contains("ya29"), "{json}");
     }
