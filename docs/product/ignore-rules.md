@@ -15,6 +15,10 @@ here.
   an event is even recorded; to the changes that arrive from the
   cloud; and to the comparison of both folders.
 - An ignored folder is not entered. Nothing under it is read.
+- A rename to a name that the rules hide is a removal, also when only
+  the capitals change. The copy in the cloud goes to the trash of the
+  cloud when it is still what synced, and the file stays here under its
+  new name. A rename from such a name is a new file.
 
 ## Where the rules come from
 
