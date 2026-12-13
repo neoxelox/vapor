@@ -2293,7 +2293,16 @@ say which reading is right. The rules:
   answer a build cannot apply is logged and left answered-but-unapplied,
   never silently consumed. An answer whose apply fails (the cloud is
   away, a file is locked) is tried again after 5 seconds, 60 seconds,
-  and then each 10 minutes, with one warning for each reason.
+  and then each 10 minutes, with one warning for each reason. An
+  answer about a sync root is tried again after 5 seconds, then at the
+  pace at which a first contact makes the folder: each 15 seconds for
+  the local root, each minute for the cloud root. So a user who gives
+  the permission or connects the disk waits no longer than that. A
+  probe of the cloud root that gets through, after a probe that found
+  the cloud away, tries at once an answer that failed for want of a
+  route; a refusal keeps its wait. `vapor reconcile` (the app's Sync
+  now) and `vapor resume` try each waiting answer at once, and its
+  waits start again.
 - **An answer is for the question that was read.** The daemon can
   rewrite an open question under its number, when a version of a
   conflict changed for example. So each question has a `mark` in
@@ -2829,9 +2838,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   device or in the cloud, goes the same way: the status names the
   root and the cause in place of the question, the answer stays and is
   tried again, and no second question opens. For a root that went away
-  while the profile ran, the tries come after 5 seconds, 60 seconds,
-  and then each 10 minutes, and a profile that the user paused stays
-  `paused` in the status meanwhile. A profile that started without its
+  while the profile ran, the tries come after 5 seconds, then each 15
+  seconds for the local root and each minute for the cloud root, and a
+  profile that the user paused stays `paused` in the status meanwhile. A profile that started without its
   local folder tries at each root check. A local root that is a
   symlink is followed to the folder it names. Two
   adopters that find no marker at the same moment (two profiles of one daemon on one

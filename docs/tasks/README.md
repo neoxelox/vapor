@@ -102,8 +102,6 @@ decides the order; this is the order by what a user loses.
 - Left by the review of the profile change with no restart
   (2026-11-29): `core.md` C6-14 (`vapor run` on Windows).
 - Real providers in a guest: `macos.md` MT-6.
-- Left by the status of an answer that waits (2026-12-11): `core.md`
-  P-70 (the next try can come 10 minutes after the repair).
 
 ### Wave 9: macOS app UX
 

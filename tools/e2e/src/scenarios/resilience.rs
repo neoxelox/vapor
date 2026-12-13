@@ -160,6 +160,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: first_local_root_refused,
         },
         Scenario {
+            id: "S225",
+            name: "answer-tried-soon-after-repair",
+            proves: "an answer to make the local root again that the system refuses is tried again at the pace of the root check: once the permission is there, the folder is made and the profile syncs within the check, not minutes later",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: answer_tried_soon_after_repair,
+        },
+        Scenario {
+            id: "S226",
+            name: "failed-row-ends-when-the-path-syncs",
+            proves: "a file that the cloud folder refuses for good counts as failed in the status; when the user removes the cause and asks for a sync, the file syncs and the failure ends with it, with no restart",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: failed_row_ends_when_the_path_syncs,
+        },
+        Scenario {
             id: "S218",
             name: "adopted-local-root-refused",
             proves: "an adopted local folder that the system does not show, under a running daemon and at a start, holds the profile with no question: the status names the folder and the cause and never says that it is missing, no file is deleted on either side, and when the permission is back the profile syncs with no restart what changed on each side in the meantime",
@@ -1588,8 +1604,11 @@ fn first_local_root_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(!home.local.exists(), "the system refused the folder");
 
     set_mode(&locked, 0o755)?;
-    // Longer than the minute between the second try and the third.
-    cli.wait_run_state("running", Duration::from_secs(120))?;
+    // Longer than the time between two tries of the answer.
+    cli.wait_run_state(
+        "running",
+        Duration::from_secs(2 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
+    )?;
     for name in ["from-cloud.txt", "after.txt"] {
         ctx.wait_exists(&home.local.join(name), CONVERGE_TIMEOUT)?;
     }
@@ -1703,6 +1722,142 @@ fn adopted_local_root_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.allow_warning(HOLD_LINE);
     Ok(())
+}
+
+fn answer_tried_soon_after_repair(ctx: &mut Ctx) -> Result<(), Failure> {
+    let above = ctx.sandbox.root.join("above");
+    fs::create_dir_all(&above)?;
+    let mut home = ctx.primary.clone();
+    home.local = above.join("sync");
+    ctx.primary = home.clone();
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder goes, and the system refuses the new one that the
+    // answer orders.
+    let cli = ctx.cli();
+    fs::remove_dir_all(&home.local)?;
+    set_mode(&above, 0o555)?;
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    let says_why = || {
+        cli.status()
+            .and_then(|status| {
+                status
+                    .profiles
+                    .first()
+                    .map(|profile| profile.run.reason.clone())
+            })
+            .is_some_and(|reason| {
+                reason.contains(&home.local.display().to_string())
+                    && reason.contains("permission denied")
+            })
+    };
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the status to say why the folder is not made",
+        says_why,
+    )?;
+    // Past the third try. On the waits of the other answers that try
+    // comes 65 seconds after the first, and the fourth 10 minutes after
+    // it: longer than the scaled deadline below.
+    std::thread::sleep(Duration::from_secs(75));
+    ensure!(!home.local.exists(), "the system refused the folder");
+
+    // The user gives the permission, and does nothing else.
+    set_mode(&above, 0o755)?;
+    cli.wait_run_state(
+        "running",
+        Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 10),
+    )?;
+    ctx.wait_exists(&home.local.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("Could not apply an answered decision");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn failed_row_ends_when_the_path_syncs(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    // The write below reaches the daemon as an event, after the first
+    // scan.
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // A folder of the cloud folder that is a link out of it: the
+    // provider refuses each write through it, for good. No ignore rule
+    // covers the name.
+    let outside = ctx.sandbox.root.join("outside");
+    fs::create_dir_all(&outside)?;
+    std::os::unix::fs::symlink(&outside, home.cloud.join("linked"))?;
+    write_file(
+        &home.local.join("linked").join("a.txt"),
+        "refused for good\n",
+    )?;
+    let cli = ctx.cli();
+    let failed = || cli.status().map_or(0, |status| status.failed);
+    wait::wait_until(CONVERGE_TIMEOUT, "the upload to fail for good", || {
+        failed() > 0
+    })?;
+    ensure!(
+        fs::read_dir(&outside)?.next().is_none(),
+        "a file was written out of the cloud folder"
+    );
+
+    // A scan of everything while the link is there: the cause stays, and
+    // so does the failure. The request writes a `reconcile` entry too;
+    // the end of the scan is the entry that says so.
+    let last_scan = || {
+        crate::scenarios::sync::timeline_of(&cli, constants::timeline::KIND_RECONCILE)
+            .map(|entries| {
+                entries.into_iter().rfind(|entry| {
+                    entry["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("reconcile completed"))
+                })
+            })
+            .unwrap_or_default()
+    };
+    let scanned_before = last_scan();
+    cli.ok(&["reconcile"])?;
+    wait::wait_until(CONVERGE_TIMEOUT, "the scan to end", || {
+        last_scan() != scanned_before
+    })?;
+    ensure!(
+        failed() > 0,
+        "a scan ended the failure while its cause stays"
+    );
+    // The scan cannot list the folder through the link, and sets it
+    // aside.
+    ctx.allow_warning("Cannot list a cloud folder");
+
+    // The user removes the link and asks for a sync.
+    fs::remove_file(home.cloud.join("linked"))?;
+    cli.ok(&["reconcile"])?;
+    ctx.wait_exists(&home.cloud.join("linked").join("a.txt"), CONVERGE_TIMEOUT)?;
+    wait::wait_until(
+        Duration::from_secs(30),
+        "the failure to end with the file in sync",
+        || failed() == 0,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_error("Intent failed terminally");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn failed_row_ends_when_the_path_syncs(_ctx: &mut Ctx) -> Result<(), Failure> {
+    Err(Failure::new("a link in the cloud folder needs a Unix host"))
 }
 
 fn cloud_root_deleted_recreate(ctx: &mut Ctx) -> Result<(), Failure> {
