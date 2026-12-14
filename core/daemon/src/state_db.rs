@@ -87,8 +87,9 @@ pub enum StateDbError {
     TimeBeforeUnixEpoch,
     MissingIntentRecord(i64),
     NonUtf8Path(String),
-    /// A rollback journal is next to the database: a write stopped in the
-    /// middle, and only a connection that may write takes it back.
+    /// A rollback journal is next to the database: a write is in progress,
+    /// or it stopped in the middle and only a connection that may write
+    /// takes it back.
     UnfinishedWrite,
 }
 
@@ -124,7 +125,8 @@ impl fmt::Display for StateDbError {
             }
             Self::UnfinishedWrite => write!(
                 f,
-                "a write stopped in the middle; the daemon takes it back at its next start"
+                "a write is in progress or stopped in the middle; try again, and if this \
+                 stays, the daemon takes the write back at its next start"
             ),
         }
     }
@@ -285,6 +287,9 @@ pub struct DurableStateDb {
     /// alone ([`Self::in_one_write`]): the commit of the batch refuses,
     /// so nothing of it lands.
     batch_poisoned: bool,
+    /// Opened by [`Self::open_read_only`]: the end of the connection
+    /// follows the rule of its `Drop`.
+    reads_only: bool,
     /// How often the rows of the look of an answer were looked for
     /// under a whole folder ([`Self::remove_rows_of_a_look`]).
     #[cfg(test)]
@@ -457,8 +462,9 @@ impl DurableStateDb {
     }
 
     /// Opens the database of a profile to read it only, for a caller that
-    /// does not run the profile. `None` when there is no database yet: no
-    /// file, or a file with no schema yet, which the daemon makes at that
+    /// does not run the profile. `None` when there is no database: no
+    /// file, also when a removal of the profile deletes it during the
+    /// open, or a file with no schema yet, which the daemon makes at that
     /// moment. A database of another schema version is an error, and it
     /// stays as it is.
     ///
@@ -467,37 +473,53 @@ impl DurableStateDb {
     /// the connection is set to end with no checkpoint of the log into
     /// the database. It sets no journal mode, no schema, and no commit
     /// hook, so it takes no lock that a write waits for: it does not wait
-    /// for the daemon and does not hold it up. A rollback journal next to
-    /// the database is an error, because the first read would replay it
-    /// into the database.
+    /// for the daemon and does not hold it up.
+    ///
+    /// A rollback journal next to the database is an error, because the
+    /// first read would replay the journal of a write that stopped in the
+    /// middle. SQLite also makes one for the first write of a new
+    /// database, before the daemon sets the WAL mode, so the error can be
+    /// gone a moment later.
     ///
     /// The flags are read-write because the SQLite of macOS refuses a
-    /// read-only open of a WAL database whose `-wal` file is gone. The
-    /// read can make the `-wal` and `-shm` files and leave them when it
-    /// ends. The daemon takes them over at its next start.
+    /// read-only open of a WAL database whose `-wal` file is gone. When the
+    /// log is empty, the connection ends as any connection does, so a read
+    /// leaves no file that a plain connection would not leave, and that end
+    /// has nothing to write into the database. A log with content stays as it
+    /// is, and the read can leave a `-shm` next to it, after a daemon that
+    /// was killed; the daemon takes them over at its next start. The one
+    /// window: a writer that starts, writes, and dies between the look at the
+    /// log and the end of the read. The end then checkpoints the frames that
+    /// the writer committed, which is safe.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Option<Self>, StateDbError> {
-        let path = path.as_ref().to_path_buf();
-        let mut journal = path.clone().into_os_string();
+        let path = path.as_ref();
+        match Self::read_only(path) {
+            Err(_) if matches!(path.try_exists(), Ok(false)) => Ok(None),
+            answer => answer,
+        }
+    }
+
+    fn read_only(path: &Path) -> Result<Option<Self>, StateDbError> {
+        let mut journal = path.as_os_str().to_owned();
         journal.push("-journal");
         if PathBuf::from(journal).try_exists()? {
             return Err(StateDbError::UnfinishedWrite);
         }
         let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
-        let mut connection = match Connection::open_with_flags(&path, flags) {
-            Ok(connection) => connection,
-            Err(_) if matches!(path.try_exists(), Ok(false)) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+        let connection = Connection::open_with_flags(path, flags)?;
         connection.execute_batch("PRAGMA query_only = ON;")?;
         connection.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
             true,
         )?;
-        configure_every_connection(&mut connection)?;
-        if !has_schema_meta(&connection)? {
+        // Every way out from here ends the connection by the rule of `Drop`.
+        let mut database =
+            Self::from_parts(path.to_path_buf(), connection, Default::default(), true);
+        configure_every_connection(&mut database.connection)?;
+        if !has_schema_meta(&database.connection)? {
             return Ok(None);
         }
-        match read_schema_version(&connection)? {
+        match read_schema_version(&database.connection)? {
             None => return Ok(None),
             Some(found) if found != CURRENT_SCHEMA_VERSION => {
                 return Err(StateDbError::SchemaVersionMismatch {
@@ -507,7 +529,7 @@ impl DurableStateDb {
             }
             Some(_) => {}
         }
-        Ok(Some(Self::from_parts(path, connection, Default::default())))
+        Ok(Some(database))
     }
 
     fn over(path: PathBuf, mut connection: Connection) -> Result<Self, StateDbError> {
@@ -518,13 +540,14 @@ impl DurableStateDb {
 
     fn with_connection(path: PathBuf, mut connection: Connection) -> Result<Self, StateDbError> {
         let batch_guard = guard_the_batch(&mut connection)?;
-        Ok(Self::from_parts(path, connection, batch_guard))
+        Ok(Self::from_parts(path, connection, batch_guard, false))
     }
 
     fn from_parts(
         path: PathBuf,
         connection: Connection,
         batch_guard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reads_only: bool,
     ) -> Self {
         Self {
             path,
@@ -532,6 +555,7 @@ impl DurableStateDb {
             batch_open: false,
             batch_guard,
             batch_poisoned: false,
+            reads_only,
             #[cfg(test)]
             searches_for_rows_of_a_look: 0,
         }
@@ -5425,6 +5449,35 @@ fn is_corruption_error(error: &rusqlite::Error) -> bool {
     )
 }
 
+impl Drop for DurableStateDb {
+    fn drop(&mut self) {
+        // A connection that only reads ends with no checkpoint, so that it
+        // never moves a log with content into the database. A log with no
+        // content is SQLite's to remove, as at the end of any connection,
+        // and that end writes nothing into the database.
+        if self.reads_only && log_is_empty(&self.path) {
+            // SQLite refuses only an option that it does not know. A
+            // refusal would leave the files of the log, as for a log with
+            // content.
+            let _ = self.connection.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            );
+        }
+    }
+}
+
+/// The log of the database at `path` holds no frame: there is no `-wal`
+/// file, or it is empty. Only the size is asked for; the file is not read.
+fn log_is_empty(path: &Path) -> bool {
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    match std::fs::metadata(PathBuf::from(log)) {
+        Ok(metadata) => metadata.len() == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Registers the commit hook that refuses a commit while a batch is
 /// open: one that comes before the batch's own is the commit of a
 /// write that runs on its own, because an error (a full disk, an I/O
@@ -9454,6 +9507,10 @@ mod tests {
         }
         assert!(found(&path).is_none());
 
+        // A journal with no database: a removal of the profile deleted it.
+        fs::write(temp.path().join("removed.sqlite-journal"), b"journal").expect("journal");
+        assert!(found(&temp.path().join("removed.sqlite")).is_none());
+
         // A file that is there and is no database is an error.
         let damaged = temp.path().join("damaged.sqlite");
         std::fs::write(&damaged, [b'x'; 8192]).expect("damage");
@@ -9501,6 +9558,12 @@ mod tests {
             .execute_batch("CREATE TABLE extra (value TEXT);")
             .expect_err("refused");
         assert!(refused_as_read_only(&error), "{error}");
+        // A batch would take the write lock: SQLite refuses it too.
+        let error = reader.begin_batch().expect_err("refused");
+        assert!(
+            matches!(&error, StateDbError::Sql(sql) if refused_as_read_only(sql)),
+            "{error}"
+        );
         assert_eq!(stored_value(&made, "seen").as_deref(), Some("committed"));
     }
 
@@ -9583,6 +9646,74 @@ mod tests {
             .expect("opened")
             .expect("there");
         assert_eq!(stored_value(&reader, "key"), None);
+    }
+
+    #[test]
+    fn a_read_only_open_of_a_log_with_no_content_leaves_what_a_plain_close_leaves() {
+        fn current(path: &Path) {
+            let mut database = DurableStateDb::open(path).expect("made");
+            database
+                .set_state("key", "value", SystemTime::UNIX_EPOCH)
+                .expect("stored");
+        }
+        fn no_schema(path: &Path) {
+            let mut connection = Connection::open(path).expect("open");
+            configure_connection(&mut connection).expect("configure");
+        }
+        let temp = TempDir::new().expect("temp dir");
+        let made = |name: String, make: fn(&Path)| {
+            let folder = temp.path().join(name);
+            fs::create_dir(&folder).expect("folder");
+            let path = folder.join("vapor.sqlite");
+            make(&path);
+            // No log on disk, as a stopped daemon leaves it on some builds.
+            for log in ["vapor.sqlite-wal", "vapor.sqlite-shm"] {
+                let log = folder.join(log);
+                if log.exists() {
+                    fs::remove_file(&log).expect("remove");
+                }
+            }
+            path
+        };
+        let kinds = [
+            ("current", current as fn(&Path), Ok(true)),
+            (
+                "another-version",
+                a_database_of_schema_version_99 as fn(&Path),
+                Err(()),
+            ),
+            ("no-schema", no_schema as fn(&Path), Ok(false)),
+        ];
+        for (kind, make, answer) in kinds {
+            let read = made(format!("{kind}-read"), make);
+            let plain = made(format!("{kind}-plain"), make);
+            let bytes = fs::read(&read).expect("bytes");
+
+            let opened = DurableStateDb::open_read_only(&read);
+            assert_eq!(
+                opened.as_ref().map(Option::is_some).map_err(|_| ()),
+                answer,
+                "{kind}"
+            );
+            drop(opened);
+            let writer = Connection::open(&plain).expect("open");
+            writer
+                .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .expect("read");
+            drop(writer);
+
+            assert_eq!(
+                file_names(read.parent().expect("folder")),
+                file_names(plain.parent().expect("folder")),
+                "{kind}"
+            );
+            assert!(
+                fs::read(&read).expect("bytes") == bytes,
+                "{kind}: the database changed"
+            );
+        }
     }
 
     #[test]
