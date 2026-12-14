@@ -4510,6 +4510,7 @@ impl StagedExecutor {
                 want_subtree_listing: false,
                 stat_also: None,
                 local_hashes_if_absent: None,
+                local_hashes_if_a_file: None,
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
             }),
@@ -5570,6 +5571,7 @@ fn probe_reads_no_content(request: &ProbeRequest) -> bool {
     matches!(request.hash, ProbeHash::Never)
         && !request.want_subtree_listing
         && request.local_hashes_if_absent.is_none()
+        && request.local_hashes_if_a_file.is_none()
 }
 
 /// A permit for a hash. A small file, where small hashes have a lane
@@ -6435,7 +6437,9 @@ fn plan_intent(
             // index records the writer's id, not this device's download
             // id. A stat failure just leaves the op-id correlator
             // disabled for this path (the hash comparison still
-            // converges).
+            // converges). In `pull-only` the stat also says whether the
+            // cloud object is still the one of the row, and the worker
+            // reads the file here when only its content can say that.
             PlanOutcome::Probe {
                 request: Box::new(ProbeRequest {
                     remote_path: plan.remote_path.clone(),
@@ -6451,6 +6455,16 @@ fn plan_intent(
                     want_subtree_listing: false,
                     stat_also: None,
                     local_hashes_if_absent: None,
+                    local_hashes_if_a_file: (env.sync_mode == vapor_shared::SyncMode::PullOnly)
+                        .then(|| {
+                            read_for_a_mirror_compare(
+                                state_db,
+                                local_root,
+                                &intent.path,
+                                env.hash_algorithm,
+                            )
+                        })
+                        .flatten(),
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                 }),
@@ -6551,6 +6565,7 @@ fn plan_intent(
                             &intent.path,
                             env.hash_algorithm,
                         )),
+                        local_hashes_if_a_file: None,
                         cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                         folder_if_absent: None,
                     }),
@@ -6574,6 +6589,7 @@ fn plan_intent(
                     want_subtree_listing: false,
                     stat_also: None,
                     local_hashes_if_absent: None,
+                    local_hashes_if_a_file: None,
                     cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                     folder_if_absent: None,
                 }),
@@ -6736,6 +6752,7 @@ fn plan_delete(
             want_subtree_listing: true,
             stat_also: None,
             local_hashes_if_absent: None,
+            local_hashes_if_a_file: None,
             cloud_root_identity_of: None,
             folder_if_absent: None,
         }),
@@ -7479,6 +7496,7 @@ fn plan_upload(
         want_subtree_listing: false,
         stat_also: None,
         local_hashes_if_absent: None,
+        local_hashes_if_a_file: None,
         cloud_root_identity_of: None,
         folder_if_absent: None,
     });
@@ -8133,6 +8151,7 @@ fn wait_for_the_file_above(
                             want_subtree_listing: false,
                             stat_also: None,
                             local_hashes_if_absent: None,
+                            local_hashes_if_a_file: None,
                             cloud_root_identity_of: None,
                             folder_if_absent: None,
                         }),
@@ -8331,6 +8350,13 @@ fn continue_plan_download(
     {
         return settled;
     }
+    if let Some(remote) = remote_entry
+        && env.sync_mode == vapor_shared::SyncMode::PullOnly
+        && let Some(settled) =
+            mirror_holds_the_cloud_file(state_db, &plan.local_path, remote, &probe.local_hashes)
+    {
+        return settled;
+    }
     if remote_entry.is_some()
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
         && fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| metadata.is_dir())
@@ -8394,6 +8420,7 @@ fn continue_plan_download(
                         want_subtree_listing: false,
                         stat_also: None,
                         local_hashes_if_absent: None,
+                        local_hashes_if_a_file: None,
                         cloud_root_identity_of: None,
                         folder_if_absent: None,
                     }),
@@ -8429,6 +8456,7 @@ fn continue_plan_download(
                     want_subtree_listing: false,
                     stat_also: None,
                     local_hashes_if_absent: None,
+                    local_hashes_if_a_file: None,
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                 }),
@@ -8464,6 +8492,7 @@ fn continue_plan_download(
                 want_subtree_listing: false,
                 stat_also: Some(old_name),
                 local_hashes_if_absent: None,
+                local_hashes_if_a_file: None,
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
             }),
@@ -8638,6 +8667,128 @@ fn send_the_local_save_instead(
             message: format!("cannot queue the upload of the local file: {error}"),
         },
     }
+}
+
+/// The read that a `pull-only` compare needs before a download: the
+/// file here has the size of its row and another time, so only its
+/// content says whether it still holds the bytes last synced. `None`
+/// when the quick check answers, when no row can, and for a file
+/// larger than one hash step, which downloads as before.
+fn read_for_a_mirror_compare(
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    path: &Path,
+    algorithm: vapor_providers::HashAlgorithm,
+) -> Option<TouchedFileCheck> {
+    let row = state_db.synced_row(path).ok().flatten()?;
+    known_hash(&row.content_hash)?;
+    let metadata = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)?;
+    (metadata.len() == row.size_bytes
+        && metadata.len() <= constants::engine::HASH_STAGE_STEP_BYTES
+        && !row.matches_local(metadata.len(), metadata.modified().ok()))
+    .then(|| TouchedFileCheck {
+        local_root: Some(local_root.to_path_buf()),
+        rows: vec![row],
+        algorithm,
+    })
+}
+
+/// A `pull-only` download that a local event asked for, while the
+/// cloud object and the file here both hold what the index row last
+/// saw: the mirror has nothing to undo, and nothing comes down. The
+/// cloud object has the size and the hash of the row when its stat has
+/// a hash, and else passes the quick check of the row. The file here
+/// passes the quick check, or a worker read the
+/// hash of the row in the file that still has the size and the time
+/// the worker saw. The row takes the times that changed, so the next
+/// event passes the quick check. `None` sends the download.
+fn mirror_holds_the_cloud_file(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    remote: &vapor_providers::RemoteEntry,
+    local_hashes: &LocalHashes,
+) -> Option<PlanOutcome> {
+    let index = state_db.synced_row(local_path).ok().flatten()?;
+    let synced_hash = known_hash(&index.content_hash)?;
+    let cloud_untouched = index.matches_remote(remote.size_bytes, remote.modified_at);
+    // A hash in the stat decides: a writer that sets the time of the
+    // object can give other bytes the size and the time of the row.
+    let cloud_holds_it = match remote.content_hash.as_deref() {
+        Some(hash) => remote.size_bytes == index.size_bytes && hash == synced_hash,
+        None => cloud_untouched,
+    };
+    if remote.kind != vapor_providers::RemoteEntryKind::File || !cloud_holds_it {
+        return None;
+    }
+    let local = fs::symlink_metadata(local_path)
+        .ok()
+        .filter(fs::Metadata::is_file)?;
+    if !crate::name_collision::exactly_present(local_path) {
+        return None;
+    }
+    let (size_bytes, modified_at) = (local.len(), local.modified().ok());
+    let local_untouched = index.matches_local(size_bytes, modified_at);
+    if !local_untouched
+        && local_hashes.hash_of(local_path, size_bytes, modified_at) != Some(synced_hash)
+    {
+        if local_hashes.cut_short() {
+            return Some(PlanOutcome::Defer {
+                delay: Duration::from_secs(constants::engine::SUSPENDED_READ_WAIT_SECONDS),
+                reason: "the compare with the cloud file waits until a worker may read the file",
+            });
+        }
+        return None;
+    }
+    let recorded = (if cloud_untouched {
+        Ok(())
+    } else {
+        state_db.set_sync_index_remote_state(
+            local_path,
+            remote.modified_at,
+            remote.op_id.as_deref().unwrap_or(""),
+        )
+    })
+    .and_then(|()| match modified_at {
+        Some(modified_at) if !local_untouched => {
+            state_db.set_sync_index_local_time(local_path, modified_at)
+        }
+        _ => Ok(()),
+    })
+    // The path is in sync: a failure of an earlier try at it is over.
+    .and_then(|()| state_db.end_failures_at(&[local_path]));
+    let failures_ended = match recorded {
+        Ok(ended) => ended,
+        Err(error) => {
+            return Some(PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!(
+                    "cannot record the state of a file that holds the cloud file: {error}"
+                ),
+            });
+        }
+    };
+    // The same bytes can be another object, as one removed and sent
+    // again: the row takes the id of the object at its name.
+    if remote.id.is_some() && remote.id != index.remote_id {
+        record_remote_id(state_db, local_path, remote.id.as_deref());
+    }
+    crate::logging::debug(
+        "The file here holds what the cloud holds; nothing to download",
+        &[
+            ("path", local_path.display().to_string()),
+            ("read", (!local_untouched).to_string()),
+            (
+                "cloud_hash_compared",
+                remote.content_hash.is_some().to_string(),
+            ),
+            ("failures_ended", failures_ended.to_string()),
+        ],
+    );
+    Some(PlanOutcome::Noop(
+        "the file here holds what the cloud holds",
+    ))
 }
 
 /// The cloud object of a download holds the content last synced: it
@@ -21669,11 +21820,14 @@ mod tests {
         /// and the tag of each one.
         creates: Arc<std::sync::Mutex<Vec<[String; 3]>>>,
         uploads: Arc<std::sync::atomic::AtomicUsize>,
+        downloads: Arc<std::sync::atomic::AtomicUsize>,
         /// How many times the engine asked for the hash of an object.
         hash_requests: Arc<std::sync::atomic::AtomicUsize>,
         /// A stat that carries the hash of the object, as a listing of
         /// Google Drive does.
         hashes_in_stat: Arc<std::sync::atomic::AtomicBool>,
+        /// The id that a stat of a file gives, as Google Drive gives one.
+        id_in_stat: Arc<std::sync::Mutex<Option<String>>>,
         /// Bytes that another program writes into a file in place just
         /// before the next upload starts: into the cloud object, which
         /// keeps its tag, or into the local file, after the engine read
@@ -21861,6 +22015,10 @@ mod tests {
             self.uploads.load(std::sync::atomic::Ordering::SeqCst)
         }
 
+        fn downloads(&self) -> usize {
+            self.downloads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         fn creates(&self) -> Vec<[String; 3]> {
             self.creates.lock().expect("noted").clone()
         }
@@ -21918,6 +22076,13 @@ mod tests {
                     .filter(|entry| entry.kind == vapor_providers::RemoteEntryKind::File)
             {
                 entry.content_hash = Some(self.inner.content_hash(path)?);
+            }
+            if let Some(id) = self.noted.id_in_stat.lock().expect("id").clone()
+                && let Some(entry) = entry
+                    .as_mut()
+                    .filter(|entry| entry.kind == vapor_providers::RemoteEntryKind::File)
+            {
+                entry.id = Some(id);
             }
             Ok(entry)
         }
@@ -22006,6 +22171,9 @@ mod tests {
             request: vapor_providers::DownloadRequest,
         ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
         {
+            self.noted
+                .downloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.begin_download(request)
         }
         fn delete(
@@ -24321,6 +24489,304 @@ mod tests {
         );
 
         assert_eq!(std::fs::read(&local).expect("local"), b"B CLOUD CHANGE");
+    }
+
+    /// A `pull-only` fixture whose provider counts what it is asked,
+    /// with `doc.txt` synced: the cloud object and the file here both
+    /// hold `body`, as the index row says. Returns the fixture, the
+    /// counts, the file here, and the cloud object.
+    fn a_mirror_with_a_synced_file(body: &[u8]) -> (Fixture, Noted, PathBuf, PathBuf) {
+        let noted = Noted::default();
+        let handle = noted.clone();
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(NotingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                noted,
+            })
+        });
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        let local = fixture.local_root.join("doc.txt");
+        let object = fixture.cloud_root.join("doc.txt");
+        std::fs::write(&object, body).expect("object");
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+        assert_eq!(handle.downloads(), 1, "the first sync");
+        (fixture, handle, local, object)
+    }
+
+    fn a_minute_after_the_time_of(path: &Path) -> SystemTime {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .expect("time")
+            + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_mirror_downloads_nothing_for_a_file_that_holds_the_cloud_file() {
+        let (mut fixture, noted, local, _) = a_mirror_with_a_synced_file(b"the source of truth");
+        let row = fixture.state_db.sync_index(&local).expect("index");
+        let reads_before = crate::local_hash::content_reads_on_this_thread();
+
+        // A local event at a file that did not change.
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+        assert_eq!(noted.downloads(), 1, "nothing came down again");
+        assert_eq!(fixture.state_db.sync_index(&local).expect("index"), row);
+        assert_eq!(
+            crate::local_hash::content_reads_on_this_thread(),
+            reads_before,
+            "the quick check reads no file"
+        );
+        assert_eq!(
+            fixture.take_rows(),
+            ["down added doc.txt".to_string()],
+            "the event put no row in the timeline"
+        );
+    }
+
+    #[test]
+    fn a_mirror_reads_a_touched_file_on_a_worker_and_downloads_nothing() {
+        let (mut fixture, noted, local, _) = a_mirror_with_a_synced_file(b"the source of truth");
+        fixture.executor.enable_worker_threads(None);
+        let touched_at = a_minute_after_the_time_of(&local);
+        // The same bytes written again: the size of the row, a new time.
+        std::fs::write(&local, b"the source of truth").expect("the same bytes");
+        touch(&local, touched_at);
+        let reads_before = crate::local_hash::content_reads_on_this_thread();
+
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_on_worker_threads();
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(
+            noted.downloads(),
+            1,
+            "the file holds the bytes of the cloud"
+        );
+        assert_eq!(
+            crate::local_hash::content_reads_on_this_thread(),
+            reads_before,
+            "the tick thread read no file"
+        );
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("index")
+            .expect("a row");
+        assert!(
+            row.matches_local(19, Some(touched_at)),
+            "the row takes the new time, so the next event reads nothing"
+        );
+    }
+
+    #[test]
+    fn a_mirror_compare_that_finds_the_file_in_sync_ends_its_failure() {
+        let (mut fixture, noted, local, _) = a_mirror_with_a_synced_file(b"the source of truth");
+        // An earlier download at the path failed for good.
+        let failed = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+        fixture
+            .state_db
+            .finalize_leased_failure(
+                failed.id,
+                RetryFailureKind::Permanent,
+                "refused",
+                fixture.now,
+            )
+            .expect("finalize");
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 1);
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+        assert_eq!(noted.downloads(), 1);
+        assert_eq!(
+            fixture.state_db.failed_depth().expect("failed"),
+            0,
+            "the file that cannot sync is in sync"
+        );
+    }
+
+    #[test]
+    fn a_mirror_still_downloads_what_changed_here_or_in_the_cloud() {
+        let other_size = |_: &Path, local: &Path| {
+            std::fs::write(local, b"an edit of another size").expect("edit");
+        };
+        let same_size = |_: &Path, local: &Path| {
+            let touched_at = a_minute_after_the_time_of(local);
+            std::fs::write(local, b"THE SOURCE OF TRUTH").expect("edit");
+            touch(local, touched_at);
+        };
+        let truncated = |_: &Path, local: &Path| {
+            // Emptied and written to the same size: a new time, other
+            // bytes.
+            let touched_at = a_minute_after_the_time_of(local);
+            std::fs::write(local, b"").expect("truncate");
+            std::fs::write(local, [0_u8; 19]).expect("rewrite");
+            touch(local, touched_at);
+        };
+        let cloud_change = |object: &Path, _: &Path| {
+            let changed_at = a_minute_after_the_time_of(object);
+            std::fs::write(object, b"their change, same!").expect("their change");
+            touch(object, changed_at);
+        };
+        let cloud_change_touched_here = |object: &Path, local: &Path| {
+            cloud_change(object, local);
+            touch(local, a_minute_after_the_time_of(local));
+        };
+        type Change<'a> = &'a dyn Fn(&Path, &Path);
+        let cases: [(&str, Change<'_>, &[u8]); 5] = [
+            (
+                "an edit of another size",
+                &other_size,
+                b"the source of truth",
+            ),
+            (
+                "an edit of the same size",
+                &same_size,
+                b"the source of truth",
+            ),
+            (
+                "a truncation to the same size",
+                &truncated,
+                b"the source of truth",
+            ),
+            ("a cloud change", &cloud_change, b"their change, same!"),
+            (
+                "a cloud change, the file here touched",
+                &cloud_change_touched_here,
+                b"their change, same!",
+            ),
+        ];
+        for (case, change, expected) in cases {
+            let (mut fixture, noted, local, object) =
+                a_mirror_with_a_synced_file(b"the source of truth");
+            change(&object, &local);
+            fixture.executor.enable_worker_threads(None);
+            let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+                StartDecision::Started,
+                "{case}"
+            );
+            let report = fixture.run_on_worker_threads();
+            assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+            assert_eq!(noted.downloads(), 2, "{case}");
+            assert_eq!(std::fs::read(&local).expect("local"), expected, "{case}");
+        }
+
+        // A file with no row: nothing says what it holds.
+        let (mut fixture, noted, local, _) = a_mirror_with_a_synced_file(b"the source of truth");
+        fixture
+            .state_db
+            .remove_sync_index(&local)
+            .expect("forget the row");
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+        assert_eq!(noted.downloads(), 2, "a file with no row");
+    }
+
+    /// A stat with the hash of the object, as Google Drive gives it: the
+    /// size and the hash decide for the cloud object, and its time does
+    /// not.
+    #[test]
+    fn a_mirror_takes_the_word_of_the_hash_in_the_stat() {
+        // The same bytes sent again: a new time and a new id. Nothing
+        // comes down, and the row takes the time and the id.
+        let (mut fixture, noted, local, object) =
+            a_mirror_with_a_synced_file(b"the source of truth");
+        noted
+            .hashes_in_stat
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *noted.id_in_stat.lock().expect("id") = Some("id-of-the-object-sent-again".to_string());
+        let sent_again_at = a_minute_after_the_time_of(&object);
+        touch(&object, sent_again_at);
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+        assert_eq!(
+            noted.downloads(),
+            1,
+            "the cloud object holds the bytes of the row"
+        );
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("index")
+            .expect("a row");
+        assert!(
+            row.matches_remote(19, sent_again_at),
+            "the row takes the time of the stat"
+        );
+        assert_eq!(
+            row.remote_id.as_deref(),
+            Some("id-of-the-object-sent-again"),
+            "the row takes the id of the object at its name"
+        );
+
+        // Other bytes with the size and the time of the row, from a
+        // writer that sets the time: they come down.
+        let (mut fixture, noted, local, object) =
+            a_mirror_with_a_synced_file(b"the source of truth");
+        noted
+            .hashes_in_stat
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let synced_at = std::fs::metadata(&object)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        std::fs::write(&object, b"THE SOURCE OF TRUTH").expect("their edit");
+        touch(&object, synced_at);
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+        assert_eq!(
+            noted.downloads(),
+            2,
+            "the hash of the stat is not the row's"
+        );
+        assert_eq!(
+            std::fs::read(&local).expect("local"),
+            b"THE SOURCE OF TRUTH"
+        );
+    }
+
+    #[test]
+    fn a_mirror_compare_waits_while_no_worker_may_read_the_file() {
+        let (mut fixture, _, local, _) = a_mirror_with_a_synced_file(b"the source of truth");
+        touch(&local, a_minute_after_the_time_of(&local));
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("index")
+            .expect("a row");
+        let remote = fixture
+            .app
+            .provider()
+            .stat(&RemotePath::root().join("doc.txt").expect("path"))
+            .expect("stat")
+            .expect("the cloud file");
+        let check = TouchedFileCheck {
+            local_root: Some(fixture.local_root.clone()),
+            rows: vec![row],
+            algorithm: fixture.app.provider().content_hash_algorithm(),
+        };
+
+        // The throttle stopped hashing before the worker read the file.
+        let held = check.run(&|| false);
+        assert!(matches!(
+            mirror_holds_the_cloud_file(&mut fixture.state_db, &local, &remote, &held),
+            Some(PlanOutcome::Defer { .. })
+        ));
+
+        let read = check.run(&|| true);
+        assert!(matches!(
+            mirror_holds_the_cloud_file(&mut fixture.state_db, &local, &remote, &read),
+            Some(PlanOutcome::Noop(_))
+        ));
     }
 
     #[test]

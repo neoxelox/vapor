@@ -19789,8 +19789,8 @@ mod tests {
         let reverts = |fixture: &BidirectionalFixture| fixture.runtime.mirror_counters().0;
         assert_eq!(reverts(&fixture), 0, "the trees were the same");
 
-        // A touch: the same bytes with a new time. The mirror puts the
-        // file back, and nothing that it replaced differs.
+        // A touch: the same bytes with a new time. The file still holds
+        // what the row saw, so nothing comes down and no revert counts.
         let touched = fixture.watch_root.join("touched.txt");
         let touched_at = SystemTime::now() + Duration::from_secs(60);
         std::fs::File::options()
@@ -19804,11 +19804,12 @@ mod tests {
         let modified = std::fs::metadata(&touched)
             .and_then(|metadata| metadata.modified())
             .expect("time");
-        // A margin, so a filesystem that keeps a coarser time than the
-        // touch does not pass for a file that was put back.
+        // A file put back has the time of the cloud copy, a minute
+        // before the touch. The margin lets a filesystem keep a coarser
+        // time than the touch.
         assert!(
-            modified + Duration::from_secs(30) < touched_at,
-            "the mirror put the touched file back"
+            modified + Duration::from_secs(30) >= touched_at,
+            "the mirror left the touched file in place"
         );
         assert_eq!(std::fs::read(&touched).expect("touched"), b"canonical");
         assert_eq!(reverts(&fixture), 0, "a touch replaces no other bytes");

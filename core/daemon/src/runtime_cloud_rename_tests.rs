@@ -1002,6 +1002,21 @@ impl Device {
         running.watched = current;
     }
 
+    /// Reports `kind` at `path` as a watcher does, whatever changed
+    /// there.
+    fn report_local_event(&mut self, path: &Path, kind: FsEventKind) {
+        let now_ms = self.now_ms;
+        let recorder = self.running().runtime.recorder.clone().expect("recorder");
+        FsEventRecording::record_event(
+            recorder.as_ref(),
+            FsEventRecord {
+                path: path.to_path_buf(),
+                kind,
+                observed_at: timestamp_ms(now_ms),
+            },
+        );
+    }
+
     fn tick(&mut self, advance_ms: u64) -> RuntimeTickReport {
         self.deliver_local_tree_changes();
         self.now_ms += advance_ms;
@@ -2877,6 +2892,24 @@ fn a_scan_that_looks_again_at_a_folder_counts_its_ignored_entries_once() {
     device.scan();
     assert_eq!(counted, Some(1));
     assert_eq!(counted, device.runtime().ignored_paths());
+}
+
+#[test]
+fn a_pull_only_device_downloads_nothing_for_an_event_at_a_folder_that_did_not_change() {
+    // A watcher reports a folder as renamed into place when nothing in
+    // it changed: each synced file under it holds the bytes of the
+    // cloud.
+    let mut device = device_with_photos(SyncMode::PullOnly);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    let folder = device.local("Photos");
+    device.report_local_event(&folder, FsEventKind::Renamed);
+    device.converge();
+
+    assert_eq!(device.cloud.traffic(), before, "nothing came down again");
+    assert!(device.trash_is_empty());
 }
 
 #[test]

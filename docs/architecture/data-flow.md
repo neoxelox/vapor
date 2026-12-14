@@ -692,6 +692,17 @@ touch-points are:
   remote-rename intents. The remote→local apply and reconcile actively make
   local match cloud, including reverting local edits to the cloud canonical
   and removing local-only files. Cloud is the source of truth; no keep-both.
+  A change that this device reports at a file asks for a download, and the
+  download compares first. When the cloud object and the file here both
+  hold what the index row last saw, nothing comes down, and the row takes
+  the times that changed. When the stat of the cloud object has a hash,
+  the size and that hash decide, so a cloud edit that keeps the size and
+  the time comes down; with no hash in the stat, the quick check of the
+  row decides. The file here passes the quick check, or has the
+  size of the row and a new time, and a worker reads its hash, up to one
+  hash step (8 MiB); a larger file downloads. While the throttle holds
+  reads, the download waits for one. An edit here that keeps the size and
+  the time of the file is not undone, by an event or by a scan.
 - **`push-only`** (local → cloud, strict mirror): the remote→local pipeline
   is gated off: nothing is written, deleted, or reverted locally. The
   local→remote apply and reconcile make cloud match local, including

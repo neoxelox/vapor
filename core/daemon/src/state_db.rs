@@ -2354,6 +2354,24 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// Records the time of the file here at `path`, for a row whose
+    /// content did not change: a worker read the bytes of the row in
+    /// the file with this time. The rest of the row stays as it is.
+    pub fn set_sync_index_local_time(
+        &mut self,
+        path: &Path,
+        local_modified_at: SystemTime,
+    ) -> Result<(), StateDbError> {
+        self.connection.execute(
+            "UPDATE sync_index SET local_modified_at_ms = ? WHERE path_text = ?",
+            params![
+                system_time_to_millis(local_modified_at)?,
+                path_to_text(path)?
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Records what a look at the cloud read of the object at `path`,
     /// as the row that a removal ordered by an answer of the user rests
     /// on: its size, its time, its tag, its id, and its hash only when
@@ -4035,7 +4053,8 @@ impl DurableStateDb {
         Ok(ended)
     }
 
-    /// Ends the failures of `paths`: a file synced at each of them.
+    /// Ends the failures of `paths`: a file synced at each of them, or
+    /// a download found the file here and the cloud file in sync.
     /// Returns how many ended.
     pub fn end_failures_at(&mut self, paths: &[&Path]) -> Result<usize, StateDbError> {
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
