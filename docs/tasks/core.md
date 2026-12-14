@@ -239,12 +239,21 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       within 15 seconds of the removal of another one there gets its
       creation time. macOS and Linux read the device and the inode.
 - [ ] P-84 The volume serial of a local root on Windows
-      (`GetVolumeInformationByHandleW`), as the identity of a top folder
+      (`GetVolumeInformationByHandleW`), into `fs_ops::volume_mark`,
+      which gives none there, as the identity of a top folder
       with no creation time: the root of a FAT or exFAT drive. Such a
       folder that takes no marker (a read-only drive, or a full one at
       the first contact) has nothing else that tells it from another
       drive at its letter. Found by the review of the pull request,
       2026-12-13.
+- [ ] P-87 The mark and the creation time of a card on a Linux host.
+      Check that `fs_ops::volume_mark` finds the mark of a FAT and of
+      an exFAT volume in `/dev/disk/by-uuid`, and which creation time
+      Linux gives the top folder of an exFAT volume. If that is the
+      time of the mount, the folder reads as another one at each mount,
+      and such a folder is known by its mark first. No card is
+      connected on the CI runner: its test reads only `/`. Found by the
+      plan of the volume mark, 2026-12-14.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and

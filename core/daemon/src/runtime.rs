@@ -20387,8 +20387,9 @@ mod tests {
     }
 
     /// A first contact on a full disk, with a folder whose volume keeps
-    /// no creation time for it: only a marker would tell the folder from
-    /// another one, so nothing syncs until the marker fits.
+    /// no creation time for it and has no mark: only a marker would tell
+    /// the folder from another one, so nothing syncs until the marker
+    /// fits.
     #[test]
     fn a_first_contact_on_a_full_disk_with_no_folder_time_holds_the_profile_until_it_has_room() {
         use crate::root_identity::{
@@ -20447,6 +20448,41 @@ mod tests {
                 .expect("read")
                 .is_some(),
             "the place of the root is recorded"
+        );
+    }
+
+    /// A first contact on a full card, whose volume keeps no creation
+    /// time for its top folder: the mark of the volume tells the card
+    /// from another one, so sync starts at once, with no wait for room.
+    #[test]
+    fn a_first_contact_on_a_full_card_with_a_volume_mark_syncs_at_once() {
+        use crate::root_identity::{
+            ADOPT_FAILS, DiskHooks, NO_FOLDER_TIME, RootSide, VOLUME_MARK, recorded_identity,
+            recorded_local_folder,
+        };
+        let _hooks = DiskHooks;
+        NO_FOLDER_TIME.set(true);
+        ADOPT_FAILS.set(Some(std::io::ErrorKind::StorageFull));
+        VOLUME_MARK.with(|mark| *mark.borrow_mut() = Some("card-uuid".to_string()));
+        let mut fixture = BidirectionalFixture::new();
+        fixture.write_local("kept.txt", b"kept");
+        let synced = fixture.tick_until(6_000, |fixture| {
+            fixture.cloud_root.join("kept.txt").is_file()
+        });
+        assert!(synced, "the file syncs with no marker");
+        assert!(!fixture.runtime.local_root_full());
+        assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+        assert_eq!(
+            recorded_identity(fixture.runtime.state_db(), RootSide::Local)
+                .expect("read")
+                .as_deref(),
+            Some("")
+        );
+        assert!(
+            recorded_local_folder(fixture.runtime.state_db())
+                .expect("read")
+                .is_some(),
+            "the card is known by its volume"
         );
     }
 
