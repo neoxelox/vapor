@@ -2863,8 +2863,18 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   guards of the tick and of a worker hold the work, as for a root with
   a marker. An answer whose marker does not fit records the folder the
   same way. FAT and exFAT keep no creation time for their top folder,
-  so such a folder has nothing but a marker. When its disk is full at
-  the first contact, the profile waits for room and syncs nothing: the
+  the top folder of a card. That folder is known by the mark of its
+  volume instead (`fs_ops::volume_mark`): the UUID that the volume got
+  when it was formatted, which stays with the card at any path and
+  differs from card to card. macOS reads it with `getattrlist`; Linux
+  takes the name of the link in `/dev/disk/by-uuid` that leads to the
+  device of the volume. The record holds a digest of the mark and never
+  the mark: the evidence of a question shows the record, and a mark can
+  name a card of the user. A full card does not wait for room at the
+  first contact, because its mark tells it from another card. A top
+  folder with no creation time on a volume with no mark (Windows reads
+  none yet) has nothing but a marker. When its disk is full at the
+  first contact, the profile waits for room and syncs nothing: the
   status says that the disk is full, and `vapor status --json` sets
   `localRootFull` on the profile. When its volume is read-only, it can
   never take a marker: the profile adopts it with nothing to compare,
@@ -2989,10 +2999,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
 
   Two kinds of folder with no marker cannot be told from another one,
   and the question stays as it is. One is a cloud folder on a disk: the
-  provider gives no identity for it. The other is a local root on a
-  volume that keeps no creation time for it, as FAT and exFAT keep none
-  for their top folder; there, an answer that a stop cut short after the
-  marker asks a second time. Google Drive gives each folder its id.
+  provider gives no identity for it. The other is a local root with no
+  creation time on a volume with no mark; there, an answer that a stop
+  cut short after the marker asks a second time. Google Drive gives each folder its id.
 
   A tool that gives a folder an older modification time can move its
   creation time too (on a Mac, the end of `cp -Rp`). Such a folder reads
@@ -3179,7 +3188,8 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   marks the root suspect, and the next check opens the decision. A
   root with no marker is compared, on the tick and on a worker, by the
   number and the creation time of its folder, which its metadata
-  gives. The cloud side has the same check before each
+  gives, or by the mark of its volume for the top folder of a card.
+  The cloud side has the same check before each
   local removal that a cloud state asks for: the worker that finds the
   cloud object gone then reads the identity of the cloud root
   (`Provider::root_identity`), after that answer and never before it.

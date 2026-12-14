@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vapor_shared::constants;
 
+use crate::cli::Cli;
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
@@ -88,17 +89,35 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: local_root_on_a_full_disk,
         },
+        Scenario {
+            id: "S233",
+            name: "local-root-on-a-read-only-card",
+            proves: "a local folder that is the top folder of a read-only exFAT card, which takes no root marker and keeps no creation time, syncs and is known by its volume: another card at its path asks root-replaced and no file leaves the cloud, and the card that comes back syncs on with no question",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: local_root_on_a_read_only_card,
+        },
+        Scenario {
+            id: "S234",
+            name: "local-root-on-a-full-card",
+            proves: "a local folder that is the top folder of a full FAT32 card, which takes no root marker and keeps no creation time, syncs at once and is known by its volume, with no wait for room: another card at its path asks root-replaced and no file leaves the cloud, the card that comes back syncs on with no question, and the marker lands once the card has room",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: local_root_on_a_full_card,
+        },
     ]
 }
 
 const MIB: usize = 1024 * 1024;
 
-/// Fills the volume of `image` with a file next to the sync folders,
-/// outside the sync scope, and gives back all but `left` bytes of it.
-fn fill_volume_but(image: &DiskImage, left: u64) -> Result<(), Failure> {
+/// Fills the volume of `filler` with that file, which is outside the
+/// sync scope, and gives back all but `left` bytes of it. With `left` at
+/// zero, files next to it (`filler.1`, `filler.2`, ...) take the last
+/// room too.
+fn fill_volume_but(filler: &Path, left: u64) -> Result<(), Failure> {
     use std::io::Write;
 
-    let mut file = fs::File::create(image.mount_point.join("filler.bin"))?;
+    let mut file = fs::File::create(filler)?;
     let chunk = vec![0xA5u8; MIB];
     let mut filled = 0usize;
     while file.write_all(&chunk).is_ok() {
@@ -122,8 +141,215 @@ fn fill_volume_but(image: &DiskImage, left: u64) -> Result<(), Failure> {
                 }
             }
         }
+        // FAT32 on macOS refuses every write to a file after one that
+        // did not fit, with room left: more files next to it take that
+        // room, in smaller writes, until a new file takes nothing.
+        let mut part = 0;
+        for size in [64 * 1024, 4096, 512] {
+            loop {
+                part += 1;
+                let Ok(mut more) = fs::File::create(filler.with_extension(part.to_string())) else {
+                    break;
+                };
+                let mut took = 0;
+                while more.write_all(&chunk[..size]).is_ok() {
+                    took += size;
+                }
+                more.sync_all()?;
+                if took == 0 {
+                    break;
+                }
+            }
+        }
     }
     file.sync_all()?;
+    Ok(())
+}
+
+/// Waits until no question of the profile is open.
+fn wait_no_open_question(cli: &Cli, description: &str) -> Result<(), Failure> {
+    wait::wait_until(Duration::from_secs(60), description, || {
+        cli.json(&["decisions", "list", "--json"])
+            .is_ok_and(|report| {
+                report["decisions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .all(|decision| !decision["choice"].is_null())
+            })
+    })
+}
+
+/// Takes `card` out of its path, puts `other` in at that path, and
+/// checks that the profile asks about it and that the cloud keeps the
+/// files of `card`. Then puts `card` back and waits for the question
+/// to go.
+fn swap_cards(
+    ctx: &mut Ctx,
+    card: &mut DiskImage,
+    other: &mut DiskImage,
+    read_only: bool,
+    names: &[&str],
+    cloud: &Path,
+) -> Result<(), Failure> {
+    let connect = |image: &mut DiskImage| {
+        if read_only {
+            image.connect_read_only()
+        } else {
+            image.connect()
+        }
+    };
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("Local root is missing");
+    ctx.allow_warning("Sync root replaced");
+    ctx.allow_warning("Sync root changed while its question was open");
+    card.disconnect();
+    other.mount_point = card.mount_point.clone();
+    connect(other)?;
+    let cli = ctx.cli();
+    crate::scenarios::resilience::wait_open_decision(
+        &cli,
+        constants::decision::KIND_ROOT_REPLACED,
+        Duration::from_secs(60),
+    )?;
+    wait::hold_for(
+        Duration::from_secs(5),
+        "the cloud keeps the files of the first card",
+        || {
+            names.iter().all(|name| cloud.join(name).is_file())
+                && !cloud.join("only-in-other.txt").exists()
+        },
+    )?;
+    ensure!(
+        !other
+            .mount_point
+            .join(constants::provider::ROOT_MARKER_FILE_NAME)
+            .exists(),
+        "a root marker went into a card that the profile did not adopt"
+    );
+
+    other.disconnect();
+    connect(card)?;
+    wait_no_open_question(&cli, "the question to go when the first card is back")?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)
+}
+
+/// A card that is not the one of the profile, with a file of its own.
+fn other_card(ctx: &Ctx, fs: ImageFs) -> Result<DiskImage, Failure> {
+    let mut other = DiskImage::create(&ctx.sandbox.root, "other-card", 40, fs)?;
+    write_file(
+        &other.mount_point.join("only-in-other.txt"),
+        "another card\n",
+    )?;
+    other.disconnect();
+    Ok(other)
+}
+
+fn local_root_on_a_read_only_card(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The local folder is the top folder of a card whose lock switch is
+    // on: no root marker goes into it, and exFAT keeps no creation time
+    // for it.
+    let mut home = ctx.primary.clone();
+    let mut card = DiskImage::create(&ctx.sandbox.root, "card", 40, ImageFs::ExFat)?;
+    home.local = card.mount_point.clone();
+    let names = ["a.txt", "docs/b.txt"];
+    for name in names {
+        write_file(&home.local.join(name), format!("{name}\n"))?;
+    }
+    let mut other = other_card(ctx, ImageFs::ExFat)?;
+    card.disconnect();
+    card.connect_read_only()?;
+    ensure!(
+        fs::write(home.local.join("probe.txt"), "probe\n").is_err(),
+        "the read-only card takes a file"
+    );
+    ctx.register_home(home.clone());
+    ctx.allow_warning("Cannot write the root marker into the local root");
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    for name in names {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        crate::logs::contains(&home.daemon_log(), "known_by=volume mark"),
+        "the daemon does not know the card by the mark of its volume"
+    );
+
+    swap_cards(ctx, &mut card, &mut other, true, &names, &home.cloud)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(card));
+    ctx.keep_alive(Box::new(other));
+    Ok(())
+}
+
+fn local_root_on_a_full_card(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The local folder is the top folder of a FAT32 card with no room
+    // left at its first contact: no root marker fits, and FAT32 keeps
+    // no creation time for the folder.
+    let mut home = ctx.primary.clone();
+    let mut card = DiskImage::create(&ctx.sandbox.root, "card", 40, ImageFs::Fat32)?;
+    home.local = card.mount_point.clone();
+    let names = ["a.txt", "docs/b.txt", "c.txt"];
+    for name in names {
+        write_file(&home.local.join(name), format!("{name}\n"))?;
+    }
+    let mut other = other_card(ctx, ImageFs::Fat32)?;
+    // In the folder that Vapor keeps on a volume, which never syncs.
+    let filler = home
+        .local
+        .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+        .join("filler.bin");
+    fs::create_dir_all(filler.parent().expect("the filler has a folder"))?;
+    fill_volume_but(&filler, 0)?;
+    // A write that fails can leave an empty file.
+    let probe = home.local.join("probe.txt");
+    let fits = fs::write(&probe, "probe\n").is_ok();
+    let _ = fs::remove_file(&probe);
+    ensure!(!fits, "the full card still takes a small file");
+    ctx.register_home(home.clone());
+    ctx.allow_warning("Cannot write the root marker into the local root");
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    for name in names {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    ensure!(
+        cli.status().is_some_and(|status| status
+            .profiles
+            .iter()
+            .all(|profile| !profile.local_root_full)),
+        "the profile waits for room on a card that it knows by its volume"
+    );
+    ensure!(
+        crate::logs::contains(&home.daemon_log(), "known_by=volume mark"),
+        "the daemon does not know the card by the mark of its volume"
+    );
+    let marker = home.local.join(constants::provider::ROOT_MARKER_FILE_NAME);
+    ensure!(!marker.exists(), "a root marker fit on a full card");
+
+    swap_cards(ctx, &mut card, &mut other, false, &names, &home.cloud)?;
+
+    // Room comes back. The marker lands at a check, with no question.
+    fs::remove_file(&filler)?;
+    ctx.wait_exists(&marker, Duration::from_secs(60))?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("after.txt"), "after the marker\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(card));
+    ctx.keep_alive(Box::new(other));
     Ok(())
 }
 
@@ -139,7 +365,7 @@ fn local_root_on_a_full_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.register_home(home.clone());
     let filler = image.mount_point.join("filler.bin");
-    fill_volume_but(&image, 0)?;
+    fill_volume_but(&filler, 0)?;
     let probe = image.mount_point.join("probe.txt");
     if fs::write(&probe, "probe\n").is_ok() {
         let _ = fs::remove_file(&probe);
@@ -189,20 +415,7 @@ fn local_root_on_a_full_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // goes, and sync goes on with no marker.
     fs::remove_dir_all(&home.local)?;
     image.connect()?;
-    ctx.wait_until(
-        Duration::from_secs(60),
-        "the question to go when the folder is back",
-        || {
-            cli.json(&["decisions", "list", "--json"])
-                .is_ok_and(|report| {
-                    report["decisions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .all(|decision| !decision["choice"].is_null())
-                })
-        },
-    )?;
+    wait_no_open_question(&cli, "the question to go when the folder is back")?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
 
     // Room comes back. The marker lands at a check, with no question.
@@ -384,7 +597,7 @@ fn download_waits_for_room(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("This device has no room");
 
     let filler = image.mount_point.join("filler.bin");
-    fill_volume_but(&image, 12 * MIB as u64)?;
+    fill_volume_but(&filler, 12 * MIB as u64)?;
 
     let big_cloud = home.cloud.join("docs/big.bin");
     let small_cloud = home.cloud.join("docs/small.bin");
@@ -443,7 +656,7 @@ fn smaller_version_of_a_waiting_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.start_daemon()?;
     ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
     ctx.allow_warning("The cloud has no room");
-    fill_volume_but(&image, 12 * MIB as u64)?;
+    fill_volume_but(&image.mount_point.join("filler.bin"), 12 * MIB as u64)?;
 
     let local = home.local.join("docs/movie.bin");
     let cloud = home.cloud.join("docs/movie.bin");
@@ -534,7 +747,7 @@ fn download_takes_room_from_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // At most 6 MiB stay free (APFS can show less): a 12 MiB download
     // with its reserve fits only with the room of the trash.
-    fill_volume_but(&image, 6 * MIB as u64)?;
+    fill_volume_but(&image.mount_point.join("filler.bin"), 6 * MIB as u64)?;
     let new_cloud = home.cloud.join("docs/new.bin");
     let new = home.local.join("docs/new.bin");
     write_file(&new_cloud, vec![0x22u8; 12 * MIB])?;
@@ -739,7 +952,7 @@ fn upload_takes_room_from_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> 
 
     // At most 6 MiB stay free (APFS can show less): a 12 MiB upload
     // fits only with the room of the trash.
-    fill_volume_but(&image, 6 * MIB as u64)?;
+    fill_volume_but(&image.mount_point.join("filler.bin"), 6 * MIB as u64)?;
     let new = home.local.join("docs/new.bin");
     let new_cloud = home.cloud.join("docs/new.bin");
     write_file(&new, vec![0x22u8; 12 * MIB])?;

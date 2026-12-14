@@ -2,7 +2,8 @@
 //! mounts one to get a filesystem with different rules from the
 //! sandbox's own: case-sensitive APFS for collision tests, a tiny
 //! volume for disk-full tests, exFAT for no-xattr and coarse-mtime
-//! tests. The image is detached and deleted on drop.
+//! tests, FAT32 and exFAT for a top folder with no creation time, as on
+//! a card. The image is detached and deleted on drop.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,8 +16,11 @@ pub enum ImageFs {
     ApfsCaseSensitive,
     /// Default (case-insensitive) APFS.
     Apfs,
-    /// exFAT: no extended attributes, 2 s mtime granularity.
+    /// exFAT: no extended attributes, 2 s mtime granularity, no
+    /// creation time for the top folder.
     ExFat,
+    /// FAT32: as exFAT, with no file over 4 GiB.
+    Fat32,
 }
 
 impl ImageFs {
@@ -25,6 +29,7 @@ impl ImageFs {
             ImageFs::ApfsCaseSensitive => "Case-sensitive APFS",
             ImageFs::Apfs => "APFS",
             ImageFs::ExFat => "ExFAT",
+            ImageFs::Fat32 => "MS-DOS FAT32",
         }
     }
 }
@@ -119,10 +124,22 @@ impl DiskImage {
     /// Mounts the image at its mount point, as a disk that the user
     /// connects.
     pub fn connect(&mut self) -> Result<(), Failure> {
+        self.attach(false)
+    }
+
+    /// Mounts the image at its mount point as a disk that takes no
+    /// write: a card with its lock switch on.
+    pub fn connect_read_only(&mut self) -> Result<(), Failure> {
+        self.attach(true)
+    }
+
+    fn attach(&mut self, read_only: bool) -> Result<(), Failure> {
         std::fs::create_dir_all(&self.mount_point)?;
         // Not quiet: the output names the device of the image.
         let attach = Command::new("hdiutil")
-            .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
+            .args(["attach", "-nobrowse", "-noautoopen"])
+            .args(read_only.then_some("-readonly"))
+            .arg("-mountpoint")
             .arg(&self.mount_point)
             .arg(&self.image_path)
             .output()?;

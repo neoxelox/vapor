@@ -239,12 +239,25 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       within 15 seconds of the removal of another one there gets its
       creation time. macOS and Linux read the device and the inode.
 - [ ] P-84 The volume serial of a local root on Windows
-      (`GetVolumeInformationByHandleW`), as the identity of a top folder
+      (`GetVolumeInformationByHandleW`), into `fs_ops::volume_mark`,
+      which gives none there, as the identity of a top folder
       with no creation time: the root of a FAT or exFAT drive. Such a
       folder that takes no marker (a read-only drive, or a full one at
       the first contact) has nothing else that tells it from another
       drive at its letter. Found by the review of the pull request,
       2026-12-13.
+- [ ] P-87 The mark and the creation time of a card on a Linux host.
+      Check that `fs_ops::volume_mark` finds the mark of a FAT and of
+      an exFAT volume in `/dev/disk/by-uuid`, and which creation time
+      Linux gives the top folder of an exFAT volume. If that is the
+      time of the mount, the folder reads as another one at each mount,
+      and such a folder is known by its mark first. No card is
+      connected on the CI runner: its test reads only `/`, so the Linux
+      read of the mark is checked by unit tests only. Before a Linux
+      surface ships, check it on a Linux host with a real card, and
+      with a bind mount of a folder inside a volume, which has no mark.
+      Measure the time of one read there too. Found by the plan of the
+      volume mark and its review, 2026-12-14.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and
@@ -903,3 +916,10 @@ is not counted as open work (`README.md`).
       Vapor never removes such a copy on the word of a rule
       (`docs/product/ignore-rules.md`). Found by the fix that makes a
       file wait for the ignore rules of its folder, 2026-12-13.
+- [ ] P-91 Ignore the AppleDouble files that macOS writes on FAT and
+      exFAT. Such a volume keeps no extended attributes, so macOS puts
+      those of a file into a `._<name>` file next to it. Vapor syncs
+      these files today like any other file, and the cloud gets one
+      for each such file of a card. The idea: a default ignore rule for
+      them, which the owner decides. Found by the e2e scenarios of the
+      cards, 2026-12-14.

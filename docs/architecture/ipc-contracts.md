@@ -235,7 +235,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   `signInRequired` means the provider refused its sign-in.
   `localRootFull` means the disk of the local folder was full at the
   first contact, and only a root marker would tell the folder from
-  another one: nothing syncs until the disk has room, and
+  another one (a top folder with no creation time, on a volume with no
+  mark): nothing syncs until the disk has room, and
   `run.reason` says that the disk is full (`data-flow.md` §Root
   identity).
 - `reconcile.state` is `idle`, `waiting` (a scan is queued and `detail`
