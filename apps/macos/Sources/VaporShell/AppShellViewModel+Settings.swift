@@ -67,6 +67,113 @@ extension AppShellViewModel {
     }
   }
 
+  public func setTrashEnabled(_ enabled: Bool) {
+    guard trashSettings.isEnabled != enabled else {
+      return
+    }
+    saveField(.trashSettings, VaporConstants.TrashSettings.enabled, of: trashGroup, .bool(enabled))
+  }
+
+  /// A value under 1 is never written: the control steps from 1.
+  public func setRetentionDays(_ days: Int) {
+    let days = max(1, days)
+    guard trashSettings.retentionDays != days else {
+      return
+    }
+    saveField(
+      .trashSettings, VaporConstants.TrashSettings.retentionDays, of: trashGroup,
+      .number(Double(days)))
+  }
+
+  public func setUsesSystemTrash(_ enabled: Bool) {
+    guard trashSettings.usesSystemTrash != enabled else {
+      return
+    }
+    saveField(
+      .trashSettings, VaporConstants.TrashSettings.useSystem, of: trashGroup, .bool(enabled))
+  }
+
+  /// `field` is one of the three percent keys of `resourceLimits`. The
+  /// value goes into the range that the daemon takes.
+  public func setLimit(_ field: String, percent: Int) {
+    let range = VaporConstants.ResourceLimits.percentRange
+    let percent = min(max(percent, range.lowerBound), range.upperBound)
+    let current: Int
+    switch field {
+    case VaporConstants.ResourceLimits.cpuPercent:
+      current = limitSettings.cpuPercent
+    case VaporConstants.ResourceLimits.memoryPercent:
+      current = limitSettings.memoryPercent
+    default:
+      current = limitSettings.bandwidthPercent
+    }
+    guard current != percent else {
+      return
+    }
+    saveField(.limits, field, of: limitsGroup, .number(Double(percent)))
+  }
+
+  /// `nil` is automatic, which the file says with no value.
+  public func setConcurrentTransfers(_ count: Int?) {
+    guard limitSettings.concurrentTransfers != count else {
+      return
+    }
+    saveField(
+      .limits, VaporConstants.ResourceLimits.concurrentTransfers, of: limitsGroup,
+      count.map { .number(Double($0)) })
+  }
+
+  public func setUsesIdleBoost(_ enabled: Bool) {
+    guard limitSettings.usesIdleBoost != enabled else {
+      return
+    }
+    saveField(
+      .limits, VaporConstants.IdleBoost.enabled, of: VaporConstants.ConfigKeys.idleBoost,
+      .bool(enabled))
+  }
+
+  /// The trash and the limits as `vapor.json` holds them now: the
+  /// window shows what a command changed while the app ran.
+  public func readSettingGroups() {
+    let groups = configurationStore.loadResult().configuration.additionalKeys
+    for key in [trashGroup, limitsGroup, VaporConstants.ConfigKeys.idleBoost] {
+      configuration.additionalKeys[key] = groups[key]
+    }
+    showSettingGroups()
+  }
+
+  private var trashGroup: String { VaporConstants.ConfigKeys.trash }
+  private var limitsGroup: String { VaporConstants.ConfigKeys.resourceLimits }
+
+  /// Writes one field of a group, and only that one: the others keep
+  /// what the file holds, also what a command wrote since the app read
+  /// it. Without `mayUseTheRuntimeDirectory`, it writes nothing: a field
+  /// gives its number when it loses its focus, also while an uninstall
+  /// runs.
+  private func saveField(
+    _ action: ShellAction, _ field: String, of group: String, _ value: JSONValue?
+  ) {
+    guard mayUseTheRuntimeDirectory else {
+      showSettingGroups()
+      return
+    }
+    state.actionFailure = nil
+    do {
+      configuration.additionalKeys[group] = try configurationStore.saveField(
+        field, of: group, as: value)
+    } catch {
+      report(error, of: action)
+    }
+    showSettingGroups()
+  }
+
+  private func showSettingGroups() {
+    let keys = configuration.additionalKeys
+    trashSettings = TrashSettings(group: keys[trashGroup])
+    limitSettings = LimitSettings(
+      limits: keys[limitsGroup], idleBoost: keys[VaporConstants.ConfigKeys.idleBoost])
+  }
+
   /// Writes the changed keys, and only those. When the file cannot be
   /// written, the settings stay as they were and the reason shows at
   /// the control. Without `mayUseTheRuntimeDirectory`, it writes

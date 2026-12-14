@@ -20,6 +20,16 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   case ignoreFiles
   case ignoreRules
   case language
+  case limits
+  case trashSettings
+  case renameProfile
+  /// A profile switched on or off.
+  case switchProfile
+  case changeMode
+  /// The folder on this device or in the cloud of a profile.
+  case changeFolder
+  case signOut
+  case removeProfile
 
   /// The catalog key of the sentence that says what did not happen. Its
   /// one argument is the reason.
@@ -47,8 +57,20 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_restore_item_format"
     case .emptyTrash:
       return "action_failed_empty_trash_format"
-    case .ignoreFiles, .ignoreRules, .language:
+    case .ignoreFiles, .ignoreRules, .language, .limits, .trashSettings:
       return "action_failed_setting_format"
+    case .renameProfile:
+      return "action_failed_rename_profile_format"
+    case .switchProfile:
+      return "action_failed_switch_profile_format"
+    case .changeMode:
+      return "action_failed_change_mode_format"
+    case .changeFolder:
+      return "action_failed_change_folder_format"
+    case .signOut:
+      return "action_failed_sign_out_format"
+    case .removeProfile:
+      return "action_failed_remove_profile_format"
     }
   }
 }

@@ -35,7 +35,6 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var removal = UninstallReport(uninstalled: true, directory: "/v")
     var providers: [ProviderChoice] = []
     var pendingSignIns: [PendingSignIn] = []
-    var account: String?
     var check: @Sendable (ProfileCheckRequest) -> ProfileCheck = { _ in ProfileCheck() }
     var listing: @Sendable (String?) -> CloudFolderListing = {
       CloudFolderListing(path: $0 ?? "/", parent: nil, folders: [])
@@ -44,6 +43,10 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var addQuestion: OpenQuestion?
     var checks: [ProfileCheckRequest] = []
     var starts: [NewProfile] = []
+    var removals: [OpenRemoval] = []
+    var removalWaits: [String: RemovalWait] = [:]
+    var removedTrash: [RemovedTrashFolder] = []
+    var accounts: [String: String] = [:]
 
     /// One for each place that holds an item, as the CLI gives them.
     var marks: [TrashPlace: String] {
@@ -198,6 +201,25 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     set { lock.withLock { answers.removal = newValue } }
   }
 
+  /// The removals that are not over.
+  public var removals: [OpenRemoval] {
+    get { lock.withLock { answers.removals } }
+    set { lock.withLock { answers.removals = newValue } }
+  }
+
+  /// What the removal of a profile waits for: a removal of a profile
+  /// named here is not over.
+  public var removalWaits: [String: RemovalWait] {
+    get { lock.withLock { answers.removalWaits } }
+    set { lock.withLock { answers.removalWaits = newValue } }
+  }
+
+  /// The trash folders that a removal names.
+  public var removedTrash: [RemovedTrashFolder] {
+    get { lock.withLock { answers.removedTrash } }
+    set { lock.withLock { answers.removedTrash = newValue } }
+  }
+
   /// What `vapor providers` lists.
   public var providerChoices: [ProviderChoice] {
     get { lock.withLock { answers.providers } }
@@ -210,10 +232,11 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     set { lock.withLock { answers.pendingSignIns = newValue } }
   }
 
-  /// The address that `vapor auth account` gives.
-  public var accountAnswer: String? {
-    get { lock.withLock { answers.account } }
-    set { lock.withLock { answers.account = newValue } }
+  /// The address of the account of each profile that is signed in. A
+  /// profile with none is refused as the CLI refuses it.
+  public var accounts: [String: String] {
+    get { lock.withLock { answers.accounts } }
+    set { lock.withLock { answers.accounts = newValue } }
   }
 
   /// What a check of the folders finds.
@@ -473,11 +496,18 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 
   public func account(profile: String?) throws -> String? {
     try record("account(\(profile ?? "first"))")
-    return accountAnswer
+    // With no profile the CLI answers for the first one, `default`.
+    guard let account = accounts[profile ?? "default"] else {
+      throw VaporCLIServiceError.refused(
+        arguments: [], code: VaporConstants.Profile.accountSignInRequired,
+        reason: "nobody is signed in")
+    }
+    return account
   }
 
-  public func signOut(profile: String) throws {
+  public func signOut(profile: String) throws -> Bool {
     try record("sign-out(\(profile))")
+    return lock.withLock { answers.accounts.removeValue(forKey: profile) != nil }
   }
 
   public func check(_ request: ProfileCheckRequest) throws -> ProfileCheck {
@@ -505,8 +535,116 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return AddedProfile(id: profile.id ?? "", question: addQuestion)
   }
 
-  public func setMode(profile: String, mode: String) throws {
-    try record("set-mode(\(profile) \(mode))")
+  public func profileRemovals() throws -> [OpenRemoval] {
+    try record("removals")
+    return removals
+  }
+
+  public func rename(profile: String, to name: String) throws -> ProfileChange {
+    try record("rename(\(profile) \(name))")
+    return change(profile) { $0.name = name }
+  }
+
+  public func setEnabled(_ enabled: Bool, profile: String) throws -> ProfileChange {
+    try record("\(enabled ? "enable" : "disable")(\(profile))")
+    return change(profile) { $0.isEnabled = enabled }
+  }
+
+  /// A one-way mode opens its confirmation, as the CLI does, and
+  /// `two-way` closes it.
+  public func setMode(_ mode: String, profile: String) throws -> ProfileChange {
+    try record("mode(\(profile) \(mode))")
+    var change = change(profile) { $0.syncMode = mode }
+    lock.withLock {
+      answers.questions.removeAll {
+        $0.profileId == profile && $0.kind == VaporConstants.Decision.oneWayMode
+      }
+      guard mode != VaporConstants.SyncModes.twoWay else {
+        return
+      }
+      let question = OpenQuestion(
+        profileId: profile, number: Int64(answers.questions.count + 1),
+        kind: VaporConstants.Decision.oneWayMode, scope: VaporConstants.Decision.profileScope,
+        text: "\(mode) replaces what differs.",
+        options: [OpenQuestion.Option(key: VaporConstants.Decision.enable, label: "Enable")],
+        mark: "\(profile)-\(mode)")
+      answers.questions.append(question)
+      change.question = question
+    }
+    return change
+  }
+
+  /// Another pair of folders asks for the confirmation of a one-way mode
+  /// again, as the CLI does.
+  public func setFolder(_ folder: SetupFolder, to path: String, profile: String) throws
+    -> ProfileChange
+  {
+    try record("folder(\(profile) \(folder.rawValue) \(path))")
+    var change = change(profile) {
+      switch folder {
+      case .local: $0.localRoot = path
+      case .cloud: $0.cloudRoot = path
+      }
+    }
+    let mode = change.profile.syncMode
+    guard VaporConstants.SyncModes.isOneWay(mode) else {
+      return change
+    }
+    change.question = lock.withLock {
+      let question = OpenQuestion(
+        profileId: profile, number: Int64(answers.questions.count + 1),
+        kind: VaporConstants.Decision.oneWayMode, scope: VaporConstants.Decision.profileScope,
+        text: "\(mode) replaces what differs.",
+        options: [OpenQuestion.Option(key: VaporConstants.Decision.enable, label: "Enable")],
+        mark: "\(profile)-\(mode)-\(path)")
+      answers.questions.append(question)
+      return question
+    }
+    return change
+  }
+
+  /// A profile that the list of the test does not hold is one that
+  /// `init` or `profiles add` wrote.
+  private func change(
+    _ profile: String, _ edit: (inout SyncProfile) -> Void
+  ) -> ProfileChange {
+    lock.withLock {
+      guard let index = answers.profiles.firstIndex(where: { $0.id == profile }) else {
+        var written = SyncProfile(
+          id: profile, name: profile, providerKind: VaporConstants.Provider.defaultKind)
+        edit(&written)
+        return ProfileChange(profile: written, changed: true)
+      }
+      let before = answers.profiles[index]
+      edit(&answers.profiles[index])
+      return ProfileChange(
+        profile: answers.profiles[index], changed: answers.profiles[index] != before)
+    }
+  }
+
+  /// The profile leaves the list. One whose removal waits for something
+  /// is one of the removals that are not over.
+  public func removeProfile(_ profile: String) throws -> RemovedProfile {
+    try record("remove(\(profile))")
+    return try lock.withLock {
+      let waits = answers.removalWaits[profile]
+      answers.removals.removeAll { $0.id == profile }
+      if let waits {
+        answers.removals.append(OpenRemoval(id: profile, waitsFor: waits))
+      }
+      guard let index = answers.profiles.firstIndex(where: { $0.id == profile }) else {
+        guard waits != nil else {
+          throw VaporCLIServiceError.refused(
+            arguments: [], code: VaporConstants.Profile.refusedUnknown,
+            reason: "no profile has the id \(profile)")
+        }
+        return RemovedProfile(id: profile, name: profile, waitsFor: waits)
+      }
+      let gone = answers.profiles.remove(at: index)
+      return RemovedProfile(
+        id: profile, name: profile, localRoot: gone.localRoot, cloudRoot: gone.cloudRoot,
+        waitsFor: waits, trash: answers.removedTrash)
+    }
   }
 
   /// Returns when one more sign-in waits for its browser.
@@ -553,12 +691,12 @@ extension ProfileStatusSnapshot {
     runState: String = "running", runReason: String? = nil, reconcileState: String = "",
     reconcileDetail: String = "", queued: UInt64 = 0, failed: UInt64 = 0, blocked: UInt64 = 0,
     firstBlockedFile: BlockedFile? = nil, decisions: UInt64 = 0, decisionsRevision: UInt64 = 0,
-    signInRequired: Bool = false
+    signInRequired: Bool = false, mirror: MirrorCounts = .none
   ) -> ProfileStatusSnapshot {
     ProfileStatusSnapshot(
       id: id, name: name, provider: provider, runState: runState, runReason: runReason,
       reconcileState: reconcileState, reconcileDetail: reconcileDetail, queued: queued,
       failed: failed, blocked: blocked, firstBlockedFile: firstBlockedFile, decisions: decisions,
-      decisionsRevision: decisionsRevision, signInRequired: signInRequired)
+      decisionsRevision: decisionsRevision, signInRequired: signInRequired, mirror: mirror)
   }
 }

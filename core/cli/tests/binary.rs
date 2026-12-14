@@ -292,8 +292,9 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     );
     assert!(!local.exists(), "adding a profile creates no folder");
 
-    // One edit of one profile: the result on stdout, a refusal on
-    // stderr with exit code 1.
+    // One edit of one profile: the result on stdout. A refusal has exit
+    // code 1, as `{code, message}` on stdout with `--json`, and on
+    // stderr without.
     let disabled = vapor(home.path(), &["profiles", "disable", "default", "--json"]);
     assert!(disabled.status.success(), "{}", stderr(&disabled));
     assert_eq!(json(&disabled)["profile"]["enabled"], false);
@@ -319,7 +320,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     assert!(stderr(&nothing).contains("nothing to change"));
 
     // The limits of one profile: the values on stdout, and a value
-    // outside its range on stderr with exit code 1 and nothing written.
+    // outside its range refused with exit code 1 and nothing written.
     let limited = vapor(
         home.path(),
         &[
@@ -355,11 +356,14 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         ],
     );
     assert_eq!(too_much.status.code(), Some(1));
-    assert!(stdout(&too_much).is_empty(), "{}", stdout(&too_much));
+    assert!(stderr(&too_much).is_empty(), "{}", stderr(&too_much));
+    let refused = json(&too_much);
+    assert_eq!(refused["code"], "invalid-request", "{refused}");
     assert!(
-        stderr(&too_much).contains("from 1 to 100"),
-        "{}",
-        stderr(&too_much)
+        refused["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("from 1 to 100")),
+        "{refused}"
     );
     // A negative number is refused the same way: the command names the
     // range, where the option parser would name an unknown option.
@@ -409,7 +413,25 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         "{}",
         stdout(&listed)
     );
-    let unknown = vapor(home.path(), &["profiles", "enable", "nope", "--json"]);
+    for change in [
+        &["profiles", "enable", "nope", "--json"][..],
+        &["profiles", "disable", "nope", "--json"],
+        &["profiles", "rename", "nope", "Name", "--json"],
+        &["profiles", "set", "nope", "--mode", "two-way", "--json"],
+    ] {
+        let unknown = vapor(home.path(), change);
+        assert_eq!(unknown.status.code(), Some(1), "{change:?}");
+        assert!(stderr(&unknown).is_empty(), "{}", stderr(&unknown));
+        let refused = json(&unknown);
+        assert_eq!(refused["code"], "profile-unknown", "{refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("no profile 'nope'")),
+            "{refused}"
+        );
+    }
+    let unknown = vapor(home.path(), &["profiles", "enable", "nope"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(stdout(&unknown).is_empty(), "{}", stdout(&unknown));
     assert!(stderr(&unknown).contains("no profile 'nope'"));
@@ -601,6 +623,134 @@ fn the_folders_of_a_profile_are_listed_and_checked_before_anything_is_written() 
         })
     );
     assert!(!home.join("vapor.json").exists());
+}
+
+#[test]
+fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_code() {
+    use serde_json::json as values;
+    let temp = TempDir::new().expect("temp");
+    let home = temp.path().join("vapor-data");
+    let disk = vapor_shared::paths::canonicalize(temp.path())
+        .expect("the test folder")
+        .join("disk");
+    let at = |name: &str| disk.join(name).display().to_string();
+    for folder in ["local", "shared"] {
+        std::fs::create_dir_all(disk.join(folder)).expect("folder");
+    }
+    let given = |args: &[&str], values: serde_json::Value| vapor_given(&home, args, &values);
+    let added = given(
+        &["profiles", "add", "--stdin", "--json"],
+        values!({ "local": at("local"), "cloud": at("cloud") }),
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let rename = ["profiles", "rename", "default", "--stdin", "--json"];
+    let set = ["profiles", "set", "default", "--stdin", "--json"];
+
+    // What stdin gives keeps its letters: a name, and a cloud folder
+    // that is made later.
+    let renamed = given(&rename, values!({ "name": "Caf\u{e9}" }));
+    assert!(renamed.status.success(), "{}", stderr(&renamed));
+    assert_eq!(json(&renamed)["profile"]["name"], "Caf\u{e9}");
+    let moved = given(&set, values!({ "cloud": at("Cafe\u{301}") }));
+    assert!(moved.status.success(), "{}", stderr(&moved));
+    assert_eq!(json(&moved)["profile"]["cloudRoot"], at("Cafe\u{301}"));
+    for (args, values) in [
+        (&rename[..], values!({})),
+        (
+            &["profiles", "rename", "default", "Home", "--stdin", "--json"],
+            values!({ "name": "Other" }),
+        ),
+        (&set, values!({ "folder": at("local") })),
+    ] {
+        let refused = given(args, values.clone());
+        assert_eq!(refused.status.code(), Some(1), "{values}");
+        assert_eq!(stderr(&refused), "", "{values}");
+        assert_eq!(json(&refused)["code"], "invalid-request", "{values}");
+    }
+
+    // A one-way mode gives the question that the profile waits for, the
+    // same one at each look, until it has its answer.
+    let mirror = given(&set, values!({ "mode": "pull-only" }));
+    assert!(mirror.status.success(), "{}", stderr(&mirror));
+    let question = json(&mirror)["question"].clone();
+    assert_eq!(question["kind"], "one-way-mode", "{question}");
+    assert_eq!(question["profileId"], "default", "{question}");
+    assert_eq!(question["options"][0]["key"], "enable", "{question}");
+    let again = json(&given(&set, values!({ "mode": "pull-only" })));
+    assert_eq!(again["changed"], false, "{again}");
+    assert_eq!(again["question"]["id"], question["id"], "{again}");
+    assert_eq!(again["question"]["mark"], question["mark"], "{again}");
+
+    // `check --id` checks with the mode of that profile: a folder that
+    // a pull-only profile cannot share with another one.
+    let other = given(
+        &["profiles", "add", "--stdin", "--json"],
+        values!({ "id": "other", "local": at("shared"), "cloud": at("cloud-other") }),
+    );
+    assert!(other.status.success(), "{}", stderr(&other));
+    let checked = json(&given(
+        &["profiles", "check", "--stdin", "--json"],
+        values!({ "id": "default", "local": at("shared") }),
+    ));
+    assert_eq!(checked["problems"][0]["code"], "folder-shared", "{checked}");
+    // `set` refuses it with the same code.
+    let shared = given(&set, values!({ "local": at("shared") }));
+    assert_eq!(shared.status.code(), Some(1), "{}", stdout(&shared));
+    assert_eq!(
+        json(&shared)["code"],
+        "folder-shared",
+        "{}",
+        stdout(&shared)
+    );
+    // A folder among the files of Vapor: what `check` says again.
+    let among_its_files = home.join("state").join("mine").display().to_string();
+    let checked = json(&given(
+        &["profiles", "check", "--stdin", "--json"],
+        values!({ "id": "default", "local": among_its_files }),
+    ));
+    assert_eq!(
+        checked["problems"][0]["code"], "folder-overlap",
+        "{checked}"
+    );
+    let inside = given(&set, values!({ "local": among_its_files }));
+    assert_eq!(inside.status.code(), Some(1), "{}", stdout(&inside));
+    assert_eq!(
+        json(&inside),
+        values!({
+            "code": checked["problems"][0]["code"],
+            "message": checked["problems"][0]["message"],
+        })
+    );
+
+    let answered = vapor(
+        &home,
+        &[
+            "decisions",
+            "resolve",
+            &question["id"].to_string(),
+            "--profile",
+            "default",
+            "--choose",
+            "enable",
+            "--mark",
+            question["mark"].as_str().expect("a mark"),
+            "--json",
+        ],
+    );
+    assert!(answered.status.success(), "{}", stdout(&answered));
+    let enabled = json(&vapor(&home, &["profiles", "enable", "default", "--json"]));
+    assert!(enabled.get("question").is_none(), "{enabled}");
+
+    // A disabled profile asks nothing until it starts, and two-way asks
+    // nothing.
+    let disabled = vapor(&home, &["profiles", "disable", "default", "--json"]);
+    assert!(disabled.status.success(), "{}", stderr(&disabled));
+    let quiet = json(&given(&set, values!({ "mode": "push-only" })));
+    assert!(quiet.get("question").is_none(), "{quiet}");
+    let started = json(&vapor(&home, &["profiles", "enable", "default", "--json"]));
+    assert_eq!(started["question"]["kind"], "one-way-mode", "{started}");
+    let two_way = json(&given(&set, values!({ "mode": "two-way" })));
+    assert!(two_way.get("question").is_none(), "{two_way}");
 }
 
 #[test]
@@ -937,11 +1087,22 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     let status = json(&run(&["auth", "status", "--json"], None));
     assert_eq!(status["profiles"][0]["state"], "signed-in", "{status}");
 
-    let logout = run(&["auth", "logout"], None);
+    let logout = run(&["auth", "logout", "--json"], None);
     assert!(logout.status.success(), "{}", stderr(&logout));
+    assert_eq!(
+        json(&logout),
+        serde_json::json!({ "profileId": "default", "removed": true })
+    );
     assert!(kept_files().is_empty());
     let status = json(&run(&["auth", "status", "--json"], None));
     assert_eq!(status["profiles"][0]["state"], "signed-out", "{status}");
+    // Nothing to remove is no failure.
+    let again = run(&["auth", "logout", "--json"], None);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(
+        json(&again),
+        serde_json::json!({ "profileId": "default", "removed": false })
+    );
 
     // A sign-in made before its profile goes when the profile is then
     // written for another provider.
@@ -1853,14 +2014,15 @@ fn each_limit_of_a_profile_has_the_option_that_its_key_names() {
             field.flag()
         );
     }
-    // The four that `add` has, the limits, `--json`, and `--help`: an
-    // option with no field behind it would be read and dropped.
+    // The four that `add` has, the limits, `--stdin`, `--json`, and
+    // `--help`: an option with no field behind it would be read and
+    // dropped.
     let mut distinct = options.clone();
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(
         distinct.len(),
-        4 + LimitField::ALL.len() + 2,
+        4 + LimitField::ALL.len() + 3,
         "{distinct:?}"
     );
 

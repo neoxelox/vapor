@@ -304,6 +304,72 @@ public enum AccessibilityID {
     public static let uninstallRefusedOK = "settings.uninstall.refused-ok"
     /// The alert after a removal that stopped, and its one button.
     public static let uninstallQuit = "settings.uninstall.quit"
+
+    public static let generalTab = "settings.tab.general"
+    public static let profilesTab = "settings.tab.profiles"
+    public static let ignoreRulesTab = "settings.tab.ignore-rules"
+    public static let trashTab = "settings.tab.trash"
+
+    /// The field of a limit of `resourceLimits`, by its key, and the
+    /// stepper next to it.
+    public static func limit(_ key: String) -> String { "settings.limit.\(key)" }
+    public static func limitStepper(_ key: String) -> String { "settings.limit.\(key).stepper" }
+    public static let concurrentTransfers = "settings.limit.concurrent-transfers"
+    public static let idleBoost = "settings.idle-boost"
+
+    public static let trashEnabled = "settings.trash.enabled"
+    public static let retentionDays = "settings.trash.retention-days"
+    public static let retentionDaysStepper = "settings.trash.retention-days.stepper"
+    public static let useSystemTrash = "settings.trash.use-system"
+    public static let trashOff = "settings.trash.off"
+
+    public static let profileList = "settings.profiles.list"
+    public static let addProfile = "settings.profiles.add"
+    public static func profileRow(_ profileId: String) -> String {
+      "settings.profiles.row.\(profileId)"
+    }
+    public static func removalRow(_ profileId: String) -> String {
+      "settings.profiles.removal.\(profileId)"
+    }
+    public static func retryRemoval(_ profileId: String) -> String {
+      "settings.profiles.removal.\(profileId).retry"
+    }
+    public static let noProfile = "settings.profiles.none"
+    public static let profileName = "settings.profile.name"
+    public static let profileEnabled = "settings.profile.enabled"
+    public static let profileDisabled = "settings.profile.disabled"
+    public static let account = "settings.profile.account"
+    public static let signIn = "settings.profile.sign-in"
+    public static let signOut = "settings.profile.sign-out"
+    public static let localFolder = "settings.profile.local-folder"
+    public static let showLocalFolder = "settings.profile.local-folder.show"
+    public static let changeLocalFolder = "settings.profile.local-folder.change"
+    public static let cloudFolder = "settings.profile.cloud-folder"
+    public static let changeCloudFolder = "settings.profile.cloud-folder.change"
+    /// The sheet with the folders of a cloud that is not on this device.
+    public static let cloudFolders = "settings.profile.cloud-folders"
+    public static let cancelCloudFolders = "settings.profile.cloud-folders.cancel"
+    public static let mode = "settings.profile.mode"
+    public static let modeWaits = "settings.profile.mode-waits"
+    public static let enableMode = "settings.profile.enable-mode"
+    public static let useTwoWay = "settings.profile.use-two-way"
+    public static let mirrorOverwritten = "settings.profile.mirror-overwritten"
+    public static let mirrorRemoved = "settings.profile.mirror-removed"
+    public static let removeProfile = "settings.profile.remove"
+    /// The two buttons of what the tab asks: a one-way mode, a sign-out,
+    /// a folder, a removal. A folder that cannot change has OK alone,
+    /// with the identifier of Cancel.
+    public static let confirmQuestion = "settings.profile.confirm"
+    public static let cancelQuestion = "settings.profile.cancel"
+    public static let removed = "settings.profile.removed"
+    /// A trash folder of a removed profile, by its place in the list,
+    /// and its button.
+    public static func removedTrash(_ index: Int) -> String {
+      "settings.profile.removed.trash.\(index)"
+    }
+    public static func showRemovedTrash(_ index: Int) -> String {
+      "settings.profile.removed.trash.\(index).show"
+    }
   }
 
   /// Notices that the Overview, Diagnostics, and Settings share.

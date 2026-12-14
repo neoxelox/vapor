@@ -734,6 +734,49 @@ impl<'a> Ctx<'a> {
         );
         Ok(())
     }
+
+    /// Shows a tab of the open Settings window and waits for its
+    /// content. The window can open on the tab that was chosen last, so
+    /// a scenario chooses the one it needs.
+    pub fn settings_tab(&self, tab: SettingsTab) -> Result<(), Failure> {
+        let (key, content) = match tab {
+            SettingsTab::General => ("settings_tab_general", "id=settings.tab.general"),
+            SettingsTab::Profiles => ("settings_tab_profiles", "id=settings.tab.profiles"),
+            SettingsTab::IgnoreRules => {
+                ("settings_tab_ignore_rules", "id=settings.tab.ignore-rules")
+            }
+            SettingsTab::Trash => ("settings_tab_trash", "id=settings.tab.trash"),
+        };
+        // A tab has no identifier: SwiftUI makes it a button of the
+        // toolbar of the window in front, with the name of the tab.
+        let button = format!("title={}", self.copy.get(key)?);
+        self.app().wait(
+            &button,
+            Some(SETTINGS_TABS),
+            PROCESS_TIMEOUT,
+            &format!("the Settings window to show the tab `{button}`"),
+            Node::is_on_screen,
+        )?;
+        self.app().click(&button, Some(SETTINGS_TABS))?;
+        self.app()
+            .wait(
+                content,
+                None,
+                PROCESS_TIMEOUT,
+                &format!("Settings to show the tab `{button}`"),
+                Node::is_on_screen,
+            )
+            .map(drop)
+    }
+}
+
+/// The tabs of the Settings window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsTab {
+    General,
+    Profiles,
+    IgnoreRules,
+    Trash,
 }
 
 // How a scenario names a control. A control in a window and an item of
@@ -781,6 +824,8 @@ pub const NOTICE_SIGN_IN_BUTTON: &str = "id=notice.sign-in-button";
 pub const NOTICE_START_AT_LOGIN_OFF: &str = "id=notice.start-at-login-off";
 /// Why the last action did not work, next to its control.
 pub const NOTICE_ACTION_FAILURE: &str = "id=notice.action-failure";
+/// The toolbar of the window in front. The tabs of Settings are in it.
+pub const SETTINGS_TABS: &str = "role=AXToolbar";
 pub const SETTINGS_USE_GITIGNORE: &str = "id=settings.use-gitignore";
 /// The window of the setup of a profile, and its Cancel button.
 pub const SETUP_WINDOW: &str = "id=setup-window";

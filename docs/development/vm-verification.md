@@ -662,11 +662,30 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V85 `trash-empty` | shared | Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each. A cancel and the Escape key delete nothing. After both confirmations the list is empty and the files are gone. |
 | V86 `trash-of-one-profile` | shared | With no profile the Trash pane says so. With two it lists the items of the selected one, another selection changes the list, and Empty deletes the items of the selected one only. |
 | V87 `trash-with-no-daemon` | shared | With the daemon stopped the Trash pane lists the trash, and says that it could not read the one of a cloud folder that is not there. A restore and an Empty that do not work each show the reason, and both work once nothing is in their way. |
+| V130 `settings-tabs` | shared | Settings has four tabs: General, Profiles, Ignore rules, and Trash. Each shows its own controls, and Profiles lists the profile with its name. |
+| V131 `general-limits` | shared | A step of a limit, a choice of transfers, and the idle switch in General each write their one field of `resourceLimits` or `idleBoost` in `vapor.json`. Automatic removes the field of transfers. |
+| V132 `trash-settings` | shared | Each control of the Trash tab writes its field of `trash` in `vapor.json`. With the trash off, the tab says what that means and disables the other two controls. |
+| V133 `profile-rename` | shared | The first profile, which has no name, takes a name with an accented letter from the Name field. `vapor.json` and `vapor profiles list` have the letters as they were typed. |
+| V134 `profile-enabled` | shared | The Enabled switch of a profile disables it in `vapor.json`, the tab says what that means, and the status has no row for it. On again, the profile runs. |
+| V135 `profile-mode-cancel` | shared | A one-way mode asks with the words of the daemon. Cancel keeps the profile waiting, and the tab says so. Use two-way ends the question, and the profile runs. |
+| V136 `profile-mode-enable` | shared | A one-way mode that the user enables answers the question of the daemon. The profile runs in that mode, and the tab counts what the mirror removed. |
+| V137 `cloud-folder-change` | shared | Change… of the cloud folder takes a folder from the folder panel and says first what the daemon does with a folder that exists. Cancel writes nothing. Change writes the path, and the daemon asks about the folder in Decisions. |
+| V138 `local-folder-change` | shared | Change… of the folder on this Mac says first what the daemon does, with the way back and the case of a moved folder. Change writes the path, the daemon asks about the folder in Decisions, and the old folder keeps its files. |
+| V139 `profile-remove` | shared | Remove profile asks first, and Cancel keeps the profile. Remove takes it out of `vapor.json` and of the list, keeps the files of both folders, and names the trash folders that still hold files of the profile. |
+| V140 `profile-removal-waits` | shared | A removal that cannot delete the sync state stays in the list of profiles with what it waits for. Once nothing is in its way, Try again ends it. |
+| V141 `profile-account` | fresh | A profile whose cloud folder is on a disk has no account. A Google Drive profile with no sign-in says so and offers Sign in. Add profile… opens the setup. |
 | V101 `click-on-a-covered-control` | shared | The harness clicks a control only where macOS has that control. A control under a notification of macOS gets its click after the notification is closed. A click on a control under a window of another app fails and names that app. |
 | V112 `diagnostics-pace-and-limits` | shared | The Diagnostics pane shows the pace of the profile and the limits of the processor, the memory, and the network that `vapor status --json` gives, in the texts of the catalog, and says that the limits are one budget for all profiles. |
 | V113 `diagnostics-files-that-cannot-sync` | shared | The Diagnostics pane names each of twelve files that the daemon cannot read, more than the ten of the status, with the reason of the daemon. Show in Finder opens the folder of a file. After one file can be read again, Try Again Now syncs it, and it leaves the list. |
 | V114 `diagnostics-ignored-paths` | shared | The Diagnostics pane gives the count of the last full scan and lists each path that an ignore rule keeps out, with its rule, as `vapor ignored` gives them. Edit Rules opens Settings, and a file that a rule keeps out after the scan shows when the user opens the pane again, with no Refresh. |
 | V115 `diagnostics-work-that-waits` | shared | Under a pause the Diagnostics pane lists each of twelve files that wait, in rows of the pane that the wheel scrolls with it, so none is out of reach. Each row reads as one, with the name and the work, and says that it is closed. The search keeps one file, whose row is open, and its details give the whole path and the reason of the daemon. |
+
+The Settings window can open on the tab that was chosen last. A
+scenario that opens Settings chooses its tab first
+(`Ctx::settings_tab`), so it does not depend on the scenario before
+it. A tab has no accessibility identifier: SwiftUI makes each tab a
+button of the toolbar from `tabItem`, which takes only a text and an
+image. So the harness finds a tab by its name in the English catalog.
 
 The app reads the daemon's state when it starts, after each action in
 the app, and on a 30-second timer. A scenario that changes the state

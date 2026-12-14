@@ -23,6 +23,9 @@ public enum VaporConstants {
     public static let daemonLogFileName = "vapord.log"
     public static let daemonStdoutLogFileName = "vapord.stdout.log"
     public static let daemonStderrLogFileName = "vapord.stderr.log"
+    /// The trash of the runtime directory, which the daemon purges for
+    /// each profile id.
+    public static let trashDirectoryName = "trash"
     public static let vaporDirectoryName = ".vapor"
   }
 
@@ -340,6 +343,7 @@ public enum VaporConstants {
     public static let rootMissing = "root-missing"
     public static let rootReplaced = "root-replaced"
     public static let conflict = "conflict"
+    /// The scope of a question about a whole profile.
     public static let profileScope = "profile"
 
     /// Why `vapor decisions` refuses, as the `code` of its answer names
@@ -347,8 +351,9 @@ public enum VaporConstants {
     public static let refusalVersionsChanged = "versions-changed"
     /// The question is not open any more.
     public static let refusalQuestionClosed = "question-closed"
-    /// The one answer of the confirmation of a one-way mode, which holds
-    /// its profile.
+    /// The confirmation of a one-way mode, which holds its profile, and
+    /// its one answer.
+    public static let oneWayMode = "one-way-mode"
     public static let enable = "enable"
 
     /// How long the app waits for `vapor decisions resolve`. The answer
@@ -530,6 +535,67 @@ public enum VaporConstants {
     public static let notReached = "not-reached"
   }
 
+  /// What `vapor profiles` and `vapor auth` say about a profile, as the
+  /// `code` of their JSON names it. Mirrors the `profile`, `auth`, and
+  /// `folders` modules of `core/shared/src/constants.rs` per AGENTS.md
+  /// §8.6.
+  public enum Profile {
+    /// No profile has the id.
+    public static let refusedUnknown = "profile-unknown"
+    /// A profile with this id was removed, and the removal is not over.
+    public static let refusedRemovalOpen = "removal-open"
+    /// The order of a removal, or `vapor.json`, could not be written.
+    public static let refusedNotWritten = "removal-not-written"
+    public static let refusedUnreadable = "configuration-unreadable"
+    public static let refusedFailed = "profile-failed"
+    public static let refusedInvalid = "invalid-request"
+
+    /// What the removal of a profile waits for: the last work of the
+    /// profile, a file of its sync state, or the store of its sign-in.
+    public static let removalWaitsForWork = "work"
+    public static let removalWaitsForState = "state"
+    public static let removalWaitsForSignIn = "sign-in"
+
+    /// Why `vapor auth account` has no answer: nobody is signed in, no
+    /// route to the cloud, the cloud wants fewer requests, or it did not
+    /// answer in time.
+    public static let accountSignInRequired = "sign-in-required"
+    public static let accountUnreachable = "unreachable"
+    public static let accountRateLimited = "rate-limited"
+    public static let accountNoAnswer = "no-answer"
+  }
+
+  /// The groups of `vapor.json` that the Settings window writes field by
+  /// field, with their defaults and ranges. Mirrors the
+  /// `resource_limits`, `idle_boost`, and `trash` modules of
+  /// `core/shared/src/constants.rs` per AGENTS.md §8.6.
+  public enum ResourceLimits {
+    public static let cpuPercent = "cpuPercent"
+    public static let memoryPercent = "memoryPercent"
+    public static let bandwidthPercent = "bandwidthPercent"
+    /// Absent means automatic: the throttle sets the number.
+    public static let concurrentTransfers = "concurrentTransfers"
+    public static let defaultCpuPercent = 15
+    public static let defaultMemoryPercent = 10
+    public static let defaultBandwidthPercent = 25
+    public static let percentRange = 1...100
+    public static let concurrentTransfersRange = 1...16
+  }
+
+  public enum IdleBoost {
+    public static let enabled = "enabled"
+    public static let defaultEnabled = true
+  }
+
+  public enum TrashSettings {
+    public static let enabled = "enabled"
+    public static let retentionDays = "retentionDays"
+    public static let useSystem = "useSystem"
+    public static let defaultEnabled = true
+    public static let defaultRetentionDays = 7
+    public static let defaultUseSystem = false
+  }
+
   /// Accepted `syncMode` values. Mirrors
   /// `core/shared/src/constants.rs::sync_mode::*` per AGENTS.md §8.6.
   public enum SyncModes {
@@ -537,6 +603,11 @@ public enum VaporConstants {
     public static let pullOnly = "pull-only"
     public static let pushOnly = "push-only"
     public static let all = [twoWay, pullOnly, pushOnly]
+
+    /// A mirror: one side is made to match the other.
+    public static func isOneWay(_ mode: String) -> Bool {
+      mode == pullOnly || mode == pushOnly
+    }
   }
 
   /// Accepted `userActivity` values: who counts as a user at the device

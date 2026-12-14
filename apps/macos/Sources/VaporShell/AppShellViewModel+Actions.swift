@@ -47,10 +47,29 @@ extension AppShellViewModel {
   func report(_ error: any Error, of action: ShellAction, profile: String? = nil) {
     state.actionFailure = ActionFailure(
       action: action, profileId: profile, reason: localization.reason(for: error))
-    logger.error(
-      "An action did not work",
-      metadata: ["action": action.rawValue, "error": String(describing: error)]
-    )
+    log(
+      "An action did not work", error,
+      metadata: ["action": action.rawValue, "profile": profile ?? "all"])
+  }
+
+  /// Logs what did not work at the level that it has: INFO for a profile
+  /// that is gone already, which needs nothing more, WARNING for what the
+  /// user can need to act on (no sign-in, no route to the cloud, a cloud
+  /// that does not answer), and ERROR for each other failure.
+  func log(_ message: String, _ error: any Error, metadata: [String: String] = [:]) {
+    var metadata = metadata
+    metadata["error"] = String(describing: error)
+    switch error {
+    case VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _):
+      logger.info(message, metadata: metadata)
+    case VaporCLIServiceError.refused(_, VaporConstants.Profile.accountSignInRequired?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountUnreachable?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountRateLimited?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountNoAnswer?, _):
+      logger.warning(message, metadata: metadata)
+    default:
+      logger.error(message, metadata: metadata)
+    }
   }
 
   /// A command can work and start no daemon, because the crash-loop
