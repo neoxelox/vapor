@@ -62,22 +62,45 @@ pub enum StoredSpelling {
     Other(PathBuf),
 }
 
-/// The folders below which names are compared: each local sync root,
-/// as the process holds it. See [`note_sync_root`].
+/// The folders below which names are compared: each local sync root
+/// in use, as the process holds it, once for each [`SyncRootClaim`].
 static SYNC_ROOTS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
 
-/// Declares `root` a sync root of this process. [`stored_spelling`]
-/// then compares only what lies below it. Without this, a folder above
-/// the root whose spelling changed (the root itself renamed from
-/// `vapor` to `Vapor`) would make every file below read as stored under
-/// another spelling: the spelling of a parent outside the sync scope is
-/// not a fact about the file.
-pub fn note_sync_root(root: &Path) {
-    let mut roots = SYNC_ROOTS
+/// Declares `root` a sync root of this process until the claim drops.
+/// [`stored_spelling`] then compares only what lies below it. Without
+/// this, a folder above the root whose spelling changed (the root
+/// itself renamed from `vapor` to `Vapor`) would make every file below
+/// read as stored under another spelling: the spelling of a parent
+/// outside the sync scope is not a fact about the file.
+///
+/// A root that no runtime uses must leave: a root above it would
+/// otherwise never compare the names between the two.
+pub fn claim_sync_root(root: &Path) -> SyncRootClaim {
+    SYNC_ROOTS
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !roots.iter().any(|known| known == root) {
-        roots.push(root.to_path_buf());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(root.to_path_buf());
+    SyncRootClaim {
+        root: root.to_path_buf(),
+    }
+}
+
+/// A sync root in use. Two holders can claim one root at the same time:
+/// a drop removes one entry of the root, and the root stays while
+/// another claim holds it.
+#[must_use = "the root is a sync root only while the claim lives"]
+pub struct SyncRootClaim {
+    root: PathBuf,
+}
+
+impl Drop for SyncRootClaim {
+    fn drop(&mut self) {
+        let mut roots = SYNC_ROOTS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = roots.iter().position(|known| *known == self.root) {
+            roots.swap_remove(at);
+        }
     }
 }
 
@@ -435,6 +458,37 @@ mod tests {
         ] {
             assert_eq!(stored_spelling(&base.join(name)), spelled, "{name}");
         }
+    }
+
+    #[test]
+    fn a_root_leaves_with_its_last_claim_and_the_root_above_it_compares_its_name() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let base = canonicalize(temp.path()).expect("canonicalize");
+        let vapor = base.join("Vapor");
+        let work = vapor.join("Work");
+        fs::create_dir_all(&work).expect("folders");
+        fs::write(work.join("a.txt"), b"x").expect("file");
+        fs::rename(&work, vapor.join("work")).expect("respell");
+        if !work.exists() {
+            // This volume keeps the two spellings apart.
+            return;
+        }
+        let _above = claim_sync_root(&vapor);
+        let first = claim_sync_root(&work);
+        let second = claim_sync_root(&work);
+        // The name of a root is not compared.
+        assert_eq!(stored_spelling(&work.join("a.txt")), StoredSpelling::Exact);
+        drop(first);
+        assert_eq!(stored_spelling(&work.join("a.txt")), StoredSpelling::Exact);
+        drop(second);
+        assert_eq!(
+            stored_spelling(&work.join("a.txt")),
+            StoredSpelling::Other(vapor.join("work").join("a.txt"))
+        );
+        assert_eq!(
+            stored_spelling(&work),
+            StoredSpelling::Other(vapor.join("work"))
+        );
     }
 
     #[test]

@@ -1258,6 +1258,9 @@ pub struct DaemonRuntime {
     /// its links are resolved. A check resolves it again: a link can get
     /// another target, and a folder other capitals.
     configured_local_root: Option<PathBuf>,
+    /// The local root is a sync root of the process while this runtime
+    /// lives, and no longer.
+    _sync_root: Option<vapor_shared::paths::SyncRootClaim>,
     /// The last check found that the configured path leads to this
     /// other folder, or to the same folder under another spelling. The
     /// profile syncs nothing; the daemon composes it again on that path.
@@ -3134,8 +3137,11 @@ impl DaemonRuntime {
             .take()
             .map(normalize_watch_root)
             .transpose()?;
+        let sync_root = sync_scope
+            .local_root
+            .as_deref()
+            .map(vapor_shared::paths::claim_sync_root);
         if let Some(local_root) = sync_scope.local_root.as_deref() {
-            vapor_shared::paths::note_sync_root(local_root);
             // The adopted folder, found at the path that the profile
             // has now. When the user moved it there, the sync index and
             // the queue still name the path before, and they go before
@@ -3427,6 +3433,7 @@ impl DaemonRuntime {
             cloud_root_away: false,
             store_unavailable: None,
             configured_local_root,
+            _sync_root: sync_root,
             local_root_elsewhere: None,
             local_root_call: None,
             local_answer_taken: None,

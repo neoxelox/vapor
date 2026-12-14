@@ -204,6 +204,18 @@ pub fn scenarios() -> Vec<Scenario> {
             run: changed_local_folder,
         },
         Scenario {
+            id: "S238",
+            name: "old-local-root-respelled",
+            proves: "a folder that was the local root before the profile moved to its parent is a folder of the profile: other capitals of its name, given on this device while the daemon runs, reach the cloud folder as a move of the same object, with nothing in a trash and no question",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: old_local_root_respelled,
+        },
+        Scenario {
             id: "S46",
             name: "type-mismatch-decision",
             proves: "a name that is a file here and a folder in the cloud opens a type-mismatch decision and touches nothing; keep-both moves the file to a conflict name and brings the folder down",
@@ -1886,6 +1898,70 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.set_oracle(OracleMode::Skip(
         "the profile ends on another local folder; compared explicitly above".to_string(),
     ));
+    Ok(())
+}
+
+fn old_local_root_respelled(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let work = home.local.join("Work");
+    write_file(&work.join("report.txt"), "quarterly numbers\n")?;
+    ctx.configure_scope(&home)?;
+    let cli = ctx.cli();
+    cli.config_set("localRoot", &work.to_string_lossy())?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&home.cloud.join("report.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The local folder of the profile becomes the parent of the one
+    // before, while the daemon runs.
+    cli.ok(&[
+        "profiles",
+        "set",
+        "default",
+        "--local",
+        &home.local.to_string_lossy(),
+    ])?;
+    let question =
+        crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("Sync root replaced");
+    let id = question["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "reattach"])?;
+    ctx.wait_exists(
+        &home.cloud.join("Work").join("report.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.wait_exists(&home.local.join("report.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cloud_inode = inode_of(&home.cloud.join("Work").join("report.txt"))?;
+
+    fs::rename(&work, home.local.join("work"))?;
+    let cloud = home.cloud.clone();
+    ctx.wait_until(
+        Duration::from_secs(60),
+        "the cloud folder spells the name work",
+        || crate::scenarios::structure::stored_names(&cloud) == ["report.txt", "work"],
+    )?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    ensure!(
+        crate::scenarios::structure::stored_names(&home.cloud.join("work")) == ["report.txt"],
+        "the renamed cloud folder must hold exactly its file: {:?}",
+        crate::scenarios::structure::stored_names(&home.cloud.join("work"))
+    );
+    ensure!(
+        inode_of(&home.cloud.join("work").join("report.txt"))? == cloud_inode,
+        "the cloud object must be the same one moved, not a re-upload"
+    );
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "a rename must not put anything in the trash: {trash}"
+    );
+    let open = open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "a rename must not ask a question: {open:?}"
+    );
     Ok(())
 }
 
