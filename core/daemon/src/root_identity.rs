@@ -100,7 +100,7 @@ pub fn recorded_identity(
 /// profile; empty for a root known by its place alone. `None` with no
 /// database (the profile never ran, so it put nothing in a trash) and
 /// with no adopted root. The error says why the database cannot be
-/// read. The database is not made and not set aside.
+/// read. The database is not made, not written, and not set aside.
 pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>, String> {
     let cannot_read = |error: &dyn std::fmt::Display| {
         format!(
@@ -114,7 +114,7 @@ pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(cannot_read(&error)),
     }
-    DurableStateDb::open_existing(database)
+    DurableStateDb::open_read_only(database)
         .and_then(|state_db| {
             state_db.map_or(Ok(None), |state_db| recorded_identity(&state_db, side))
         })

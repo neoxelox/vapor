@@ -43,6 +43,31 @@ and the crash-loop guard retries. The CLI opens the same database to
 read it and reports a version mismatch as an error; only the daemon
 sets a file aside.
 
+A command that only reads (`vapor blocked`, `vapor decisions list` and
+`show`, `vapor trash`, the check of a mirror in `vapor init`) opens the
+database so that it cannot write it. So do the purge of the cloud
+trashes and a profile removal, which read the database of a profile
+outside its runtime. Before its first read the connection sets
+`query_only`, so SQLite refuses every statement that writes, and it
+never moves a log with content into the database. It takes no lock that
+a write waits for: it does not wait for the daemon and does not hold it
+up. After a daemon that was killed, it reads what the daemon committed
+last, from the write-ahead log. When the log is empty, the connection
+ends as any connection does, so a read leaves no file that a plain
+connection would not leave: SQLite removes an empty log at the last
+close, and the SQLite of macOS keeps it after every close. After a
+daemon that was killed, the read leaves the log as it is and can leave a
+`-shm` next to it. The daemon takes them over at its next start, and a
+profile removal and `vapor uninstall` remove them with the database. A
+rollback journal next to the database means that a write is in progress,
+as for the first write of a new database before the daemon sets the WAL
+mode, or that a write stopped in the middle. The command does not read
+that database, because its first read would replay the journal of a
+stopped write. It says to try again: the daemon takes a stopped write
+back at its next start. The open flags are read-write: the SQLite of
+macOS refuses a read-only open of a database in WAL mode whose `-wal`
+file is gone.
+
 Migrations start at GA. From then on each schema change defines its
 forward migration and its rollback before it ships, with tests for the
 transform, for a restart on a mixed-version state, and for a partial or
