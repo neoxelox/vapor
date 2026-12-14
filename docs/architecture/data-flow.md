@@ -695,8 +695,10 @@ touch-points are:
   A change that this device reports at a file asks for a download, and the
   download compares first. When the cloud object and the file here both
   hold what the index row last saw, nothing comes down, and the row takes
-  the times that changed. The cloud object passes the quick check of the
-  row or has its hash. The file here passes the quick check, or has the
+  the times that changed. When the stat of the cloud object has a hash,
+  the size and that hash decide, so a cloud edit that keeps the size and
+  the time comes down; with no hash in the stat, the quick check of the
+  row decides. The file here passes the quick check, or has the
   size of the row and a new time, and a worker reads its hash, up to one
   hash step (8 MiB); a larger file downloads. While the throttle holds
   reads, the download waits for one. An edit here that keeps the size and

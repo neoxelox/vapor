@@ -8698,8 +8698,9 @@ fn read_for_a_mirror_compare(
 /// A `pull-only` download that a local event asked for, while the
 /// cloud object and the file here both hold what the index row last
 /// saw: the mirror has nothing to undo, and nothing comes down. The
-/// cloud object passes the quick check of its row, or has the hash of
-/// the row. The file here passes the quick check, or a worker read the
+/// cloud object has the size and the hash of the row when its stat has
+/// a hash, and else passes the quick check of the row. The file here
+/// passes the quick check, or a worker read the
 /// hash of the row in the file that still has the size and the time
 /// the worker saw. The row takes the times that changed, so the next
 /// event passes the quick check. `None` sends the download.
@@ -8712,9 +8713,12 @@ fn mirror_holds_the_cloud_file(
     let index = state_db.synced_row(local_path).ok().flatten()?;
     let synced_hash = known_hash(&index.content_hash)?;
     let cloud_untouched = index.matches_remote(remote.size_bytes, remote.modified_at);
-    let cloud_holds_it = cloud_untouched
-        || (remote.size_bytes == index.size_bytes
-            && remote.content_hash.as_deref() == Some(synced_hash));
+    // A hash in the stat decides: a writer that sets the time of the
+    // object can give other bytes the size and the time of the row.
+    let cloud_holds_it = match remote.content_hash.as_deref() {
+        Some(hash) => remote.size_bytes == index.size_bytes && hash == synced_hash,
+        None => cloud_untouched,
+    };
     if remote.kind != vapor_providers::RemoteEntryKind::File || !cloud_holds_it {
         return None;
     }
@@ -8765,12 +8769,20 @@ fn mirror_holds_the_cloud_file(
             });
         }
     };
+    // The same bytes can be another object, as one removed and sent
+    // again: the row takes the id of the object at its name.
+    if remote.id.is_some() && remote.id != index.remote_id {
+        record_remote_id(state_db, local_path, remote.id.as_deref());
+    }
     crate::logging::debug(
         "The file here holds what the cloud holds; nothing to download",
         &[
             ("path", local_path.display().to_string()),
             ("read", (!local_untouched).to_string()),
-            ("cloud_hash_compared", (!cloud_untouched).to_string()),
+            (
+                "cloud_hash_compared",
+                remote.content_hash.is_some().to_string(),
+            ),
             ("failures_ended", failures_ended.to_string()),
         ],
     );
@@ -21814,6 +21826,8 @@ mod tests {
         /// A stat that carries the hash of the object, as a listing of
         /// Google Drive does.
         hashes_in_stat: Arc<std::sync::atomic::AtomicBool>,
+        /// The id that a stat of a file gives, as Google Drive gives one.
+        id_in_stat: Arc<std::sync::Mutex<Option<String>>>,
         /// Bytes that another program writes into a file in place just
         /// before the next upload starts: into the cloud object, which
         /// keeps its tag, or into the local file, after the engine read
@@ -22062,6 +22076,13 @@ mod tests {
                     .filter(|entry| entry.kind == vapor_providers::RemoteEntryKind::File)
             {
                 entry.content_hash = Some(self.inner.content_hash(path)?);
+            }
+            if let Some(id) = self.noted.id_in_stat.lock().expect("id").clone()
+                && let Some(entry) = entry
+                    .as_mut()
+                    .filter(|entry| entry.kind == vapor_providers::RemoteEntryKind::File)
+            {
+                entry.id = Some(id);
             }
             Ok(entry)
         }
@@ -24667,6 +24688,70 @@ mod tests {
             .expect("forget the row");
         run_intent(&mut fixture, &local, PendingIntentKind::Download);
         assert_eq!(noted.downloads(), 2, "a file with no row");
+    }
+
+    /// A stat with the hash of the object, as Google Drive gives it: the
+    /// size and the hash decide for the cloud object, and its time does
+    /// not.
+    #[test]
+    fn a_mirror_takes_the_word_of_the_hash_in_the_stat() {
+        // The same bytes sent again: a new time and a new id. Nothing
+        // comes down, and the row takes the time and the id.
+        let (mut fixture, noted, local, object) =
+            a_mirror_with_a_synced_file(b"the source of truth");
+        noted
+            .hashes_in_stat
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *noted.id_in_stat.lock().expect("id") = Some("id-of-the-object-sent-again".to_string());
+        let sent_again_at = a_minute_after_the_time_of(&object);
+        touch(&object, sent_again_at);
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+        assert_eq!(
+            noted.downloads(),
+            1,
+            "the cloud object holds the bytes of the row"
+        );
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("index")
+            .expect("a row");
+        assert!(
+            row.matches_remote(19, sent_again_at),
+            "the row takes the time of the stat"
+        );
+        assert_eq!(
+            row.remote_id.as_deref(),
+            Some("id-of-the-object-sent-again"),
+            "the row takes the id of the object at its name"
+        );
+
+        // Other bytes with the size and the time of the row, from a
+        // writer that sets the time: they come down.
+        let (mut fixture, noted, local, object) =
+            a_mirror_with_a_synced_file(b"the source of truth");
+        noted
+            .hashes_in_stat
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let synced_at = std::fs::metadata(&object)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        std::fs::write(&object, b"THE SOURCE OF TRUTH").expect("their edit");
+        touch(&object, synced_at);
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+        assert_eq!(
+            noted.downloads(),
+            2,
+            "the hash of the stat is not the row's"
+        );
+        assert_eq!(
+            std::fs::read(&local).expect("local"),
+            b"THE SOURCE OF TRUTH"
+        );
     }
 
     #[test]

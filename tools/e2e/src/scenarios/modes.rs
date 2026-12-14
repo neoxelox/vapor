@@ -3461,6 +3461,11 @@ fn mirror_compares_before_it_downloads(ctx: &mut Ctx) -> Result<(), Failure> {
             && read_string(&home.cloud.join("other.txt"))? == body,
         "the cloud and this device must hold the bytes of the cloud"
     );
+    // A late download brings the same bytes back, under a new inode.
+    ensure!(
+        !replaced(),
+        "no download may replace the file that held the bytes of the cloud"
+    );
     Ok(())
 }
 
