@@ -1,0 +1,999 @@
+//! The Settings window: its four tabs, the limits of the General tab,
+//! the Trash tab, and the Profiles tab, where a user renames, changes,
+//! and removes a profile, and adds one. A scenario reads each change where it lands:
+//! `vapor.json`, or the answers of the installed CLI.
+
+use serde_json::Value;
+
+use vapor_e2e::wait::wait_until;
+use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::config::{
+    KEY_IDLE_BOOST, KEY_PROFILES, KEY_RESOURCE_LIMITS, KEY_TRASH,
+};
+use vapor_shared::constants::{auth, decision, env, idle_boost, resource_limits, sync_mode, trash};
+
+use super::keychain::{FAKE_CLIENT_ID, FAKE_CLIENT_SECRET};
+use crate::scenario::{
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MENU_SETTINGS, PROCESS_TIMEOUT, READ_TIMEOUT,
+    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_CANCEL, SETUP_WINDOW, STATUS_TIMEOUT,
+    Scenario, SettingsTab, Start,
+};
+use crate::scenarios::window::{profile_state, wait_profile_state};
+use crate::ui::{self, Node};
+
+const IDLE_BOOST: &str = "id=settings.idle-boost";
+const TRANSFERS: &str = "id=settings.limit.concurrent-transfers";
+const TRASH_ENABLED: &str = "id=settings.trash.enabled";
+const RETENTION: &str = "id=settings.trash.retention-days";
+const RETENTION_STEPPER: &str = "id=settings.trash.retention-days.stepper";
+const USE_SYSTEM_TRASH: &str = "id=settings.trash.use-system";
+const TRASH_OFF: &str = "id=settings.trash.off";
+const PROFILE_NAME: &str = "id=settings.profile.name";
+const PROFILE_ENABLED: &str = "id=settings.profile.enabled";
+const PROFILE_DISABLED: &str = "id=settings.profile.disabled";
+const MODE: &str = "id=settings.profile.mode";
+const MODE_WAITS: &str = "id=settings.profile.mode-waits";
+const USE_TWO_WAY: &str = "id=settings.profile.use-two-way";
+const MIRROR_OVERWRITTEN: &str = "id=settings.profile.mirror-overwritten";
+const MIRROR_REMOVED: &str = "id=settings.profile.mirror-removed";
+const ACCOUNT: &str = "id=settings.profile.account";
+const SIGN_IN: &str = "id=settings.profile.sign-in";
+const LOCAL_FOLDER: &str = "id=settings.profile.local-folder";
+const CHANGE_LOCAL: &str = "id=settings.profile.local-folder.change";
+const CLOUD_FOLDER: &str = "id=settings.profile.cloud-folder";
+const CHANGE_CLOUD: &str = "id=settings.profile.cloud-folder.change";
+const ADD_PROFILE: &str = "id=settings.profiles.add";
+const REMOVE_PROFILE: &str = "id=settings.profile.remove";
+const REMOVED: &str = "id=settings.profile.removed";
+/// What the Profiles tab asks, which macOS puts over the window.
+const QUESTION: &str = "role=AXSheet";
+const CONFIRM: &str = "id=settings.profile.confirm";
+const CANCEL: &str = "id=settings.profile.cancel";
+/// The folder panel of macOS, a sheet on the window too.
+const FOLDER_PANEL: &str = "role=AXSheet";
+/// The button of the folder panel that chooses. Its title is the text
+/// of macOS, not of Vapor.
+const PANEL_OPEN: &str = "title=Open";
+
+/// The profile of a guest that starts with one: it has no name, and
+/// the app shows its id.
+const DEFAULT: &str = "default";
+/// The second profile, which a scenario adds with the CLI.
+const WORK: (&str, &str) = ("work", "Work");
+const WORK_LOCAL: &str = "VaporTest/work";
+const WORK_CLOUD: &str = "VaporTest/work-cloud";
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            id: "V130",
+            name: "settings-tabs",
+            proves: "Settings has four tabs, General, Profiles, Ignore rules, and Trash, and each shows its own controls; Profiles lists the profile, with its name",
+            guest: GuestKind::Shared(Start::Profile),
+            run: settings_tabs,
+        },
+        Scenario {
+            id: "V131",
+            name: "general-limits",
+            proves: "a step of a limit, a choice of transfers, and the idle switch in General each write their one field of resourceLimits or idleBoost in vapor.json; Automatic removes the field of transfers",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: general_limits,
+        },
+        Scenario {
+            id: "V132",
+            name: "trash-settings",
+            proves: "each control of the Trash tab writes its field of trash in vapor.json; with the trash off the tab says what that means and disables the other two controls",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: trash_settings,
+        },
+        Scenario {
+            id: "V133",
+            name: "profile-rename",
+            proves: "the first profile, which has no name, takes a name with an accented letter from the Name field, and vapor.json and `profiles list` have the letters as they were typed",
+            guest: GuestKind::Shared(Start::Profile),
+            run: profile_rename,
+        },
+        Scenario {
+            id: "V134",
+            name: "profile-enabled",
+            proves: "the Enabled switch of a profile disables it in vapor.json, the tab says what that means, and the status has no row for it; on again, the profile runs",
+            guest: GuestKind::Shared(Start::Profile),
+            run: profile_enabled,
+        },
+        Scenario {
+            id: "V135",
+            name: "profile-mode-cancel",
+            proves: "a one-way mode asks with the words of the daemon; Cancel keeps the profile waiting and the tab says so; Use two-way ends the question and the profile runs",
+            guest: GuestKind::Shared(Start::Profile),
+            run: profile_mode_cancel,
+        },
+        Scenario {
+            id: "V136",
+            name: "profile-mode-enable",
+            proves: "a one-way mode that the user enables answers the question of the daemon, the profile runs in that mode, and the tab counts what the mirror removed",
+            guest: GuestKind::Shared(Start::Profile),
+            run: profile_mode_enable,
+        },
+        Scenario {
+            id: "V137",
+            name: "cloud-folder-change",
+            proves: "Change… of the cloud folder takes a folder from the folder panel and says first what the daemon does with a folder that exists; Cancel writes nothing; Change writes the path, and the daemon asks about the folder in Decisions",
+            guest: GuestKind::Shared(Start::Profile),
+            run: cloud_folder_change,
+        },
+        Scenario {
+            id: "V138",
+            name: "local-folder-change",
+            proves: "Change… of the folder on this Mac says first what the daemon does, with the way back and the case of a moved folder; Change writes the path, the daemon asks about the folder in Decisions, and the old folder keeps its files",
+            guest: GuestKind::Shared(Start::Profile),
+            run: local_folder_change,
+        },
+        Scenario {
+            id: "V139",
+            name: "profile-remove",
+            proves: "Remove profile asks first and Cancel keeps the profile; Remove takes it out of vapor.json and of the list, keeps the files of both folders, and names the trash folders that still hold files of the profile",
+            guest: GuestKind::Shared(Start::Profile),
+            run: profile_remove,
+        },
+        Scenario {
+            id: "V140",
+            name: "profile-removal-waits",
+            proves: "a removal that cannot delete the sync state stays in the list of profiles with what it waits for; once nothing is in its way, Try again ends it",
+            guest: GuestKind::Shared(Start::Profile),
+            run: profile_removal_waits,
+        },
+        Scenario {
+            id: "V141",
+            name: "profile-account",
+            proves: "a profile whose cloud folder is on a disk has no account; a Google Drive profile with no sign-in says so and offers Sign in; Add profile… opens the setup, and its Cancel leaves the entry and the sign-in state of that profile as they were",
+            // The app gets a client of Google Drive when it starts, and
+            // no shared guest keeps it.
+            guest: GuestKind::Fresh,
+            run: profile_account,
+        },
+    ]
+}
+
+// -- What the scenarios read ------------------------------------------
+
+/// One group of `vapor.json`, or `null` when the file has none.
+fn group(ctx: &Ctx, key: &str) -> Result<Value, Failure> {
+    let file: Value = serde_json::from_str(&ctx.guest.sh_ok("cat ~/.vapor/vapor.json")?)?;
+    Ok(file[key].clone())
+}
+
+/// Waits until a group of `vapor.json` is what `expected` takes.
+fn wait_group(
+    ctx: &Ctx,
+    key: &str,
+    what: &str,
+    expected: impl Fn(&Value) -> bool,
+) -> Result<(), Failure> {
+    wait_until(PROCESS_TIMEOUT, what, || {
+        group(ctx, key).is_ok_and(|value| expected(&value))
+    })
+}
+
+/// The row of a profile in `vapor profiles list --json`.
+fn listed(ctx: &Ctx, id: &str) -> Result<Option<Value>, Failure> {
+    let list: Value = serde_json::from_str(&ctx.vapor_ok("profiles list --json")?)?;
+    Ok(list["profiles"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == id))
+        .cloned())
+}
+
+/// The open question of the daemon about a one-way mode of a profile.
+fn mode_question(ctx: &Ctx, id: &str) -> Result<Option<Value>, Failure> {
+    let list: Value = serde_json::from_str(&ctx.vapor_ok("decisions list --json")?)?;
+    Ok(list["decisions"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["profileId"] == id && row["kind"] == "one-way-mode")
+        })
+        .cloned())
+}
+
+fn status_has_row(ctx: &Ctx, id: &str) -> bool {
+    ctx.status().is_some_and(|status| {
+        status["profiles"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
+    })
+}
+
+// -- The window -------------------------------------------------------
+
+/// Opens Settings from the menu, as a user does, on one tab.
+fn open_settings(ctx: &Ctx, tab: SettingsTab) -> Result<(), Failure> {
+    ctx.click_menu_item(MENU_SETTINGS)?;
+    ctx.settings_tab(tab)
+}
+
+fn profile_row(id: &str) -> String {
+    format!("id=settings.profiles.row.{id}")
+}
+
+/// Selects a profile in the Profiles tab and waits for its settings.
+fn select_profile(ctx: &Ctx, (id, name): (&str, &str)) -> Result<(), Failure> {
+    ctx.app().click(&profile_row(id), None)?;
+    ctx.app()
+        .wait(
+            PROFILE_NAME,
+            None,
+            READ_TIMEOUT,
+            &format!("the tab to show the profile \"{name}\""),
+            |node| node.text() == name,
+        )
+        .map(drop)
+}
+
+/// Adds the second profile with the CLI and waits until it runs and
+/// the open tab lists it.
+fn add_work(ctx: &Ctx) -> Result<(), Failure> {
+    let (id, name) = WORK;
+    ctx.vapor_ok(&format!(
+        "profiles add --id {id} --name {name} --provider filesystem \
+         --local \"$HOME/{WORK_LOCAL}\" --cloud \"$HOME/{WORK_CLOUD}\""
+    ))?;
+    wait_profile_state(ctx, id, "running")?;
+    ctx.app().wait_for(&profile_row(id), None).map(drop)
+}
+
+/// Clicks the arrow up of a stepper.
+fn step_up(ctx: &Ctx, stepper: &str) -> Result<(), Failure> {
+    ctx.app()
+        .click("subrole=AXIncrementArrow", Some(stepper))
+        .map(drop)
+}
+
+/// Opens a menu of choices and chooses the item with `title`.
+fn choose(ctx: &Ctx, picker: &str, title: &str) -> Result<(), Failure> {
+    let item = format!("title={title}");
+    ctx.app().open_menu(picker)?;
+    ctx.app().wait(
+        &item,
+        Some(picker),
+        READ_TIMEOUT,
+        &format!("the menu of `{picker}` to list \"{title}\""),
+        Node::is_on_screen,
+    )?;
+    ctx.app().click(&item, Some(picker))?;
+    ctx.app().wait(
+        picker,
+        None,
+        READ_TIMEOUT,
+        &format!("`{picker}` to show \"{title}\""),
+        |node| node.text() == title,
+    )?;
+    Ok(())
+}
+
+/// Waits for the question of the tab, by its title.
+fn wait_question(ctx: &Ctx, title: &str) -> Result<(), Failure> {
+    ctx.app()
+        .wait(
+            &format!("value={title}"),
+            Some(QUESTION),
+            READ_TIMEOUT,
+            &format!("the question \"{title}\""),
+            Node::is_on_screen,
+        )
+        .map(drop)
+}
+
+fn answer(ctx: &Ctx, button: &str) -> Result<(), Failure> {
+    ctx.app().click(button, Some(QUESTION))?;
+    ctx.app().wait_gone(QUESTION, None)
+}
+
+/// A text of the catalog with its `%@` filled in order.
+fn format(ctx: &Ctx, key: &str, values: &[&str]) -> Result<String, Failure> {
+    let mut text = ctx.copy.get(key)?.to_string();
+    for value in values {
+        text = text.replacen("%@", value, 1);
+    }
+    Ok(text)
+}
+
+/// Texts of the catalog, each with its values, one after the other as
+/// the alert of a folder change shows them.
+fn sentences(ctx: &Ctx, parts: &[(&str, &[&str])]) -> Result<String, Failure> {
+    let texts: Result<Vec<String>, Failure> = parts
+        .iter()
+        .map(|(key, values)| format(ctx, key, values))
+        .collect();
+    Ok(texts?.join(" "))
+}
+
+/// The home folder of the user of the guest.
+fn home(ctx: &Ctx) -> Result<String, Failure> {
+    ctx.guest.sh_ok("printf %s \"$HOME\"")
+}
+
+/// Whether the daemon asks about a folder of a profile in Decisions.
+fn root_question(ctx: &Ctx, id: &str) -> Result<bool, Failure> {
+    let list: Value = serde_json::from_str(&ctx.vapor_ok("decisions list --json")?)?;
+    Ok(list["decisions"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|row| row["profileId"] == id && row["kind"] == decision::KIND_ROOT_REPLACED)
+    }))
+}
+
+/// Opens the folder panel of macOS with `button`, goes to `path`, and
+/// chooses it. The alert of the change is a sheet too, and comes as
+/// the panel goes, so the caller waits for the alert.
+fn choose_in_panel(ctx: &mut Ctx, button: &str, path: &str) -> Result<(), Failure> {
+    // The button waits for the providers of the tab.
+    ctx.app().wait(
+        button,
+        None,
+        READ_TIMEOUT,
+        &format!("`{button}` to be enabled"),
+        Node::is_enabled,
+    )?;
+    ctx.app().click(button, None)?;
+    ctx.app().wait_for(FOLDER_PANEL, None)?;
+    ui::press_key(ctx.guest, "g", &["--command", "--shift"])?;
+    ui::write_text(ctx.guest, path)?;
+    ui::press_return(ctx.guest)?;
+    ctx.shot("folder-panel-at-the-folder")?;
+    ctx.app().click(PANEL_OPEN, Some(FOLDER_PANEL)).map(drop)
+}
+
+/// Waits for the alert of a folder change, with its title and its
+/// words.
+fn wait_folder_question(ctx: &Ctx, title: &str, words: &str) -> Result<(), Failure> {
+    wait_question(ctx, title)?;
+    ensure!(
+        ctx.app().exists(&format!("value={words}"), Some(QUESTION)),
+        "the alert does not say \"{words}\""
+    );
+    Ok(())
+}
+
+/// The row of a profile in `vapor profiles list --json` has `value` in
+/// `field`.
+fn wait_listed(ctx: &Ctx, id: &str, field: &str, value: &str) -> Result<(), Failure> {
+    wait_until(
+        PROCESS_TIMEOUT,
+        &format!("`profiles list` to give {id} the {field} \"{value}\""),
+        || {
+            listed(ctx, id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row[field] == value)
+        },
+    )
+}
+
+// -- The scenarios ----------------------------------------------------
+
+fn settings_tabs(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    open_settings(ctx, SettingsTab::General)?;
+    ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
+    ctx.app().wait_for(IDLE_BOOST, None)?;
+    ctx.shot("general")?;
+
+    ctx.settings_tab(SettingsTab::Profiles)?;
+    ctx.app().wait_for(&profile_row(DEFAULT), None)?;
+    ctx.app().wait(
+        PROFILE_NAME,
+        None,
+        READ_TIMEOUT,
+        "the tab to show the profile with its id as its name",
+        |node| node.text() == DEFAULT,
+    )?;
+    ctx.shot("profiles")?;
+
+    ctx.settings_tab(SettingsTab::IgnoreRules)?;
+    ctx.app().wait_for(SETTINGS_USE_GITIGNORE, None)?;
+    ctx.shot("ignore-rules")?;
+
+    ctx.settings_tab(SettingsTab::Trash)?;
+    ctx.app().wait_for(TRASH_ENABLED, None)?;
+    ctx.shot("trash")
+}
+
+fn general_limits(ctx: &mut Ctx) -> Result<(), Failure> {
+    let cpu = resource_limits::KEY_CPU_PERCENT;
+    let field = format!("id=settings.limit.{cpu}");
+    open_settings(ctx, SettingsTab::General)?;
+    let shown = ctx.app().wait_for(&field, None)?;
+    let default = resource_limits::DEFAULT_CPU_PERCENT.to_string();
+    ensure!(
+        shown.text() == default,
+        "the processor limit shows `{}`, the default is {default}",
+        shown.text()
+    );
+
+    step_up(ctx, &format!("id=settings.limit.{cpu}.stepper"))?;
+    let stepped = resource_limits::DEFAULT_CPU_PERCENT + 1;
+    wait_group(
+        ctx,
+        KEY_RESOURCE_LIMITS,
+        "the step to write the processor limit alone",
+        |limits| *limits == serde_json::json!({ cpu: stepped }),
+    )?;
+    ctx.app().wait(
+        &field,
+        None,
+        READ_TIMEOUT,
+        &format!("the field to show {stepped}"),
+        |node| node.text() == stepped.to_string(),
+    )?;
+
+    let transfers = resource_limits::KEY_CONCURRENT_TRANSFERS;
+    choose(ctx, TRANSFERS, "4")?;
+    wait_group(
+        ctx,
+        KEY_RESOURCE_LIMITS,
+        "the choice to write the transfers at once",
+        |limits| limits[transfers] == 4,
+    )?;
+    let automatic = ctx
+        .copy
+        .get("settings_limit_transfers_automatic")?
+        .to_string();
+    choose(ctx, TRANSFERS, &automatic)?;
+    wait_group(
+        ctx,
+        KEY_RESOURCE_LIMITS,
+        "Automatic to remove the field of transfers",
+        |limits| limits.get(transfers).is_none() && limits[cpu] == stepped,
+    )?;
+
+    let toggle = ctx.app().wait_for(IDLE_BOOST, None)?;
+    ensure!(
+        toggle.is_on() == idle_boost::DEFAULT_ENABLED,
+        "the idle switch shows {} with no idleBoost in vapor.json",
+        toggle.is_on()
+    );
+    ctx.app().click(IDLE_BOOST, None)?;
+    wait_group(
+        ctx,
+        KEY_IDLE_BOOST,
+        "the idle switch to write idleBoost.enabled",
+        |group| {
+            *group == serde_json::json!({ idle_boost::KEY_ENABLED: !idle_boost::DEFAULT_ENABLED })
+        },
+    )?;
+    ctx.shot("limits-changed")
+}
+
+fn trash_settings(ctx: &mut Ctx) -> Result<(), Failure> {
+    open_settings(ctx, SettingsTab::Trash)?;
+    let days = ctx.app().wait_for(RETENTION, None)?;
+    let default = trash::DEFAULT_RETENTION_DAYS.to_string();
+    ensure!(
+        days.text() == default,
+        "the retention shows `{}`, the default is {default}",
+        days.text()
+    );
+    ensure!(
+        ctx.app().lacks(TRASH_OFF, None),
+        "the tab says that the trash is off, and it is on"
+    );
+    ctx.shot("defaults")?;
+
+    step_up(ctx, RETENTION_STEPPER)?;
+    let stepped = trash::DEFAULT_RETENTION_DAYS + 1;
+    wait_group(ctx, KEY_TRASH, "the step to write the retention", |group| {
+        *group == serde_json::json!({ trash::KEY_RETENTION_DAYS: stepped })
+    })?;
+    ctx.app().click(USE_SYSTEM_TRASH, None)?;
+    wait_group(ctx, KEY_TRASH, "the switch to write useSystem", |group| {
+        group[trash::KEY_USE_SYSTEM] == !trash::DEFAULT_USE_SYSTEM
+    })?;
+
+    ctx.app().click(TRASH_ENABLED, None)?;
+    wait_group(
+        ctx,
+        KEY_TRASH,
+        "the switch to turn the trash off",
+        |group| group[trash::KEY_ENABLED] == !trash::DEFAULT_ENABLED,
+    )?;
+    ctx.wait_text(TRASH_OFF, None, "trash_settings_off_caption", READ_TIMEOUT)?;
+    ctx.expect_enabled(RETENTION, false)?;
+    ctx.expect_enabled(USE_SYSTEM_TRASH, false)?;
+    ctx.shot("trash-off")
+}
+
+fn profile_rename(ctx: &mut Ctx) -> Result<(), Failure> {
+    const NAME: &str = "M\u{fa}sica de Ana";
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    open_settings(ctx, SettingsTab::Profiles)?;
+    ctx.app().set_text(PROFILE_NAME, None, NAME)?;
+    ui::press_return(ctx.guest)?;
+    wait_listed(ctx, DEFAULT, "name", NAME)?;
+    let profiles = group(ctx, KEY_PROFILES)?;
+    ensure!(
+        profiles
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["name"] == NAME),
+        "vapor.json has these profiles: {profiles}"
+    );
+    ctx.shot("renamed")
+}
+
+fn profile_enabled(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    open_settings(ctx, SettingsTab::Profiles)?;
+    let toggle = ctx.app().wait_for(PROFILE_ENABLED, None)?;
+    ensure!(
+        toggle.is_on(),
+        "the Enabled switch is off for a profile that runs"
+    );
+    ensure!(
+        ctx.app().lacks(PROFILE_DISABLED, None),
+        "the tab says that a profile that runs is disabled"
+    );
+
+    ctx.app().click(PROFILE_ENABLED, None)?;
+    wait_until(PROCESS_TIMEOUT, "vapor.json to disable the profile", || {
+        listed(ctx, DEFAULT)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row["enabled"] == false)
+    })?;
+    ctx.wait_text(
+        PROFILE_DISABLED,
+        None,
+        "profiles_settings_disabled_caption",
+        READ_TIMEOUT,
+    )?;
+    wait_until(STATUS_TIMEOUT, "the status to drop the profile", || {
+        ctx.status().is_some() && !status_has_row(ctx, DEFAULT)
+    })?;
+    ctx.shot("disabled")?;
+
+    ctx.app().click(PROFILE_ENABLED, None)?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.app().wait_gone(PROFILE_DISABLED, None)?;
+    ctx.shot("enabled-again")
+}
+
+fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    open_settings(ctx, SettingsTab::Profiles)?;
+    let pull_only = ctx
+        .copy
+        .get("profiles_settings_mode_pull_only")?
+        .to_string();
+    choose(ctx, MODE, &pull_only)?;
+    let title = format(
+        ctx,
+        "profiles_settings_confirm_mode_title_format",
+        &[sync_mode::PULL_ONLY, DEFAULT],
+    )?;
+    wait_question(ctx, &title)?;
+    let question = mode_question(ctx, DEFAULT)?
+        .ok_or_else(|| Failure::new("the app asks, and the daemon has no question"))?;
+    let words = question["question"].as_str().unwrap_or_default();
+    ensure!(
+        ctx.app().exists(&format!("value={words}"), Some(QUESTION)),
+        "the question does not say what the daemon says: \"{words}\""
+    );
+    ctx.shot("the-question")?;
+
+    answer(ctx, CANCEL)?;
+    let waits = format(
+        ctx,
+        "profiles_settings_mode_waits_format",
+        &[sync_mode::PULL_ONLY],
+    )?;
+    ctx.app().wait(
+        MODE_WAITS,
+        None,
+        READ_TIMEOUT,
+        &format!("the tab to say \"{waits}\""),
+        |node| node.text() == waits,
+    )?;
+    ensure!(
+        mode_question(ctx, DEFAULT)?.is_some(),
+        "Cancel answered the question of the daemon"
+    );
+    ctx.shot("waits")?;
+
+    ctx.app().click(USE_TWO_WAY, None)?;
+    wait_until(PROCESS_TIMEOUT, "the profile to be two-way again", || {
+        listed(ctx, DEFAULT)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row["syncMode"] == sync_mode::TWO_WAY)
+            && mode_question(ctx, DEFAULT).is_ok_and(|question| question.is_none())
+    })?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.app().wait_gone(MODE_WAITS, None)?;
+    ctx.shot("two-way")
+}
+
+fn profile_mode_enable(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILE: &str = "cloud-only.txt";
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    open_settings(ctx, SettingsTab::Profiles)?;
+    let push_only = ctx
+        .copy
+        .get("profiles_settings_mode_push_only")?
+        .to_string();
+    choose(ctx, MODE, &push_only)?;
+    let title = format(
+        ctx,
+        "profiles_settings_confirm_mode_title_format",
+        &[sync_mode::PUSH_ONLY, DEFAULT],
+    )?;
+    wait_question(ctx, &title)?;
+    answer(ctx, CONFIRM)?;
+    wait_until(PROCESS_TIMEOUT, "the daemon to take the answer", || {
+        mode_question(ctx, DEFAULT).is_ok_and(|question| question.is_none())
+    })?;
+    ensure!(
+        listed(ctx, DEFAULT)?.is_some_and(|row| row["syncMode"] == sync_mode::PUSH_ONLY),
+        "the profile is not push-only after the confirmation"
+    );
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    for counter in [MIRROR_OVERWRITTEN, MIRROR_REMOVED] {
+        ctx.app().wait(
+            counter,
+            None,
+            STATUS_TIMEOUT,
+            &format!("`{counter}` to count nothing yet"),
+            |node| node.text() == "0",
+        )?;
+    }
+    ctx.shot("push-only")?;
+
+    // A file in the cloud folder alone is what a push-only mirror
+    // removes.
+    ctx.guest
+        .sh_ok(&format!("echo cloud > ~/{CLOUD_ROOT}/{FILE}"))?;
+    ctx.app().wait(
+        MIRROR_REMOVED,
+        None,
+        STATUS_TIMEOUT,
+        "the tab to count the file that the mirror removed",
+        |node| node.text() == "1",
+    )?;
+    ensure!(
+        ctx.guest
+            .succeeds(&format!("test ! -e ~/{CLOUD_ROOT}/{FILE}")),
+        "the tab counts a removal, and the file is still in the cloud folder"
+    );
+    ctx.shot("a-removal-counted")
+}
+
+fn cloud_folder_change(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = home(ctx)?;
+    let old = format!("{home}/{CLOUD_ROOT}");
+    let new = format!("{home}/VaporTest/cloud-2");
+    ctx.guest.sh_ok(&format!("mkdir -p \"{new}\""))?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    open_settings(ctx, SettingsTab::Profiles)?;
+    let title = format(
+        ctx,
+        "profiles_settings_change_cloud_title_format",
+        &[DEFAULT],
+    )?;
+    let words = sentences(
+        ctx,
+        &[
+            ("profiles_settings_change_asks_format", &[DEFAULT, &new]),
+            ("profiles_settings_change_keeps_both", &[]),
+            ("profiles_settings_change_old_stays_format", &[&old]),
+        ],
+    )?;
+
+    choose_in_panel(ctx, CHANGE_CLOUD, "~/VaporTest/cloud-2")?;
+    wait_folder_question(ctx, &title, &words)?;
+    ctx.shot("the-question")?;
+    answer(ctx, CANCEL)?;
+    ensure!(
+        listed(ctx, DEFAULT)?.is_some_and(|row| row["cloudRoot"] == old),
+        "Cancel changed the cloud folder"
+    );
+
+    choose_in_panel(ctx, CHANGE_CLOUD, "~/VaporTest/cloud-2")?;
+    wait_folder_question(ctx, &title, &words)?;
+    answer(ctx, CONFIRM)?;
+    wait_listed(ctx, DEFAULT, "cloudRoot", &new)?;
+    ctx.app().wait(
+        CLOUD_FOLDER,
+        None,
+        READ_TIMEOUT,
+        &format!("the tab to show \"{new}\""),
+        |node| node.text() == new,
+    )?;
+    wait_until(STATUS_TIMEOUT, "the daemon to ask about the folder", || {
+        root_question(ctx, DEFAULT).unwrap_or(false)
+    })?;
+    ctx.shot("changed")
+}
+
+fn local_folder_change(ctx: &mut Ctx) -> Result<(), Failure> {
+    const KEPT: &str = "kept.txt";
+    let home = home(ctx)?;
+    let old = format!("{home}/{LOCAL_ROOT}");
+    let new = format!("{home}/VaporTest/local-2");
+    ctx.guest.sh_ok(&format!("mkdir -p \"{new}\""))?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.guest.sh_ok(&format!("echo kept > \"{old}/{KEPT}\""))?;
+    open_settings(ctx, SettingsTab::Profiles)?;
+    let title = format(
+        ctx,
+        "profiles_settings_change_local_title_format",
+        &[DEFAULT],
+    )?;
+    let words = sentences(
+        ctx,
+        &[
+            ("profiles_settings_change_asks_format", &[DEFAULT, &new]),
+            ("profiles_settings_change_keeps_both", &[]),
+            ("profiles_settings_change_old_stays_format", &[&old]),
+            ("profiles_settings_change_back", &[]),
+            ("profiles_settings_change_moved_format", &[&new]),
+        ],
+    )?;
+
+    choose_in_panel(ctx, CHANGE_LOCAL, "~/VaporTest/local-2")?;
+    wait_folder_question(ctx, &title, &words)?;
+    ctx.shot("the-question")?;
+    answer(ctx, CONFIRM)?;
+    wait_listed(ctx, DEFAULT, "localRoot", &new)?;
+    ctx.app().wait(
+        LOCAL_FOLDER,
+        None,
+        READ_TIMEOUT,
+        &format!("the tab to show \"{new}\""),
+        |node| node.text() == new,
+    )?;
+    wait_until(STATUS_TIMEOUT, "the daemon to ask about the folder", || {
+        root_question(ctx, DEFAULT).unwrap_or(false)
+    })?;
+    ensure!(
+        ctx.guest.succeeds(&format!("test -e \"{old}/{KEPT}\"")),
+        "the old folder lost `{KEPT}`"
+    );
+    ctx.shot("changed")
+}
+
+/// Writes a file in both folders of the second profile, then removes it
+/// on one side so that sync puts the other copy in a trash.
+fn trash_a_file(ctx: &Ctx, file: &str, remove_from: &str) -> Result<(), Failure> {
+    ctx.guest
+        .sh_ok(&format!("echo {file} > ~/{WORK_LOCAL}/{file}"))?;
+    wait_until(
+        STATUS_TIMEOUT,
+        &format!("`{file}` to reach the cloud folder"),
+        || {
+            ctx.guest
+                .succeeds(&format!("test -e ~/{WORK_CLOUD}/{file}"))
+        },
+    )?;
+    ctx.guest.sh_ok(&format!("rm ~/{remove_from}/{file}"))?;
+    wait_until(
+        STATUS_TIMEOUT,
+        &format!("sync to remove the other copy of `{file}`"),
+        || {
+            ctx.guest.succeeds(&format!(
+                "test ! -e ~/{WORK_LOCAL}/{file} && test ! -e ~/{WORK_CLOUD}/{file}"
+            ))
+        },
+    )
+}
+
+fn profile_remove(ctx: &mut Ctx) -> Result<(), Failure> {
+    const KEPT: &str = "kept.txt";
+    open_settings(ctx, SettingsTab::Profiles)?;
+    add_work(ctx)?;
+    ctx.guest
+        .sh_ok(&format!("echo kept > ~/{WORK_LOCAL}/{KEPT}"))?;
+    wait_until(STATUS_TIMEOUT, "the file to reach the cloud folder", || {
+        ctx.guest
+            .succeeds(&format!("test -e ~/{WORK_CLOUD}/{KEPT}"))
+    })?;
+    // One file in the trash of this Mac, and one in the trash of the
+    // cloud folder.
+    trash_a_file(ctx, "old-notes.txt", WORK_CLOUD)?;
+    trash_a_file(ctx, "old-draft.txt", WORK_LOCAL)?;
+
+    select_profile(ctx, WORK)?;
+    ctx.app().click(REMOVE_PROFILE, None)?;
+    let title = format(ctx, "profiles_settings_remove_title_format", &[WORK.1])?;
+    wait_question(ctx, &title)?;
+    ctx.shot("the-question")?;
+    answer(ctx, CANCEL)?;
+    ensure!(listed(ctx, WORK.0)?.is_some(), "Cancel removed the profile");
+
+    ctx.app().click(REMOVE_PROFILE, None)?;
+    wait_question(ctx, &title)?;
+    answer(ctx, CONFIRM)?;
+    let removed = format(ctx, "profiles_settings_removed_format", &[WORK.1])?;
+    ctx.app().wait(
+        REMOVED,
+        None,
+        STATUS_TIMEOUT,
+        &format!("the tab to say \"{removed}\""),
+        |node| node.text().contains(&removed),
+    )?;
+    ctx.app().wait_gone(&profile_row(WORK.0), None)?;
+    ensure!(
+        listed(ctx, WORK.0)?.is_none(),
+        "`vapor profiles list` still has the profile"
+    );
+    ensure!(
+        group(ctx, KEY_PROFILES)?
+            .as_array()
+            .is_none_or(|rows| rows.iter().all(|row| row["id"] != WORK.0)),
+        "vapor.json still has the profile"
+    );
+    for root in [WORK_LOCAL, WORK_CLOUD] {
+        ensure!(
+            ctx.guest.succeeds(&format!("test -e ~/{root}/{KEPT}")),
+            "the removal took `{KEPT}` out of ~/{root}"
+        );
+    }
+
+    // The trash of this Mac is the one of Vapor, which empties itself;
+    // the one of the cloud folder keeps its files.
+    for (index, key) in [
+        (0, "profiles_settings_removed_trash_purged"),
+        (1, "profiles_settings_removed_trash_kept"),
+    ] {
+        let words = ctx.copy.get(key)?.to_string();
+        ctx.app().wait(
+            &format!("value~={words}"),
+            Some(&format!("id=settings.profile.removed.trash.{index}")),
+            READ_TIMEOUT,
+            &format!("trash folder {index} to say \"{words}\""),
+            Node::is_on_screen,
+        )?;
+    }
+    ctx.shot("removed")
+}
+
+/// The directory of the sync state of the second profile.
+fn work_state() -> String {
+    format!("~/.vapor/state/profiles/{}", WORK.0)
+}
+
+/// Removes the second profile while its sync state cannot be deleted,
+/// and waits for the row of the removal.
+fn remove_while_locked(ctx: &mut Ctx, row: &str) -> Result<(), Failure> {
+    select_profile(ctx, WORK)?;
+    ctx.app().click(REMOVE_PROFILE, None)?;
+    wait_question(
+        ctx,
+        &format(ctx, "profiles_settings_remove_title_format", &[WORK.1])?,
+    )?;
+    answer(ctx, CONFIRM)?;
+    let waits = ctx
+        .copy
+        .get("profiles_settings_removal_format")?
+        .replace("%@", "");
+    ctx.app().wait(
+        &format!("value~={}", waits.trim()),
+        Some(row),
+        STATUS_TIMEOUT,
+        "the row of the removal to say what it waits for",
+        Node::is_on_screen,
+    )?;
+    ensure!(
+        listed(ctx, WORK.0)?.is_none(),
+        "`vapor profiles list` lists a profile whose removal is under way"
+    );
+    ctx.shot("the-removal-waits")
+}
+
+fn profile_removal_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    let row = format!("id=settings.profiles.removal.{}", WORK.0);
+    open_settings(ctx, SettingsTab::Profiles)?;
+    add_work(ctx)?;
+    // A folder that nobody may change: the removal cannot delete it.
+    ctx.guest.sh_ok(&format!("chflags uchg {}", work_state()))?;
+    let waited = remove_while_locked(ctx, &row);
+    // Always, so that the reset of the next scenario can delete it.
+    let unlocked = ctx.guest.sh_ok(&format!("chflags nouchg {}", work_state()));
+    waited?;
+    unlocked?;
+
+    ctx.app().click(
+        &format!("id=settings.profiles.removal.{}.retry", WORK.0),
+        Some(&row),
+    )?;
+    ctx.app().wait_gone(&row, None)?;
+    ensure!(
+        profile_state(ctx, WORK.0).is_none(),
+        "the status still has the removed profile"
+    );
+    ensure!(
+        ctx.guest.succeeds(&format!("test ! -e {}", work_state())),
+        "the sync state of the removed profile is still there"
+    );
+    ctx.shot("the-removal-is-over")
+}
+
+fn profile_account(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.install()?;
+    ctx.set_profile()?;
+    // A package built with no client of Google Drive takes one from the
+    // environment, which an app gets when it starts.
+    ctx.guest.sh_ok(&format!(
+        "launchctl setenv {} {FAKE_CLIENT_ID} && launchctl setenv {} {FAKE_CLIENT_SECRET}",
+        env::VAPOR_GDRIVE_CLIENT_ID,
+        env::VAPOR_GDRIVE_CLIENT_SECRET
+    ))?;
+    ctx.launch_app()?;
+    ctx.wait_service_running()?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    open_settings(ctx, SettingsTab::Profiles)?;
+    ctx.wait_text(ACCOUNT, None, "profiles_settings_no_account", READ_TIMEOUT)?;
+    ensure!(
+        ctx.app().lacks(SIGN_IN, None),
+        "a profile with its cloud folder on a disk offers a sign-in"
+    );
+    ctx.shot("no-account")?;
+
+    let (id, name) = WORK;
+    ctx.vapor_ok(&format!(
+        "profiles add --id {id} --name {name} --provider gdrive \
+         --local \"$HOME/{WORK_LOCAL}\" --cloud /Work"
+    ))?;
+    ctx.app().wait_for(&profile_row(id), None)?;
+    select_profile(ctx, WORK)?;
+    let signed_out = format(
+        ctx,
+        "profiles_settings_signed_out_format",
+        &["Google Drive"],
+    )?;
+    ctx.app().wait(
+        ACCOUNT,
+        None,
+        STATUS_TIMEOUT,
+        &format!("the tab to say \"{signed_out}\""),
+        |node| node.text() == signed_out,
+    )?;
+    ctx.app().wait_for(SIGN_IN, None)?;
+    ctx.shot("signed-out")?;
+
+    // Cancel of a setup opened here signs out only what that setup
+    // stored: the profile that exists keeps its entry and its state.
+    let before = profile_entry(ctx, id)?;
+    ensure!(!before.is_null(), "vapor.json has no entry for {id}");
+    ctx.app().click(ADD_PROFILE, None)?;
+    ctx.app().wait_for(SETUP_WINDOW, None)?;
+    ctx.shot("the-setup")?;
+    ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;
+    ctx.app().wait_gone(SETUP_WINDOW, None)?;
+    ensure!(
+        profile_entry(ctx, id)? == before,
+        "Cancel of the setup changed the entry of {id}"
+    );
+    let signed_in = sign_in_state(ctx, id)?;
+    ensure!(
+        signed_in == auth::STATE_SIGNED_OUT,
+        "after Cancel of the setup, {id} is {signed_in}"
+    );
+    Ok(())
+}
+
+/// The entry of a profile in `vapor.json`, or `null` when it has none.
+fn profile_entry(ctx: &Ctx, id: &str) -> Result<Value, Failure> {
+    Ok(group(ctx, KEY_PROFILES)?
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["id"] == id))
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// The state that `vapor auth status --json` gives a profile.
+fn sign_in_state(ctx: &Ctx, id: &str) -> Result<String, Failure> {
+    let report: Value = serde_json::from_str(&ctx.vapor_ok("auth status --json")?)?;
+    Ok(report["profiles"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["profileId"] == id))
+        .and_then(|row| row["state"].as_str())
+        .unwrap_or_default()
+        .to_string())
+}

@@ -1475,7 +1475,7 @@ impl LimitField {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeOutcome {
     /// The profile as it is after the command.
@@ -1483,6 +1483,10 @@ pub struct ChangeOutcome {
     /// `false` when the profile was already as the command asks, and
     /// nothing was written.
     pub changed: bool,
+    /// The question that the profile waits for after `enable` or `set`:
+    /// a one-way mode with no confirmation for these two folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<DecisionJson>,
     #[serde(skip)]
     change: Change,
     /// What a `set` changed: the folders, the provider, or the mode,
@@ -1652,6 +1656,7 @@ pub fn change(
             |profile: &ResolvedProfile, config: &VaporConfig, changed: bool| ChangeOutcome {
                 profile: row(profile, config),
                 changed,
+                question: None,
                 change: change.clone(),
                 scope_changed: false,
                 limits_changed: false,
@@ -1765,6 +1770,21 @@ pub fn change(
         // another one, is not enabled.
         let after_config = vapor_shared::config::load_from_document(&document).config;
         let after = vapor_daemon::profiles::resolve_profiles(&after_config);
+        let changed = after
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .ok_or_else(|| {
+                ProfilesError::UnreadableConfig(format!(
+                    "profile '{profile_id}' is not in the edited file"
+                ))
+            })?;
+        // First, so that a folder that cannot be one is refused with
+        // the code of its problem, whichever of two profiles the daemon
+        // would stop. The neighbours are the other profiles as they
+        // run now.
+        if matches!(change, Change::Set(_) | Change::Enable) {
+            check_as_add_does(changed, &after_config, &before)?;
+        }
         let new_problem = after.iter().find_map(|profile| {
             let had = before
                 .iter()
@@ -1782,18 +1802,9 @@ pub fn change(
                 format!("profile {id} could not run next to it: {problem}")
             }));
         }
-        let changed = after
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .ok_or_else(|| {
-                ProfilesError::UnreadableConfig(format!(
-                    "profile '{profile_id}' is not in the edited file"
-                ))
-            })?;
         let mut scope_changed = false;
         let mut limits_changed = false;
         if matches!(change, Change::Set(_)) {
-            check_as_add_does(changed, &after)?;
             // What reads the same to the daemon is no change: another
             // spelling of a path composes no profile again.
             scope_changed = changed.provider_kind.trim() != current.provider_kind.trim()
@@ -1821,6 +1832,30 @@ pub fn change(
     })
 }
 
+/// The question of the one-way mode of profile `profile_id`, opened
+/// when the daemon did not ask it yet: `None` for a profile that does
+/// not run (disabled, or with a problem), for `two-way`, and for a
+/// mirror that has its confirmation. The daemon and this command ask
+/// the same question, so a surface answers the one that it gets here.
+pub fn open_question(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    profile_id: &str,
+    now: SystemTime,
+) -> Result<Option<DecisionJson>, Refusal> {
+    let load = vapor_shared::config::load_from(config_path);
+    let mirror = vapor_daemon::profiles::resolve_profiles(&load.config)
+        .into_iter()
+        .find(|profile| profile.id == profile_id)
+        .filter(|profile| profile.enabled && profile.invalid.is_none())
+        .and_then(|profile| Mirror::of(&profile))
+        .filter(|mirror| mirror.waits(storage));
+    match mirror {
+        Some(mirror) => mirror.ask(&load, storage, now),
+        None => Ok(None),
+    }
+}
+
 /// Each limit in `written` that the daemon does not use as written,
 /// with the value that it uses and where that value comes from. A
 /// value equal to the one in effect holds as written and needs no
@@ -1845,49 +1880,63 @@ fn not_as_written(config: &VaporConfig, written: &[(LimitField, Option<Value>)])
 }
 
 /// What `add` refuses in a new profile, for a profile that `set`
-/// changed, whatever the profile was before the change and whether it
-/// is enabled or not: a profile that cannot run, a local folder that is
-/// no folder, a provider that Vapor does not have, two folders of the
-/// `filesystem` provider that overlap, and a folder that cannot stand
-/// next to the one of another profile.
+/// changed or `enable` turns on, whatever the profile was before and
+/// whether it is enabled or not: a folder that breaks a rule of
+/// `profiles check`, with the code of that rule, then a profile that
+/// cannot run, a local folder that is no folder, and a provider that
+/// Vapor does not have. Like `add`, it looks into no folder.
 fn check_as_add_does(
     changed: &ResolvedProfile,
+    config: &VaporConfig,
     profiles: &[ResolvedProfile],
 ) -> Result<(), ProfilesError> {
     let id = &changed.id;
     let invalid = |reason: String| Err(ProfilesError::Invalid(reason));
+    if let Ok(provider) = known_provider(&changed.provider_kind) {
+        let (local, cloud) = written_folders(config, id);
+        let others: Vec<ResolvedProfile> = profiles
+            .iter()
+            .filter(|profile| profile.id != *id)
+            .cloned()
+            .collect();
+        let folders = check_folders(
+            &others,
+            &provider,
+            local.as_deref(),
+            cloud.as_deref(),
+            changed.scope.sync_mode,
+        );
+        if let Some(problem) = folders.problems.into_iter().next() {
+            return Err(ProfilesError::Folder(problem));
+        }
+    }
     if let Some(problem) = &changed.invalid {
         return invalid(format!("profile {id} cannot run: {problem}"));
     }
-    let Some(local) = &changed.scope.local_root else {
+    if changed.scope.local_root.is_none() {
         return invalid(format!(
             "the local folder of profile {id} is not usable: it has to be a folder path"
         ));
-    };
-    let provider = known_provider(&changed.provider_kind)?;
-    let provider = provider.as_str();
-    if provider == constants::provider::FILESYSTEM
-        && let Some(reason) = vapor_daemon::sync_directories::filesystem_roots_overlap(
-            local,
-            &changed.scope.cloud_root,
-        )
-    {
-        return invalid(format!("invalid sync directories: {reason}"));
     }
-    let others: Vec<ResolvedProfile> = profiles
-        .iter()
-        .filter(|profile| profile.id != *id)
-        .cloned()
-        .collect();
-    match vapor_daemon::profiles::neighbour_problem(
-        &others,
-        provider,
-        local,
-        &changed.scope.cloud_root,
-        changed.scope.sync_mode,
-    ) {
-        Some(problem) => invalid(format!("profile {id} cannot run: {}", problem.into_text())),
-        None => Ok(()),
+    known_provider(&changed.provider_kind).map(drop)
+}
+
+/// The two folders of profile `id` as `config` holds them, with the
+/// values of the top level that the profile takes, before the daemon
+/// resolves them.
+fn written_folders(config: &VaporConfig, id: &str) -> (Option<String>, Option<String>) {
+    match config.profiles.iter().find(|entry| entry.id.trim() == id) {
+        Some(entry) => (
+            entry
+                .local_root
+                .clone()
+                .or_else(|| config.local_root.clone()),
+            entry
+                .cloud_root
+                .clone()
+                .or_else(|| config.cloud_root.clone()),
+        ),
+        None => (config.local_root.clone(), config.cloud_root.clone()),
     }
 }
 
@@ -3968,12 +4017,13 @@ mod tests {
         // value at all, a folder that another profile syncs, and a
         // local folder that is the cloud folder.
         let home_local = list(&path).profiles[0].local_root.clone();
-        for (settings, says) in [
+        for (settings, code, says) in [
             (
                 Settings {
                     provider: Some("dropbox".to_string()),
                     ..Settings::default()
                 },
+                constants::auth::REFUSAL_INVALID_REQUEST,
                 "dropbox",
             ),
             (
@@ -3981,14 +4031,20 @@ mod tests {
                     mode: Some("mirror".to_string()),
                     ..Settings::default()
                 },
+                constants::auth::REFUSAL_INVALID_REQUEST,
                 "mirror",
             ),
-            (Settings::default(), "nothing to change"),
+            (
+                Settings::default(),
+                constants::auth::REFUSAL_INVALID_REQUEST,
+                "nothing to change",
+            ),
             (
                 Settings {
                     local: Some("  ".to_string()),
                     ..Settings::default()
                 },
+                constants::auth::REFUSAL_INVALID_REQUEST,
                 "the local folder is empty",
             ),
             (
@@ -3996,6 +4052,7 @@ mod tests {
                     local: home_local.map(|home| format!("{home}/inside")),
                     ..Settings::default()
                 },
+                constants::folders::PROBLEM_OVERLAP,
                 "home",
             ),
             (
@@ -4003,13 +4060,16 @@ mod tests {
                     cloud: Some(moved.clone()),
                     ..Settings::default()
                 },
+                constants::folders::PROBLEM_OVERLAP,
                 "invalid sync directories",
             ),
         ] {
-            let refused = set(settings.clone()).expect_err("refused");
+            // A folder that breaks a rule of `profiles check` has the
+            // code of that rule.
+            let refused = Refusal::from(set(settings.clone()).expect_err("refused"));
             assert!(
-                matches!(refused, ProfilesError::Invalid(_)) && refused.to_string().contains(says),
-                "{settings:?}: {refused}"
+                refused.code == code && refused.message.contains(says),
+                "{settings:?}: {refused:?}"
             );
         }
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
@@ -4054,21 +4114,33 @@ mod tests {
         assert!(!same.changed);
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
 
-        let refused = |settings: Settings, says: &str| {
-            let error = set(settings.clone()).expect_err("refused");
+        let refused = |settings: Settings, code: &str, says: &str| {
+            let error = Refusal::from(set(settings.clone()).expect_err("refused"));
             assert!(
-                matches!(error, ProfilesError::Invalid(_)) && error.to_string().contains(says),
-                "{settings:?}: {error}"
+                error.code == code && error.message.contains(says),
+                "{settings:?}: {error:?}"
             );
             assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
         };
-        // A local folder that is a file.
+        // What `add` refuses with the code of a folder, `set` refuses
+        // with the same code: a local folder that is a file, and the top
+        // of a Google Drive account.
         refused(
             Settings {
                 local: Some(a_file.display().to_string()),
                 ..Settings::default()
             },
+            constants::folders::PROBLEM_UNUSABLE,
             "not usable",
+        );
+        refused(
+            Settings {
+                provider: Some("gdrive".to_string()),
+                cloud: Some("/".to_string()),
+                ..Settings::default()
+            },
+            constants::folders::PROBLEM_UNUSABLE,
+            "a folder inside Google Drive",
         );
         // Another provider with the cloud folder of this one.
         refused(
@@ -4076,16 +4148,17 @@ mod tests {
                 provider: Some("gdrive".to_string()),
                 ..Settings::default()
             },
+            constants::auth::REFUSAL_INVALID_REQUEST,
             "--provider gdrive --cloud <path>",
         );
         // A profile that is disabled is checked like one that runs.
         change(&path, "work", &Change::Disable).expect("disable");
         let before = std::fs::read_to_string(&path).expect("read");
-        let refused = |settings: Settings, says: &str| {
-            let error = set(settings.clone()).expect_err("refused");
+        let refused = |settings: Settings, code: &str, says: &str| {
+            let error = Refusal::from(set(settings.clone()).expect_err("refused"));
             assert!(
-                matches!(error, ProfilesError::Invalid(_)) && error.to_string().contains(says),
-                "{settings:?}: {error}"
+                error.code == code && error.message.contains(says),
+                "{settings:?}: {error:?}"
             );
             assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
         };
@@ -4094,6 +4167,7 @@ mod tests {
                 local: Some(format!("{home_local}/inside")),
                 ..Settings::default()
             },
+            constants::folders::PROBLEM_OVERLAP,
             "overlaps the one of profile `default`",
         );
 
@@ -4138,6 +4212,60 @@ mod tests {
         assert!(moved.changed);
         let text = moved.render_text();
         assert!(text.contains("vapor decisions list"), "{text}");
+    }
+
+    /// A folder that the system keeps this process out of: `add` writes
+    /// the profile, since the system can let the daemon in, and `set`
+    /// writes it too.
+    #[cfg(unix)]
+    #[test]
+    fn set_writes_a_folder_that_the_system_keeps_out_as_add_does() {
+        use std::os::unix::fs::PermissionsExt;
+        use vapor_providers::folders::{DiskFolders, FolderBrowser};
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        let kept_out = |name: &str| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir(&folder).expect("folder");
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000))
+                .expect("keep out");
+            folder
+        };
+        let (first, second) = (kept_out("first"), kept_out("second"));
+        let look = DiskFolders
+            .look_at(&first.display().to_string())
+            .expect_err("a folder that the system keeps out");
+        assert_eq!(
+            CloudRefusal::from(look).code,
+            constants::folders::REFUSAL_REFUSED
+        );
+
+        let kept = AddRequest {
+            local: Some(first.display().to_string()),
+            ..request(&temp, "kept")
+        };
+        add(&path, &storage(&temp), &kept, None, now()).expect("add writes it");
+        let moved = change(
+            &path,
+            "default",
+            &Change::Set(Settings {
+                local: Some(second.display().to_string()),
+                ..Settings::default()
+            }),
+        )
+        .expect("set writes it");
+        assert!(moved.changed);
+        let written = list(&path).profiles[0].local_root.clone();
+        assert!(
+            written
+                .as_deref()
+                .is_some_and(|local| Path::new(local).ends_with("second")),
+            "{written:?}"
+        );
+        for folder in [first, second] {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755))
+                .expect("let in again");
+        }
     }
 
     #[test]
@@ -4562,12 +4690,18 @@ mod tests {
         )
         .expect("write");
         let before = std::fs::read_to_string(&path).expect("read");
-        let refused = change(&path, "inner", &Change::Enable).expect_err("overlap");
+        // The refusal is the one that `add` gives for these folders.
+        let refused = Refusal::from(change(&path, "inner", &Change::Enable).expect_err("overlap"));
+        assert_eq!(
+            refused.code,
+            constants::folders::PROBLEM_OVERLAP,
+            "{refused:?}"
+        );
         assert!(
             refused
-                .to_string()
-                .starts_with("profile inner cannot run: "),
-            "{refused}"
+                .message
+                .contains("overlaps the one of profile `outer`"),
+            "{refused:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
     }

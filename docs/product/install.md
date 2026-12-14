@@ -100,11 +100,11 @@ change comes before the password, so you can stop at each of the two.
 `vapor uninstall --dry-run` shows the same list and removes nothing.
 Run it as yourself, without `sudo`: as root it is refused.
 
-The app does the same from **Settings > Uninstall Vapor…**. It shows
-what goes and what stays, with Cancel as the default button, and a box
-to empty the trash, which is off. After Uninstall, macOS asks for the
-password, and the app ends when the command is done. If you cancel the
-password, Vapor stays as it was.
+The app does the same from **Settings > General > Uninstall
+Vapor…**. It shows what goes and what stays, with Cancel as the
+default button, and a box to empty the trash, which is off. After
+Uninstall, macOS asks for the password, and the app ends when the
+command is done. If you cancel the password, Vapor stays as it was.
 
 What goes:
 

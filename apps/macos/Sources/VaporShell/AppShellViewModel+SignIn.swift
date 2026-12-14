@@ -33,6 +33,7 @@ extension AppShellViewModel {
       // user started in the meantime.
       signInCancellations.removeValue(forKey: profile)?.cancel()
       state.signIns[profile] = .stored
+      accountChanged(of: profile)
       logger.info(
         "A sign-in is stored; opening the main window", metadata: ["profile": profile])
       // The window says there that the sign-in is stored.

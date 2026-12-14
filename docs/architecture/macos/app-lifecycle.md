@@ -228,8 +228,9 @@ alone: the command runs again only when that file is another one or
 changed (`SyncProfileReader`). A read at rest looks at the file and
 starts no process for the list. A command that failed for a reason
 outside the file, such as its time limit, runs again at the next read.
-The same answer has `removals`, which the app does not read: a removal
-of a profile ends with no change of `vapor.json`.
+The same answer has `removals`. Only the Profiles tab of Settings reads
+them (below), because a removal of a profile ends with no change of
+`vapor.json`.
 
 The timer finds no change on a quiet device, and its read stays at two
 processes.
@@ -340,3 +341,62 @@ for each other cause.
 
 A setting that could not be written keeps its message until the next
 action, because no read of the daemon speaks of it.
+
+## Settings
+
+The Settings window is the `Settings` scene of SwiftUI: one window with
+a toolbar of four tabs, each a grouped form, as the settings of a Mac
+app are. General holds start at login, the language, the limits of the
+device, the background service, and, at its end, "Uninstall Vapor…".
+Ignore rules and Trash hold their
+groups of `vapor.json`. Profiles has a list of the profiles on the left
+and the selected one on the right. An action with no undo, the removal
+of a profile and the confirmation of a one-way mode, asks first in an
+alert whose button has the destructive style. A sign-out asks in a
+plain alert, because a sign-in brings back what it removes.
+
+A control of General, Ignore rules, or Trash writes one field of its
+group of `vapor.json`, under the lock of the file, and keeps every other
+field. The daemon takes each of them live. The window reads the three
+groups again from the file each time it opens.
+
+While "Uninstall Vapor…" runs its command, the whole window is off, and
+no read or change of a tab starts the CLI or writes a file: also not one
+that a read of the daemon, the end of another read, or a field that
+loses its focus starts. Each of them asks `mayUseTheRuntimeDirectory`
+of the view model first.
+
+A change in Profiles goes through the CLI: `vapor profiles rename|set`
+with the change on stdin, `enable`, `disable`, `remove`, and `vapor
+auth logout`, each with `--json`. A refusal shows its message at the
+tab, and a profile that is gone already (`profile-unknown`) is no
+failure. A change to a one-way mode comes back with the question of the
+daemon, and the app shows it at once. After Cancel the profile waits,
+and the tab offers the mode again or two-way.
+
+Change… of a folder takes the folder panel of macOS for a folder on
+the device, and the folder list of the setup in a sheet for a cloud
+that is not on the device. The app then runs `vapor profiles check`
+with the pair of folders that the profile would have, as `profiles set`
+judges it, and one alert says what the daemon does by the side, the
+mode, and what is at the path. A problem of the check, or a folder that
+nobody could look at, stops the change in an alert with OK alone. A
+folder that macOS keeps Vapor out of goes through with the words of the
+setup: macOS asks for access when sync starts. The
+change itself is `vapor profiles set` with the path on stdin. A one-way
+profile then waits for its confirmation with no alert: the question
+about the folder in Decisions comes first. "Add profile…" under the
+list opens the setup of a profile.
+
+The Profiles tab reads more than a read of the daemon gives:
+
+- The account of the selected profile, with `vapor auth account
+  --json`: one time for each profile while the window is open, and
+  again after a sign-in or a sign-out. A provider whose cloud folder is
+  on the device (`cloudOnDevice` of `vapor providers --json`) has no
+  account, and the app asks nothing. The address of the account never
+  goes into the log of the app.
+- The removals that are not over, from `vapor profiles list --json`:
+  when the tab opens, after a removal, and, while one is listed, with
+  each read of the daemon that no further read follows.
+- The counts of a one-way mirror, from the status of each read.

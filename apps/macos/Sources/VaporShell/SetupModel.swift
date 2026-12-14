@@ -630,7 +630,7 @@ public final class SetupModel: ObservableObject {
     let manager = self.manager
     writes.async { [weak self] in
       let result = Result {
-        try manager.setMode(profile: oneWay.profileId, mode: VaporConstants.SyncModes.twoWay)
+        _ = try manager.setMode(VaporConstants.SyncModes.twoWay, profile: oneWay.profileId)
       }
       DispatchQueue.main.async { self?.oneWayEnded(result, oneWay) }
     }

@@ -10,12 +10,14 @@ extension AppShellViewModel {
   /// none), hands its result to `completion`, and reads the daemon.
   /// `profile` is the one that the action is for, `nil` for all of them.
   /// `isSettled` says when the daemon shows the effect of an action that
-  /// worked; the reads until then are bounded.
+  /// worked; the reads until then are bounded. `settledAfter` says it
+  /// from what the action answered, in place of `isSettled`.
   func perform<Value: Sendable>(
     _ action: ShellAction,
     profile: String? = nil,
     on queue: DispatchQueue? = nil,
     until isSettled: @escaping DaemonHealthMonitor.Settled = { reading, _ in reading.isSettled },
+    settledAfter: (@MainActor (Value) -> DaemonHealthMonitor.Settled)? = nil,
     _ operation: @escaping @Sendable (DaemonLifecycleManager) throws -> Value,
     completion: @escaping @MainActor (Result<Value, any Error>) -> Void = { _ in }
   ) {
@@ -31,10 +33,10 @@ extension AppShellViewModel {
           return
         }
         switch result {
-        case .success:
+        case .success(let value):
           self.clearFailure(of: action)
           completion(result)
-          self.healthMonitor.readNow(until: isSettled)
+          self.healthMonitor.readNow(until: settledAfter?(value) ?? isSettled)
         case .failure(let error):
           self.report(error, of: action, profile: profile)
           completion(result)
@@ -47,10 +49,29 @@ extension AppShellViewModel {
   func report(_ error: any Error, of action: ShellAction, profile: String? = nil) {
     state.actionFailure = ActionFailure(
       action: action, profileId: profile, reason: localization.reason(for: error))
-    logger.error(
-      "An action did not work",
-      metadata: ["action": action.rawValue, "error": String(describing: error)]
-    )
+    log(
+      "An action did not work", error,
+      metadata: ["action": action.rawValue, "profile": profile ?? "all"])
+  }
+
+  /// Logs what did not work at the level that it has: INFO for a profile
+  /// that is gone already, which needs nothing more, WARNING for what the
+  /// user can need to act on (no sign-in, no route to the cloud, a cloud
+  /// that does not answer), and ERROR for each other failure.
+  func log(_ message: String, _ error: any Error, metadata: [String: String] = [:]) {
+    var metadata = metadata
+    metadata["error"] = String(describing: error)
+    switch error {
+    case VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _):
+      logger.info(message, metadata: metadata)
+    case VaporCLIServiceError.refused(_, VaporConstants.Profile.accountSignInRequired?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountUnreachable?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountRateLimited?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountNoAnswer?, _):
+      logger.warning(message, metadata: metadata)
+    default:
+      logger.error(message, metadata: metadata)
+    }
   }
 
   /// A command can work and start no daemon, because the crash-loop

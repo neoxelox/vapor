@@ -93,6 +93,7 @@ extension AppShellViewModel {
     applyDecisions(of: reading)
     applyTrash(of: reading)
     notify(about: reading)
+    applyProfileSettings(of: reading)
     // Below are facts about the profiles that last, so a read without a
     // status answer (daemon stopped or restarting) keeps what is known
     // instead of pretending nothing is waiting.

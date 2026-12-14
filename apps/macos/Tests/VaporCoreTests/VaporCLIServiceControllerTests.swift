@@ -136,7 +136,8 @@ func profilesDecodeInTheirOrderWithTheOnesThatDoNotRun() throws {
           {"id": "photos", "name": "Photos", "provider": "filesystem", "syncMode": "pull-only",
            "enabled": false, "problem": "its local folder is not set"}
         ],
-        "problems": ["two profiles have the id `work`; the second one is skipped"]
+        "problems": ["two profiles have the id `work`; the second one is skipped"],
+        "removals": []
       }
       """
   )
@@ -147,16 +148,19 @@ func profilesDecodeInTheirOrderWithTheOnesThatDoNotRun() throws {
       SyncProfile(
         id: "work", name: "Work", providerKind: "gdrive", localRoot: "/Users/alice/Work",
         cloudRoot: "Work"),
-      SyncProfile(id: "photos", name: "Photos", providerKind: "filesystem", isEnabled: false),
+      SyncProfile(
+        id: "photos", name: "Photos", providerKind: "filesystem", syncMode: "pull-only",
+        isEnabled: false),
     ])
   #expect(runner.invocations == [["profiles", "list", "--json"]])
 
-  runner.standardOutput = #"{"profiles":[],"problems":[]}"#
+  runner.standardOutput = #"{"profiles":[],"problems":[],"removals":[]}"#
   #expect(try controller.profiles().isEmpty)
 
   // A file that cannot be read names no profile, and the install can
   // have some all the same.
-  runner.standardOutput = #"{"profiles":[],"problems":["vapor.json cannot be read"]}"#
+  runner.standardOutput =
+    #"{"profiles":[],"problems":["vapor.json cannot be read"],"removals":[]}"#
   #expect(
     throws: VaporCLIServiceError.refused(
       arguments: ["profiles", "list", "--json"], code: nil, reason: "vapor.json cannot be read")
@@ -282,6 +286,8 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
   var invocations: [[String]] = []
   /// The bound each invocation asked for; `nil` for the default one.
   var timeouts: [Int?] = []
+  /// What each invocation got on its standard input.
+  var inputs: [Data?] = []
   var standardOutput: String
   var standardError: String
   var exitCode: Int32
@@ -295,6 +301,7 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
   func run(arguments: [String]) throws -> VaporCLIResult {
     invocations.append(arguments)
     timeouts.append(nil)
+    inputs.append(nil)
     return VaporCLIResult(
       exitCode: exitCode,
       standardOutput: standardOutput,
@@ -303,11 +310,19 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
   }
 
   func run(
-    arguments: [String], input _: Data?, timeoutSeconds: Int, cancellation _: VaporCLICancellation
+    arguments: [String], input: Data?, timeoutSeconds: Int, cancellation _: VaporCLICancellation
   ) throws -> VaporCLIResult {
     let result = try run(arguments: arguments)
     timeouts[timeouts.count - 1] = timeoutSeconds
+    inputs[inputs.count - 1] = input
     return result
+  }
+
+  /// The JSON object that the last invocation got on its standard input.
+  var lastInput: [String: String]? {
+    inputs.last.flatMap { $0 }.flatMap {
+      try? JSONDecoder().decode([String: String].self, from: $0)
+    }
   }
 }
 
@@ -1174,4 +1189,165 @@ func ignoredPathsDecodeTheRuleAndTheFoldersOnAnotherDisk() throws {
           IgnoredPath(path: "/Users/test/Sync/Disk", isFolder: true, rule: nil),
         ],
         isTruncated: false, daemonAnswered: false, otherVolumeFoldersNotListed: 3))
+}
+
+// MARK: - The profiles of the Settings window
+// The JSON fixtures mirror the shapes that core/cli/tests/binary.rs
+// locks for `vapor profiles`, `vapor auth`, and `vapor providers`.
+
+private let changedRow = """
+  {"id": "default", "name": "Café", "provider": "filesystem", "localRoot": "/Users/alice/Vapor",
+   "cloudRoot": "/Volumes/Disk/Vapor", "syncMode": "pull-only", "enabled": true}
+  """
+
+@Test
+func aChangeOfAProfileSendsWhatTheUserTypedOnItsInput() throws {
+  let runner = ScriptedCLIRunner(standardOutput: #"{"profile": \#(changedRow), "changed": true}"#)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let renamed = try controller.rename(profile: "default", to: "Caf\u{E9}")
+  #expect(runner.invocations.last == ["profiles", "rename", "default", "--stdin", "--json"])
+  #expect(runner.lastInput == ["name": "Caf\u{E9}"])
+  #expect(renamed.changed)
+  #expect(renamed.profile.name == "Café")
+  #expect(renamed.question == nil)
+
+  _ = try controller.setEnabled(false, profile: "default")
+  #expect(runner.invocations.last == ["profiles", "disable", "default", "--json"])
+  #expect(runner.inputs.last == .some(nil))
+  _ = try controller.setEnabled(true, profile: "default")
+  #expect(runner.invocations.last == ["profiles", "enable", "default", "--json"])
+
+  // To a one-way mode the answer has the question that the profile
+  // waits for.
+  runner.standardOutput = """
+    {"profile": \(changedRow), "changed": true,
+     "question": {"profileId": "default", "id": 4, "mark": "m-4", "kind": "one-way-mode",
+       "scope": "profile", "path": null, "question": "pull-only replaces what differs.",
+       "options": [{"key": "enable", "label": "Enable pull-only", "loss": "permanent"}],
+       "evidence": {}, "createdAtMs": 1700000000000, "resolvedAtMs": null, "choice": null,
+       "appliedAtMs": null}}
+    """
+  let set = try controller.setMode("pull-only", profile: "default")
+  #expect(runner.invocations.last == ["profiles", "set", "default", "--stdin", "--json"])
+  #expect(runner.lastInput == ["mode": "pull-only"])
+  #expect(set.profile.syncMode == "pull-only")
+  #expect(set.question?.kind == VaporConstants.Decision.oneWayMode)
+  #expect(set.question?.number == 4)
+  #expect(set.question?.mark == "m-4")
+  #expect(set.question?.options.map(\.key) == [VaporConstants.Decision.enable])
+}
+
+@Test
+func aRefusedChangeOfAProfileKeepsItsCode() {
+  let runner = ScriptedCLIRunner(
+    standardOutput: #"{"code": "folder-shared", "message": "profile other has this folder"}"#,
+    exitCode: 1)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  #expect(
+    throws: VaporCLIServiceError.refused(
+      arguments: ["profiles", "set", "default", "--stdin", "--json"], code: "folder-shared",
+      reason: "profile other has this folder")
+  ) {
+    try controller.setMode("two-way", profile: "default")
+  }
+}
+
+@Test
+func aSignOutSaysWhetherThereWasASignIn() throws {
+  let runner = ScriptedCLIRunner(standardOutput: #"{"profileId": "work", "removed": true}"#)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  #expect(try controller.signOut(profile: "work"))
+  #expect(runner.invocations.last == ["auth", "logout", "--profile", "work", "--json"])
+  runner.standardOutput = #"{"profileId": "work", "removed": false}"#
+  #expect(try !controller.signOut(profile: "work"))
+}
+
+@Test
+func aRemovalNamesWhatStaysAndWhatItWaitsFor() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {"removed": "work", "localRoot": "/Users/alice/Work", "cloudRoot": "Work", "ending": true,
+       "waitsFor": {"code": "state", "message": "a file of its sync state cannot be deleted"},
+       "trash": [{"location": "device", "path": "/Users/alice/.vapor/trash/work"}],
+       "unreadTrash": [{"profileId": "work", "location": "cloud", "path": "/Volumes/Disk/Work",
+         "code": "unreadable", "reason": "Permission denied (os error 13)"}]}
+      """)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let removed = try controller.removeProfile("work")
+
+  #expect(runner.invocations == [["profiles", "remove", "work", "--yes", "--json"]])
+  #expect(
+    removed
+      == RemovedProfile(
+        id: "work", name: "work", localRoot: "/Users/alice/Work", cloudRoot: "Work",
+        waitsFor: RemovalWait(
+          code: VaporConstants.Profile.removalWaitsForState,
+          message: "a file of its sync state cannot be deleted"),
+        trash: [RemovedTrashFolder(location: .device, path: "/Users/alice/.vapor/trash/work")],
+        unreadTrash: [
+          UnreadTrash(
+            place: TrashPlace(profileId: "work", location: .cloud), path: "/Volumes/Disk/Work",
+            reason: "Permission denied (os error 13)")
+        ]))
+}
+
+@Test
+func theRemovalsThatAreNotOverComeWithTheListOfProfiles() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {"profiles": [], "problems": [],
+       "removals": [{"id": "work", "waitsFor": {"code": "work", "message": "its last upload"}}]}
+      """)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  #expect(
+    try controller.profileRemovals() == [
+      OpenRemoval(
+        id: "work",
+        waitsFor: RemovalWait(
+          code: VaporConstants.Profile.removalWaitsForWork, message: "its last upload"))
+    ])
+  #expect(runner.invocations == [["profiles", "list", "--json"]])
+}
+
+/// macOS gives a command each argument with its accents decomposed, so a
+/// name goes on the standard input, where it keeps the letters that the
+/// user typed.
+@Test
+func aNameReachesTheCommandWithTheLettersThatTheUserTyped() throws {
+  // Answers with the bytes of its input as the name.
+  let cli = try scriptedCLI(
+    #"""
+    #!/bin/sh
+    printf '{"profile":{"id":"default","name":"%s","provider":"filesystem","syncMode":"two-way","enabled":true},"changed":true}' "$(od -An -v -tx1 | tr -d ' \n')"
+    """#)
+  defer { try? FileManager.default.removeItem(at: cli.deletingLastPathComponent()) }
+  let controller = VaporCLIServiceController(runner: ProcessVaporCLIRunner(cliExecutableURL: cli))
+
+  let hex = { (text: String) in text.utf8.map { String(format: "%02x", $0) }.joined() }
+  for name in ["caf\u{E9}", "cafe\u{301}"] {
+    let given = try controller.rename(profile: "default", to: name).profile.name
+    #expect(given == hex(#"{"name":"\#(name)"}"#))
+  }
+}
+
+@Test
+func theStatusSaysWhatAMirrorChanged() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {"run": {"state": "running"}, "throttle": {"state": "idle"}, "provider": "filesystem",
+       "profiles": [
+         {"id": "photos", "provider": "filesystem", "run": {"state": "running"},
+          "mirror": {"reverts": 3, "deletes": 2}},
+         {"id": "work", "provider": "gdrive", "run": {"state": "running"}}]}
+      """)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let profiles = try controller.daemonStatus().profiles
+
+  #expect(profiles.map(\.mirror) == [MirrorCounts(reverts: 3, deletes: 2), .none])
 }

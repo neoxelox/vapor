@@ -220,19 +220,20 @@ func theSignInOfANewProfileNamesItsProviderAndItsId() throws {
     standardOutput: #"{"profileId":"default","provider":"gdrive","state":"signed-in"}"#)
   runner.answers["auth account"] = .init(
     standardOutput: #"{"profileId":"photos","provider":"gdrive","email":"mary@example.com"}"#)
+  runner.answers["auth logout"] = .init(standardOutput: #"{"profileId":"photos","removed":true}"#)
   let controller = VaporCLIServiceController(runner: runner)
 
   try controller.signIn(provider: "gdrive", profile: nil, cancellation: .init())
   try controller.signIn(provider: "gdrive", profile: "photos", cancellation: .init())
   #expect(try controller.account(profile: "photos") == "mary@example.com")
-  try controller.signOut(profile: "photos")
+  #expect(try controller.signOut(profile: "photos"))
 
   #expect(
     runner.invocations == [
       ["auth", "login", "--provider", "gdrive", "--browser", "--json"],
       ["auth", "login", "--provider", "gdrive", "--profile", "photos", "--browser", "--json"],
       ["auth", "account", "--profile", "photos", "--json"],
-      ["auth", "logout", "--profile", "photos"],
+      ["auth", "logout", "--profile", "photos", "--json"],
     ])
 }
 
@@ -319,7 +320,6 @@ func anAddedProfileHasItsIdAndTheQuestionOfItsMode() throws {
     NewProfile(
       id: "photos", name: "Photos", provider: "gdrive", local: "/a", cloud: "/b",
       mode: "pull-only"))
-  try controller.setMode(profile: "photos", mode: "two-way")
 
   #expect(added.id == "photos")
   #expect(added.question?.profileId == "photos")
@@ -332,11 +332,7 @@ func anAddedProfileHasItsIdAndTheQuestionOfItsMode() throws {
         "mode": "pull-only",
       ]
     ])
-  #expect(
-    runner.invocations == [
-      ["profiles", "add", "--stdin", "--json"],
-      ["profiles", "set", "photos", "--mode", "two-way", "--json"],
-    ])
+  #expect(runner.invocations == [["profiles", "add", "--stdin", "--json"]])
 }
 
 @Test

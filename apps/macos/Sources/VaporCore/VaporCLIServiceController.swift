@@ -280,11 +280,76 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       throw VaporCLIServiceError.refused(
         arguments: arguments, code: nil, reason: response.problems.joined(separator: "; "))
     }
-    return response.profiles.map {
-      SyncProfile(
-        id: $0.id, name: $0.name, providerKind: $0.provider, localRoot: $0.localRoot,
-        cloudRoot: $0.cloudRoot, isEnabled: $0.enabled)
+    return response.profiles.map(\.syncProfile)
+  }
+
+  public func profileRemovals() throws -> [OpenRemoval] {
+    let arguments = ["profiles", "list", "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: ProfilesListResponse = try decode(data: data, arguments: arguments)
+    return response.removals.map {
+      OpenRemoval(
+        id: $0.id, waitsFor: RemovalWait(code: $0.waitsFor.code, message: $0.waitsFor.message))
     }
+  }
+
+  public func rename(profile: String, to name: String) throws -> ProfileChange {
+    try changeProfile(["rename", profile, "--stdin"], input: ["name": name])
+  }
+
+  public func setEnabled(_ enabled: Bool, profile: String) throws -> ProfileChange {
+    try changeProfile([enabled ? "enable" : "disable", profile], input: nil)
+  }
+
+  public func setMode(_ mode: String, profile: String) throws -> ProfileChange {
+    try changeProfile(["set", profile, "--stdin"], input: ["mode": mode])
+  }
+
+  public func setFolder(_ folder: SetupFolder, to path: String, profile: String) throws
+    -> ProfileChange
+  {
+    try changeProfile(["set", profile, "--stdin"], input: [folder.rawValue: path])
+  }
+
+  /// Runs `vapor profiles <command> --json`, with `input` as the JSON
+  /// object on its standard input: each text that the user typed or
+  /// chose goes there, so it reaches `vapor.json` with its own letters.
+  private func changeProfile(
+    _ command: [String], input: [String: String]?
+  ) throws -> ProfileChange {
+    let arguments = ["profiles"] + command + ["--json"]
+    logRun(arguments)
+    let result = try runner.run(
+      arguments: arguments, input: try input.map { try JSONEncoder().encode($0) },
+      timeoutSeconds: ProcessVaporCLIRunner.timeoutSeconds, cancellation: VaporCLICancellation())
+    let response: ProfileChangeResponse = try decode(
+      data: output(of: result, arguments: arguments), arguments: arguments)
+    return ProfileChange(
+      profile: response.profile.syncProfile, changed: response.changed,
+      question: response.question?.openQuestion)
+  }
+
+  public func signOut(profile: String) throws -> Bool {
+    let arguments = ["auth", "logout", "--profile", profile, "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: SignedOutResponse = try decode(data: data, arguments: arguments)
+    return response.removed
+  }
+
+  public func removeProfile(_ profile: String) throws -> RemovedProfile {
+    let arguments = ["profiles", "remove", profile, "--yes", "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: RemoveResponse = try decode(data: data, arguments: arguments)
+    return RemovedProfile(
+      id: response.removed, name: response.removed, localRoot: response.localRoot,
+      cloudRoot: response.cloudRoot,
+      waitsFor: response.waitsFor.map { RemovalWait(code: $0.code, message: $0.message) },
+      trash: response.trash.map { RemovedTrashFolder(location: $0.location, path: $0.path) },
+      unreadTrash: response.unreadTrash.map {
+        UnreadTrash(
+          place: TrashPlace(profileId: $0.profileId, location: $0.location), path: $0.path,
+          reason: $0.reason)
+      })
   }
 
   /// How much longer than the CLI waits for the consent the app waits
@@ -794,6 +859,12 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let throttle: StateReason?
       let ignoredPaths: UInt64?
       let waitingForWriter: WriterWait?
+      let mirror: Mirror?
+    }
+
+    struct Mirror: Decodable {
+      let reverts: UInt64?
+      let deletes: UInt64?
     }
 
     struct Ceiling: Decodable {
@@ -876,7 +947,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           throttle: profile.throttle.map { Throttle(state: $0.state, reason: $0.reason ?? "") },
           ignoredPaths: profile.ignoredPaths,
           filesStillWritten: (profile.waitingForWriter?.local ?? 0)
-            + (profile.waitingForWriter?.cloud ?? 0)
+            + (profile.waitingForWriter?.cloud ?? 0),
+          mirror: MirrorCounts(
+            reverts: profile.mirror?.reverts ?? 0, deletes: profile.mirror?.deletes ?? 0)
         )
       }
     }
@@ -914,19 +987,66 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
   }
 
+  /// Mirrors `core/cli/src/commands/profiles.rs::ProfileRow`.
+  private struct ProfileResponse: Decodable {
+    let id: String
+    let name: String
+    let provider: String
+    let localRoot: String?
+    let cloudRoot: String?
+    let syncMode: String
+    let enabled: Bool
+
+    var syncProfile: SyncProfile {
+      SyncProfile(
+        id: id, name: name, providerKind: provider, localRoot: localRoot, cloudRoot: cloudRoot,
+        syncMode: syncMode, isEnabled: enabled)
+    }
+  }
+
+  /// Mirrors `core/daemon/src/profile_removal.rs::WaitsFor`.
+  private struct WaitsForResponse: Decodable {
+    let code: String
+    let message: String
+  }
+
   /// Mirrors `core/cli/src/commands/profiles.rs::ProfilesListReport`.
   private struct ProfilesListResponse: Decodable {
-    struct Profile: Decodable {
+    struct Removal: Decodable {
       let id: String
-      let name: String
-      let provider: String
-      let localRoot: String?
-      let cloudRoot: String?
-      let enabled: Bool
+      let waitsFor: WaitsForResponse
     }
 
-    let profiles: [Profile]
+    let profiles: [ProfileResponse]
     let problems: [String]
+    let removals: [Removal]
+  }
+
+  /// Mirrors `core/cli/src/commands/profiles.rs::ChangeOutcome`.
+  private struct ProfileChangeResponse: Decodable {
+    let profile: ProfileResponse
+    let changed: Bool
+    let question: DecisionsResponse.Decision?
+  }
+
+  /// Mirrors `core/cli/src/commands/profiles.rs::RemoveOutcome`.
+  private struct RemoveResponse: Decodable {
+    struct Folder: Decodable {
+      let location: TrashLocation
+      let path: String
+    }
+
+    let removed: String
+    let localRoot: String?
+    let cloudRoot: String?
+    let waitsFor: WaitsForResponse?
+    let trash: [Folder]
+    let unreadTrash: [TrashResponse.Unread]
+  }
+
+  /// Mirrors `core/cli/src/commands/auth.rs::SignedOut`.
+  private struct SignedOutResponse: Decodable {
+    let removed: Bool
   }
 
   private func actionCommand(_ action: String) throws -> DaemonLifecycleActionResult {

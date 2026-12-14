@@ -49,15 +49,19 @@ long it waits on stderr, also with `--json`. `auth status --json` has
 the sign-ins of the profiles in `profiles` (`profileId`, `provider`,
 `state`) and the ones that wait for their profile in `pending`
 (`profileId`, `provider`). The sign-in of a profile whose removal is
-not over is in neither: the removal deletes it. On a host with no secret store it has the
-reason in `problem`, and no sign-in can be made. A refusal of the two
-is `{"code", "message"}` with `--json`:
+not over is in neither: the removal deletes it. On a host with no
+secret store, `auth status --json` has the reason in `problem`, and no
+sign-in can be made. `auth logout --json` gives `profileId` and
+`removed`, which is false when there was no sign-in to remove. On a
+host with no secret store, `auth logout` is refused with
+`store-unavailable`. A refusal of `auth login` or `auth logout` is
+`{"code", "message"}` with `--json`:
 
 | `code` | Meaning |
 |---|---|
 | `invalid-request` | The provider, the profile, or the token does not fit: an unknown name, a provider other than the one of the profile, a provider with no account, or a token given as an argument. |
 | `provider-unavailable` | This build cannot sign in to the provider; `providers` gives the same reason. |
-| `store-unavailable` | The secret store cannot be used now: there is none on this host, or it is locked. Nobody was asked to sign in. |
+| `store-unavailable` | The secret store cannot be used now: there is none on this host, or it is locked. Nobody was asked to sign in, and no sign-in was removed. |
 | `store-failed` | The secret store refused the read or the write. |
 | `sign-in-denied` | The user said no in the browser. |
 | `sign-in-timed-out` | No answer came from the browser in 30 minutes. |
@@ -89,20 +93,25 @@ folder). `state` is `exists`, `new`, `not-a-folder`, `refused`, or
 profile: `code`, `folder` (`local` or `cloud`), and `message`. The
 exit code is 0 also with a problem. With `--name` and no `--id`, the
 profile is a new one, and `id` gives the id that it gets: the name in
-the letters of an id, or `profile-<n>` when a profile has that id.
+the letters of an id, or `profile-<n>` when a profile has that id. With
+the `--id` of a profile that exists, the check takes its provider and
+its mode, unless they are given.
 `auth account --json` gives `profileId`, `provider`, and `email`: the
 account of the sign-in, as the cloud says it. `email` is `null` for a
 provider with no account. No file and no log keeps it. With no
 profile of the id, it is the sign-in that waits for one. With no such
 sign-in it refuses with `sign-in-required`, or with `invalid-request`
 when other profiles exist and none has the id.
-`init`, `profiles add`, `profiles check`, and `folders list` take
-`--stdin`: their values as one JSON object, with the names of the
-options as keys (`{"local": "...", "cloud": "..."}`). The letters of a
-path stay as they are. An app on macOS needs it, because the system
-decomposes the accents of each argument. A cloud path on the command
-line takes the letters of the folder that the cloud has, and it is
-refused when the cloud has the text in two Unicode forms.
+`init`, `profiles add`, `profiles check`, `profiles rename`,
+`profiles set`, and `folders list` take `--stdin`: their values as one
+JSON object, with the names of the options as keys (`{"local": "...",
+"cloud": "..."}`). `rename` takes `name`, and `set` takes `provider`,
+`local`, `cloud`, and `mode`. The letters of a name and of a path stay
+as they are. An app on macOS needs it, because the system decomposes
+the accents of each argument. A cloud path on the command line takes
+the letters of the folder that the cloud has, and it is refused when
+the cloud has the text in two Unicode forms. A cloud folder that does
+not exist yet is made with the letters that it was given.
 A refusal of the three looks is `{"code", "message"}` with `--json`,
 with the codes of `auth` above and these:
 
@@ -124,7 +133,9 @@ to it, or it is the top of a cloud account), `folder-overlap` (it is
 inside or around the other folder of the profile, a folder of another
 profile, or the files of Vapor; for the other folder of the profile,
 each of the two folders has the problem), `folder-shared` (another
-profile has the folder, and the two cannot share it),
+profile has the same local folder, and one of the two is `pull-only`,
+or both are `filesystem` profiles whose cloud folders overlap; two
+profiles with neither share a local folder),
 `folder-refused`, or `folder-ambiguous`. `profiles add` and `init`
 run the same check and refuse a folder with the code of its problem,
 but for `folder-refused`: the system can let the daemon read a folder
@@ -232,17 +243,26 @@ still holds files of its trash, and `unreadTrash` has a row for each
 place that could not be read, with the fields of `unread` in `trash
 list`. `profiles list --json` has every removal that is not over in
 `removals`, with its `id` and `waitsFor`.
+`profiles enable|disable|rename|set --json` give `profile`, the row of
+`profiles list`, and `changed`, which is false when the profile was
+already so and nothing was written. `enable` and `set` add `question`,
+in the shape of `decisions list --json`, when the profile runs in a
+one-way mode that has no confirmation for its two folders. The command
+opens the question, or finds the one that the daemon opened, so there
+is one. `set` refuses a folder that overlaps another one or the files
+of Vapor with `folder-overlap`, and a folder that two profiles cannot
+share with `folder-shared`, as `profiles check` names them.
 A refusal is `{"code", "message"}` with `--json`:
 
 | `code` | Meaning |
 |---|---|
 | `removal-unconfirmed` | `profiles remove`: no `--yes`, and no terminal to ask on. |
-| `profile-unknown` | `profiles remove`: no profile has this id, and Vapor keeps nothing about one. |
-| `configuration-unreadable` | `profiles remove`, `profiles add`: `vapor.json` cannot be read, so nobody knows which profiles it names. `add` refuses it before it asks for a folder or looks at one. An empty file stops `remove` too; `add` repairs it. |
+| `profile-unknown` | `profiles remove`: no profile has this id, and Vapor keeps nothing about one. `enable`, `disable`, `rename`, `set`: no profile has this id. |
+| `configuration-unreadable` | `profiles remove`, `profiles add`, `enable`, `disable`, `rename`, `set`: `vapor.json` cannot be read, so nobody knows which profiles it names. `add` refuses it before it asks for a folder or looks at one. An empty file stops `remove` too; `add` repairs it. |
 | `removal-not-written` | `profiles remove`: the removal could not be written, or `vapor.json` changed while the question was open. The profile stays. |
 | `removal-open` | `profiles add`, `init`, and `auth login` (above): a profile with this id was removed, and the removal is not over. |
-| `invalid-request` | `profiles add`, `profiles check`: the provider, the mode, or the id does not fit. |
-| `profile-failed` | `profiles add`, `init`: any other cause; the `message` has it. |
+| `invalid-request` | `profiles add`, `profiles check`, `enable`, `disable`, `rename`, `set`: the provider, the mode, the id, the name, or a limit does not fit, or the profile cannot run as it would be written. |
+| `profile-failed` | `profiles add`, `init`, `enable`, `disable`, `rename`, `set`: any other cause; the `message` has it. |
 
 Every command that reports state takes `--json`: keys are camelCase and
 values kebab-case, the same shape the daemon's IPC status uses. The
@@ -301,7 +321,7 @@ code first and the output second.
 | Code | Meaning | Output |
 |---|---|---|
 | `0` | The command did what it was asked. "Nothing to do" counts: an empty list, a profile that is enabled already. | The result on stdout. |
-| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, `trash empty`, `auth login`, or `profiles remove`, an id that `profiles add` or `init` cannot use yet, and a command that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr, where a sign-in in the browser still has its address. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
+| `1` | The command could not do it, or the answer is no. | For an error, one line on stderr that starts with `vapor: `, and nothing on stdout, also with `--json`. For an answer that is a no (a refused `pause`, `resume`, `reconcile`, `decisions resolve`, `trash restore`, `trash empty`, `auth login`, `auth logout`, or a change of a profile (`profiles enable`, `disable`, `rename`, `set`, `remove`), an id that `profiles add` or `init` cannot use yet, and a command that `vapor.json` stops), with `--json` the answer is on stdout as for code 0, and not on stderr, where a sign-in in the browser still has its address. In text form, a request that the daemon refused (`pause`, `resume`, `reconcile`) is one line on stderr, `<command>: not accepted; <why>`, and an install that still waits for a person or has a failed step (`init`) and a failed check (`doctor`) print their report on stdout. |
 | `2` | The command line is wrong: an unknown command, an unknown option, a missing value. | The usage message on stderr. |
 
 A command that needs the daemon exits with `1` within seconds when no

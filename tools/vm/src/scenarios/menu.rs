@@ -18,7 +18,8 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_BAR_ITEM,
     MENU_NOTICE, MENU_PAUSE, MENU_RESUME, MENU_SETTINGS, MENU_START_AT_LOGIN, MENU_STATE_ACTION,
     MENU_STATUS, MENU_SYNC_NOW, NOTICE_SIGN_IN_BUTTON, NOTICE_START_AT_LOGIN_OFF, OVERVIEW_STATUS,
-    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
+    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario,
+    SettingsTab, Start,
 };
 use crate::ui::{self, Node};
 
@@ -522,6 +523,7 @@ fn start_at_login_off(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().wait_gone(MAIN_WINDOW, None)?;
 
     ctx.click_menu_item(MENU_SETTINGS)?;
+    ctx.settings_tab(SettingsTab::General)?;
     ctx.wait_text(
         NOTICE_START_AT_LOGIN_OFF,
         None,
@@ -668,6 +670,7 @@ fn settings(ctx: &mut Ctx) -> Result<(), Failure> {
         // the second time it covers the window.
         finder_to_the_front(ctx)?;
         ctx.click_menu_item(MENU_SETTINGS)?;
+        ctx.settings_tab(SettingsTab::General)?;
         ctx.app().wait(
             SETTINGS_AUTO_LAUNCH,
             None,

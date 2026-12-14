@@ -14,7 +14,7 @@ use crate::scenario::{
     MENU_BAR_ITEM, MENU_OPEN, MENU_PAUSE, MENU_QUIT, MENU_SETTINGS, MENU_START_AT_LOGIN,
     MENU_STATUS, MENU_SYNC_NOW, OVERVIEW_AUTO_LAUNCH, OVERVIEW_STATUS, PROCESS_TIMEOUT,
     SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW,
-    STATUS_TIMEOUT, Scenario, Start,
+    STATUS_TIMEOUT, Scenario, SettingsTab, Start,
 };
 use crate::scenarios::menu::in_front;
 use crate::scenarios::sign_in::wait_for_the_app_in_front;
@@ -202,6 +202,7 @@ fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
     for step in ["second-start", "after-a-close", "with-settings-open"] {
         if step == "with-settings-open" {
             ctx.click_menu_item(MENU_SETTINGS)?;
+            ctx.settings_tab(SettingsTab::General)?;
             ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
         }
         finder_to_the_front(ctx)?;
@@ -284,9 +285,11 @@ fn settings(ctx: &mut Ctx) -> Result<(), Failure> {
     // The app menu is on the screen only while the app has a window.
     ctx.open_main_window()?;
     ctx.app().press(APP_MENU_SETTINGS, None)?;
-    let toggle = ctx.app().wait_for(SETTINGS_USE_GITIGNORE, None)?;
+    ctx.settings_tab(SettingsTab::General)?;
     ctx.app().wait_for(SETTINGS_AUTO_LAUNCH, None)?;
     ctx.shot("settings")?;
+    ctx.settings_tab(SettingsTab::IgnoreRules)?;
+    let toggle = ctx.app().wait_for(SETTINGS_USE_GITIGNORE, None)?;
 
     let key = "useGitignore";
     let before = ctx.vapor_ok(&format!("config get {key}"))?;
