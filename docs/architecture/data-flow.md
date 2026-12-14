@@ -981,7 +981,11 @@ spelling the volume stores (`vapor_shared::paths::stored_spelling`), not
 the spelling of the request. Only the names below the sync root are
 compared: a folder above the root that changed its spelling (the root
 itself renamed from `vapor` to `Vapor`) is not a fact about the files
-below it. The name of the entry itself counts as another spelling
+below it. A folder is a sync root only while a runtime of the daemon
+uses it: a profile that ends, or that gets another local folder, takes
+its root out of the comparison, so a folder that was a root before and
+is now under the root of a profile has its name compared like any
+other. The name of the entry itself counts as another spelling
 whenever it differs from the stored one, so no table of what a volume
 folds has to agree with the volume. The filesystem provider holds an
 upload while a folder on the way to its path is stored under another
