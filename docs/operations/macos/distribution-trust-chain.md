@@ -187,8 +187,16 @@ to the Google Drive OAuth client (`VAPOR_GDRIVE_CLIENT_ID`,
   --install`, which the `build` and `release` workflows run on their
   runners).
 - The installer holds the licence notices of the work of other
-  projects in the app, `Contents/Resources/Acknowledgments.txt`
-  (`apps/macos/scripts/verify-package.sh`).
+  projects in the app, `Contents/Resources/Acknowledgments.txt`: the
+  Lucide icons, and each Rust crate that `vapor` and `vapord` link
+  (`apps/macos/scripts/verify-package.sh`). The package build writes
+  the crate notices from the sources that it fetched, with no network,
+  and stops for a crate with no licence text (`tools/notices`).
+- Next to it, `Contents/Resources/Acknowledgments-RustStandardLibrary.html`
+  holds the notices of the Rust standard library, which both binaries
+  hold. It is the file of the Rust project that the `rustc` component
+  of the toolchain ships, copied byte for byte; the package build stops
+  when the toolchain has none.
 - LaunchAgent/login item behavior is stable across install/upgrade.
 - No executable has an entitlement
   (`apps/macos/scripts/verify-entitlements.sh`, in every package

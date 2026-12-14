@@ -9,6 +9,7 @@ members = [
   "core/shared",
   "tools/e2e",
   "tools/fuzz",
+  "tools/notices",
   "tools/soak",
   "tools/vm",
 ]

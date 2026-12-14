@@ -19,6 +19,11 @@ ACCENT_COLOR_NAME="${ACCENT_COLOR_NAME:-AccentColor}"
 # The licence of the icon set that the signs of the menu bar mark come
 # from (assets/README.md).
 LUCIDE_LICENSE="$ROOT_DIR/assets/source/lucide/LICENSE"
+# Both binaries hold the Rust standard library. The rustc component of
+# the toolchain that builds them ships the notices of the Rust project
+# for it, and the app keeps that file as it is.
+RUST_LIBRARY_NOTICES="$("${RUSTC:-rustc}" --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+RUST_LIBRARY_NOTICES_NAME="Acknowledgments-RustStandardLibrary.html"
 DIST_DIR="${DIST_DIR:-dist}"
 VAPOR_SIGN_IDENTITY="${VAPOR_SIGN_IDENTITY:-}"
 VAPOR_INSTALLER_SIGN_IDENTITY="${VAPOR_INSTALLER_SIGN_IDENTITY:-}"
@@ -104,6 +109,11 @@ if [[ ! -s "$LUCIDE_LICENSE" ]]; then
   exit 1
 fi
 
+if [[ ! -s "$RUST_LIBRARY_NOTICES" ]]; then
+  echo "[package] Missing the notices of the Rust standard library at $RUST_LIBRARY_NOTICES"
+  exit 1
+fi
+
 iconset_slots=(
   "icon_16x16.png:16"
   "icon_16x16@2x.png:32"
@@ -163,10 +173,20 @@ echo "[package] Building release daemon + CLI executables"
 source "$ROOT_DIR/scripts/dotenv.sh"
 vapor_load_build_env "$ROOT_DIR"
 vapor_report_build_env "package"
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" \
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
   --package vapor-daemon --bin vapord \
   --package vapor-cli --bin vapor \
   --release
+
+# The notices of the Rust crates that the two binaries link, from the
+# licence files of the sources that the build fetched. It reads no
+# network, and it stops the package for a crate with no licence text
+# (tools/README.md).
+echo "[package] Writing the notices of the Rust crates"
+rust_notices="$(cargo run --manifest-path "$ROOT_DIR/Cargo.toml" --locked --offline --quiet \
+  --package vapor-notices -- \
+  --manifest-path "$ROOT_DIR/Cargo.toml" --target aarch64-apple-darwin \
+  --package vapor-cli --package vapor-daemon)"
 
 binary_path="$ROOT_DIR/apps/macos/.build/release/$EXECUTABLE_NAME"
 if [[ ! -f "$binary_path" ]]; then
@@ -319,11 +339,16 @@ iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
 # then gives its licence text.
 {
   echo "Vapor includes work of other projects. Their licence notices follow."
+  echo "The programs also hold the Rust standard library. Its notices are in"
+  echo "$RUST_LIBRARY_NOTICES_NAME, next to this file."
   echo
   echo "Lucide (https://lucide.dev): the glyphs of the signs on the menu bar icon."
   echo
   cat "$LUCIDE_LICENSE"
+  echo
+  echo "$rust_notices"
 } >"$resources_dir/Acknowledgments.txt"
+cp "$RUST_LIBRARY_NOTICES" "$resources_dir/$RUST_LIBRARY_NOTICES_NAME"
 
 # Inside-out signing: the daemon and the CLI are signed first, each with
 # its own invocation, then the app bundle, whose seal covers both. Apple

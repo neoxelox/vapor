@@ -13,7 +13,9 @@ ignore = []
 
 # Vapor is GPL-3.0-only. Each license below can ship inside a GPL-3.0
 # binary. A dependency under any other license fails the check until
-# someone reads that license and adds it here on purpose.
+# someone reads that license and adds it here on purpose, and to the
+# list of `tools/notices/src/licence.rs`, which writes the notices of
+# the crates in each package. A test keeps the two lists the same.
 [licenses]
 allow = [
     "Apache-2.0",

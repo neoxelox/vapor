@@ -1,0 +1,20 @@
+[package]
+name = "vapor-notices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Development tool, never shipped: writes the licence notices of the Rust
+# crates that a program links, from the licence files of their sources,
+# for the file of notices in each install package. No network.
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vapor-notices"
+path = "src/main.rs"
