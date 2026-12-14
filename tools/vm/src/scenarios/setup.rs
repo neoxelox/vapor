@@ -415,11 +415,12 @@ fn filesystem(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_until(PROCESS_TIMEOUT, "macOS to record the login item", || {
         ctx.login_item_registered()
     })?;
+    // The daemon makes the roots at its first contact with them, the
+    // cloud root on a worker after its start.
     for folder in [&local, &cloud] {
-        ensure!(
-            ctx.guest.succeeds(&format!("test -d \"{folder}\"")),
-            "Start did not make {folder}"
-        );
+        wait_until(PROCESS_TIMEOUT, &format!("Start to make {folder}"), || {
+            ctx.guest.succeeds(&format!("test -d \"{folder}\""))
+        })?;
     }
     let written = ctx.guest.sh_ok("cat ~/.vapor/vapor.json")?;
     ctx.note(format!("vapor.json after Start: {}", written.trim()));
