@@ -164,7 +164,6 @@ public enum AccessibilityID {
     public static let chooseCloud = "setup.choose-cloud"
     public static let cloudResult = "setup.cloud-result"
     public static let advanced = "setup.advanced"
-    public static let mode = "setup.mode"
     public static func mode(_ mode: String) -> String { "setup.mode.\(mode)" }
     public static let summaryLocal = "setup.summary-local"
     public static let summaryCloud = "setup.summary-cloud"
@@ -175,6 +174,8 @@ public enum AccessibilityID {
     /// The alert of a one-way mode after Start, and what the screen
     /// offers after its Cancel.
     public static let oneWayEnable = "setup.one-way-enable"
+    /// "Enable …" after a Cancel of the warning, which shows it again.
+    public static let oneWayEnableAgain = "setup.one-way-enable-again"
     public static let oneWayCancel = "setup.one-way-cancel"
     public static let useTwoWay = "setup.use-two-way"
     public static let done = "setup.done"

@@ -303,10 +303,16 @@ func aStartThatIsRefusedSaysWhy() {
 }
 
 @Test
-func anAddedProfileHasItsIdItsNameAndWhetherItsModeAsks() throws {
+func anAddedProfileHasItsIdAndTheQuestionOfItsMode() throws {
   let runner = SetupCLIRunner()
   runner.answers["profiles add"] = .init(
-    standardOutput: #"{"profile":{"id":"photos","name":"Photos"},"oneWay":"asks"}"#)
+    standardOutput: """
+      {"profile":{"id":"photos","name":"Photos"},"oneWay":"asks",
+       "question":{"profileId":"photos","id":3,"mark":"m3","kind":"one-way-mode",
+                   "scope":"profile","path":null,"question":"Mirror the cloud?",
+                   "options":[{"key":"enable","label":"Enable","loss":"permanent"}],
+                   "evidence":{},"createdAtMs":5}}
+      """)
   let controller = VaporCLIServiceController(runner: runner)
 
   let added = try controller.add(
@@ -315,7 +321,10 @@ func anAddedProfileHasItsIdItsNameAndWhetherItsModeAsks() throws {
       mode: "pull-only"))
   try controller.setMode(profile: "photos", mode: "two-way")
 
-  #expect(added == AddedProfile(id: "photos", oneWayAsks: true))
+  #expect(added.id == "photos")
+  #expect(added.question?.profileId == "photos")
+  #expect(added.question?.number == 3)
+  #expect(added.question?.mark == "m3")
   #expect(
     runner.inputs == [
       [

@@ -56,7 +56,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V120",
             name: "setup-sign-in-refused",
-            proves: "a sign-in that the user refuses in the browser says so on the sign-in step and keeps Continue off, and a second sign-in that the user accepts goes on",
+            proves: "a sign-in that the user refuses in the browser says so on the sign-in step and keeps Continue off, and after a second sign-in that the user accepts Continue goes on to the local folder",
             guest: GuestKind::Fresh,
             run: sign_in_refused,
         },
@@ -70,14 +70,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V122",
             name: "setup-folder-problems",
-            proves: "a typed path to a file, and a local folder inside the cloud folder, show the problem that the CLI gives on the steps where they apply, with Continue off",
+            proves: "a typed path to a file shows its problem on the local step, and a local folder inside the cloud folder shows the problem of the pair on the cloud step, each with Continue off, and on the way back the local step keeps the answer of its own check with Continue on",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: folder_problems,
         },
         Scenario {
             id: "V124",
             name: "setup-one-way-cancel",
-            proves: "pull only under Advanced asks its warning after Start, and Cancel there then Use two-way gives a profile that syncs two-way",
+            proves: "pull only under Advanced asks its warning after Start, Enable pull only… after its Cancel shows the warning again, and Cancel there then Use two-way gives a profile that syncs two-way",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: one_way_cancel,
         },
@@ -124,6 +124,7 @@ const USE_TWO_WAY: &str = "id=setup.use-two-way";
 /// The two buttons of the warning of a one-way mode. Their text is the
 /// description of the button, not its title.
 const ONE_WAY_ENABLE: &str = "id=setup.one-way-enable";
+const ONE_WAY_ENABLE_AGAIN: &str = "id=setup.one-way-enable-again";
 const ONE_WAY_CANCEL: &str = "id=setup.one-way-cancel";
 const FOLDERS_MESSAGE: &str = "id=folders.message";
 const SWITCHER: &str = "id=sidebar.profile-switcher";
@@ -521,7 +522,9 @@ fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
         &text(ctx, "setup_signed_in_to_format", &["Google Drive"])?,
     )?;
     expect_go_on(ctx, true)?;
-    ctx.shot("accepted")
+    ctx.shot("accepted")?;
+    go_on(ctx)?;
+    wait_step(ctx, "setup_local_title", &[])
 }
 
 fn local_folder_panel(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -608,7 +611,8 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("a-file")?;
 
     // The local folder inside the cloud folder: only the two together
-    // are a problem, so the local step says it on the way back.
+    // are a problem. The cloud step says it, and the local step keeps
+    // the answer of its own check, so the way back stays open.
     let (sync, inside) = (
         format!("{home}/VaporTest/sync"),
         format!("{home}/VaporTest/sync/inside"),
@@ -629,13 +633,9 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
 
     ctx.app().click(BACK, Some(SETUP_WINDOW))?;
     wait_step(ctx, "setup_local_title", &[])?;
-    wait_shows(
-        ctx,
-        LOCAL_RESULT,
-        &problem(ctx, &inside, Some(&sync), "local")?,
-    )?;
-    expect_go_on(ctx, false)?;
-    ctx.shot("overlap-on-the-local-step")?;
+    wait_shows(ctx, LOCAL_RESULT, &is_new(ctx, &inside)?)?;
+    expect_go_on(ctx, true)?;
+    ctx.shot("the-local-step-on-the-way-back")?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW)).map(drop)
 }
 
@@ -699,6 +699,14 @@ fn one_way_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.shot("after-cancel")?;
 
+    // "Enable pull only…" shows the warning again, and its Cancel keeps
+    // the profile waiting.
+    ctx.app().click(ONE_WAY_ENABLE_AGAIN, Some(SETUP_WINDOW))?;
+    ctx.app().wait_for(ONE_WAY_CANCEL, Some(SHEET))?;
+    ctx.shot("the-warning-again")?;
+    ctx.app().click(ONE_WAY_CANCEL, Some(SHEET))?;
+    ctx.app().wait_gone(SHEET, Some(SETUP_WINDOW))?;
+
     ctx.app().click(USE_TWO_WAY, Some(SETUP_WINDOW))?;
     wait_until(PROCESS_TIMEOUT, "the setup window to close", || {
         ctx.app().lacks(SETUP_WINDOW, None)
@@ -716,11 +724,14 @@ fn one_way_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         format!("{home}/{CLOUD_ROOT}"),
     );
     syncs(ctx, &local, &cloud, "from-this-mac.txt")?;
-    ensure!(
-        ctx.guest
-            .succeeds(&format!("test -f \"{local}/from-the-cloud.txt\"")),
-        "the file of the cloud folder did not reach this Mac"
-    );
+    wait_until(
+        STATUS_TIMEOUT,
+        "the file of the cloud folder to reach this Mac",
+        || {
+            ctx.guest
+                .succeeds(&format!("test -f \"{local}/from-the-cloud.txt\""))
+        },
+    )?;
     ctx.shot("two-way")
 }
 

@@ -577,6 +577,12 @@ impl<'a> Ctx<'a> {
         self.process_runs("Vapor") && self.app().lacks(MAIN_WINDOW, None)
     }
 
+    /// The app runs with neither its main window nor its setup: a start
+    /// with a profile opens no window.
+    pub fn no_window_open(&self) -> bool {
+        self.main_window_absent() && self.app().lacks(SETUP_WINDOW, None)
+    }
+
     /// Gives Vapor the one profile of `Start::Profile`: two folders of
     /// the guest. Before the first start of the app, it is the profile
     /// that `vapor init` in a terminal gives, and the app sets up nothing.

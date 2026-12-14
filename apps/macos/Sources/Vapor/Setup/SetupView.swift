@@ -98,10 +98,10 @@ struct SetupView: View {
         // The profile is written: what is left is its mode.
         Spacer()
         Button(viewModel.localized("setup_one_way_enable_again_format", modeName)) {
-          setup.enableOneWay()
+          setup.askOneWayAgain()
         }
         .disabled(flow.isBusy)
-        .accessibilityIdentifier(AccessibilityID.Setup.oneWayEnable)
+        .accessibilityIdentifier(AccessibilityID.Setup.oneWayEnableAgain)
         Button(viewModel.localized("setup_use_two_way")) { setup.useTwoWay() }
           .disabled(flow.isBusy)
           .accessibilityIdentifier(AccessibilityID.Setup.useTwoWay)

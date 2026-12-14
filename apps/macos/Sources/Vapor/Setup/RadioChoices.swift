@@ -61,6 +61,8 @@ struct RadioChoices: NSViewRepresentable {
         continue
       }
       button.state = choices[button.tag].id == selectedID ? .on : .off
+      // AppKit does not read `.disabled` of SwiftUI by itself.
+      button.isEnabled = choices[button.tag].isEnabled && context.environment.isEnabled
     }
   }
 
@@ -75,7 +77,6 @@ struct RadioChoices: NSViewRepresentable {
       radioButtonWithTitle: choice.title, target: coordinator,
       action: #selector(Coordinator.choose(_:)))
     button.tag = index
-    button.isEnabled = choice.isEnabled
     button.setAccessibilityIdentifier(choice.accessibilityID)
     let row = NSStackView(views: [button])
     row.orientation = .vertical

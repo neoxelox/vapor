@@ -197,7 +197,7 @@ fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
     hold_for(
         Duration::from_secs(5),
         "a first start shows no window",
-        || ctx.main_window_absent(),
+        || ctx.no_window_open(),
     )?;
     for step in ["second-start", "after-a-close", "with-settings-open"] {
         if step == "with-settings-open" {

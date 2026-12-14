@@ -1248,7 +1248,8 @@ pub fn ensure_supervisor(
 /// An install whose `vapor.json` names no profile and has no problem is
 /// not set up: the bootstrap registers nothing, because the first job
 /// comes with the first profile (`vapor init`). A file that cannot be
-/// read is not that: the daemon starts and says what is wrong with it.
+/// read, an empty one included, is not that: the daemon starts, syncs
+/// nothing, and says what is wrong with it.
 pub fn bootstrap_with_supervisor(
     manager: &DaemonLifecycleManager,
     installer: &dyn ServiceInstaller,
@@ -1257,7 +1258,9 @@ pub fn bootstrap_with_supervisor(
     running_build: Option<&str>,
     now: Instant,
 ) -> Result<ServiceCommandOutcome, ServiceCommandError> {
-    if vapor_daemon::profiles::resolve_profile_set(configuration).is_unconfigured() {
+    if super::refusal::configuration_problems(configuration).is_empty()
+        && vapor_daemon::profiles::resolve_profile_set(configuration).is_unconfigured()
+    {
         return Ok(ServiceCommandOutcome::NotSetUp);
     }
     let outcome = dispatch(ServiceCommand::Bootstrap, manager, installer, now)?;
@@ -2804,8 +2807,8 @@ mod tests {
 
     /// The first job comes with the first profile. A bootstrap on an
     /// install that names none registers nothing and says so; a file
-    /// that cannot be read, or one whose every profile is off, is not
-    /// such an install.
+    /// that cannot be read (an empty one too), or one whose every
+    /// profile is off, is not such an install.
     #[test]
     fn a_bootstrap_registers_nothing_on_an_install_with_no_profile() {
         let bootstrap = |text: Option<&'static str>| {
@@ -2826,7 +2829,7 @@ mod tests {
             .expect("bootstrap");
             (outcome, installer.operations(), supervisor.operations())
         };
-        for text in [None, Some(""), Some("{}"), Some(r#"{"profiles":[]}"#)] {
+        for text in [None, Some("{}"), Some(r#"{"profiles":[]}"#)] {
             assert_eq!(
                 bootstrap(text),
                 (ServiceCommandOutcome::NotSetUp, vec![], vec![]),
@@ -2837,6 +2840,7 @@ mod tests {
             r#"{"localRoot":"/tmp/a","cloudRoot":"/tmp/b"}"#,
             r#"{"profiles":[{"id":"work","localRoot":"/tmp/a","cloudRoot":"/tmp/b","enabled":false}]}"#,
             "{ not json",
+            "",
         ] {
             let (outcome, daemon, supervisor) = bootstrap(Some(text));
             assert_eq!(

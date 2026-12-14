@@ -145,8 +145,7 @@ extension VaporCLIServiceController {
     let response: AddResponse = try decode(
       data: run(arguments, input: input, timeoutSeconds: Self.lookBoundSeconds),
       arguments: arguments)
-    return AddedProfile(
-      id: response.profile.id, oneWayAsks: response.oneWay == VaporConstants.Init.oneWayAsks)
+    return AddedProfile(id: response.profile.id, question: response.question?.openQuestion)
   }
 
   public func setMode(profile: String, mode: String) throws {
@@ -277,6 +276,6 @@ extension VaporCLIServiceController {
     }
 
     let profile: Profile
-    let oneWay: String?
+    let question: DecisionsResponse.Decision?
   }
 }

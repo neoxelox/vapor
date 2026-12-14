@@ -98,7 +98,7 @@ struct CloudFolderBrowserView: View {
       VStack(alignment: .leading, spacing: 8) {
         message(viewModel.localized("folders_sign_in_needed_format", providerName))
         if let signInAgain {
-          Button(viewModel.localized("folders_sign_in_again"), action: signInAgain)
+          Button(viewModel.localized("folders_sign_in_again")) { signInAgain() }
             .accessibilityIdentifier(AccessibilityID.CloudFolders.signInAgain)
         }
       }
@@ -160,7 +160,9 @@ private struct FolderRow: View {
   let open: () -> Void
 
   var body: some View {
-    Button(action: open) {
+    Button {
+      open()
+    } label: {
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
           Image(nsImage: NSWorkspace.shared.icon(for: .folder))

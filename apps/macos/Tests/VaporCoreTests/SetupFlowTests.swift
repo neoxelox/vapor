@@ -171,21 +171,49 @@ func theAnswerForAFolderThatTheUserChangedSinceIsOld() {
   #expect(flow.chosenLocal == "/Users/mary/New")
 }
 
+/// A problem of the pair shows where the cloud folder and the mode
+/// change, also one that the CLI puts on the local folder, such as a
+/// local folder of another profile under a one-way mode. Back keeps
+/// the way to the mode open.
 @Test
-func aProblemOfThePairIsOneOfBothStepsAndGoesWithThePair() {
+func aProblemOfThePairShowsOnTheCloudStepAndTheWayBackStaysOpen() {
   var flow = atTheCloudFolder(of: filesystem)
   #expect(flow.canContinue)
+  let shared = FolderProblem(
+    code: "folder-shared", folder: .local, message: "a one-way profile has it alone")
+  flow.setMode(VaporConstants.SyncModes.pullOnly)
+  flow.take(
+    .success(
+      foundPair("/Users/mary/Vapor", filesystem.suggestedCloudFolder, problems: [shared])),
+    ofCloud: filesystem.suggestedCloudFolder, local: "/Users/mary/Vapor",
+    mode: VaporConstants.SyncModes.pullOnly)
+  #expect(!flow.canContinue)
+  guard case .checked(_, let problems) = flow.cloud else {
+    Issue.record("the cloud folder has its answer")
+    return
+  }
+  #expect(problems == [shared], "the cloud step says why Continue is off")
+  #expect(flow.chosenLocal == "/Users/mary/Vapor")
+
+  flow.goBack()
+  #expect(flow.canContinue, "the local folder alone has no problem")
+  flow.goOn()
+  flow.setMode(VaporConstants.SyncModes.twoWay)
+  flow.take(
+    .success(foundPair("/Users/mary/Vapor", filesystem.suggestedCloudFolder)),
+    ofCloud: filesystem.suggestedCloudFolder, local: "/Users/mary/Vapor",
+    mode: VaporConstants.SyncModes.twoWay)
+  #expect(flow.canContinue)
+
   let overlap = [
     FolderProblem(code: "folder-overlap", folder: .local, message: "inside each other"),
     FolderProblem(code: "folder-overlap", folder: .cloud, message: "inside each other"),
   ]
-
   flow.setCloud("/Users/mary/Vapor/cloud")
   flow.take(
     .success(foundPair("/Users/mary/Vapor", "/Users/mary/Vapor/cloud", problems: overlap)),
     ofCloud: "/Users/mary/Vapor/cloud", local: "/Users/mary/Vapor", mode: flow.mode)
   #expect(!flow.canContinue)
-  #expect(flow.chosenLocal == nil, "the local step shows the problem too")
 
   flow.setCloud("/Users/mary/cloud")
   flow.take(
@@ -296,7 +324,7 @@ func nothingMovesWhileTheOneWayQuestionWaits() {
   var flow = atTheCloudFolder(of: filesystem)
   flow.goOn()
   let question = OpenQuestion(
-    profileId: "default", number: 1, kind: VaporConstants.Decision.oneWayMode, scope: "profile",
+    profileId: "default", number: 1, kind: "one-way-mode", scope: "profile",
     path: nil, text: "Mirror?", options: [], evidence: .object([:]), mark: "m",
     createdAtMs: 0)
 

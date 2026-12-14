@@ -269,8 +269,8 @@ fn first_start(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The app starts in the menu bar only.
     ensure!(
-        ctx.main_window_absent(),
-        "the first start must leave the app running with no main window"
+        ctx.no_window_open(),
+        "the first start must leave the app running with no window"
     );
     ctx.open_menu()?;
     ctx.shot("menu")
@@ -377,8 +377,8 @@ fn start_at_login(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     hold_for(
         Duration::from_secs(5),
-        "the app keeps running with no main window after a start at login",
-        || ctx.main_window_absent(),
+        "the app keeps running with no window after a start at login",
+        || ctx.no_window_open(),
     )?;
     ctx.shot("after-restart")
 }

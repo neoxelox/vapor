@@ -221,9 +221,11 @@ and does not empty the trash of a cloud folder. The rules:
   --mode` shows the warning on a terminal and records a yes for the
   path as the daemon holds it; a daemon that composed the profile
   before the record landed withdraws its question when it finds the
-  record. With `--json` the command asks nothing and leaves the
-  question to the daemon. `vapor init` asks after the start, when the
-  profile is written. It opens the decision, or finds the one that the
+  record. With no person at a terminal (`--json`, `--stdin`, or a
+  script) the command asks nothing: it opens the question as `vapor
+  init` does, and with `--json` it gives the question in its report,
+  so that a surface can show it at once. `vapor init` asks after the
+  start, when the profile is written. It opens the decision, or finds the one that the
   daemon opened: the look and the write are one transaction, so there
   is one question whoever asks first. A yes on the terminal answers it
   as `vapor decisions resolve --mark` does, and the daemon applies the

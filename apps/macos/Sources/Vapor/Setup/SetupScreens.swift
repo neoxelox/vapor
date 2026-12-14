@@ -16,7 +16,7 @@ struct NameScreen: View {
       text: Binding(get: { setup.flow.name }, set: { setup.setName($0) })
     )
     .textFieldStyle(.roundedBorder)
-    .onSubmit(setup.goOn)
+    .onSubmit { setup.goOn() }
     .accessibilityIdentifier(AccessibilityID.Setup.name)
   }
 }
@@ -36,7 +36,7 @@ struct ProviderScreen: View {
             accessibilityID: AccessibilityID.Setup.provider($0.id))
         },
         selectedID: setup.flow.providerId,
-        select: setup.choose(provider:))
+        select: { setup.choose(provider: $0) })
     } else if setup.flow.failure == nil {
       HStack {
         ProgressView().controlSize(.small)
@@ -182,7 +182,7 @@ struct CloudFolderScreen: View {
       if let browser = setup.cloudBrowser {
         CloudFolderBrowserView(
           viewModel: viewModel, model: browser, providerName: flow.provider?.name ?? "",
-          choose: { setup.setCloud($0) }, signInAgain: setup.signInAgain)
+          choose: { setup.setCloud($0) }, signInAgain: { setup.signInAgain() })
       } else {
         Spacer()
       }
@@ -212,7 +212,7 @@ struct CloudFolderScreen: View {
               accessibilityID: AccessibilityID.Setup.mode(mode))
           },
           selectedID: flow.mode,
-          select: setup.setMode
+          select: { setup.setMode($0) }
         )
         // In line with the word, past the chevron.
         .padding(.leading, 20)

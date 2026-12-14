@@ -844,7 +844,7 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     let added = try launchAgentController.add(profile)
     logger.info(
       "Setup added a profile",
-      metadata: ["profile": added.id, "oneWayAsks": String(added.oneWayAsks)])
+      metadata: ["profile": added.id, "waitsForConfirmation": String(added.question != nil)])
     return added
   }
 

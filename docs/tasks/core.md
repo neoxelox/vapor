@@ -932,3 +932,11 @@ is not counted as open work (`README.md`).
       for each such file of a card. The idea: a default ignore rule for
       them, which the owner decides. Found by the e2e scenarios of the
       cards, 2026-12-14.
+- [ ] P-93 Let the settings store of `core/lifecycle` put back an
+      absent `autoLaunch` key. To turn start at login off, `vapor`
+      first writes the value that it read, to test that `vapor.json`
+      can be written, and that value is `true` when the key is absent.
+      When the removal of the jobs then fails, `autoLaunch: true`
+      stays in the file. It has the effect of no key, so nothing
+      behaves in another way. The fix is a store call that removes the
+      key. Found in the review of the setup of the Mac app, 2026-12-14.

@@ -254,12 +254,13 @@ public struct InitReport: Equatable, Sendable {
 /// What `vapor profiles add --json` made.
 public struct AddedProfile: Equatable, Sendable {
   public var id: String
-  /// A one-way mode waits for its confirmation, as a question of the
-  /// daemon.
-  public var oneWayAsks: Bool
+  /// The question of a one-way mode, which the profile waits on. `nil`
+  /// with no such mode, and when the CLI could not open the question
+  /// now: the daemon asks it when it starts.
+  public var question: OpenQuestion?
 
-  public init(id: String, oneWayAsks: Bool = false) {
+  public init(id: String, question: OpenQuestion? = nil) {
     self.id = id
-    self.oneWayAsks = oneWayAsks
+    self.question = question
   }
 }

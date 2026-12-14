@@ -25,6 +25,9 @@ pub struct CheckRequest {
     /// The name of a new profile. With no `id`, the id comes from it,
     /// and the report gives it.
     pub name: Option<String>,
+    /// The ids of the profiles whose removal is not over. An id from
+    /// `name` is none of them, because `add` refuses it.
+    pub removals: Vec<String>,
     pub provider: Option<String>,
     pub local: Option<String>,
     pub cloud: Option<String>,
@@ -69,13 +72,22 @@ pub fn check(
     request: &CheckRequest,
     ask: &mut Ask<'_>,
 ) -> Result<CheckReport, ProfilesError> {
-    let named = match (&request.id, &request.name) {
+    // A name that `add` refuses is refused here, before the next steps
+    // go by its id. A blank name is no name, as in `add`.
+    let name = request
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .map(profiles::checked_name)
+        .transpose()?;
+    let named = match (&request.id, name) {
         (None, Some(name)) => {
             let taken: Vec<String> = resolve_profiles(config)
                 .into_iter()
                 .map(|profile| profile.id)
+                .chain(request.removals.iter().cloned())
                 .collect();
-            Some(profiles::id_for_name(name, &taken))
+            Some(profiles::id_for_name(&name, &taken))
         }
         _ => None,
     };
@@ -537,20 +549,21 @@ mod tests {
             }],
             ..VaporConfig::default()
         };
-        let named = |name: &str, id: Option<&str>| {
+        let named_next_to = |name: &str, id: Option<&str>, removals: &[&str]| {
             let mut signed_in_as = Vec::new();
             let request = CheckRequest {
                 id: id.map(str::to_string),
                 name: Some(name.to_string()),
+                removals: removals.iter().map(|id| id.to_string()).collect(),
                 ..request(None, Some("/Photos"))
             };
-            let report = check(&config, &request, &mut |look: &CloudRequest| {
+            let checked = check(&config, &request, &mut |look: &CloudRequest| {
                 signed_in_as.push(look.profile_id.clone());
                 cloud(Ok(FolderState::New))(look)
-            })
-            .expect("a report");
-            (report.id, signed_in_as)
+            });
+            checked.map(|report| (report.id, signed_in_as))
         };
+        let named = |name: &str, id: Option<&str>| named_next_to(name, id, &[]).expect("a report");
         let id = |text: &str| Some(text.to_string());
         assert_eq!(
             named("Photos 2024", None),
@@ -562,7 +575,31 @@ mod tests {
             "the id is taken"
         );
         assert_eq!(named("Café", None).0, id("caf"));
-        assert_eq!(named("", None).0, id("profile-2"));
+        // `add` refuses the id of a removal that is not over.
+        assert_eq!(
+            named_next_to("Photos", None, &["photos"])
+                .expect("a report")
+                .0,
+            id("profile-3")
+        );
+        // A blank name is no name, as in `add`.
+        for name in ["", "  "] {
+            assert_eq!(
+                named_next_to(name, None, &[]).expect("a report").0,
+                None,
+                "{name:?}"
+            );
+        }
+        // And a name that it refuses.
+        for name in ["Two\nlines", "A\ttab"] {
+            assert!(
+                matches!(
+                    named_next_to(name, None, &[]),
+                    Err(ProfilesError::Invalid(_))
+                ),
+                "{name:?}"
+            );
+        }
         assert_eq!(
             named("Photos", Some("mine")),
             (None, vec!["mine".to_string()]),

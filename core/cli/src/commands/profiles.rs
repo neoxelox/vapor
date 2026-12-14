@@ -37,6 +37,7 @@ use vapor_shared::{SyncMode, constants};
 use super::browse;
 use super::check::{self, CheckRequest};
 use super::cloud::Ask;
+use super::decisions::DecisionJson;
 use super::mirror::Mirror;
 use super::refusal::Refusal;
 use super::trash::{Location, TrashFolder, TrashOfProfile, UnreadPlaceJson};
@@ -367,6 +368,16 @@ fn set_fields<T: Serialize>(group: &T) -> Option<Map<String, Value>> {
     (!set.is_empty()).then_some(set)
 }
 
+/// The ids of the profiles whose removal is not over. A new profile
+/// cannot get one of them: `add` refuses it.
+pub fn removal_ids(config_path: &Path, storage: &ProfileStorage) -> Vec<String> {
+    let load = vapor_shared::config::load_from(config_path);
+    profile_removal::open_removals(&storage.state, &load)
+        .into_iter()
+        .map(|order| order.profile_id)
+        .collect()
+}
+
 /// `vapor profiles list`.
 pub fn list(config_path: &Path, storage: &ProfileStorage) -> ProfilesListReport {
     let load = vapor_shared::config::load_from(config_path);
@@ -430,7 +441,7 @@ pub struct AddRequest {
     pub mode: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddOutcome {
     pub profile: ProfileRow,
@@ -442,6 +453,15 @@ pub struct AddOutcome {
     /// `asks` when the daemon will hold the profile behind a decision.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub one_way: Option<&'static str>,
+    /// The question that `asks` waits for, opened here as `vapor init`
+    /// opens it, so that a surface can show it at once and answer it
+    /// with `vapor decisions resolve`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<DecisionJson>,
+    /// Why the question could not be opened now. The daemon asks it
+    /// when it starts.
+    #[serde(skip)]
+    pub note: Option<String>,
 }
 
 impl AddOutcome {
@@ -591,12 +611,15 @@ pub fn ask_yes_no(prompter: &mut dyn Prompter, question: &str, default: bool) ->
 /// a plain `add` would take as the suggestion. `config` holds the
 /// profiles that exist: next to one of them the new profile needs an id
 /// of its own, so that is asked too, before the cloud folder: the
-/// sign-in goes by the id. `spelling` says how the letters of a cloud
-/// folder in the request came.
+/// sign-in goes by the id. `removals` are the ids of the profiles whose
+/// removal is not over, which a new profile cannot get either.
+/// `spelling` says how the letters of a cloud folder in the request
+/// came.
 pub fn ask_for_missing(
     request: AddRequest,
     spelling: Spelling,
     config: &VaporConfig,
+    removals: &[String],
     prompter: &mut dyn Prompter,
     ask: &mut Ask<'_>,
 ) -> Result<AddRequest, ProfilesError> {
@@ -607,7 +630,6 @@ pub fn ask_for_missing(
     let provider = known_provider(&provider)?;
     let mut profile = CheckRequest {
         id: request.id,
-        name: None,
         provider: Some(provider.clone()),
         local: request.local,
         // A local folder is chosen next to the cloud folder that was
@@ -615,6 +637,7 @@ pub fn ask_for_missing(
         cloud: request.cloud.clone(),
         mode: request.mode.clone(),
         spelling,
+        ..CheckRequest::default()
     };
     let local = match profile.local.take() {
         Some(local) => local,
@@ -625,10 +648,16 @@ pub fn ask_for_missing(
         .into_iter()
         .map(|profile| profile.id)
         .collect();
-    if profile.id.is_none() && !taken.is_empty() {
+    // With no profile the new one takes the default id, unless the
+    // removal of a profile with that id is not over.
+    let default_open = removals
+        .iter()
+        .any(|id| id == constants::profile::DEFAULT_PROFILE_ID);
+    if profile.id.is_none() && (!taken.is_empty() || default_open) {
         // Asked until it is one that the profile can have: the sign-in
         // of the cloud folder step goes by it.
-        let suggestion = suggested_id(&local, &taken);
+        let unusable: Vec<String> = taken.iter().chain(removals).cloned().collect();
+        let suggestion = suggested_id(&local, &unusable);
         loop {
             let id = prompter.ask(
                 "Id of the new profile (lowercase letters, digits, `-`, `_`)",
@@ -639,6 +668,9 @@ pub fn ask_for_missing(
                 Some(problem) => prompter.show(&problem),
                 None if taken.contains(&id) => {
                     prompter.show(&format!("a profile with the id '{id}' exists already"));
+                }
+                None if removals.contains(&id) => {
+                    prompter.show(&profile_removal::removal_open_message(&id));
                 }
                 None => {
                     profile.id = Some(id);
@@ -682,6 +714,7 @@ pub fn check_add(
     config_path: &Path,
     mut request: AddRequest,
     spelling: Spelling,
+    removals: &[String],
     prompter: Option<&mut (dyn Prompter + '_)>,
     ask: &mut Ask<'_>,
 ) -> Result<CheckedAdd, ProfilesError> {
@@ -691,18 +724,18 @@ pub fn check_add(
     // The browser checked the cloud folder that it gave.
     let browsed = prompter.is_some() && request.cloud.is_none();
     if let Some(prompter) = prompter {
-        request = ask_for_missing(request, spelling, &config, prompter, ask)?;
+        request = ask_for_missing(request, spelling, &config, removals, prompter, ask)?;
     }
     let report = check::check(
         &config,
         &CheckRequest {
             id: request.id.clone(),
-            name: None,
             provider: request.provider.clone(),
             local: request.local.clone(),
             cloud: request.cloud.clone().filter(|_| !browsed),
             mode: request.mode.clone(),
             spelling,
+            ..CheckRequest::default()
         },
         ask,
     )?;
@@ -967,7 +1000,7 @@ fn plan(
 }
 
 /// `name` trimmed, when it can stand in a row of a list.
-fn checked_name(name: &str) -> Result<String, ProfilesError> {
+pub(super) fn checked_name(name: &str) -> Result<String, ProfilesError> {
     let name = name.trim();
     if name.is_empty() || name.chars().any(char::is_control) {
         return Err(ProfilesError::Invalid(
@@ -1188,12 +1221,37 @@ fn take_profile_list(document: &mut Map<String, Value>, config: &VaporConfig) ->
 }
 
 /// `vapor profiles add`. `prompter` is given on a terminal: it confirms
-/// a one-way mode here, so the daemon does not have to ask.
+/// a one-way mode here, so the daemon does not have to ask. With no
+/// terminal the question of a one-way mode is opened here, as the daemon
+/// opens it, and the outcome gives it.
 pub fn add(
     config_path: &Path,
     storage: &ProfileStorage,
     request: &AddRequest,
     prompter: Option<&mut dyn Prompter>,
+    now: SystemTime,
+) -> Result<AddOutcome, ProfilesError> {
+    add_profile(config_path, storage, request, prompter, true, now)
+}
+
+/// [`add`] for `vapor init`, which asks about a one-way mode after the
+/// start: the profile is written with no question open, so a terminal
+/// that then picks `two-way` leaves no question behind.
+pub fn add_asked_later(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    request: &AddRequest,
+    now: SystemTime,
+) -> Result<AddOutcome, ProfilesError> {
+    add_profile(config_path, storage, request, None, false, now)
+}
+
+fn add_profile(
+    config_path: &Path,
+    storage: &ProfileStorage,
+    request: &AddRequest,
+    prompter: Option<&mut dyn Prompter>,
+    open_question: bool,
     now: SystemTime,
 ) -> Result<AddOutcome, ProfilesError> {
     use vapor_shared::runtime_paths::with_config_lock;
@@ -1229,13 +1287,27 @@ pub fn add(
         Ok(planned)
     })?;
 
+    let (mut question, mut note) = (None, None);
     let one_way = planned.mirror().map(|mirror| {
         // The user said yes above: record it where the daemon looks.
         if confirmed.is_some() && mirror.acknowledge(storage, now).is_ok() {
-            "confirmed"
-        } else {
-            "asks"
+            return "confirmed";
         }
+        if !open_question {
+            return "asks";
+        }
+        let load = vapor_shared::config::load_from(config_path);
+        match mirror.ask(&load, storage, now) {
+            Ok(asked) => question = asked,
+            Err(refusal) => {
+                note = Some(format!(
+                    "the question about the one-way mode cannot be written now, and the daemon \
+                     asks it when it starts: {}",
+                    refusal.message
+                ));
+            }
+        }
+        "asks"
     });
     let sign_in = constants::provider::SIGN_IN_REQUIRED
         .contains(&planned.provider.as_str())
@@ -1255,6 +1327,8 @@ pub fn add(
         },
         sign_in,
         one_way,
+        question,
+        note,
     })
 }
 
@@ -2928,7 +3002,7 @@ mod tests {
         };
 
         std::fs::write(&path, r#"{ "profiles": [ { "id": "work", "#).expect("write");
-        let refused = check_add(&path, given.clone(), Spelling::Typed, None, &mut ask)
+        let refused = check_add(&path, given.clone(), Spelling::Typed, &[], None, &mut ask)
             .expect_err("the file cannot take a profile");
         assert!(
             matches!(refused, ProfilesError::UnreadableConfig(_)),
@@ -2943,6 +3017,7 @@ mod tests {
             &path,
             browsed.clone(),
             Spelling::Exact,
+            &[],
             Some(&mut prompter),
             &mut ask,
         )
@@ -2957,7 +3032,7 @@ mod tests {
         // An empty file takes the profile.
         std::fs::write(&path, "").expect("write");
         let checked =
-            check_add(&path, given.clone(), Spelling::Typed, None, &mut ask).expect("checked");
+            check_add(&path, given.clone(), Spelling::Typed, &[], None, &mut ask).expect("checked");
         assert_eq!(checked.request.cloud.as_deref(), Some("/Photos"));
         assert_eq!(checked.note, None);
         assert_eq!(looked.get(), 1);
@@ -2968,6 +3043,7 @@ mod tests {
             &path,
             browsed,
             Spelling::Exact,
+            &[],
             Some(&mut prompter),
             &mut ask,
         )
@@ -2978,7 +3054,8 @@ mod tests {
         // A cloud folder that nobody could look at stays as given.
         let mut away =
             |_: &CloudRequest| CloudAnswer::Refused(CloudRefusal::new("unreachable", "no network"));
-        let checked = check_add(&path, given, Spelling::Typed, None, &mut away).expect("checked");
+        let checked =
+            check_add(&path, given, Spelling::Typed, &[], None, &mut away).expect("checked");
         assert_eq!(checked.request.cloud.as_deref(), Some("/Photos"));
         assert_eq!(
             checked.note.as_deref(),
@@ -3008,6 +3085,7 @@ mod tests {
             AddRequest::default(),
             Spelling::Exact,
             &none,
+            &[],
             &mut prompter,
             &mut ask,
         )
@@ -3030,6 +3108,7 @@ mod tests {
             given.clone(),
             Spelling::Exact,
             &none,
+            &[],
             &mut prompter,
             &mut ask,
         )
@@ -3040,6 +3119,23 @@ mod tests {
             "the provider's suggestion"
         );
         assert_eq!(prompter.asked.len(), 2);
+
+        // With no profile the new one takes the default id, unless the
+        // removal of that id is not over: then the id is asked, with the
+        // folder's name as the suggestion.
+        let mut prompter = Scripted::new(&["", "", ""]);
+        let filled = ask_for_missing(
+            given.clone(),
+            Spelling::Exact,
+            &none,
+            &["default".to_string()],
+            &mut prompter,
+            &mut ask,
+        )
+        .expect("answers");
+        assert_eq!(filled.id.as_deref(), Some("work-files"));
+        assert!(prompter.asked[0].contains("Id of the new profile"));
+        assert_eq!(prompter.asked.len(), 3);
 
         // Next to a profile that exists, the new one needs an id, and
         // the folder's name is the suggestion. It is asked before the
@@ -3055,6 +3151,7 @@ mod tests {
             given.clone(),
             Spelling::Exact,
             &existing,
+            &[],
             &mut prompter,
             &mut ask,
         )
@@ -3073,6 +3170,7 @@ mod tests {
             given.clone(),
             Spelling::Exact,
             &existing,
+            &[],
             &mut prompter,
             &mut ask,
         )
@@ -3080,14 +3178,37 @@ mod tests {
         assert_eq!(filled.id.as_deref(), Some("work-files"));
         assert_eq!(prompter.asked.len(), 5);
 
+        // An id whose removal is not over is not the suggestion, and
+        // it is asked again when typed: `add` refuses it.
+        let removals = ["work-files".to_string()];
+        let mut prompter = Scripted::new(&["work-files", "", "", ""]);
+        let filled = ask_for_missing(
+            given.clone(),
+            Spelling::Exact,
+            &existing,
+            &removals,
+            &mut prompter,
+            &mut ask,
+        )
+        .expect("answers");
+        assert_eq!(filled.id.as_deref(), Some("profile-3"));
+        assert_eq!(prompter.asked.len(), 4);
+
         // An id that was given is not asked.
         let mut prompter = Scripted::new(&["", ""]);
         let given = AddRequest {
             id: Some("work".to_string()),
             ..given
         };
-        let filled = ask_for_missing(given, Spelling::Exact, &existing, &mut prompter, &mut ask)
-            .expect("answers");
+        let filled = ask_for_missing(
+            given,
+            Spelling::Exact,
+            &existing,
+            &[],
+            &mut prompter,
+            &mut ask,
+        )
+        .expect("answers");
         assert_eq!(filled.id.as_deref(), Some("work"));
         assert_eq!(prompter.asked.len(), 2);
         assert_eq!(asked_as.first().map(String::as_str), Some("default"));
@@ -3197,7 +3318,7 @@ mod tests {
     }
 
     #[test]
-    fn a_one_way_profile_asks_on_a_terminal_and_leaves_it_to_the_daemon_elsewhere() {
+    fn a_one_way_profile_asks_on_a_terminal_and_gives_its_question_elsewhere() {
         let temp = TempDir::new().expect("temp");
         let path = config_path(&temp);
         let one_way = AddRequest {
@@ -3205,10 +3326,25 @@ mod tests {
             ..request(&temp, "mirror")
         };
 
-        // No terminal: the profile is written, and the daemon will ask.
+        // No terminal: the profile is written, and its question comes
+        // with the answer, as `vapor init` gives it, so a surface can
+        // show it at once and answer it.
         let outcome = add(&path, &storage(&temp), &one_way, None, now()).expect("add");
         assert_eq!(outcome.one_way, Some("asks"));
         assert!(outcome.render_text().contains("vapor decisions list"));
+        let question = outcome.question.as_ref().expect("the question");
+        assert_eq!(question.profile_id, "default");
+        assert_eq!(question.kind, constants::decision::KIND_ONE_WAY_MODE);
+        assert_eq!(question.options[0].key, "enable");
+        // The daemon finds the same question open, and asks no other.
+        let load = vapor_shared::config::load_from(&path);
+        let profile = vapor_daemon::profiles::resolve_profiles(&load.config).remove(0);
+        let mirror = Mirror::of(&profile).expect("a mirror");
+        let again = mirror
+            .ask(&load, &storage(&temp), now())
+            .expect("ask")
+            .expect("still open");
+        assert_eq!((again.id, again.mark), (question.id, question.mark.clone()));
         std::fs::remove_file(&path).expect("reset");
 
         // On a terminal a "no" writes nothing.
@@ -4590,8 +4726,17 @@ mod tests {
             now(),
         )
         .expect("add");
+        let mut added = serde_json::to_value(&outcome).expect("json");
+        // The question has the shape of `vapor decisions list --json`,
+        // which its own test locks.
+        let question = added
+            .as_object_mut()
+            .and_then(|added| added.remove("question"))
+            .expect("the question");
+        assert_eq!(question["kind"], constants::decision::KIND_ONE_WAY_MODE);
+        assert_eq!(question["profileId"], "default");
         assert_eq!(
-            serde_json::to_value(&outcome).expect("json"),
+            added,
             json!({
                 "profile": {
                     "id": "default",

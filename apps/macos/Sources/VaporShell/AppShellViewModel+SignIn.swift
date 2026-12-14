@@ -67,6 +67,7 @@ extension AppShellViewModel {
       cancellation.cancel()
     }
     signInCancellations = [:]
+    setup?.endSignIn()
   }
 
   /// Ends each stored sign-in when no daemon runs, which would make

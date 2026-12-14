@@ -744,6 +744,11 @@ case "key":
   guard let name = rest.first, let code = keys[name] else {
     fail(.usage, "key expects one of: \(keys.keys.sorted().joined(separator: ", "))")
   }
+  // A modifier with a typo would press the key with none.
+  let unknown = rest.dropFirst().filter { !["--command", "--shift"].contains($0) }
+  guard unknown.isEmpty else {
+    fail(.usage, "key takes --command and --shift, not \(unknown.joined(separator: " "))")
+  }
   // A modifier goes down before the key and up after it, as on a
   // keyboard. A flag on the key's own events only would leave the
   // modifier held for every event that comes after.

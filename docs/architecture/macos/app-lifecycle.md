@@ -90,7 +90,7 @@
   via `core/platform/process::macos` so `launchctl kill TERM` (or Ctrl-C
   in dev) exits its tick loop cleanly at the next tick boundary.
 - The end of the app ends the browser sign-ins that still wait for the
-  user.
+  user, the one of the setup too.
 - Crash-loop protection is owned by `core/lifecycle::CrashLoopGuard`
   (not `launchd`, and not Swift: the app only relays outcomes). Crash counters, backoff, and pause
   persist in `<vapor_dir>/state/lifecycle.json`, so they survive

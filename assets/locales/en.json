@@ -428,7 +428,6 @@
   "setup_folder_unchecked_format": "%@ was not looked up: it stays as you chose it.",
   "setup_folder_shared_format": "This folder also syncs with %@.",
   "setup_advanced": "Advanced",
-  "setup_mode": "Sync mode",
   "setup_mode_two_way": "Two-way",
   "setup_mode_two_way_detail": "Changes on either side sync to the other side.",
   "setup_mode_pull_only": "Pull only",

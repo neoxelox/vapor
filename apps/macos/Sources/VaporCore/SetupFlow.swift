@@ -325,10 +325,12 @@ public struct SetupFlow: Equatable, Sendable {
       return
     }
     cloud = Self.folderCheck(check, of: .cloud)
-    // A problem of the pair, such as two folders inside each other, is
-    // one of both steps, and it goes with the pair.
-    if case .success(let answer) = check, case .checked(let folder, _) = local {
-      local = .checked(folder, problems: answer.problems(of: .local))
+    // A problem of the pair, such as two folders inside each other or a
+    // local folder that a one-way mode cannot share, shows on this
+    // step, where the cloud folder and the mode change. The local step
+    // keeps the answer of its own check, so the way back stays open.
+    if case .success(let answer) = check, case .checked(let folder, let problems) = cloud {
+      cloud = .checked(folder, problems: problems + answer.problems(of: .local))
     }
   }
 
@@ -341,6 +343,11 @@ public struct SetupFlow: Equatable, Sendable {
   /// The user closed the alert of the one-way mode with Cancel.
   public mutating func declineOneWay() {
     oneWay?.declined = true
+  }
+
+  /// "Enable …" after a Cancel: the warning comes again.
+  public mutating func askOneWayAgain() {
+    oneWay?.declined = false
   }
 
   private static func folderCheck(

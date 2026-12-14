@@ -347,9 +347,8 @@ public enum VaporConstants {
     public static let refusalVersionsChanged = "versions-changed"
     /// The question is not open any more.
     public static let refusalQuestionClosed = "question-closed"
-    /// The confirmation of a one-way mode, which holds its profile, and
-    /// its one answer.
-    public static let oneWayMode = "one-way-mode"
+    /// The one answer of the confirmation of a one-way mode, which holds
+    /// its profile.
     public static let enable = "enable"
 
     /// How long the app waits for `vapor decisions resolve`. The answer
@@ -491,10 +490,6 @@ public enum VaporConstants {
     public static let stateWaits = "waits"
     public static let stateFailed = "failed"
     public static let stateOff = "off"
-    /// `vapor profiles add --json` gives it as `oneWay` when the daemon
-    /// holds a one-way profile behind its question. Mirrors
-    /// `core/cli/src/commands/profiles.rs::AddOutcome`.
-    public static let oneWayAsks = "asks"
   }
 
   /// The refusals of `vapor auth login` that the app has words of its

@@ -396,12 +396,12 @@ fn first_profile(
     let config = vapor_shared::config::load_from(config_path).config;
     let mut profile = CheckRequest {
         id: Some(id.to_string()),
-        name: None,
         provider: Some(account.provider.clone()),
         local: request.local.clone(),
         cloud: request.cloud.clone(),
         mode: request.mode.clone(),
         spelling: request.spelling,
+        ..CheckRequest::default()
     };
     let mut look = |request: &CloudRequest| {
         if sign_in.state == names::STATE_WAITS {
@@ -467,7 +467,7 @@ fn first_profile(
             return Ok(FirstProfile::Stopped(vec![profile, sign_in]));
         }
     }
-    let outcome = profiles::add(config_path, storage, &add, None, now)?;
+    let outcome = profiles::add_asked_later(config_path, storage, &add, now)?;
     if let Some(left) = auth::forget_other_providers(
         secrets.store,
         &outcome.profile.id,

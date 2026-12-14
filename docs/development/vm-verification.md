@@ -634,10 +634,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V117 `setup-filesystem` | fresh | The setup of a filesystem profile with the suggested folders writes nothing until Start. Start makes the two folders, registers both jobs and the login item, opens the main window, and a file syncs. |
 | V118 `setup-google` | fresh | The setup of a Google Drive profile signs in through the browser of the stand-in for Google and comes back to the window. The cloud step says that Google Drive cannot be reached and keeps `/Vapor`, and Start writes the profile. |
 | V119 `setup-goes-on-at-the-folders` | fresh | After a sign-in and a quit at the folder step, Set up Vapor… opens at that step with Google Drive and the sign-in kept. |
-| V120 `setup-sign-in-refused` | fresh | A sign-in that the user refuses in the browser says so on the sign-in step and keeps Continue off. A second sign-in that the user accepts goes on. |
+| V120 `setup-sign-in-refused` | fresh | A sign-in that the user refuses in the browser says so on the sign-in step and keeps Continue off. After a second sign-in that the user accepts, Continue goes on to the local folder. |
 | V121 `setup-local-folder-panel` | shared | Choose… on the local step opens the folder panel of macOS. Cancel there keeps the path, and a folder chosen in the panel is the path, which the step says exists. |
-| V122 `setup-folder-problems` | shared | A typed path to a file, and a local folder inside the cloud folder, show the problem that the CLI gives on the steps where they apply, with Continue off. |
-| V124 `setup-one-way-cancel` | shared | Pull only under Advanced asks its warning after Start. Cancel there and then Use two-way give a profile that syncs two-way. |
+| V122 `setup-folder-problems` | shared | A typed path to a file shows its problem on the local step, and a local folder inside the cloud folder shows the problem of the pair on the cloud step, each with Continue off. On the way back the local step keeps the answer of its own check, with Continue on. |
+| V124 `setup-one-way-cancel` | shared | Pull only under Advanced asks its warning after Start. After its Cancel, Enable pull only… shows the warning again. Cancel there and then Use two-way give a profile that syncs two-way. |
 | V125 `setup-one-way-enable` | shared | Pull only under Advanced asks its warning after Start, and Enable there gives a profile that runs pull only. |
 | V126 `add-profile` | shared | Add profile… in the switcher asks a name, says that a local folder of another profile also syncs with it, and adds a profile that runs next to the first with no restart of the daemon. |
 | V127 `add-profile-cancel` | shared | Cancel of Add profile… at the cloud step leaves no profile and no folder. |

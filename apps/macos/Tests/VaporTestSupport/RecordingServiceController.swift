@@ -41,7 +41,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
       CloudFolderListing(path: $0 ?? "/", parent: nil, folders: [])
     }
     var initReport = InitReport(initialized: true, steps: [], profileId: "default")
-    var oneWayAsks = false
+    var addQuestion: OpenQuestion?
     var checks: [ProfileCheckRequest] = []
     var starts: [NewProfile] = []
 
@@ -234,11 +234,10 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     set { lock.withLock { answers.initReport = newValue } }
   }
 
-  /// `vapor profiles add` says that the daemon asks about a one-way
-  /// mode.
-  public var addAsksAboutOneWay: Bool {
-    get { lock.withLock { answers.oneWayAsks } }
-    set { lock.withLock { answers.oneWayAsks = newValue } }
+  /// The question of a one-way mode that `vapor profiles add` gives.
+  public var addQuestion: OpenQuestion? {
+    get { lock.withLock { answers.addQuestion } }
+    set { lock.withLock { answers.addQuestion = newValue } }
   }
 
   /// Each check, in order.
@@ -503,7 +502,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public func add(_ profile: NewProfile) throws -> AddedProfile {
     lock.withLock { answers.starts.append(profile) }
     try record("add(\(profile.id ?? ""))")
-    return AddedProfile(id: profile.id ?? "", oneWayAsks: addAsksAboutOneWay)
+    return AddedProfile(id: profile.id ?? "", question: addQuestion)
   }
 
   public func setMode(profile: String, mode: String) throws {
