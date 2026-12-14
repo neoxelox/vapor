@@ -206,6 +206,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: large_sync_keeps_the_events,
         },
+        Scenario {
+            id: "S223",
+            name: "timeline-counts-what-it-left-out",
+            proves: "vapor timeline counts, for each profile, the events and the synced files that it no longer lists: a quiet profile whose events the others pushed out has their exact number, a busy profile the number of its files that fell off, and a profile that lost nothing is not counted",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: timeline_counts_what_it_left_out,
+        },
     ]
 }
 
@@ -393,7 +401,7 @@ fn large_sync_keeps_the_events(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(
         CONVERGE_TIMEOUT,
         "the timeline to count every synced file",
-        || answer()["olderFiles"].as_u64() >= Some((FILES - MIN_ENTRIES) as u64),
+        || answer()["olderFiles"]["busy"].as_u64() >= Some((FILES - MIN_ENTRIES) as u64),
     )?;
 
     let rows = timeline_of(&ctx.cli(), KIND_FILE)?;
@@ -416,6 +424,165 @@ fn large_sync_keeps_the_events(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(CONVERGE_TIMEOUT, "the last uploads to be recorded", || {
         busy_db.queue_drained()
     })?;
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    for (local, cloud) in [(&busy, &busy_cloud), (&quiet, &quiet_cloud)] {
+        let report = oracle.compare(local, cloud)?;
+        ensure!(report.is_clean(), "{}", report.summary(10));
+    }
+    ctx.set_oracle(crate::scenario::OracleMode::Skip(
+        "profiles use their own roots; compared explicitly above".to_string(),
+    ));
+    Ok(())
+}
+
+fn timeline_counts_what_it_left_out(ctx: &mut Ctx) -> Result<(), Failure> {
+    use constants::timeline::{KIND_FILE, KIND_RECONCILE, KIND_RUN_STATE, MIN_ENTRIES};
+    const FILES: usize = MIN_ENTRIES + 10;
+    // Their first scans give fewer events than the list holds, and each
+    // pause and each resume one more.
+    const NOISY: usize = 6;
+    let local = |id: &str| ctx.sandbox.root.join(id);
+    let cloud = |id: &str| ctx.sandbox.root.join("cloud").join(id);
+    let noisy: Vec<String> = (1..=NOISY).map(|n| format!("noisy-{n}")).collect();
+    let ids: Vec<&str> = ["quiet", "busy"]
+        .into_iter()
+        .chain(noisy.iter().map(String::as_str))
+        .collect();
+    let profiles: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({ "id": id, "name": id, "enabled": true,
+              "localRoot": local(id).to_string_lossy(),
+              "cloudRoot": cloud(id).to_string_lossy() })
+        })
+        .collect();
+    let (quiet, quiet_cloud) = (local("quiet"), cloud("quiet"));
+    let (busy, busy_cloud) = (local("busy"), cloud("busy"));
+    let cli = ctx.cli();
+    cli.config_set("profiles", &serde_json::Value::from(profiles).to_string())?;
+    cli.config_set(
+        constants::config::KEY_TIMELINE_LIMIT,
+        &MIN_ENTRIES.to_string(),
+    )?;
+    ctx.start_daemon()?;
+
+    let answer = || cli.json(&["timeline", "--json"]).unwrap_or_default();
+    let entries = |answer: &serde_json::Value, id: &str| -> Vec<serde_json::Value> {
+        answer["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["profileId"] == id)
+            .cloned()
+            .collect()
+    };
+    let events = |answer: &serde_json::Value, id: &str| {
+        entries(answer, id)
+            .into_iter()
+            .filter(|entry| entry["kind"] != KIND_FILE)
+            .collect::<Vec<_>>()
+    };
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "every profile to end its first scan",
+        || {
+            let answer = answer();
+            ids.iter().all(|id| {
+                events(&answer, id)
+                    .iter()
+                    .any(|event| event["kind"] == KIND_RECONCILE)
+            })
+        },
+    )?;
+    write_file(&quiet.join("alone.txt"), "the one file of this profile\n")?;
+    ctx.wait_exists(&quiet_cloud.join("alone.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the row of the file of `quiet`", || {
+        !entries(&answer(), "quiet")
+            .iter()
+            .all(|entry| entry["kind"] != KIND_FILE)
+    })?;
+    let before = answer();
+    ensure!(
+        before["olderEvents"] == serde_json::json!({})
+            && before["olderFiles"] == serde_json::json!({}),
+        "the answer counts what it did not leave out: {before}"
+    );
+    let quiet_events = events(&before, "quiet").len() as u64;
+
+    for index in 0..FILES {
+        write_file(
+            &busy.join(format!("file-{index:03}.txt")),
+            format!("file {index}\n"),
+        )?;
+    }
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "every file of `busy` to have its row",
+        || {
+            let answer = answer();
+            let given = entries(&answer, "busy")
+                .iter()
+                .filter(|entry| entry["kind"] == KIND_FILE)
+                .count() as u64;
+            given + answer["olderFiles"]["busy"].as_u64().unwrap_or(0) >= FILES as u64
+        },
+    )?;
+
+    // Each round puts two events of each noisy profile on the list, and
+    // none of `quiet`.
+    let last_run_state = |answer: &serde_json::Value, id: &str| {
+        events(answer, id)
+            .into_iter()
+            .rfind(|event| event["kind"] == KIND_RUN_STATE)
+            .and_then(|event| event["message"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    };
+    let started = Instant::now();
+    while !events(&answer(), "quiet").is_empty() {
+        ensure!(
+            started.elapsed() < CONVERGE_TIMEOUT,
+            "the events of the other profiles do not push those of `quiet` out: {}",
+            answer()
+        );
+        for (verb, state) in [("pause", "paused:"), ("resume", "running:")] {
+            for id in &noisy {
+                cli.ok(&[verb, "--profile", id])?;
+            }
+            ctx.wait_until(
+                CONVERGE_TIMEOUT,
+                &format!("the event `{state}` of each noisy profile"),
+                || {
+                    let answer = answer();
+                    noisy
+                        .iter()
+                        .all(|id| last_run_state(&answer, id).starts_with(state))
+                },
+            )?;
+        }
+    }
+
+    let after = answer();
+    ensure!(
+        after["olderEvents"]["quiet"].as_u64() == Some(quiet_events),
+        "the answer does not count the {quiet_events} events of `quiet` that it left out: {}",
+        after["olderEvents"]
+    );
+    let busy_files = entries(&after, "busy")
+        .iter()
+        .filter(|entry| entry["kind"] == KIND_FILE)
+        .count();
+    ensure!(
+        busy_files == MIN_ENTRIES
+            && after["olderFiles"] == serde_json::json!({ "busy": (FILES - MIN_ENTRIES) as u64 }),
+        "`busy` does not keep its {MIN_ENTRIES} newest files and count the {} others, or \
+         `quiet` is counted: {busy_files} rows, olderFiles {}",
+        FILES - MIN_ENTRIES,
+        after["olderFiles"]
+    );
+
     let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
         extra_ignore_rules: Vec::new(),
         compare_mode: cfg!(unix),

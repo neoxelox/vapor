@@ -59,7 +59,7 @@ Available now:
 - 🚀 **Always on.** It starts at login, restarts after a crash with or without the app open, and stops retrying when something is really broken.
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync now.** Changes wait while paused, and Sync now compares both folders right away.
-- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and a support report hides your file names.
+- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.

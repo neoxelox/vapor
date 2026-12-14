@@ -34,11 +34,11 @@ rules below are pre-GA; backward-compat guarantees tighten at GA.
 
 Source of truth: `core/shared/src/constants.rs::ipc`
 (`SCHEMA_VERSION_CURRENT`, `SCHEMA_VERSION_MIN_SUPPORTED`) and the payload types in
-`core/ipc/src/protocol.rs`. The current version is 5 and the floor is 5:
-no build speaks an older shape. Version 5 lets a control `Call` name
-one profile. A version 4 daemon would not read the name and would act
-on every profile, so the two do not talk: the handshake refuses the
-pair.
+`core/ipc/src/protocol.rs`. The current version is 6 and the floor is 6:
+no build speaks an older shape. Version 6 counts the entries that the
+timeline left out for each profile, where version 5 gave one number
+for all of them, so the two do not talk: the handshake refuses the
+pair. Version 5 let a control `Call` name one profile.
 
 A field added inside a version is optional, so a peer of the same
 version that predates it reads the frame. That is right for an answer,
@@ -345,16 +345,23 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
 - `Timeline` returns the recent activity: `entries` of
   `{sequence, timestampMs, kind, message, profileId}`, newest last,
-  `truncated`, and `olderFiles`. `sequence` counts up over every entry
-  of one run of the daemon, so it orders the entries and tells two of
-  them apart. `profileId` is `daemon` for an event of the whole
-  install, and no profile can have that id.
+  `truncated`, `olderEvents`, and `olderFiles`. `sequence` counts up
+  over every entry of one run of the daemon, so it orders the entries
+  and tells two of them apart. `profileId` is `daemon` for an event of
+  the whole install, and no profile can have that id.
 - The answer merges two kinds of list by `sequence`: one list of events
   for the whole daemon, and one list of synced files for each profile.
   Each list keeps `timelineLimit` entries of its own, so a large sync
-  pushes no event out. `olderFiles` counts the files that synced
-  before the ones in the answer, over the profiles that have files in
-  it. A profile that leaves the configuration takes its list with it.
+  pushes no event out. A profile that leaves the configuration takes
+  its list of files with it.
+- `olderEvents` and `olderFiles` map a profile id to the number of its
+  events, and of its synced files, that are older than those in the
+  answer: the list dropped them when it was full or when memory was
+  short, or the answer had no room for them. The daemon counts every
+  entry that a list takes, so the numbers are exact. `daemon` counts
+  the events of the whole install. A profile that lost nothing is not
+  in the map. `truncated` says only that the answer left entries out
+  to fit one frame.
 - `kind` is one of `run-state`, `throttle`, `profile`, `config`,
   `decision`, `conflict` (a file Vapor kept both versions of; the
   message names it, and says how many more when a tick made several),

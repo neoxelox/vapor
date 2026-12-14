@@ -134,7 +134,8 @@ impl vapor_ipc::Service for Scripted {
                 },
             ],
             truncated: false,
-            older_files: 0,
+            older_events: Default::default(),
+            older_files: Default::default(),
         }
     }
 }

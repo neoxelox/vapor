@@ -74,7 +74,16 @@ public enum AccessibilityID {
     public static let eventKind = "activity.event-kind"
     public static let eventTime = "activity.event-time"
     public static let eventMessage = "activity.event-message"
-    public static let olderEventsLeftOut = "activity.older-events-left-out"
+    /// A run of synced files: the label of its row, with the count and
+    /// the side as its label and the open state as its value. The
+    /// disclosure triangle of the row opens and closes it.
+    public static let fileRun = "activity.file-run"
+    /// The row of one synced file also has a time and a message.
+    public static let fileName = "activity.file-name"
+    public static let fileSize = "activity.file-size"
+    /// How many older events and synced files the daemon no longer lists.
+    public static let olderEvents = "activity.older-events"
+    public static let olderFiles = "activity.older-files"
     /// Why the list is not a new one, and when it was read.
     public static let outdated = "activity.outdated"
     public static let lastRead = "activity.last-read"

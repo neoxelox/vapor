@@ -10,6 +10,8 @@
 //! peer N introduced without forcing a hard parse error: the "field
 //! omission tolerance" rule from the contracts doc.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use vapor_shared::constants;
@@ -223,11 +225,15 @@ pub struct TimelineResponse {
     /// response fits one frame.
     #[serde(default)]
     pub truncated: bool,
-    /// How many synced files are older than the `file` entries of this
-    /// response, over the profiles in it: the daemon counted them, and
-    /// keeps their rows no more or had no room for them here.
+    /// For each profile id, how many of its events are older than those
+    /// of this response: the daemon counted them, and keeps them no more
+    /// or had no room for them here. `daemon` counts the events of the
+    /// whole install. A profile that lost none is not in it.
     #[serde(default)]
-    pub older_files: u64,
+    pub older_events: BTreeMap<String, u64>,
+    /// The same count for the synced files of each profile.
+    #[serde(default)]
+    pub older_files: BTreeMap<String, u64>,
 }
 
 /// Wrapper response sent over the wire. Distinguishes success

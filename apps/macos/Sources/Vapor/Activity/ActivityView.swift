@@ -26,37 +26,64 @@ struct ActivityView: View {
       message(
         viewModel.localized("activity_unreadable_title"), symbolName: "exclamationmark.triangle",
         detail: reason)
-    case .events(let days, let olderAreLeftOut, let outdated):
+    case .events(let days, let leftOut, let outdated):
       VStack(alignment: .leading, spacing: 0) {
         if let outdated {
           notice(of: outdated)
         }
         if days.isEmpty {
+          let gone = [olderFiles(leftOut), olderEvents(leftOut)].compactMap { $0 }
           message(
             viewModel.localized("activity_empty_title"), symbolName: "clock",
-            detail: viewModel.localized(
-              olderAreLeftOut ? "activity_older_events_left_out" : "activity_empty_detail"))
+            detail: gone.isEmpty
+              ? viewModel.localized("activity_empty_detail") : gone.joined(separator: " "))
         } else {
-          list(of: days, olderAreLeftOut: olderAreLeftOut)
+          list(of: days, leftOut: leftOut)
         }
       }
     }
   }
 
-  private func list(of days: [TimelineDay], olderAreLeftOut: Bool) -> some View {
+  private func list(of days: [TimelineDay], leftOut: TimelineEventList.LeftOut) -> some View {
     List {
       ForEach(days) { day in
         Section(dayFormatter.string(from: day.start)) {
-          ForEach(day.events) { event in
-            ActivityRow(viewModel: viewModel, event: event, locale: locale)
+          ForEach(day.items) { item in
+            switch item {
+            case .event(let event):
+              ActivityRow(viewModel: viewModel, event: event, locale: locale)
+            case .files(let run):
+              FileRunRow(viewModel: viewModel, run: run, locale: locale)
+            }
           }
         }
       }
-      if olderAreLeftOut {
-        Text(viewModel.localized("activity_older_events_left_out"))
+      if let text = olderFiles(leftOut) {
+        Text(text)
           .foregroundStyle(.secondary)
-          .accessibilityIdentifier(AccessibilityID.Activity.olderEventsLeftOut)
+          .accessibilityIdentifier(AccessibilityID.Activity.olderFiles)
       }
+      if let text = olderEvents(leftOut) {
+        Text(text)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier(AccessibilityID.Activity.olderEvents)
+      }
+    }
+  }
+
+  private func olderFiles(_ leftOut: TimelineEventList.LeftOut) -> String? {
+    switch leftOut.files {
+    case 0: nil
+    case 1: viewModel.localized("activity_older_files_one")
+    case let count: viewModel.localized("activity_older_files_format", Int64(clamping: count))
+    }
+  }
+
+  private func olderEvents(_ leftOut: TimelineEventList.LeftOut) -> String? {
+    switch leftOut.events {
+    case 0: nil
+    case 1: viewModel.localized("activity_older_events_one")
+    case let count: viewModel.localized("activity_older_events_format", Int64(clamping: count))
     }
   }
 
@@ -115,7 +142,68 @@ struct ActivityView: View {
   }
 }
 
-/// One event: its kind, its time, and the words of the daemon.
+/// A run of synced files: one row that opens to the files, with the
+/// changes of pace and state between them.
+private struct FileRunRow: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let run: FileRun
+  let locale: Locale
+
+  var body: some View {
+    let isOpen = Binding(
+      get: { viewModel.isOpen(run) }, set: { viewModel.setOpen(run, $0) })
+    let title = viewModel.title(of: run, locale: locale)
+    let actions = viewModel.actions(of: run, locale: locale)
+    DisclosureGroup(isExpanded: isOpen) {
+      ForEach(run.events) { event in
+        ActivityRow(viewModel: viewModel, event: event, locale: locale)
+      }
+    } label: {
+      HStack(alignment: .firstTextBaseline, spacing: 10) {
+        Image(systemName: ActivityKind.symbolName(of: run.directions))
+          .foregroundStyle(.secondary)
+          .frame(width: 20)
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(alignment: .firstTextBaseline) {
+            Text(title)
+              .fontWeight(.medium)
+            Spacer()
+            Text(time)
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+          }
+          Text(actions)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .padding(.vertical, 4)
+      // The disclosure triangle of the row opens the run. macOS runs no
+      // action of a control in this label when VoiceOver presses it, so
+      // the label is text only.
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel([title, actions, time].joined(separator: ", "))
+      .accessibilityValue(
+        viewModel.localized(isOpen.wrappedValue ? "activity_run_open" : "activity_run_closed")
+      )
+      .accessibilityIdentifier(AccessibilityID.Activity.fileRun)
+    }
+  }
+
+  /// One time when the first and the last file give the same text, else
+  /// the interval from the first to the last.
+  private var time: String {
+    let interval = run.interval
+    let style = Date.FormatStyle.dateTime.hour().minute().locale(locale)
+    if interval.start.formatted(style) == interval.end.formatted(style) {
+      return interval.end.formatted(style)
+    }
+    return (interval.start..<interval.end).formatted(
+      Date.IntervalFormatStyle(date: .omitted, time: .shortened, locale: locale))
+  }
+}
+
+/// One event: its kind, its time, and the words of the daemon. A synced
+/// file shows its name and its size in place of the kind.
 private struct ActivityRow: View {
   let viewModel: AppShellViewModel
   let event: TimelineEvent
@@ -124,16 +212,33 @@ private struct ActivityRow: View {
   var body: some View {
     let kind = ActivityKind(event.kind)
     HStack(alignment: .firstTextBaseline, spacing: 10) {
-      Image(systemName: kind.symbolName)
+      Image(systemName: event.file.map(ActivityKind.symbolName(of:)) ?? kind.symbolName)
         .foregroundStyle(.secondary)
         .frame(width: 20)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
         HStack(alignment: .firstTextBaseline) {
-          Text(title(of: kind))
-            .fontWeight(.medium)
-            .accessibilityIdentifier(AccessibilityID.Activity.eventKind)
-          Spacer()
+          if let file = event.file {
+            Text(file.name)
+              .fontWeight(.medium)
+              .lineLimit(1)
+              .truncationMode(.middle)
+              .accessibilityIdentifier(AccessibilityID.Activity.fileName)
+            Spacer()
+            if let size = file.size {
+              Text(
+                Int64(clamping: size).formatted(ByteCountFormatStyle(style: .file, locale: locale))
+              )
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+              .accessibilityIdentifier(AccessibilityID.Activity.fileSize)
+            }
+          } else {
+            Text(title(of: kind))
+              .fontWeight(.medium)
+              .accessibilityIdentifier(AccessibilityID.Activity.eventKind)
+            Spacer()
+          }
           Text(event.date.formatted(.dateTime.hour().minute().locale(locale)))
             .monospacedDigit()
             .foregroundStyle(.secondary)

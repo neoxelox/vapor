@@ -54,7 +54,8 @@ pub trait Service: Send + Sync {
             schema_version: daemon_supported_versions().0,
             entries: Vec::new(),
             truncated: false,
-            older_files: 0,
+            older_events: Default::default(),
+            older_files: Default::default(),
         }
     }
 }
@@ -675,8 +676,8 @@ mod tests {
         let payload = br#"{
             "kind": "Hello",
             "payload": {
-                "schemaVersion": 5,
-                "supportedMinVersion": 4,
+                "schemaVersion": 6,
+                "supportedMinVersion": 5,
                 "clientId": "vapor-cli/future",
                 "futureField": "not yet defined"
             }

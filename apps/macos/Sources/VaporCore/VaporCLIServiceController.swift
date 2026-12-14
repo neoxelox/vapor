@@ -309,12 +309,14 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let arguments = ["timeline", "--json"]
     let data = try runExpectingSuccess(arguments: arguments)
     let response: TimelineResponse = try decode(data: data, arguments: arguments)
-    let events = (response.entries ?? []).map {
+    let events = (response.entries ?? []).map { entry in
       TimelineEvent(
-        profileId: $0.profileId ?? "", kind: $0.kind, message: $0.message,
-        timestampMs: $0.timestampMs)
+        sequence: entry.sequence, profileId: entry.profileId ?? "", kind: entry.kind,
+        message: entry.message, timestampMs: entry.timestampMs, file: entry.file)
     }
-    return TimelineEventList(oldestFirst: events, isTruncated: response.truncated ?? false)
+    return TimelineEventList(
+      oldestFirst: events, olderEvents: response.olderEvents ?? [:],
+      olderFiles: response.olderFiles ?? [:])
   }
 
   public func answer(_ question: OpenQuestion, with option: String) throws {
@@ -526,14 +528,36 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   /// Mirrors `core/ipc/src/protocol.rs::TimelineResponse`.
   private struct TimelineResponse: Decodable {
     struct Entry: Decodable {
+      let sequence: UInt64
       let timestampMs: UInt64
       let kind: String
       let message: String
       let profileId: String?
+      let path: String?
+      let oldPath: String?
+      let direction: String?
+      let action: String?
+      let size: UInt64?
+      let folder: Bool?
+
+      /// `nil` for another kind, or for a value that this build does not
+      /// know: the row then shows the words of the daemon alone.
+      var file: FileChange? {
+        guard kind == VaporConstants.TimelineKind.file.rawValue, let path,
+          let direction = direction.flatMap(FileChange.Direction.init(rawValue:)),
+          let action = action.flatMap(FileChange.Action.init(rawValue:))
+        else {
+          return nil
+        }
+        return FileChange(
+          path: path, oldPath: oldPath, direction: direction, action: action, size: size,
+          isFolder: folder ?? false)
+      }
     }
 
     let entries: [Entry]?
-    let truncated: Bool?
+    let olderEvents: [String: UInt64]?
+    let olderFiles: [String: UInt64]?
   }
 
   /// Mirrors `core/cli/src/commands/trash.rs::TrashListReport`.

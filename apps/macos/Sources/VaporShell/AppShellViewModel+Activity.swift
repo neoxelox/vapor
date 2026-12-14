@@ -11,6 +11,9 @@ struct ActivityPane: Equatable {
   var failure: String?
   var isOnScreen = false
   var isReading = false
+  /// The file entries of each run that the user opened. A run in a later
+  /// answer is open when it has one of them.
+  var openRuns: [Set<UInt64>] = []
 }
 
 /// The Activity pane: what Vapor did of late in the selected profile.
@@ -26,9 +29,11 @@ extension AppShellViewModel {
     case reading
     /// There is no answer to show, and why.
     case unreadable(reason: String)
-    /// The events by day, the newest first. `outdated` says that the
+    /// The events by day, the newest first, and how many older ones of
+    /// the profile the daemon no longer lists. `outdated` says that the
     /// last read did not work, so they are those of an earlier one.
-    case events([TimelineDay], olderAreLeftOut: Bool, outdated: OutdatedActivity?)
+    case events(
+      [TimelineDay], leftOut: TimelineEventList.LeftOut, outdated: OutdatedActivity?)
   }
 
   public struct OutdatedActivity: Equatable {
@@ -48,8 +53,72 @@ extension AppShellViewModel {
     }
     return .events(
       answer.days(of: profile.id),
-      olderAreLeftOut: answer.isTruncated,
+      leftOut: answer.leftOut(of: profile.id),
       outdated: activity.failure.map { OutdatedActivity(reason: $0, answeredAt: answeredAt) })
+  }
+
+  public func isOpen(_ run: FileRun) -> Bool {
+    let files = run.fileSequences
+    return activity.openRuns.contains { !$0.isDisjoint(with: files) }
+  }
+
+  public func setOpen(_ run: FileRun, _ isOpen: Bool) {
+    let files = run.fileSequences
+    activity.openRuns.removeAll { !$0.isDisjoint(with: files) }
+    if isOpen {
+      activity.openRuns.append(files)
+    }
+  }
+
+  /// The words of the row of a run: how many files went which way.
+  public func title(of run: FileRun, locale: Locale) -> String {
+    let count = run.count
+    var parts: [String] = []
+    if count.files > 0 || count.folders == 0 {
+      parts.append(
+        count.files == 1
+          ? localized("activity_run_files_one")
+          : localized("activity_run_files_format", Int64(count.files)))
+    }
+    if count.folders > 0 {
+      parts.append(
+        count.folders == 1
+          ? localized("activity_run_folders_one")
+          : localized("activity_run_folders_format", Int64(count.folders)))
+    }
+    var what = Self.joined(parts, locale: locale)
+    if run.mayHaveOlderFiles {
+      what = localized("activity_run_at_least_format", what)
+    }
+    let key =
+      switch run.directions {
+      case [.up]: "activity_run_up_format"
+      case [.down]: "activity_run_down_format"
+      default: "activity_run_both_format"
+      }
+    return localized(key, what)
+  }
+
+  /// What the files of a run did, such as "5 added and 1 removed".
+  public func actions(of run: FileRun, locale: Locale) -> String {
+    let parts = FileChange.Action.allCases.compactMap { action -> String? in
+      let rows = run.rows(that: action)
+      let key =
+        switch action {
+        case .added: "activity_run_added_format"
+        case .changed: "activity_run_changed_format"
+        case .moved: "activity_run_moved_format"
+        case .removed: "activity_run_removed_format"
+        }
+      return rows > 0 ? localized(key, Int64(rows)) : nil
+    }
+    return Self.joined(parts, locale: locale)
+  }
+
+  private static func joined(_ parts: [String], locale: Locale) -> String {
+    let formatter = ListFormatter()
+    formatter.locale = locale
+    return formatter.string(from: parts) ?? parts.joined(separator: ", ")
   }
 
   /// A list of profiles that could not be read is not an install with
@@ -109,6 +178,7 @@ extension AppShellViewModel {
     }
     switch result {
     case .success(let answer):
+      keepOpenRuns(in: answer)
       activity.answer = answer
       activity.answeredAt = Date()
       activity.failure = nil
@@ -120,6 +190,32 @@ extension AppShellViewModel {
           "The activity could not be read", metadata: ["error": String(describing: error)])
       }
       activity.failure = reason
+    }
+  }
+
+  /// An open run stays open while files join it and its oldest ones fall
+  /// off: it takes the file entries of the run that has one of its own
+  /// now. A run of another profile keeps the entries that the daemon
+  /// still lists until that profile shows again, and one with none goes.
+  /// The sequences of another daemon name other entries, so none is open.
+  private func keepOpenRuns(in answer: TimelineEventList) {
+    if let before = activity.answer, answer.isOfAnotherDaemon(than: before) {
+      activity.openRuns = []
+      return
+    }
+    guard let profile = selectedProfile, !activity.openRuns.isEmpty else {
+      return
+    }
+    let runs = answer.days(of: profile.id).flatMap(\.items).compactMap { item in
+      if case .files(let run) = item { run.fileSequences } else { nil }
+    }
+    let listed = Set(answer.events.map(\.sequence))
+    activity.openRuns = activity.openRuns.compactMap { open in
+      if let run = runs.first(where: { !$0.isDisjoint(with: open) }) {
+        return run
+      }
+      let kept = open.intersection(listed)
+      return kept.isEmpty ? nil : kept
     }
   }
 }

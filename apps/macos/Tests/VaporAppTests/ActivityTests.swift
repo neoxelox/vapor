@@ -11,9 +11,24 @@ import VaporTestSupport
 
 private func event(
   _ message: String, kind: String = "reconcile", profile: String = "home",
-  at timestampMs: UInt64 = 1
+  at timestampMs: UInt64 = 1, sequence: UInt64 = 0
 ) -> TimelineEvent {
-  TimelineEvent(profileId: profile, kind: kind, message: message, timestampMs: timestampMs)
+  TimelineEvent(
+    sequence: sequence, profileId: profile, kind: kind, message: message,
+    timestampMs: timestampMs)
+}
+
+/// A file that went to the cloud, with its sequence.
+private func file(
+  _ sequence: UInt64, _ path: String, action: FileChange.Action = .added,
+  direction: FileChange.Direction = .up, oldPath: String? = nil, isFolder: Bool = false,
+  profile: String = "home"
+) -> TimelineEvent {
+  TimelineEvent(
+    sequence: sequence, profileId: profile, kind: "file", message: "synced \(path)",
+    timestampMs: 1_798_761_600_000 + sequence,
+    file: FileChange(
+      path: path, oldPath: oldPath, direction: direction, action: action, isFolder: isFolder))
 }
 
 @MainActor
@@ -55,6 +70,17 @@ extension AppFixture {
       return nil
     }
     return days.flatMap(\.events).map(\.message)
+  }
+
+  /// The runs of files on the screen, the newest first.
+  @MainActor
+  fileprivate var runs: [FileRun] {
+    guard case .events(let days, _, _) = viewModel.activityContent else {
+      return []
+    }
+    return days.flatMap(\.items).compactMap { item in
+      if case .files(let run) = item { run } else { nil }
+    }
   }
 }
 
@@ -208,15 +234,152 @@ func eachAnswerTakesThePlaceOfTheOneBefore() async throws {
   #expect(messages.first == "event \(limit + 2)")
   #expect(messages.last == "event 3")
 
-  // Too long for one answer, so the daemon leaves the oldest out.
+  // The daemon no longer lists the oldest of each profile.
   app.controller.timelineAnswer = TimelineEventList(
-    oldestFirst: [event("long")], isTruncated: true)
+    oldestFirst: [event("long")], olderEvents: ["home": 2, "daemon": 1, "work": 5],
+    olderFiles: ["home": 4, "work": 9])
   await app.readDaemon()
-  guard case .events(_, let olderAreLeftOut, _) = app.viewModel.activityContent else {
+  guard case .events(_, let leftOut, _) = app.viewModel.activityContent else {
     Issue.record("the pane shows no list")
     return
   }
-  #expect(olderAreLeftOut)
+  #expect(leftOut == .init(events: 3, files: 4))
+}
+
+@MainActor
+@Test
+func anOpenRunStaysOpenWhileFilesJoinItAndItsOldestFallOff() async throws {
+  let app = try await fixture()
+  let conflict = event(
+    "kept both versions", kind: "conflict", at: 1_798_761_600_003, sequence: 3)
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(1, "a.txt"), file(2, "b.txt"), conflict, file(4, "c.txt"), file(5, "d.txt"),
+  ])
+  app.viewModel.setActivityOnScreen(true)
+  await app.settleActivity()
+  let newest = try #require(app.runs.first)
+  app.viewModel.setOpen(newest, true)
+  #expect(app.runs.map(app.viewModel.isOpen) == [true, false])
+
+  // Two files join it, and the daemon no longer lists its first one.
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    conflict, file(5, "d.txt"), file(6, "e.txt"), file(7, "f.txt"),
+  ])
+  await app.readDaemon()
+  #expect(app.runs.map(\.fileSequences) == [[5, 6, 7]])
+  #expect(app.runs.map(app.viewModel.isOpen) == [true])
+  #expect(app.viewModel.activity.openRuns == [[5, 6, 7]])
+
+  app.viewModel.setOpen(try #require(app.runs.first), false)
+  #expect(app.runs.map(app.viewModel.isOpen) == [false])
+  #expect(app.viewModel.activity.openRuns.isEmpty)
+
+  // The daemon no longer lists any file of a run that was open.
+  app.viewModel.setOpen(try #require(app.runs.first), true)
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(8, "g.txt"), file(9, "h.txt"),
+  ])
+  await app.readDaemon()
+  #expect(app.runs.map(app.viewModel.isOpen) == [false])
+  #expect(app.viewModel.activity.openRuns.isEmpty)
+}
+
+@MainActor
+@Test
+func aRunThatIsOpenInOneProfileOpensNoRunOfAnother() async throws {
+  let app = try await fixture()
+  // The two profiles sync at the same time, so their entries alternate.
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(1, "a.txt"), file(2, "b.txt", profile: "work"), file(3, "c.txt"),
+    file(4, "d.txt", profile: "work"),
+  ])
+  app.viewModel.setActivityOnScreen(true)
+  await app.settleActivity()
+  app.viewModel.setOpen(try #require(app.runs.first), true)
+
+  app.viewModel.selectProfile("work")
+  await app.settleActivity()
+  #expect(app.runs.map(\.fileSequences) == [[2, 4]])
+  #expect(app.runs.map(app.viewModel.isOpen) == [false])
+
+  app.viewModel.selectProfile("home")
+  await app.settleActivity()
+  #expect(app.runs.map(app.viewModel.isOpen) == [true])
+}
+
+@MainActor
+@Test
+func anOpenRunOfAnotherProfileKeepsOnlyTheEntriesThatTheDaemonStillLists() async throws {
+  let app = try await fixture()
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(1, "a.txt"), file(2, "b.txt", profile: "work"), file(3, "c.txt"),
+    file(4, "d.txt", profile: "work"),
+  ])
+  app.viewModel.setActivityOnScreen(true)
+  await app.settleActivity()
+  app.viewModel.setOpen(try #require(app.runs.first), true)
+  app.viewModel.selectProfile("work")
+  await app.settleActivity()
+
+  // The daemon no longer lists the first file of the open run of home.
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(2, "b.txt", profile: "work"), file(3, "c.txt"), file(4, "d.txt", profile: "work"),
+  ])
+  await app.readDaemon()
+  #expect(app.viewModel.activity.openRuns == [[3]])
+}
+
+@MainActor
+@Test
+func aDaemonThatStartsAgainClosesEveryRun() async throws {
+  let app = try await fixture()
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: [
+    file(7, "a.txt"), file(8, "b.txt"),
+  ])
+  app.viewModel.setActivityOnScreen(true)
+  await app.settleActivity()
+  app.viewModel.setOpen(try #require(app.runs.first), true)
+
+  // The new daemon counts its entries from 1 again, and it already has
+  // more than the one before.
+  var again = (1...9).map { file($0, "new-\($0).txt") }
+  for index in again.indices {
+    again[index].timestampMs += 60_000
+  }
+  app.controller.timelineAnswer = TimelineEventList(oldestFirst: again)
+  await app.readDaemon()
+  #expect(app.runs.map(\.fileSequences) == [Set(1...9)])
+  #expect(app.runs.map(app.viewModel.isOpen) == [false])
+  #expect(app.viewModel.activity.openRuns.isEmpty)
+}
+
+@MainActor
+@Test
+func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
+  let app = try await fixture()
+  let english = Locale(identifier: "en")
+  func run(_ events: [TimelineEvent], olderFiles: UInt64 = 0) throws -> FileRun {
+    let answer = TimelineEventList(oldestFirst: events, olderFiles: ["home": olderFiles])
+    let item = try #require(answer.days(of: "home").first?.items.first)
+    let run: FileRun? = if case .files(let run) = item { run } else { nil }
+    return try #require(run, "no run: \(item)")
+  }
+
+  let up = try run([file(1, "a.txt"), file(2, "a.txt", action: .changed), file(3, "b.txt")])
+  #expect(app.viewModel.title(of: up, locale: english) == "2 files synced to the cloud")
+  #expect(app.viewModel.actions(of: up, locale: english) == "2 added and 1 changed")
+
+  let down = try run([
+    file(1, "photos", action: .moved, direction: .down, oldPath: "pictures", isFolder: true),
+    file(2, "c.txt", action: .removed, direction: .down),
+  ])
+  #expect(
+    app.viewModel.title(of: down, locale: english) == "1 file and 1 folder synced to this device")
+  #expect(app.viewModel.actions(of: down, locale: english) == "1 moved and 1 removed")
+
+  let both = try run(
+    [file(1, "a.txt"), file(2, "a.txt", direction: .down), file(3, "c.txt")], olderFiles: 9)
+  #expect(app.viewModel.title(of: both, locale: english) == "At least 2 files synced both ways")
 }
 
 @MainActor
@@ -267,4 +430,16 @@ func aKindThatThisBuildDoesNotKnowHasItsNameAndAGeneralSymbol() throws {
   let unknown = ActivityKind("folder-moved")
   #expect(unknown.titleKey == nil)
   #expect(NSImage(systemSymbolName: unknown.symbolName, accessibilityDescription: nil) != nil)
+
+  var symbols = FileChange.Action.allCases.map {
+    ActivityKind.symbolName(
+      of: FileChange(path: "a", direction: .up, action: $0))
+  }
+  symbols.append(
+    ActivityKind.symbolName(
+      of: FileChange(path: "a", direction: .up, action: .moved, isFolder: true)))
+  symbols += [[.up], [.down], [.up, .down]].map(ActivityKind.symbolName(of:))
+  for symbol in symbols {
+    #expect(NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil, "\(symbol)")
+  }
 }

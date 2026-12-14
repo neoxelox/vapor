@@ -1,13 +1,44 @@
 import Foundation
 
-/// One thing that Vapor did or noticed, as `vapor timeline` gives it.
-public struct TimelineEvent: Equatable, Identifiable, Sendable {
-  /// Two events can have one time.
-  public struct ID: Hashable, Sendable {
-    var timestampMs: UInt64
-    var number: Int
+/// What the sync of one file did, as an entry of the kind `file` says.
+public struct FileChange: Equatable, Sendable {
+  public typealias Direction = VaporConstants.TimelineFile.Direction
+  public typealias Action = VaporConstants.TimelineFile.Action
+
+  /// Relative to the local folder, with `/` between the names.
+  public var path: String
+  /// Where a moved file or folder was before.
+  public var oldPath: String?
+  public var direction: Direction
+  public var action: Action
+  /// The bytes that were transferred, `nil` when no content was.
+  public var size: UInt64?
+  /// A folder that moved, or that left this device, as a whole.
+  public var isFolder: Bool
+
+  public init(
+    path: String, oldPath: String? = nil, direction: Direction, action: Action,
+    size: UInt64? = nil, isFolder: Bool = false
+  ) {
+    self.path = path
+    self.oldPath = oldPath
+    self.direction = direction
+    self.action = action
+    self.size = size
+    self.isFolder = isFolder
   }
 
+  /// The last name of the path.
+  public var name: String {
+    path.split(separator: "/").last.map(String.init) ?? path
+  }
+}
+
+/// One thing that Vapor did or noticed, as `vapor timeline` gives it.
+public struct TimelineEvent: Equatable, Identifiable, Sendable {
+  /// Counts up over every entry of one run of the daemon, so it tells
+  /// two entries of one answer apart.
+  public var sequence: UInt64
   public var profileId: String
   /// One of `VaporConstants.TimelineKind`, or a kind that this build
   /// does not know.
@@ -17,17 +48,23 @@ public struct TimelineEvent: Equatable, Identifiable, Sendable {
   public var message: String
   /// Milliseconds since the Unix epoch.
   public var timestampMs: UInt64
-  /// Tells the events of one millisecond apart.
-  var number = 0
+  /// The fields of an entry of the kind `file`, when this build knows
+  /// their values.
+  public var file: FileChange?
 
-  public init(profileId: String, kind: String, message: String, timestampMs: UInt64) {
+  public init(
+    sequence: UInt64, profileId: String, kind: String, message: String, timestampMs: UInt64,
+    file: FileChange? = nil
+  ) {
+    self.sequence = sequence
     self.profileId = profileId
     self.kind = kind
     self.message = message
     self.timestampMs = timestampMs
+    self.file = file
   }
 
-  public var id: ID { ID(timestampMs: timestampMs, number: number) }
+  public var id: UInt64 { sequence }
 
   /// About Vapor itself and not about one profile.
   public var isOfTheWholeDaemon: Bool {
@@ -37,7 +74,158 @@ public struct TimelineEvent: Equatable, Identifiable, Sendable {
   public var date: Date { Date(timeIntervalSince1970: Double(timestampMs) / 1000) }
 }
 
-/// The events of one day.
+/// Synced files that came one after the other, each at most
+/// `maxGapMilliseconds` from the one before. A change of the pace or of the state of the
+/// profile between two of them stays in the run, in its place, because
+/// under load the pace can change every few seconds. Any other event
+/// ends the run.
+public struct FileRun: Equatable, Sendable {
+  /// In the milliseconds of the daemon, so a gap of exactly ten minutes
+  /// is in, whatever its seconds.
+  public static let maxGapMilliseconds: UInt64 = 10 * 60 * 1000
+  static let ridingKinds: Set<String> = [
+    VaporConstants.TimelineKind.throttle.rawValue, VaporConstants.TimelineKind.runState.rawValue,
+  ]
+
+  /// The newest first. The first and the last are files.
+  public var events: [TimelineEvent]
+  /// The daemon no longer lists older files of the profile, and this run
+  /// holds the oldest file that it lists, so it may have had more.
+  public var mayHaveOlderFiles: Bool
+
+  public var changes: [FileChange] { events.compactMap(\.file) }
+
+  /// The entries of its files. No other run has one of them, also not
+  /// a run of another profile.
+  public var fileSequences: Set<UInt64> {
+    Set(events.filter { $0.file != nil }.map(\.sequence))
+  }
+
+  /// The files and the folders, each once: one that synced twice, or
+  /// that moved, is one. A file and a folder at the same path are two.
+  public var count: (files: Int, folders: Int) {
+    struct Entry: Hashable {
+      var path: String
+      var isFolder: Bool
+    }
+    var seen: Set<Entry> = []
+    var count = (files: 0, folders: 0)
+    for change in changes.reversed() {
+      let entry = Entry(path: change.path, isFolder: change.isFolder)
+      if change.action == .moved, let oldPath = change.oldPath {
+        if change.isFolder {
+          // What a folder holds moves with it, with no row of its own.
+          let prefix = oldPath + "/"
+          let inside = seen.filter { $0.path.hasPrefix(prefix) }
+          seen.subtract(inside)
+          seen.formUnion(
+            inside.map {
+              let name = $0.path.dropFirst(prefix.count)
+              return Entry(path: change.path + "/" + name, isFolder: $0.isFolder)
+            })
+        }
+        if seen.remove(Entry(path: oldPath, isFolder: change.isFolder)) != nil {
+          seen.insert(entry)
+          continue
+        }
+      }
+      if seen.insert(entry).inserted {
+        if change.isFolder { count.folders += 1 } else { count.files += 1 }
+      }
+    }
+    return count
+  }
+
+  public var directions: Set<FileChange.Direction> { Set(changes.map(\.direction)) }
+
+  /// The rows that did this, so a file that synced twice counts twice.
+  public func rows(that action: FileChange.Action) -> Int {
+    changes.filter { $0.action == action }.count
+  }
+
+  /// From the first file to the last. A clock that was set back can
+  /// give an older file a later time.
+  public var interval: DateInterval {
+    let dates = events.filter { $0.file != nil }.map(\.date)
+    let start = dates.min() ?? .distantPast
+    return DateInterval(start: start, end: max(start, dates.max() ?? start))
+  }
+}
+
+/// One row of the Activity pane: an event, or a run of synced files that
+/// opens to them.
+public enum ActivityItem: Equatable, Identifiable, Sendable {
+  case event(TimelineEvent)
+  case files(FileRun)
+
+  public enum ID: Hashable, Sendable {
+    case event(UInt64)
+    /// The oldest file, which a run keeps while newer ones join it.
+    case files(UInt64)
+  }
+
+  public var id: ID {
+    switch self {
+    case .event(let event): .event(event.sequence)
+    case .files(let run): .files(run.events.last?.sequence ?? 0)
+    }
+  }
+
+  public var events: [TimelineEvent] {
+    switch self {
+    case .event(let event): [event]
+    case .files(let run): run.events
+    }
+  }
+
+  /// The rows of the events of one day, the newest first. A file whose
+  /// run has no second file is a row of its own.
+  static func items(
+    of events: [TimelineEvent], profile: String, isOldestOfARun: (TimelineEvent) -> Bool
+  ) -> [ActivityItem] {
+    var items: [ActivityItem] = []
+    // The newest first, and the last one is a file.
+    var run: [TimelineEvent] = []
+    // Changes of pace or state after the last file of the run: they
+    // join it when another file follows.
+    var riders: [TimelineEvent] = []
+    func endRun() {
+      let files = run.filter { $0.file != nil }
+      if files.count > 1, let oldest = files.last {
+        items.append(.files(FileRun(events: run, mayHaveOlderFiles: isOldestOfARun(oldest))))
+      } else {
+        items += run.map(ActivityItem.event)
+      }
+      items += riders.map(ActivityItem.event)
+      (run, riders) = ([], [])
+    }
+    for event in events {
+      if event.file != nil {
+        if let last = run.last,
+          max(last.timestampMs, event.timestampMs) - min(last.timestampMs, event.timestampMs)
+            <= FileRun.maxGapMilliseconds
+        {
+          run += riders + [event]
+          riders = []
+        } else {
+          endRun()
+          run = [event]
+        }
+      } else if !run.isEmpty, event.profileId == profile,
+        FileRun.ridingKinds.contains(event.kind)
+      {
+        riders.append(event)
+      } else {
+        endRun()
+        items.append(.event(event))
+      }
+    }
+    endRun()
+    return items
+  }
+}
+
+/// The rows of one day.
 public struct TimelineDay: Equatable, Identifiable, Sendable {
   /// Stays the same while the day gets events, so a list keeps its place.
   public struct ID: Hashable, Sendable {
@@ -47,41 +235,80 @@ public struct TimelineDay: Equatable, Identifiable, Sendable {
 
   /// The first moment of the day.
   public var start: Date
-  public var events: [TimelineEvent]
+  public var items: [ActivityItem]
   /// A clock that was set back can give a day two times. The oldest has
   /// the number 0, so a day that comes again changes none.
   var number = 0
 
   public var id: ID { ID(start: start, number: number) }
+
+  public var events: [TimelineEvent] { items.flatMap(\.events) }
 }
 
-/// One answer of `vapor timeline`: the events of every profile that the
-/// daemon still has. It keeps them in memory only, and a limited number
-/// of them.
+/// One answer of `vapor timeline`: the events and the synced files of
+/// every profile that the daemon still has. It keeps them in memory
+/// only, and a limited number of them.
 public struct TimelineEventList: Equatable, Sendable {
+  /// What the daemon no longer lists of one profile.
+  public struct LeftOut: Equatable, Sendable {
+    public var events: UInt64
+    public var files: UInt64
+
+    public init(events: UInt64 = 0, files: UInt64 = 0) {
+      self.events = events
+      self.files = files
+    }
+  }
+
   /// The newest first.
   public private(set) var events: [TimelineEvent]
-  /// The daemon left the oldest events out of the answer.
-  public var isTruncated: Bool
+  /// For each profile id, the older events that the daemon left out.
+  public var olderEvents: [String: UInt64]
+  /// For each profile id, the older synced files that it left out.
+  public var olderFiles: [String: UInt64]
 
   /// Takes the events in the order of the daemon, the newest last. That
   /// order counts and not their times: the clock of a device can be set
   /// back.
-  public init(oldestFirst events: [TimelineEvent] = [], isTruncated: Bool = false) {
-    var sameTime: [UInt64: Int] = [:]
-    self.events = events.map { event in
-      var event = event
-      event.number = sameTime[event.timestampMs, default: 0]
-      sameTime[event.timestampMs] = event.number + 1
-      return event
-    }.reversed()
-    self.isTruncated = isTruncated
+  public init(
+    oldestFirst events: [TimelineEvent] = [], olderEvents: [String: UInt64] = [:],
+    olderFiles: [String: UInt64] = [:]
+  ) {
+    self.events = events.reversed()
+    self.olderEvents = olderEvents
+    self.olderFiles = olderFiles
+  }
+
+  /// A daemon that starts counts its entries from 1 again, so a
+  /// sequence that both answers list can name two entries: one with
+  /// another time or kind shows it.
+  public func isOfAnotherDaemon(than before: TimelineEventList) -> Bool {
+    guard let newest = before.events.first, let now = events.first else {
+      return false
+    }
+    if now.sequence < newest.sequence {
+      return true
+    }
+    let kept = Dictionary(before.events.map { ($0.sequence, $0) }, uniquingKeysWith: { a, _ in a })
+    return events.contains { event in
+      kept[event.sequence].map {
+        $0.timestampMs != event.timestampMs || $0.kind != event.kind
+      } ?? false
+    }
+  }
+
+  /// What one profile shows of it: its own and those of the whole daemon.
+  public func leftOut(of profile: String) -> LeftOut {
+    LeftOut(
+      events: olderEvents[profile, default: 0]
+        + olderEvents[VaporConstants.TimelineKind.installProfileId, default: 0],
+      files: olderFiles[profile, default: 0])
   }
 
   /// What the Activity of one profile shows, by day, the newest first:
   /// its own events, and those of the whole daemon.
   public func days(of profile: String, in calendar: Calendar = .current) -> [TimelineDay] {
-    var days: [TimelineDay] = []
+    var days: [(start: Date, events: [TimelineEvent])] = []
     var day: DateInterval?
     for event in events where event.profileId == profile || event.isOfTheWholeDaemon {
       // The end of an interval is the start of the next day.
@@ -89,14 +316,23 @@ public struct TimelineEventList: Equatable, Sendable {
         days[days.count - 1].events.append(event)
       } else {
         day = calendar.dateInterval(of: .day, for: event.date)
-        days.append(TimelineDay(start: day?.start ?? event.date, events: [event]))
+        days.append((day?.start ?? event.date, [event]))
       }
     }
-    var sameDay: [Date: Int] = [:]
-    for index in days.indices.reversed() {
-      days[index].number = sameDay[days[index].start, default: 0]
-      sameDay[days[index].start] = days[index].number + 1
+    let oldestFile = events.last { $0.profileId == profile && $0.file != nil }?.sequence
+    let hasOlderFiles = olderFiles[profile, default: 0] > 0
+    var result = days.map { day in
+      TimelineDay(
+        start: day.start,
+        items: ActivityItem.items(of: day.events, profile: profile) {
+          hasOlderFiles && $0.sequence == oldestFile
+        })
     }
-    return days
+    var sameDay: [Date: Int] = [:]
+    for index in result.indices.reversed() {
+      result[index].number = sameDay[result[index].start, default: 0]
+      sameDay[result[index].start] = result[index].number + 1
+    }
+    return result
   }
 }

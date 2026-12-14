@@ -27,7 +27,9 @@
 // <selector> is `<attribute>=<text>` for the whole text of an
 // attribute, or `<attribute>~=<text>` for a part of it. The attribute
 // is `id`, `title`, `desc`, `value`, `mark` (the checkmark of a menu
-// item), `role`, or `subrole`.
+// item), `role`, or `subrole`. `--row <selector>` after a selector
+// looks in the row of a list that holds the control of that selector:
+// the disclosure triangle of a row has no text of its own.
 import AppKit
 import ApplicationServices
 
@@ -84,6 +86,14 @@ func frame(_ element: AXUIElement) -> CGRect? {
 
 func children(_ element: AXUIElement) -> [AXUIElement] {
   (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+}
+
+func parent(_ element: AXUIElement) -> AXUIElement? {
+  guard let value = attribute(element, kAXParentAttribute),
+    CFGetTypeID(value) == AXUIElementGetTypeID()
+  else { return nil }
+  // The type check above makes the cast safe.
+  return (value as! AXUIElement)
 }
 
 func actions(_ element: AXUIElement) -> [String] {
@@ -209,10 +219,22 @@ func first(_ selector: Selector, under searchRoots: [AXUIElement]) -> AXUIElemen
   return found
 }
 
-/// Resolves `<app> <selector> [--within <selector>]` to one control.
+/// The row of a list or a table that holds a control.
+func row(of element: AXUIElement) -> AXUIElement? {
+  var current = parent(element)
+  for _ in 0..<maxDepth {
+    guard let candidate = current else { return nil }
+    if text(candidate, kAXRoleAttribute) == kAXRowRole { return candidate }
+    current = parent(candidate)
+  }
+  return nil
+}
+
+/// Resolves `<app> <selector> [--within <selector>] [--row <selector>]`
+/// to one control.
 func locate(_ arguments: [String]) -> AXUIElement {
   guard arguments.count >= 2 else {
-    fail(.usage, "expected <app> <selector> [--within <selector>]")
+    fail(.usage, "expected <app> <selector> [--within <selector>] [--row <selector>]")
   }
   var searchRoots = roots(of: pid(of: arguments[0]))
   if let flag = arguments.firstIndex(of: "--within"), flag + 1 < arguments.count {
@@ -220,6 +242,15 @@ func locate(_ arguments: [String]) -> AXUIElement {
       fail(.notFound, "no control matches the scope \(arguments[flag + 1])")
     }
     searchRoots = [scope]
+  }
+  if let flag = arguments.firstIndex(of: "--row"), flag + 1 < arguments.count {
+    guard let control = first(Selector(arguments[flag + 1]), under: searchRoots) else {
+      fail(.notFound, "no control matches the row \(arguments[flag + 1])")
+    }
+    guard let row = row(of: control) else {
+      fail(.notFound, "\(arguments[flag + 1]) is in no row of a list")
+    }
+    searchRoots = [row]
   }
   guard let element = first(Selector(arguments[1]), under: searchRoots) else {
     fail(.notFound, "no control matches \(arguments[1])")

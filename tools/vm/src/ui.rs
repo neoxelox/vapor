@@ -358,6 +358,22 @@ impl<'a> Ui<'a> {
             .sh_ok(&self.command("press", Some(selector), within))?;
         Ok(serde_json::from_str(&text)?)
     }
+
+    /// Presses a control in the row of a list that holds the control of
+    /// `row`. The disclosure triangle of a row has no text of its own.
+    pub fn press_in_row(
+        &self,
+        selector: &str,
+        row: &str,
+        within: Option<&str>,
+    ) -> Result<Node, Failure> {
+        let command = format!(
+            "{} --row {}",
+            self.command("press", Some(selector), within),
+            quote(row)
+        );
+        Ok(serde_json::from_str(&self.guest.sh_ok(&command)?)?)
+    }
 }
 
 /// A window on the screen of the guest, of any app.

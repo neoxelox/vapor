@@ -33,3 +33,27 @@ struct ActivityKind {
       }
   }
 }
+
+extension ActivityKind {
+  /// What the sync of one file did.
+  static func symbolName(of file: FileChange) -> String {
+    if file.isFolder {
+      return "folder"
+    }
+    return switch file.action {
+    case .added: "plus.circle"
+    case .changed: "pencil.circle"
+    case .moved: "arrow.right.circle"
+    case .removed: "minus.circle"
+    }
+  }
+
+  /// The sides that the files of a run changed.
+  static func symbolName(of directions: Set<FileChange.Direction>) -> String {
+    switch directions {
+    case [.up]: "arrow.up.circle"
+    case [.down]: "arrow.down.circle"
+    default: "arrow.up.arrow.down.circle"
+    }
+  }
+}

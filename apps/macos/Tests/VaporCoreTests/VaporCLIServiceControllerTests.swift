@@ -439,13 +439,24 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: """
       {
-        "schemaVersion": 5,
+        "schemaVersion": 6,
         "entries": [
-          {"timestampMs": 1700000000000, "kind": "throttle",
+          {"sequence": 41, "timestampMs": 1700000000000, "kind": "throttle",
            "message": "idle: idle, plugged in, and cool", "profileId": "default"},
-          {"timestampMs": 1700000000001, "kind": "file", "message": "uploaded a.md"}
+          {"sequence": 42, "timestampMs": 1700000000250, "kind": "file",
+           "message": "uploaded docs/report.pdf", "profileId": "default",
+           "path": "docs/report.pdf", "direction": "up", "action": "changed", "size": 48213},
+          {"sequence": 43, "timestampMs": 1700000000500, "kind": "file",
+           "message": "renamed photos to pictures on this device", "profileId": "default",
+           "path": "pictures", "oldPath": "photos", "direction": "down", "action": "moved",
+           "folder": true},
+          {"sequence": 44, "timestampMs": 1700000000750, "kind": "file",
+           "message": "copied a.md", "profileId": "default", "path": "a.md",
+           "direction": "sideways", "action": "copied"}
         ],
-        "truncated": true
+        "truncated": false,
+        "olderEvents": {"daemon": 2},
+        "olderFiles": {"default": 4}
       }
       """)
   let controller = VaporCLIServiceController(runner: runner)
@@ -456,15 +467,25 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
   #expect(
     list.events == [
       TimelineEvent(
-        profileId: "", kind: "file", message: "uploaded a.md",
-        timestampMs: 1_700_000_000_001),
+        sequence: 44, profileId: "default", kind: "file", message: "copied a.md",
+        timestampMs: 1_700_000_000_750),
       TimelineEvent(
-        profileId: "default", kind: "throttle", message: "idle: idle, plugged in, and cool",
-        timestampMs: 1_700_000_000_000),
+        sequence: 43, profileId: "default", kind: "file",
+        message: "renamed photos to pictures on this device", timestampMs: 1_700_000_000_500,
+        file: FileChange(
+          path: "pictures", oldPath: "photos", direction: .down, action: .moved, isFolder: true)),
+      TimelineEvent(
+        sequence: 42, profileId: "default", kind: "file", message: "uploaded docs/report.pdf",
+        timestampMs: 1_700_000_000_250,
+        file: FileChange(
+          path: "docs/report.pdf", direction: .up, action: .changed, size: 48_213)),
+      TimelineEvent(
+        sequence: 41, profileId: "default", kind: "throttle",
+        message: "idle: idle, plugged in, and cool", timestampMs: 1_700_000_000_000),
     ])
-  #expect(list.isTruncated)
+  #expect(list.leftOut(of: "default") == .init(events: 2, files: 4))
 
-  runner.standardOutput = #"{"schemaVersion": 5}"#
+  runner.standardOutput = #"{"schemaVersion": 6}"#
   #expect(try controller.timeline() == TimelineEventList())
 }
 

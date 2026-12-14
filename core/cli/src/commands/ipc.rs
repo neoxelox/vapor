@@ -372,10 +372,16 @@ pub fn render_timeline(timeline: &TimelineResponse) -> String {
             "(older entries are left out: the timeline is too long for one answer)".to_string(),
         );
     }
-    if timeline.older_files > 0 && timeline.entries.iter().any(is_synced_file) {
+    let older_events: u64 = timeline.older_events.values().sum();
+    if older_events > 0 && !timeline.entries.iter().all(is_synced_file) {
         lines.push(format!(
-            "({} synced file(s) before these are no longer listed)",
-            timeline.older_files
+            "({older_events} event(s) before these are no longer listed)"
+        ));
+    }
+    let older_files: u64 = timeline.older_files.values().sum();
+    if older_files > 0 && timeline.entries.iter().any(is_synced_file) {
+        lines.push(format!(
+            "({older_files} synced file(s) before these are no longer listed)"
         ));
     }
     let profiles: std::collections::BTreeSet<&str> = timeline
@@ -1110,7 +1116,7 @@ mod tests {
     #[test]
     fn timeline_json_shape_is_stable() {
         let timeline = TimelineResponse {
-            schema_version: 5,
+            schema_version: 6,
             entries: vec![
                 TimelineEntry {
                     sequence: 41,
@@ -1147,13 +1153,14 @@ mod tests {
                 },
             ],
             truncated: false,
-            older_files: 4,
+            older_events: [(constants::timeline::INSTALL_PROFILE_ID.to_string(), 2)].into(),
+            older_files: [("default".to_string(), 4)].into(),
         };
         let rendered = serde_json::to_string_pretty(&timeline).expect("serialize");
         assert_eq!(
             rendered,
             r#"{
-  "schemaVersion": 5,
+  "schemaVersion": 6,
   "entries": [
     {
       "sequence": 41,
@@ -1187,7 +1194,12 @@ mod tests {
     }
   ],
   "truncated": false,
-  "olderFiles": 4
+  "olderEvents": {
+    "daemon": 2
+  },
+  "olderFiles": {
+    "default": 4
+  }
 }"#
         );
     }
@@ -1201,13 +1213,14 @@ mod tests {
             ..TimelineEntry::default()
         };
         let mut timeline = TimelineResponse {
-            schema_version: 5,
+            schema_version: 6,
             entries: vec![
                 entry("config", "daemon", "applied live settings: timelineLimit"),
                 entry("file", "home", "uploaded a.txt"),
             ],
             truncated: false,
-            older_files: 0,
+            older_events: Default::default(),
+            older_files: Default::default(),
         };
         let texts = |timeline: &TimelineResponse| -> Vec<String> {
             render_timeline(timeline)
@@ -1225,10 +1238,12 @@ mod tests {
         timeline
             .entries
             .push(entry("conflict", "work", "kept both versions of b.txt"));
-        timeline.older_files = 7;
+        timeline.older_events = [("daemon".to_string(), 2)].into();
+        timeline.older_files = [("home".to_string(), 3), ("work".to_string(), 4)].into();
         assert_eq!(
             texts(&timeline),
             [
+                "(2 event(s) before these are no longer listed)",
                 "(7 synced file(s) before these are no longer listed)",
                 "config (daemon): applied live settings: timelineLimit",
                 "file (home): uploaded a.txt",
