@@ -27,7 +27,9 @@ here.
   folder, so it stays in the cloud, and a scan reports the clash of the
   two names in `vapor timeline`. A rule that hides only a part of the
   folder, as `archive/*` or `archive/old/`, keeps that part out the
-  same way.
+  same way. The disk of a Mac also takes the two Unicode forms of a
+  name such as `café` for one name, and Vapor's own folders, such as
+  `.vapor`, stay out under any capitals.
 
 ## Where the rules come from
 
