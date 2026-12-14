@@ -1436,6 +1436,7 @@ fn an_answer_with_the_mark_of_another_question_is_refused() {
         "Which one?",
         &options,
         &serde_json::json!({ "files": 2 }),
+        std::time::SystemTime::now(),
     )
     .expect("rewrite");
     let message = refused(&number, "prefer-cloud", &about_one_file, CHANGED);

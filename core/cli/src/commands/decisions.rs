@@ -381,7 +381,7 @@ pub(crate) fn answer_conflict(
     };
     let fresh = asks_now(&found);
     if !is_current(&fresh) {
-        db.update_open_decision(id, &fresh.question, &fresh.options, &fresh.evidence)
+        db.update_open_decision(id, &fresh.question, &fresh.options, &fresh.evidence, now)
             .map_err(refused)?;
         return Err(changed());
     }
@@ -413,10 +413,10 @@ pub(crate) fn answer_conflict(
         Err(refusal) => Err(refusal),
     };
     if let Err(refusal) = outcome {
-        db.reopen_decision(id).map_err(refused)?;
+        db.reopen_decision(id, now).map_err(refused)?;
         if let Ok(Some(found)) = Conflict::find_in(trash.sync_root(), &original) {
             let asked = asks_now(&found);
-            db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence)
+            db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence, now)
                 .map_err(refused)?;
         }
         return Err(refusal);
@@ -710,10 +710,15 @@ mod tests {
         #[test]
         fn a_version_that_changed_since_the_question_is_never_answered_blind() {
             let mut setup = setup();
+            let asked = setup.db.decisions_tally().expect("tally");
             fs::write(&setup.original, b"a newer download, longer than before").expect("changes");
             let error = answer(&mut setup, THEIRS).expect_err("refused");
             assert_eq!(error.code, codes::REFUSAL_VERSIONS_CHANGED);
             assert!(record(&setup).is_open());
+            // It gets other words under its number, and the status says so.
+            let rewritten = setup.db.decisions_tally().expect("tally");
+            assert_eq!(rewritten.open, asked.open);
+            assert!(rewritten.revision > asked.revision, "{rewritten:?}");
             assert!(setup.original.with_file_name(THEIRS).exists());
             // The question now shows what is there, so the next answer
             // goes through.
@@ -727,6 +732,7 @@ mod tests {
             const EDIT: &[u8] = b"saved while the answer waited for its turn";
             let mut setup = setup();
             let current = record(&setup);
+            let asked = setup.db.decisions_tally().expect("tally");
             let looks = std::cell::Cell::new(0);
             let original = setup.original.clone();
             let error = answer_conflict(
@@ -751,6 +757,9 @@ mod tests {
             assert!(setup.trash.list().is_empty());
             // It is open again, about the versions that are there.
             assert!(record(&setup).is_open());
+            let reopened = setup.db.decisions_tally().expect("tally");
+            assert_eq!(reopened.open, asked.open);
+            assert!(reopened.revision > asked.revision, "{reopened:?}");
             answer(&mut setup, "report.md").expect("applied");
             assert_eq!(fs::read(&setup.original).expect("read"), EDIT);
         }

@@ -3560,6 +3560,7 @@ impl DurableStateDb {
                  resolved_at_ms = COALESCE(resolved_at_ms, ?1)
              WHERE scope = ?2 AND applied_at_ms IS NULL",
             params![system_time_to_millis(now)?, constants::decision::SCOPE_PATH],
+            now,
         )
     }
 
@@ -3577,6 +3578,7 @@ impl DurableStateDb {
                  resolved_at_ms = COALESCE(resolved_at_ms, ?1)
              WHERE kind = ?2 AND applied_at_ms IS NULL",
             params![system_time_to_millis(now)?, kind],
+            now,
         )
     }
 
@@ -4327,6 +4329,17 @@ impl DecisionScope {
     }
 }
 
+/// What the status of a profile says about its questions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DecisionsTally {
+    /// The questions that wait for an answer.
+    pub open: u64,
+    /// Goes up at each change of a question: one that comes, is
+    /// answered, opens again, gets other words, or ends. 0 before the
+    /// first.
+    pub revision: u64,
+}
+
 /// A durable question: an irreversible action whose evidence is
 /// ambiguous, parked until the user answers. Lives in the profile's
 /// state DB; `vapor decisions` reads and resolves it with or without a
@@ -4392,21 +4405,27 @@ impl DurableStateDb {
             .map_err(|error| StateDbError::InvalidStateValue(error.to_string()))?;
         let evidence_json = serde_json::to_string(evidence)
             .map_err(|error| StateDbError::InvalidStateValue(error.to_string()))?;
-        self.connection.execute(
-            "INSERT INTO pending_decisions
-                 (kind, scope, path_text, question, options_json, evidence_json, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![
-                kind,
-                scope.label(),
-                path_text,
-                question,
-                options_json,
-                evidence_json,
-                system_time_to_millis(now)?
-            ],
-        )?;
-        Ok(self.connection.last_insert_rowid())
+        let created_at_ms = system_time_to_millis(now)?;
+        self.in_one_write(|db| {
+            db.connection.execute(
+                "INSERT INTO pending_decisions
+                     (kind, scope, path_text, question, options_json, evidence_json, created_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    kind,
+                    scope.label(),
+                    path_text,
+                    question,
+                    options_json,
+                    evidence_json,
+                    created_at_ms
+                ],
+            )?;
+            // Before the step, which can insert a row of its own.
+            let id = db.connection.last_insert_rowid();
+            db.step_decisions_revision(1, now)?;
+            Ok(id)
+        })
     }
 
     /// The open decisions of `kind` that name a path, each with the text
@@ -4555,13 +4574,25 @@ impl DurableStateDb {
         }
     }
 
-    pub fn open_decision_count(&self) -> Result<usize, StateDbError> {
-        let count = self.connection.query_row(
-            "SELECT COUNT(*) FROM pending_decisions WHERE resolved_at_ms IS NULL",
-            [],
-            |row| row.get::<_, i64>(0),
-        )?;
-        Ok(count as usize)
+    /// The open questions and their revision, in one statement: the
+    /// status reads them on the tick.
+    pub fn decisions_tally(&self) -> Result<DecisionsTally, StateDbError> {
+        let (open, revision) = self
+            .connection
+            .prepare_cached(
+                "SELECT COUNT(*),
+                        (SELECT CAST(value AS INTEGER) FROM state_entries WHERE key = ?1)
+                 FROM pending_decisions WHERE resolved_at_ms IS NULL",
+            )?
+            .query_row(params![constants::state::DECISIONS_REVISION_KEY], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?;
+        Ok(DecisionsTally {
+            open: u64::try_from(open).unwrap_or(0),
+            revision: revision
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(0),
+        })
     }
 
     /// Keep-both conflict copies the user has not resolved: every path
@@ -4781,10 +4812,11 @@ impl DurableStateDb {
         }
         // Conditional on the question still being open, so two answers
         // racing (two CLIs, or the CLI and a withdrawal) cannot both win.
-        let claimed = self.connection.execute(
+        let claimed = self.write_decisions(
             "UPDATE pending_decisions SET resolved_at_ms = ?, choice = ?
              WHERE id = ? AND resolved_at_ms IS NULL",
             params![system_time_to_millis(now)?, choice, id],
+            now,
         )?;
         if claimed == 0 {
             return Err(StateDbError::QuestionClosed(format!(
@@ -4829,11 +4861,12 @@ impl DurableStateDb {
 
     /// Puts an answered but unapplied decision back to open, so it can
     /// be asked again (an answer whose application failed half way).
-    pub fn reopen_decision(&mut self, id: i64) -> Result<(), StateDbError> {
+    pub fn reopen_decision(&mut self, id: i64, now: SystemTime) -> Result<(), StateDbError> {
         self.write_decisions(
             "UPDATE pending_decisions SET resolved_at_ms = NULL, choice = NULL
              WHERE id = ? AND applied_at_ms IS NULL",
             params![id],
+            now,
         )
         .map(|_| ())
     }
@@ -4915,13 +4948,14 @@ impl DurableStateDb {
     /// why it closed.
     pub fn withdraw_decision(&mut self, id: i64, now: SystemTime) -> Result<(), StateDbError> {
         let now_ms = system_time_to_millis(now)?;
-        self.connection.execute(
+        self.write_decisions(
             "UPDATE pending_decisions
              SET resolved_at_ms = ?, choice = 'withdrawn', applied_at_ms = ?
              WHERE id = ? AND resolved_at_ms IS NULL",
             params![now_ms, now_ms, id],
-        )?;
-        Ok(())
+            now,
+        )
+        .map(|_| ())
     }
 
     /// Rewrites an open decision's question, options, and evidence in
@@ -4936,15 +4970,17 @@ impl DurableStateDb {
         question: &str,
         options: &[DecisionOption],
         evidence: &serde_json::Value,
+        now: SystemTime,
     ) -> Result<bool, StateDbError> {
         let options_json = serde_json::to_string(options)
             .map_err(|error| StateDbError::InvalidStateValue(error.to_string()))?;
         let evidence_json = serde_json::to_string(evidence)
             .map_err(|error| StateDbError::InvalidStateValue(error.to_string()))?;
-        let rewritten = self.connection.execute(
+        let rewritten = self.write_decisions(
             "UPDATE pending_decisions SET question = ?, options_json = ?, evidence_json = ?
              WHERE id = ? AND resolved_at_ms IS NULL",
             params![question, options_json, evidence_json, id],
+            now,
         )?;
         Ok(rewritten > 0)
     }
@@ -4953,21 +4989,24 @@ impl DurableStateDb {
         self.write_decisions(
             "UPDATE pending_decisions SET applied_at_ms = ? WHERE id = ?",
             params![system_time_to_millis(now)?, id],
+            now,
         )
         .map(|_| ())
     }
 
-    /// Runs `update`, which opens questions again or ends them. What the
-    /// user accepted to lose goes in the same write, for each answer
-    /// that does not wait to be applied any more. Returns how many
-    /// questions changed.
+    /// Runs `update`, which opens, rewrites, answers, or ends questions. The step
+    /// of the revision goes in the same write, and so does what the user
+    /// accepted to lose, for each answer that does not wait to be
+    /// applied any more. Returns how many questions changed.
     fn write_decisions(
         &mut self,
         update: &str,
         params: impl rusqlite::Params,
+        now: SystemTime,
     ) -> Result<usize, StateDbError> {
         self.in_one_write(|db| {
             let changed = db.connection.execute(update, params)?;
+            db.step_decisions_revision(changed, now)?;
             db.connection.execute(
                 "DELETE FROM state_entries
                  WHERE key GLOB ?1 || '*'
@@ -4979,6 +5018,34 @@ impl DurableStateDb {
             )?;
             Ok(changed)
         })
+    }
+
+    /// Moves the revision of the questions on, in the write that changed
+    /// `changed` of them: a write that changed none moves nothing. Every
+    /// write of `pending_decisions` calls it. The value is the time of
+    /// the change, or one more than the last when the clock gives no
+    /// later time. A database that replaces one that was set aside so
+    /// starts above every value of the old one.
+    fn step_decisions_revision(
+        &mut self,
+        changed: usize,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        if changed == 0 {
+            return Ok(());
+        }
+        self.connection
+            .prepare_cached(
+                "INSERT INTO state_entries (key, value, updated_at_ms) VALUES (?1, ?2, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = MAX(CAST(value AS INTEGER) + 1, ?2),
+                     updated_at_ms = ?2",
+            )?
+            .execute(params![
+                constants::state::DECISIONS_REVISION_KEY,
+                system_time_to_millis(now)?
+            ])?;
+        Ok(())
     }
 
     /// Number of paths the sync index knows.
@@ -9314,7 +9381,7 @@ mod tests {
             db.resolved_unapplied_decisions().expect("unapplied").len(),
             1
         );
-        assert_eq!(db.open_decision_count().expect("count"), 0);
+        assert_eq!(db.decisions_tally().expect("count").open, 0);
 
         db.mark_decision_applied(decision, timestamp_ms(300))
             .expect("applied");
@@ -9322,6 +9389,164 @@ mod tests {
             db.resolved_unapplied_decisions()
                 .expect("unapplied")
                 .is_empty()
+        );
+    }
+
+    /// A surface reads the list of questions again when the revision
+    /// moved, so every write that changes a question moves it, in the
+    /// same write, and a write that changes none does not.
+    #[test]
+    fn every_change_of_a_question_moves_the_revision_of_the_questions() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+        assert_eq!(
+            db.decisions_tally().expect("tally"),
+            DecisionsTally {
+                open: 0,
+                revision: 0
+            },
+            "a profile with no question"
+        );
+
+        let options = ["a.txt", "b.txt"].map(|key| DecisionOption {
+            key: key.to_string(),
+            label: format!("Keep {key}"),
+        });
+        let evidence = serde_json::json!({ "files": 2 });
+        let ask = |db: &mut DurableStateDb, kind: &str, path: &str, at: u64| {
+            db.create_decision(
+                kind,
+                DecisionScope::Path,
+                Some(Path::new(path)),
+                "Which one stays?",
+                &options,
+                &evidence,
+                timestamp_ms(at),
+            )
+            .expect("question")
+        };
+        fn step(db: &DurableStateDb, open: u64, last: &mut u64, write: &str) {
+            let tally = db.decisions_tally().expect("tally");
+            assert_eq!(tally.open, open, "{write}");
+            assert!(
+                tally.revision > *last,
+                "{write} moves the revision: {tally:?}"
+            );
+            *last = tally.revision;
+        }
+        let mut last = 0;
+
+        // The writes come at one time: the revision moves all the same.
+        let first = ask(&mut db, "conflict", "/r/a.txt", 1_000);
+        step(&db, 1, &mut last, "a question that comes");
+        assert_eq!(last, 1_000, "the time of the first change");
+        let second = ask(&mut db, "conflict", "/r/b.txt", 1_000);
+        step(&db, 2, &mut last, "another question");
+        assert!(
+            db.update_open_decision(
+                first,
+                "Which one?",
+                &options,
+                &evidence,
+                timestamp_ms(1_000)
+            )
+            .expect("rewrite")
+        );
+        step(&db, 2, &mut last, "a question that gets other words");
+        db.resolve_decision(first, "a.txt", timestamp_ms(1_000))
+            .expect("answer");
+        step(&db, 1, &mut last, "an answer");
+        db.reopen_decision(first, timestamp_ms(1_000))
+            .expect("reopen");
+        step(&db, 2, &mut last, "a question that opens again");
+        // A clock that went back moves it too.
+        let seen = db.decision(first).expect("read").expect("question");
+        db.answer_question(&seen, "b.txt", None, timestamp_ms(10))
+            .expect("answer");
+        step(
+            &db,
+            1,
+            &mut last,
+            "an answer through the question that the user read",
+        );
+        db.mark_decision_applied(first, timestamp_ms(2_000))
+            .expect("applied");
+        step(&db, 1, &mut last, "an answer that is applied");
+        assert_eq!(last, 2_000, "a later time is the value");
+        db.withdraw_decision(second, timestamp_ms(2_000))
+            .expect("withdraw");
+        step(&db, 0, &mut last, "a question that is withdrawn");
+        ask(&mut db, "conflict", "/r/c.txt", 2_000);
+        step(&db, 1, &mut last, "a question");
+        assert_eq!(
+            db.withdraw_path_questions(timestamp_ms(2_000))
+                .expect("withdraw"),
+            1
+        );
+        step(&db, 0, &mut last, "the questions about paths, withdrawn");
+        ask(&mut db, "name-cannot-sync", "/r/d.txt", 2_000);
+        step(&db, 1, &mut last, "a question");
+        assert_eq!(
+            db.withdraw_questions_of_kind("name-cannot-sync", timestamp_ms(2_000))
+                .expect("withdraw"),
+            1
+        );
+        step(&db, 0, &mut last, "the questions of a kind, withdrawn");
+
+        // A write that changes no question moves nothing.
+        let unchanged = db.decisions_tally().expect("tally");
+        assert!(
+            !db.update_open_decision(first, "Which?", &options, &evidence, timestamp_ms(3_000))
+                .expect("rewrite")
+        );
+        db.reopen_decision(first, timestamp_ms(3_000))
+            .expect("an applied answer stays");
+        db.withdraw_decision(second, timestamp_ms(3_000))
+            .expect("withdraw");
+        db.withdraw_path_questions(timestamp_ms(3_000))
+            .expect("withdraw");
+        assert!(
+            db.resolve_decision(second, "a.txt", timestamp_ms(3_000))
+                .is_err()
+        );
+        assert_eq!(db.decisions_tally().expect("tally"), unchanged);
+
+        // The step is a part of the write: when it fails, the question
+        // does not come either.
+        let mut fresh = DurableStateDb::open(temp_dir.path().join("other.sqlite")).expect("open");
+        fresh.fail_writes(
+            "INSERT",
+            "state_entries",
+            &format!("NEW.key = '{}'", constants::state::DECISIONS_REVISION_KEY),
+        );
+        assert!(
+            fresh
+                .create_decision(
+                    "conflict",
+                    DecisionScope::Path,
+                    Some(Path::new("/r/a.txt")),
+                    "Which one stays?",
+                    &options,
+                    &evidence,
+                    timestamp_ms(4_000),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            fresh.decisions_tally().expect("tally"),
+            DecisionsTally::default()
+        );
+
+        // A database that replaces one that was set aside starts at the
+        // time of its first question, above every value of the old one.
+        let mut replacement =
+            DurableStateDb::open(temp_dir.path().join("replaced.sqlite")).expect("open");
+        ask(&mut replacement, "conflict", "/r/a.txt", 4_000);
+        let tally = replacement.decisions_tally().expect("tally");
+        assert_eq!(tally.open, 1);
+        assert!(
+            tally.revision > unchanged.revision,
+            "{tally:?} after {unchanged:?}"
         );
     }
 
@@ -9353,7 +9578,7 @@ mod tests {
             ("Which one?", &options[..], versions(1)),
         ] {
             assert!(
-                db.update_open_decision(id, question, options, &evidence)
+                db.update_open_decision(id, question, options, &evidence, timestamp_ms(2))
                     .expect("rewrite")
             );
             assert!(matches!(
@@ -9373,7 +9598,7 @@ mod tests {
 
         // The answer came first: the daemon rewrites nothing.
         assert!(
-            !db.update_open_decision(id, "Which one?", &options, &versions(3))
+            !db.update_open_decision(id, "Which one?", &options, &versions(3), timestamp_ms(4))
                 .expect("rewrite")
         );
         assert_eq!(
@@ -9383,7 +9608,7 @@ mod tests {
 
         // What the user accepted goes with the answer.
         assert_eq!(db.accepted_loss(id).expect("read"), Some(Loss::Trash));
-        db.reopen_decision(id).expect("reopen");
+        db.reopen_decision(id, timestamp_ms(5)).expect("reopen");
         assert_eq!(db.accepted_loss(id).expect("read"), None);
         db.answer_question(&seen, "b.txt", Some(Loss::None), timestamp_ms(5))
             .expect("answer");

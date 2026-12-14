@@ -170,6 +170,10 @@ pub mod state {
     /// and the number of the question, until the answer is applied. An
     /// answer with no record was given with no mark of its question.
     pub const ACCEPTED_LOSS_KEY_PREFIX: &str = "decision.accepted_loss.";
+    /// A number that goes up at each change of a question of the
+    /// profile. The status carries it, so a surface reads the list of
+    /// questions again only when it moved.
+    pub const DECISIONS_REVISION_KEY: &str = "decision.revision";
     /// Written when a runtime ends in order, after everything that it
     /// held in memory only went to the durable queue. A start that
     /// finds the mark takes it away, and holds no work behind its scan.

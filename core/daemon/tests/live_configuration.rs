@@ -158,7 +158,7 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
     assert!(multi.restart_required().is_empty());
     let db = multi.runtime_for("default").expect("runtime").state_db();
     assert_eq!(
-        db.open_decision_count().expect("decisions"),
+        db.decisions_tally().expect("decisions").open,
         0,
         "no new one-way question: the mirror stays confirmed"
     );

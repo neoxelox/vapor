@@ -2710,6 +2710,7 @@ impl DaemonRuntime {
                     &fresh.question,
                     &fresh.options,
                     &fresh.evidence,
+                    now,
                 )?;
             }
             asked.insert(conflict.original);
@@ -5600,7 +5601,7 @@ impl DaemonRuntime {
                 if named.identity != found.identity || !named.is_still(&found) {
                     if self
                         .state_db
-                        .update_open_decision(open.id, question, options, &evidence)?
+                        .update_open_decision(open.id, question, options, &evidence, now)?
                     {
                         logging::warning(
                             "Sync root changed while its question was open; the question names the folder that is there now",
@@ -8362,7 +8363,7 @@ impl DaemonRuntime {
             }
             let choice = decision.choice.clone().unwrap_or_default();
             if self.loses_more_than_accepted(&decision, &choice)? {
-                self.state_db.reopen_decision(decision.id)?;
+                self.state_db.reopen_decision(decision.id, now)?;
                 self.decision_changes += 1;
                 logging::info(
                     "Reopened a question: its answer loses more now than when the user gave it",
@@ -8473,7 +8474,7 @@ impl DaemonRuntime {
                         .and_then(|at| now.duration_since(at).ok())
                         .is_some_and(|age| age >= grace);
                     if stale {
-                        self.state_db.reopen_decision(decision.id)?;
+                        self.state_db.reopen_decision(decision.id, now)?;
                         self.decision_changes += 1;
                         // A command that died between its two renames
                         // left the file under the name aside, under an
@@ -9748,6 +9749,7 @@ impl DaemonRuntime {
             side,
             &root,
             self.sync_scope.sync_mode,
+            now,
         )?;
         self.decision_retries.remove(&decision.id);
         self.decision_changes += 1;
@@ -18012,6 +18014,7 @@ mod tests {
                         &decision.question,
                         &offered,
                         &decision.evidence,
+                        timestamp_ms(fixture.now_ms),
                     )
                     .expect("an older question");
                 database
@@ -22656,7 +22659,7 @@ mod tests {
         );
 
         // The question is asked again: its retry state goes with the answer.
-        runtime.state_db.reopen_decision(id).expect("reopen");
+        runtime.state_db.reopen_decision(id, start).expect("reopen");
         runtime
             .apply_resolved_decisions(start + Duration::from_secs(3_600))
             .expect("apply");

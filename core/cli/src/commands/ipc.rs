@@ -897,6 +897,8 @@ mod tests {
                 state: "error".to_string(),
                 reason: "Vapor needs to sign in to gdrive again".to_string(),
             },
+            decisions: 2,
+            decisions_revision: 1_795_364_849_500,
             sign_in_required: true,
             ..vapor_ipc::ProfileStatus::default()
         };
@@ -918,7 +920,8 @@ mod tests {
   "queued": 0,
   "failed": 0,
   "blocked": 0,
-  "decisions": 0,
+  "decisions": 2,
+  "decisionsRevision": 1795364849500,
   "mirror": {
     "reverts": 0,
     "deletes": 0
