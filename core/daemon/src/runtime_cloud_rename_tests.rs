@@ -4537,7 +4537,8 @@ fn tick_with_workers_until(
     panic!("the device did not get there");
 }
 
-/// Ticks until `gate` holds the work of each file that has any left. The
+/// Ticks until `gate` holds the work of each file that has any left, and
+/// no report of the watcher is still on its way to the queue. The
 /// watcher of these tests reports a folder as new when a file lands in
 /// it, so a look at each file in it runs too. A rename in the cloud in
 /// the middle of such a look fails the look, and it counts a try.
@@ -4548,19 +4549,40 @@ fn tick_until_it_holds_what_is_left(
     passes: usize,
 ) {
     tick_with_workers_until(device, waker, |device| {
-        let rows = device.runtime().state_db().list_queue_intents(64);
+        let runtime = device.runtime();
+        let reports_on_the_way = runtime.scheduler.pending_count() > 0
+            || runtime
+                .recorder
+                .as_ref()
+                .is_some_and(|recorder| recorder.with_state(|maps| maps.pending_event_count() > 0));
+        let rows = runtime.state_db().list_queue_intents(64);
         let files: std::collections::BTreeSet<_> = rows
             .expect("queue")
             .into_iter()
             .map(|row| row.path)
             .collect();
         let held = gate.passes() - passes;
-        held > 0 && files.len() == held
+        held > 0 && !reports_on_the_way && files.len() == held
     });
 }
 
 #[test]
 fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename() {
+    work_under_a_folder_whose_capitals_wait(false);
+}
+
+/// A state that a device can pass through: the looks at the files next
+/// to the new file are still queued when the rename starts to wait. They
+/// wait with the work of the user, and send nothing after the rename.
+#[test]
+fn looks_that_are_queued_when_the_capitals_wait_wait_with_the_work_of_the_user() {
+    work_under_a_folder_whose_capitals_wait(true);
+}
+
+/// Work under a folder whose capitals wait goes to the folder after its
+/// rename. With `looks_queued`, a look at `a.txt` and at `c.txt` is
+/// queued when the wait starts, as on a slow device.
+fn work_under_a_folder_whose_capitals_wait(looks_queued: bool) {
     let mut device = Device::synced(
         SyncMode::TwoWay,
         &[
@@ -4612,12 +4634,6 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
             .hold(&device.local("docs/a.txt"), timestamp_ms(device.now_ms))
     };
     tick_with_workers_until(&mut device, &waker, |device| waits(device).is_some());
-
-    // The user saves a file with no change, writes a new one, and
-    // removes another, all under the spelling of this device.
-    std::fs::write(docs.join("a.txt"), b"the notes").expect("save");
-    std::fs::write(docs.join("b.txt"), b"a new page").expect("new page");
-    std::fs::remove_file(docs.join("c.txt")).expect("remove");
     let held = |device: &Device| -> Vec<(PathBuf, PendingIntentKind)> {
         let mut held: Vec<_> = device
             .runtime()
@@ -4634,18 +4650,47 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
                 (name.to_path_buf(), intent.kind)
             })
             .collect();
-        held.sort_by(|left, right| left.0.cmp(&right.0));
+        held.sort_by_key(|(path, kind)| (path.clone(), format!("{kind:?}")));
         held
     };
-    tick_with_workers_until(&mut device, &waker, |device| held(device).len() == 3);
-    assert_eq!(
-        held(&device),
-        vec![
-            (Path::new("docs").join("a.txt"), PendingIntentKind::Rename),
-            (Path::new("docs").join("b.txt"), PendingIntentKind::Rename),
-            (Path::new("docs").join("c.txt"), PendingIntentKind::Delete),
-        ]
-    );
+    let looks = vec![
+        (Path::new("docs").join("a.txt"), PendingIntentKind::Upload),
+        (Path::new("docs").join("c.txt"), PendingIntentKind::Upload),
+    ];
+    if looks_queued {
+        let now = timestamp_ms(device.now_ms);
+        let queued: Vec<_> = looks
+            .iter()
+            .map(|(name, kind)| (device.watch_root.join(name), *kind, now))
+            .collect();
+        device
+            .running()
+            .runtime
+            .state_db_mut()
+            .enqueue_intents_coalesced(&queued, crate::safeguards::IntentSource::Fresh)
+            .expect("queue the looks");
+        tick_with_workers_until(&mut device, &waker, |device| held(device).len() == 2);
+        assert_eq!(held(&device), looks);
+    }
+
+    // The user saves a file with no change, writes a new one, and
+    // removes another, all under the spelling of this device.
+    std::fs::write(docs.join("a.txt"), b"the notes").expect("save");
+    std::fs::write(docs.join("b.txt"), b"a new page").expect("new page");
+    std::fs::remove_file(docs.join("c.txt")).expect("remove");
+    let mut expected = vec![
+        (Path::new("docs").join("a.txt"), PendingIntentKind::Rename),
+        (Path::new("docs").join("b.txt"), PendingIntentKind::Rename),
+        (Path::new("docs").join("c.txt"), PendingIntentKind::Delete),
+    ];
+    if looks_queued {
+        expected.extend(looks);
+        expected.sort_by_key(|(path, kind)| (path.clone(), format!("{kind:?}")));
+    }
+    tick_with_workers_until(&mut device, &waker, |device| {
+        held(device).len() == expected.len()
+    });
+    assert_eq!(held(&device), expected);
     assert_eq!(
         device
             .runtime()
