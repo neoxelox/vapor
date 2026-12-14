@@ -360,7 +360,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S231",
             name: "respelling-into-a-hidden-spelling-is-a-removal",
-            proves: "a synced folder that gets capitals on this device that a .vaporignore rule hides is a removal and not a move: the file that the index vouches for leaves the cloud folder for the trash of that folder, a file that changed in the cloud and one that this device never had stay in the cloud and do not come down, the folder stays on this device with its files, and nothing under the hidden spelling reaches the cloud",
+            proves: "a synced folder that gets capitals on this device that a .vaporignore rule hides is a removal and not a move: each file that the index vouches for leaves the cloud folder for the trash of that folder, a folder in it leaves the cloud with its file, a file that changed in the cloud and one that this device never had stay in the cloud and do not come down, the folder stays on this device with its files, and nothing under the hidden spelling reaches the cloud",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
@@ -2437,8 +2437,10 @@ fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), F
     write_file(&home.local.join(".vaporignore"), "archive/\n")?;
     write_file(&home.local.join("Archive/a.txt"), "the first page\n")?;
     write_file(&home.local.join("Archive/b.txt"), "the second page\n")?;
-    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    write_file(&home.local.join("Archive/old/d.txt"), "an old page\n")?;
+    ctx.converge_from(&mark, 4, CONVERGE_TIMEOUT)?;
     ctx.wait_exists(&home.cloud.join("Archive/b.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Archive/old/d.txt"), CONVERGE_TIMEOUT)?;
     settle_past_the_longest_debounce(ctx)?;
 
     // Vapor is paused, so the changes in the cloud reach the daemon with
@@ -2465,8 +2467,8 @@ fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), F
     let cloud = home.cloud.clone();
     ctx.wait_until(
         Duration::from_secs(90),
-        "the file that the index vouches for leaves the cloud folder",
-        || !cloud.join("Archive/a.txt").exists(),
+        "the files that the index vouches for leave the cloud folder",
+        || !cloud.join("Archive/a.txt").exists() && !cloud.join("Archive/old/d.txt").exists(),
     )?;
     ctx.settle(Duration::from_secs(60))?;
 
@@ -2481,7 +2483,7 @@ fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), F
     ensure!(
         stored_names(&home.cloud) == ["Archive"]
             && stored_names(&home.cloud.join("Archive")) == ["b.txt", "c.txt"],
-        "the cloud must keep the two files that the index cannot vouch for, and nothing else: {:?}",
+        "the cloud must keep the two files that the index cannot vouch for, and no folder that holds neither: {:?}",
         stored_names(&home.cloud.join("Archive"))
     );
     ensure!(
@@ -2490,9 +2492,10 @@ fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), F
         stored_names(&home.local)
     );
     ensure!(
-        stored_names(&home.local.join("archive")) == ["a.txt", "b.txt"]
+        stored_names(&home.local.join("archive")) == ["a.txt", "b.txt", "old"]
             && read_string(&home.local.join("archive/a.txt"))? == "the first page\n"
-            && read_string(&home.local.join("archive/b.txt"))? == "the second page\n",
+            && read_string(&home.local.join("archive/b.txt"))? == "the second page\n"
+            && read_string(&home.local.join("archive/old/d.txt"))? == "an old page\n",
         "the files must stay on this device as they are, and nothing comes down into them: {:?}",
         stored_names(&home.local.join("archive"))
     );
@@ -2503,9 +2506,10 @@ fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), F
     };
     ensure!(
         in_the_cloud_trash("Archive/a.txt")
+            && in_the_cloud_trash("Archive/old/d.txt")
             && !in_the_cloud_trash("Archive/b.txt")
             && !in_the_cloud_trash("Archive/c.txt"),
-        "only the file that the index vouches for leaves the cloud folder for its trash"
+        "only the files that the index vouches for leave the cloud folder for its trash"
     );
     let trash = ctx.cli().json(&["trash", "list", "--json"])?;
     ensure!(

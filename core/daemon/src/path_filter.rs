@@ -347,7 +347,7 @@ impl EventPathFilter {
                 ],
             );
         }
-        let folded = folded_ignore_matcher(&rules, globs_per_set);
+        let folded = folded_ignore_matcher(&rules, &left_out, globs_per_set, build_glob_set);
         Self {
             watch_root: watch_root.to_path_buf(),
             rules,
@@ -772,13 +772,21 @@ fn parse_rule_line(raw_line: &str) -> Option<(RuleAction, String)> {
 }
 
 /// The globs of the ignore rules in `rules`, built again to compare
-/// with case folded. `None` when one of them does not build: then any
-/// path may be hidden under another spelling.
-fn folded_ignore_matcher(rules: &[CompiledRule], globs_per_set: usize) -> Option<RuleMatcher> {
+/// with case folded. The rules in `left_out` apply to no path, so they
+/// are left out here too. `None` when one of the others does not build:
+/// then any path may be hidden under another spelling.
+fn folded_ignore_matcher(
+    rules: &[CompiledRule],
+    left_out: &[usize],
+    globs_per_set: usize,
+    build_set: SetBuilder,
+) -> Option<RuleMatcher> {
     let mut folded = Vec::new();
     for rule in rules
         .iter()
-        .filter(|rule| rule.action == RuleAction::Ignore)
+        .enumerate()
+        .filter(|(index, rule)| rule.action == RuleAction::Ignore && !left_out.contains(index))
+        .map(|(_, rule)| rule)
     {
         let mut globs = Vec::with_capacity(rule.globs.len());
         for rule_glob in &rule.globs {
@@ -800,7 +808,7 @@ fn folded_ignore_matcher(rules: &[CompiledRule], globs_per_set: usize) -> Option
             origin: None,
         });
     }
-    let (matcher, left_out) = RuleMatcher::build(&folded, globs_per_set);
+    let (matcher, left_out) = RuleMatcher::build_with(&folded, globs_per_set, build_set);
     left_out.is_empty().then_some(matcher)
 }
 
@@ -1642,16 +1650,19 @@ mod tests {
         }
     }
 
+    /// A builder that refuses each set that holds a glob of the rule
+    /// `huge`, as a rule of hundreds of kilobytes is refused.
+    fn refuse_one_glob(globs: &[(&Glob, GlobOwner)]) -> Option<GlobSet> {
+        if globs.iter().any(|(glob, _)| glob.glob() == "**/huge/**") {
+            return None;
+        }
+        build_glob_set(globs)
+    }
+
     /// A glob that does not build even alone takes its whole rule out, and
     /// every other rule still applies.
     #[test]
     fn a_rule_with_a_glob_that_does_not_build_is_left_out_whole() {
-        fn refuse_one_glob(globs: &[(&Glob, GlobOwner)]) -> Option<GlobSet> {
-            if globs.iter().any(|(glob, _)| glob.glob() == "**/huge/**") {
-                return None;
-            }
-            build_glob_set(globs)
-        }
         let mut rules = Vec::new();
         append_user_rules(&mut rules, &["*.key".into(), "huge".into(), ".env".into()]);
 
@@ -1664,5 +1675,25 @@ mod tests {
         // The globs of the rule that did build are left out with it.
         assert_eq!(decide("huge"), None);
         assert_eq!(decide("a/huge"), None);
+    }
+
+    /// A rule that is left out hides no path, so the check of other
+    /// capitals leaves it out too: the other rules still say which paths
+    /// a rule may hide under other capitals, and the rest costs no look
+    /// at the disk.
+    #[test]
+    fn a_rule_left_out_is_left_out_of_the_check_of_capitals() {
+        let mut rules = Vec::new();
+        append_user_rules(&mut rules, &["*.key".into(), "huge".into(), ".env".into()]);
+        let (_, left_out) = RuleMatcher::build_with(&rules, 2, refuse_one_glob);
+
+        let folded = folded_ignore_matcher(&rules, &left_out, 2, refuse_one_glob)
+            .expect("the rules that apply build with case folded");
+
+        let may_hide = |path: &str| folded.sets.iter().any(|(set, _)| set.is_match(path));
+        assert!(may_hide("ID.KEY"));
+        assert!(may_hide("App/.ENV"));
+        assert!(!may_hide("Huge"));
+        assert!(!may_hide("notes.txt"));
     }
 }

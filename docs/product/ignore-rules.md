@@ -25,7 +25,9 @@ here.
   default, `Archive` and `archive` are one folder. With the rule
   `archive/`, a cloud file under `Archive/` would land in the hidden
   folder, so it stays in the cloud, and a scan reports the clash of the
-  two names in `vapor timeline`.
+  two names in `vapor timeline`. A rule that hides only a part of the
+  folder, as `archive/*` or `archive/old/`, keeps that part out the
+  same way.
 
 ## Where the rules come from
 

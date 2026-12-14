@@ -1575,15 +1575,23 @@ profile (`sync-modes.md`).
 
 On a volume that folds case, a path that this device stores under
 capitals that a rule hides, at its own name or at a folder on the way,
-is that hidden entry, and it syncs in no direction. No download lands
-in it, nothing is sent from it, and a removal in the cloud leaves it
-here. A removal that this device made while the path synced still
-reaches the cloud on the evidence of its row; the expansion of a
-removed folder leaves in the cloud each file under it that has no row.
-The planner first matches the globs of the rules with case folded, in
-memory, and reads how the disk spells the path and the folders on the
-way only when a rule may hide it there. A path that no rule can hide
-costs no read. In `two-way`, a scan that finds a synced folder under
+is that hidden entry, and it syncs in no direction. Below the deepest
+folder on the way that is here, the rules decide for the path under the
+capitals of the disk. That path is not here, so a rule that hides it as
+a file or as a folder counts. A file on the way hides nothing: the
+planner meets it as under any name. No download lands in the hidden
+entry, and nothing is sent from it. A removal in the cloud leaves it
+here, and its row gets the mark that a scan gives the row of a name
+that a rule hides as it is written. A removal that this device made
+while the path synced still reaches the cloud on the evidence of its
+row. In `two-way`, the expansion of a removed folder leaves in the
+cloud each file under it with no row or a marked row, and each folder
+that holds such a file. In `push-only`, the folder leaves the cloud
+whole. The planner first matches the globs of the rules with case
+folded, in memory; a rule that is left out as too large to match is
+left out there too. Only a path that a rule may hide under other
+capitals costs a question to the volume and a read of how the disk
+spells the path and the folders on the way. In `two-way`, a scan that finds a synced folder under
 capitals that a rule hides queues the removal of the cloud folder,
 except in the merge after an answer about a root. In the one-way
 modes, in that merge, and when no row under the folder is left, the
