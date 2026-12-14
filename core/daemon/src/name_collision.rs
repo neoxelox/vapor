@@ -129,7 +129,7 @@ mod tests {
         fs::create_dir(&root).expect("dir");
         fs::create_dir(root.join("Photos")).expect("dir");
         fs::write(root.join("Photos/a.txt"), b"x").expect("seed");
-        vapor_shared::paths::note_sync_root(&root);
+        let _root = vapor_shared::paths::claim_sync_root(&root);
 
         fs::rename(&root, base.join("Vapor")).expect("respell");
         if fs::symlink_metadata(&root).is_err() {

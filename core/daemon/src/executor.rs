@@ -28912,7 +28912,7 @@ mod tests {
             }
             let dir = tempfile::TempDir::new().expect("dir");
             let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
-            vapor_shared::paths::note_sync_root(&root);
+            let _root = vapor_shared::paths::claim_sync_root(&root);
             for entry in row.disk {
                 if let Some(folder) = entry.strip_suffix('/') {
                     std::fs::create_dir_all(root.join(folder)).expect("folder");
