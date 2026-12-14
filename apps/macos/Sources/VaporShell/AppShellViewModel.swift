@@ -17,6 +17,10 @@ public final class AppShellViewModel: ObservableObject {
   @Published public internal(set) var trash = TrashPane()
   /// "Uninstall Vapor…" in Settings.
   @Published public internal(set) var uninstallFlow = UninstallFlow.idle
+  /// The Diagnostics pane.
+  @Published var diagnostics = DiagnosticsPane()
+  /// What ends the walk of the ignored paths that runs.
+  var ignoredWalk: VaporCLICancellation?
   let daemonLifecycleManager: DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore

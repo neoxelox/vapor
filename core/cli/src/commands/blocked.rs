@@ -1,0 +1,388 @@
+//! `vapor blocked`: the files that cannot sync, and why. A file is
+//! blocked while its tries keep failing: Vapor tries it again, minutes
+//! apart. A file failed for good when an error said that no try can
+//! work, and Vapor stopped trying. A change of the file, or `vapor
+//! reconcile`, starts a new try of either.
+//!
+//! The list comes from the state database of each profile, as `vapor
+//! decisions` reads it, so it works with or without a running daemon.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use vapor_daemon::profiles::resolve_profiles;
+use vapor_daemon::state_db::{CannotSync, DurableStateDb};
+use vapor_shared::config::VaporConfig;
+
+/// The most entries one answer lists.
+pub const LIST_LIMIT: usize = 1_000;
+
+/// A file whose tries keep failing, and that Vapor tries again.
+pub const KIND_BLOCKED: &str = "blocked";
+/// A file that failed for good: Vapor stopped trying.
+pub const KIND_FAILED: &str = "failed";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CannotSyncEntry {
+    pub id: i64,
+    pub profile_id: String,
+    /// [`KIND_BLOCKED`] or [`KIND_FAILED`].
+    pub kind: &'static str,
+    pub path: PathBuf,
+    /// What Vapor tries to do with the file: one of
+    /// `constants::intent::ACTION_*`.
+    pub action: &'static str,
+    /// Why the last try failed.
+    pub reason: String,
+    pub attempts: u32,
+    /// When the next try of a blocked file is due, in milliseconds
+    /// since the Unix epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_attempt_ms: Option<u64>,
+    /// When a file failed for good, in milliseconds since the Unix
+    /// epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadProfile {
+    pub profile_id: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedReport {
+    /// The blocked files of each profile, oldest first, then the ones
+    /// that failed for good, newest first.
+    pub entries: Vec<CannotSyncEntry>,
+    /// How many files are blocked, listed or not.
+    pub blocked: u64,
+    /// How many files failed for good, listed or not.
+    pub failed: u64,
+    /// True when the list stopped at its limit.
+    pub truncated: bool,
+    /// The profiles whose state could not be read: their files are not
+    /// in the list or in the counts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<UnreadProfile>,
+}
+
+/// The files of `profile`, or of every enabled profile, up to `limit`.
+pub fn list_blocked(
+    config: &VaporConfig,
+    profile: Option<&str>,
+    limit: usize,
+) -> Result<BlockedReport, String> {
+    list_in(config, profile, limit, |id| {
+        vapor_shared::runtime_paths::profile_database_path(id)
+    })
+}
+
+/// [`list_blocked`], with the state database of each profile at
+/// `database_of(id)`.
+fn list_in(
+    config: &VaporConfig,
+    profile: Option<&str>,
+    limit: usize,
+    database_of: impl Fn(&str) -> PathBuf,
+) -> Result<BlockedReport, String> {
+    let profiles = resolve_profiles(config);
+    if let Some(wanted) = profile
+        && !profiles.iter().any(|candidate| candidate.id == wanted)
+    {
+        return Err(format!("no profile '{wanted}'"));
+    }
+    let mut report = BlockedReport::default();
+    for candidate in profiles.iter().filter(|candidate| match profile {
+        Some(wanted) => candidate.id == wanted,
+        None => candidate.enabled,
+    }) {
+        let read = DurableStateDb::open_existing(database_of(&candidate.id)).and_then(|db| {
+            db.map(|db| db.files_that_cannot_sync(limit.saturating_sub(report.entries.len())))
+                .transpose()
+        });
+        let list = match read {
+            Ok(Some(list)) => list,
+            // A profile that never ran has no state yet, and no file.
+            Ok(None) => continue,
+            Err(error) => {
+                report.unread.push(UnreadProfile {
+                    profile_id: candidate.id.clone(),
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+        };
+        report.blocked += list.blocked as u64;
+        report.failed += list.failed as u64;
+        report.entries.extend(
+            list.files
+                .into_iter()
+                .map(|file| entry(&candidate.id, file)),
+        );
+    }
+    report.truncated = (report.entries.len() as u64) < report.blocked + report.failed;
+    Ok(report)
+}
+
+fn entry(profile_id: &str, file: CannotSync) -> CannotSyncEntry {
+    let at_ms = millis(file.at);
+    CannotSyncEntry {
+        id: file.id,
+        profile_id: profile_id.to_string(),
+        kind: if file.failed {
+            KIND_FAILED
+        } else {
+            KIND_BLOCKED
+        },
+        path: file.path,
+        action: file.kind.wire_action(),
+        reason: file.reason,
+        attempts: file.tries,
+        next_attempt_ms: (!file.failed).then_some(at_ms),
+        failed_at_ms: file.failed.then_some(at_ms),
+    }
+}
+
+fn millis(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn render(report: &BlockedReport) -> String {
+    let now_ms = super::when::now_ms();
+    let several_profiles = report
+        .entries
+        .iter()
+        .any(|entry| entry.profile_id != report.entries[0].profile_id);
+    let line = |entry: &CannotSyncEntry, when: String| {
+        let profile = if several_profiles {
+            format!("[{}] ", entry.profile_id)
+        } else {
+            String::new()
+        };
+        format!(
+            "  {profile}{} ({}): {}; {} {}, {when}",
+            entry.path.display(),
+            entry.action,
+            entry.reason,
+            entry.attempts,
+            if entry.attempts == 1 { "try" } else { "tries" },
+        )
+    };
+    let mut lines = Vec::new();
+    if report.blocked > 0 {
+        lines.push(format!(
+            "{} file(s) cannot sync for now. Vapor tries each one again later:",
+            report.blocked
+        ));
+        lines.extend(
+            report
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == KIND_BLOCKED)
+                .map(|entry| {
+                    let next = entry.next_attempt_ms.unwrap_or(now_ms);
+                    line(
+                        entry,
+                        format!("next try {}", super::when::until(next, now_ms)),
+                    )
+                }),
+        );
+    }
+    if report.failed > 0 {
+        lines.push(format!(
+            "{} file(s) failed. Vapor stopped trying; a change of the file or `vapor reconcile` tries again:",
+            report.failed
+        ));
+        lines.extend(
+            report
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == KIND_FAILED)
+                .map(|entry| {
+                    let at = entry.failed_at_ms.unwrap_or(0);
+                    line(entry, format!("failed {}", super::when::clock(at)))
+                }),
+        );
+    }
+    if lines.is_empty() && report.unread.is_empty() {
+        lines.push("Every file can sync.".to_string());
+    }
+    if report.truncated {
+        lines.push(format!("The list stops at {} files.", report.entries.len()));
+    }
+    for unread in &report.unread {
+        lines.push(format!(
+            "Profile {} could not be read: {}",
+            unread.profile_id, unread.reason
+        ));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use vapor_daemon::event_intents::PendingIntentKind;
+    use vapor_daemon::retry::RetryFailureKind;
+
+    fn at(ms: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(ms)
+    }
+
+    fn config_with(profiles: serde_json::Value) -> VaporConfig {
+        VaporConfig {
+            profiles: serde_json::from_value(profiles).expect("profiles"),
+            ..VaporConfig::default()
+        }
+    }
+
+    /// The path of a profile's database in a test: under `root`.
+    fn database_under(root: &Path, id: &str) -> PathBuf {
+        root.join(id).join("vapor.sqlite")
+    }
+
+    /// A database at `path` with one file that failed for good.
+    fn one_failed(path: &Path, file: &str) {
+        let mut db = DurableStateDb::open(path).expect("open");
+        db.enqueue_intent(&PathBuf::from(file), PendingIntentKind::Upload, at(0))
+            .expect("enqueue");
+        let leased = db.lease_next_ready(at(1_000)).expect("lease").expect("due");
+        db.finalize_leased_failure(
+            leased.id,
+            RetryFailureKind::Permanent,
+            "the cloud refused the name",
+            at(1_000),
+        )
+        .expect("finalize");
+    }
+
+    #[test]
+    fn the_list_names_the_files_of_each_enabled_profile_with_both_counts() {
+        let temp = TempDir::new().expect("temp dir");
+        let config = config_with(serde_json::json!([
+            { "id": "home", "localRoot": "/h", "cloudRoot": "/c1" },
+            { "id": "work", "localRoot": "/w", "cloudRoot": "/c2" },
+            { "id": "off", "localRoot": "/o", "cloudRoot": "/c3", "enabled": false },
+            { "id": "new", "localRoot": "/n", "cloudRoot": "/c4" },
+        ]));
+        one_failed(&database_under(temp.path(), "home"), "/h/a.txt");
+        one_failed(&database_under(temp.path(), "work"), "/w/b.txt");
+        one_failed(&database_under(temp.path(), "off"), "/o/c.txt");
+
+        let report = list_in(&config, None, LIST_LIMIT, |id| {
+            database_under(temp.path(), id)
+        })
+        .expect("list");
+        let listed: Vec<(&str, &str)> = report
+            .entries
+            .iter()
+            .map(|entry| (entry.profile_id.as_str(), entry.kind))
+            .collect();
+        assert_eq!(listed, [("home", KIND_FAILED), ("work", KIND_FAILED)]);
+        assert_eq!(
+            (report.blocked, report.failed, report.truncated),
+            (0, 2, false)
+        );
+        assert_eq!(report.entries[0].failed_at_ms, Some(1_000));
+        assert_eq!(report.entries[0].next_attempt_ms, None);
+        assert_eq!(report.entries[0].action, "upload");
+
+        // One profile by its id, also a disabled one.
+        let off = list_in(&config, Some("off"), LIST_LIMIT, |id| {
+            database_under(temp.path(), id)
+        })
+        .expect("list");
+        assert_eq!(off.entries.len(), 1);
+        assert_eq!(off.entries[0].path, PathBuf::from("/o/c.txt"));
+        assert!(
+            list_in(&config, Some("typo"), LIST_LIMIT, |id| {
+                database_under(temp.path(), id)
+            })
+            .is_err()
+        );
+
+        // The limit cuts the list and keeps the counts.
+        let cut = list_in(&config, None, 1, |id| database_under(temp.path(), id)).expect("list");
+        assert_eq!((cut.entries.len(), cut.failed, cut.truncated), (1, 2, true));
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_named_and_not_counted() {
+        let temp = TempDir::new().expect("temp dir");
+        let config = config_with(serde_json::json!([
+            { "id": "home", "localRoot": "/h", "cloudRoot": "/c1" },
+        ]));
+        let path = database_under(temp.path(), "home");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(&path, b"not a database").expect("write");
+
+        let report = list_in(&config, None, LIST_LIMIT, |id| {
+            database_under(temp.path(), id)
+        })
+        .expect("list");
+        assert!(report.entries.is_empty());
+        assert_eq!(report.unread.len(), 1);
+        assert_eq!(report.unread[0].profile_id, "home");
+        assert!(render(&report).contains("Profile home could not be read"));
+    }
+
+    #[test]
+    fn the_json_shape_is_stable() {
+        let report = BlockedReport {
+            entries: vec![
+                CannotSyncEntry {
+                    id: 7,
+                    profile_id: "default".to_string(),
+                    kind: KIND_BLOCKED,
+                    path: PathBuf::from("/r/locked.txt"),
+                    action: "upload",
+                    reason: "cannot stat local file: Permission denied".to_string(),
+                    attempts: 5,
+                    next_attempt_ms: Some(1_795_364_849_500),
+                    failed_at_ms: None,
+                },
+                CannotSyncEntry {
+                    id: 3,
+                    profile_id: "default".to_string(),
+                    kind: KIND_FAILED,
+                    path: PathBuf::from("/r/bad.txt"),
+                    action: "download",
+                    reason: "the cloud refused the name".to_string(),
+                    attempts: 1,
+                    next_attempt_ms: None,
+                    failed_at_ms: Some(1_795_364_000_000),
+                },
+            ],
+            blocked: 1,
+            failed: 1,
+            truncated: false,
+            unread: vec![UnreadProfile {
+                profile_id: "work".to_string(),
+                reason: "database is locked".to_string(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_string(&report).expect("serialize"),
+            concat!(
+                r#"{"entries":[{"id":7,"profileId":"default","kind":"blocked","path":"/r/locked.txt","#,
+                r#""action":"upload","reason":"cannot stat local file: Permission denied","attempts":5,"#,
+                r#""nextAttemptMs":1795364849500},"#,
+                r#"{"id":3,"profileId":"default","kind":"failed","path":"/r/bad.txt","action":"download","#,
+                r#""reason":"the cloud refused the name","attempts":1,"failedAtMs":1795364000000}],"#,
+                r#""blocked":1,"failed":1,"truncated":false,"#,
+                r#""unread":[{"profileId":"work","reason":"database is locked"}]}"#
+            )
+        );
+    }
+}

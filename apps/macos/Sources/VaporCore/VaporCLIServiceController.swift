@@ -244,7 +244,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       profiles: response.profileSnapshots,
       otherVolumeFolders: response.otherVolumeFolders,
       filesStillWritten: (response.waitingForWriter?.local ?? 0)
-        + (response.waitingForWriter?.cloud ?? 0)
+        + (response.waitingForWriter?.cloud ?? 0),
+      resources: response.resources?.use
     )
   }
 
@@ -317,6 +318,60 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return TimelineEventList(
       oldestFirst: events, olderEvents: response.olderEvents ?? [:],
       olderFiles: response.olderFiles ?? [:])
+  }
+
+  public func workList() throws -> WorkList {
+    let arguments = ["diagnostics", "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: DiagnosticsResponse = try decode(data: data, arguments: arguments)
+    return WorkList(
+      items: (response.items ?? []).map {
+        WorkItem(
+          id: $0.id, profileId: $0.profileId ?? "", path: $0.path, action: $0.action ?? "",
+          stage: $0.stage ?? "", elapsedMs: $0.elapsedMs ?? 0, attempts: $0.attempts ?? 0,
+          error: $0.error ?? "", reason: $0.reason ?? "")
+      },
+      isTruncated: response.truncated ?? false,
+      droppedEvents: response.droppedEvents ?? 0,
+      suppressedEchoes: response.suppressedEchoes ?? 0)
+  }
+
+  public func filesThatCannotSync(profile: String) throws -> CannotSyncList {
+    let arguments = ["blocked", "--profile", profile, "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: BlockedResponse = try decode(data: data, arguments: arguments)
+    return CannotSyncList(
+      files: response.entries.map {
+        CannotSyncFile(
+          id: $0.id, profileId: $0.profileId,
+          hasFailed: $0.kind == VaporConstants.NotSyncing.failed, path: $0.path,
+          action: $0.action, reason: $0.reason, attempts: $0.attempts,
+          nextAttemptMs: $0.nextAttemptMs, failedAtMs: $0.failedAtMs)
+      },
+      blocked: response.blocked, failed: response.failed, isTruncated: response.truncated,
+      unread: (response.unread ?? []).map(\.reason))
+  }
+
+  public func ignoredPaths(
+    profile: String, cancellation: VaporCLICancellation
+  ) throws -> IgnoredList {
+    let arguments = ["ignored", "--profile", profile, "--json"]
+    logRun(arguments)
+    let result = try runner.run(
+      arguments: arguments, timeoutSeconds: VaporConstants.NotSyncing.ignoredTimeoutSeconds,
+      cancellation: cancellation)
+    let data = try output(of: result, arguments: arguments)
+    let response: IgnoredResponse = try decode(data: data, arguments: arguments)
+    return IgnoredList(
+      paths: response.entries.map {
+        IgnoredPath(
+          path: $0.path, isFolder: $0.kind == VaporConstants.NotSyncing.folderKind,
+          rule: $0.cause == VaporConstants.NotSyncing.causeRule ? $0.rule : nil)
+      },
+      isTruncated: response.truncated, daemonAnswered: response.daemonAnswered,
+      otherVolumeFoldersNotListed: (response.otherVolumeNotListed ?? []).reduce(0) {
+        $0 + ($1.counted > $1.listed ? $1.counted - $1.listed : 0)
+      })
   }
 
   public func answer(_ question: OpenQuestion, with option: String) throws {
@@ -433,8 +488,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return try decode(data: output(of: result, arguments: arguments), arguments: arguments)
   }
 
-  public func reconcile() throws {
-    try control("reconcile")
+  public func reconcile(profile: String?) throws {
+    try control("reconcile", profile: profile)
   }
 
   public func pause(profile: String?) throws {
@@ -560,6 +615,72 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let olderFiles: [String: UInt64]?
   }
 
+  /// Mirrors `core/ipc/src/protocol.rs::DiagnosticsResponse`.
+  private struct DiagnosticsResponse: Decodable {
+    struct Item: Decodable {
+      let id: Int64
+      let profileId: String?
+      let path: String
+      let action: String?
+      let stage: String?
+      let elapsedMs: UInt64?
+      let attempts: UInt32?
+      let error: String?
+      let reason: String?
+    }
+
+    let items: [Item]?
+    let truncated: Bool?
+    let droppedEvents: UInt64?
+    let suppressedEchoes: UInt64?
+  }
+
+  /// Mirrors `core/cli/src/commands/blocked.rs::BlockedReport`.
+  private struct BlockedResponse: Decodable {
+    struct Entry: Decodable {
+      let id: Int64
+      let profileId: String
+      let kind: String
+      let path: String
+      let action: String
+      let reason: String
+      let attempts: UInt32
+      let nextAttemptMs: UInt64?
+      let failedAtMs: UInt64?
+    }
+
+    struct Unread: Decodable {
+      let profileId: String
+      let reason: String
+    }
+
+    let entries: [Entry]
+    let blocked: UInt64
+    let failed: UInt64
+    let truncated: Bool
+    let unread: [Unread]?
+  }
+
+  /// Mirrors `core/cli/src/commands/ignored.rs::IgnoredReport`.
+  private struct IgnoredResponse: Decodable {
+    struct Entry: Decodable {
+      let path: String
+      let kind: String
+      let cause: String
+      let rule: String?
+    }
+
+    struct NotListed: Decodable {
+      let counted: UInt64
+      let listed: UInt64
+    }
+
+    let entries: [Entry]
+    let truncated: Bool
+    let daemonAnswered: Bool
+    let otherVolumeNotListed: [NotListed]?
+  }
+
   /// Mirrors `core/cli/src/commands/trash.rs::TrashListReport`.
   private struct TrashResponse: Decodable {
     struct Entry: Decodable {
@@ -643,6 +764,41 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let signInRequired: Bool?
       let otherVolumeFolderCount: UInt64?
       let otherVolumeFolders: [String]?
+      let throttle: StateReason?
+      let ignoredPaths: UInt64?
+      let waitingForWriter: WriterWait?
+    }
+
+    struct Ceiling: Decodable {
+      let limitPercent: UInt8?
+      let usedPercent: UInt8?
+    }
+
+    struct BandwidthCeiling: Decodable {
+      let limitPercent: UInt8?
+      let usedKbps: UInt64?
+      let uploadCapacityKbps: UInt64?
+      let downloadCapacityKbps: UInt64?
+    }
+
+    struct Resources: Decodable {
+      let cpu: Ceiling?
+      let memory: Ceiling?
+      let bandwidth: BandwidthCeiling?
+      let idleBoost: StateReason?
+
+      var use: ResourceUse {
+        ResourceUse(
+          cpuUsedPercent: cpu?.usedPercent ?? 0, cpuLimitPercent: cpu?.limitPercent ?? 0,
+          memoryUsedPercent: memory?.usedPercent ?? 0,
+          memoryLimitPercent: memory?.limitPercent ?? 0,
+          bandwidthLimitPercent: bandwidth?.limitPercent ?? 0,
+          usedKbps: bandwidth?.usedKbps ?? 0,
+          uploadCapacityKbps: bandwidth?.uploadCapacityKbps,
+          downloadCapacityKbps: bandwidth?.downloadCapacityKbps,
+          idleBoostState: idleBoost?.state ?? VaporConstants.IdleBoostState.off,
+          idleBoostReason: idleBoost?.reason ?? "")
+      }
     }
 
     struct BlockedFileResponse: Decodable {
@@ -667,6 +823,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let waitingForWriter: WriterWait?
     let profiles: [ProfileResponse]?
     let blockedFiles: [BlockedFileResponse]?
+    let resources: Resources?
 
     var profileSnapshots: [ProfileStatusSnapshot] {
       (profiles ?? []).compactMap { profile in
@@ -687,7 +844,11 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           blocked: profile.blocked ?? 0,
           firstBlockedFile: blocked.map { BlockedFile(path: $0.path, reason: $0.reason ?? "") },
           decisions: profile.decisions ?? 0,
-          signInRequired: profile.signInRequired ?? false
+          signInRequired: profile.signInRequired ?? false,
+          throttle: profile.throttle.map { Throttle(state: $0.state, reason: $0.reason ?? "") },
+          ignoredPaths: profile.ignoredPaths,
+          filesStillWritten: (profile.waitingForWriter?.local ?? 0)
+            + (profile.waitingForWriter?.cloud ?? 0)
         )
       }
     }

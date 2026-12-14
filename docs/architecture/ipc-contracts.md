@@ -157,6 +157,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
     {
       "id": "default", "name": "default", "provider": "gdrive", "syncMode": "two-way",
       "run": { "state": "running", "reason": "watching ~/Vapor" },
+      "throttle": { "state": "light", "reason": "on battery" },
       "reconcile": { "state": "idle", "detail": "" },
       "queued": 0, "failed": 0, "blocked": 1, "decisions": 1,
       "mirror": { "reverts": 0, "deletes": 0 },
@@ -223,7 +224,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   room, in the cloud or on this device (`data-flow.md` §Room on this
   device): the run state names it. `blockedFiles` names
   the first ten with the reason of the last try and the time of the
-  next one; `vapor diagnostics` lists all. A cloud folder that a scan
+  next one; `vapor blocked` lists all from the state database, and the
+  work that Vapor stopped trying (`failed`) after them. A cloud folder that a scan
   cannot list is there too, with the action `reconcile` (`data-flow.md`
   §A cloud folder that cannot be listed). A new event for the path, a
   `vapor reconcile`, and an answer about the path make the next try due
@@ -239,6 +241,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   mark): nothing syncs until the disk has room, and
   `run.reason` says that the disk is full (`data-flow.md` §Root
   identity).
+- `throttle` on a profile row is the state and the reason of the
+  throttle of that profile. Each profile has its own controller, so a
+  row can differ from the `throttle` at the top. A profile that does not
+  run has no `throttle`. The ceilings are one budget for every profile:
+  `resources` is at the top only.
 - `reconcile.state` is `idle`, `waiting` (a scan is queued and `detail`
   says what it waits for, or a folder that took a burst waits for its
   scan and `detail` says how many changes it holds and when the scan

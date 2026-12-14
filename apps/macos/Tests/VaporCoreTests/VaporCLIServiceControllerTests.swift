@@ -821,12 +821,14 @@ func daemonStatusDecodesTheScanStateAndReconcileDrivesTheCLI() throws {
   #expect(snapshot.reconcileDetail == "waiting: thermal pressure is critical")
 
   runner.standardOutput = #"{"schemaVersion":4,"accepted":true,"note":"reconcile requested"}"#
-  try controller.reconcile()
+  try controller.reconcile(profile: nil)
   #expect(runner.invocations.last == ["reconcile", "--json"])
+  try controller.reconcile(profile: "home")
+  #expect(runner.invocations.last == ["reconcile", "--profile", "home", "--json"])
 
   runner.standardOutput = #"{"schemaVersion":4,"accepted":false,"note":"unsupported"}"#
   #expect(throws: (any Error).self) {
-    try controller.reconcile()
+    try controller.reconcile(profile: nil)
   }
 
   // A refusal exits non-zero; the daemon's note still reaches the error.
@@ -836,7 +838,7 @@ func daemonStatusDecodesTheScanStateAndReconcileDrivesTheCLI() throws {
     throws: VaporCLIServiceError.refused(
       arguments: ["reconcile", "--json"], reason: "profile is paused")
   ) {
-    try controller.reconcile()
+    try controller.reconcile(profile: nil)
   }
 }
 
@@ -973,4 +975,160 @@ func aCancelledCommandEndsAndLeavesNoProcess() async throws {
     try ProcessVaporCLIRunner(cliExecutableURL: URL(fileURLWithPath: "/bin/sleep"))
       .run(arguments: ["600"], timeoutSeconds: 600, cancellation: cancellation)
   }
+}
+
+@Test
+func daemonStatusDecodesThePaceOfEachProfileAndTheLimitsOfAll() throws {
+  // Mirrors `the_json_shape_of_the_throttle_of_a_profile_is_stable` and
+  // the status lock in core/cli/src/commands/ipc.rs.
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "provider": "filesystem",
+        "run": {"state": "running"},
+        "throttle": {"state": "light", "reason": "1 of 2 profiles active; on battery"},
+        "resources": {
+          "cpu": {"limitPercent": 15, "usedPercent": 2},
+          "memory": {"limitPercent": 10, "usedPercent": 1},
+          "bandwidth": {"limitPercent": 25, "usedKbps": 640, "uploadCapacityKbps": 20000},
+          "idleBoost": {"state": "active", "reason": "the user is away"}
+        },
+        "profiles": [
+          {"id": "home", "provider": "filesystem", "run": {"state": "running"},
+           "throttle": {"state": "light", "reason": "on battery"}, "ignoredPaths": 214,
+           "waitingForWriter": {"local": 2, "cloud": 1}},
+          {"id": "work", "provider": "filesystem", "run": {"state": "error"}}
+        ]
+      }
+      """)
+
+  let snapshot = try VaporCLIServiceController(runner: runner).daemonStatus()
+
+  let home = try #require(snapshot.profiles.first { $0.id == "home" })
+  #expect(home.throttle == Throttle(state: "light", reason: "on battery"))
+  #expect(home.ignoredPaths == 214)
+  #expect(home.filesStillWritten == 3)
+  let work = try #require(snapshot.profiles.first { $0.id == "work" })
+  #expect(work.throttle == nil)
+  #expect(work.ignoredPaths == nil)
+  #expect(
+    snapshot.resources
+      == ResourceUse(
+        cpuUsedPercent: 2, cpuLimitPercent: 15, memoryUsedPercent: 1, memoryLimitPercent: 10,
+        bandwidthLimitPercent: 25, usedKbps: 640, uploadCapacityKbps: 20000,
+        downloadCapacityKbps: nil, idleBoostState: VaporConstants.IdleBoostState.active,
+        idleBoostReason: "the user is away"))
+}
+
+@Test
+func workListDecodesTheWorkOfEveryProfile() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "schemaVersion": 5,
+        "items": [
+          {"id": 7, "profileId": "home", "path": "/Users/test/Sync/a.txt", "action": "upload",
+           "stage": "waiting-to-upload", "elapsedMs": 4000, "attempts": 1,
+           "error": "timed out", "reason": "waiting for the network ceiling"},
+          {"id": 9, "profileId": "work", "path": "/Users/test/Work/b.txt", "action": "download",
+           "stage": "queued"}
+        ],
+        "truncated": true,
+        "droppedEvents": 3,
+        "suppressedEchoes": 12
+      }
+      """)
+
+  let list = try VaporCLIServiceController(runner: runner).workList()
+
+  #expect(runner.invocations == [["diagnostics", "--json"]])
+  #expect(
+    list
+      == WorkList(
+        items: [
+          WorkItem(
+            id: 7, profileId: "home", path: "/Users/test/Sync/a.txt", action: "upload",
+            stage: "waiting-to-upload", elapsedMs: 4000, attempts: 1, error: "timed out",
+            reason: "waiting for the network ceiling"),
+          WorkItem(
+            id: 9, profileId: "work", path: "/Users/test/Work/b.txt", action: "download",
+            stage: "queued"),
+        ],
+        isTruncated: true, droppedEvents: 3, suppressedEchoes: 12))
+}
+
+@Test
+func filesThatCannotSyncDecodeTheBlockedAndTheFailedRows() throws {
+  // Mirrors `the_json_shape_is_stable` in core/cli/src/commands/blocked.rs.
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "entries": [
+          {"id": 4, "profileId": "home", "kind": "blocked", "path": "/Users/test/Sync/a.txt",
+           "action": "upload", "reason": "permission denied", "attempts": 6,
+           "nextAttemptMs": 1700000060000},
+          {"id": 2, "profileId": "home", "kind": "failed", "path": "/Users/test/Sync/b.txt",
+           "action": "upload", "reason": "file name too long", "attempts": 5,
+           "failedAtMs": 1700000000000}
+        ],
+        "blocked": 1,
+        "failed": 3,
+        "truncated": true,
+        "unread": [{"profileId": "home", "reason": "database is locked"}]
+      }
+      """)
+
+  let list = try VaporCLIServiceController(runner: runner).filesThatCannotSync(profile: "home")
+
+  #expect(runner.invocations == [["blocked", "--profile", "home", "--json"]])
+  #expect(
+    list
+      == CannotSyncList(
+        files: [
+          CannotSyncFile(
+            id: 4, profileId: "home", hasFailed: false, path: "/Users/test/Sync/a.txt",
+            action: "upload", reason: "permission denied", attempts: 6,
+            nextAttemptMs: 1_700_000_060_000),
+          CannotSyncFile(
+            id: 2, profileId: "home", hasFailed: true, path: "/Users/test/Sync/b.txt",
+            action: "upload", reason: "file name too long", attempts: 5,
+            failedAtMs: 1_700_000_000_000),
+        ],
+        blocked: 1, failed: 3, isTruncated: true, unread: ["database is locked"]))
+}
+
+@Test
+func ignoredPathsDecodeTheRuleAndTheFoldersOnAnotherDisk() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "entries": [
+          {"profileId": "home", "path": "/Users/test/Sync/node_modules", "kind": "folder",
+           "cause": "rule", "rule": "node_modules/"},
+          {"profileId": "home", "path": "/Users/test/Sync/a.log", "kind": "file",
+           "cause": "rule", "rule": "*.log"},
+          {"profileId": "home", "path": "/Users/test/Sync/Disk", "kind": "folder",
+           "cause": "other-volume"}
+        ],
+        "truncated": false,
+        "daemonAnswered": false,
+        "otherVolumeNotListed": [{"profileId": "home", "counted": 5, "listed": 2}]
+      }
+      """)
+
+  let list = try VaporCLIServiceController(runner: runner)
+    .ignoredPaths(profile: "home", cancellation: VaporCLICancellation())
+
+  #expect(runner.invocations == [["ignored", "--profile", "home", "--json"]])
+  // A walk of the whole folder gets the long bound.
+  #expect(runner.timeouts == [VaporConstants.NotSyncing.ignoredTimeoutSeconds])
+  #expect(
+    list
+      == IgnoredList(
+        paths: [
+          IgnoredPath(path: "/Users/test/Sync/node_modules", isFolder: true, rule: "node_modules/"),
+          IgnoredPath(path: "/Users/test/Sync/a.log", isFolder: false, rule: "*.log"),
+          IgnoredPath(path: "/Users/test/Sync/Disk", isFolder: true, rule: nil),
+        ],
+        isTruncated: false, daemonAnswered: false, otherVolumeFoldersNotListed: 3))
 }

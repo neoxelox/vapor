@@ -607,6 +607,8 @@ fn restart_from_diagnostics(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.shot("diagnostics")?;
 
+    // The lifecycle is the last section of a pane that scrolls.
+    super::diagnostics::reveal(ctx, DIAGNOSTICS_RESTART)?;
     let before = daemon_process(ctx)
         .ok_or_else(|| Failure::new("no daemon runs before the restart".to_string()))?;
     ctx.app().click(DIAGNOSTICS_RESTART, Some(MAIN_WINDOW))?;

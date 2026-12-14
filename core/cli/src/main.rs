@@ -163,6 +163,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List the files that cannot sync, each with the reason of its
+    /// last try: those that Vapor tries again later, and those that
+    /// failed and that Vapor stopped trying. A change of the file, or
+    /// `vapor reconcile`, starts a new try. Works with or without a
+    /// running daemon.
+    Blocked {
+        /// Only this profile (default: every enabled profile).
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read or change a setting in vapor.json.
     Config {
         #[command(subcommand)]
@@ -1007,6 +1020,27 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 );
             } else {
                 println!("{}", ignored::render(&report));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Blocked { profile, json } => {
+            use vapor_cli::commands::blocked;
+            let loaded = vapor_shared::config::load_from(&resolve_configuration_path());
+            if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
+                return refuse(refusal, json);
+            }
+            if let Some(issue) = loaded.load_issue {
+                eprintln!("vapor: warning: {issue}");
+            }
+            let report =
+                blocked::list_blocked(&loaded.config, profile.as_deref(), blocked::LIST_LIMIT)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", blocked::render(&report));
             }
             Ok(ExitCode::SUCCESS)
         }

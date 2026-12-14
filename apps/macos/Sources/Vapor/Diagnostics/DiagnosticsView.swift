@@ -2,12 +2,15 @@ import SwiftUI
 import VaporCore
 import VaporShell
 
+/// What sync does in the selected profile and why: what needs the user
+/// first, then the pace and the limits, the work, what does not sync, and
+/// the lifecycle of this Mac.
 struct DiagnosticsView: View {
   @ObservedObject var viewModel: AppShellViewModel
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      GroupBox(viewModel.localized("diagnostics_current_status")) {
+    Form {
+      Section(viewModel.localized("diagnostics_current_status")) {
         VStack(alignment: .leading, spacing: 8) {
           Text(viewModel.statusLine)
             .font(.headline)
@@ -22,7 +25,19 @@ struct DiagnosticsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
       }
 
-      GroupBox(viewModel.localized("diagnostics_lifecycle")) {
+      if viewModel.selectedProfile == nil {
+        Section {
+          Text(viewModel.localized("profile_switcher_empty"))
+            .foregroundStyle(.secondary)
+        }
+      } else {
+        CannotSyncSection(viewModel: viewModel)
+        PaceSection(viewModel: viewModel)
+        WorkSection(viewModel: viewModel)
+        IgnoredSection(viewModel: viewModel)
+      }
+
+      Section(viewModel.localized("diagnostics_lifecycle")) {
         VStack(alignment: .leading, spacing: 8) {
           Text(
             viewModel.localized(
@@ -53,10 +68,52 @@ struct DiagnosticsView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
       }
-
-      Spacer(minLength: 0)
     }
-    .padding(24)
+    .formStyle(.grouped)
+    .accessibilityIdentifier(AccessibilityID.Diagnostics.pane)
     .frame(minWidth: 520, minHeight: 360)
+    .onPaneVisibilityChange { viewModel.setDiagnosticsOnScreen($0) }
+    // A window that shows again after it was covered appears no second
+    // time, so only an open of the pane walks the folder again.
+    .onAppear { viewModel.diagnosticsOpened() }
+    .onChange(of: viewModel.selectedProfile?.id) { viewModel.readDiagnostics() }
+  }
+}
+
+/// A line that says why a section has nothing to list.
+struct DiagnosticsNote: View {
+  let text: String
+  let identifier: String
+  var isWarning = false
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      if isWarning {
+        Image(systemName: "exclamationmark.triangle")
+          .accessibilityHidden(true)
+      }
+      Text(text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier(identifier)
+    }
+    .font(.callout)
+    .foregroundStyle(.secondary)
+  }
+}
+
+/// A spinner and what it reads.
+struct DiagnosticsReading: View {
+  let text: String
+  let identifier: String
+
+  var body: some View {
+    HStack(spacing: 8) {
+      ProgressView()
+        .controlSize(.small)
+      Text(text)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier(identifier)
+    }
   }
 }

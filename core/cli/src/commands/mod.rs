@@ -6,6 +6,7 @@
 //! into a non-zero exit code.
 
 pub mod auth;
+pub mod blocked;
 pub mod browse;
 pub mod check;
 pub mod cloud;

@@ -206,6 +206,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: names_with_accents_and_a_file_that_cannot_be_read,
         },
+        Scenario {
+            id: "S224",
+            name: "blocked-names-each-file-that-cannot-sync",
+            proves: "a file that the daemon cannot read is listed by vapor blocked, as text and as JSON, with its profile, the reason, its tries and the time of the next try, also with the daemon stopped and with --profile; an unknown profile is refused; when the file can be read again a scan syncs it and the list is empty",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: blocked_names_each_file_that_cannot_sync,
+        },
     ]
 }
 
@@ -2401,6 +2409,134 @@ fn trash_commands_reach_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {
         "the trash must be empty: {}",
         cli.ok(&["trash", "list", "--json"])?
     );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// The rows of `vapor blocked --json` whose path ends with `name`.
+fn blocked_rows(
+    cli: &crate::cli::Cli,
+    args: &[&str],
+    name: &str,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>), Failure> {
+    let report = cli.json(args)?;
+    let rows = report["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry["path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with(name))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((report, rows))
+}
+
+fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let daemon = start_primary(ctx)?;
+    let closed = home.local.join("closed.txt");
+    write_file(&closed, "closed\n")?;
+    crate::scenarios::sync::set_mode(&closed, 0o000)?;
+    if fs::read(&closed).is_ok() {
+        ctx.note("permissions do not stop this user: the file can be read");
+        crate::scenarios::sync::set_mode(&closed, 0o644)?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+        return Ok(());
+    }
+    write_file(&home.local.join("open.txt"), "open\n")?;
+    ctx.wait_same_content(
+        &home.local.join("open.txt"),
+        &home.cloud.join("open.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+
+    let cli = ctx.cli();
+    let mut listed = serde_json::Value::Null;
+    wait::wait_until(
+        Duration::from_secs(90),
+        "`vapor blocked` to name the file that cannot be read",
+        || {
+            let Ok((report, rows)) = blocked_rows(&cli, &["blocked", "--json"], "/closed.txt")
+            else {
+                return false;
+            };
+            let found = rows.len() == 1 && report["blocked"] == 1;
+            if found {
+                listed = report;
+            }
+            found
+        },
+    )?;
+    let row = listed["entries"]
+        .as_array()
+        .and_then(|entries| {
+            entries.iter().find(|entry| {
+                entry["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("/closed.txt"))
+            })
+        })
+        .cloned()
+        .unwrap_or_default();
+    ensure!(
+        row["kind"] == "blocked"
+            && row["action"] == constants::intent::ACTION_UPLOAD
+            && row["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Permission denied"))
+            && row["attempts"].as_u64().is_some_and(|tries| tries >= 1)
+            && row["nextAttemptMs"].as_u64().is_some()
+            && row.get("failedAtMs").is_none(),
+        "the row of the file is not a blocked upload with its reason and its next try: {row}"
+    );
+    ensure!(
+        listed["failed"] == 0 && listed["truncated"] == false && listed.get("unread").is_none(),
+        "the counts of the list are wrong: {listed}"
+    );
+    let profile = row["profileId"].as_str().unwrap_or_default().to_string();
+    ensure!(!profile.is_empty(), "the row names no profile: {row}");
+    let text = cli.ok(&["blocked"])?;
+    ensure!(
+        text.contains("closed.txt") && text.contains("Permission denied"),
+        "the text of vapor blocked does not name the file and the reason: {text}"
+    );
+
+    // The list is read from the state database, so it needs no daemon.
+    ctx.stop_daemon(daemon)?;
+    let (_, rows) = blocked_rows(
+        &cli,
+        &["blocked", "--profile", &profile, "--json"],
+        "/closed.txt",
+    )?;
+    ensure!(
+        rows.len() == 1 && rows[0]["id"] == row["id"],
+        "with the daemon stopped, vapor blocked --profile does not list the same row: {rows:?}"
+    );
+    let unknown = cli.run(&["blocked", "--profile", "no-such-profile", "--json"])?;
+    ensure!(
+        !unknown.success() && unknown.combined().contains("no-such-profile"),
+        "an unknown profile is not refused: {}",
+        unknown.combined()
+    );
+
+    // The file can be read again: a scan syncs it, and the list is empty.
+    crate::scenarios::sync::set_mode(&closed, 0o644)?;
+    ctx.start_daemon()?;
+    cli.reconcile()?;
+    ctx.wait_same_content(&closed, &home.cloud.join("closed.txt"), CONVERGE_TIMEOUT)?;
+    wait::wait_until(CONVERGE_TIMEOUT, "`vapor blocked` to list no file", || {
+        cli.json(&["blocked", "--json"]).is_ok_and(|report| {
+            report["entries"].as_array().is_some_and(Vec::is_empty)
+                && report["blocked"] == 0
+                && report["failed"] == 0
+        })
+    })?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }

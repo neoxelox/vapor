@@ -350,6 +350,25 @@ impl<'a> Ui<'a> {
         Ok(())
     }
 
+    /// Turns the wheel by `lines` with the pointer on a control, or a
+    /// few points inside its left edge with `edge`. A positive count
+    /// shows what is below. The view under the pointer takes the wheel.
+    pub fn scroll(
+        &self,
+        selector: &str,
+        within: Option<&str>,
+        lines: i32,
+        edge: bool,
+    ) -> Result<Node, Failure> {
+        let mut command = self.command("scroll", Some(selector), within);
+        command.push_str(&format!(" --lines {lines}"));
+        if edge {
+            command.push_str(" --edge");
+        }
+        let text = self.guest.sh_ok(&command)?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
     /// Presses a control through accessibility, with no pointer. For a
     /// control the pointer cannot reach, such as a dialog of macOS.
     pub fn press(&self, selector: &str, within: Option<&str>) -> Result<Node, Failure> {

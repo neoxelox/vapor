@@ -8,6 +8,7 @@ pub mod activity;
 pub mod app;
 pub mod click;
 pub mod decisions;
+pub mod diagnostics;
 pub mod finder;
 pub mod icon;
 pub mod install;
@@ -31,6 +32,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(notifications::scenarios());
     list.extend(window::scenarios());
     list.extend(decisions::scenarios());
+    list.extend(diagnostics::scenarios());
     list.extend(trash::scenarios());
     list.extend(icon::scenarios());
     list.extend(finder::scenarios());
