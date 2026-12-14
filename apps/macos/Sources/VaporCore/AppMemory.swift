@@ -8,16 +8,21 @@ public struct AppMemory: Equatable, Codable, Sendable {
   public var selectedProfile: String?
   /// What the notifications of macOS told the user.
   public var notifications: NotificationMemory
+  /// The setup window opened by itself once: at the first start of the
+  /// app. It never does again, also when every profile goes later.
+  public var setupOffered: Bool?
 
   public init(
-    selectedProfile: String? = nil, notifications: NotificationMemory = NotificationMemory()
+    selectedProfile: String? = nil, notifications: NotificationMemory = NotificationMemory(),
+    setupOffered: Bool? = nil
   ) {
     self.selectedProfile = selectedProfile
     self.notifications = notifications
+    self.setupOffered = setupOffered
   }
 
   private enum CodingKeys: String, CodingKey {
-    case selectedProfile, notifications
+    case selectedProfile, notifications, setupOffered
   }
 
   /// A file of a build that knew fewer keys keeps what it has.
@@ -27,6 +32,7 @@ public struct AppMemory: Equatable, Codable, Sendable {
     notifications =
       try container.decodeIfPresent(NotificationMemory.self, forKey: .notifications)
       ?? NotificationMemory()
+    setupOffered = try container.decodeIfPresent(Bool.self, forKey: .setupOffered)
   }
 }
 
@@ -62,12 +68,20 @@ public struct AppMemoryStore {
     return AppMemory()
   }
 
-  /// Writes the file whole or not at all, for the user alone. The
-  /// directory is not the app's to make: the daemon and the CLI do.
+  /// Writes the file whole or not at all, for the user alone. At the
+  /// first start no daemon or CLI made the state directory yet, so the
+  /// app makes it, but never the runtime directory around it.
   public func save(_ memory: AppMemory) {
-    let temporaryURL = fileURL.deletingLastPathComponent()
+    let directoryURL = fileURL.deletingLastPathComponent()
+    let temporaryURL =
+      directoryURL
       .appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString)")
     do {
+      if !fileManager.fileExists(atPath: directoryURL.path) {
+        try fileManager.createDirectory(
+          at: directoryURL, withIntermediateDirectories: false,
+          attributes: [.posixPermissions: VaporPaths.privateDirectoryPermissions])
+      }
       guard
         fileManager.createFile(
           atPath: temporaryURL.path,

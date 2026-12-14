@@ -15,6 +15,7 @@ pub mod install;
 pub mod keychain;
 pub mod menu;
 pub mod notifications;
+pub mod setup;
 pub mod sign_in;
 pub mod states;
 pub mod trash;
@@ -39,6 +40,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(finder::scenarios());
     list.extend(keychain::scenarios());
     list.extend(sign_in::scenarios());
+    list.extend(setup::scenarios());
     list.extend(uninstall::scenarios());
     list.extend(update::scenarios());
     // `V101` comes after `V99`, not after `V10`.

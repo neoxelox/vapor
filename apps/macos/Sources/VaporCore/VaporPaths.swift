@@ -1,7 +1,7 @@
 import Foundation
 
 public enum VaporPaths {
-  private static let privateDirectoryPermissions = 0o700
+  static let privateDirectoryPermissions = 0o700
   static let privateFilePermissions = 0o600
 
   public static let directoryEnvironmentKey = VaporConstants.Environment.vaporDirectory

@@ -766,6 +766,7 @@ fn both_name_the_app(ctx: &Ctx) -> bool {
 
 fn jobs_name_the_app(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
+    ctx.set_profile()?;
     ctx.launch_app()?;
     wait_until(
         PROCESS_TIMEOUT,

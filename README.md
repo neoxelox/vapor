@@ -47,7 +47,9 @@ Available now:
 - ⏮️ **Offline catch-up.** Edits, renames, and deletions made while Vapor was off sync at the next start.
 - 🔀 **Sync modes.** Two-way, or a one-way mirror for backups, which runs only after you confirm it.
 - 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall`, or Uninstall Vapor… in Settings, takes Vapor off a Mac again, and leaves your folders alone.
-- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (`vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on.
+- 🚪 **First-run setup.** The first start of the Mac app opens a short setup: the cloud, the sign-in, the two folders, and start at login. Nothing lands on your Mac until you press Start, and the same window adds another profile.
+- 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.
+- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add profile… in the Mac app, or `vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
 - 💽 **Room-aware downloads.** A download that your disk has no room for waits, the rest go on, and it lands by itself once you free space. Finder can show more free space than Vapor counts, because it includes space that macOS frees later.
 - 🪶 **Adaptive throttle.** Sync slows down on battery or while you work, and pauses only if the device overheats.
@@ -70,10 +72,8 @@ Available now:
 
 In flight and coming next:
 
-- 🚪 **First-run setup.** The Mac app asks for the cloud and the two folders, in place of the terminal command.
 - 🖥️ **Windows and Linux apps.** The same runtime as the Mac app.
 - 🐧 **Linux packages for servers.** A `.deb` and an `.rpm` that install on a server with no desktop, with Docker and systemd recipes.
-- 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.
 - 🧾 **Signed releases.** Signed and notarized, and verified on a clean machine every cycle.
 
 Vapor syncs the content of files. What does not travel (symbolic links, empty folders, file attributes) and what that means for a project: [`docs/product/what-syncs.md`](docs/product/what-syncs.md).
@@ -128,7 +128,7 @@ In flight and coming next:
 | `vapor service uninstall` | `--json` | Stops Vapor now, and stops starting it at login. |
 | `vapor service start`, `stop`, `restart` | `--json` | Starts, stops, or restarts the daemon. A restart applies the settings that need one. |
 | `vapor service status` | `--json` | Says whether the service is installed and running, whether the daemon answers, whether it agrees with `autoLaunch`, or that it is paused after repeated crashes. Changes nothing. |
-| `vapor service bootstrap` | `--json` | Installs and starts the service when `autoLaunch` is on. The app runs it at startup. |
+| `vapor service bootstrap` | `--json` | Installs and starts the service when `autoLaunch` is on and a profile exists; with no profile it answers `not-set-up` and installs nothing. The app runs it at startup. |
 | `vapor service check` | `--loop`, `--interval <seconds>`, `--json` | Restarts the daemon if it exited unexpectedly, within the crash-loop limits. The supervisor runs it for you. |
 | `vapor service acknowledge` | `--json` | Clears a crash-loop pause so the daemon may start again. |
 | `vapor timeline` | `--files`, `--events`, `--json` | Shows recent activity, with a line for each file that synced. `--files` shows only those lines, `--events` only the others. |

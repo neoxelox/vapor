@@ -100,12 +100,10 @@ func theNextStartOfTheAppOpensOnTheProfileThatTheUserSelectedLast() async throws
   let fixture = try await app([home, work])
   // The daemon makes the directory.
   try VaporPaths.prepareRuntimeDirectories(vaporDirectoryURL: fixture.rootURL)
-  let memoryURL = VaporPaths.appMemoryFileURL(vaporDirectoryURL: fixture.rootURL)
+  let memory = AppMemoryStore(vaporDirectoryURL: fixture.rootURL)
 
   fixture.viewModel.openMainWindow(onProfile: "work")
-  #expect(
-    !FileManager.default.fileExists(atPath: memoryURL.path),
-    "only a selection of the user is remembered")
+  #expect(memory.load().selectedProfile == nil, "only a selection of the user is remembered")
   fixture.viewModel.selectProfile("work")
 
   func nextStart() async -> AppShellViewModel {

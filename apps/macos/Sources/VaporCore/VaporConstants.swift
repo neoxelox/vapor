@@ -37,6 +37,9 @@ public enum VaporConstants {
     public static let localRoot = "~/Vapor"
     public static let cloudRoot = "/Vapor"
     public static let filesystemCloudRoot = "~/cloud/Vapor"
+    /// The id of the first profile, which `vapor init` writes. Mirrors
+    /// `constants.rs::profile::DEFAULT_PROFILE_ID`.
+    public static let profileId = "default"
     public static let postIgnoreRules: [String] = []
     public static let language = VaporConstants.Localization.defaultLanguageCode
     public static let timelineLimit = 1000
@@ -344,6 +347,10 @@ public enum VaporConstants {
     public static let refusalVersionsChanged = "versions-changed"
     /// The question is not open any more.
     public static let refusalQuestionClosed = "question-closed"
+    /// The confirmation of a one-way mode, which holds its profile, and
+    /// its one answer.
+    public static let oneWayMode = "one-way-mode"
+    public static let enable = "enable"
 
     /// How long the app waits for `vapor decisions resolve`. The answer
     /// to a conflict moves files to the trash, and on a volume that
@@ -470,6 +477,53 @@ public enum VaporConstants {
     public static let crashLoopPaused = "crash-loop-paused"
     public static let relaunchDeferred = "relaunch-deferred"
     public static let acknowledged = "acknowledged"
+    /// `bootstrap` on an install with no profile: nothing is registered.
+    public static let notSetUp = "not-set-up"
+  }
+
+  /// The steps of `vapor init --json` and their states. Mirrors
+  /// `core/shared/src/constants.rs::init::*`.
+  public enum Init {
+    public static let stepProfile = "profile"
+    public static let stepSignIn = "sign-in"
+    public static let stepService = "service"
+    public static let stateDone = "done"
+    public static let stateWaits = "waits"
+    public static let stateFailed = "failed"
+    public static let stateOff = "off"
+    /// `vapor profiles add --json` gives it as `oneWay` when the daemon
+    /// holds a one-way profile behind its question. Mirrors
+    /// `core/cli/src/commands/profiles.rs::AddOutcome`.
+    public static let oneWayAsks = "asks"
+  }
+
+  /// The refusals of `vapor auth login` that the app has words of its
+  /// own for. Mirrors `core/shared/src/constants.rs::auth::REFUSAL_*`.
+  public enum SignInRefusal {
+    public static let denied = "sign-in-denied"
+    public static let timedOut = "sign-in-timed-out"
+  }
+
+  /// A look into a cloud: the folders of a level, a folder of a profile,
+  /// the account of a sign-in. Mirrors
+  /// `core/shared/src/constants.rs::folders::LOOK_TIMEOUT_SECONDS`.
+  public enum CloudLook {
+    public static let timeoutSeconds = 60
+    /// The refusals that say nothing about the folder: the cloud gave no
+    /// answer now, or it does not take the sign-in. Mirrors
+    /// `constants.rs::folders::REFUSAL_*`.
+    public static let unreachable = "unreachable"
+    public static let noAnswer = "no-answer"
+    public static let rateLimited = "rate-limited"
+    public static let signInRequired = "sign-in-required"
+  }
+
+  /// The problems of `vapor profiles check` that the app reads. Mirrors
+  /// `constants.rs::folders::REFUSAL_REFUSED`.
+  public enum FolderProblems {
+    /// macOS keeps Vapor out of the folder. The state of the folder says
+    /// it too.
+    public static let refused = "folder-refused"
   }
 
   public enum ServiceHealth {

@@ -78,7 +78,10 @@ setting changed in one place survives a save in another.
 ### `autoLaunch`
 
 Starts Vapor at login and keeps the daemon running in the background.
-Default `true`.
+Default `true`. Nothing writes the default: a missing key is on, and
+the key is in the file only after an answer of the user (the
+onboarding, `vapor init --auto-launch`, the switch of the app, `vapor
+service install` or `uninstall`, `vapor config set`).
 
 The key and the service agree. `vapor config set autoLaunch false`
 removes the daemon job and the supervisor job and stops the daemon, as

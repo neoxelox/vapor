@@ -13,7 +13,8 @@ public struct ProfileSelection: Equatable, Sendable {
   /// two starts. It stays when its profile goes: one that comes back is
   /// selected again.
   public private(set) var lastChosenID: SyncProfile.ID?
-  /// The profile that the window was asked for before the first list.
+  /// The profile that the window was asked for before the list had it:
+  /// before the first list, or right after the setup wrote it.
   private var awaitedID: SyncProfile.ID?
   /// The window opened by the rule, and the daemon has not said yet
   /// which profiles need the user.
@@ -41,7 +42,7 @@ public struct ProfileSelection: Equatable, Sendable {
   /// The window opens: on `id` when something names the profile to look
   /// at, or else by the rule. `states` are those that the app shows.
   public mutating func open(on id: SyncProfile.ID? = nil, states: [ProfileState]) {
-    awaitedID = profiles == nil ? id : nil
+    awaitedID = id.flatMap { has($0) ? nil : $0 }
     if let id, has(id) {
       selectedID = id
       isOpening = false

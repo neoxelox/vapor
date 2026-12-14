@@ -16,9 +16,10 @@
 //                         [--until <selector>] [--limit <ms>]
 //                         [--stop-at <text> <file>]
 //   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
-//   vapor-vm-driver key escape|return
+//   vapor-vm-driver key  <escape|return|a|g> [--command] [--shift]
 //   vapor-vm-driver scroll <app> <selector> [--within <selector>] --lines <n> [--edge]
 //   vapor-vm-driver type <text>
+//   vapor-vm-driver write <text>
 //   vapor-vm-driver move  <app> <window selector> <x> <y>
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
@@ -736,19 +737,66 @@ case "type":
 
 case "key":
   // Goes where `type` goes: Return in an alert goes to its default
-  // button. Escape and Return have the same code on every keyboard.
-  let keys: [String: CGKeyCode] = ["escape": 53, "return": 36]
+  // button. The codes are the ones of a US keyboard, which is the one of
+  // a guest. A letter is for a shortcut: ⌘A selects the text of a field,
+  // and ⇧⌘G asks an open panel for a path.
+  let keys: [String: CGKeyCode] = ["escape": 53, "return": 36, "a": 0, "g": 5]
   guard let name = rest.first, let code = keys[name] else {
     fail(.usage, "key expects one of: \(keys.keys.sorted().joined(separator: ", "))")
   }
-  for down in [true, false] {
+  // A modifier goes down before the key and up after it, as on a
+  // keyboard. A flag on the key's own events only would leave the
+  // modifier held for every event that comes after.
+  let modifiers: [(code: CGKeyCode, flag: CGEventFlags)] =
+    (rest.contains("--command") ? [(55, .maskCommand)] : [])
+    + (rest.contains("--shift") ? [(56, .maskShift)] : [])
+  func post(_ code: CGKeyCode, down: Bool, flags: CGEventFlags, modifier: Bool) {
     guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
       fail(.actionFailed, "could not make the key events")
     }
+    if modifier {
+      event.type = .flagsChanged
+    }
+    event.flags = flags
     event.post(tap: .cghidEventTap)
     usleep(20_000)
   }
+  var flags: CGEventFlags = []
+  for modifier in modifiers {
+    flags.insert(modifier.flag)
+    post(modifier.code, down: true, flags: flags, modifier: true)
+  }
+  for down in [true, false] {
+    post(code, down: down, flags: flags, modifier: false)
+  }
+  for modifier in modifiers.reversed() {
+    flags.remove(modifier.flag)
+    post(modifier.code, down: false, flags: flags, modifier: true)
+  }
   printJSON(["key": name])
+
+case "write":
+  // Any text, such as a path, into the control that has the focus. Each
+  // character goes as the text of one key event, so the keyboard of the
+  // guest does not matter, and the field hears it as a user's typing.
+  // A secure field of macOS takes no such event; `type` is for that.
+  guard let written = rest.first, !written.isEmpty else {
+    fail(.usage, "write expects a text")
+  }
+  for character in written {
+    let units = Array(String(character).utf16)
+    for down in [true, false] {
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else {
+        fail(.actionFailed, "could not make the key events")
+      }
+      event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+      // A text, never a shortcut.
+      event.flags = []
+      event.post(tap: .cghidEventTap)
+      usleep(20_000)
+    }
+  }
+  printJSON(["written": written.count])
 
 case "notifications":
   printJSON(

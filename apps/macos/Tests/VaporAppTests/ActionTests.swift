@@ -104,6 +104,8 @@ func theDaemonIsReadAfterEveryAction() async throws {
 @Test
 func theBackgroundServiceOffAndOnShowsEachStateAtOnce() async throws {
   let app = try AppFixture()
+  // With no profile, there is nothing to stop.
+  app.controller.profileList = [SyncProfile(id: "home", name: "Home", providerKind: "gdrive")]
 
   app.controller.healths = [.notInstalled]
   app.viewModel.toggleAutoLaunch()
@@ -295,7 +297,7 @@ func aPauseOfOneProfileIsNoneOfTheOthers() async throws {
   #expect(allSettled(reading(profiles("running", "running")), 0))
 
   app.controller.failures["resume(work)"] = VaporCLIServiceError.refused(
-    arguments: [], reason: "no daemon runs")
+    arguments: [], code: nil, reason: "no daemon runs")
   app.viewModel.resumeSync(profile: "work")
   await app.settle()
   #expect(

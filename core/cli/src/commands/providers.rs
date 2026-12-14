@@ -2,6 +2,7 @@
 //! step of an onboarding needs to know about each.
 
 use serde::Serialize;
+use vapor_providers::ProviderCapabilities;
 use vapor_providers::gdrive::oauth;
 use vapor_shared::constants::{filtering, provider as kinds};
 
@@ -20,6 +21,9 @@ pub struct ProviderRow {
     pub reason: Option<String>,
     /// The cloud folder that an onboarding offers.
     pub cloud_root: &'static str,
+    /// The cloud folder is a folder of this device, which the folder
+    /// panel of the system can choose.
+    pub cloud_on_device: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -63,6 +67,8 @@ fn report(google_client: bool) -> ProvidersReport {
                     available: reason.is_none(),
                     reason,
                     cloud_root: filtering::default_cloud_root(id),
+                    cloud_on_device: ProviderCapabilities::of_kind(id)
+                        .is_some_and(|capabilities| capabilities.cloud_on_device),
                 }
             })
             .collect(),
@@ -86,9 +92,9 @@ mod tests {
             concat!(
                 r#"{"providers":["#,
                 r#"{"id":"filesystem","name":"Filesystem","signIn":false,"available":true,"#,
-                r#""cloudRoot":"~/cloud/Vapor"},"#,
+                r#""cloudRoot":"~/cloud/Vapor","cloudOnDevice":true},"#,
                 r#"{"id":"gdrive","name":"Google Drive","signIn":true,"available":true,"#,
-                r#""cloudRoot":"/Vapor"}],"#,
+                r#""cloudRoot":"/Vapor","cloudOnDevice":false}],"#,
                 r#""default":"filesystem"}"#
             )
         );

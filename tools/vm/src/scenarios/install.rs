@@ -44,7 +44,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V02",
             name: "first-start",
-            proves: "the first start of the app registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window",
+            proves: "the first start of the app on an install with a profile from a terminal registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window",
             guest: GuestKind::Fresh,
             run: first_start,
         },
@@ -86,7 +86,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V45",
             name: "first-start-writes-no-default",
-            proves: "after the first start vapor.json holds the start-at-login choice and the identity of the device and no other setting, the runtime directory is private to the user, and a setting changed in Settings adds its own key only",
+            proves: "after the first start with a profile from a terminal vapor.json holds that profile and the identity of the device and no default, the runtime directory is private to the user, and a setting changed in Settings adds its own key only",
             guest: GuestKind::Fresh,
             run: first_start_writes_no_default,
         },
@@ -227,6 +227,7 @@ fn ensure_notices(ctx: &Ctx) -> Result<(), Failure> {
 
 fn first_start(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
+    ctx.set_profile()?;
     ctx.launch_app()?;
     ctx.wait_service_running()?;
 
@@ -286,6 +287,7 @@ fn written_keys(ctx: &Ctx) -> Result<Vec<String>, Failure> {
 /// writes down keeps a device on it when a later build has a better one.
 fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
+    ctx.set_profile()?;
     ctx.launch_app()?;
     ctx.wait_service_running()?;
     wait_until(
@@ -293,9 +295,10 @@ fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
         "the daemon to answer `vapor status`",
         || ctx.status().is_some(),
     )?;
-    // The choice that the registration of the jobs records, and the name
-    // that tells this device from the others of the account.
-    let first = ["autoLaunch", "deviceId"];
+    // The profile of the terminal, and the name that tells this device
+    // from the others of the account. Start at login has no key until
+    // the user changes it.
+    let first = ["cloudRoot", "deviceId", "localRoot"];
     wait_until(
         PROCESS_TIMEOUT,
         "the daemon to write the identity of the device",
@@ -311,8 +314,7 @@ fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
         "after the first start vapor.json holds the keys {keys:?}, expected {first:?}"
     );
     ctx.note(format!("after the first start: {}", keys.join(", ")));
-    // The app is the first thing that runs on a new install, and its log
-    // is what makes the runtime directory.
+    // The runtime directory is private, whichever program made it.
     let modes = ctx
         .guest
         .sh_ok("cd ~/.vapor && stat -f '%Lp %N' . logs logs/vapor.log")?;
@@ -331,7 +333,7 @@ fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     let keys = written_keys(ctx)?;
     ensure!(
-        keys == ["autoLaunch", "deviceId", "useGitignore"],
+        keys == ["cloudRoot", "deviceId", "localRoot", "useGitignore"],
         "after one changed setting vapor.json holds the keys {keys:?}"
     );
     let value = ctx.vapor_ok("config get useGitignore")?;
@@ -347,6 +349,7 @@ fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn start_at_login(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
+    ctx.set_profile()?;
     ctx.launch_app()?;
     ctx.wait_service_running()?;
     // The app registers its login item after the service is up, and
@@ -566,6 +569,7 @@ fn switch_shows(ctx: &Ctx, on: bool) -> Result<Node, Failure> {
 
 fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
+    ctx.set_profile()?;
     ctx.launch_app()?;
     ctx.wait_service_running()?;
     wait_until(

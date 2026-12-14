@@ -396,6 +396,7 @@ fn first_profile(
     let config = vapor_shared::config::load_from(config_path).config;
     let mut profile = CheckRequest {
         id: Some(id.to_string()),
+        name: None,
         provider: Some(account.provider.clone()),
         local: request.local.clone(),
         cloud: request.cloud.clone(),

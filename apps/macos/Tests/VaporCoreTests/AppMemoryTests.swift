@@ -50,13 +50,21 @@ func aDamagedFileIsAnAppThatRemembersNothing() throws {
 }
 
 @Test
-func theAppMakesNoDirectoryForItsMemory() throws {
+func theAppMakesItsStateDirectoryButNoRuntimeDirectory() throws {
   let fixture = try MemoryFixture(withStateDirectory: false)
 
   fixture.store.save(AppMemory(selectedProfile: "work"))
-
   #expect(!FileManager.default.fileExists(atPath: fixture.directoryURL.path))
   #expect(fixture.store.load() == AppMemory())
+
+  // The first start: the log of the app made the runtime directory,
+  // and nothing else did.
+  try FileManager.default.createDirectory(
+    at: fixture.directoryURL, withIntermediateDirectories: false)
+  fixture.store.save(AppMemory(setupOffered: true))
+  #expect(fixture.store.load() == AppMemory(setupOffered: true))
+  let attributes = try FileManager.default.attributesOfItem(atPath: fixture.stateURL.path)
+  #expect(attributes[.posixPermissions] as? Int == 0o700)
 }
 
 @Test

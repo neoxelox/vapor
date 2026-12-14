@@ -35,7 +35,9 @@ call go into one write. The ranges are in
 `providers --json` is what an onboarding needs before anything is set
 up. Each row of `providers` has `id`, `name`, `signIn` (the provider
 has an account, so `auth login` comes first), `available`, a `reason`
-when this build cannot sync with it, and the `cloudRoot` to suggest.
+when this build cannot sync with it, the `cloudRoot` to suggest, and
+`cloudOnDevice` (the cloud folder is a folder of this device, so the
+folder panel of the system can choose it).
 `default` is the `id` to select at the start.
 `auth login --provider <provider> --json` signs in before any profile
 exists. The sign-in is stored under the id that the first profile gets
@@ -85,7 +87,9 @@ of the look) and `sharedWith` (the profiles that sync the same local
 folder). `state` is `exists`, `new`, `not-a-folder`, `refused`, or
 `unchecked`. `problems` has a row for each reason that would stop the
 profile: `code`, `folder` (`local` or `cloud`), and `message`. The
-exit code is 0 also with a problem.
+exit code is 0 also with a problem. With `--name` and no `--id`, the
+profile is a new one, and `id` gives the id that it gets: the name in
+the letters of an id, or `profile-<n>` when a profile has that id.
 `auth account --json` gives `profileId`, `provider`, and `email`: the
 account of the sign-in, as the cloud says it. `email` is `null` for a
 provider with no account. No file and no log keeps it. With no

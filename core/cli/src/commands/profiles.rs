@@ -523,10 +523,19 @@ impl Prompter for TerminalPrompter {
 /// An id to offer for a profile of the folder `local`: the folder's
 /// name when it can be an id, a numbered one otherwise.
 fn suggested_id(local: &str, taken: &[String]) -> String {
-    let from_folder: String = Path::new(local.trim())
+    let folder = Path::new(local.trim())
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    id_for_name(folder, taken)
+}
+
+/// An id for a new profile with the name `name`: the name in the
+/// letters of an id when it can be one and no profile has it, a
+/// numbered one otherwise.
+pub fn id_for_name(name: &str, taken: &[String]) -> String {
+    let from_name: String = name
+        .trim()
         .to_lowercase()
         .chars()
         .map(|c| {
@@ -537,9 +546,9 @@ fn suggested_id(local: &str, taken: &[String]) -> String {
             }
         })
         .collect();
-    let from_folder = from_folder.trim_matches('-').to_string();
-    if profile_id_problem(&from_folder).is_none() && !taken.contains(&from_folder) {
-        return from_folder;
+    let from_name = from_name.trim_matches('-').to_string();
+    if profile_id_problem(&from_name).is_none() && !taken.contains(&from_name) {
+        return from_name;
     }
     (taken.len() + 1..)
         .map(|number| format!("profile-{number}"))
@@ -598,6 +607,7 @@ pub fn ask_for_missing(
     let provider = known_provider(&provider)?;
     let mut profile = CheckRequest {
         id: request.id,
+        name: None,
         provider: Some(provider.clone()),
         local: request.local,
         // A local folder is chosen next to the cloud folder that was
@@ -687,6 +697,7 @@ pub fn check_add(
         &config,
         &CheckRequest {
             id: request.id.clone(),
+            name: None,
             provider: request.provider.clone(),
             local: request.local.clone(),
             cloud: request.cloud.clone().filter(|_| !browsed),

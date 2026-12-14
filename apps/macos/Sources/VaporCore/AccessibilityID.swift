@@ -9,6 +9,8 @@ public enum AccessibilityID {
   /// The scene identifier of the main window. macOS reports it as the
   /// window's accessibility identifier.
   public static let mainWindow = "main-window"
+  /// The same for the setup window.
+  public static let setupWindow = "setup-window"
 
   /// The items of the menu of the menu bar item.
   public enum MenuItem: String, CaseIterable, Sendable {
@@ -33,6 +35,8 @@ public enum AccessibilityID {
     public static let trash = "sidebar.trash"
     public static let diagnostics = "sidebar.diagnostics"
     public static let profileSwitcher = "sidebar.profile-switcher"
+    /// The last item of the menu of the switcher.
+    public static let addProfile = "sidebar.add-profile"
 
     /// The item of one profile in the menu of the switcher.
     public static func profile(_ id: String) -> String { "sidebar.profile.\(id)" }
@@ -50,6 +54,7 @@ public enum AccessibilityID {
     public static let runtimeDirectory = "overview.runtime-directory"
     public static let configurationIssue = "overview.configuration-issue"
     public static let noProfile = "overview.no-profile"
+    public static let setUp = "overview.set-up"
 
     // Each part of the row of a profile carries the id of its profile.
     public static func profile(_ id: String) -> String { "overview.profile.\(id)" }
@@ -133,6 +138,66 @@ public enum AccessibilityID {
     public static func path(_ entry: String) -> String { "trash.path.\(entry)" }
     public static func facts(_ entry: String) -> String { "trash.facts.\(entry)" }
     public static func restore(_ entry: String) -> String { "trash.restore.\(entry)" }
+  }
+
+  /// The setup window. Each screen has one decision.
+  public enum Setup {
+    /// The heading and the sentence of the screen.
+    public static let title = "setup.title"
+    public static let message = "setup.message"
+    public static let cancel = "setup.cancel"
+    public static let back = "setup.back"
+    /// Continue, and on the last screen Start or Add profile.
+    public static let goOn = "setup.continue"
+    /// Why the last command of the screen did not work.
+    public static let failure = "setup.failure"
+    public static let name = "setup.name"
+    public static func provider(_ id: String) -> String { "setup.provider.\(id)" }
+    public static let signIn = "setup.sign-in"
+    /// What the sign-in is: waits, signed in as, refused.
+    public static let signInState = "setup.sign-in-state"
+    public static let localPath = "setup.local-path"
+    public static let chooseLocal = "setup.choose-local"
+    public static let localResult = "setup.local-result"
+    public static let cloudPath = "setup.cloud-path"
+    /// The folder panel, for a cloud folder on this Mac.
+    public static let chooseCloud = "setup.choose-cloud"
+    public static let cloudResult = "setup.cloud-result"
+    public static let advanced = "setup.advanced"
+    public static let mode = "setup.mode"
+    public static func mode(_ mode: String) -> String { "setup.mode.\(mode)" }
+    public static let summaryLocal = "setup.summary-local"
+    public static let summaryCloud = "setup.summary-cloud"
+    public static let summaryAccount = "setup.summary-account"
+    public static let summaryMode = "setup.summary-mode"
+    public static let startAtLogin = "setup.start-at-login"
+    public static let notifications = "setup.notifications"
+    /// The alert of a one-way mode after Start, and what the screen
+    /// offers after its Cancel.
+    public static let oneWayEnable = "setup.one-way-enable"
+    public static let oneWayCancel = "setup.one-way-cancel"
+    public static let useTwoWay = "setup.use-two-way"
+    public static let done = "setup.done"
+  }
+
+  /// The folder browser of a cloud, in the setup and in Settings.
+  public enum CloudFolders {
+    public static let path = "folders.path"
+    public static let up = "folders.up"
+    public static let useThisFolder = "folders.use-this-folder"
+    public static let newFolder = "folders.new-folder"
+    public static let newFolderName = "folders.new-folder-name"
+    public static let newFolderAdd = "folders.new-folder-add"
+    public static let newFolderCancel = "folders.new-folder-cancel"
+    /// What shows in place of the list: it is read, no route, gone.
+    public static let message = "folders.message"
+    public static let tryAgain = "folders.try-again"
+    public static let signInAgain = "folders.sign-in-again"
+    public static let truncated = "folders.truncated"
+    /// A row carries the name of its folder, which is unique in a level
+    /// but for the folders that share it.
+    public static func folder(_ name: String) -> String { "folders.folder.\(name)" }
+    public static func folderNote(_ name: String) -> String { "folders.folder-note.\(name)" }
   }
 
   public enum Diagnostics {

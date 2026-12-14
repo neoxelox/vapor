@@ -11,6 +11,9 @@ public enum DaemonLifecycleActionResult: Equatable, Sendable {
   /// No service definition is registered, so there was nothing to
   /// start or restart; turning auto-launch on is what registers one.
   case notInstalled
+  /// `bootstrap` on an install with no profile: nothing was registered,
+  /// and nothing starts before the setup's Start.
+  case notSetUp
 }
 
 /// Why a command that worked started no daemon: the pause after repeated
@@ -340,6 +343,41 @@ public protocol LaunchAgentControlling {
   /// trash of this device when `emptyTrash`. macOS asks for the password
   /// in a dialog. A refusal and a failed step return their report too.
   func uninstall(emptyTrash: Bool) throws -> UninstallReport
+
+  // The setup of a profile. Each one changes nothing but the four that
+  // say what they write.
+
+  /// The providers a new profile can sync with (`vapor providers
+  /// --json`).
+  func providers() throws -> [ProviderChoice]
+  /// The sign-ins that no profile uses yet (`vapor auth status --json`).
+  func pendingSignIns() throws -> [PendingSignIn]
+  /// The browser sign-in of a profile that does not exist yet (`vapor
+  /// auth login --provider <provider> [--profile <profile>] --browser`):
+  /// the first profile when `profile` is `nil`. It stores the sign-in
+  /// and blocks as `signIn(profile:cancellation:)` does.
+  func signIn(provider: String, profile: String?, cancellation: VaporCLICancellation) throws
+  /// The address of the account of a sign-in, as the cloud says it
+  /// (`vapor auth account --json`); `nil` for a provider with no
+  /// account.
+  func account(profile: String?) throws -> String?
+  /// Removes the sign-in of a profile, also one that waits for its
+  /// profile (`vapor auth logout --profile <profile>`).
+  func signOut(profile: String) throws
+  /// What is at the folders of a profile, and what keeps them from
+  /// syncing (`vapor profiles check --stdin --json`).
+  func check(_ request: ProfileCheckRequest) throws -> ProfileCheck
+  /// One level of the folders of a cloud (`vapor folders list --stdin
+  /// --json`).
+  func folders(provider: String, profile: String?, path: String?) throws -> CloudFolderListing
+  /// Start of a first run (`vapor init --stdin --json`): writes the
+  /// profile, registers the jobs when `startAtLogin`, and starts the
+  /// daemon. A step that waits or failed is in the report, not thrown.
+  func initialize(_ profile: NewProfile, startAtLogin: Bool) throws -> InitReport
+  /// Start of "Add profile" (`vapor profiles add --stdin --json`).
+  func add(_ profile: NewProfile) throws -> AddedProfile
+  /// Gives a profile another sync mode (`vapor profiles set --mode`).
+  func setMode(profile: String, mode: String) throws
 }
 
 /// Outcome of a login-item registration attempt, surfaced so the UI
@@ -450,6 +488,36 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   public func uninstall(emptyTrash _: Bool) throws -> UninstallReport {
     UninstallReport(uninstalled: true, directory: "")
   }
+
+  public func providers() throws -> [ProviderChoice] { [] }
+
+  public func pendingSignIns() throws -> [PendingSignIn] { [] }
+
+  public func signIn(
+    provider _: String, profile _: String?, cancellation _: VaporCLICancellation
+  ) throws {}
+
+  public func account(profile _: String?) throws -> String? { nil }
+
+  public func signOut(profile _: String) throws {}
+
+  public func check(_: ProfileCheckRequest) throws -> ProfileCheck { ProfileCheck() }
+
+  public func folders(provider _: String, profile _: String?, path: String?) throws
+    -> CloudFolderListing
+  {
+    CloudFolderListing(path: path ?? "/", parent: nil, folders: [])
+  }
+
+  public func initialize(_: NewProfile, startAtLogin _: Bool) throws -> InitReport {
+    InitReport(initialized: true, steps: [])
+  }
+
+  public func add(_ profile: NewProfile) throws -> AddedProfile {
+    AddedProfile(id: profile.id ?? "")
+  }
+
+  public func setMode(profile _: String, mode _: String) throws {}
 }
 
 /// Thin coordinator over the `LaunchAgentControlling` seam. Owns
@@ -491,6 +559,12 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   public func bootstrapIfNeeded() throws -> DaemonLifecycleActionResult {
     try stateQueue.sync {
       let result = try launchAgentController.bootstrap()
+      if result == .notSetUp {
+        // The setup's Start registers the jobs, and the login item
+        // with them.
+        logger.info("Lifecycle bootstrap registered nothing: no profile yet")
+        return result
+      }
       if result == .unchanged {
         // The key is off. A terminal can turn it off with the app
         // closed, and only the app can remove its own login item.
@@ -701,6 +775,82 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// would make the runtime directory again.
   public func uninstall(emptyTrash: Bool) throws -> UninstallReport {
     try launchAgentController.uninstall(emptyTrash: emptyTrash)
+  }
+
+  // The setup of a profile. The reads and the sign-in stay off the
+  // lifecycle queue, as `signIn(profile:cancellation:)`: a look into a
+  // cloud can take a minute.
+
+  public func providers() throws -> [ProviderChoice] {
+    try launchAgentController.providers()
+  }
+
+  public func pendingSignIns() throws -> [PendingSignIn] {
+    try launchAgentController.pendingSignIns()
+  }
+
+  public func signIn(
+    provider: String, profile: String?, cancellation: VaporCLICancellation
+  ) throws {
+    let metadata = ["provider": provider, "profile": profile ?? "first"]
+    logger.info("Starting the browser sign-in of a new profile", metadata: metadata)
+    try launchAgentController.signIn(
+      provider: provider, profile: profile, cancellation: cancellation)
+    logger.info("Sign-in stored", metadata: metadata)
+  }
+
+  public func account(profile: String?) throws -> String? {
+    try launchAgentController.account(profile: profile)
+  }
+
+  public func signOut(profile: String) throws {
+    try launchAgentController.signOut(profile: profile)
+    logger.info(
+      "Removed the sign-in of a profile that was not added", metadata: ["profile": profile])
+  }
+
+  public func check(_ request: ProfileCheckRequest) throws -> ProfileCheck {
+    try launchAgentController.check(request)
+  }
+
+  public func folders(
+    provider: String, profile: String?, path: String?
+  ) throws -> CloudFolderListing {
+    try launchAgentController.folders(provider: provider, profile: profile, path: path)
+  }
+
+  /// Start of a first run. It registers the jobs, so it is a lifecycle
+  /// operation, and the login item follows the service step as it
+  /// follows `bootstrap`.
+  public func initialize(_ profile: NewProfile, startAtLogin: Bool) throws -> InitReport {
+    try stateQueue.sync {
+      let report = try launchAgentController.initialize(profile, startAtLogin: startAtLogin)
+      if report.step(VaporConstants.Init.stepService)?.state == VaporConstants.Init.stateDone {
+        registerLoginItemIfAvailable()
+      }
+      logger.info(
+        "Setup started the first profile",
+        metadata: [
+          "initialized": String(report.initialized),
+          "steps": report.steps.map { "\($0.name)=\($0.state)" }.joined(separator: " "),
+        ])
+      return report
+    }
+  }
+
+  /// Start of "Add profile". The running daemon takes the profile from
+  /// `vapor.json`, so nothing of the lifecycle changes.
+  public func add(_ profile: NewProfile) throws -> AddedProfile {
+    let added = try launchAgentController.add(profile)
+    logger.info(
+      "Setup added a profile",
+      metadata: ["profile": added.id, "oneWayAsks": String(added.oneWayAsks)])
+    return added
+  }
+
+  public func setMode(profile: String, mode: String) throws {
+    try launchAgentController.setMode(profile: profile, mode: mode)
+    logger.info("Changed the sync mode", metadata: ["profile": profile, "mode": mode])
   }
 
   /// Whether macOS keeps the app from starting at login although the

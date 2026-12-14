@@ -907,6 +907,16 @@ is not counted as open work (`README.md`).
       Mac app logs a WARNING when the daemon stops during a read of the
       Diagnostics pane. Found by the review of the pull request that
       builds the Diagnostics pane, 2026-12-14.
+- [ ] P-88 The CLI and the daemon ask the capability of a provider,
+      and not its kind, whether the cloud folder is on this device.
+      Today seven places compare the provider with `filesystem`: the
+      checks of the two folders in `core/cli` (`profiles.rs`,
+      `browse.rs`, `folders.rs`), and the guard against an overlap of
+      the two roots in the daemon (`core/daemon/src/profiles.rs`,
+      `multi_runtime.rs`). `ProviderCapabilities::cloud_on_device`
+      gives the answer. The next provider with a cloud folder on the
+      device takes it. Found while the setup of the Mac app was built,
+      2026-12-14.
 - [ ] P-89 In `pull-only`, compare a file larger than one hash step
       (8 MiB) before the download that a local event asks for, when the
       file has the size of its index row and a new time. Today a worker

@@ -6,6 +6,7 @@ sign-in for the code. Every value is fake.
   google.py start    this Mac takes 127.0.0.1 for the two hosts, and
                      trusts an authority made here
   google.py accept   the page of the sign-in that waits accepts
+  google.py deny     the page of the sign-in that waits refuses access
   google.py stop     everything as it was
 
 It changes the hosts file and the trust of the system, so it runs in a
@@ -29,10 +30,11 @@ KEYCHAIN = "/Library/Keychains/System.keychain"
 RESULTS = "/Volumes/My Shared Files/results"
 FOLDER = pathlib.Path.home() / ".vapor-vm-google"
 ACCEPTED = FOLDER / "accepted"
+DENIED = FOLDER / "denied"
 MARK = "# vapor-vm-google"
 
-# The page asks again on its own address until `accept`, which takes
-# the place of the person who accepts.
+# The page asks again on its own address until `accept` or `deny`,
+# which take the place of the person who answers.
 PAGE = b"""<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="1">
 <title>Stand-in for Google</title>
 <body style="font: 24px -apple-system; margin: 4em">
@@ -69,14 +71,19 @@ class Google(http.server.BaseHTTPRequestHandler):
         query = dict(urllib.parse.parse_qsl(address.query))
         if address.path != "/o/oauth2/v2/auth":
             self.send_error(404)
-        elif ACCEPTED.exists() and ACCEPTED.read_text() == query.get("redirect_uri"):
-            ACCEPTED.unlink()
-            answer = urllib.parse.urlencode({"state": query["state"], "code": "4/vapor-vm-test"})
-            self.send_response(302)
-            self.send_header("Location", f"{query['redirect_uri']}/?{answer}")
-            self.end_headers()
+        elif answered(ACCEPTED, query):
+            self.back(query, code="4/vapor-vm-test")
+        elif answered(DENIED, query):
+            self.back(query, error="access_denied")
         else:
             self.answer("text/html", PAGE)
+
+    def back(self, query, **answer):
+        """Sends the browser back to the sign-in, as Google does."""
+        answer = urllib.parse.urlencode({"state": query["state"], **answer})
+        self.send_response(302)
+        self.send_header("Location", f"{query['redirect_uri']}/?{answer}")
+        self.end_headers()
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -93,6 +100,15 @@ class Google(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def answered(marker, query):
+    """Whether the person answered the page of this sign-in; the answer
+    is used once."""
+    if marker.exists() and marker.read_text() == query.get("redirect_uri"):
+        marker.unlink()
+        return True
+    return False
 
 
 def serve():
@@ -141,14 +157,22 @@ def start():
 
 
 def accept():
+    answer(ACCEPTED)
+
+
+def deny():
+    answer(DENIED)
+
+
+def answer(marker):
     # Safari opens the pages of its last session again, and their
-    # sign-ins are over. A person accepts the page of the one that waits.
+    # sign-ins are over. A person answers the page of the one that waits.
     waiting = run("pgrep", "-f", "[v]apor auth login").stdout.split()
     listens = run("lsof", "-nP", "-a", "-p", ",".join(waiting), "-iTCP", "-sTCP:LISTEN", "-Fn")
     address = next(line[1:] for line in listens.stdout.splitlines() if line.startswith("n"))
-    ACCEPTED.write_text(f"http://{address}")
+    marker.write_text(f"http://{address}")
     for _ in range(60):
-        if not ACCEPTED.exists():
+        if not marker.exists():
             return
         time.sleep(0.5)
     log = (FOLDER / "server.log").read_text()[-1000:]
@@ -182,7 +206,7 @@ def main():
         ["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"], capture_output=True, text=True)
     if guest.stdout.strip() != "1" or not os.path.isdir(RESULTS):
         sys.exit("google.py: not a Tier VM guest; stop")
-    steps = {"start": start, "accept": accept, "stop": stop, "serve": serve}
+    steps = {"start": start, "accept": accept, "deny": deny, "stop": stop, "serve": serve}
     try:
         steps[sys.argv[1]]()
     except subprocess.CalledProcessError as error:

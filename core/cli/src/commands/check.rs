@@ -22,6 +22,9 @@ pub struct CheckRequest {
     /// the profile is new, and the sign-in is the one of the first
     /// profile.
     pub id: Option<String>,
+    /// The name of a new profile. With no `id`, the id comes from it,
+    /// and the report gives it.
+    pub name: Option<String>,
     pub provider: Option<String>,
     pub local: Option<String>,
     pub cloud: Option<String>,
@@ -33,6 +36,9 @@ pub struct CheckRequest {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckReport {
+    /// The id that a new profile with the `name` of the request gets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<FolderCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,9 +69,20 @@ pub fn check(
     request: &CheckRequest,
     ask: &mut Ask<'_>,
 ) -> Result<CheckReport, ProfilesError> {
+    let named = match (&request.id, &request.name) {
+        (None, Some(name)) => {
+            let taken: Vec<String> = resolve_profiles(config)
+                .into_iter()
+                .map(|profile| profile.id)
+                .collect();
+            Some(profiles::id_for_name(name, &taken))
+        }
+        _ => None,
+    };
     let id = request
         .id
         .as_deref()
+        .or(named.as_deref())
         .map_or(constants::profile::DEFAULT_PROFILE_ID, str::trim);
     if let Some(problem) = vapor_daemon::profiles::profile_id_problem(id) {
         return Err(ProfilesError::Invalid(problem));
@@ -142,6 +159,7 @@ pub fn check(
         new
     });
     Ok(CheckReport {
+        id: named,
         local,
         cloud,
         problems,
@@ -257,6 +275,9 @@ impl FolderCheck {
 impl CheckReport {
     pub fn render_text(&self) -> String {
         let mut text = String::new();
+        if let Some(id) = &self.id {
+            text.push_str(&format!("id: {id}\n"));
+        }
         for (name, folder) in [
             ("on this device", &self.local),
             ("in the cloud", &self.cloud),
@@ -501,6 +522,66 @@ mod tests {
                 .collect();
             assert_eq!(found, problems, "{path}");
         }
+    }
+
+    /// "Add profile" names the profile first, and its id comes from the
+    /// name: the sign-in and the folder list of the next steps go by it.
+    #[test]
+    fn a_name_with_no_id_gives_the_id_that_the_new_profile_gets() {
+        let config = VaporConfig {
+            profiles: vec![vapor_shared::config::ProfileConfig {
+                id: "work-files".to_string(),
+                local_root: Some("/tmp/work".to_string()),
+                cloud_root: Some("/Work".to_string()),
+                ..Default::default()
+            }],
+            ..VaporConfig::default()
+        };
+        let named = |name: &str, id: Option<&str>| {
+            let mut signed_in_as = Vec::new();
+            let request = CheckRequest {
+                id: id.map(str::to_string),
+                name: Some(name.to_string()),
+                ..request(None, Some("/Photos"))
+            };
+            let report = check(&config, &request, &mut |look: &CloudRequest| {
+                signed_in_as.push(look.profile_id.clone());
+                cloud(Ok(FolderState::New))(look)
+            })
+            .expect("a report");
+            (report.id, signed_in_as)
+        };
+        let id = |text: &str| Some(text.to_string());
+        assert_eq!(
+            named("Photos 2024", None),
+            (id("photos-2024"), vec!["photos-2024".to_string()])
+        );
+        assert_eq!(
+            named("  Work Files ", None).0,
+            id("profile-2"),
+            "the id is taken"
+        );
+        assert_eq!(named("Café", None).0, id("caf"));
+        assert_eq!(named("", None).0, id("profile-2"));
+        assert_eq!(
+            named("Photos", Some("mine")),
+            (None, vec!["mine".to_string()]),
+            "an id that the request gives stays, and the report repeats none"
+        );
+
+        let report = check(
+            &config,
+            &CheckRequest {
+                name: Some("Photos".to_string()),
+                ..CheckRequest::default()
+            },
+            &mut cloud(Ok(FolderState::New)),
+        )
+        .expect("a report");
+        assert_eq!(
+            serde_json::to_value(report).expect("json"),
+            json!({ "id": "photos", "problems": [] })
+        );
     }
 
     #[test]
