@@ -23,7 +23,7 @@ use crate::guest::{Guest, Session, guest_results, guest_stage};
 use crate::host::Load;
 use crate::places::{self, Claim, Files, Place, Places, Processes, Ps};
 use crate::scenario::{
-    APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, Scenario, Start,
+    APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, PREVIOUS_INSTALLER, Scenario, Start,
 };
 use crate::scenarios::{self, install::E2E_BINARIES};
 use crate::service_contract;
@@ -105,6 +105,23 @@ pub struct RunOptions {
     /// How long a guest waits for its place behind a guest that no
     /// run owns.
     pub wait: Duration,
+    /// The installer of an older build, for the scenarios of an update.
+    pub previous: Option<PathBuf>,
+}
+
+/// Reads the value of `--previous`: an installer file on this Mac. The
+/// harness copies it into the stage and never opens it on the host.
+pub fn previous_installer(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if !path.is_file() {
+        return Err(format!("`{value}` is not a file"));
+    }
+    if path.extension().and_then(|extension| extension.to_str()) != Some("pkg") {
+        return Err(format!(
+            "`{value}` is not an installer: its name does not end with .pkg"
+        ));
+    }
+    Ok(path)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -154,6 +171,7 @@ pub struct Report {
     pub build: String,
     pub passed: usize,
     pub failed: usize,
+    pub skipped: usize,
     pub seconds: f64,
     /// The guests that were started a second time because another
     /// program had their disk image open, each with the line of the log
@@ -241,8 +259,10 @@ fn check_image() -> Result<(), Failure> {
     Ok(())
 }
 
-/// Copies what the guests need into the stage directory.
-pub fn stage(paths: &Paths) -> Result<(), Failure> {
+/// Copies what the guests need into the stage directory: the
+/// installer of the build, the installer of an older build when the run
+/// has one, and the programs that work inside a guest.
+pub fn stage(paths: &Paths, previous: Option<&Path>) -> Result<(), Failure> {
     fs::create_dir_all(&paths.stage)?;
     let installer = paths.repo_root.join("dist").join(INSTALLER);
     ensure!(
@@ -251,6 +271,18 @@ pub fn stage(paths: &Paths) -> Result<(), Failure> {
         installer.display()
     );
     fs::copy(&installer, paths.stage.join(INSTALLER))?;
+    // The older installer of an earlier run must not stand in for one
+    // that this run did not get.
+    let staged = paths.stage.join(PREVIOUS_INSTALLER);
+    match previous {
+        Some(previous) => {
+            fs::copy(previous, &staged).map_err(|error| {
+                Failure::new(format!("cannot copy {}: {error}", previous.display()))
+            })?;
+        }
+        None if staged.exists() => fs::remove_file(&staged)?,
+        None => {}
+    }
     stage_driver(paths)?;
 
     // The e2e binaries and the contract program are staged when they
@@ -562,12 +594,36 @@ fn allow_notifications(guest: &mut Guest, copy: &Copy, build: &Build) -> Result<
 /// The failure of a scenario that did not run, with its line. The load
 /// is the one of this moment: it can be why its guest did not come up.
 fn failed(scenario: &Scenario, reason: String, results: &Path) -> ScenarioResult {
+    not_run(scenario, Verdict::Fail, reason, results)
+}
+
+/// Whether this run can give the scenario its guest. A scenario of an
+/// update needs the installer of an older build.
+fn can_run(scenario: &Scenario, previous: bool) -> bool {
+    scenario.guest != GuestKind::Update || previous
+}
+
+/// The result of a scenario that this run cannot give its guest: a skip
+/// in the whole suite, and a failure when `--only` named it, because a
+/// person asked for it.
+fn cannot_run(scenario: &Scenario, named: bool, results: &Path) -> ScenarioResult {
+    let verdict = if named { Verdict::Fail } else { Verdict::Skip };
+    let reason = "no older installer: give one with --previous <installer>".to_string();
+    not_run(scenario, verdict, reason, results)
+}
+
+fn not_run(
+    scenario: &Scenario,
+    verdict: Verdict,
+    reason: String,
+    results: &Path,
+) -> ScenarioResult {
     let load = Load::now();
     let result = ScenarioResult {
         id: scenario.id.to_string(),
         name: scenario.name.to_string(),
         proves: scenario.proves.to_string(),
-        verdict: Verdict::Fail,
+        verdict,
         reasons: vec![reason],
         seconds: 0.0,
         load_at_start: load,
@@ -616,7 +672,7 @@ fn run_scenario(
     ctx.record_video = video;
     let outcome = match scenario.guest {
         GuestKind::Shared(start) => reset(&ctx, start),
-        GuestKind::Fresh => Ok(()),
+        GuestKind::Fresh | GuestKind::Update => Ok(()),
     }
     .and_then(|()| {
         ctx.start_video();
@@ -881,7 +937,10 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let selected = select(&options.only)?;
     let copy = Copy::load(&options.repo_root)?;
     let build = Build::load(&options.repo_root)?;
-    stage(&paths)?;
+    stage(&paths, options.previous.as_deref())?;
+    let (selected, cannot): (Vec<Scenario>, Vec<Scenario>) = selected
+        .into_iter()
+        .partition(|scenario| can_run(scenario, options.previous.is_some()));
     let (shared, fresh): (Vec<Scenario>, Vec<Scenario>) = selected
         .iter()
         .partition(|scenario| matches!(scenario.guest, GuestKind::Shared(_)));
@@ -901,9 +960,14 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     fs::create_dir_all(&dir)?;
     println!(
         "[vm] run {id}: {} scenario(s), evidence in {}",
-        selected.len(),
+        selected.len() + cannot.len(),
         dir.display()
     );
+    let named = !options.only.is_empty();
+    let not_run: Vec<ScenarioResult> = cannot
+        .iter()
+        .map(|scenario| cannot_run(scenario, named, &dir))
+        .collect();
     let load_at_start = Load::now();
     if let Some(load) = load_at_start.filter(|load| load.is_high()) {
         println!(
@@ -934,6 +998,7 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         }));
         results
     });
+    results.extend(not_run);
     results.sort_by(|a, b| a.id.cmp(&b.id));
 
     // A run leaves no VM of its own, except a guest that --keep asked for.
@@ -958,6 +1023,10 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
             .iter()
             .filter(|result| result.verdict.is_red())
             .count(),
+        skipped: results
+            .iter()
+            .filter(|result| result.verdict == Verdict::Skip)
+            .count(),
         seconds: started.elapsed().as_secs_f64(),
         second_tries: places.store().second_tries(),
         load_at_start,
@@ -969,8 +1038,21 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         .clone()
         .unwrap_or_else(|| dir.join("report.json"));
     fs::write(&report_path, json)?;
+    // A skip is named in the last line, so a gate that reads only that
+    // line still sees which scenario did not run.
+    let skipped: Vec<&str> = report
+        .scenarios
+        .iter()
+        .filter(|result| result.verdict == Verdict::Skip)
+        .map(|result| result.id.as_str())
+        .collect();
+    let skipped = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!(", {} skipped ({})", skipped.len(), skipped.join(", "))
+    };
     println!(
-        "[vm] {} passed, {} failed, {} second tries to start a guest, in {:.0}s; report: {}",
+        "[vm] {} passed, {} failed{skipped}, {} second tries to start a guest, in {:.0}s; report: {}",
         report.passed,
         report.failed,
         report.second_tries.len(),
@@ -1051,7 +1133,7 @@ pub fn manual_guest(
     check_image()?;
     let copy = Copy::load(repo_root)?;
     let build = Build::load(repo_root)?;
-    stage(&paths)?;
+    stage(&paths, None)?;
     let place = if second { Place::Fresh } else { Place::Shared };
     let places = tart_places(&paths, wait)?;
     let claim = places.ask(place)?;
@@ -1142,6 +1224,32 @@ mod tests {
         let fresh = prepared_name(Place::Fresh);
         assert_ne!(shared, fresh);
         assert!(shared.starts_with(VM_PREFIX) && fresh.starts_with(VM_PREFIX));
+    }
+
+    #[test]
+    fn a_scenario_of_an_update_with_no_older_installer_is_a_skip_unless_named() {
+        let scenario = |guest| Scenario {
+            id: "V0",
+            name: "stand-in",
+            proves: "nothing",
+            guest,
+            run: |_| Ok(()),
+        };
+        let update = scenario(GuestKind::Update);
+        assert!(!can_run(&update, false));
+        assert!(can_run(&update, true));
+        assert!(can_run(&scenario(GuestKind::Fresh), false));
+
+        let in_the_suite = cannot_run(&update, false, Path::new("results"));
+        assert_eq!(in_the_suite.verdict, Verdict::Skip);
+        assert!(!in_the_suite.verdict.is_red());
+        assert_eq!(
+            in_the_suite.reasons,
+            ["no older installer: give one with --previous <installer>"]
+        );
+        let named = cannot_run(&update, true, Path::new("results"));
+        assert_eq!(named.verdict, Verdict::Fail);
+        assert_eq!(named.reasons, in_the_suite.reasons);
     }
 
     #[test]

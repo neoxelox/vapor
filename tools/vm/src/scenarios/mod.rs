@@ -19,6 +19,7 @@ pub mod sign_in;
 pub mod states;
 pub mod trash;
 pub mod uninstall;
+pub mod update;
 pub mod window;
 
 pub fn all() -> Vec<Scenario> {
@@ -39,6 +40,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(keychain::scenarios());
     list.extend(sign_in::scenarios());
     list.extend(uninstall::scenarios());
+    list.extend(update::scenarios());
     // `V101` comes after `V99`, not after `V10`.
     list.sort_by_key(|scenario| (scenario.id.len(), scenario.id));
     list

@@ -139,10 +139,11 @@ holds the app, the daemon, and the CLI, and links `vapor` onto the
 entitlement, and every release checks that the published releases
 still hold their installers.
 
-- `macos.md` M5-1 and M5-3: signed + notarized end-to-end
-  verification of the app and the installer on a clean macOS host every
-  release cycle, and LaunchAgent/login-item stability across upgrades
-  (N-1 → N).
+- `macos.md` M5-1: signed + notarized end-to-end verification of the
+  app and the installer on a clean macOS host every release cycle.
+  Tier VM `V143` checks the jobs and the login item across an update
+  and a rollback (N-1 → N → N-1).
+- `macos.md` M5-8: what an install does with the app that runs.
 
 ### Wave 11: Headless and server use
 

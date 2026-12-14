@@ -151,6 +151,7 @@ sees what changed.
 ./scripts/vm.sh --keep             # leave the guest of a failed scenario running
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
+./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
 ./scripts/vm.sh --list             # the catalog
 ./scripts/vm.sh --clean            # delete this checkout's guests, and the prepared guests
@@ -258,6 +259,13 @@ app during that start can write a WARNING line.
 - **A fresh guest** has no Vapor. A scenario that tests the install,
   the first start, or the start at login gets one, because a second
   install proves nothing about the first.
+- **An update guest** is a fresh guest whose stage also holds the
+  installer of an older build, which `--previous <installer>` gives.
+  The harness checks that the file exists and that its name ends with
+  `.pkg`, before the build, and copies it into the stage. It never
+  opens it on the host. A run without `--previous` skips the scenario
+  of an update, and its last line names the skip. With `--only` that
+  names the scenario, a run without the file fails.
 - **The shared guest** has the build installed. The scenarios that
   test the screens and the states of the installed app run in it, one
   after the other. Before each of them the harness removes what the
@@ -602,6 +610,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V110 `uninstall-in-settings` | fresh | Uninstall in the alert of Settings, with the box for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app. The synced folders stay, and after a restart nothing of Vapor runs or is registered to start. |
 | V111 `uninstall-in-settings-refused` | fresh | When `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, an alert says why, and everything stays as it was, the login item of the app too. |
 | V142 `uninstall-in-settings-partly` | fresh | When a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on Settings says that and why, also when the person closed Settings while the password dialog waited. Quit in it ends the app, and `vapor.json` and the synced folders stay. |
+| V143 `update-and-rollback` | update | An install of this build over an older one, and of the older one over this one, each leave the two jobs of Vapor from their two files and no other, running the installed build with the app still open, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing. After Quit and an open, one process of the app runs the installed build. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 | V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Overview says why under it. |
 | V45 `first-start-writes-no-default` | fresh | After the first start `vapor.json` holds the start-at-login choice and the identity of the device and no other setting, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
@@ -690,6 +699,72 @@ dialog has a line that Apple could not verify `vapor`.
 No scenario can prove how a signed build looks: the dialog with no such
 line, and the two jobs under Vapor in Login Items & Extensions. Both
 wait for the Developer ID (`docs/tasks/macos.md`).
+
+### An update and its rollback
+
+`V143` installs the older build, makes one two-way profile between two
+folders of the guest, and syncs a file. Then it installs this build
+over it, and the older build over that one again, which is a rollback.
+Each install runs while the app and the daemon run, as a user installs.
+After each one the scenario waits until the daemon of the installed
+build answers. The supervisor sees that the installer replaced its
+binary, ends itself, and the supervisor of the installed build
+replaces the daemon, all within two health intervals. The scenario
+then asserts:
+
+- the app on disk, `vapor --version`, and the daemon are the installed
+  build, and `vapor service status` says that the service runs;
+- `~/Library/LaunchAgents` holds the two job files of Vapor, and no
+  folder of launchd holds another one. Each file runs a program inside
+  the app, and launchd has the two jobs, which run;
+- `sudo sfltool dumpbtm` has one record of the app and one of each
+  job. macOS records a job some seconds after launchd has it, so the
+  check waits for the three records. macOS keys the record of the app
+  by its bundle identifier, not by its signature, so two builds with
+  other ad hoc signatures give one record. Each dump goes with the
+  evidence as `btm-<step>.txt`;
+- `/usr/local/bin/vapor` links to the CLI of the app;
+- every key of `vapor.json` keeps its value, and a key that a build adds
+  is a note;
+- both folders hold the files that synced before, and a new file
+  syncs.
+
+The scenario reads the schema version of the state database before and
+after each install. When the version changed, the database of the old
+version must be set aside one time, with its line in the log of the
+daemon. When it did not change, nothing is set aside.
+
+An install does not end the app that runs. The daemon and the CLI are
+the installed build within about a minute, but the open app keeps the
+code of the build before, until the user quits it or logs out. The
+scenario notes what Diagnostics of the open app shows, and asserts the
+installed build only after Quit and an open: then one process of the
+app runs, Diagnostics shows the installed build, the daemon of that
+build runs, and the jobs and the login item are still one set. Whether
+an install should end or start the app again is open
+(`docs/tasks/macos.md`).
+
+No release has shipped an installer yet, so no older installer can be
+downloaded. A stand-in serves: this tree, packaged with a lower
+`VERSION` in a worktree of its own. The change to `VERSION` is never
+committed.
+
+```sh
+git worktree add --detach /tmp/vapor-older HEAD
+cd /tmp/vapor-older
+printf '0.2.0-alpha.2\n' > VERSION   # lower than the VERSION of the build
+CARGO_NET_OFFLINE=true ./scripts/version.sh sync
+./scripts/build.sh package
+cp dist/Vapor-macos-arm64.pkg ~/vapor/.context/Vapor-older.pkg
+cd ~/vapor && git worktree remove --force /tmp/vapor-older
+./scripts/vm.sh --previous .context/Vapor-older.pkg --only V143
+```
+
+The worktree path and the clone at `~/vapor` are examples. The stand-in
+has the job files, the login item, and the schema of the build under
+test, so it proves how an update and a rollback work between two builds,
+not what changed between two releases. A release gives the gate the
+installer of the last release (`docs/operations/release-process.md`).
 
 ### The contracts of `ServiceInstaller` and `AppInstall`
 
@@ -844,8 +919,10 @@ pace that the daemon reports.
   in that module's `scenarios()`: an id, a kebab-case name, one line
   that says what a pass proves, and the guest it needs.
 - Choose the guest by what the scenario tests. A scenario of the
-  install or of a first start is `Fresh`. A scenario that looks at the
-  installed app is `Shared`, with the start state it needs.
+  install or of a first start is `Fresh`. A scenario of an update is
+  `Update`, and it installs the older build with
+  `ctx.install_previous()`. A scenario that looks at the installed app
+  is `Shared`, with the start state it needs.
 - A new control in a window gets an identifier in
   `AccessibilityID.swift` and a constant in
   `tools/vm/src/scenario.rs`. A Tier 1 test reads every `"id=..."`
@@ -869,7 +946,10 @@ pace that the daemon reports.
   stand-in. A manual guest with `--internet` can.
 - **Gatekeeper and notarization.** The image has Gatekeeper and System
   Integrity Protection off, and a local build is signed ad hoc.
-- **An upgrade** from an older release.
+- **An update between two releases.** `V143` updates and rolls back
+  between two builds. Until a release ships an installer, its proof
+  uses a stand-in with the same schema, so the branch for a changed
+  schema version has not run yet.
 - **The idle pace on real inputs.** A daemon that reads the guest
   itself gives `throttled` for causes that no scenario controls, so
   the scenario of the idle pace gives it neutral inputs (see "The pace
