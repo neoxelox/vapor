@@ -301,7 +301,7 @@ extension AppShellViewModel {
   /// Try Again Now: each file of the profile that waits for its next try
   /// is tried at once, and its folders are scanned.
   public func tryAgainNow() {
-    guard let profile = selectedProfile else {
+    guard let profile = selectedProfile, mayUseTheRuntimeDirectory else {
       return
     }
     syncNow(profile: profile.id)
@@ -310,7 +310,8 @@ extension AppShellViewModel {
   private func readWork() {
     // With no answer of the daemon the read would fail; the next read of
     // the daemon that answers starts it.
-    guard diagnostics.status != nil, !diagnostics.work.isReading else {
+    guard diagnostics.status != nil, !diagnostics.work.isReading, mayUseTheRuntimeDirectory
+    else {
       return
     }
     diagnostics.work.isReading = true
@@ -362,7 +363,9 @@ extension AppShellViewModel {
   }
 
   private func readCannotSync() {
-    guard let profile = selectedProfile?.id, !diagnostics.cannotSync.isReading else {
+    guard let profile = selectedProfile?.id, !diagnostics.cannotSync.isReading,
+      mayUseTheRuntimeDirectory
+    else {
       return
     }
     // The status counts the files of a profile that runs, so a count of
@@ -407,7 +410,8 @@ extension AppShellViewModel {
   }
 
   private func readIgnored(again: Bool) {
-    guard diagnostics.isOnScreen, let profile = selectedProfile?.id else {
+    guard diagnostics.isOnScreen, let profile = selectedProfile?.id, mayUseTheRuntimeDirectory
+    else {
       return
     }
     let count = ignoredCount

@@ -410,6 +410,33 @@ func tryAgainNowAsksTheDaemonForTheSelectedProfileOnly() async throws {
   #expect(!app.controller.operations.contains("reconcile"))
 }
 
+/// A process would make the runtime directory that the removal takes
+/// away.
+@MainActor
+@Test
+func whileVaporIsRemovedThePaneStartsNoProcess() async throws {
+  let app = try await DiagnosticsApp(status(homeBlocked: 1), onScreen: false)
+  defer { StructuredLogger.speak(in: app.fixture.rootURL) }
+  app.viewModel.prepareUninstall()
+  await app.settle()
+  app.viewModel.uninstall(emptyTrash: false)
+  await app.settle()
+  try #require(app.viewModel.uninstallFlow == .removing)
+  app.controller.operations = []
+
+  app.open()
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: status(homeBlocked: 2, ignoredPaths: 4)))
+  app.viewModel.readIgnoredAgain()
+  app.viewModel.tryAgainNow()
+  await app.settle()
+
+  #expect(app.reads.isEmpty)
+  #expect(!app.controller.operations.contains("reconcile(home)"))
+}
+
 @MainActor
 @Test
 func thePaceIsOfTheSelectedProfileAndTheLimitsOfAll() async throws {
