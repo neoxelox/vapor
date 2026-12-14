@@ -179,6 +179,9 @@ to Notification Center.
 - With notifications refused, the app posts nothing and remembers
   nothing new, so a later Allow in System Settings tells what waits.
   The window and the menu say the same things in every case.
+- While "Uninstall Vapor…" removes Vapor, the app asks nothing, posts
+  nothing, and writes no `app.json`, also for a read that came before
+  the removal. A click on a notification opens nothing then.
 
 ## When the app reads the daemon
 

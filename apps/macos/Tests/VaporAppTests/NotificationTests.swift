@@ -23,6 +23,9 @@ private final class FakeNotifier: UserNotifying {
   var permission: NotificationPermission
   /// What the user answers to the question of macOS.
   var allows = true
+  /// macOS answers a read of the permission only at `answer(_:)`.
+  var holdsAnswers = false
+  private var heldAnswers: [@MainActor (NotificationPermission) -> Void] = []
   private(set) var asks = 0
   private(set) var posts: [UserNotice] = []
   private(set) var removals: [String] = []
@@ -32,7 +35,16 @@ private final class FakeNotifier: UserNotifying {
   }
 
   func readPermission(_ done: @escaping @MainActor (NotificationPermission) -> Void) {
-    done(permission)
+    if holdsAnswers {
+      heldAnswers.append(done)
+    } else {
+      done(permission)
+    }
+  }
+
+  /// Gives the oldest held read of the permission this answer.
+  func answer(_ permission: NotificationPermission) {
+    heldAnswers.removeFirst()(permission)
   }
 
   func askPermission(_ done: @escaping @MainActor (Bool) -> Void) {
@@ -184,4 +196,30 @@ func aClickOpensTheWindowWhereTheThingWaits() async throws {
   app.viewModel.openFromNotification(kind: .several, profile: "home")
   #expect(app.viewModel.selectedProfile == home)
   #expect(app.viewModel.selectedPane == AccessibilityID.Sidebar.overview)
+}
+
+@MainActor
+@Test
+func whileAnUninstallRemovesVaporTheAppAsksPostsAndWritesNothing() async throws {
+  let notifier = FakeNotifier(.allowed)
+  notifier.holdsAnswers = true
+  let app = try AppFixture.asking([question(of: "home")], notifier: notifier)
+  let memoryURL = VaporPaths.appMemoryFileURL(vaporDirectoryURL: app.rootURL)
+
+  // Two reads came before the removal, and macOS answers after it began.
+  await app.read()
+  await app.read()
+  #expect(!FileManager.default.fileExists(atPath: memoryURL.path))
+  app.viewModel.uninstallFlow = .removing
+  notifier.answer(.allowed)
+  notifier.answer(.notAsked)
+  #expect(notifier.asks == 0)
+  #expect(notifier.posts.isEmpty)
+
+  // A click on a notification of an earlier read opens nothing.
+  var opened = 0
+  app.viewModel.presentMainWindow = { opened += 1 }
+  app.viewModel.openFromNotification(kind: .question, profile: "work")
+  #expect(opened == 0)
+  #expect(!FileManager.default.fileExists(atPath: memoryURL.path))
 }

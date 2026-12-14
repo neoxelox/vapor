@@ -30,7 +30,7 @@ extension AppShellViewModel {
   func notify(about reading: DaemonReading) {
     // A read between two states is followed within seconds by the one
     // that counts.
-    guard let notifier, !reading.isFollowedUp else {
+    guard let notifier, !reading.isFollowedUp, mayUseTheRuntimeDirectory else {
       return
     }
     notifier.readPermission { [weak self] permission in
@@ -39,6 +39,11 @@ extension AppShellViewModel {
   }
 
   private func notify(about reading: DaemonReading, permission: NotificationPermission) {
+    // An uninstall can start while macOS answers. Then the app asks
+    // nothing, posts nothing, and writes nothing.
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
     switch permission {
     case .notAsked:
       // An install that was set up in a terminal asks at the first start
@@ -69,14 +74,14 @@ extension AppShellViewModel {
       }
       if plan.memory != memory.notifications {
         memory.notifications = plan.memory
-        memoryStore.save(memory)
+        saveMemory()
       }
     }
   }
 
   /// Asks macOS for the permission to notify, once in a run of the app.
   public func askToNotify() {
-    guard let notifier, !hasAskedToNotify else {
+    guard let notifier, !hasAskedToNotify, mayUseTheRuntimeDirectory else {
       return
     }
     hasAskedToNotify = true
@@ -103,6 +108,11 @@ extension AppShellViewModel {
   /// The user clicked a notification: the window opens where the thing
   /// waits.
   public func openFromNotification(kind: UserNotice.Kind, profile: String?) {
+    // While an uninstall runs the windows are off, and a selection would
+    // write `app.json`.
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
     switch kind {
     case .question:
       openMainWindow(onProfile: profile, pane: AccessibilityID.Sidebar.decisions)
