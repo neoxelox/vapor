@@ -2657,6 +2657,8 @@ impl ReconcileWalker {
                         if sync_mode == SyncMode::TwoWay
                             && !self.merge_without_deletions
                             && remote.kind == RemoteEntryKind::Directory
+                            && fs::symlink_metadata(&existing)
+                                .is_ok_and(|metadata| metadata.is_dir())
                             && self
                                 .path_filter
                                 .as_ref()
@@ -6110,7 +6112,8 @@ mod tests {
     /// that a rule hides. A name that a rule hides never syncs: the walk
     /// queues the removal of the cloud folder whose files the index
     /// holds, which removes each file on the evidence of its row. A
-    /// folder that the index holds nothing of stays a collision.
+    /// folder that the index holds nothing of stays a collision, and so
+    /// does a file that a rule for folders does not hide.
     #[test]
     fn a_synced_folder_given_capitals_that_a_rule_hides_is_a_removal() {
         let mut fixture = Fixture::new();
@@ -6127,11 +6130,18 @@ mod tests {
             fixture.local_root.join("build"),
         )
         .expect("local rename");
+        seed_synced_on_both_sides(&mut fixture, "Logs/day.txt", b"logged");
+        std::fs::remove_dir_all(fixture.local_root.join("Logs")).expect("local removal");
+        std::fs::write(fixture.local_root.join("logs"), b"a file").expect("local file");
         let filter = Arc::new(
             crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
                 &fixture.local_root,
                 crate::path_filter::EventPathFilterOptions {
-                    post_user_rules: vec!["build/".to_string(), "cache/".to_string()],
+                    post_user_rules: vec![
+                        "build/".to_string(),
+                        "cache/".to_string(),
+                        "logs/".to_string(),
+                    ],
                     ..Default::default()
                 },
             ),
@@ -6155,14 +6165,26 @@ mod tests {
         assert!(done, "the walk ends");
         assert_eq!(
             fixture.queued_kinds(),
-            vec![(fixture.local_root.join("Build"), PendingIntentKind::Delete)]
+            vec![
+                (fixture.local_root.join("Build"), PendingIntentKind::Delete),
+                (fixture.local_root.join("logs"), PendingIntentKind::Upload),
+            ],
+            "no removal of the cloud folder whose name a file here holds"
         );
+        let mut collisions = walker.take_name_collisions();
+        collisions.sort();
         assert_eq!(
-            walker.take_name_collisions(),
-            vec![(
-                fixture.local_root.join("Cache"),
-                fixture.local_root.join("cache")
-            )]
+            collisions,
+            vec![
+                (
+                    fixture.local_root.join("Cache"),
+                    fixture.local_root.join("cache")
+                ),
+                (
+                    fixture.local_root.join("Logs"),
+                    fixture.local_root.join("logs")
+                ),
+            ]
         );
     }
 

@@ -360,7 +360,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S231",
             name: "respelling-into-a-hidden-spelling-is-a-removal",
-            proves: "a synced folder that gets capitals on this device that a .vaporignore rule hides is a removal and not a move: its files leave the cloud folder for the trash of that folder, the folder stays on this device with its files, and nothing under the hidden spelling reaches the cloud",
+            proves: "a synced folder that gets capitals on this device that a .vaporignore rule hides is a removal and not a move: the file that the index vouches for leaves the cloud folder for the trash of that folder, a file that changed in the cloud and one that this device never had stay in the cloud and do not come down, the folder stays on this device with its files, and nothing under the hidden spelling reaches the cloud",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
@@ -2441,27 +2441,60 @@ fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), F
     ctx.wait_exists(&home.cloud.join("Archive/b.txt"), CONVERGE_TIMEOUT)?;
     settle_past_the_longest_debounce(ctx)?;
 
+    // Vapor is paused, so the changes in the cloud reach the daemon with
+    // the new capitals, before it syncs either.
+    ctx.cli().pause()?;
+    let changed = "the second page, changed in the cloud\n";
+    write_file(&home.cloud.join("Archive/b.txt"), changed)?;
+    write_file(&home.cloud.join("Archive/c.txt"), "a page of the cloud\n")?;
     // The new capitals are a name that the rule hides: the folder stays
-    // here, out of sync, and the oracle leaves it out.
+    // here, out of sync, and the oracle leaves it out. The two files that
+    // the index cannot vouch for stay in the cloud, under the name that
+    // the hidden folder holds on this device: the oracle leaves them out
+    // too, and the checks below name each file.
     ctx.oracle_ignore("archive/");
+    ctx.oracle_ignore("Archive/");
+    // The removal of the changed file is refused, and the user hears it:
+    // the deletion of this device did not win.
+    ctx.allow_warning(&format!(
+        "Remote changed since last sync; preserving it over a local deletion. path={}",
+        home.local.join("Archive/b.txt").display()
+    ));
     fs::rename(home.local.join("Archive"), home.local.join("archive"))?;
+    ctx.cli().resume()?;
     let cloud = home.cloud.clone();
     ctx.wait_until(
         Duration::from_secs(90),
-        "the cloud folder holds the folder under neither spelling",
-        || stored_names(&cloud).is_empty(),
+        "the file that the index vouches for leaves the cloud folder",
+        || !cloud.join("Archive/a.txt").exists(),
     )?;
     ctx.settle(Duration::from_secs(60))?;
 
+    ensure!(
+        fs::read_to_string(home.cloud.join("Archive/b.txt"))
+            .ok()
+            .as_deref()
+            == Some(changed),
+        "the file that changed in the cloud must stay there with its change: {:?}",
+        stored_names(&home.cloud.join("Archive"))
+    );
+    ensure!(
+        stored_names(&home.cloud) == ["Archive"]
+            && stored_names(&home.cloud.join("Archive")) == ["b.txt", "c.txt"],
+        "the cloud must keep the two files that the index cannot vouch for, and nothing else: {:?}",
+        stored_names(&home.cloud.join("Archive"))
+    );
     ensure!(
         stored_names(&home.local) == ["archive"],
         "the folder must stay on this device under its new capitals: {:?}",
         stored_names(&home.local)
     );
     ensure!(
-        read_string(&home.local.join("archive/a.txt"))? == "the first page\n"
+        stored_names(&home.local.join("archive")) == ["a.txt", "b.txt"]
+            && read_string(&home.local.join("archive/a.txt"))? == "the first page\n"
             && read_string(&home.local.join("archive/b.txt"))? == "the second page\n",
-        "the files must stay on this device as they are"
+        "the files must stay on this device as they are, and nothing comes down into them: {:?}",
+        stored_names(&home.local.join("archive"))
     );
     let in_the_cloud_trash = |name: &str| {
         fs::read_dir(home.cloud.join(".vapor/cloud-trash"))
@@ -2469,8 +2502,10 @@ fn respelling_into_a_hidden_spelling_is_a_removal(ctx: &mut Ctx) -> Result<(), F
             .unwrap_or(false)
     };
     ensure!(
-        in_the_cloud_trash("Archive/a.txt") && in_the_cloud_trash("Archive/b.txt"),
-        "the files must leave the cloud folder for its trash"
+        in_the_cloud_trash("Archive/a.txt")
+            && !in_the_cloud_trash("Archive/b.txt")
+            && !in_the_cloud_trash("Archive/c.txt"),
+        "only the file that the index vouches for leaves the cloud folder for its trash"
     );
     let trash = ctx.cli().json(&["trash", "list", "--json"])?;
     ensure!(
@@ -2532,6 +2567,11 @@ fn both_sides_rename_to_a_hidden_name(ctx: &mut Ctx) -> Result<(), Failure> {
         read_string(&home.local.join("drafts/a.txt"))? == "the first photo\n"
             && read_string(&home.local.join("drafts/b.txt"))? == "the second photo\n",
         "the folder of this device must stay as it is"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.contains("reason=an ignore rule hides the name that this device gave the entry"),
+        "the move of the cloud must meet the name that the rule hides, and work file by file"
     );
     let trash = ctx.cli().json(&["trash", "list", "--json"])?;
     ensure!(

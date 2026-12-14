@@ -1554,14 +1554,31 @@ walk of the folder that held it and of the one that holds it now, for
 a file the removal of the old name and the download of the new one,
 where the planner still turns a moved file into a local rename. A move
 to a name that an ignore rule hides, or from one, is a removal or a
-new entry. That holds for a change of capitals only, for a move that
-the cloud is owed, for a move that an upload or a download finds, and
-when both sides renamed the entry. Vapor reads the rules when it would make the move,
-so a rule that comes after the rename still stops it. A scan that
-finds a synced folder under capitals that a rule hides queues the
-removal of the cloud folder. A file that the rename took out of its
-folder leaves the folder to the check of §Directory and symlink
-semantics.
+new entry, never a move in the cloud. That holds for a change of
+capitals only, for a move that the cloud is owed, for a move that an
+upload or a download finds, and when both sides renamed the entry.
+Vapor reads the rules when it would make the move, so a rule that
+comes after the rename still stops it. The removal and the new entry
+then do what any removal and any new file do in the mode of the
+profile (`sync-modes.md`).
+
+On a volume that folds case, a path that this device stores under
+capitals that a rule hides, at its own name or at a folder on the way,
+is that hidden entry, and it syncs in no direction. No download lands
+in it, nothing is sent from it, and a removal in the cloud leaves it
+here. A removal that this device made while the path synced still
+reaches the cloud on the evidence of its row; the expansion of a
+removed folder leaves in the cloud each file under it that has no row.
+The planner first matches the globs of the rules with case folded, in
+memory, and reads how the disk spells the path and the folders on the
+way only when a rule may hide it there. A path that no rule can hide
+costs no read. In `two-way`, a scan that finds a synced folder under
+capitals that a rule hides queues the removal of the cloud folder,
+except in the merge after an answer about a root. In the one-way
+modes, in that merge, and when no row under the folder is left, the
+scan reports a `collision` event that names both spellings. A file
+that the rename took out of its folder leaves the folder to the check
+of §Directory and symlink semantics.
 
 **Work under the folder.** A folder that gets another name in the
 cloud while a file in it uploads, or just before a save in it goes up,

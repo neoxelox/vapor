@@ -42,6 +42,25 @@ are never reused.
         it, or a hash on a worker), an edit here is still undone, and a
         test counts the downloads. Found while a folder that the cloud
         renames during a download got its wait, 2026-12-11.
+- [ ] P-90 Ask when a cloud folder that folds case holds, under other
+      capitals, a hidden folder of the name of a folder that this device
+      sends. Today each upload into it is refused as a failure that
+      passes, and Vapor tries it again without end.
+      - Seen: in the review of a rename out of a hidden name. With the
+        rule `Photos/`, a folder `Photos` here and one in the cloud stay
+        out of sync. The user renames the one here to `photos`, and its
+        files go up as new files. The filesystem provider on a disk that
+        folds case refuses each upload into the folder that it stores as
+        `Photos`.
+      - To see it again: the filesystem provider with its cloud folder
+        on the default macOS volume, the rule `Photos/`, a folder
+        `Photos` with a file on both sides, then the rename to `photos`
+        here. `vapor status` shows the upload of the file tried again.
+      - Done when: the provider says that the name is taken under other
+        capitals, as an error of its own, and the user gets a question,
+        as for the name collision in the other direction and for E-7. A
+        test with the filesystem provider on a disk that folds case
+        shows the question and no upload tried again.
 
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
