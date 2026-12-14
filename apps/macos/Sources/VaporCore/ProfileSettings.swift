@@ -145,17 +145,26 @@ public struct ProfilesPane: Equatable, Sendable {
   /// Read once for each profile while the window is open, and again
   /// after a sign-in or a sign-out.
   public var accounts: [String: Account] = [:]
+  /// The read of each account that the tab waits for. The answer of
+  /// another read is old: a sign-in or a sign-out came after it.
+  public var accountReads: [String: UUID] = [:]
   /// `nil` until read, once while the window is open.
   public var providers: [ProviderChoice]?
+  /// Why the providers could not be read. The next time that the tab
+  /// comes on the screen, it reads them again.
+  public var providersFailure: String?
   public var removals: [OpenRemoval] = []
   /// The last removal, which the tab shows until the user selects a
   /// profile.
   public var removed: RemovedProfile?
-  /// The profiles that a command runs for now.
-  public var busy: Set<String> = []
+  /// How many commands run for each profile now.
+  public private(set) var busy: [String: Int] = [:]
   /// The confirmations of a one-way mode that wait, by profile, as the
   /// last look at the daemon found them.
   public var confirmations: [String: OpenQuestion] = [:]
+  /// The confirmations that a change returned and that the daemon does
+  /// not list yet: it counts its decisions at its next tick.
+  public var returnedConfirmations: [String: OpenQuestion] = [:]
   /// What a one-way mirror changed, by profile.
   public var mirrors: [String: MirrorCounts] = [:]
   public var question: Question?
@@ -165,6 +174,24 @@ public struct ProfilesPane: Equatable, Sendable {
   /// The provider of `kind`, `nil` until the providers are read.
   public func provider(_ kind: String) -> ProviderChoice? {
     providers?.first { $0.id == kind }
+  }
+
+  public func isBusy(_ profile: String) -> Bool {
+    busy[profile] != nil
+  }
+
+  /// A command starts for `profile`.
+  public mutating func begin(_ profile: String) {
+    busy[profile, default: 0] += 1
+  }
+
+  /// A command for `profile` ended. The profile is free when the last
+  /// one ended.
+  public mutating func end(_ profile: String) {
+    guard let count = busy[profile] else {
+      return
+    }
+    busy[profile] = count > 1 ? count - 1 : nil
   }
 }
 

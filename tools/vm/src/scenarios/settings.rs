@@ -7,8 +7,10 @@ use serde_json::Value;
 
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
-use vapor_shared::constants::config::{KEY_IDLE_BOOST, KEY_RESOURCE_LIMITS, KEY_TRASH};
-use vapor_shared::constants::{decision, env, idle_boost, resource_limits, sync_mode, trash};
+use vapor_shared::constants::config::{
+    KEY_IDLE_BOOST, KEY_PROFILES, KEY_RESOURCE_LIMITS, KEY_TRASH,
+};
+use vapor_shared::constants::{auth, decision, env, idle_boost, resource_limits, sync_mode, trash};
 
 use super::keychain::{FAKE_CLIENT_ID, FAKE_CLIENT_SECRET};
 use crate::scenario::{
@@ -143,7 +145,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V141",
             name: "profile-account",
-            proves: "a profile whose cloud folder is on a disk has no account; a Google Drive profile with no sign-in says so and offers Sign in; Add profile… opens the setup",
+            proves: "a profile whose cloud folder is on a disk has no account; a Google Drive profile with no sign-in says so and offers Sign in; Add profile… opens the setup, and its Cancel leaves the entry and the sign-in state of that profile as they were",
             // The app gets a client of Google Drive when it starts, and
             // no shared guest keeps it.
             guest: GuestKind::Fresh,
@@ -506,7 +508,7 @@ fn profile_rename(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().set_text(PROFILE_NAME, None, NAME)?;
     ui::press_return(ctx.guest)?;
     wait_listed(ctx, DEFAULT, "name", NAME)?;
-    let profiles = group(ctx, "profiles")?;
+    let profiles = group(ctx, KEY_PROFILES)?;
     ensure!(
         profiles
             .as_array()
@@ -821,7 +823,7 @@ fn profile_remove(ctx: &mut Ctx) -> Result<(), Failure> {
         "`vapor profiles list` still has the profile"
     );
     ensure!(
-        group(ctx, "profiles")?
+        group(ctx, KEY_PROFILES)?
             .as_array()
             .is_none_or(|rows| rows.iter().all(|row| row["id"] != WORK.0)),
         "vapor.json still has the profile"
@@ -955,9 +957,43 @@ fn profile_account(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().wait_for(SIGN_IN, None)?;
     ctx.shot("signed-out")?;
 
+    // Cancel of a setup opened here signs out only what that setup
+    // stored: the profile that exists keeps its entry and its state.
+    let before = profile_entry(ctx, id)?;
+    ensure!(!before.is_null(), "vapor.json has no entry for {id}");
     ctx.app().click(ADD_PROFILE, None)?;
     ctx.app().wait_for(SETUP_WINDOW, None)?;
     ctx.shot("the-setup")?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;
-    ctx.app().wait_gone(SETUP_WINDOW, None)
+    ctx.app().wait_gone(SETUP_WINDOW, None)?;
+    ensure!(
+        profile_entry(ctx, id)? == before,
+        "Cancel of the setup changed the entry of {id}"
+    );
+    let signed_in = sign_in_state(ctx, id)?;
+    ensure!(
+        signed_in == auth::STATE_SIGNED_OUT,
+        "after Cancel of the setup, {id} is {signed_in}"
+    );
+    Ok(())
+}
+
+/// The entry of a profile in `vapor.json`, or `null` when it has none.
+fn profile_entry(ctx: &Ctx, id: &str) -> Result<Value, Failure> {
+    Ok(group(ctx, KEY_PROFILES)?
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["id"] == id))
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// The state that `vapor auth status --json` gives a profile.
+fn sign_in_state(ctx: &Ctx, id: &str) -> Result<String, Failure> {
+    let report: Value = serde_json::from_str(&ctx.vapor_ok("auth status --json")?)?;
+    Ok(report["profiles"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["profileId"] == id))
+        .and_then(|row| row["state"].as_str())
+        .unwrap_or_default()
+        .to_string())
 }

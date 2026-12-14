@@ -340,6 +340,7 @@ public enum AccessibilityID {
     public static let profileDisabled = "settings.profile.disabled"
     public static let account = "settings.profile.account"
     public static let signIn = "settings.profile.sign-in"
+    public static let signInProgress = "settings.profile.sign-in-progress"
     public static let signOut = "settings.profile.sign-out"
     public static let localFolder = "settings.profile.local-folder"
     public static let showLocalFolder = "settings.profile.local-folder.show"

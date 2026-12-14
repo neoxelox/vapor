@@ -97,7 +97,9 @@ public struct FolderChange: Equatable, Sendable {
     if folder == .local, asks {
       words.append(CatalogSentence("profiles_settings_change_back"))
     }
-    if folder == .local, found == .folder {
+    // A mirror asks for its confirmation again after a move too: it is
+    // for the paths.
+    if folder == .local, found == .folder, !Modes.isOneWay(mode) {
       words.append(CatalogSentence("profiles_settings_change_moved_format", path))
     }
     return words

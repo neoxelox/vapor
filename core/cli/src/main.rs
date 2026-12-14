@@ -2320,6 +2320,14 @@ fn run_auth(
             }
         }
         AuthAction::Logout { profile, json } => {
+            // The stand-in store holds nothing: a sign-out from it would
+            // say that there was none to remove.
+            if let Some(reason) = no_store {
+                return Err(refusal::Refusal {
+                    code: vapor_shared::constants::auth::REFUSAL_STORE_UNAVAILABLE,
+                    message: format!("this host keeps no sign-in: {reason}"),
+                });
+            }
             let profile = auth_cmd::logout_target(store.as_ref(), config, profile.as_deref())?;
             let removed = auth_cmd::logout_from(store.as_ref(), &profile)?;
             if json {

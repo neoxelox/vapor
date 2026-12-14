@@ -166,7 +166,7 @@ private struct ProfileList: View {
           Button(viewModel.localized("profiles_settings_try_again")) {
             viewModel.retryRemoval(removal)
           }
-          .disabled(viewModel.profilesPane.busy.contains(removal.id))
+          .disabled(viewModel.profilesPane.isBusy(removal.id))
           .accessibilityIdentifier(AccessibilityID.Settings.retryRemoval(removal.id))
           ActionFailureNotice(viewModel: viewModel, actions: [.removeProfile], profile: removal.id)
         }
@@ -204,7 +204,7 @@ private struct ProfileDetail: View {
   @State private var cloudFolders: CloudBrowserModel?
 
   var body: some View {
-    let isBusy = viewModel.profilesPane.busy.contains(profile.id)
+    let isBusy = viewModel.profilesPane.isBusy(profile.id)
     Form {
       Section {
         TextField(viewModel.localized("profiles_settings_name"), text: $name)
@@ -233,6 +233,9 @@ private struct ProfileDetail: View {
           Button(viewModel.localized("profiles_settings_change_folder")) {
             chooseOnThisDevice(.local, startingAt: profile.localRoot)
           }
+          // The check of a local folder compares it with a cloud folder
+          // on this device, which only the providers tell.
+          .disabled(provider == nil)
           .accessibilityIdentifier(AccessibilityID.Settings.changeLocalFolder)
         }
         folder(
@@ -404,13 +407,14 @@ private struct ProfileAccountRow: View {
           }
           .accessibilityIdentifier(AccessibilityID.Settings.signOut)
         case .signedOut:
-          Text(viewModel.localized("profiles_settings_signed_out_format", provider))
-            .accessibilityIdentifier(AccessibilityID.Settings.account)
-          Button(viewModel.localized("profiles_settings_sign_in")) {
-            viewModel.signIn(profile: profile.id)
+          VStack(alignment: .trailing, spacing: 4) {
+            Text(viewModel.localized("profiles_settings_signed_out_format", provider))
+              .accessibilityIdentifier(AccessibilityID.Settings.account)
+            SignInControls(
+              viewModel: viewModel, profile: profile.id,
+              buttonIdentifier: AccessibilityID.Settings.signIn,
+              progressIdentifier: AccessibilityID.Settings.signInProgress)
           }
-          .disabled(viewModel.state.signIns[profile.id] == .waitsForBrowser)
-          .accessibilityIdentifier(AccessibilityID.Settings.signIn)
         case .failed(let reason):
           Text(viewModel.localized("profiles_settings_account_failed_format", reason))
             .fixedSize(horizontal: false, vertical: true)

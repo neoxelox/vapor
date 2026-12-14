@@ -51,6 +51,7 @@ extension AppShellViewModel {
   public func settingsWindowClosed() {
     var pane = ProfilesPane()
     pane.confirmations = profilesPane.confirmations
+    pane.returnedConfirmations = profilesPane.returnedConfirmations
     pane.mirrors = profilesPane.mirrors
     profilesPane = pane
     clearProfileFailure()
@@ -68,7 +69,7 @@ extension AppShellViewModel {
   /// What the tab says about the account of `profile`.
   public func account(of profile: SyncProfile) -> ProfilesPane.Account {
     guard let providers = profilesPane.providers else {
-      return .reading
+      return profilesPane.providersFailure.map { .failed(reason: $0) } ?? .reading
     }
     if providers.first(where: { $0.id == profile.providerKind })?.cloudOnDevice == true {
       return .none
@@ -94,14 +95,19 @@ extension AppShellViewModel {
         switch result {
         case .success(let providers):
           self.profilesPane.providers = providers
+          self.profilesPane.providersFailure = nil
           self.readAccountOfSettingsProfile()
         case .failure(let error):
           self.log("The providers could not be read", error)
+          self.profilesPane.providersFailure = self.localization.reason(for: error)
         }
       }
     }
   }
 
+  /// Reads the account of the profile that the tab shows, when nothing
+  /// read it yet. Each look at the daemon asks, because the list of the
+  /// profiles can come after the providers.
   private func readAccountOfSettingsProfile() {
     guard mayUseTheRuntimeDirectory, profilesPane.isOnScreen, let profile = settingsProfile,
       profilesPane.providers != nil, account(of: profile) == .reading,
@@ -110,19 +116,24 @@ extension AppShellViewModel {
       return
     }
     let id = profile.id
+    let read = UUID()
     profilesPane.accounts[id] = .reading
+    profilesPane.accountReads[id] = read
     let manager = daemonLifecycleManager
     Self.accountsQueue.async { [weak self] in
       let result = Result { try manager.account(profile: id) }
-      DispatchQueue.main.async { self?.show(result, asAccountOf: id) }
+      DispatchQueue.main.async { self?.show(result, asAccountOf: id, read: read) }
     }
   }
 
-  private func show(_ result: Result<String?, any Error>, asAccountOf profile: String) {
+  private func show(
+    _ result: Result<String?, any Error>, asAccountOf profile: String, read: UUID
+  ) {
     // The window closed, or a sign-in or a sign-out made the read old.
-    guard profilesPane.accounts[profile] == .reading else {
+    guard profilesPane.accountReads[profile] == read else {
       return
     }
+    profilesPane.accountReads[profile] = nil
     switch result {
     case .success(let email):
       profilesPane.accounts[profile] = .signedIn(email: email)
@@ -138,6 +149,7 @@ extension AppShellViewModel {
   /// when it shows the profile.
   func accountChanged(of profile: String) {
     profilesPane.accounts[profile] = nil
+    profilesPane.accountReads[profile] = nil
     readAccountOfSettingsProfile()
   }
 
@@ -194,23 +206,53 @@ extension AppShellViewModel {
       return
     }
     let id = profile.id
-    profilesPane.busy.insert(id)
-    perform(action, profile: id, on: Self.profilesQueue, operation) { [weak self] result in
-      guard let self else {
-        return
-      }
-      self.profilesPane.busy.remove(id)
-      guard case .success(let change) = result else {
-        return
-      }
-      if let question = change.question {
-        self.profilesPane.confirmations[id] = question
-        if asksAtOnce {
-          self.profilesPane.question = .mode(question, mode: change.profile.syncMode)
+    profilesPane.begin(id)
+    perform(
+      action, profile: id, on: Self.profilesQueue,
+      settledAfter: { change in
+        guard change.question != nil else {
+          return { reading, _ in reading.isSettled }
         }
-      } else if !VaporConstants.SyncModes.isOneWay(change.profile.syncMode) {
-        self.profilesPane.confirmations[id] = nil
+        return Self.listsConfirmation(of: id)
+      },
+      operation,
+      completion: { [weak self] result in
+        guard let self else {
+          return
+        }
+        self.profilesPane.end(id)
+        guard case .success(let change) = result else {
+          return
+        }
+        if let question = change.question {
+          self.profilesPane.confirmations[id] = question
+          self.profilesPane.returnedConfirmations[id] = question
+          if asksAtOnce {
+            self.profilesPane.question = .mode(question, mode: change.profile.syncMode)
+          }
+        } else if !VaporConstants.SyncModes.isOneWay(change.profile.syncMode) {
+          self.profilesPane.confirmations[id] = nil
+          self.profilesPane.returnedConfirmations[id] = nil
+        }
       }
+    )
+  }
+
+  /// The daemon lists the confirmation of `profile`, or the profile has
+  /// left the one-way modes. The reads until then are those of any
+  /// change that the daemon does not show yet, with their bound.
+  nonisolated private static func listsConfirmation(
+    of profile: String
+  ) -> DaemonHealthMonitor.Settled {
+    { reading, _ in
+      let listed =
+        reading.questions?.questions.contains {
+          $0.profileId == profile && $0.kind == VaporConstants.Decision.oneWayMode
+        } == true
+      let leftOneWay =
+        reading.profiles?.first { $0.id == profile }
+        .map { !VaporConstants.SyncModes.isOneWay($0.syncMode) } == true
+      return reading.isSettled && reading.status != nil && (listed || leftOneWay)
     }
   }
 
@@ -234,7 +276,7 @@ extension AppShellViewModel {
       cloud: folder == .cloud ? path : cloudOnDevice ? profile.cloudRoot : nil,
       mode: profile.syncMode)
     let id = profile.id
-    profilesPane.busy.insert(id)
+    profilesPane.begin(id)
     state.actionFailure = nil
     let manager = daemonLifecycleManager
     Self.accountsQueue.async { [weak self] in
@@ -249,7 +291,15 @@ extension AppShellViewModel {
     _ result: Result<ProfileCheck, any Error>, _ folder: SetupFolder, of profile: SyncProfile,
     oldPath: String?
   ) {
-    profilesPane.busy.remove(profile.id)
+    profilesPane.end(profile.id)
+    // An answer that comes after the user went on would take the place
+    // of another alert, or open on a tab that the user left.
+    guard profilesPane.isOnScreen, profilesPane.question == nil else {
+      logger.info(
+        "A check of another folder ended after the tab went on",
+        metadata: ["profile": profile.id, "folder": folder.rawValue])
+      return
+    }
     let check: ProfileCheck
     switch result {
     case .success(let answer):
@@ -320,13 +370,14 @@ extension AppShellViewModel {
       return
     }
     let id = question.profileId
-    profilesPane.busy.insert(id)
+    profilesPane.begin(id)
     perform(.changeMode, profile: id, on: Self.answerQueue) {
       try $0.answer(question, with: VaporConstants.Decision.enable)
     } completion: { [weak self] result in
-      self?.profilesPane.busy.remove(id)
+      self?.profilesPane.end(id)
       if case .success = result {
         self?.profilesPane.confirmations[id] = nil
+        self?.profilesPane.returnedConfirmations[id] = nil
       }
     }
   }
@@ -335,11 +386,11 @@ extension AppShellViewModel {
     guard mayUseTheRuntimeDirectory else {
       return
     }
-    profilesPane.busy.insert(profile)
+    profilesPane.begin(profile)
     perform(.signOut, profile: profile, on: Self.profilesQueue) {
       try $0.signOut(profile: profile)
     } completion: { [weak self] _ in
-      self?.profilesPane.busy.remove(profile)
+      self?.profilesPane.end(profile)
       self?.accountChanged(of: profile)
     }
   }
@@ -359,14 +410,14 @@ extension AppShellViewModel {
     guard mayUseTheRuntimeDirectory else {
       return
     }
-    profilesPane.busy.insert(profile)
+    profilesPane.begin(profile)
     perform(.removeProfile, profile: profile, on: Self.profilesQueue) {
       try $0.removeProfile(profile)
     } completion: { [weak self] result in
       guard let self else {
         return
       }
-      self.profilesPane.busy.remove(profile)
+      self.profilesPane.end(profile)
       switch result {
       case .success(var removed):
         removed.name = name
@@ -410,21 +461,35 @@ extension AppShellViewModel {
       profilesPane.mirrors = Dictionary(
         status.profiles.map { ($0.id, $0.mirror) }, uniquingKeysWith: { first, _ in first })
     }
-    if let questions = reading.questions {
+    // With no answer of the daemon, its questions are not known: the
+    // confirmations stay as they are.
+    if reading.status != nil, let questions = reading.questions {
       // A confirmation is for the mode that the profile has. The daemon
       // withdraws the question of a mode that the profile left a moment
       // after `vapor.json` changed, and a read in between still lists it.
       let oneWay = Set(
         settingsProfiles.filter { VaporConstants.SyncModes.isOneWay($0.syncMode) }.map(\.id))
-      let confirmations = questions.questions.filter {
+      let listed = questions.questions.filter {
         $0.kind == VaporConstants.Decision.oneWayMode && oneWay.contains($0.profileId)
       }
-      profilesPane.confirmations = Dictionary(
-        confirmations.map { ($0.profileId, $0) }, uniquingKeysWith: { first, _ in first })
+      var confirmations = Dictionary(
+        listed.map { ($0.profileId, $0) }, uniquingKeysWith: { first, _ in first })
+      // The confirmation that a change returned stays until the daemon
+      // lists it, the profile leaves the one-way modes, or the reads
+      // after the change end.
+      for (id, question) in profilesPane.returnedConfirmations {
+        if confirmations[id] == nil, oneWay.contains(id), reading.isFollowedUp {
+          confirmations[id] = question
+        } else {
+          profilesPane.returnedConfirmations[id] = nil
+        }
+      }
+      profilesPane.confirmations = confirmations
     }
     if !profilesPane.removals.isEmpty, !reading.isFollowedUp {
       readRemovals()
     }
+    readAccountOfSettingsProfile()
   }
 
   private func clearProfileFailure() {

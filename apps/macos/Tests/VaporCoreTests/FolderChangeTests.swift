@@ -14,8 +14,10 @@ private let pushOnly = VaporConstants.SyncModes.pushOnly
     SetupFolder.local, CheckedFolder.State.exists, twoWay,
     ["asks", "keeps_both", "old_stays", "back", "moved"]
   ),
-  (.local, .exists, pullOnly, ["asks", "mirror_waits", "old_stays", "back", "moved"]),
-  (.local, .exists, pushOnly, ["asks", "mirror_waits", "old_stays", "back", "moved"]),
+  // The confirmation of a mirror is for the paths: a folder that only
+  // moved asks it again, so no sentence says that nothing is asked.
+  (.local, .exists, pullOnly, ["asks", "mirror_waits", "old_stays", "back"]),
+  (.local, .exists, pushOnly, ["asks", "mirror_waits", "old_stays", "back"]),
   (.local, .new, twoWay, ["asks_to_make", "keeps_both", "old_stays", "back"]),
   // The device folder of a pull-only mirror is made, as its copy.
   (.local, .new, pullOnly, ["asks_to_make", "mirror_waits", "old_stays", "back"]),

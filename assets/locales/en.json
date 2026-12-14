@@ -108,7 +108,6 @@
   "profiles_settings_signed_in_unnamed_format": "Signed in to %@",
   "profiles_settings_signed_out_format": "Not signed in to %@",
   "profiles_settings_account_failed_format": "The account could not be read: %@",
-  "profiles_settings_sign_in": "Sign in",
   "profiles_settings_sign_out": "Sign out…",
   "profiles_settings_local_folder": "Folder on this device",
   "profiles_settings_cloud_folder": "Cloud folder",

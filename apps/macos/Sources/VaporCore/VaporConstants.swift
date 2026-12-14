@@ -593,6 +593,9 @@ public enum VaporConstants {
     public static let useSystem = "useSystem"
     public static let defaultEnabled = true
     public static let defaultRetentionDays = 7
+    /// The core reads `retentionDays` as an unsigned 32-bit number, and a
+    /// value out of its range makes it drop the whole `trash` group.
+    public static let retentionDaysRange = 1...Int(UInt32.max)
     public static let defaultUseSystem = false
   }
 
