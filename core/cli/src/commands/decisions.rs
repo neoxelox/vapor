@@ -108,8 +108,21 @@ pub(super) fn to_json(profile_id: &str, trashes: Trashes, record: DecisionRecord
     }
 }
 
+/// The state database of a profile, to read it only.
+fn read_profile_db(profile_id: &str) -> Result<DurableStateDb, String> {
+    profile_db(profile_id, DurableStateDb::open_read_only)
+}
+
+/// The state database of a profile, to record an answer in it.
 fn open_profile_db(profile_id: &str) -> Result<DurableStateDb, String> {
-    DurableStateDb::open_existing(vapor_shared::runtime_paths::profile_database_path(
+    profile_db(profile_id, DurableStateDb::open_existing)
+}
+
+fn profile_db(
+    profile_id: &str,
+    open: fn(PathBuf) -> Result<Option<DurableStateDb>, StateDbError>,
+) -> Result<DurableStateDb, String> {
+    open(vapor_shared::runtime_paths::profile_database_path(
         profile_id,
     ))
     .map_err(|error| format!("profile {profile_id}: {error}"))?
@@ -126,7 +139,7 @@ pub fn list_decisions(load: &VaporConfigLoadResult, include_closed: bool) -> Dec
     {
         let path = vapor_shared::runtime_paths::profile_database_path(&profile.id);
         let trashes = Trashes::of_profile(load, &profile.id);
-        match DurableStateDb::open_existing(&path) {
+        match DurableStateDb::open_read_only(&path) {
             Ok(None) => {}
             Ok(Some(db)) => match db.decisions(include_closed) {
                 Ok(records) => decisions.extend(
@@ -168,7 +181,7 @@ pub fn show_decision(
     profile: Option<&str>,
 ) -> Result<DecisionJson, String> {
     let profile_id = pick_profile(&load.config, id, profile).map_err(|refusal| refusal.message)?;
-    let db = open_profile_db(&profile_id)?;
+    let db = read_profile_db(&profile_id)?;
     let record = db
         .decision(id)
         .map_err(|error| error.to_string())?
@@ -435,7 +448,7 @@ fn pick_profile(config: &VaporConfig, id: i64, profile: Option<&str>) -> Result<
         .filter(|profile| profile.enabled)
     {
         let path = vapor_shared::runtime_paths::profile_database_path(&profile.id);
-        let held = DurableStateDb::open_existing(&path)
+        let held = DurableStateDb::open_read_only(&path)
             .and_then(|db| db.map_or(Ok(None), |db| db.decision(id)));
         match held {
             Ok(Some(_)) => holders.push(profile.id.clone()),

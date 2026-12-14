@@ -102,7 +102,7 @@ fn list_in(
         Some(wanted) => candidate.id == wanted,
         None => candidate.enabled,
     }) {
-        let read = DurableStateDb::open_existing(database_of(&candidate.id)).and_then(|db| {
+        let read = DurableStateDb::open_read_only(database_of(&candidate.id)).and_then(|db| {
             db.map(|db| db.files_that_cannot_sync(limit.saturating_sub(report.entries.len())))
                 .transpose()
         });
@@ -335,6 +335,7 @@ mod tests {
         assert_eq!(report.unread.len(), 1);
         assert_eq!(report.unread[0].profile_id, "home");
         assert!(render(&report).contains("Profile home could not be read"));
+        assert_eq!(std::fs::read(&path).expect("read"), b"not a database");
     }
 
     #[test]

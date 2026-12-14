@@ -87,6 +87,9 @@ pub enum StateDbError {
     TimeBeforeUnixEpoch,
     MissingIntentRecord(i64),
     NonUtf8Path(String),
+    /// A rollback journal is next to the database: a write stopped in the
+    /// middle, and only a connection that may write takes it back.
+    UnfinishedWrite,
 }
 
 impl fmt::Display for StateDbError {
@@ -119,6 +122,10 @@ impl fmt::Display for StateDbError {
             Self::NonUtf8Path(display) => {
                 write!(f, "non-UTF-8 path is not storable: {display}")
             }
+            Self::UnfinishedWrite => write!(
+                f,
+                "a write stopped in the middle; the daemon takes it back at its next start"
+            ),
         }
     }
 }
@@ -433,9 +440,9 @@ impl DurableStateDb {
         Self::over(path, connection)
     }
 
-    /// [`Self::open`] for a caller that asks about a profile: `None` when
-    /// it has no database. The file is never made, also when a removal of
-    /// the profile deletes it at the same moment.
+    /// [`Self::open`] for a caller that writes in the database of a
+    /// profile: `None` when it has no database. The file is never made,
+    /// also when a removal of the profile deletes it at the same moment.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, StateDbError> {
         let path = path.as_ref().to_path_buf();
         let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
@@ -449,12 +456,77 @@ impl DurableStateDb {
         }
     }
 
+    /// Opens the database of a profile to read it only, for a caller that
+    /// does not run the profile. `None` when there is no database yet: no
+    /// file, or a file with no schema yet, which the daemon makes at that
+    /// moment. A database of another schema version is an error, and it
+    /// stays as it is.
+    ///
+    /// The connection cannot change the database. Before its first read,
+    /// `query_only` makes SQLite refuse every statement that writes, and
+    /// the connection is set to end with no checkpoint of the log into
+    /// the database. It sets no journal mode, no schema, and no commit
+    /// hook, so it takes no lock that a write waits for: it does not wait
+    /// for the daemon and does not hold it up. A rollback journal next to
+    /// the database is an error, because the first read would replay it
+    /// into the database.
+    ///
+    /// The flags are read-write because the SQLite of macOS refuses a
+    /// read-only open of a WAL database whose `-wal` file is gone. The
+    /// read can make the `-wal` and `-shm` files and leave them when it
+    /// ends. The daemon takes them over at its next start.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Option<Self>, StateDbError> {
+        let path = path.as_ref().to_path_buf();
+        let mut journal = path.clone().into_os_string();
+        journal.push("-journal");
+        if PathBuf::from(journal).try_exists()? {
+            return Err(StateDbError::UnfinishedWrite);
+        }
+        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+        let mut connection = match Connection::open_with_flags(&path, flags) {
+            Ok(connection) => connection,
+            Err(_) if matches!(path.try_exists(), Ok(false)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        connection.execute_batch("PRAGMA query_only = ON;")?;
+        connection.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        configure_every_connection(&mut connection)?;
+        if !has_schema_meta(&connection)? {
+            return Ok(None);
+        }
+        match read_schema_version(&connection)? {
+            None => return Ok(None),
+            Some(found) if found != CURRENT_SCHEMA_VERSION => {
+                return Err(StateDbError::SchemaVersionMismatch {
+                    found,
+                    expected: CURRENT_SCHEMA_VERSION,
+                });
+            }
+            Some(_) => {}
+        }
+        Ok(Some(Self::from_parts(path, connection, Default::default())))
+    }
+
     fn over(path: PathBuf, mut connection: Connection) -> Result<Self, StateDbError> {
         configure_connection(&mut connection)?;
         ensure_schema(&mut connection)?;
-        let batch_guard = guard_the_batch(&mut connection)?;
+        Self::with_connection(path, connection)
+    }
 
-        Ok(Self {
+    fn with_connection(path: PathBuf, mut connection: Connection) -> Result<Self, StateDbError> {
+        let batch_guard = guard_the_batch(&mut connection)?;
+        Ok(Self::from_parts(path, connection, batch_guard))
+    }
+
+    fn from_parts(
+        path: PathBuf,
+        connection: Connection,
+        batch_guard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
             path,
             connection,
             batch_open: false,
@@ -462,7 +534,7 @@ impl DurableStateDb {
             batch_poisoned: false,
             #[cfg(test)]
             searches_for_rows_of_a_look: 0,
-        })
+        }
     }
 
     /// A private, process-local database: the inert runtime a parked
@@ -471,16 +543,7 @@ impl DurableStateDb {
         let mut connection = Connection::open_in_memory()?;
         configure_connection(&mut connection)?;
         ensure_schema(&mut connection)?;
-        let batch_guard = guard_the_batch(&mut connection)?;
-        Ok(Self {
-            path: PathBuf::from(":memory:"),
-            connection,
-            batch_open: false,
-            batch_guard,
-            batch_poisoned: false,
-            #[cfg(test)]
-            searches_for_rows_of_a_look: 0,
-        })
+        Self::with_connection(PathBuf::from(":memory:"), connection)
     }
 
     /// Starts a batch: every write until [`Self::commit_batch`] is one
@@ -5377,9 +5440,18 @@ fn guard_the_batch(
     Ok(guard)
 }
 
-fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError> {
+/// What a connection that only reads needs too.
+fn configure_every_connection(connection: &mut Connection) -> Result<(), StateDbError> {
+    // A connection that only reads waits for no write, but it can meet a
+    // short lock: while another connection builds the index of the log
+    // again, after a crash or when the last connection to it ended.
     connection.busy_handler(Some(wait_for_the_lock))?;
     connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    Ok(())
+}
+
+fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError> {
+    configure_every_connection(connection)?;
     // Two connections that make a new file a WAL file at the same moment
     // (the daemon and a command at a first start) both read it first.
     // SQLite refuses the second one at once instead of waiting, since it
@@ -5477,15 +5549,7 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
     // database of another layout must fail with the clean
     // `SchemaVersionMismatch` instead of whatever confusing SQLite
     // error a conflicting `CREATE TABLE / INDEX` would produce first.
-    let schema_meta_exists = transaction
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .is_some();
-    if schema_meta_exists
+    if has_schema_meta(&transaction)?
         && let Some(found) = read_schema_version(&transaction)?
         && found != CURRENT_SCHEMA_VERSION
     {
@@ -5701,6 +5765,17 @@ fn prune_quarantined(path: &Path, now: SystemTime) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+fn has_schema_meta(connection: &Connection) -> Result<bool, StateDbError> {
+    Ok(connection
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some())
 }
 
 fn read_schema_version(connection: &Connection) -> Result<Option<i64>, StateDbError> {
@@ -9315,15 +9390,22 @@ mod tests {
         assert!(DurableStateDb::open_existing(&damaged).is_err());
     }
 
-    #[test]
-    fn a_plain_open_refuses_a_database_of_another_schema_version() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let database_path = temp_dir.path().join("state/vapor.sqlite");
-        if let Some(parent) = database_path.parent() {
-            fs::create_dir_all(parent).expect("create parent directory");
-        }
+    fn file_names(folder: &Path) -> std::collections::BTreeSet<String> {
+        fs::read_dir(folder)
+            .expect("folder")
+            .map(|entry| {
+                let name = entry.expect("entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
 
-        let mut connection = Connection::open(&database_path).expect("open sqlite connection");
+    fn names(names: &[&str]) -> std::collections::BTreeSet<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    fn a_database_of_schema_version_99(path: &Path) {
+        let mut connection = Connection::open(path).expect("open sqlite connection");
         configure_connection(&mut connection).expect("configure connection");
         connection
             .execute_batch(
@@ -9334,7 +9416,225 @@ mod tests {
                  INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 99);",
             )
             .expect("seed future schema version");
+    }
+
+    fn stored_value(database: &DurableStateDb, key: &str) -> Option<String> {
+        database.state(key).expect("read").map(|entry| entry.value)
+    }
+
+    fn refused_as_read_only(error: &rusqlite::Error) -> bool {
+        error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly)
+    }
+
+    #[test]
+    fn a_read_only_open_of_no_database_makes_none_and_no_file() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.sqlite");
+        let found = |path: &Path| DurableStateDb::open_read_only(path).expect("an answer");
+        assert!(found(&path).is_none());
+        assert!(found(&temp.path().join("gone").join("vapor.sqlite")).is_none());
+        assert!(file_names(temp.path()).is_empty());
+
+        // The daemon made the file and has not set its journal mode yet.
+        fs::write(&path, b"").expect("made");
+        assert!(found(&path).is_none());
+        assert_eq!(file_names(temp.path()), names(&["vapor.sqlite"]));
+        assert!(fs::read(&path).expect("bytes").is_empty());
+
+        // The daemon set the WAL mode and has not made the schema yet, and
+        // the log is gone.
+        let mut connection = Connection::open(&path).expect("open");
+        configure_connection(&mut connection).expect("configure");
         drop(connection);
+        for log in ["vapor.sqlite-wal", "vapor.sqlite-shm"] {
+            let log = temp.path().join(log);
+            if log.exists() {
+                fs::remove_file(&log).expect("remove");
+            }
+        }
+        assert!(found(&path).is_none());
+
+        // A file that is there and is no database is an error.
+        let damaged = temp.path().join("damaged.sqlite");
+        std::fs::write(&damaged, [b'x'; 8192]).expect("damage");
+        assert!(DurableStateDb::open_read_only(&damaged).is_err());
+    }
+
+    #[test]
+    fn a_read_only_open_neither_waits_for_a_write_nor_holds_it_up_nor_writes() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.sqlite");
+        let mut made = DurableStateDb::open(&path).expect("made");
+        made.set_state("seen", "committed", SystemTime::UNIX_EPOCH)
+            .expect("stored");
+
+        // The daemon is in the middle of a write.
+        let mut daemon = Connection::open(&path).expect("open");
+        configure_connection(&mut daemon).expect("configure");
+        daemon
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO state_entries (key, value, updated_at_ms) VALUES ('later', 'new', 0);",
+            )
+            .expect("write");
+
+        let mut reader = DurableStateDb::open_read_only(&path)
+            .expect("opened")
+            .expect("there");
+        assert_eq!(stored_value(&reader, "seen").as_deref(), Some("committed"));
+        assert_eq!(stored_value(&reader, "later"), None);
+
+        // The write ends while the reader is open, and the reader sees it.
+        daemon.execute_batch("COMMIT").expect("commit");
+        assert_eq!(stored_value(&reader, "later").as_deref(), Some("new"));
+
+        // SQLite refuses every write through it.
+        let error = reader
+            .set_state("seen", "changed", SystemTime::UNIX_EPOCH)
+            .expect_err("refused");
+        assert!(
+            matches!(&error, StateDbError::Sql(sql) if refused_as_read_only(sql)),
+            "{error}"
+        );
+        let error = reader
+            .connection
+            .execute_batch("CREATE TABLE extra (value TEXT);")
+            .expect_err("refused");
+        assert!(refused_as_read_only(&error), "{error}");
+        assert_eq!(stored_value(&made, "seen").as_deref(), Some("committed"));
+    }
+
+    #[test]
+    fn a_read_only_open_leaves_a_database_of_another_schema_version_as_it_is() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.sqlite");
+        a_database_of_schema_version_99(&path);
+        let bytes = fs::read(&path).expect("bytes");
+
+        let error = DurableStateDb::open_read_only(&path).expect_err("another version");
+        assert!(matches!(
+            error,
+            StateDbError::SchemaVersionMismatch {
+                found: 99,
+                expected: CURRENT_SCHEMA_VERSION
+            }
+        ));
+        assert!(
+            fs::read(&path).expect("bytes") == bytes,
+            "the database changed"
+        );
+        let the_log = names(&["vapor.sqlite", "vapor.sqlite-shm", "vapor.sqlite-wal"]);
+        assert!(file_names(temp.path()).is_subset(&the_log));
+    }
+
+    #[test]
+    fn a_read_only_open_reads_the_log_of_a_writer_that_ended_and_never_checkpoints_it() {
+        let temp = TempDir::new().expect("temp dir");
+        let written = temp.path().join("written");
+        fs::create_dir(&written).expect("folder");
+        drop(DurableStateDb::open(written.join("vapor.sqlite")).expect("made"));
+
+        // A writer that ends with no checkpoint, as a daemon that was
+        // killed: the row is in the log only.
+        let mut writer = Connection::open(written.join("vapor.sqlite")).expect("open");
+        configure_connection(&mut writer).expect("configure");
+        writer
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )
+            .expect("no checkpoint");
+        writer
+            .execute(
+                "INSERT INTO state_entries (key, value, updated_at_ms) VALUES ('key', 'in the log', 0)",
+                [],
+            )
+            .expect("write");
+        drop(writer);
+
+        let copy_of = |files: &[&str]| {
+            let folder = temp.path().join(files.join("+"));
+            fs::create_dir(&folder).expect("folder");
+            for name in files {
+                fs::copy(written.join(name), folder.join(name)).expect("copy");
+            }
+            folder.join("vapor.sqlite")
+        };
+        // The crash leaves the database and its log, and no shared index.
+        let crashed = copy_of(&["vapor.sqlite", "vapor.sqlite-wal"]);
+        let bytes = fs::read(&crashed).expect("bytes");
+        let reader = DurableStateDb::open_read_only(&crashed)
+            .expect("opened")
+            .expect("there");
+        assert_eq!(stored_value(&reader, "key").as_deref(), Some("in the log"));
+        drop(reader);
+        assert!(
+            fs::read(&crashed).expect("bytes") == bytes,
+            "the log was checkpointed"
+        );
+        let the_log = names(&["vapor.sqlite", "vapor.sqlite-shm", "vapor.sqlite-wal"]);
+        assert!(file_names(crashed.parent().expect("folder")).is_subset(&the_log));
+        let daemon = DurableStateDb::open(&crashed).expect("the next start");
+        assert_eq!(stored_value(&daemon, "key").as_deref(), Some("in the log"));
+
+        // A database in WAL mode whose log is gone reads too.
+        let alone = copy_of(&["vapor.sqlite"]);
+        let reader = DurableStateDb::open_read_only(&alone)
+            .expect("opened")
+            .expect("there");
+        assert_eq!(stored_value(&reader, "key"), None);
+    }
+
+    #[test]
+    fn a_read_only_open_does_not_read_while_a_journal_waits_to_take_a_write_back() {
+        let temp = TempDir::new().expect("temp dir");
+        let written = temp.path().join("written");
+        fs::create_dir(&written).expect("folder");
+
+        // A write in the rollback journal mode that stopped in the middle:
+        // its pages are in the database, and the journal holds what they
+        // were.
+        let writer = Connection::open(written.join("vapor.sqlite")).expect("open");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE t (value TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+                 INSERT INTO t SELECT 'row ' || i FROM n;
+                 BEGIN;
+                 UPDATE t SET value = 'changed';",
+            )
+            .expect("write");
+        writer.cache_flush().expect("pages in the database");
+        // A copy can drop the locks of the writer, which is not used again.
+        let stopped = temp.path().join("stopped");
+        fs::create_dir(&stopped).expect("folder");
+        for name in ["vapor.sqlite", "vapor.sqlite-journal"] {
+            let bytes = fs::read(written.join(name)).expect("read");
+            fs::write(stopped.join(name), bytes).expect("copy");
+        }
+        drop(writer);
+
+        let path = stopped.join("vapor.sqlite");
+        let bytes = fs::read(&path).expect("bytes");
+        let error = DurableStateDb::open_read_only(&path).expect_err("not read");
+        assert!(matches!(error, StateDbError::UnfinishedWrite), "{error}");
+        assert!(
+            fs::read(&path).expect("bytes") == bytes,
+            "the journal was replayed"
+        );
+        assert_eq!(
+            file_names(&stopped),
+            names(&["vapor.sqlite", "vapor.sqlite-journal"])
+        );
+    }
+
+    #[test]
+    fn a_plain_open_refuses_a_database_of_another_schema_version() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let database_path = temp_dir.path().join("state").join("vapor.sqlite");
+        fs::create_dir_all(temp_dir.path().join("state")).expect("create parent directory");
+        a_database_of_schema_version_99(&database_path);
 
         let error = DurableStateDb::open(&database_path).expect_err("schema mismatch should fail");
         assert!(matches!(
