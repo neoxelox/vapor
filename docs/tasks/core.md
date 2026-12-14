@@ -27,21 +27,6 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
-- [ ] P-69 In `pull-only`, compare a file before the download that a
-      local event asks for. Today the mirror answers a change that this
-      device reports at a path with a download of that file in full,
-      also when its bytes are the ones of the cloud.
-      - Seen: in a test with a stand-in watcher, which reports a folder
-        as renamed when a file lands in it. A `pull-only` device then
-        downloaded again each file that it held in that folder, and no
-        byte changed.
-      - Not checked: how often macOS or Linux reports such an event in
-        a real mirror, and what one costs with a large file.
-      - Done when: a local event at a file that did not change starts
-        no download (the size and the times that the index holds answer
-        it, or a hash on a worker), an edit here is still undone, and a
-        test counts the downloads. Found while a folder that the cloud
-        renames during a download got its wait, 2026-12-11.
 
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
@@ -922,6 +907,14 @@ is not counted as open work (`README.md`).
       Mac app logs a WARNING when the daemon stops during a read of the
       Diagnostics pane. Found by the review of the pull request that
       builds the Diagnostics pane, 2026-12-14.
+- [ ] P-89 In `pull-only`, compare a file larger than one hash step
+      (8 MiB) before the download that a local event asks for, when the
+      file has the size of its index row and a new time. Today a worker
+      reads such a file up to that size only, so a larger one downloads
+      in full, also when its bytes are the ones of the cloud. The idea:
+      hash it in the streaming hash stage of uploads, which reads any
+      size. Found by the fix that compares a file before such a
+      download, 2026-12-14.
 - [ ] P-91 Ignore the AppleDouble files that macOS writes on FAT and
       exFAT. Such a volume keeps no extended attributes, so macOS puts
       those of a file into a `._<name>` file next to it. Vapor syncs

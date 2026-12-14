@@ -126,7 +126,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S153",
             name: "pull-only-counts-no-revert-for-what-it-does-not-replace",
-            proves: "a pull-only first sync onto a local folder that holds the same files counts no mirror revert in `vapor status`; a touch of a file (the same bytes at a new time) that the mirror puts back counts none; an edit that the mirror puts back counts one",
+            proves: "a pull-only first sync onto a local folder that holds the same files counts no mirror revert in `vapor status`; a touch of a file (the same bytes at a new time) brings no download and counts none; an edit that the mirror puts back counts one",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: pull_only_counts_no_revert_for_what_it_does_not_replace,
@@ -345,6 +345,14 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
             expect: Expect::Pass,
             run: case_collision_untouched,
+        },
+        Scenario {
+            id: "S235",
+            name: "mirror-compares-before-it-downloads",
+            proves: "a pull-only mirror compares a file that this device reports as changed before it downloads it: the same bytes written in place and a change of mode bring no download, and the file keeps its inode; other bytes of the same size bring the content of the cloud back",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: mirror_compares_before_it_downloads,
         },
     ]
 }
@@ -1057,23 +1065,40 @@ fn pull_only_counts_no_revert_for_what_it_does_not_replace(ctx: &mut Ctx) -> Res
         "the mirror replaced nothing, and status counts {counted} reverts"
     );
 
-    // A touch: the same bytes at a time an hour ahead. The mirror puts
-    // the cloud file back, which gives it a time of now. The wait keeps
-    // a margin: a filesystem that keeps a coarser time than the touch
-    // rounds the hour down a little, and that is no file put back.
+    // A touch: the same bytes at a time an hour ahead. The file still
+    // holds what the index row saw, so the mirror compares it and
+    // downloads nothing. A file put back would have a time of now. The
+    // margin lets a filesystem keep a coarser time than the touch.
     let touched = home.local.join("a.txt");
+    let log = home.daemon_log();
+    let compared = format!("nothing to download. path={}", touched.display());
+    let compares = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|logged| logged.contains(&compared))
+            .count()
+    };
+    let seen = compares();
     let ahead = std::time::SystemTime::now() + Duration::from_secs(3600);
     fs::File::options()
         .write(true)
         .open(&touched)?
         .set_modified(ahead)?;
     let put_back_before = ahead - Duration::from_secs(60);
-    ctx.wait_until(CONVERGE_TIMEOUT, "the touched file put back", || {
+    let put_back = || {
         fs::metadata(&touched)
             .and_then(|metadata| metadata.modified())
             .is_ok_and(|modified| modified < put_back_before)
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "the mirror answers the touch", || {
+        compares() > seen || put_back()
     })?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !put_back() && read_string(&touched)? == "the same a.txt on both sides\n",
+        "a touch must bring no download, and the mirror put the file back"
+    );
     let counted = reverts(ctx)?;
     ensure!(
         counted == 0,
@@ -3358,4 +3383,88 @@ fn case_collision(ctx: &mut Ctx) -> Result<(), Failure> {
     // epilogue; then the drop detaches it.
     ctx.keep_alive(Box::new(image));
     Ok(())
+}
+
+#[cfg(unix)]
+fn mirror_compares_before_it_downloads(ctx: &mut Ctx) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = ctx.primary.clone();
+    let body = "the bytes of the cloud\n";
+    fs::create_dir_all(&home.local)?;
+    write_file(&home.cloud.join("same.txt"), body)?;
+    write_file(&home.cloud.join("other.txt"), body)?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "pull-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    let (same, other) = (home.local.join("same.txt"), home.local.join("other.txt"));
+    ctx.wait_exists(&same, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&other, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let log = home.daemon_log();
+    let compares = || {
+        let line = format!("nothing to download. path={}", same.display());
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|logged| logged.contains(&line))
+            .count()
+    };
+    // A download lands as a new file, so a new inode is a download.
+    let inode = inode_of(&same)?;
+    let replaced = || inode_of(&same).is_ok_and(|now| now != inode);
+    let downloads_nothing = |ctx: &Ctx, seen: usize, what: &str| {
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            &format!("the mirror answers {what}"),
+            || compares() > seen || replaced(),
+        )?;
+        ensure!(
+            !replaced(),
+            "{what} must bring no download, and a download replaced the file"
+        );
+        wait::hold_for(
+            Duration::from_secs(5),
+            &format!("{what}: no download replaces the file later"),
+            || !replaced(),
+        )
+    };
+
+    // The same bytes, written in place: a new time and no new byte. A
+    // worker reads the file, and the mirror downloads nothing.
+    let seen = compares();
+    write_file(&same, body)?;
+    downloads_nothing(ctx, seen, "the same bytes written in place")?;
+
+    // A change of mode changes no byte and no time: the index row
+    // answers, with no read. It comes after the write above on purpose.
+    // Right after a download, the file still has the size and the time
+    // that the daemon wrote, and the record of the daemon's own writes
+    // takes a change of mode in that window as its own echo, so no
+    // download is asked for at all and the step would prove nothing.
+    let seen = compares();
+    fs::set_permissions(&same, fs::Permissions::from_mode(0o600))?;
+    downloads_nothing(ctx, seen, "a change of mode")?;
+
+    // Other bytes of the same size: the mirror brings the cloud back.
+    write_file(&other, body.to_uppercase())?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the mirror brings the bytes of the cloud back over an edit of the same size",
+        || read_string(&other).is_ok_and(|text| text == body),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&same)? == body
+            && read_string(&home.cloud.join("same.txt"))? == body
+            && read_string(&home.cloud.join("other.txt"))? == body,
+        "the cloud and this device must hold the bytes of the cloud"
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn mirror_compares_before_it_downloads(_ctx: &mut Ctx) -> Result<(), Failure> {
+    Err(Failure::new("the scenario needs a Unix host"))
 }

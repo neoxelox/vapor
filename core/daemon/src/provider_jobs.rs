@@ -362,6 +362,10 @@ pub(crate) struct ProbeRequest {
     /// deletion applies to a local file only while the file holds the
     /// bytes last synced, and the tick thread reads no file.
     pub local_hashes_if_absent: Option<crate::local_hash::TouchedFileCheck>,
+    /// Local files to read when the stat finds a file: a mirror fetches
+    /// nothing for a file here that holds the bytes the cloud holds, and
+    /// the tick thread reads no file.
+    pub local_hashes_if_a_file: Option<crate::local_hash::TouchedFileCheck>,
     /// A second object to stat: the name a cloud-side move would have
     /// left. A new object that has a synced twin is a move only when
     /// the twin's own object is gone; with both there, it is a copy.
@@ -1513,14 +1517,18 @@ fn run_probe(
         || (request.local_hashes_if_absent.is_some()
             && matches!(&stat, Some(Ok(Some(entry)))
                 if entry.kind == vapor_providers::RemoteEntryKind::Directory));
-    let local_hashes = match &request.local_hashes_if_absent {
-        Some(check) if file_is_gone => check.run(may_hash),
-        _ => crate::local_hash::LocalHashes::default(),
-    };
     // A file at the path is asked about too: a mirror removes a folder
     // of this device that a file of the cloud took the name of.
     let found_a_file = matches!(&stat, Some(Ok(Some(entry)))
         if entry.kind == vapor_providers::RemoteEntryKind::File);
+    let local_hashes = match (
+        &request.local_hashes_if_absent,
+        &request.local_hashes_if_a_file,
+    ) {
+        (Some(check), _) if file_is_gone => check.run(may_hash),
+        (_, Some(check)) if found_a_file => check.run(may_hash),
+        _ => crate::local_hash::LocalHashes::default(),
+    };
     // After the stat: a root swapped between the two calls is caught,
     // which the other order would miss.
     let cloud_root_identity = match &request.cloud_root_identity_of {
@@ -2817,6 +2825,7 @@ mod tests {
                 want_subtree_listing: false,
                 stat_also: None,
                 local_hashes_if_absent: None,
+                local_hashes_if_a_file: None,
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
             }),

@@ -309,6 +309,14 @@ pub fn scenarios() -> Vec<Scenario> {
                 with_the_cloud_in_mind(cloud_folders_are_listed_before_a_profile_exists(ctx))
             },
         },
+        Scenario {
+            id: "S236",
+            name: "drive-mirror-compares-before-it-downloads",
+            proves: "with Google Drive, a pull-only mirror compares a file before it downloads it: the same bytes written in place, a change of mode, a new version in Drive with the same bytes, and the same bytes in place again bring no download, no request for content, and no new inode; after the new version, the md5 that the stat of Drive gives answers for it; other bytes of the same size bring the content of the cloud back with a download",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(mirror_compares_before_it_downloads(ctx)),
+        },
     ]
 }
 
@@ -3035,6 +3043,201 @@ fn cloud_folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(),
     wait_for_the_cloud(TO_THE_CLOUD, "kept.txt in the new cloud folder", || {
         Ok(side.read("kept.txt")?.as_deref() == Some(document("kept").as_slice()))
     })
+}
+
+#[cfg(unix)]
+fn mirror_compares_before_it_downloads(ctx: &mut Ctx) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (home, cloud) = drive_profile(ctx)?;
+    let body = "the bytes of the cloud\n";
+    cloud.write("same.txt", body.as_bytes())?;
+    cloud.write("other.txt", body.as_bytes())?;
+    ctx.cli_for(&home).config_set("syncMode", "pull-only")?;
+    let sign_in = ctx.drive()?.sign_in()?;
+    ctx.drive_sign_in(&home, &sign_in.document())?;
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    ctx.confirm_one_way(&home)?;
+    ctx.cli_for(&home)
+        .wait_run_state(constants::run_state::RUNNING, STARTUP)?;
+    let (same, other) = (home.local.join("same.txt"), home.local.join("other.txt"));
+    ctx.wait_exists(&same, FROM_THE_CLOUD)?;
+    ctx.wait_exists(&other, FROM_THE_CLOUD)?;
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    let log = home.daemon_log();
+    let logged = |parts: &[&str]| {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|logged| parts.iter().all(|part| logged.contains(part)))
+            .count()
+    };
+    let compare_line = format!("nothing to download. path={} read=", same.display());
+    let compares = || logged(&[compare_line.as_str()]);
+    // The requests that the daemon sent, by kind, as status shows them:
+    // a snapshot that the daemon publishes at the tick after its work
+    // ends, so a count can trail a file that just landed.
+    let counts = |ctx: &Ctx| -> Result<Vec<(String, u64)>, Failure> {
+        let status = ctx
+            .cli_for(&home)
+            .status()
+            .ok_or_else(|| Failure::new("the daemon gave no status"))?;
+        Ok(status
+            .profiles
+            .iter()
+            .flat_map(|profile| &profile.requests)
+            .map(|count| (count.kind.clone(), count.sent))
+            .collect())
+    };
+    let downloads_in = |counts: &[(String, u64)]| -> u64 {
+        counts
+            .iter()
+            .filter(|(kind, _)| kind == constants::request_kind::DOWNLOAD)
+            .map(|(_, sent)| sent)
+            .sum()
+    };
+    // The requests for the content of a file that the daemon sent.
+    let downloads = |ctx: &Ctx| counts(ctx).map(|counts| downloads_in(&counts));
+    let listed = |counts: &[(String, u64)]| {
+        counts
+            .iter()
+            .map(|(kind, sent)| format!("{kind}={sent}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // A download lands as a new file, so a new inode is a download.
+    let inode = inode_of(&same)?;
+    let replaced = || inode_of(&same).is_ok_and(|now| now != inode);
+    let downloads_nothing = |ctx: &Ctx, answered: &dyn Fn() -> bool, what: &str| {
+        let requested = downloads(ctx)?;
+        ctx.wait_until(
+            FROM_THE_CLOUD,
+            &format!("the mirror answers {what}"),
+            || answered() || replaced(),
+        )?;
+        ensure!(
+            !replaced(),
+            "{what} must bring no download, and a download replaced the file"
+        );
+        wait::hold_for(
+            Duration::from_secs(5),
+            &format!("{what}: no download replaces the file later"),
+            || !replaced(),
+        )?;
+        ensure!(
+            fs::read_to_string(&same)? == body,
+            "{what} must leave the bytes of the file as they are"
+        );
+        let after = downloads(ctx)?;
+        ensure!(
+            after == requested,
+            "{what} must ask Drive for no content: {requested} requests for content before, {after} after"
+        );
+        Ok(())
+    };
+
+    // The two downloads of the first sync are in the counts: a read of
+    // the counts that sees none would make each check of no request for
+    // content below an empty one.
+    let first = ctx.wait_until(
+        FROM_THE_CLOUD,
+        "status counts the two downloads of the first sync",
+        || downloads(ctx).is_ok_and(|sent| sent >= 2),
+    );
+    let at_the_start = counts(ctx)?;
+    ctx.note(format!(
+        "requests after the first sync: {}",
+        listed(&at_the_start)
+    ));
+    first.map_err(|failure| {
+        Failure::new(format!(
+            "{}; status counts {}",
+            failure.message,
+            listed(&at_the_start)
+        ))
+    })?;
+
+    // The same bytes, written in place: a new time and no new byte. The
+    // stat of the Drive object has the size and the time of the row,
+    // and a worker reads the file here.
+    let seen = compares();
+    write_file(&same, body)?;
+    downloads_nothing(
+        ctx,
+        &|| compares() > seen,
+        "the same bytes written in place",
+    )?;
+
+    // A change of mode changes no byte and no time. It comes after the
+    // write above on purpose: right after a download, the record of the
+    // daemon's own writes takes such a change as its own echo, so no
+    // download is asked for at all and the step would prove nothing.
+    let seen = compares();
+    fs::set_permissions(&same, fs::Permissions::from_mode(0o600))?;
+    downloads_nothing(ctx, &|| compares() > seen, "a change of mode")?;
+
+    // Another device writes the same bytes to Drive: the object gets a
+    // new time and keeps its md5. The feed finds the md5 of the row and
+    // asks for nothing, so the row keeps the old time of the cloud.
+    let feed_line =
+        "Suppressed remote change as an echo of the daemon's own write. remote_path=same.txt";
+    let (fed, seen) = (logged(&[feed_line]), compares());
+    cloud.write("same.txt", body.as_bytes())?;
+    downloads_nothing(
+        ctx,
+        &|| logged(&[feed_line]) > fed || compares() > seen,
+        "a new version in Drive with the same bytes",
+    )?;
+
+    // The same bytes in place again. The stat of the Drive object has a
+    // time that the row does not, so only the md5 that the stat gives
+    // tells the mirror that the object holds what this device has.
+    let by_the_md5 = || logged(&[compare_line.as_str(), "cloud_hash_compared=true"]);
+    let seen = by_the_md5();
+    write_file(&same, body)?;
+    downloads_nothing(
+        ctx,
+        &|| by_the_md5() > seen,
+        "the same bytes in place, with a row of an older version in Drive",
+    )?;
+
+    // Other bytes of the same size: the mirror brings the cloud back,
+    // with a download.
+    let requested = downloads(ctx)?;
+    write_file(&other, body.to_uppercase())?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the mirror brings the bytes of the cloud back over an edit of the same size",
+        || fs::read_to_string(&other).is_ok_and(|text| text == body),
+    )?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "status counts the download that brought the bytes of the cloud back",
+        || downloads(ctx).is_ok_and(|sent| sent > requested),
+    )
+    .map_err(|failure| {
+        let now = counts(ctx)
+            .map(|counts| listed(&counts))
+            .unwrap_or_default();
+        Failure::new(format!(
+            "{}; status counts {now}, and {requested} downloads before the edit",
+            failure.message
+        ))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        fs::read_to_string(&same)? == body
+            && cloud.read("same.txt")?.as_deref() == Some(body.as_bytes())
+            && cloud.read("other.txt")?.as_deref() == Some(body.as_bytes()),
+        "the cloud and this device must hold the bytes of the cloud"
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn mirror_compares_before_it_downloads(_ctx: &mut Ctx) -> Result<(), Failure> {
+    Err(Failure::new("the scenario needs a Unix host"))
 }
 
 #[cfg(test)]

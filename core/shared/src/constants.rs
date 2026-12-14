@@ -2043,6 +2043,10 @@ pub mod engine {
     /// volume waits before it looks again, while the throttle is
     /// `Suspended`.
     pub const SUSPENDED_COPY_WAIT_SECONDS: u64 = 30;
+    /// How long a `pull-only` download whose file here only its content
+    /// can compare waits before it looks again, while the throttle
+    /// allows no read of a file.
+    pub const SUSPENDED_READ_WAIT_SECONDS: u64 = 30;
     /// How long the removal of a cloud folder waits, at least, while
     /// removals of its entries are still in the queue.
     pub const FOLDER_DELETE_WAIT_SECONDS: u64 = 2;

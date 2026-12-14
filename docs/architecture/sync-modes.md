@@ -130,7 +130,12 @@ profile's resolved settings. The engine consults it at these points (see
 - **Local→remote suppression** (`pull-only`): local watcher events do not
   produce upload / remote-delete / remote-rename intents. A local edit
   instead schedules a *restore-from-cloud* reconcile of that path so the
-  replica converges back to the source.
+  replica converges back to the source. The restore downloads nothing
+  for a file that still holds what the index row last saw while the
+  cloud object does too (`data-flow.md` §Sync modes): an event that
+  changed no byte costs a stat and, for a file with a new time, a read
+  of the file on a worker. An edit here that keeps the size and the
+  time of the file is not undone, by an event or by a scan.
 - **Remote→local suppression** (`push-only`): the remote poll/apply pipeline
   does not write, delete, or revert anything locally.
 - **Strict-mirror reconcile**: whole-scope and subtree reconcile compare the
@@ -308,7 +313,9 @@ warning is answered):
 
 - `pull-only`: a local edit is reverted to the cloud canonical; a local-only
   file is removed; a cloud deletion removes the local copy; no upload ever
-  occurs.
+  occurs; an event at a file that holds the bytes of the cloud downloads
+  nothing (S235; S236 with Google Drive, where the md5 of the Drive stat
+  answers for a new version with the same bytes).
 - `push-only`: a remote edit is overwritten by the local canonical; a
   cloud-only file is removed; a local deletion removes the cloud copy; no
   download ever occurs; a file whose bytes the cloud holds is not sent,
