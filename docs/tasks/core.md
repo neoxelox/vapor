@@ -46,6 +46,19 @@ are never reused.
         as for the name collision in the other direction and for E-7. A
         test with the filesystem provider on a disk that folds case
         shows the question and no upload tried again.
+- [ ] P-92 Fold names as the volume does when Vapor reads how the disk
+      spells a path. `fold_name` (`core/shared/src/paths.rs`) takes the
+      lowercase of each character, and APFS folds by the full Unicode
+      rules: a capital sigma and a final sigma are one letter there.
+      - Seen: in the third review of the check of hidden spellings. With
+        the rule `οδος/` and a folder `οδος` here, a cloud file
+        `ΟΔΟΣ/a.txt` reads as spelled as written. The check finds no
+        other spelling, and the download lands in the hidden folder. An
+        upload from it and a removal in it pass the check too.
+      - Done when: the compare of two spellings folds as the volume
+        does, and a test with the rule `οδος/`, the folder `οδος` here,
+        and a download of `ΟΔΟΣ/a.txt` shows that nothing lands in the
+        folder.
 
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)

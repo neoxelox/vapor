@@ -1308,9 +1308,19 @@ impl ReconcileWalker {
     ) -> Result<(), WalkError> {
         let OutOfSight { hidden, left_out } = out_of_sight;
         // A file that is here with no rule on it is watched again: its
-        // row says what this device did to it from now on.
-        for name in state_db.sync_index_hidden_files_in(directory)? {
-            if !hidden.contains(&name)
+        // row says what this device did to it from now on. The rules
+        // judge the names of a folder that the disk spells in another
+        // way only under that spelling, which this walk does not list:
+        // there the marks stay, and keep their rows from being evidence.
+        let hidden_files = state_db.sync_index_hidden_files_in(directory)?;
+        let spelled_as_listed = hidden_files.is_empty()
+            || !matches!(
+                crate::name_collision::local_spelling(directory),
+                crate::name_collision::LocalSpelling::Other(_)
+            );
+        for name in hidden_files {
+            if spelled_as_listed
+                && !hidden.contains(&name)
                 && !self.outside_the_pass(directory, &name)
                 && pairs.get(&name).is_some_and(|pair| pair.local.is_some())
             {
@@ -6185,6 +6195,60 @@ mod tests {
                     fixture.local_root.join("logs")
                 ),
             ]
+        );
+    }
+
+    /// A walk that starts under capitals of a folder other than the ones
+    /// of the disk, which a rule hides, lists the files of that folder
+    /// with no rule on their names. Their rows keep the mark: the rules
+    /// judge the folder under the spelling of the disk, and a row with
+    /// no mark is evidence for a removal in the cloud.
+    #[test]
+    fn a_walk_under_other_capitals_of_a_hidden_folder_keeps_the_marks_of_its_rows() {
+        let mut fixture = Fixture::new();
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        let file = seed_synced_on_both_sides(&mut fixture, "Photos/sub/f00.txt", b"photo");
+        std::fs::rename(
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        )
+        .expect("local rename");
+        fixture
+            .state_db
+            .mark_sync_index_hidden(&file, ts(0))
+            .expect("the mark of a cloud removal under hidden capitals");
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions {
+                    post_user_rules: vec!["photos/".to_string()],
+                    ..Default::default()
+                },
+            ),
+        );
+        let start = fixture.local_root.join("Photos/sub");
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &start, Some(filter));
+        let done = (0..64).any(|_| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        });
+
+        assert!(done, "the walk ends");
+        assert!(
+            fixture.state_db.sync_index_was_hidden(&file).expect("mark"),
+            "the row keeps its mark"
         );
     }
 
