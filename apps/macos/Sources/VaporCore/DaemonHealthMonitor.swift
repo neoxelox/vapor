@@ -111,8 +111,10 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// What a status says about the questions that wait: how many each
   /// profile has, the revision of them, and why a profile is in error,
   /// which names the question that holds it. The revision moves at each
-  /// change of a question, the new words of one included, so the same
-  /// key means the same list and the list is not read again.
+  /// change of what the state database holds of a question, its words
+  /// included, so the words and the numbers here stay current. It does
+  /// not move when the CLI derives another `loss` or `mark` at the
+  /// read, which is why the Decisions pane reads its own list.
   private struct QuestionCount: Equatable {
     let profileId: String
     let count: UInt64

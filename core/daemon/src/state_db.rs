@@ -5024,8 +5024,9 @@ impl DurableStateDb {
     /// `changed` of them: a write that changed none moves nothing. Every
     /// write of `pending_decisions` calls it. The value is the time of
     /// the change, or one more than the last when the clock gives no
-    /// later time. A database that replaces one that was set aside so
-    /// starts above every value of the old one.
+    /// later time, and never below 1, the first value after none. A
+    /// database that replaces one that was set aside so starts above
+    /// every value of the old one.
     fn step_decisions_revision(
         &mut self,
         changed: usize,
@@ -5036,9 +5037,9 @@ impl DurableStateDb {
         }
         self.connection
             .prepare_cached(
-                "INSERT INTO state_entries (key, value, updated_at_ms) VALUES (?1, ?2, ?2)
+                "INSERT INTO state_entries (key, value, updated_at_ms) VALUES (?1, MAX(?2, 1), ?2)
                  ON CONFLICT(key) DO UPDATE SET
-                     value = MAX(CAST(value AS INTEGER) + 1, ?2),
+                     value = MAX(CAST(value AS INTEGER) + 1, ?2, 1),
                      updated_at_ms = ?2",
             )?
             .execute(params![
@@ -9547,6 +9548,19 @@ mod tests {
         assert!(
             tally.revision > unchanged.revision,
             "{tally:?} after {unchanged:?}"
+        );
+
+        // A first question at the start of the clock still moves it
+        // above "no question yet".
+        let mut at_the_start =
+            DurableStateDb::open(temp_dir.path().join("start.sqlite")).expect("open");
+        ask(&mut at_the_start, "conflict", "/r/a.txt", 0);
+        assert_eq!(
+            at_the_start.decisions_tally().expect("tally"),
+            DecisionsTally {
+                open: 1,
+                revision: 1
+            }
         );
     }
 

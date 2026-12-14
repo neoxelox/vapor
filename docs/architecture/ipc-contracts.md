@@ -216,9 +216,12 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 - `decisionsRevision` on a profile row is a number that goes up at each
   change of a question of this profile: one that comes, is answered,
   opens again, gets other words, or ends. A surface compares it only
-  for equality: with the same number and the same `decisions`, the
-  list of `vapor decisions list --json` is the same, and a surface
-  does not read it again. It is 0 before the first question.
+  for equality, and it is 0 before the first question. It covers what
+  the state database holds of the questions: which are open, and their
+  words, options, and evidence. It does not cover what `vapor
+  decisions list` derives at the read, so the `loss` of an option, the
+  `mark`, and a conflict that is settled on disk can change with the
+  same number.
 - `blocked` counts the files that cannot be synced for now: a queued
   item that failed `BLOCKED_AFTER_ATTEMPTS` (5) times in a row, with the
   tries minutes apart (a file that cannot be read, a target that is
