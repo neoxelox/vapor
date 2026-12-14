@@ -28,6 +28,10 @@ extension AppShellViewModel {
   public func handleMainWindowClosed() {
     isMainWindowOpen = false
     userOpensMainWindow = false
+    // The setup window keeps the app in the Dock.
+    guard setup == nil else {
+      return
+    }
     lifecycleCoordinator?.handleMainWindowClosed()
   }
 

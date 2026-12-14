@@ -9,10 +9,12 @@ struct ProfileSwitcher: View {
   @ObservedObject var viewModel: AppShellViewModel
 
   var body: some View {
-    ProfilePopUpButton(content: content) { viewModel.selectProfile($0) }
-      // SwiftUI sets the enabled state of the button itself.
-      .disabled(content.entries.isEmpty)
-      .frame(maxWidth: .infinity)
+    ProfilePopUpButton(content: content, select: { viewModel.selectProfile($0) }) {
+      viewModel.openSetup()
+    }
+    // SwiftUI sets the enabled state of the button itself.
+    .disabled(content.entries.isEmpty)
+    .frame(maxWidth: .infinity)
   }
 
   private var content: ProfilePopUpButton.Content {
@@ -29,6 +31,7 @@ struct ProfileSwitcher: View {
       },
       selectedID: viewModel.profileSelection.selectedID,
       placeholder: viewModel.noProfileText,
+      addProfile: viewModel.localized("setup_add_profile"),
       label: viewModel.selectedProfile.map {
         viewModel.localized(
           "profile_switcher_label_format",
@@ -55,21 +58,36 @@ private struct ProfilePopUpButton: NSViewRepresentable {
     var selectedID: SyncProfile.ID?
     /// Shown while there is nothing to choose from.
     var placeholder: String
+    /// The last item, after the profiles.
+    var addProfile: String
     var label = ""
   }
 
   let content: Content
   let select: (SyncProfile.ID) -> Void
+  let addProfile: () -> Void
 
   @MainActor
   final class Coordinator: NSObject {
     var content: Content?
     var select: (SyncProfile.ID) -> Void = { _ in }
+    var addProfile: () -> Void = {}
 
     @objc func choose(_ button: NSPopUpButton) {
       if let id = button.selectedItem?.representedObject as? SyncProfile.ID {
         select(id)
+        return
       }
+      // "Add profile…" is no profile: the button stays on the one it
+      // showed.
+      if let selected = content?.selectedID,
+        let index = button.menu?.items.firstIndex(where: {
+          $0.representedObject as? SyncProfile.ID == selected
+        })
+      {
+        button.selectItem(at: index)
+      }
+      addProfile()
     }
   }
 
@@ -90,6 +108,7 @@ private struct ProfilePopUpButton: NSViewRepresentable {
 
   func updateNSView(_ button: NSPopUpButton, context: Context) {
     context.coordinator.select = select
+    context.coordinator.addProfile = addProfile
     // The state of the app changes often; the menu only with this.
     guard context.coordinator.content != content else {
       return
@@ -110,6 +129,13 @@ private struct ProfilePopUpButton: NSViewRepresentable {
       if entry.id == content.selectedID {
         button.select(item)
       }
+    }
+    // With no profile the Overview sets Vapor up.
+    if !content.entries.isEmpty {
+      button.menu?.addItem(.separator())
+      let add = NSMenuItem(title: content.addProfile, action: nil, keyEquivalent: "")
+      add.setAccessibilityIdentifier(AccessibilityID.Sidebar.addProfile)
+      button.menu?.addItem(add)
     }
     button.setAccessibilityLabel(content.label)
   }

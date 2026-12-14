@@ -23,7 +23,8 @@ use crate::guest::{Guest, Session, guest_results, guest_stage};
 use crate::host::Load;
 use crate::places::{self, Claim, Files, Place, Places, Processes, Ps};
 use crate::scenario::{
-    APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, PREVIOUS_INSTALLER, Scenario, Start,
+    APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, PREVIOUS_INSTALLER, SETUP_CANCEL,
+    SETUP_WINDOW, Scenario, Start,
 };
 use crate::scenarios::{self, install::E2E_BINARIES};
 use crate::service_contract;
@@ -564,10 +565,19 @@ fn reset(ctx: &Ctx, start: Start) -> Result<(), Failure> {
         "the app and the daemon of the earlier scenario to end",
         || !ctx.process_runs("Vapor") && !ctx.process_runs("vapord"),
     )?;
-    if start == Start::Profile {
-        ctx.set_profile()?;
+    match start {
+        Start::Profile => ctx.set_profile()?,
+        // An install whose last profile went: the service stays, and the
+        // app opened its setup at its first start already. The first
+        // start of a new install is a scenario of its own.
+        Start::Unconfigured => drop(ctx.vapor_ok("service install")?),
     }
     ctx.launch_app()?;
+    if start == Start::Unconfigured {
+        ctx.app().wait_for(SETUP_WINDOW, None)?;
+        ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;
+        ctx.app().wait_gone(SETUP_WINDOW, None)?;
+    }
     ctx.wait_service_running()?;
     ui::close_notifications(ctx.guest);
     Ok(())
@@ -1151,13 +1161,17 @@ pub fn manual_guest(
         let ctx = Ctx::new(&mut guest, &copy, &build, "session")?;
         ctx.install()?;
         ctx.launch_app()?;
-        ctx.wait_service_running()
+        // A new install has no profile: its first start opens the setup
+        // and registers nothing before Start.
+        ctx.app().wait_for(SETUP_WINDOW, None).map(drop)
     })();
     if let Err(failure) = ready {
         let _ = places.locked(|| guest.destroy());
         return Err(failure);
     }
-    println!("[vm] the guest `{name}` runs with this build installed and the app started.");
+    println!(
+        "[vm] the guest `{name}` runs with this build installed and the app started, in its setup window."
+    );
     if internet {
         println!("  it has a route to the Internet, for a test that needs it");
     }

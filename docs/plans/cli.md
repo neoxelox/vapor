@@ -61,7 +61,7 @@ vapor auth login [--profile <id>] [--provider <provider>] [--json]
 vapor auth logout [--profile <id>]
 vapor auth status [--profile <id>] [--json]  # signed-in / signed-out / not-needed, and what waits for its profile; never the token
 vapor auth account [--profile <id>] [--json] # the account of the sign-in, as the cloud says it
-vapor service bootstrap                 # install+start only when autolaunch is enabled
+vapor service bootstrap                 # install+start only with a profile and autolaunch on
 vapor service install                   # native ServiceInstaller, with the supervisor (--linger on|off on Linux)
 vapor service uninstall                 # stops the daemon and removes the service
 vapor service start|stop|restart|status
@@ -152,7 +152,9 @@ profile without it.
   proven to be this install's, is never changed: the command refuses,
   or for `false` writes the key and says that the job stays. A `HOME`
   that is not the home of the account reaches no service manager.
-  `service bootstrap` removes nothing.
+  `service bootstrap` removes nothing. On an install with no profile
+  it registers nothing either and answers `not-set-up`: the first job
+  comes with the first profile, from `vapor init`.
 - `service start` / `restart`: act on the registered service
   definition only. With none registered (auto-launch off, or a host
   that never ran `service install`) both answer `not-installed` with

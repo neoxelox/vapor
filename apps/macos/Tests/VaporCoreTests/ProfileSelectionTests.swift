@@ -139,3 +139,15 @@ func aProfileAskedForBeforeTheFirstListIsSelectedWithIt() {
   selection.update(profiles: [profile("work"), profile("home")], states: [], isFinal: true)
   #expect(selection.selectedID == "home")
 }
+
+@Test
+func theWindowWaitsForAProfileThatTheListDoesNotHaveYet() {
+  var selection = ProfileSelection()
+  selection.update(profiles: [profile("home")], states: [], isFinal: true)
+
+  // The setup wrote a profile, and the next read lists it.
+  selection.open(on: "photos", states: [])
+  selection.update(profiles: [profile("home"), profile("photos")], states: [], isFinal: true)
+
+  #expect(selection.selectedID == "photos")
+}

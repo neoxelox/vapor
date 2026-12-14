@@ -41,6 +41,9 @@
 - **Main app window** (`Window` single-instance scene)
   - Primary configuration and diagnostics UI.
   - Dock-visible while the window is open.
+- **Setup window** (`Window` single-instance scene, `setup-window`)
+  - The setup of a profile: the first one, and "Add profile…".
+  - Dock-visible while it is open, as the main window.
 - **Menubar component** (`NSStatusItem` with a native `NSMenu`)
   - Always-on quick status and control surface while the app process is
     running.
@@ -66,6 +69,15 @@
   does the same, so the app is in front of the browser again.
 - A start of Vapor while it runs (Finder, Spotlight) opens the main
   window the same way. A start at login opens none.
+- The setup window is the one window that opens with no click: at the
+  first start of the app on an install with no profile, one time. The
+  app records that start in `<vapor_dir>/state/app.json`. Until Start
+  the app registers no job and no login item: `vapor service
+  bootstrap` answers `not-set-up` with no profile. Start registers both,
+  closes the window, and opens the main window on the new profile. The
+  close button of the window is Cancel. While the setup is open with no
+  main window, a start from Finder brings the setup to the front, and so
+  does a sign-in from it that ends well.
 - For a window that the user opens, Vapor asks macOS for the front at
   the click, and one more time when the window shows and another app is
   in front. macOS can refuse the first request, and another app can come
@@ -78,7 +90,7 @@
   via `core/platform/process::macos` so `launchctl kill TERM` (or Ctrl-C
   in dev) exits its tick loop cleanly at the next tick boundary.
 - The end of the app ends the browser sign-ins that still wait for the
-  user.
+  user, the one of the setup too.
 - Crash-loop protection is owned by `core/lifecycle::CrashLoopGuard`
   (not `launchd`, and not Swift: the app only relays outcomes). Crash counters, backoff, and pause
   persist in `<vapor_dir>/state/lifecycle.json`, so they survive

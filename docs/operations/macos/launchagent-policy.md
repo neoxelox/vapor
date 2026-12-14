@@ -253,7 +253,12 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   daemon. The same command again ends the state, and so does the next
   start of the app, which registers the jobs because the key is on.
 - `vapor service bootstrap`, which the app runs at its start, registers
-  the jobs when the key is on and removes nothing when it is off. A
+  the jobs when the key is on and removes nothing when it is off. On an
+  install whose `vapor.json` names no profile it registers nothing and
+  answers `not-set-up`: a first start of the app makes no job, and
+  `vapor init` registers them with the first profile. A file that
+  cannot be read is not such an install: the daemon starts and says
+  what is wrong with it. A
   hand edit of `vapor.json` changes no job; `vapor service status` and
   the `auto-launch` row of `vapor doctor` say when the key and the jobs
   disagree.

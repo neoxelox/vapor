@@ -56,7 +56,9 @@ pub const LONG_PRESS: Duration = Duration::from_millis(900);
 /// scenario, so the scenarios that share it do not depend on order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Start {
-    /// Installed and started, with no sync profile.
+    /// Installed and started, with no sync profile, as after the
+    /// removal of the last one: the service runs, and the setup window
+    /// that the first start opened was cancelled.
     Unconfigured,
     /// Installed and started, with one two-way profile between two
     /// folders of the guest (the filesystem provider).
@@ -575,8 +577,15 @@ impl<'a> Ctx<'a> {
         self.process_runs("Vapor") && self.app().lacks(MAIN_WINDOW, None)
     }
 
+    /// The app runs with neither its main window nor its setup: a start
+    /// with a profile opens no window.
+    pub fn no_window_open(&self) -> bool {
+        self.main_window_absent() && self.app().lacks(SETUP_WINDOW, None)
+    }
+
     /// Gives Vapor the one profile of `Start::Profile`: two folders of
-    /// the guest.
+    /// the guest. Before the first start of the app, it is the profile
+    /// that `vapor init` in a terminal gives, and the app sets up nothing.
     pub fn set_profile(&self) -> Result<(), Failure> {
         self.guest
             .sh_ok(&format!("mkdir -p ~/{LOCAL_ROOT} ~/{CLOUD_ROOT}"))?;
@@ -773,6 +782,9 @@ pub const NOTICE_START_AT_LOGIN_OFF: &str = "id=notice.start-at-login-off";
 /// Why the last action did not work, next to its control.
 pub const NOTICE_ACTION_FAILURE: &str = "id=notice.action-failure";
 pub const SETTINGS_USE_GITIGNORE: &str = "id=settings.use-gitignore";
+/// The window of the setup of a profile, and its Cancel button.
+pub const SETUP_WINDOW: &str = "id=setup-window";
+pub const SETUP_CANCEL: &str = "id=setup.cancel";
 pub const SETTINGS_AUTO_LAUNCH: &str = "id=settings.auto-launch";
 pub const SETTINGS_UNINSTALL: &str = "id=settings.uninstall";
 /// What Settings shows while `vapor uninstall` runs.

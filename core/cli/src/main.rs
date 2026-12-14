@@ -465,6 +465,10 @@ enum ProfilesAction {
         /// (default: a new profile).
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        /// The name of a new profile. With no `--id`, the answer gives
+        /// the id that the profile gets.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         /// The cloud provider: `filesystem` (the default) or `gdrive`.
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
@@ -1342,10 +1346,12 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 && std::io::stdin().is_terminal()
                 && std::io::stderr().is_terminal();
             let mut prompter = profiles_cmd::TerminalPrompter;
+            let storage = profiles_cmd::ProfileStorage::of_this_install();
             let checked = profiles_cmd::check_add(
                 &path,
                 request,
                 spelling(typed),
+                &profiles_cmd::removal_ids(&path, &storage),
                 interactive.then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
                 &mut cloud_cmd::ask,
             );
@@ -1360,7 +1366,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             };
             let added = profiles_cmd::add(
                 &path,
-                &profiles_cmd::ProfileStorage::of_this_install(),
+                &storage,
                 &request,
                 interactive.then_some(&mut prompter as &mut dyn profiles_cmd::Prompter),
                 std::time::SystemTime::now(),
@@ -1369,6 +1375,9 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 Ok(outcome) => outcome,
                 Err(error) => return refuse(refusal::Refusal::from(error), json),
             };
+            if let Some(note) = &outcome.note {
+                eprintln!("vapor: note: {note}");
+            }
             let (store, _) = auth_cmd::build_native_store();
             if let Some(left) = auth_cmd::forget_other_providers(
                 store.as_ref(),
@@ -1386,6 +1395,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
         }
         ProfilesAction::Check {
             id,
+            name,
             provider,
             local,
             cloud,
@@ -1395,17 +1405,20 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
         } => {
             let mut request = check_cmd::CheckRequest {
                 id,
+                name,
                 provider,
                 local,
                 spelling: spelling(cloud.is_some()),
                 cloud,
                 mode,
+                removals: Vec::new(),
             };
             if stdin
                 && let Err(refusal) = values::fill_from(
                     &mut std::io::stdin().lock(),
                     &mut [
                         ("id", &mut request.id),
+                        ("name", &mut request.name),
                         ("provider", &mut request.provider),
                         ("local", &mut request.local),
                         ("cloud", &mut request.cloud),
@@ -1419,6 +1432,8 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             if let Some(refusal) = refusal::unreadable_configuration(&loaded) {
                 return refuse(refusal, json);
             }
+            request.removals =
+                profiles_cmd::removal_ids(&path, &profiles_cmd::ProfileStorage::of_this_install());
             let report = match check_cmd::check(&loaded.config, &request, &mut cloud_cmd::ask) {
                 Ok(report) => report,
                 Err(error) => return refuse(refusal::Refusal::from(error), json),
@@ -2506,6 +2521,7 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
                     &service.manager,
                     jobs.daemon.as_ref(),
                     jobs.supervisor.as_ref(),
+                    &vapor_shared::config::load_from(&resolve_configuration_path()),
                     running_daemon_build().as_deref(),
                     now,
                 )

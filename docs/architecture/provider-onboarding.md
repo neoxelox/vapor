@@ -156,6 +156,13 @@ these flags (`ProviderCapabilities`):
   the path. The filesystem provider leaves it off: its watcher sees
   what is in the root and not a rename above it, and a check of its
   root is a look at a folder on the device.
+- `cloud_on_device`: the cloud folder is a folder of this device, which
+  a path on one of its disks names. The surfaces read it, not the
+  engine: `vapor providers --json` gives it as `cloudOnDevice`, and an
+  onboarding then lets the user choose the cloud folder with the
+  folder panel of the system, as it does the local folder. The
+  filesystem provider sets it. A surface that has no profile yet reads
+  the flags of a kind with `ProviderCapabilities::of_kind`.
 
 Nothing else is a flag, because the engine does not plan around
 anything else. An entry or a change carries the engine's op-id tag when

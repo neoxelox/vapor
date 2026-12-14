@@ -46,6 +46,44 @@ func bootstrapWithAutoLaunchOffRemovesTheLoginItem() throws {
 }
 
 @Test
+func aBootstrapWithNoProfileTouchesNoLoginItem() throws {
+  // The setup's Start registers the jobs and the login item; a removal
+  // here would undo nothing, and a registration would start the app at
+  // login with nothing to sync.
+  let controller = RecordingServiceController()
+  controller.bootstrapResult = .notSetUp
+  let loginItem = RecordingLoginItemController()
+  let manager = DaemonLifecycleManager(
+    launchAgentController: controller,
+    loginItemController: loginItem
+  )
+
+  #expect(try manager.bootstrapIfNeeded() == .notSetUp)
+  #expect(loginItem.operations.isEmpty)
+}
+
+@Test
+func startRegistersTheLoginItemOnlyWithTheJobs() throws {
+  let profile = NewProfile(provider: "filesystem", local: "/a", cloud: "/b", mode: "two-way")
+  for (service, registers) in [("done", true), ("off", false), ("failed", false)] {
+    let controller = RecordingServiceController()
+    controller.initReport = InitReport(
+      initialized: service != "failed",
+      steps: [
+        .init(name: "profile", state: "done"), .init(name: "service", state: service),
+      ])
+    let loginItem = RecordingLoginItemController()
+    let manager = DaemonLifecycleManager(
+      launchAgentController: controller, loginItemController: loginItem)
+
+    _ = try manager.initialize(profile, startAtLogin: service != "off")
+
+    #expect(loginItem.operations == (registers ? ["register"] : []), "\(service)")
+    #expect(controller.operations == ["init(\(service == "off" ? "off" : "on"))"])
+  }
+}
+
+@Test
 func bootstrapRegistersLoginItemEvenWhenStartIsDeferredByCrashLoopPolicy() throws {
   // A deferred start still means autolaunch is enabled and the service
   // definition was installed: the login item must be registered.

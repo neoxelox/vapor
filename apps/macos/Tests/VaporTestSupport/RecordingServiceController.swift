@@ -33,6 +33,17 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var profiles: [SyncProfile] = []
     var removalPlan = UninstallReport(uninstalled: false, directory: "/v")
     var removal = UninstallReport(uninstalled: true, directory: "/v")
+    var providers: [ProviderChoice] = []
+    var pendingSignIns: [PendingSignIn] = []
+    var account: String?
+    var check: @Sendable (ProfileCheckRequest) -> ProfileCheck = { _ in ProfileCheck() }
+    var listing: @Sendable (String?) -> CloudFolderListing = {
+      CloudFolderListing(path: $0 ?? "/", parent: nil, folders: [])
+    }
+    var initReport = InitReport(initialized: true, steps: [], profileId: "default")
+    var addQuestion: OpenQuestion?
+    var checks: [ProfileCheckRequest] = []
+    var starts: [NewProfile] = []
 
     /// One for each place that holds an item, as the CLI gives them.
     var marks: [TrashPlace: String] {
@@ -186,6 +197,54 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     get { lock.withLock { answers.removal } }
     set { lock.withLock { answers.removal = newValue } }
   }
+
+  /// What `vapor providers` lists.
+  public var providerChoices: [ProviderChoice] {
+    get { lock.withLock { answers.providers } }
+    set { lock.withLock { answers.providers = newValue } }
+  }
+
+  /// The sign-ins that no profile uses yet.
+  public var pendingSignInList: [PendingSignIn] {
+    get { lock.withLock { answers.pendingSignIns } }
+    set { lock.withLock { answers.pendingSignIns = newValue } }
+  }
+
+  /// The address that `vapor auth account` gives.
+  public var accountAnswer: String? {
+    get { lock.withLock { answers.account } }
+    set { lock.withLock { answers.account = newValue } }
+  }
+
+  /// What a check of the folders finds.
+  public var checkAnswer: @Sendable (ProfileCheckRequest) -> ProfileCheck {
+    get { lock.withLock { answers.check } }
+    set { lock.withLock { answers.check = newValue } }
+  }
+
+  /// The level of a cloud at a path, the top for `nil`.
+  public var listingAnswer: @Sendable (String?) -> CloudFolderListing {
+    get { lock.withLock { answers.listing } }
+    set { lock.withLock { answers.listing = newValue } }
+  }
+
+  /// What `vapor init` reports.
+  public var initReport: InitReport {
+    get { lock.withLock { answers.initReport } }
+    set { lock.withLock { answers.initReport = newValue } }
+  }
+
+  /// The question of a one-way mode that `vapor profiles add` gives.
+  public var addQuestion: OpenQuestion? {
+    get { lock.withLock { answers.addQuestion } }
+    set { lock.withLock { answers.addQuestion = newValue } }
+  }
+
+  /// Each check, in order.
+  public var checks: [ProfileCheckRequest] { lock.withLock { answers.checks } }
+
+  /// What each `init` and `profiles add` was given, in order.
+  public var starts: [NewProfile] { lock.withLock { answers.starts } }
 
   private func record(_ operation: String) throws {
     let failure = lock.withLock {
@@ -367,7 +426,21 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   /// Waits for its browser while `signInsWait` is on, as the real one
   /// does: until the app ends it, or the test with `finishSignIn`.
   public func signIn(profile: String, cancellation: VaporCLICancellation) throws {
-    let operation = "sign-in(\(profile))"
+    try waitForBrowser(of: profile, "sign-in(\(profile))", cancellation)
+  }
+
+  /// The same, for a profile that does not exist yet. The first one is
+  /// `default` to `finishSignIn`.
+  public func signIn(
+    provider: String, profile: String?, cancellation: VaporCLICancellation
+  ) throws {
+    let profile = profile ?? "default"
+    try waitForBrowser(of: profile, "sign-in-new(\(provider) \(profile))", cancellation)
+  }
+
+  private func waitForBrowser(
+    of profile: String, _ operation: String, _ cancellation: VaporCLICancellation
+  ) throws {
     guard signInsWait else {
       return try record(operation)
     }
@@ -386,6 +459,54 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     if let failure = failures[operation] {
       throw failure
     }
+  }
+
+  public func providers() throws -> [ProviderChoice] {
+    try record("providers")
+    return providerChoices
+  }
+
+  public func pendingSignIns() throws -> [PendingSignIn] {
+    try record("pending-sign-ins")
+    return pendingSignInList
+  }
+
+  public func account(profile: String?) throws -> String? {
+    try record("account(\(profile ?? "first"))")
+    return accountAnswer
+  }
+
+  public func signOut(profile: String) throws {
+    try record("sign-out(\(profile))")
+  }
+
+  public func check(_ request: ProfileCheckRequest) throws -> ProfileCheck {
+    lock.withLock { answers.checks.append(request) }
+    try record("check")
+    return checkAnswer(request)
+  }
+
+  public func folders(
+    provider: String, profile: String?, path: String?
+  ) throws -> CloudFolderListing {
+    try record("folders(\(provider) \(profile ?? "first") \(path ?? "top"))")
+    return listingAnswer(path)
+  }
+
+  public func initialize(_ profile: NewProfile, startAtLogin: Bool) throws -> InitReport {
+    lock.withLock { answers.starts.append(profile) }
+    try record("init(\(startAtLogin ? "on" : "off"))")
+    return initReport
+  }
+
+  public func add(_ profile: NewProfile) throws -> AddedProfile {
+    lock.withLock { answers.starts.append(profile) }
+    try record("add(\(profile.id ?? ""))")
+    return AddedProfile(id: profile.id ?? "", question: addQuestion)
+  }
+
+  public func setMode(profile: String, mode: String) throws {
+    try record("set-mode(\(profile) \(mode))")
   }
 
   /// Returns when one more sign-in waits for its browser.

@@ -49,6 +49,7 @@ extension AppShellViewModel {
       "Daemon lifecycle bootstrap completed",
       metadata: ["result": String(describing: result)]
     )
+    bootstrapFoundNoProfile = result == .notSetUp
     reportPausedStart(result, of: .bootstrap)
   }
 
@@ -85,6 +86,8 @@ extension AppShellViewModel {
     clearFailuresThatEnded(by: reading)
     state.daemonIsReachable = status != nil
     applyProfiles(of: reading)
+    offerSetupAtFirstStart(reading)
+    startWithFirstProfile(reading)
     readActivity(after: reading)
     readDiagnostics(after: reading)
     applyDecisions(of: reading)

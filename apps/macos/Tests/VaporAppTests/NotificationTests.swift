@@ -17,9 +17,10 @@ private func question(of profile: String) -> OpenQuestion {
     path: "/Users/someone/Sync/report.pdf", text: "Which version stays?", createdAtMs: 1)
 }
 
-/// Notification Center, as the view model sees it.
+/// Notification Center, as the view model sees it. The tests of the
+/// setup use it too.
 @MainActor
-private final class FakeNotifier: UserNotifying {
+final class FakeNotifier: UserNotifying {
   var permission: NotificationPermission
   /// What the user answers to the question of macOS.
   var allows = true
@@ -206,10 +207,13 @@ func whileAnUninstallRemovesVaporTheAppAsksPostsAndWritesNothing() async throws 
   let app = try AppFixture.asking([question(of: "home")], notifier: notifier)
   let memoryURL = VaporPaths.appMemoryFileURL(vaporDirectoryURL: app.rootURL)
 
+  // What the app remembers is what the fixture wrote before its start.
+  let remembered = try Data(contentsOf: memoryURL)
+
   // Two reads came before the removal, and macOS answers after it began.
   await app.read()
   await app.read()
-  #expect(!FileManager.default.fileExists(atPath: memoryURL.path))
+  #expect(try Data(contentsOf: memoryURL) == remembered)
   app.viewModel.uninstallFlow = .removing
   notifier.answer(.allowed)
   notifier.answer(.notAsked)
@@ -221,5 +225,5 @@ func whileAnUninstallRemovesVaporTheAppAsksPostsAndWritesNothing() async throws 
   app.viewModel.presentMainWindow = { opened += 1 }
   app.viewModel.openFromNotification(kind: .question, profile: "work")
   #expect(opened == 0)
-  #expect(!FileManager.default.fileExists(atPath: memoryURL.path))
+  #expect(try Data(contentsOf: memoryURL) == remembered)
 }

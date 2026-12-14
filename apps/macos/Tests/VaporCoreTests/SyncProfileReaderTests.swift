@@ -80,7 +80,8 @@ func aListThatFailsKeepsTheLastOneAndIsTriedAgain() throws {
 @Test
 func aFileThatTheCLIRefusesIsListedAgainOnlyAfterAChangeOfIt() throws {
   let fixture = try ReaderFixture()
-  let refusal = VaporCLIServiceError.refused(arguments: [], reason: "vapor.json cannot be read")
+  let refusal = VaporCLIServiceError.refused(
+    arguments: [], code: nil, reason: "vapor.json cannot be read")
   try fixture.writeConfiguration()
   fixture.answer = .failure(refusal)
   #expect(fixture.reader.read() == nil)

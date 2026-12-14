@@ -51,8 +51,8 @@ Exit gate:
 
 - [ ] M4-1 App UI flows to create, rename, enable/disable, and
       delete profiles; bind each profile to a provider + authenticated
-      account. The create flow is the onboarding sequence re-entered
-      from Settings (O-3); the others drive `vapor profiles enable`,
+      account. The create flow is the setup window, which Settings
+      opens with `AppShellViewModel.openSetup()`; the others drive `vapor profiles enable`,
       `disable`, `rename`, and `remove`, and a running daemon takes
       each with no restart.
 - [ ] M4-2 Settings UI for profile-scoped override knobs (sync roots,
@@ -66,16 +66,12 @@ Exit gate:
       The app shows the trash folders that the answer names, and a
       removal that is not over with what it waits for
       (`core/cli/README.md`).
-- [ ] M4-4 UI flows for multi-provider fan-out (same local root → multiple
-      providers/accounts). The runtime allows two profiles on one local
-      folder and refuses local folders that lie one inside the other
-      (`docs/architecture/data-flow.md`, "Multi-profile watch
-      coordination").
 - [ ] M4-5 Strict-mirror safety UX for the one-way modes. The daemon
       already holds a one-way profile behind a `one-way-mode` decision
       until its warning is acknowledged. The Decisions pane shows that
       question, with the destructive-action confirmation that Apple HIG
-      asks for. What is left is the same where the mode is chosen.
+      asks for, and the setup of a profile asks it after Start. What is
+      left is the same where Settings changes the mode.
       The copy states what cannot be undone, in the words of
       `docs/architecture/sync-modes.md` §Safety: the local trash keeps
       what a mirror removes on this device, each provider keeps what a
@@ -132,85 +128,6 @@ Exit gate:
 Exit gate:
 
 - Every macOS release cycle validates the macOS trust chain automatically.
-
-## First run and onboarding
-
-The runtime side is in place: an install with no usable configuration
-syncs nothing and creates no folder, `vapor status` says `unconfigured`
-and names `vapor init`, which is the same first run from a terminal,
-and `vapor profiles add` sets the first profile up with no restart. Owned here even though the runtime underneath is
-cross-platform, because the onboarding UI is macOS-native; Windows and
-Linux get parallel tasks in their own lists once those apps start.
-
-Intent, from the project owner (2026-09-10): the first run of the app
-asks before it creates. The user picks the provider for the first
-profile, signs in when the provider needs it, confirms the two roots,
-and only then does Vapor create folders, adopt roots, and start
-syncing. The filesystem provider remains the default for the CLI and
-for tests; the app never assumes it.
-
-- [ ] O-1 Clarification pass, then the design: information
-      architecture, step sequence, copy, and every UX state (unsigned
-      account, folder picker cancelled, overlapping roots, provider
-      needing a client id, sign-in refused, a folder that macOS has not
-      let Vapor into). The sequence to start from: welcome; provider
-      for the first profile (Filesystem, Google Drive; the list comes
-      from the CLI so a new provider appears without app work); sign-in
-      for a provider that needs an account, driving `vapor auth login
-      --browser` and showing its result; local folder (a native folder
-      picker, suggestion `~/Vapor`); cloud folder (the provider-aware
-      suggestion, editable); sync mode, with the one-way choice behind
-      the confirmation from M4-5; start at login, default on; a summary
-      and a Start button. This is the order of `vapor init`, and it
-      stays that way: the onboarding of the app and `vapor init` are
-      the same onboarding, and a change to the steps of one changes
-      the other in the same change set (`AGENTS.md` §2). The cloud
-      folder step lists the account's folders (`vapor folders list`),
-      and both folder steps check the choice (`vapor profiles
-      check`). More settings and options join the sequence
-      as the owner defines them at the pass. Follows Apple HIG for
-      onboarding: a single window, native controls, one decision per
-      step, a Back path, no custom chrome.
-- [ ] O-5 `autoLaunch` in a fresh `vapor.json`. The app writes a key
-      only when the user changes it, so a default that a later build
-      improves reaches the install. One default still lands in the
-      file at the first start: the lifecycle core writes
-      `autoLaunch: true` when it reads the setting for the first time
-      (`auto_launch_enabled`, `core/lifecycle/src/manager.rs`), and the
-      service it registers agrees with it. The `deviceId` next to it
-      is the identity of the device, not a default. Decide with the
-      start-at-login step of the onboarding (O-1) whether the core
-      keeps that write.
-- [ ] O-2 The gate. When the runtime reports an unconfigured install,
-      the app opens the onboarding window on its own instead of
-      the menubar-only surface; this is the one window that may appear
-      without the user asking, and only while unconfigured. The daemon
-      may already be bootstrapped, since it creates nothing until a
-      profile exists, so the status shown during the flow is live.
-      Finishing writes the first profile through `vapor profiles add
-      --json`, which composes it in the running daemon; the app
-      then returns to menubar-first behaviour. Quitting mid-flow leaves
-      the install unconfigured and the next launch asks again.
-- [ ] O-3 Re-entry. "Add profile…" in Settings reuses the same steps
-      for a second profile (this is the create half of M4-1); the
-      provider list, the pickers, and the validation are shared, not
-      copied. A running daemon starts the new profile with no
-      restart.
-- [ ] O-4 Copy in `assets/locales/en.json`, logic tests for the step
-      model and the gate (which state opens the window, what each
-      answer writes, what a cancel leaves behind), no UI tests in Tier
-      1, Tier VM scenarios for the flow, and the list of what the owner
-      judges: fresh install shows
-      the flow, nothing exists under the home until Start, Google Drive
-      sign-in round-trips, the filesystem choice creates exactly the
-      two folders chosen.
-
-Exit gate:
-
-- A fresh install creates no folder, adopts no root, and syncs nothing
-  until the user finishes onboarding.
-- The first profile can be created for either provider without the
-  CLI, and the same flow adds a second one from Settings.
 
 ## Tests
 

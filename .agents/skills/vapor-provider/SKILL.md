@@ -75,7 +75,7 @@ Full checklist with acceptance criteria:
   cloud counts them in `request_counts`, by kind and by answer (a rate
   limit, another failure), with atomics where it sends, for `vapor
   status --json`. The default counts none.
-- **Capabilities.** Six flags, all honest: `supports_remote_changes_feed`,
+- **Capabilities.** Seven flags, all honest: `supports_remote_changes_feed`,
   `supports_server_side_move`, `changes_feed_is_watched` (a poll costs
   no request), `small_transfers_share_a_commit` (one flush of a
   drive covers the transfers of a moment, so the engine runs small
@@ -84,8 +84,11 @@ Full checklist with acceptance criteria:
   follows the rate-limit answers of the account, which the backend
   counts in `rate_limit_answers`, from memory), and
   `changes_feed_reports_the_root` (the feed reports a change that can
-  move the cloud root). Write preconditions are not a flag: every
-  backend honours them.
+  move the cloud root), and `cloud_on_device` (the cloud folder is a
+  folder of this device, so a surface chooses it with the folder panel
+  of the system). A new kind also gets its row in
+  `ProviderCapabilities::of_kind`. Write preconditions are not a flag:
+  every backend honours them.
 - **Transfers.** `begin_upload` / `begin_download` return a
   `TransferSession`; each `step(max_bytes)` moves a bounded budget and
   reports `Progressed` or `Completed`. The session names its own step

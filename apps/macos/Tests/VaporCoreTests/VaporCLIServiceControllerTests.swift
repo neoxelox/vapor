@@ -159,7 +159,7 @@ func profilesDecodeInTheirOrderWithTheOnesThatDoNotRun() throws {
   runner.standardOutput = #"{"profiles":[],"problems":["vapor.json cannot be read"]}"#
   #expect(
     throws: VaporCLIServiceError.refused(
-      arguments: ["profiles", "list", "--json"], reason: "vapor.json cannot be read")
+      arguments: ["profiles", "list", "--json"], code: nil, reason: "vapor.json cannot be read")
   ) {
     try controller.profiles()
   }
@@ -303,7 +303,7 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
   }
 
   func run(
-    arguments: [String], timeoutSeconds: Int, cancellation _: VaporCLICancellation
+    arguments: [String], input _: Data?, timeoutSeconds: Int, cancellation _: VaporCLICancellation
   ) throws -> VaporCLIResult {
     let result = try run(arguments: arguments)
     timeouts[timeouts.count - 1] = timeoutSeconds
@@ -572,13 +572,13 @@ func aReadThatIsRefusedSaysWhyAndIsNeverEmpty() throws {
   let controller = VaporCLIServiceController(runner: runner)
   #expect(
     throws: VaporCLIServiceError.refused(
-      arguments: ["decisions", "list", "--json"], reason: reason)
+      arguments: ["decisions", "list", "--json"], code: "configuration-unreadable", reason: reason)
   ) {
     try controller.openQuestions()
   }
   #expect(
     throws: VaporCLIServiceError.refused(
-      arguments: ["profiles", "list", "--json"], reason: reason)
+      arguments: ["profiles", "list", "--json"], code: "configuration-unreadable", reason: reason)
   ) {
     try controller.profiles()
   }
@@ -689,6 +689,46 @@ func aRestoreAndAnEmptyNameTheirProfileAndTheirPlace() throws {
   }
 }
 
+/// A command that reads its request on its standard input gets all of
+/// it, also a request larger than the buffer of a pipe.
+@Test
+func aCommandGetsAllOfItsInput() throws {
+  let cli = try scriptedCLI("#!/bin/sh\nexec cat\n")
+  defer { try? FileManager.default.removeItem(at: cli.deletingLastPathComponent()) }
+  let input = Data((0..<300_000).map { UInt8(ascii: "a") + UInt8($0 % 26) })
+
+  let result = try ProcessVaporCLIRunner(cliExecutableURL: cli)
+    .run(arguments: [], input: input, timeoutSeconds: 30, cancellation: VaporCLICancellation())
+
+  #expect(result.exitCode == 0)
+  #expect(Data(result.standardOutput.utf8) == input)
+}
+
+/// A command that ends before it reads its input gives its exit code,
+/// and the write of the rest raises no SIGPIPE, which would end the app.
+@Test
+func aCommandThatEndsBeforeItReadsItsInputGivesItsExitCode() throws {
+  let cli = try scriptedCLI("#!/bin/sh\nexit 3\n")
+  defer { try? FileManager.default.removeItem(at: cli.deletingLastPathComponent()) }
+
+  let result = try ProcessVaporCLIRunner(cliExecutableURL: cli).run(
+    arguments: [], input: Data(count: 1_000_000), timeoutSeconds: 30,
+    cancellation: VaporCLICancellation())
+
+  #expect(result.exitCode == 3)
+}
+
+/// A `vapor` stand-in in a folder of its own, which runs `script`.
+private func scriptedCLI(_ script: String) throws -> URL {
+  let folder = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-cli-tests-\(UUID().uuidString)", isDirectory: true)
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  let cli = folder.appendingPathComponent("vapor")
+  try Data(script.utf8).write(to: cli)
+  try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+  return cli
+}
+
 /// macOS gives a command each argument with its accents decomposed. The
 /// id of an item of a cloud folder has the names of the disk in it, in
 /// either form, so the command cannot compare it with them byte by byte.
@@ -735,7 +775,8 @@ func aRefusedTrashCommandSaysWhyOnEitherOutput() throws {
 
   runner.standardOutput = #"{"code":"trash-restore-failed","message":"the old path is taken"}"#
   let refused = #expect(throws: VaporCLIServiceError.self) { try controller.restore(item) }
-  guard case .refused(_, reason: "the old path is taken") = refused else {
+  guard case .refused(_, code: "trash-restore-failed", reason: "the old path is taken") = refused
+  else {
     Issue.record("\(String(describing: refused))")
     return
   }
@@ -770,7 +811,7 @@ func pauseAndResumeNameAProfileOrNone() throws {
   runner.standardOutput = #"{"schemaVersion":4,"accepted":false,"note":"no profile 'wrok'"}"#
   #expect(
     throws: VaporCLIServiceError.refused(
-      arguments: ["pause", "--profile", "wrok", "--json"], reason: "no profile 'wrok'")
+      arguments: ["pause", "--profile", "wrok", "--json"], code: nil, reason: "no profile 'wrok'")
   ) {
     try controller.pause(profile: "wrok")
   }
@@ -838,7 +879,7 @@ func daemonStatusDecodesTheScanStateAndReconcileDrivesTheCLI() throws {
   runner.standardOutput = #"{"schemaVersion":4,"accepted":false,"note":"profile is paused"}"#
   #expect(
     throws: VaporCLIServiceError.refused(
-      arguments: ["reconcile", "--json"], reason: "profile is paused")
+      arguments: ["reconcile", "--json"], code: nil, reason: "profile is paused")
   ) {
     try controller.reconcile(profile: nil)
   }
@@ -960,7 +1001,7 @@ func aCancelledCommandEndsAndLeavesNoProcess() async throws {
 
   let run = Task.detached {
     try ProcessVaporCLIRunner(cliExecutableURL: cli)
-      .run(arguments: [fifo.path], timeoutSeconds: 600, cancellation: cancellation)
+      .run(arguments: [fifo.path], input: nil, timeoutSeconds: 600, cancellation: cancellation)
   }
   let said = try await Task.detached { try FileHandle(forReadingFrom: fifo).readToEnd() }.value
   let pid = try #require(
@@ -975,7 +1016,7 @@ func aCancelledCommandEndsAndLeavesNoProcess() async throws {
   // One that was cancelled before it started does not wait either.
   #expect(throws: CancellationError.self) {
     try ProcessVaporCLIRunner(cliExecutableURL: URL(fileURLWithPath: "/bin/sleep"))
-      .run(arguments: ["600"], timeoutSeconds: 600, cancellation: cancellation)
+      .run(arguments: ["600"], input: nil, timeoutSeconds: 600, cancellation: cancellation)
   }
 }
 

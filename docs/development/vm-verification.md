@@ -270,7 +270,12 @@ app during that start can write a WARNING line.
   test the screens and the states of the installed app run in it, one
   after the other. Before each of them the harness removes what the
   earlier one left (the service, `~/.vapor`, the sync folders) and
-  starts the app again, so their order does not matter. After the
+  starts the app again, so their order does not matter. A scenario
+  names one of two start states. With a profile, the harness sets one
+  with `vapor config set` before the app starts. With no profile, it is
+  an install whose last profile went: the harness installs the service,
+  starts the app, and cancels the setup window that the first start
+  opens. The first start of a new install is a fresh guest. After the
   install the harness answers Allow, one time, to the question of macOS
   about the notifications of Vapor. macOS keeps the answer, and the
   question would otherwise come in the middle of a scenario, over the
@@ -450,16 +455,19 @@ says what the load was:
 For a look at a change while it is built:
 
 ```sh
-./scripts/vm.sh --guest            # a guest with the build installed, app started
+./scripts/vm.sh --guest            # a guest with the build installed, the app in its setup window
 ./scripts/vm.sh --guest --window   # the same, with its screen in a window on this Mac
 ./scripts/vm.sh --guest --second   # the same, in the place of the fresh guests
 ./scripts/vm.sh --guest --internet # the same, with a route to the Internet
 ./scripts/vm.sh --guest-stop       # stop and delete every guest of this checkout
 ```
 
-`--guest` prints the commands that work on the guest: `tart exec` for
-a command, the driver for the controls, and `screencapture` for a
-screenshot, which lands in `.vapor/vm/manual-<id>/`. The guest takes
+The guest is a new install with no profile, so the app opens its setup
+window and registers no job before Start. `vapor init` in the guest
+sets up a profile as well. `--guest` prints the commands that work on
+the guest: `tart exec` for a command, the driver for the controls, and
+`screencapture` for a screenshot, which lands in
+`.vapor/vm/manual-<id>/`. The guest takes
 the place of the shared guest until it is stopped, and a run of the
 suite waits for that place.
 
@@ -553,7 +561,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | Id | Guest | Proves |
 |---|---|---|
 | V01 `install` | fresh | The installer puts `Vapor.app` in `/Applications` and `vapor` on the `PATH` at the version of the build, with the licence notices of the Lucide icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing. |
-| V02 `first-start` | fresh | The first start registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
+| V02 `first-start` | fresh | The first start of an install with a profile from a terminal registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
 | V03 `start-at-login` | fresh | After a restart of the Mac the app, the daemon, and the supervisor run again, and no window opens. |
 | V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |
 | V10 `menu` | shared | A press of the pointer on the menu bar item opens a menu with the state and every action, each found by its identifier and none of them dimmed; a click on the item closes it. |
@@ -613,7 +621,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V143 `update-and-rollback` | update | An install of this build over an older one, and of the older one over this one, each leave the two jobs of Vapor from their two files and no other, running the installed build with the app still open, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing. After Quit and an open, one process of the app runs the installed build. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 | V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Overview says why under it. |
-| V45 `first-start-writes-no-default` | fresh | After the first start `vapor.json` holds the start-at-login choice and the identity of the device and no other setting, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
+| V45 `first-start-writes-no-default` | fresh | After the first start with a profile from a terminal `vapor.json` holds that profile and the identity of the device and no default, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
 | V32 `a-sandbox-never-changes-the-real-service` | fresh | No `vapor service` or `vapor config set autoLaunch` run with another `VAPOR_DIR` or another `HOME` removes, replaces, or stops the service of the real install. |
 | V39 `no-keychain-sign-in` | shared | With no login keychain in its home directory, a write of the secret store ends at once with the reason, `vapor auth login` gives the reason before it reads a token or opens the browser, `vapor auth status` says signed-out, and no keychain dialog opens. |
 | V40 `keychain-sign-in` | shared | With the login keychain of the user, a sign-in, a restart of the daemon that reads it, and a sign-out work with no keychain dialog, and the access list of the sign-in names only the daemon and the CLI of the app. Another copy of the app replaces the sign-in, after which this install asks for one sign-in and reads it again. Over an item that another program made, a sign-in fails with what to do in Keychain Access, never says that it signed in, and keeps the item. On a locked keychain a sign-in says how to unlock it before it reads a token or opens the browser, and removes nothing; a daemon that starts then waits with that reason, which the app shows under its status, asks for no sign-in, and reads the sign-in once the keychain is unlocked. |
@@ -622,6 +630,17 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V68 `sign-in-brings-the-app-back` | shared | With the browser in front, Open Vapor brings the open main window to the front, and so does a sign-in that the user accepts, also when the window was closed. The browser shows the page of Vapor that says so, and the notice of that profile goes once the daemon read the sign-in. The page of Google is a stand-in inside the guest (`tools/vm/src/scenarios/google.py`): the guest has no Internet, and a real consent needs a person. |
 | V69 `sign-ins-of-two-profiles` | shared | With two profiles that need a sign-in, each has its own button and both can wait at one time. A sign-in that fails says why under the button of its profile while the other still waits. |
 | V70 `quit-ends-a-sign-in` | shared | Quit Vapor ends the sign-in that waits for the browser, so no command of it stays. |
+| V116 `setup-opens-at-first-start` | fresh | The first start of an install with no profile opens the setup window in front. The menu says Not set up and offers Set up Vapor…, and nothing is registered or written before Start. After a Cancel the next start opens no window, and the menu opens the setup. |
+| V117 `setup-filesystem` | fresh | The setup of a filesystem profile with the suggested folders writes nothing until Start. Start makes the two folders, registers both jobs and the login item, opens the main window, and a file syncs. |
+| V118 `setup-google` | fresh | The setup of a Google Drive profile signs in through the browser of the stand-in for Google and comes back to the window. The cloud step says that Google Drive cannot be reached and keeps `/Vapor`, and Start writes the profile. |
+| V119 `setup-goes-on-at-the-folders` | fresh | After a sign-in and a quit at the folder step, Set up Vapor… opens at that step with Google Drive and the sign-in kept. |
+| V120 `setup-sign-in-refused` | fresh | A sign-in that the user refuses in the browser says so on the sign-in step and keeps Continue off. After a second sign-in that the user accepts, Continue goes on to the local folder. |
+| V121 `setup-local-folder-panel` | shared | Choose… on the local step opens the folder panel of macOS. Cancel there keeps the path, and a folder chosen in the panel is the path, which the step says exists. |
+| V122 `setup-folder-problems` | shared | A typed path to a file shows its problem on the local step, and a local folder inside the cloud folder shows the problem of the pair on the cloud step, each with Continue off. On the way back the local step keeps the answer of its own check, with Continue on. |
+| V124 `setup-one-way-cancel` | shared | Pull only under Advanced asks its warning after Start. After its Cancel, Enable pull only… shows the warning again. Cancel there and then Use two-way give a profile that syncs two-way. |
+| V125 `setup-one-way-enable` | shared | Pull only under Advanced asks its warning after Start, and Enable there gives a profile that runs pull only. |
+| V126 `add-profile` | shared | Add profile… in the switcher asks a name, says that a local folder of another profile also syncs with it, and adds a profile that runs next to the first with no restart of the daemon. |
+| V127 `add-profile-cancel` | shared | Cancel of Add profile… at the cloud step leaves no profile and no folder. |
 | V41 `finder-puts-back-a-trashed-file` | shared | With `trash.useSystem` on (the default trash is Vapor's own folder), a file that a deletion in the cloud folder sends to the trash of macOS has Put Back in Finder, and the file that Put Back returns reaches the cloud folder again, with nothing else changed. |
 | V71 `menu-on-a-slow-mac` | shared | The steps of the harness reach the app also when every click is a press of 900 ms, as on a Mac that stands still in the middle of a click: the menu opens, its item acts, a control of the window acts, and the menu closes. |
 | V72 `activity-of-a-file` | shared | The Activity pane lists the events of the daemon, the newest first, and names a file that reached the cloud folder. After its deletion on this Mac the two rows of the file are one closed group that says what they did, and it opens to the deletion above the upload. |
@@ -693,7 +712,13 @@ administrator. The account of the image gets `sudo` with no password,
 so `V90` first writes a rule in the guest that makes `sudo` ask, and
 gives the password through `expect` on a real terminal. `V91` types it
 into the dialog of macOS, with the verb `type` of the driver, and takes
-a screenshot of that dialog. A local build is signed ad hoc, so the
+a screenshot of that dialog. `type` sends the keys of letters, which a
+password field of macOS takes. A path goes with `write`, which sends
+each character as the text of a key event, and `key` presses Return,
+Escape, or a shortcut such as ⇧⌘G, which asks the folder panel of macOS
+for a path. `key` presses the modifier keys before the key and releases
+them after it, as a keyboard does: a modifier that stays down makes each
+later character a shortcut. A local build is signed ad hoc, so the
 dialog has a line that Apple could not verify `vapor`.
 
 No scenario can prove how a signed build looks: the dialog with no such
@@ -958,6 +983,10 @@ pace that the daemon reports.
   stand-in. A manual guest with `--internet` can.
 - **Gatekeeper and notarization.** The image has Gatekeeper and System
   Integrity Protection off, and a local build is signed ad hoc.
+- **What macOS asks about a folder.** With System Integrity Protection
+  off, macOS asks nothing in a guest for a folder in Documents,
+  Desktop, or Downloads, or on another disk, and the daemon goes in.
+  What it asks on a Mac with that protection on is tested by hand.
 - **An update between two releases.** `V143` updates and rolls back
   between two builds. Until a release ships an installer, its proof
   uses a stand-in with the same schema, so the branch for a changed

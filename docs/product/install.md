@@ -33,7 +33,9 @@ installer: unzip it, move Vapor to Applications, and find the CLI at
 2. Open it and follow the installer. It asks for an administrator
    password, because it writes to `/Applications` and to
    `/usr/local/bin`.
-3. Run `vapor init` in a terminal (see "The first run" below).
+3. Open Vapor. At its first start it opens its setup, which asks what
+   to sync. `vapor init` in a terminal asks the same (see "The first
+   run" below).
 
 From a terminal the install is one command:
 
@@ -163,8 +165,10 @@ the app alone.
 ## The first run
 
 Vapor syncs nothing, and creates no folder, until you say what to
-sync. `vapor init` is the one command for it. On a terminal it asks,
-in this order:
+sync. The app asks it in its setup, which opens at the first start of
+the app. While no profile exists, `Set up Vapor…` in the menu of the
+app opens the setup again. In a terminal, `vapor init` asks the same
+steps in the same order:
 
 1. Which cloud (`filesystem`, `gdrive`). `--name <name>` names the
    profile; with none it is `default`.
@@ -193,8 +197,7 @@ yes right after the start, with what it would overwrite and remove.
 After a no the profile syncs nothing, and `vapor init` offers
 `two-way` in its place.
 
-Then it prints the steps with the state of the daemon. The app's own
-setup screen, with the same steps, is on the way.
+Then it prints the steps with the state of the daemon.
 
 `vapor init` is safe to run again. Each step looks at what is true on
 the device, so a later run does only what is left: a sign-in that

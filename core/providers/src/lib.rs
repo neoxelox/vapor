@@ -207,6 +207,11 @@ pub struct ProviderCapabilities {
     /// for a report that never came, in place of the short cadence of
     /// the root check.
     pub changes_feed_reports_the_root: bool,
+    /// The cloud folder is a folder of this device: a path on one of its
+    /// disks names it. A surface lets the user choose it as it lets the
+    /// user choose the local folder, with the folder panel of the
+    /// system, which reaches every disk.
+    pub cloud_on_device: bool,
 }
 
 impl ProviderCapabilities {
@@ -220,6 +225,7 @@ impl ProviderCapabilities {
         // folder above it. A probe of this root is a look at a local
         // folder and costs no request.
         changes_feed_reports_the_root: false,
+        cloud_on_device: true,
     };
 
     pub const GDRIVE_MVP: Self = Self {
@@ -229,7 +235,20 @@ impl ProviderCapabilities {
         small_transfers_share_a_commit: false,
         paced_small_lanes: true,
         changes_feed_reports_the_root: true,
+        cloud_on_device: false,
     };
+
+    /// The capabilities of a provider kind before a profile has one: what
+    /// a surface needs to know to set a profile up. A provider can
+    /// advertise less on a host that lacks a part of it. `None` for a
+    /// kind that Vapor does not have.
+    pub fn of_kind(kind: &str) -> Option<Self> {
+        match kind {
+            vapor_shared::constants::provider::FILESYSTEM => Some(Self::FILESYSTEM),
+            vapor_shared::constants::provider::GDRIVE => Some(Self::GDRIVE_MVP),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1390,6 +1409,7 @@ impl Provider for SuspendedProvider {
             small_transfers_share_a_commit: false,
             paced_small_lanes: false,
             changes_feed_reports_the_root: false,
+            cloud_on_device: false,
         }
     }
 
@@ -1486,6 +1506,7 @@ impl Provider for FilesystemStubProvider {
             small_transfers_share_a_commit: false,
             paced_small_lanes: false,
             changes_feed_reports_the_root: false,
+            cloud_on_device: false,
         }
     }
 

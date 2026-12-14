@@ -42,8 +42,9 @@ or durable state in Swift.
    - Onboarding, profile management, provider auth UI, root folder selection.
      The first run asks before it creates: the provider for the first
      profile, sign-in when the provider needs it, the two roots, the
-     sync mode, start at login. Until the user finishes, the install is
-     unconfigured and the daemon creates no folder and adopts no root.
+     sync mode, start at login. Until the user presses Start, the install
+     is unconfigured: no job and no login item is registered, and no
+     folder is made.
      The filesystem provider is the CLI's and the test suite's default,
      never the app's assumption.
    - Settings UI (app-global + per-profile overrides).
@@ -75,7 +76,8 @@ or durable state in Swift.
 
 ## 3) Auto-launch and lifecycle
 
-- Default ON at install and first run.
+- Default ON. The jobs and the login item come with the first profile:
+  Start of the setup in the app, or `vapor init`.
 - Implemented via `core/platform/service::macos`:
   `~/Library/LaunchAgents/sh.arn.vapor.daemon.plist` + `launchctl bootstrap /
   kickstart / bootout`, with optional `SMAppService` registration surfaced

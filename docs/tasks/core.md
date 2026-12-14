@@ -907,6 +907,16 @@ is not counted as open work (`README.md`).
       Mac app logs a WARNING when the daemon stops during a read of the
       Diagnostics pane. Found by the review of the pull request that
       builds the Diagnostics pane, 2026-12-14.
+- [ ] P-88 The CLI and the daemon ask the capability of a provider,
+      and not its kind, whether the cloud folder is on this device.
+      Today seven places compare the provider with `filesystem`: the
+      checks of the two folders in `core/cli` (`profiles.rs`,
+      `browse.rs`, `folders.rs`), and the guard against an overlap of
+      the two roots in the daemon (`core/daemon/src/profiles.rs`,
+      `multi_runtime.rs`). `ProviderCapabilities::cloud_on_device`
+      gives the answer. The next provider with a cloud folder on the
+      device takes it. Found while the setup of the Mac app was built,
+      2026-12-14.
 - [ ] P-89 In `pull-only`, compare a file larger than one hash step
       (8 MiB) before the download that a local event asks for, when the
       file has the size of its index row and a new time. Today a worker
@@ -922,3 +932,11 @@ is not counted as open work (`README.md`).
       for each such file of a card. The idea: a default ignore rule for
       them, which the owner decides. Found by the e2e scenarios of the
       cards, 2026-12-14.
+- [ ] P-93 Let the settings store of `core/lifecycle` put back an
+      absent `autoLaunch` key. To turn start at login off, `vapor`
+      first writes the value that it read, to test that `vapor.json`
+      can be written, and that value is `true` when the key is absent.
+      When the removal of the jobs then fails, `autoLaunch: true`
+      stays in the file. It has the effect of no key, so nothing
+      behaves in another way. The fix is a store call that removes the
+      key. Found in the review of the setup of the Mac app, 2026-12-14.
