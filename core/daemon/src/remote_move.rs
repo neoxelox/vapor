@@ -85,6 +85,9 @@ pub(crate) struct DeviceRenames<'a> {
     /// Which paths are on the volume of the local root. `None` in a
     /// fixture with no runtime around it.
     pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
+    /// The ignore rules of the profile. A name that they hide is no
+    /// name that this device gave the entry.
+    pub path_filter: Option<&'a crate::fs_events::SharedEventPathFilter>,
 }
 
 impl DeviceRenames<'_> {
@@ -240,6 +243,17 @@ impl DeviceRenames<'_> {
                     .to_string(),
             ));
         };
+        // A name that an ignore rule hides never syncs, so a move to it
+        // is a removal: the entry here keeps that name, and the one of
+        // the cloud is a new entry.
+        if self
+            .path_filter
+            .is_some_and(|filter| filter.should_ignore_kind(&here, is_folder))
+        {
+            return Ok(CloudMove::FileByFile(
+                "an ignore rule hides the name that this device gave the entry".to_string(),
+            ));
+        }
         if sync_mode == SyncMode::PushOnly || (sync_mode == SyncMode::TwoWay && here != from) {
             if here == to {
                 // The device's name is the cloud's name already. Rows
@@ -1550,6 +1564,7 @@ mod tests {
                 sync_mode,
                 now: now(),
                 volumes: None,
+                path_filter: None,
             }
         }
 
@@ -1774,6 +1789,7 @@ mod tests {
                 sync_mode: SyncMode::TwoWay,
                 now: now(),
                 volumes: Some(&volumes),
+                path_filter: None,
             }
             .settle(&root.join(from), &root.join(to), is_folder, None)
             .expect("settle")
@@ -1829,6 +1845,7 @@ mod tests {
             sync_mode: SyncMode::TwoWay,
             now: now(),
             volumes: Some(&volumes),
+            path_filter: None,
         }
         .settle(&root.join("Photos"), &root.join("Pictures"), true, None)
         .expect("settle");
@@ -2174,6 +2191,44 @@ mod tests {
                     .expect("the intent that makes the move");
                 assert_eq!(intent.path, root.join("Pics"));
             }
+        }
+    }
+
+    /// Both sides gave a folder another name, and an ignore rule hides
+    /// the name of this device. A name that a rule hides never syncs: no
+    /// mode takes the folder there or from there, and the move of the
+    /// cloud goes file by file.
+    #[test]
+    fn a_name_of_this_device_that_a_rule_hides_is_no_name_of_the_entry() {
+        for mode in [SyncMode::TwoWay, SyncMode::PushOnly, SyncMode::PullOnly] {
+            let mut fixture = Fixture::new();
+            fixture.synced("Photos/a.jpg", b"aaa");
+            fixture.synced("Photos/b.jpg", b"bbbb");
+            let root = fixture.root.clone();
+            fs::rename(root.join("Photos"), root.join("Pics")).expect("local rename");
+            let filter = crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &root,
+                crate::path_filter::EventPathFilterOptions {
+                    post_user_rules: vec!["Pics/".to_string()],
+                    ..Default::default()
+                },
+            );
+
+            let outcome = DeviceRenames {
+                path_filter: Some(&filter),
+                ..fixture.renames(mode)
+            }
+            .settle(&root.join("Photos"), &root.join("Pictures"), true, None)
+            .expect("settle");
+
+            assert!(
+                matches!(outcome, CloudMove::FileByFile(_)),
+                "{mode:?}: {outcome:?}"
+            );
+            assert!(fixture.state_db.name_carries().expect("read").is_empty());
+            assert!(root.join("Pics/a.jpg").exists(), "{mode:?}");
+            assert!(!root.join("Pictures").exists(), "{mode:?}");
+            assert!(fixture.has_row("Photos/a.jpg"), "{mode:?}");
         }
     }
 

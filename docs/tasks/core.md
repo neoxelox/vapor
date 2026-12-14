@@ -42,6 +42,53 @@ are never reused.
         it, or a hash on a worker), an edit here is still undone, and a
         test counts the downloads. Found while a folder that the cloud
         renames during a download got its wait, 2026-12-11.
+- [ ] P-90 Ask when a cloud folder that folds case holds, under other
+      capitals, a hidden folder of the name of a folder that this device
+      sends. Today each upload into it is refused as a failure that
+      passes, and Vapor tries it again without end.
+      - Seen: in the review of a rename out of a hidden name. With the
+        rule `Photos/`, a folder `Photos` here and one in the cloud stay
+        out of sync. The user renames the one here to `photos`, and its
+        files go up as new files. The filesystem provider on a disk that
+        folds case refuses each upload into the folder that it stores as
+        `Photos`.
+      - To see it again: the filesystem provider with its cloud folder
+        on the default macOS volume, the rule `Photos/`, a folder
+        `Photos` with a file on both sides, then the rename to `photos`
+        here. `vapor status` shows the upload of the file tried again.
+      - Done when: the provider says that the name is taken under other
+        capitals, as an error of its own, and the user gets a question,
+        as for the name collision in the other direction and for E-7. A
+        test with the filesystem provider on a disk that folds case
+        shows the question and no upload tried again.
+- [ ] P-92 Fold names as the volume does when Vapor reads how the disk
+      spells a path. `fold_name` (`core/shared/src/paths.rs`) takes the
+      lowercase of each character, and APFS folds by the full Unicode
+      rules: a capital sigma and a final sigma are one letter there.
+      - Seen: in the third review of the check of hidden spellings. With
+        the rule `οδος/` and a folder `οδος` here, a cloud file
+        `ΟΔΟΣ/a.txt` reads as spelled as written. The check finds no
+        other spelling, and the download lands in the hidden folder. An
+        upload from it and a removal in it pass the check too. The check
+        in memory passes the path, because its names are not ASCII, so
+        `fold_name` is the one step that misses it.
+      - Done when: the compare of two spellings folds as the volume
+        does, and a test with the rule `οδος/`, the folder `οδος` here,
+        and a download of `ΟΔΟΣ/a.txt` shows that nothing lands in the
+        folder.
+- [ ] P-94 Run the check of hidden spellings on a volume that keeps
+      capitals apart and still takes the two Unicode forms of a name for
+      one name, as a case-sensitive APFS volume is believed to do. The
+      check runs only where `folds_case_at` says that the volume folds
+      case. On such a volume, a cloud file under `café` in the
+      decomposed form (NFD) can land in the folder `café` in the
+      composed form (NFC) that the rule `café/` hides. Nobody tested it.
+      - Seen: in the fourth review of the check of hidden spellings, by
+        a read of the code.
+      - Done when: the platform trait says whether a volume folds
+        Unicode forms, on each OS that ships, after a parity review; the
+        check runs on such a volume; and a test on a case-sensitive
+        APFS volume shows that nothing lands in the hidden folder.
 
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)

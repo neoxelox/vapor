@@ -454,6 +454,14 @@ impl SharedEventPathFilter {
             .should_ignore_kind(path, is_folder)
     }
 
+    /// [`EventPathFilter::may_hide_another_spelling_of`].
+    pub fn may_hide_another_spelling_of(&self, path: &Path) -> bool {
+        self.filter
+            .read()
+            .expect("SharedEventPathFilter lock poisoned")
+            .may_hide_another_spelling_of(path)
+    }
+
     /// Whether a rule keeps `path` out of sync
     /// ([`EventPathFilter::ignored_by_rule`]).
     pub fn is_ignored_by_rule(&self, path: &Path, is_folder: bool) -> bool {

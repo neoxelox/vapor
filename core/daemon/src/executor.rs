@@ -1648,6 +1648,22 @@ impl StagedExecutor {
                         report.retried += 1;
                         return Ok(None);
                     }
+                    // A rule that came after the move was owed: the
+                    // files under the old name go one by one, as a
+                    // removal under the evidence of their rows.
+                    if a_rule_hides_a_name_of(env, state_db, &respelling) {
+                        app.release_work(permit);
+                        self.give_up_folder_move(
+                            state_db,
+                            &respelling,
+                            "an ignore rule hides one of the two names",
+                            !respelling.only_this_device_renamed(),
+                            now,
+                        )?;
+                        state_db.requeue_leased(intent.id, now, None)?;
+                        report.retried += 1;
+                        return Ok(None);
+                    }
                     if self.respells_running.contains_key(&respelling.old) {
                         // Another intent carries this rename right now.
                         app.release_work(permit);
@@ -5914,6 +5930,11 @@ fn respelling_to_carry(
     if !not_behind_a_link(Some(local_root), &respelling.new) {
         return None;
     }
+    // Other capitals that a rule hides, or that a rule hid, make a
+    // removal and a new entry. The intent plans as it is.
+    if a_rule_hides_a_name_of(env, state_db, &respelling) {
+        return None;
+    }
     let from = RemotePath::from_local(local_root, &respelling.old)?;
     let to = RemotePath::from_local(local_root, &respelling.new)?;
     Some((respelling, from, to))
@@ -6208,6 +6229,169 @@ fn folder_is_out_of_sync(env: &ExecutionEnv<'_>, folder: &Path) -> bool {
             .is_some_and(|filter| filter.should_ignore_kind(folder, true))
 }
 
+/// Whether this device stores `path` under a spelling that hides it,
+/// while the rules do not hide `path` as it is written. On a volume that
+/// folds case and Unicode forms, `Archive/a.txt` lands in the folder
+/// `archive` that the rule `archive/` keeps out of sync: the path is that
+/// hidden entry, and syncs in no direction. See
+/// [`hidden_under_the_spelling_of_the_disk`].
+fn stored_under_a_hidden_spelling<'s>(
+    env: &ExecutionEnv<'_>,
+    path: &Path,
+    kinds: &[bool],
+    spelling_of_path: impl FnOnce() -> &'s crate::name_collision::LocalSpelling,
+) -> bool {
+    let (Some(filter), Some(root)) = (env.path_filter, env.local_root) else {
+        return false;
+    };
+    hidden_under_the_spelling_of_the_disk(filter, root, path, kinds, spelling_of_path)
+}
+
+/// Whether the rules hide `path` once the names that the disk spells in
+/// another way (capitals, a Unicode form) are put in. From `root` down,
+/// an entry that is here is judged with the kind that it has on the
+/// disk: a link or a special file is no folder, and nothing below it is
+/// on the way. The part that is not here is judged as folders down to
+/// the last name, which takes each kind in `kinds`: `[false]` for a
+/// file, `[true]` for a folder, both when the caller cannot know. A path
+/// that the disk spells as it is written is for the rules alone.
+///
+/// The disk is read only when a rule or one of Vapor's own names may
+/// hide the path under another spelling, a check in memory that passes
+/// each path with a name that is not ASCII, and only on a volume that
+/// folds names: the spelling of the deepest entry here and a look for a
+/// link above it, then one `lstat` for each name down to it. Each read
+/// asks for metadata only: no folder is listed and no file is read.
+/// `spelling_of_path` gives how the disk spells `path` itself, so that a
+/// caller that read it already pays no second read.
+fn hidden_under_the_spelling_of_the_disk<'s>(
+    filter: &crate::fs_events::SharedEventPathFilter,
+    root: &Path,
+    path: &Path,
+    kinds: &[bool],
+    spelling_of_path: impl FnOnce() -> &'s crate::name_collision::LocalSpelling,
+) -> bool {
+    if !filter.may_hide_another_spelling_of(path) || !crate::name_collision::folds_case_at(root) {
+        return false;
+    }
+    let Some(stored) = spelled_as_on_the_disk(root, path, spelling_of_path) else {
+        return false;
+    };
+    let Ok(names) = stored.strip_prefix(root) else {
+        return false;
+    };
+    let count = names.components().count();
+    let mut entry = root.to_path_buf();
+    let mut here = true;
+    for (index, name) in names.components().enumerate() {
+        entry.push(name);
+        if here {
+            match fs::symlink_metadata(&entry) {
+                Ok(metadata) => {
+                    let is_folder = metadata.is_dir();
+                    if filter.should_ignore_kind(&entry, is_folder) {
+                        return true;
+                    }
+                    if !is_folder {
+                        // The planning of the path meets this entry as
+                        // it does under any name.
+                        return false;
+                    }
+                    continue;
+                }
+                Err(_) => here = false,
+            }
+        }
+        let kinds: &[bool] = if index + 1 == count { kinds } else { &[true] };
+        if kinds
+            .iter()
+            .any(|&is_folder| filter.should_ignore_kind(&entry, is_folder))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `path` with the spellings of the disk put in, down to the deepest
+/// folder or file on the way that is here. `None` when the disk spells
+/// each of those names as `path` does, or holds none of them.
+fn spelled_as_on_the_disk<'s>(
+    root: &Path,
+    path: &Path,
+    spelling_of_path: impl FnOnce() -> &'s crate::name_collision::LocalSpelling,
+) -> Option<PathBuf> {
+    use crate::name_collision::LocalSpelling;
+    if path == root || !path.starts_with(root) {
+        return None;
+    }
+    let mut entry = path;
+    let mut read;
+    let mut spelling = spelling_of_path();
+    loop {
+        match spelling {
+            LocalSpelling::Other(stored) => {
+                return Some(stored.join(path.strip_prefix(entry).ok()?));
+            }
+            // The answer for an entry behind a link is about the place
+            // where the link leads, not about the folders on the way.
+            LocalSpelling::Exact
+                if fs::symlink_metadata(entry)
+                    .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file())
+                    && matches!(vapor_shared::paths::link_above(root, entry), Ok(None)) =>
+            {
+                return None;
+            }
+            // Not here, behind a link, or a link or a special file: such
+            // an entry reads as exact whatever the spelling of the
+            // folders above it.
+            LocalSpelling::Exact | LocalSpelling::Absent => {}
+        }
+        entry = entry.parent()?;
+        if entry == root {
+            return None;
+        }
+        read = crate::name_collision::local_spelling(entry);
+        spelling = &read;
+    }
+}
+
+/// Whether an ignore rule hides a name of `respelling`: the one that
+/// the index holds, the one of the cloud object, or the new one. A name
+/// that a rule hides never syncs, so a move to it or from it is no move
+/// in the cloud. The rules in force when the move would be made decide.
+fn a_rule_hides_a_name_of(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    respelling: &Respelling,
+) -> bool {
+    let Some(filter) = env.path_filter else {
+        return false;
+    };
+    // The entry may be gone under its new name already: the index knows
+    // a folder by the rows under its old one. An index that cannot
+    // answer leaves the kind open, and a name that a rule hides as a
+    // file or as a folder counts: no move then reaches the cloud.
+    let kinds: &[bool] =
+        if fs::symlink_metadata(&respelling.new).is_ok_and(|metadata| metadata.is_dir()) {
+            &[true]
+        } else {
+            match state_db.sync_index_has_rows_under(&respelling.old) {
+                Ok(true) => &[true],
+                Ok(false) => &[false],
+                Err(_) => &[true, false],
+            }
+        };
+    [&respelling.old, &respelling.new]
+        .into_iter()
+        .chain(&respelling.owed_from)
+        .any(|name| {
+            kinds
+                .iter()
+                .any(|&is_folder| filter.should_ignore_kind(name, is_folder))
+        })
+}
+
 /// Plans one leased intent into its execution route. Cheap by design:
 /// a stat, a path derivation, an op-id allocation, and sync-index
 /// reads, never a provider call. When the decision needs remote
@@ -6340,6 +6524,40 @@ fn plan_intent(
         .is_some_and(|filter| filter.should_ignore(&intent.path))
     {
         return PlanOutcome::Noop("an ignore rule hides the path");
+    }
+    if matches!(
+        intent.kind,
+        PendingIntentKind::Upload
+            | PendingIntentKind::Rename
+            | PendingIntentKind::Download
+            | PendingIntentKind::ApplyRemoteDelete
+    ) && stored_under_a_hidden_spelling(
+        env,
+        &intent.path,
+        // A transfer is of a file. A cloud removal can be of a folder,
+        // and one that is not here has no kind to read.
+        if intent.kind == PendingIntentKind::ApplyRemoteDelete {
+            &[false, true]
+        } else {
+            &[false]
+        },
+        || path_here.spelling(),
+    ) {
+        // The cloud removed a name that this device holds out of sync.
+        // Its row gets the mark that a walk gives the row of a name that
+        // a rule hides as it is written: it is no evidence of what this
+        // device did to the file from then on.
+        if intent.kind == PendingIntentKind::ApplyRemoteDelete
+            && let Err(error) = state_db.mark_sync_index_hidden(&intent.path, now)
+        {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot mark the row of a hidden path: {error}"),
+            };
+        }
+        return PlanOutcome::Noop(
+            "this device stores the path under capitals that an ignore rule hides",
+        );
     }
 
     match intent.kind {
@@ -7230,20 +7448,38 @@ fn continue_plan_directory_delete(
     let mut kept = 0usize;
     let waiting_downloads: std::collections::HashSet<PathBuf> =
         waiting_downloads.into_iter().collect();
-    let mut holds_one_that_comes_down = std::collections::HashSet::new();
+    let mut holds_one_that_stays = std::collections::HashSet::new();
     for entry in entries {
         let Some(local) = path_here_under(&plan.local_path, &plan.remote_path, &entry.path) else {
             continue;
         };
+        let spelling = std::cell::OnceCell::new();
+        let spelling_here =
+            || spelling.get_or_init(|| crate::name_collision::local_spelling(&local));
         // A file that comes down and has no row is one that this device
         // never compared. Its deletion would only be refused, and a
         // folder that holds it would list itself again and again until
-        // the file is here. Each file comes before the folders that
-        // hold it.
+        // the file is here. A file that this device stores under
+        // capitals that a rule hides is out of sync here: with no row
+        // and no record of its upload, or a row that the rule made no
+        // evidence, `two-way` refuses its deletion too. Each file comes
+        // before the folders that hold it, and they stay with it.
         let comes_down =
             waiting_downloads.contains(&local) && matches!(state_db.sync_index(&local), Ok(None));
-        if comes_down {
-            holds_one_that_comes_down.extend(
+        let hidden_here = entry.kind == vapor_providers::RemoteEntryKind::File
+            && env.sync_mode == vapor_shared::SyncMode::TwoWay
+            && stored_under_a_hidden_spelling(env, &local, &[false], spelling_here)
+            && match state_db.sync_index(&local) {
+                Ok(Some(_)) => state_db.sync_index_was_hidden(&local).unwrap_or(true),
+                // The record of an upload with no outcome is evidence,
+                // which the deletion compares with the cloud file.
+                Ok(None) => upload_record(state_db, &local).is_none(),
+                // As the deletion takes it: a row that cannot be read is
+                // no evidence.
+                Err(_) => true,
+            };
+        if comes_down || hidden_here {
+            holds_one_that_stays.extend(
                 local
                     .ancestors()
                     .skip(1)
@@ -7252,8 +7488,9 @@ fn continue_plan_directory_delete(
             );
         }
         if comes_down
-            || holds_one_that_comes_down.contains(&local)
-            || (crate::name_collision::exactly_present(&local)
+            || hidden_here
+            || holds_one_that_stays.contains(&local)
+            || (*spelling_here() == crate::name_collision::LocalSpelling::Exact
                 && entry_here(env.local_root, &local).is_ok())
         {
             kept += 1;
@@ -8444,7 +8681,8 @@ fn continue_plan_download(
     if let Some(remote) = remote_entry
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
         && !crate::name_collision::exactly_present(&plan.local_path)
-        && let Some(candidate) = local_move_candidate(state_db, &plan.local_path, remote)
+        && let Some(candidate) =
+            local_move_candidate(state_db, env.path_filter, &plan.local_path, remote)
         && let Some(old_name) = remote_path_of(state_db, env.local_root, &candidate.entry.path)
     {
         // The object is a moved one only when the candidate's own
@@ -8735,9 +8973,12 @@ fn a_scan_decides_the_removal(
 /// same size, the remote mtime the index recorded, the local copy still
 /// exactly what was last synced. The likeliest one, in the order of
 /// [`DurableStateDb::move_candidates`]: the check that follows asks the
-/// cloud about this one candidate only.
+/// cloud about this one candidate only. A file under a name that an
+/// ignore rule hides is none: that name never syncs, so a cloud object
+/// with its content is a new file.
 fn local_move_candidate(
     state_db: &DurableStateDb,
+    path_filter: Option<&crate::fs_events::SharedEventPathFilter>,
     target: &Path,
     remote: &vapor_providers::RemoteEntry,
 ) -> Option<crate::state_db::MoveCandidate> {
@@ -8753,6 +8994,7 @@ fn local_move_candidate(
         let entry = &candidate.entry;
         entry.path != target
             && crate::name_collision::exactly_present(&entry.path)
+            && !path_filter.is_some_and(|filter| filter.should_ignore_kind(&entry.path, false))
             && fs::symlink_metadata(&entry.path).is_ok_and(|metadata| {
                 metadata.is_file() && entry.matches_local(metadata.len(), metadata.modified().ok())
             })
@@ -10309,6 +10551,11 @@ fn renamed_from(
                     .iter()
                     .any(|carry| entry.path.starts_with(&carry.rows_at))
                 && !crate::name_collision::exactly_present(&entry.path)
+                // A file that leaves a name that a rule hides is a new
+                // entry: that name never syncs.
+                && !env
+                    .path_filter
+                    .is_some_and(|filter| filter.should_ignore_kind(&entry.path, false))
                 // Behind a link nothing counts as gone from its name.
                 && env.local_root.is_none_or(|root| {
                     matches!(
@@ -12318,6 +12565,10 @@ mod tests {
             let cloud_root = temp.path().join("cloud");
             std::fs::create_dir_all(&local_root).expect("local root");
             std::fs::create_dir_all(&cloud_root).expect("cloud root");
+            // The daemon holds the root as the system spells it: the
+            // planner compares that spelling with the paths of the rows.
+            let local_root =
+                vapor_shared::paths::canonicalize(&local_root).expect("canonical local root");
             let clock = Arc::new(ManualClock::at_now());
             let provider = make(&cloud_root);
             let app = DaemonApp::new_with_clock(provider, clock.clone());
@@ -12412,6 +12663,9 @@ mod tests {
                 total.local_root_suspect |= report.local_root_suspect;
                 total.kept_cloud_folders.extend(report.kept_cloud_folders);
                 total.links_in_the_way.extend(report.links_in_the_way);
+                total
+                    .files_against_folders
+                    .extend(report.files_against_folders);
                 let snapshot = self.executor.snapshot();
                 if snapshot.active_total == 0 && !snapshot.owed_transfer {
                     break;
@@ -19704,6 +19958,26 @@ mod tests {
         assert_eq!((report.completed, report.failed), (1, 0));
         assert!(!source.exists(), "the file moved, it was not downloaded");
         assert!(target.is_file());
+    }
+
+    /// A cloud object has the size, the time, and the content of a file
+    /// that this device synced under a name that a rule hides now. That
+    /// name never syncs: the cloud object comes down as a new file, and
+    /// the hidden file stays where it is.
+    #[test]
+    fn a_file_under_a_name_that_a_rule_hides_is_no_moved_copy_of_a_cloud_file() {
+        let mut fixture = Fixture::new();
+        hide(&mut fixture, &["old-name.txt"]);
+        let (source, target) = start_download_of_a_file_renamed_in_the_cloud(&mut fixture);
+
+        let report = fixture.run_to_quiescence(12);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(source.is_file(), "the hidden file stays where it is");
+        assert_eq!(
+            std::fs::read(&target).expect("the cloud file comes down"),
+            b"the synced body of the file"
+        );
     }
 
     #[test]
@@ -27573,6 +27847,763 @@ mod tests {
         }
     }
 
+    /// Ignore rules of the profile, read from every ignore file, with
+    /// `rules` added to them.
+    fn hide(fixture: &mut Fixture, rules: &[&str]) {
+        fixture.path_filter = Some(Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions {
+                    post_user_rules: rules.iter().map(|rule| rule.to_string()).collect(),
+                    ..Default::default()
+                },
+            ),
+        ));
+    }
+
+    /// This device gave a synced file capitals that a rule hides. A
+    /// name that a rule hides never syncs: the change is a removal, and
+    /// no move takes the file to the hidden name in the cloud.
+    #[test]
+    fn a_file_given_capitals_that_a_rule_hides_leaves_the_cloud_and_is_not_moved() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two files on this volume.
+            return;
+        }
+        held.release();
+        hide(&mut fixture, &["F00.txt"]);
+        let photos = fixture.local_root.join("Photos");
+        std::fs::rename(photos.join("f00.txt"), photos.join("F00.txt")).expect("local rename");
+        fixture
+            .state_db
+            .enqueue_intent(
+                &photos.join("f00.txt"),
+                PendingIntentKind::Delete,
+                timestamp_ms(0),
+            )
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root.join("Photos")),
+            vec!["f01.txt"]
+        );
+        assert_eq!(
+            std::fs::read(photos.join("F00.txt")).expect("the file stays here"),
+            b"file number 0"
+        );
+    }
+
+    /// [`a_file_given_capitals_that_a_rule_hides_leaves_the_cloud_and_is_not_moved`]
+    /// for a folder: its files leave the cloud, and the folder with them.
+    #[test]
+    fn a_folder_given_capitals_that_a_rule_hides_leaves_the_cloud_and_is_not_moved() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        hide(&mut fixture, &["photos/"]);
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::rename(&old, &new).expect("local rename");
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert_eq!(stored_names_in(&fixture.cloud_root), Vec::<String>::new());
+        for file in ["f00.txt", "f01.txt"] {
+            assert!(new.join(file).exists(), "{file} stays here");
+        }
+    }
+
+    /// [`a_folder_given_capitals_that_a_rule_hides_leaves_the_cloud_and_is_not_moved`]
+    /// with a cloud file that changed since its row and one that this
+    /// device never synced. Neither leaves the cloud, and neither comes
+    /// down: on a volume that folds case its place here is in the folder
+    /// that the rule hides.
+    #[test]
+    fn a_folder_given_hidden_capitals_keeps_the_cloud_files_that_its_rows_cannot_vouch_for() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        hide(&mut fixture, &["photos/"]);
+        let cloud = fixture.cloud_root.join("Photos");
+        std::fs::write(cloud.join("f01.txt"), b"changed in the cloud").expect("cloud edit");
+        std::fs::write(cloud.join("new.txt"), b"new in the cloud").expect("cloud file");
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::rename(&old, &new).expect("local rename");
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert!(
+            cloud.is_dir(),
+            "the cloud folder stays: its rows cannot vouch for two of its files"
+        );
+        assert_eq!(
+            stored_names_in(&cloud),
+            vec!["f01.txt", "new.txt"],
+            "only the file that the index vouches for left the cloud"
+        );
+        assert_eq!(
+            std::fs::read(cloud.join("f01.txt")).expect("cloud"),
+            b"changed in the cloud"
+        );
+        assert_eq!(
+            stored_names_in(&new),
+            vec!["f00.txt", "f01.txt"],
+            "nothing landed in the hidden folder"
+        );
+        assert_eq!(
+            std::fs::read(new.join("f01.txt")).expect("here"),
+            b"file number 1"
+        );
+        for file in ["f01.txt", "new.txt"] {
+            assert_eq!(
+                fixture.state_db.sync_index(&old.join(file)).expect("index"),
+                None,
+                "no download wrote a row for {file}"
+            );
+        }
+    }
+
+    /// [`a_folder_given_hidden_capitals_keeps_the_cloud_files_that_its_rows_cannot_vouch_for`]
+    /// with a file whose last upload has no recorded outcome: no row,
+    /// and the record of that upload. The record is evidence, so the
+    /// file leaves the cloud with its folder.
+    #[test]
+    fn a_folder_given_hidden_capitals_takes_a_file_that_the_record_of_its_upload_vouches_for() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        hide(&mut fixture, &["photos/"]);
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        // The upload reached the cloud, and the daemon stopped before it
+        // wrote the row.
+        let sent = old.join("f01.txt");
+        fixture
+            .state_db
+            .remove_sync_index(&sent)
+            .expect("no row of the outcome");
+        record_the_upload(
+            &mut fixture,
+            &sent,
+            "op-sent",
+            b"file number 1",
+            timestamp_ms(1),
+        );
+        fixture
+            .tags
+            .write_op_id(&fixture.cloud_root.join("Photos/f01.txt"), "op-sent")
+            .expect("the tag of the upload that landed");
+        std::fs::rename(&old, &new).expect("local rename");
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert!(
+            !fixture.cloud_root.join("Photos").exists(),
+            "a row or the record of an upload vouches for each file: the folder left the cloud"
+        );
+        assert_eq!(
+            stored_names_in(&new),
+            vec!["f00.txt", "f01.txt"],
+            "the files here stay"
+        );
+    }
+
+    /// The removal of a cloud folder that this device gave capitals that
+    /// a rule hides, with a synced file in a folder of the folder: a
+    /// folder stays in the cloud only with a file that stays, so the
+    /// folder in it goes with its file.
+    #[test]
+    fn a_folder_given_hidden_capitals_keeps_no_folder_in_it_with_no_file() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        let body = b"in a folder of the folder";
+        for root in [&fixture.local_root, &fixture.cloud_root] {
+            std::fs::create_dir_all(root.join("Photos/sub")).expect("folder");
+            std::fs::write(root.join("Photos/sub/g.txt"), body).expect("file");
+        }
+        let synced = fixture.local_root.join("Photos/sub/g.txt");
+        let modified = std::fs::metadata(&synced)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        fixture
+            .state_db
+            .set_sync_index(
+                &synced,
+                &hash_hex_of_bytes(body),
+                body.len() as u64,
+                modified,
+                None,
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("seed index");
+        hide(&mut fixture, &["photos/"]);
+        let old = fixture.local_root.join("Photos");
+        std::fs::rename(&old, fixture.local_root.join("photos")).expect("local rename");
+        let removal = fixture.enqueue_and_lease(&old, PendingIntentKind::Delete);
+
+        start(&mut fixture, removal);
+        fixture.run_on_worker_threads();
+
+        assert_eq!(
+            queued_kinds(&fixture),
+            vec![
+                (PendingIntentKind::Delete, old.clone()),
+                (PendingIntentKind::Delete, old.join("f00.txt")),
+                (PendingIntentKind::Delete, old.join("sub")),
+                (PendingIntentKind::Delete, old.join("sub/g.txt")),
+            ],
+            "the folder in the folder goes with its file"
+        );
+    }
+
+    /// [`a_folder_given_hidden_capitals_keeps_the_cloud_files_that_its_rows_cannot_vouch_for`]
+    /// in a `push-only` mirror, which removes from the cloud what this
+    /// device does not sync: the cloud folder goes whole.
+    #[test]
+    fn a_mirror_removes_a_folder_given_hidden_capitals_whole() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+        hide(&mut fixture, &["photos/"]);
+        let cloud = fixture.cloud_root.join("Photos");
+        std::fs::write(cloud.join("f01.txt"), b"changed in the cloud").expect("cloud edit");
+        std::fs::write(cloud.join("new.txt"), b"new in the cloud").expect("cloud file");
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::rename(&old, &new).expect("local rename");
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root),
+            Vec::<String>::new(),
+            "the folder left the cloud with all that it held"
+        );
+        assert_eq!(stored_names_in(&new), vec!["f00.txt", "f01.txt"]);
+    }
+
+    /// The cloud removes a synced file of a folder that this device gave
+    /// capitals that a rule hides. The file stays here, out of sync, and
+    /// its row gets the mark of a hidden name, as a walk gives it under a
+    /// name that the rule hides as it is written: the row is no evidence
+    /// for a removal of the cloud folder.
+    #[test]
+    fn a_cloud_removal_under_hidden_capitals_leaves_no_evidence() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        hide(&mut fixture, &["photos/"]);
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::rename(&old, &new).expect("local rename");
+        std::fs::remove_file(fixture.cloud_root.join("Photos/f00.txt")).expect("cloud removal");
+        fixture
+            .state_db
+            .enqueue_intent(
+                &old.join("f00.txt"),
+                PendingIntentKind::ApplyRemoteDelete,
+                timestamp_ms(0),
+            )
+            .expect("the removal that the feed reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert_eq!(
+            std::fs::read(new.join("f00.txt")).expect("the file stays here"),
+            b"file number 0"
+        );
+        assert!(
+            fixture
+                .state_db
+                .sync_index_was_hidden(&old.join("f00.txt"))
+                .expect("read"),
+            "the row has the mark"
+        );
+        assert!(
+            !fixture
+                .state_db
+                .sync_index_has_unhidden_rows_under(&old)
+                .expect("read"),
+            "no row under the folder is evidence"
+        );
+    }
+
+    /// Rules that hide no path of a folder under any capitals cost the
+    /// removal of that folder no look at how the disk spells a path: the
+    /// planning of each intent and the expansion of the folder read as
+    /// many spellings as with no rule at all.
+    #[test]
+    fn rules_that_cannot_hide_a_path_add_no_read_of_its_spelling() {
+        let reads_with = |rules: &[&str]| {
+            let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(3);
+            held.release();
+            if !rules.is_empty() {
+                hide(&mut fixture, rules);
+            }
+            let photos = fixture.local_root.join("Photos");
+            std::fs::remove_dir_all(&photos).expect("local removal");
+            fixture
+                .state_db
+                .enqueue_intent(&photos, PendingIntentKind::Delete, timestamp_ms(0))
+                .expect("the removal that the watcher reports");
+            let before = crate::name_collision::spelling_reads_of_this_thread();
+            run_the_queue_to_its_end(&mut fixture);
+            assert!(
+                !fixture.cloud_root.join("Photos").exists(),
+                "the removal reached the cloud"
+            );
+            crate::name_collision::spelling_reads_of_this_thread() - before
+        };
+
+        assert_eq!(
+            reads_with(&["build/", "Cache/", "*.tmp"]),
+            reads_with(&[]),
+            "the rules add no read of a spelling"
+        );
+    }
+
+    /// A cloud file in a folder that this device stores under capitals
+    /// that a rule hides comes down in no mode: on a volume that folds
+    /// case it would land in the hidden place, which syncs in no
+    /// direction. The rule may hide the folder, what the folder holds, a
+    /// folder in it that is not here yet, or the file from an ignore file
+    /// in the folder.
+    #[test]
+    fn a_cloud_file_under_hidden_capitals_comes_down_in_no_mode() {
+        let cases: [(&[&str], Option<&str>, &str); 4] = [
+            (&["archive/"], None, "Archive/b.txt"),
+            (&["archive/*"], None, "Archive/b.txt"),
+            (&["archive/sub/"], None, "Archive/sub/b.txt"),
+            (&[], Some("b.txt\n"), "Archive/b.txt"),
+        ];
+        for (rules, rules_of_the_folder, wanted) in cases {
+            for mode in [
+                vapor_shared::SyncMode::TwoWay,
+                vapor_shared::SyncMode::PullOnly,
+                vapor_shared::SyncMode::PushOnly,
+            ] {
+                let mut fixture = Fixture::new();
+                if !crate::name_collision::folds_case_at(&fixture.local_root) {
+                    // Two spellings are two folders on this volume.
+                    return;
+                }
+                fixture.sync_mode = mode;
+                let case = format!("{rules:?} {rules_of_the_folder:?} in {mode:?}");
+                let here = fixture.local_root.join("archive");
+                std::fs::create_dir_all(&here).expect("folder here");
+                std::fs::write(here.join("a.txt"), b"out of sync").expect("file here");
+                if let Some(rules_of_the_folder) = rules_of_the_folder {
+                    std::fs::write(here.join(".vaporignore"), rules_of_the_folder)
+                        .expect("ignore file");
+                }
+                hide(&mut fixture, rules);
+                let object = fixture.cloud_root.join(wanted);
+                std::fs::create_dir_all(object.parent().expect("a folder")).expect("cloud folder");
+                std::fs::write(&object, b"of the cloud").expect("cloud file");
+                let wanted = fixture.local_root.join(wanted);
+                // The rules were read from the ignore file under the
+                // capitals of the disk: the path under those of the cloud
+                // waits for one more read of the rules.
+                let filter = fixture.path_filter.clone().expect("rules");
+                if !filter.holds_the_rules_above(&wanted) {
+                    filter.rebuild_if_requested();
+                }
+                assert!(
+                    filter.holds_the_rules_above(&wanted),
+                    "{case}: the rules hold the path"
+                );
+                let before = stored_names_in(&here);
+                let download = fixture.enqueue_and_lease(&wanted, PendingIntentKind::Download);
+
+                run_alone(&mut fixture, download);
+
+                assert_eq!(
+                    stored_names_in(&here),
+                    before,
+                    "{case}: nothing lands in the folder here"
+                );
+                assert_eq!(
+                    fixture.state_db.sync_index(&wanted).expect("index"),
+                    None,
+                    "{case}: no row for the file of the cloud"
+                );
+                assert!(object.is_file(), "{case}: the cloud keeps its file");
+            }
+        }
+    }
+
+    /// This device holds a file under other capitals of a cloud folder,
+    /// and a rule hides that name as a folder only. The file syncs, so
+    /// a download into the folder meets the file as under any name: the
+    /// user is asked about the file against the folder.
+    #[test]
+    fn a_file_under_other_capitals_of_a_cloud_folder_hides_no_download() {
+        let mut fixture = Fixture::new();
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two names on this volume.
+            return;
+        }
+        hide(&mut fixture, &["archive/"]);
+        std::fs::write(fixture.local_root.join("archive"), b"a file here").expect("file here");
+        std::fs::create_dir_all(fixture.cloud_root.join("Archive")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("Archive/b.txt"), b"of the cloud")
+            .expect("cloud file");
+        let wanted = fixture.local_root.join("Archive/b.txt");
+        let download = fixture.enqueue_and_lease(&wanted, PendingIntentKind::Download);
+
+        start(&mut fixture, download);
+        let report = fixture.run_to_quiescence(16);
+
+        assert_eq!(
+            report
+                .files_against_folders
+                .iter()
+                .map(|met| met.name.clone())
+                .collect::<Vec<_>>(),
+            vec![fixture.local_root.join("Archive")],
+            "the user is asked about the file against the folder"
+        );
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("archive")).expect("here"),
+            b"a file here"
+        );
+    }
+
+    /// The check of hidden spellings, one row for each case. From the
+    /// sync root down, with the spellings of the disk put in, an entry
+    /// that is here is judged with its kind on the disk: a link or a
+    /// special file is no folder, and nothing below it is on the way.
+    /// The part that is not here is judged as folders, and the last name
+    /// with the kinds that the caller gives.
+    #[test]
+    fn a_path_is_hidden_under_the_spelling_of_the_disk_as_its_contract_says() {
+        struct Row {
+            rules: &'static [&'static str],
+            disk: &'static [&'static str],
+            asked: &'static str,
+            kinds: &'static [bool],
+            hidden: bool,
+            why: &'static str,
+        }
+        const FILE: &[bool] = &[false];
+        const FOLDER: &[bool] = &[true];
+        const EITHER: &[bool] = &[false, true];
+        fn row(
+            rules: &'static [&'static str],
+            disk: &'static [&'static str],
+            asked: &'static str,
+            kinds: &'static [bool],
+            hidden: bool,
+            why: &'static str,
+        ) -> Row {
+            Row {
+                rules,
+                disk,
+                asked,
+                kinds,
+                hidden,
+                why,
+            }
+        }
+        #[rustfmt::skip]
+        let common = [
+            row(&["archive/"], &["archive/"], "Archive/b.txt", FILE, true,
+                "the folder on the way is hidden as the disk spells it"),
+            row(&["archive/"], &["Archive/"], "Archive/b.txt", FILE, false,
+                "the disk spells the path as it is written: the rules alone decide"),
+            row(&["archive/"], &[], "Archive/b.txt", EITHER, false,
+                "nothing on the way is here"),
+            row(&["archive"], &["archive/"], "Archive/b.txt", FILE, true,
+                "a rule with no slash hides the folder too"),
+            row(&["archive/*"], &["archive/"], "Archive/b.txt", FILE, true,
+                "the rule hides what the folder holds"),
+            row(&["archive/*", "!archive/keep.txt"], &["archive/"], "Archive/keep.txt", FILE, false,
+                "a negation takes the file back"),
+            row(&["archive/", "!archive/keep.txt"], &["archive/"], "Archive/keep.txt", FILE, true,
+                "a negation does not take back a file of a hidden folder"),
+            row(&["archive/sub/"], &["archive/"], "Archive/sub/b.txt", FILE, true,
+                "a folder on the way that is not here is judged as a folder"),
+            row(&["archive/sub/"], &["archive/"], "Archive/sub", FILE, false,
+                "the last name is a file, and the rule hides folders only"),
+            row(&["archive/sub/"], &["archive/"], "Archive/sub", EITHER, true,
+                "a caller that cannot know the kind counts a folder"),
+            row(&["out/"], &["docs/"], "Docs/out", FILE, false,
+                "a file with the name of a rule for folders syncs"),
+            row(&["a/sub/"], &["a/", "a/sub/"], "a/Sub/b.txt", FILE, true,
+                "a name spelled as written above a name spelled in another way"),
+            row(&["archive/"], &["archive/", "archive/a.txt"], "Archive/a.txt", FILE, true,
+                "the last name is here, in a hidden folder"),
+            row(&["notes.txt"], &["notes.txt"], "Notes.TXT", FILE, true,
+                "the last name is here and hidden as the disk spells it"),
+            row(&["photos/"], &["photos"], "Photos", FOLDER, false,
+                "the entry here is a file, whatever kind the caller gives"),
+            row(&["archive/"], &["archive/", "archive/sub"], "Archive/sub/b.txt", FILE, true,
+                "a file on the way in a hidden folder"),
+            row(&["archive"], &["archive"], "Archive/b.txt", FILE, true,
+                "a file on the way, hidden as a file"),
+            row(&["sub/"], &["docs/", "docs/sub"], "Docs/sub/b.txt", FILE, false,
+                "a file on the way is no folder: the planning meets the file"),
+            row(&[], &[".vapor/"], ".Vapor/b.txt", FILE, true,
+                "a folder of Vapor's own under other capitals"),
+            row(&[], &[".vapor-root"], ".VAPOR-ROOT", FILE, true,
+                "a file of Vapor's own under other capitals"),
+            row(&["caf\u{e9}/"], &["caf\u{e9}/"], "cafe\u{301}/b.txt", FILE, true,
+                "the folder on the way in the other Unicode form"),
+            row(&["\u{e9}cole/"], &["\u{e9}cole/"], "\u{c9}cole/b.txt", FILE, true,
+                "a capital that is not ASCII"),
+            row(&["Cafe*/"], &["Cafe\u{301} Photos/"], "Caf\u{e9} Photos/a.txt", FILE, true,
+                "a wildcard that takes the combining mark of the disk"),
+        ];
+        #[cfg(unix)]
+        #[rustfmt::skip]
+        let links = vec![
+            row(&["archive/"], &["archive/", "archive/link -> ../elsewhere"], "Archive/link", FILE, true,
+                "a link in a hidden folder"),
+            row(&["archive/"], &["archive/", "archive/link -> ../elsewhere"], "Archive/link/b.txt", FILE, true,
+                "a path behind a link in a hidden folder"),
+            row(&["archive/"], &["archive/", "archive/socket="], "Archive/socket", FILE, true,
+                "a special file in a hidden folder"),
+            row(&["/archive/"], &["elsewhere/archive/", "elsewhere/archive/a.txt", "archive -> elsewhere/archive"],
+                "Archive/a.txt", FILE, false,
+                "a link on the way is no folder: the planning meets the link"),
+            row(&["link/"], &["docs/", "docs/link -> ../elsewhere"], "Docs/link", FOLDER, false,
+                "a link here is no folder, whatever kind the caller gives"),
+            row(&["archive/"], &["archive/", "elsewhere/", "elsewhere/b.txt", "archive/link -> ../elsewhere"],
+                "Archive/link/b.txt", FILE, true,
+                "a path behind a live link in a hidden folder"),
+        ];
+        #[cfg(not(unix))]
+        let links = Vec::new();
+
+        let probe = tempfile::TempDir::new().expect("dir");
+        if !crate::name_collision::folds_case_at(probe.path()) {
+            // Two spellings are two names on this volume.
+            return;
+        }
+        std::fs::write(probe.path().join("caf\u{e9}"), b"").expect("probe");
+        let folds_forms = probe.path().join("cafe\u{301}").exists();
+        for row in common.into_iter().chain(links) {
+            let other_form = row.asked.contains('\u{301}')
+                || row.disk.iter().any(|entry| entry.contains('\u{301}'));
+            if other_form && !folds_forms {
+                continue;
+            }
+            let dir = tempfile::TempDir::new().expect("dir");
+            let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+            vapor_shared::paths::note_sync_root(&root);
+            for entry in row.disk {
+                if let Some(folder) = entry.strip_suffix('/') {
+                    std::fs::create_dir_all(root.join(folder)).expect("folder");
+                } else if let Some((link, target)) = entry.split_once(" -> ") {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(target, root.join(link)).expect("link");
+                    #[cfg(not(unix))]
+                    unreachable!("no link row off Unix: {link} {target}");
+                } else if let Some(socket) = entry.strip_suffix('=') {
+                    #[cfg(unix)]
+                    std::os::unix::net::UnixListener::bind(root.join(socket)).expect("socket");
+                    #[cfg(not(unix))]
+                    unreachable!("no socket row off Unix: {socket}");
+                } else {
+                    std::fs::write(root.join(entry), b"here").expect("file");
+                }
+            }
+            let filter = crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &root,
+                crate::path_filter::EventPathFilterOptions {
+                    post_user_rules: row.rules.iter().map(|rule| rule.to_string()).collect(),
+                    ..Default::default()
+                },
+            );
+            let path = root.join(row.asked);
+            let spelling = crate::name_collision::local_spelling(&path);
+
+            assert_eq!(
+                hidden_under_the_spelling_of_the_disk(&filter, &root, &path, row.kinds, || {
+                    &spelling
+                }),
+                row.hidden,
+                "{}: {} under the rules {:?} with {:?} here",
+                row.why,
+                row.asked.escape_default(),
+                row.rules,
+                row.disk
+            );
+        }
+    }
+
+    /// The cloud is owed the move of a folder that this device renamed,
+    /// and a rule that hides the new name is in force when the move would
+    /// be made. No move is made: each file under the old name leaves the
+    /// cloud on the evidence of its row, and a cloud file that changed
+    /// since its row stays.
+    #[test]
+    fn an_owed_move_to_a_name_that_a_rule_hides_now_is_not_made() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        let (photos, pics) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        );
+        std::fs::write(
+            fixture.cloud_root.join("Photos/f01.txt"),
+            b"changed in the cloud",
+        )
+        .expect("cloud edit");
+        std::fs::rename(&photos, &pics).expect("local rename");
+        owe_the_move(&mut fixture, &pics, &photos, &photos);
+        // The rule came after the move was owed.
+        hide(&mut fixture, &["Pics/"]);
+        fixture
+            .state_db
+            .enqueue_intent(&photos, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
+        assert!(!fixture.cloud_root.join("Pics").exists());
+        assert!(
+            !fixture.cloud_root.join("Photos/f00.txt").exists(),
+            "the file that the row describes leaves the cloud"
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Photos/f01.txt")).expect("the cloud file stays"),
+            b"changed in the cloud"
+        );
+        for file in ["f00.txt", "f01.txt"] {
+            assert!(pics.join(file).exists(), "{file} stays here");
+        }
+    }
+
+    /// Both sides gave a synced folder another name, so the cloud is owed
+    /// a move from its name to the one of this device. A rule for
+    /// folders came on the new name, and the folder is gone here too:
+    /// the rows under the old name tell that the name was a folder's,
+    /// and no move is made.
+    #[test]
+    fn an_owed_move_of_a_folder_gone_here_to_a_hidden_name_is_not_made() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        let (photos, pics, other) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+            fixture.local_root.join("Other"),
+        );
+        std::fs::rename(
+            fixture.cloud_root.join("Photos"),
+            fixture.cloud_root.join("Other"),
+        )
+        .expect("cloud rename");
+        std::fs::rename(&photos, &pics).expect("local rename");
+        owe_the_move(&mut fixture, &pics, &photos, &other);
+        hide(&mut fixture, &["Pics/"]);
+        std::fs::remove_dir_all(&pics).expect("local removal");
+        fixture
+            .state_db
+            .enqueue_intent(&pics, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert!(!fixture.cloud_root.join("Pics").exists());
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root.join("Other")),
+            vec!["f00.txt", "f01.txt"]
+        );
+    }
+
+    /// This device gave a folder capitals that no rule hides, and a rule
+    /// hides the capitals that it had. A move from a name that a rule
+    /// hides is a new entry: no move takes the cloud folder along.
+    #[test]
+    fn a_folder_given_capitals_from_ones_that_a_rule_hides_is_not_moved() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        held.release();
+        hide(&mut fixture, &["Photos/"]);
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::rename(&old, &new).expect("local rename");
+        let upload = fixture.enqueue_and_lease(&new.join("f00.txt"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+
+        assert_eq!(
+            held.moves(),
+            Vec::<(String, String)>::new(),
+            "no move from the hidden name"
+        );
+    }
+
     #[test]
     fn work_that_waited_under_the_old_capitals_sends_nothing_under_them() {
         // What the queue holds when the folder gets other capitals
@@ -28689,6 +29720,7 @@ mod tests {
         assert!(
             local_move_candidate(
                 &fixture.state_db,
+                None,
                 &fixture.local_root.join("moved.txt"),
                 &object
             )
