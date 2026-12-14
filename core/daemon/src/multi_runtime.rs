@@ -9799,6 +9799,7 @@ mod tests {
     #[test]
     fn a_folder_that_was_the_local_root_takes_other_capitals_in_the_cloud_after_a_move_to_its_parent()
      {
+        use crate::clock::Clock as _;
         // With transfer workers the runtime before ends on a thread of
         // its own, after its workers, as in the daemon.
         for workers in [false, true] {
@@ -9806,17 +9807,28 @@ mod tests {
             if workers {
                 profile.multi.enable_transfer_workers();
             }
+            // After 400 ticks the clock stands still, and the ticks go on
+            // for 30 seconds of real time: each call that a worker ends
+            // wakes the next tick, so a number of ticks is over in less
+            // time than one slow worker takes.
             let tick_until =
                 |profile: &mut ChangingProfile, done: &dyn Fn(&ChangingProfile) -> bool| {
-                    for _ in 0..400 {
+                    let end = Instant::now() + Duration::from_secs(30);
+                    let mut ticked = 0;
+                    while ticked < 400 || Instant::now() < end {
                         if done(profile) {
                             return true;
                         }
-                        profile.tick();
+                        if ticked < 400 {
+                            profile.tick();
+                        } else {
+                            profile.multi.tick_all(profile.clock.now_system());
+                        }
                         profile
                             .multi
                             .tick_waker
                             .wait_timeout(Duration::from_millis(5));
+                        ticked += 1;
                     }
                     done(profile)
                 };
