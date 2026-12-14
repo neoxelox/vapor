@@ -111,7 +111,9 @@ pub fn scenarios() -> Vec<Scenario> {
 const MIB: usize = 1024 * 1024;
 
 /// Fills the volume of `filler` with that file, which is outside the
-/// sync scope, and gives back all but `left` bytes of it.
+/// sync scope, and gives back all but `left` bytes of it. With `left` at
+/// zero, files next to it (`filler.1`, `filler.2`, ...) take the last
+/// room too.
 fn fill_volume_but(filler: &Path, left: u64) -> Result<(), Failure> {
     use std::io::Write;
 
@@ -273,6 +275,10 @@ fn local_root_on_a_read_only_card(ctx: &mut Ctx) -> Result<(), Failure> {
         )?;
     }
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        crate::logs::contains(&home.daemon_log(), "known_by=volume mark"),
+        "the daemon does not know the card by the mark of its volume"
+    );
 
     swap_cards(ctx, &mut card, &mut other, true, &names, &home.cloud)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
@@ -324,6 +330,10 @@ fn local_root_on_a_full_card(ctx: &mut Ctx) -> Result<(), Failure> {
             .iter()
             .all(|profile| !profile.local_root_full)),
         "the profile waits for room on a card that it knows by its volume"
+    );
+    ensure!(
+        crate::logs::contains(&home.daemon_log(), "known_by=volume mark"),
+        "the daemon does not know the card by the mark of its volume"
     );
     let marker = home.local.join(constants::provider::ROOT_MARKER_FILE_NAME);
     ensure!(!marker.exists(), "a root marker fit on a full card");

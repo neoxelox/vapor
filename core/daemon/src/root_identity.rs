@@ -86,7 +86,8 @@ impl RootSide {
 /// The identity a profile recorded for one side. An empty string means
 /// the side was adopted with no identity: a backend without one, or a
 /// local root whose marker did not fit, which is known by its folder
-/// ([`recorded_local_folder`]) where its volume keeps a time for it.
+/// ([`recorded_local_folder`]) where its volume keeps a creation time
+/// for it or has a mark.
 pub fn recorded_identity(
     state_db: &DurableStateDb,
     side: RootSide,
@@ -624,15 +625,17 @@ pub struct NoMarker {
 }
 
 impl NoMarker {
-    fn of(root: &Path, error: &std::io::Error) -> Self {
-        Self {
+    /// An error where the folder cannot be read after the write: it can
+    /// have gone, or another folder can be at the path.
+    fn of(root: &Path, error: &std::io::Error) -> std::io::Result<Self> {
+        Ok(Self {
             cause: error.to_string(),
-            folder: what_tells_the_folder(root).ok().flatten(),
+            folder: what_tells_the_folder(root)?,
             full: matches!(
                 error.kind(),
                 std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
             ),
-        }
+        })
     }
 
     /// A folder with nothing that tells it from another one, on a volume
@@ -962,8 +965,8 @@ fn marker_content_io<T>(io: impl FnOnce() -> T) -> T {
 /// marker (or a file of that name that is no marker). A file that
 /// changes while it is read gives no reading: what was read may not be
 /// what the stamp describes. Nor does a folder at `root` that changes:
-/// the marker of one folder would go with the number and the time of
-/// another. A folder that leaves and comes back inside the read, with
+/// the marker of one folder would go with what tells another one apart
+/// ([`what_tells_the_folder`]). A folder that leaves and comes back inside the read, with
 /// another one at the path for that moment, still passes, as a marker
 /// file that does the same does.
 fn read_marker_seen(root: &Path) -> Result<Option<MarkerSeen>, String> {
@@ -1221,7 +1224,8 @@ pub fn look_at_local_root(
     };
     // Adopts the folder with the marker that it carries, or a fresh one
     // that the first of two adopters publishes. Only a marker that
-    // cannot be written leaves the folder with no identity. A read after
+    // cannot be written leaves the folder with no identity, and a folder
+    // that cannot be read then is not adopted. A read after
     // it that does not find the same marker (another writer, another
     // folder at the path) adopts nothing: the tick holds or looks again.
     // An answer that recorded the id of its marker (`root_id`) adopts
@@ -1244,7 +1248,12 @@ pub fn look_at_local_root(
             }
         }) {
             Ok(marker) => marker,
-            Err(error) => return LocalRootLook::Adopted(Err(NoMarker::of(root, &error))),
+            Err(error) => {
+                return match NoMarker::of(root, &error) {
+                    Ok(no_marker) => LocalRootLook::Adopted(Err(no_marker)),
+                    Err(error) => LocalRootLook::Refused(cannot_read_reason(root, root, &error)),
+                };
+            }
         };
         #[cfg(test)]
         AFTER_ADOPT.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
@@ -2559,6 +2568,45 @@ mod tests {
             RootStatus::Ready
         );
         assert_eq!(state_db.sync_index_count().expect("count"), 1);
+    }
+
+    /// The marker does not fit, and then the folder cannot be read: it
+    /// went, or another folder took the path. Nothing is adopted and
+    /// nothing is recorded, and the next check looks again.
+    #[test]
+    fn a_first_contact_adopts_nothing_when_the_folder_cannot_be_read_after_its_marker() {
+        let _hooks = DiskHooks;
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("CARD");
+        let (path, aside) = (root.clone(), temp.path().join("aside"));
+        BEFORE_ADOPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&path, aside).expect("the folder goes");
+            }))
+        });
+        ADOPT_FAILS.set(Some(std::io::ErrorKind::ReadOnlyFilesystem));
+        let status = check_local_root(&mut state_db, &root, "dev", at(1)).expect("first contact");
+        assert!(matches!(status, RootStatus::Unreachable(_)), "{status:?}");
+        assert_eq!(
+            recorded_identity(&state_db, RootSide::Local).expect("read"),
+            None
+        );
+        assert_eq!(recorded_local_folder(&state_db).expect("read"), None);
+        assert_eq!(state_db.sync_index_count().expect("count"), 0);
+
+        ADOPT_FAILS.set(None);
+        assert_eq!(
+            check_local_root(&mut state_db, &root, "dev", at(2)).expect("check"),
+            RootStatus::Ready
+        );
+        let marker = root_marker::read_marker(&root)
+            .expect("read")
+            .expect("the marker lands");
+        assert_eq!(
+            recorded_identity(&state_db, RootSide::Local).expect("read"),
+            Some(marker.root_id)
+        );
     }
 
     /// The top folder of a full card at the first contact: the mark of

@@ -1728,9 +1728,11 @@ fn volume_of_existing(path: &Path) -> io::Result<VolumeId> {
 /// the disk is connected again, at any path, and another volume has
 /// another one. A card (FAT, exFAT) keeps no creation time for its top
 /// folder, and this mark tells one card from another at the same path.
-/// `None` for a folder that is not the top of its volume, and for a
-/// volume with no mark. A mark can name a device of the user: a caller
-/// keeps a digest of it, never the value.
+/// `None` for a folder that is not the top of its volume, for a volume
+/// with no mark, and where the system or the volume cannot say: each of
+/// these stays so from one read to the next. A folder that is gone is an
+/// error. A mark can name a device of the user: a caller keeps a digest
+/// of it, never the value.
 pub fn volume_mark(folder: &Path) -> io::Result<Option<String>> {
     volume_mark_impl(folder)
 }
@@ -1755,7 +1757,8 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
         returned: libc::attribute_set_t,
         uuid: libc::uuid_t,
     }
-    fn get<T>(path: &CString, volume: u32, folder: u32, reply: &mut T) -> io::Result<()> {
+    /// `Ok(false)` where the volume does not answer the question.
+    fn get<T>(path: &CString, volume: u32, folder: u32, reply: &mut T) -> io::Result<bool> {
         let mut asked = libc::attrlist {
             bitmapcount: libc::ATTR_BIT_MAP_COUNT,
             reserved: 0,
@@ -1779,11 +1782,24 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
             )
         };
         if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+            return Ok(true);
+        }
+        // A volume whose file system does not answer the question:
+        // `getattrlist(2)` gives `ENOTSUP` for that, a network or a
+        // third-party file system gives `EOPNOTSUPP`, and one that does
+        // not know an attribute of this fixed request gives `EINVAL`.
+        // Each lasts. Any other error stays an error.
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL) => Ok(false),
+            _ => Err(error),
         }
     }
+    // A reply that is shorter than asked, or that does not say which
+    // attributes it holds, holds none.
+    let whole = |length: u32, returned: &libc::attribute_set_t, size: usize| {
+        length as usize >= size && returned.commonattr & libc::ATTR_CMN_RETURNED_ATTRS != 0
+    };
     let none = || libc::attribute_set_t {
         commonattr: 0,
         volattr: 0,
@@ -1799,10 +1815,11 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
         returned: none(),
         status: 0,
     };
-    get(&path, 0, libc::ATTR_DIR_MOUNTSTATUS, &mut mount)?;
     // A file, or a folder that is not the top of a volume: a folder of
     // the volume of the system that a firmlink shows at `/Users` is not.
-    if mount.returned.dirattr & libc::ATTR_DIR_MOUNTSTATUS == 0
+    if !get(&path, 0, libc::ATTR_DIR_MOUNTSTATUS, &mut mount)?
+        || !whole(mount.length, &mount.returned, size_of::<MountStatus>())
+        || mount.returned.dirattr & libc::ATTR_DIR_MOUNTSTATUS == 0
         || mount.status & libc::DIR_MNTSTATUS_MNTPOINT == 0
     {
         return Ok(None);
@@ -1812,13 +1829,15 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
         returned: none(),
         uuid: [0; 16],
     };
-    get(
+    if !get(
         &path,
         libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
         0,
         &mut volume,
-    )?;
-    if volume.returned.volattr & libc::ATTR_VOL_UUID == 0 || volume.uuid == [0; 16] {
+    )? || !whole(volume.length, &volume.returned, size_of::<VolumeUuid>())
+        || volume.returned.volattr & libc::ATTR_VOL_UUID == 0
+        || volume.uuid == [0; 16]
+    {
         return Ok(None);
     }
     Ok(Some(
@@ -1830,9 +1849,16 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
     ))
 }
 
-/// `statx` tells whether the folder is the top of its volume (Linux 5.8
-/// and later), and the links that udev keeps in `/dev/disk/by-uuid` name
-/// each volume by its mark.
+/// `statx` tells whether the folder is the top of a mount (Linux 5.8 and
+/// later), `/proc/self/mountinfo` whether that mount holds the whole
+/// volume, and the links that udev keeps in `/dev/disk/by-uuid` name each
+/// volume by its mark.
+///
+/// The tick thread can come here through the guard of a removal. That
+/// is within `AGENTS.md` §3: the reads are metadata, the mount table that
+/// the kernel makes in memory, and the links of `/dev`, never a file of
+/// the user, and only for a folder that is the top of a mount and has no
+/// creation time.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
@@ -1842,40 +1868,112 @@ fn volume_mark_impl(folder: &Path) -> io::Result<Option<String>> {
 
     let path = CString::new(folder.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    // SAFETY: a `statx` of zeroes is a valid value of that plain struct of
-    // integers. `path` is NUL-terminated, and `found` is a `statx` buffer
-    // that the call fills; both live for the duration of the call.
-    let (rc, found) = unsafe {
-        let mut found: libc::statx = std::mem::zeroed();
-        let rc = libc::statx(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::AT_STATX_SYNC_AS_STAT,
-            libc::STATX_TYPE,
-            &mut found,
-        );
-        (rc, found)
+    // `Ok(None)` where the system gives no `statx`: a kernel before 4.11
+    // has none (`ENOSYS`), and the filter of an older container runtime
+    // refuses it (`EPERM`). Both last. Any other error stays an error.
+    let read = || -> io::Result<Option<libc::statx>> {
+        // SAFETY: a `statx` of zeroes is a valid value of that plain
+        // struct of integers. `path` is NUL-terminated, and `found` is a
+        // `statx` buffer that the call fills; both live for the duration
+        // of the call.
+        let (rc, found) = unsafe {
+            let mut found: libc::statx = std::mem::zeroed();
+            let rc = libc::statx(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::AT_STATX_SYNC_AS_STAT,
+                libc::STATX_TYPE | libc::STATX_MNT_ID,
+                &mut found,
+            );
+            (rc, found)
+        };
+        if rc == 0 {
+            return Ok(Some(found));
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOSYS | libc::EPERM) => Ok(None),
+            _ => Err(error),
+        }
     };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let Some(found) = read()? else {
+        return Ok(None);
+    };
     let mount_root = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    let is_a_folder = found.stx_mask & libc::STATX_TYPE != 0
+        && (u32::from(found.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
     // A kernel before 5.8 does not say: no mark, as for any other folder.
-    if found.stx_attributes_mask & mount_root == 0 || found.stx_attributes & mount_root == 0 {
+    if !is_a_folder
+        || found.stx_attributes_mask & mount_root == 0
+        || found.stx_attributes & mount_root == 0
+        || found.stx_mask & libc::STATX_MNT_ID == 0
+    {
+        return Ok(None);
+    }
+    // A bind mount of a folder inside a volume is the top of a mount on
+    // the device of the volume too: only a mount of the whole volume has
+    // the mark of the volume.
+    let mounts = match std::fs::read("/proc/self/mountinfo") {
+        Ok(mounts) => mounts,
+        Err(error) if cannot_say(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !mounts_the_whole_volume(&mounts, found.stx_mnt_id) {
         return Ok(None);
     }
     let device = libc::makedev(found.stx_dev_major, found.stx_dev_minor);
-    mark_in_links(Path::new("/dev/disk/by-uuid"), device, |link| {
+    let mark = mark_in_links(Path::new("/dev/disk/by-uuid"), device, |link| {
         std::fs::metadata(link)
             .ok()
             .filter(|metadata| metadata.file_type().is_block_device())
             .map(|metadata| metadata.rdev())
-    })
+    })?;
+    // A second read: the mount that the table and the links were read for
+    // is still the one at the path, so its mark never goes to a volume
+    // that took its place. The kernel can give the id of a mount that left
+    // to the next mount, also on the same device, but a card cannot be
+    // taken out and another one mounted within one read.
+    let same = |again: &libc::statx| {
+        again.stx_mnt_id == found.stx_mnt_id
+            && (again.stx_dev_major, again.stx_dev_minor)
+                == (found.stx_dev_major, found.stx_dev_minor)
+    };
+    if mark.is_some() && !read()?.is_some_and(|again| same(&again)) {
+        return Err(io::Error::other(
+            "another volume took the path while Vapor read its mark",
+        ));
+    }
+    Ok(mark)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn volume_mark_impl(_folder: &Path) -> io::Result<Option<String>> {
     Ok(None)
+}
+
+/// Whether a file of the system that tells the volumes apart cannot be
+/// read for a cause that lasts, so that no volume has a mark: it is not
+/// there (a container, a system with no udev), it is not a folder, or a
+/// sandbox keeps it from this user. Any other error stays an error.
+#[cfg(any(target_os = "linux", test))]
+fn cannot_say(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Whether the mount with the id `id` holds the top folder of its
+/// volume, as `mountinfo`, the text of `/proc/self/mountinfo`, says: the
+/// fourth field of its line, the folder of the volume at the mount
+/// point, is `/`.
+#[cfg(any(target_os = "linux", test))]
+fn mounts_the_whole_volume(mountinfo: &[u8], id: u64) -> bool {
+    let id = id.to_string();
+    mountinfo.split(|byte| *byte == b'\n').any(|line| {
+        let mut fields = line.split(|byte| *byte == b' ');
+        fields.next() == Some(id.as_bytes()) && fields.nth(2) == Some(b"/".as_slice())
+    })
 }
 
 /// The name of the link in the folder `links` whose target is the
@@ -1890,7 +1988,7 @@ fn mark_in_links(
 ) -> io::Result<Option<String>> {
     let entries = match std::fs::read_dir(links) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if cannot_say(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     for entry in entries {
@@ -1928,6 +2026,42 @@ mod volume_tests {
             mark_in_links(&temp.path().join("none"), 17, device_of).expect("no folder of links"),
             None
         );
+        assert_eq!(
+            mark_in_links(&links.join("AAAA-1111"), 8, device_of).expect("a file, no folder"),
+            None
+        );
+        // A folder that this user may not read. A test that runs as root
+        // reads it, and finds no link to the device either.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o000)).expect("lock");
+            let locked = mark_in_links(&links, 3, device_of);
+            std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o755))
+                .expect("unlock");
+            assert_eq!(locked.expect("a folder that this user may not read"), None);
+            // Another error stays an error: a name that is too long.
+            let too_long = temp.path().join("x".repeat(10_000));
+            assert!(mark_in_links(&too_long, 3, device_of).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_mount_of_the_top_folder_of_a_volume_has_the_mark_of_the_volume() {
+        let mountinfo = b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+            97 22 8:17 / /media/CARD rw,relatime - vfat /dev/sdb1 rw\n\
+            98 22 8:1 /home/photos /srv/sync ro,relatime - ext4 /dev/sda1 rw\n";
+        assert!(mounts_the_whole_volume(mountinfo, 22));
+        assert!(mounts_the_whole_volume(mountinfo, 97));
+        assert!(
+            !mounts_the_whole_volume(mountinfo, 98),
+            "a bind mount of a folder inside the volume"
+        );
+        assert!(
+            !mounts_the_whole_volume(mountinfo, 2),
+            "the id is the whole field"
+        );
+        assert!(!mounts_the_whole_volume(mountinfo, 5), "an id with no line");
     }
 
     #[cfg(unix)]

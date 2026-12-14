@@ -252,8 +252,12 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       Linux gives the top folder of an exFAT volume. If that is the
       time of the mount, the folder reads as another one at each mount,
       and such a folder is known by its mark first. No card is
-      connected on the CI runner: its test reads only `/`. Found by the
-      plan of the volume mark, 2026-12-14.
+      connected on the CI runner: its test reads only `/`, so the Linux
+      read of the mark is checked by unit tests only. Before a Linux
+      surface ships, check it on a Linux host with a real card, and
+      with a bind mount of a folder inside a volume, which has no mark.
+      Measure the time of one read there too. Found by the plan of the
+      volume mark and its review, 2026-12-14.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and
@@ -923,3 +927,10 @@ is not counted as open work (`README.md`).
       Vapor never removes such a copy on the word of a rule
       (`docs/product/ignore-rules.md`). Found by the fix that makes a
       file wait for the ignore rules of its folder, 2026-12-13.
+- [ ] P-91 Ignore the AppleDouble files that macOS writes on FAT and
+      exFAT. Such a volume keeps no extended attributes, so macOS puts
+      those of a file into a `._<name>` file next to it. Vapor syncs
+      these files today like any other file, and the cloud gets one
+      for each such file of a card. The idea: a default ignore rule for
+      them, which the owner decides. Found by the e2e scenarios of the
+      cards, 2026-12-14.
