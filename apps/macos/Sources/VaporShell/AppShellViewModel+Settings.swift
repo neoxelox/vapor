@@ -69,12 +69,16 @@ extension AppShellViewModel {
 
   /// Writes the changed keys, and only those. When the file cannot be
   /// written, the settings stay as they were and the reason shows at
-  /// the control.
+  /// the control. Without `mayUseTheRuntimeDirectory`, it writes
+  /// nothing.
   private func save(
     _ action: ShellAction,
     _ keys: Set<String>,
     _ change: (inout VaporConfiguration) -> Void
   ) -> Bool {
+    guard mayUseTheRuntimeDirectory else {
+      return false
+    }
     state.actionFailure = nil
     var changed = configuration
     change(&changed)

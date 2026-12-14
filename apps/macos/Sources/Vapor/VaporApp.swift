@@ -3,7 +3,19 @@ import SwiftUI
 import VaporCore
 import VaporShell
 
+/// The start of the app binary. `vapor uninstall` starts it with one
+/// argument to remove the login item and end, before SwiftUI starts: the
+/// app would write a log line and its preferences.
 @main
+enum VaporMain {
+  static func main() {
+    if CommandLine.arguments.dropFirst().first == VaporConstants.Uninstall.removeLoginItemFlag {
+      exit(LoginItemRemoval.run())
+    }
+    VaporApp.main()
+  }
+}
+
 struct VaporApp: App {
   private static let mainWindowID = AccessibilityID.mainWindow
 

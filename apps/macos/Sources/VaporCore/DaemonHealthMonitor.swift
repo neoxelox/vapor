@@ -147,6 +147,10 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// The list is `nil` when it could not be read.
   private var listed: (counts: [QuestionCount], questions: OpenQuestionList?)?
   private var isStopped = false
+  /// No read runs while this holds. `wasTicking` says whether the timer
+  /// ran when the pause began.
+  private var isPaused = false
+  private var wasTicking = false
 
   /// `onReading` gets `lastRequest` as it was when the read began.
   public convenience init(
@@ -225,6 +229,31 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     }
   }
 
+  /// Holds every read until `resume()`, and ends the ones that were
+  /// asked for. Returns after a read that runs now.
+  public func pause() {
+    queue.sync {
+      isPaused = true
+      open = []
+      wasTicking = wasTicking || timer != nil
+      timer?.cancel()
+      timer = nil
+    }
+  }
+
+  /// Reads again at once, and on the timer when it ran before the pause.
+  public func resume() {
+    let restart = queue.sync {
+      isPaused = false
+      defer { wasTicking = false }
+      return wasTicking
+    }
+    if restart {
+      start()
+    }
+    readNow()
+  }
+
   /// The number of the last `readNow`. It counts from the call, so a
   /// read that runs at that moment has an older number.
   public var lastRequest: Int {
@@ -261,7 +290,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// Reads for a new request. One that needs more reads starts the waits
   /// between them again, for every request that is open.
   private func serve(_ isSettled: @escaping Settled) {
-    guard !isStopped else {
+    guard !isStopped, !isPaused else {
       return
     }
     let request = Request(startedAt: clock(), isSettled: isSettled)
@@ -277,6 +306,9 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// failed (the CLI could not be spawned) is logged and never fatal; it
   /// is reported when no other read follows.
   private func read() {
+    guard !isPaused else {
+      return
+    }
     let lastRequest = self.lastRequest
     let start = clock()
     open.removeAll { start - $0.startedAt >= VaporConstants.Daemon.effectWaitSeconds }

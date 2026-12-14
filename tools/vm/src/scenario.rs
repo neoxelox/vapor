@@ -646,6 +646,16 @@ pub const NOTICE_START_AT_LOGIN_OFF: &str = "id=notice.start-at-login-off";
 pub const NOTICE_ACTION_FAILURE: &str = "id=notice.action-failure";
 pub const SETTINGS_USE_GITIGNORE: &str = "id=settings.use-gitignore";
 pub const SETTINGS_AUTO_LAUNCH: &str = "id=settings.auto-launch";
+pub const SETTINGS_UNINSTALL: &str = "id=settings.uninstall";
+/// What Settings shows while `vapor uninstall` runs.
+pub const SETTINGS_UNINSTALLING: &str = "id=settings.uninstalling";
+/// The controls of the alerts of "Uninstall Vapor…", which are sheets on
+/// the Settings window.
+pub const UNINSTALL_CANCEL: &str = "id=settings.uninstall.cancel";
+pub const UNINSTALL_CONFIRM: &str = "id=settings.uninstall.confirm";
+pub const UNINSTALL_EMPTY_TRASH: &str = "id=settings.uninstall.empty-trash";
+pub const UNINSTALL_REFUSED_OK: &str = "id=settings.uninstall.refused-ok";
+pub const UNINSTALL_QUIT: &str = "id=settings.uninstall.quit";
 
 #[cfg(test)]
 mod tests {

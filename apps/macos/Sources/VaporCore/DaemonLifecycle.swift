@@ -296,6 +296,13 @@ public protocol LaunchAgentControlling {
   /// answers, its deadline passes, or `cancellation` ends it. The
   /// running daemon notices the new sign-in on its own.
   func signIn(profile: String, cancellation: VaporCLICancellation) throws
+  /// What a removal of Vapor takes and keeps (`vapor uninstall --dry-run
+  /// --json`). Changes nothing.
+  func uninstallPlan() throws -> UninstallReport
+  /// Removes Vapor (`vapor uninstall --dialog --yes --json`), and the
+  /// trash of this device when `emptyTrash`. macOS asks for the password
+  /// in a dialog. A refusal and a failed step return their report too.
+  func uninstall(emptyTrash: Bool) throws -> UninstallReport
 }
 
 /// Outcome of a login-item registration attempt, surfaced so the UI
@@ -388,6 +395,14 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   public func emptyTrash(in _: TrashPlace, mark _: String) throws -> Int { 0 }
 
   public func signIn(profile _: String, cancellation _: VaporCLICancellation) throws {}
+
+  public func uninstallPlan() throws -> UninstallReport {
+    UninstallReport(uninstalled: true, directory: "")
+  }
+
+  public func uninstall(emptyTrash _: Bool) throws -> UninstallReport {
+    UninstallReport(uninstalled: true, directory: "")
+  }
 }
 
 /// Thin coordinator over the `LaunchAgentControlling` seam. Owns
@@ -588,6 +603,39 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     logger.info("Starting a browser sign-in", metadata: ["profile": profile])
     try launchAgentController.signIn(profile: profile, cancellation: cancellation)
     logger.info("Sign-in stored", metadata: ["profile": profile])
+  }
+
+  /// What a removal of Vapor takes and keeps. Read-only, as
+  /// `daemonStatus`.
+  public func uninstallPlan() throws -> UninstallReport {
+    try launchAgentController.uninstallPlan()
+  }
+
+  /// Removes the login item of the app, and says whether the app had
+  /// one: one that macOS keeps, or one that the app asked for and macOS
+  /// blocks or refused. Only the app can remove it, so it goes before
+  /// the command that removes the app.
+  public func removeLoginItem() -> Bool {
+    stateQueue.sync {
+      let hadOne =
+        loginItemOutcome != .unavailable || loginItemController?.currentOutcome() != nil
+      unregisterLoginItemIfAvailable()
+      return hadOne
+    }
+  }
+
+  /// Registers the login item again, after a removal that changed
+  /// nothing.
+  public func restoreLoginItem() {
+    stateQueue.sync {
+      registerLoginItemIfAvailable()
+    }
+  }
+
+  /// Removes Vapor. Writes no log line: once the command runs, a line
+  /// would make the runtime directory again.
+  public func uninstall(emptyTrash: Bool) throws -> UninstallReport {
+    try launchAgentController.uninstall(emptyTrash: emptyTrash)
   }
 
   /// Whether macOS keeps the app from starting at login although the

@@ -9,6 +9,7 @@ import VaporTestSupport
 @MainActor
 final class AppFixture {
   let controller = RecordingServiceController()
+  let loginItem = RecordingLoginItemController()
   let rootURL = FileManager.default.temporaryDirectory
     .appendingPathComponent("vapor-app-shell-tests")
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -24,7 +25,8 @@ final class AppFixture {
         to: VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL))
     }
     viewModel = AppShellViewModel(
-      daemonLifecycleManager: DaemonLifecycleManager(launchAgentController: controller),
+      daemonLifecycleManager: DaemonLifecycleManager(
+        launchAgentController: controller, loginItemController: loginItem),
       configurationStore: store
     )
   }

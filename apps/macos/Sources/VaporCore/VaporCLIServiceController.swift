@@ -382,6 +382,37 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     return response.removed
   }
 
+  public func uninstallPlan() throws -> UninstallReport {
+    let arguments = ["uninstall", "--dry-run", "--json"]
+    logRun(arguments)
+    return try uninstallReport(of: runner.run(arguments: arguments), arguments: arguments)
+  }
+
+  /// Not logged: the command removes the runtime directory, and a line
+  /// would make it again.
+  public func uninstall(emptyTrash: Bool) throws -> UninstallReport {
+    var arguments = ["uninstall", "--dialog", "--yes", "--json"]
+    if emptyTrash {
+      arguments.append("--empty-trash")
+    }
+    let result = try runner.run(
+      arguments: arguments, timeoutSeconds: VaporConstants.Uninstall.commandTimeoutSeconds,
+      cancellation: VaporCLICancellation())
+    return try uninstallReport(of: result, arguments: arguments)
+  }
+
+  /// The command prints its report also when it refuses or a step fails,
+  /// with the exit code 1.
+  private func uninstallReport(of result: VaporCLIResult, arguments: [String]) throws
+    -> UninstallReport
+  {
+    guard result.exitCode == 0 || result.exitCode == 1 else {
+      throw VaporCLIServiceError.commandFailed(
+        arguments: arguments, exitCode: result.exitCode, standardError: result.standardError)
+    }
+    return try decode(data: Data(result.standardOutput.utf8), arguments: arguments)
+  }
+
   /// The pane has words of its own for some refusals, and
   /// `output(of:arguments:)` throws each other one.
   private func changeTrash<Response: Decodable>(_ arguments: [String]) throws -> Response {

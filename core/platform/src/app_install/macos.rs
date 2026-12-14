@@ -17,6 +17,7 @@ use std::process::{Child, Command as Program, Stdio};
 use std::time::{Duration, Instant};
 
 use vapor_shared::constants::install as names;
+use vapor_shared::constants::uninstall as words;
 
 use super::{
     AppInstall, AppInstallError, AppProcess, AskAt, AuthorizedRemoval, Command, Look, current_uid,
@@ -48,6 +49,13 @@ const REASON_LINES: usize = 4;
 const END_WAIT: Duration = Duration::from_secs(10);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const END_POLL: Duration = Duration::from_millis(100);
+
+/// How long the mode of the app that removes its login item gets.
+const LOGIN_ITEM_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a helper gets to end after its input ends. One that is a
+/// process of this one is then killed.
+const HELPER_END_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct NativeAppInstall {
@@ -123,6 +131,32 @@ impl AppInstall for NativeAppInstall {
         Err(AppInstallError::Failed(
             "the Vapor app runs and does not end".to_string(),
         ))
+    }
+
+    fn remove_login_item(&self) -> Result<bool, AppInstallError> {
+        let mut app = Program::new(names::MACOS_APP_EXECUTABLE);
+        app.arg(names::MACOS_REMOVE_LOGIN_ITEM_FLAG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = app.spawn().map_err(|error| {
+            AppInstallError::Failed(format!(
+                "cannot start the app to remove its login item: {error}"
+            ))
+        })?;
+        let output = output_within(child, LOGIN_ITEM_WAIT).map_err(|reason| {
+            AppInstallError::Failed(format!("the app did not remove its login item: {reason}"))
+        })?;
+        let said = text_of(&output.stdout);
+        match (output.status.success(), said.as_str()) {
+            (true, words::STATE_REMOVED) => Ok(true),
+            (true, words::STATE_ABSENT) => Ok(false),
+            _ => Err(AppInstallError::Failed(format!(
+                "the app did not remove its login item: it ended with {} and said \"{said}\" {}",
+                output.status,
+                text_of(&output.stderr)
+            ))),
+        }
     }
 
     fn remove_preferences(&self) -> Result<(), AppInstallError> {
@@ -226,8 +260,17 @@ fn waits_for_the_word() -> String {
 /// The helper, on the other end of a socket.
 pub(super) struct Helper {
     stream: BufReader<UnixStream>,
-    /// `sudo`, when the helper is a process of this one.
-    child: Option<Child>,
+    /// `sudo`, when the helper is a process of this one. Nothing reads
+    /// it: it is here for its drop. Fields drop in their order, so the
+    /// stream is closed before the wait for the helper.
+    _child: Option<Ending>,
+}
+
+/// A helper process of this one. Its drop waits a bounded time for it
+/// to end, and then kills it.
+struct Ending {
+    child: Child,
+    wait: Duration,
 }
 
 impl Helper {
@@ -263,7 +306,10 @@ impl Helper {
     ) -> Result<Self, AppInstallError> {
         let mut helper = Self {
             stream: BufReader::new(stream),
-            child,
+            _child: child.map(|child| Ending {
+                child,
+                wait: HELPER_END_WAIT,
+            }),
         };
         no_signal_from(helper.stream.get_ref()).map_err(failed)?;
         let mut line = String::new();
@@ -304,10 +350,24 @@ impl AuthorizedRemoval for Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        // The end of its input ends a helper that still waits.
-        let _ = self.stream.get_ref().shutdown(Shutdown::Write);
-        if let Some(child) = &mut self.child {
-            let _ = child.wait();
+        // The end of its input ends a helper that still waits. A
+        // shutdown ends it also when another process holds a copy of
+        // this end. macOS loses one now and then that comes just after
+        // a line of the helper; the close of the stream, when the
+        // fields drop, ends the input then.
+        let _ = self.stream.get_ref().shutdown(Shutdown::Both);
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let Ok(false) = ended_within(&mut self.child, self.wait) {
+            // The kill of `sudo`, which runs as root, can fail. The
+            // helper stays then, and with its input closed for good it
+            // never gets the word to remove.
+            if self.child.kill().is_ok() {
+                let _ = ended_within(&mut self.child, KILL_WAIT);
+            }
         }
     }
 }
@@ -473,6 +533,38 @@ fn output_of(program: &mut Program) -> Result<std::process::Output, AppInstallEr
     })
 }
 
+/// The output of `child`, which gets `limit` to end. One that does not
+/// end in time is killed.
+fn output_within(mut child: Child, limit: Duration) -> Result<std::process::Output, String> {
+    match ended_within(&mut child, limit) {
+        Ok(true) => child.wait_with_output().map_err(|error| error.to_string()),
+        ended => {
+            // A kill of a child that ended since the look fails, and
+            // the wait below collects it either way.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(match ended {
+                Err(error) => error.to_string(),
+                _ => format!("it did not end in {} seconds", limit.as_secs()),
+            })
+        }
+    }
+}
+
+/// Whether `child` ends within `limit`.
+fn ended_within(child: &mut Child, limit: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(END_POLL);
+    }
+}
+
 fn succeeds(program: &str, arguments: &[&str]) -> Result<bool, AppInstallError> {
     Ok(output_of(Program::new(program).args(arguments))?
         .status
@@ -611,6 +703,63 @@ mod tests {
         );
     }
 
+    /// A helper that stays after its input ends must not hold the drop
+    /// for ever: it gets its time, and is then killed.
+    #[test]
+    fn a_helper_that_stays_after_its_input_ends_is_killed() {
+        let text = format!("echo {READY}\nexec /bin/sleep 60");
+        let mut helper = Helper::of_program(Program::new(HELPER[0]).args(&HELPER[1..]).arg(text))
+            .expect("the helper is ready");
+        let ending = helper._child.as_mut().expect("a process of this one");
+        ending.wait = Duration::from_millis(100);
+        let pid = ending.child.id().to_string();
+        let (dropped, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(helper);
+            let _ = dropped.send(());
+        });
+        assert!(
+            done.recv_timeout(Duration::from_secs(20)).is_ok(),
+            "the drop waits for a helper that does not end"
+        );
+        assert!(
+            !succeeds("/bin/ps", &["-p", &pid]).expect("ps runs"),
+            "the helper is gone"
+        );
+    }
+
+    /// The app mode that removes the login item gets its time, and no
+    /// more.
+    #[test]
+    fn a_child_gets_its_time_and_is_then_killed() {
+        let spawn = |program: &str, argument: &str| {
+            Program::new(program)
+                .arg(argument)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the child starts")
+        };
+        let said = output_within(spawn("/bin/echo", "removed"), Duration::from_secs(10))
+            .expect("echo ends in time");
+        assert_eq!(text_of(&said.stdout), "removed");
+
+        let child = spawn("/bin/sleep", "60");
+        let pid = child.id().to_string();
+        let started = Instant::now();
+        let error = output_within(child, Duration::from_millis(100))
+            .expect_err("sleep 60 does not end in time");
+        assert!(error.contains("did not end"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it waited past its time"
+        );
+        assert!(
+            !succeeds("/bin/ps", &["-p", &pid]).expect("ps runs"),
+            "the child still runs"
+        );
+    }
+
     #[test]
     fn a_helper_that_never_gets_the_rights_is_a_refusal() {
         let refused = Helper::of_program(&mut Program::new("/usr/bin/false"));
@@ -646,8 +795,8 @@ mod tests {
         }
         let mut helper =
             Helper::of_program(Program::new("/bin/echo").arg(READY)).expect("it says that it is");
-        let mut child = helper.child.take().expect("its process");
-        child.wait().expect("its end");
+        let mut ending = helper._child.take().expect("its process");
+        ending.child.wait().expect("its end");
         assert!(matches!(
             Box::new(helper).remove(),
             Err(AppInstallError::Failed(_))

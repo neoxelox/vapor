@@ -11,6 +11,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Added
 
+- "Uninstall Vapor…" in the Settings of the Mac app removes Vapor as `vapor uninstall` does, after one question. A removal also takes Vapor off "Open at Login" in System Settings.
 - `vapor status --json` counts the requests that each profile sent to its cloud since Vapor started, by kind, with the answers that were a rate limit or another failure.
 - Two-way sync between a folder on this device and a folder in the cloud, with two providers: any mounted folder (`filesystem`) and Google Drive (`gdrive`, `vapor auth login`).
 - One-way modes for each profile: `pull-only` (a read-only local mirror) and `push-only` (a read-only cloud backup). A one-way profile syncs nothing until you confirm what the mode overwrites and removes.

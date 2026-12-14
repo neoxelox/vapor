@@ -37,7 +37,7 @@ extension AppShellViewModel {
   }
 
   public func readTrash() {
-    guard trash.isOnScreen, selectedProfile != nil else {
+    guard trash.isOnScreen, selectedProfile != nil, mayUseTheRuntimeDirectory else {
       return
     }
     guard !trash.isReading else {

@@ -28,4 +28,8 @@ struct MacAppRuntimeController: AppRuntimeControlling {
   func terminateApplication() {
     (NSApp ?? NSApplication.shared).terminate(nil)
   }
+
+  func endAfterUninstall() {
+    exit(0)
+  }
 }

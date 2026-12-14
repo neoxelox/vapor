@@ -467,7 +467,7 @@ where the things are and how the OS removes them.
 
 | OS | Mechanism |
 |---|---|
-| macOS | `/Applications/Vapor.app`, the link `/usr/local/bin/vapor`, the record `sh.arn.vapor.pkg` (`pkgutil`), the preferences `sh.arn.vapor` (`defaults`) |
+| macOS | `/Applications/Vapor.app`, the link `/usr/local/bin/vapor`, the record `sh.arn.vapor.pkg` (`pkgutil`), the preferences `sh.arn.vapor` (`defaults`), the login item of the app (`SMAppService`, through the app) |
 | Linux, Windows | `Unsupported`: Vapor has no package there yet |
 
 - `look` reads what is there, and whether the app runs: for this
@@ -476,6 +476,10 @@ where the things are and how the OS removes them.
   not Vapor's.
 - `end_app` ends the app of this account, never the one that started
   the process.
+- `remove_login_item` removes the login item of the app and says
+  whether there was one. macOS lets only the app remove it, so it
+  starts the app binary with `--remove-login-item`, a mode that opens
+  no window and changes nothing else.
 - `authorize` asks for administrator rights, in the terminal or in a
   dialog, and changes nothing. It returns one `AuthorizedRemoval`,
   which removes the record, the link, and the app. A value that is

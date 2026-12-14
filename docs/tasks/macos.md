@@ -132,27 +132,6 @@ Exit gate:
       installer of release N-1 in a fresh guest, then the one of N,
       then the one of N-1 again, which is a rollback.
       It needs the older installer as an input of the run.
-- [ ] M5-5 "Uninstall Vapor…" in Settings (D17 of
-      `docs/specs/2026-11-29-mac-app-ux.md`). The command is there:
-      `vapor uninstall`, with `--dialog` for a caller that has no
-      terminal. The app part is left:
-      - One alert says what goes and what stays, as `vapor uninstall
-        --dry-run --json` reports it, with a box for the trash
-        (`--empty-trash`). Then the app runs the command with
-        `--dialog --yes --json` and ends itself.
-      - The app removes its login item before the command, because
-        macOS lets no other program do it, and registers it again when
-        the command ends with any code but `step-failed`. With every
-        other code nothing changed.
-      - The app writes no log line once the command runs: one line
-        makes `~/.vapor` again.
-      - The app gives the command more than its usual 30 seconds. A
-        person types a password in that time.
-      - After `vapor uninstall` in a terminal, macOS still shows Vapor
-        under "Open at Login", and the text of the command says how to
-        remove the line. A mode of the app binary that removes the
-        login item and ends with no window closes that: the command
-        calls it one time, before it removes the app.
 - [ ] M5-7 What a signed build shows for the background items. The
       first start gives "Login Item Added" for the app, and one "App
       Background Activity" each for `vapor` and `vapord`. In Login
@@ -262,8 +241,8 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       (`docs/development/vm-verification.md`): the consent of Sign In
       in the browser, the configuration issue box, the ignore rules
       editor and the language picker of Settings, the action Sync now,
-      and the login item approval hint. The upgrade
-      and the removal scenarios belong to M5-3 and M5-5.
+      and the login item approval hint. The upgrade scenarios belong
+      to M5-3.
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg

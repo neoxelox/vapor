@@ -1238,6 +1238,10 @@ pub mod install {
     /// links [`MACOS_COMMAND_PATH`] to one.
     pub const MACOS_CLI_IN_AN_APP: &str = "Vapor.app/Contents/Helpers/vapor";
     pub const MACOS_COMMAND_PATH: &str = "/usr/local/bin/vapor";
+    /// The argument that starts [`MACOS_APP_EXECUTABLE`] as a mode that
+    /// removes the login item of the app and ends, with no window. It
+    /// prints `removed` or `absent`. macOS lets only the app remove it.
+    pub const MACOS_REMOVE_LOGIN_ITEM_FLAG: &str = "--remove-login-item";
 }
 
 /// The words of `vapor uninstall --json`.
@@ -1245,6 +1249,7 @@ pub mod uninstall {
     /// The steps, in the order that they run.
     pub const STEP_SERVICE: &str = "service";
     pub const STEP_APP_PROCESS: &str = "app-process";
+    pub const STEP_LOGIN_ITEM: &str = "login-item";
     pub const STEP_SIGN_INS: &str = "sign-ins";
     pub const STEP_TRASH: &str = "trash";
     pub const STEP_DIRECTORY: &str = "directory";

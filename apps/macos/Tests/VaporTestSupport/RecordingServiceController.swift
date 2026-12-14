@@ -28,6 +28,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var keptPlaces: Set<TrashPlace> = []
     var autoLaunchEnabled = true
     var profiles: [SyncProfile] = []
+    var removalPlan = UninstallReport(uninstalled: false, directory: "/v")
+    var removal = UninstallReport(uninstalled: true, directory: "/v")
 
     /// One for each place that holds an item, as the CLI gives them.
     var marks: [TrashPlace: String] {
@@ -144,6 +146,18 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var profileList: [SyncProfile] {
     get { lock.withLock { answers.profiles } }
     set { lock.withLock { answers.profiles = newValue } }
+  }
+
+  /// What `vapor uninstall --dry-run` reports.
+  public var removalPlan: UninstallReport {
+    get { lock.withLock { answers.removalPlan } }
+    set { lock.withLock { answers.removalPlan = newValue } }
+  }
+
+  /// What `vapor uninstall` reports.
+  public var removal: UninstallReport {
+    get { lock.withLock { answers.removal } }
+    set { lock.withLock { answers.removal = newValue } }
   }
 
   private func record(_ operation: String) throws {
@@ -288,6 +302,16 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
       answers.trash.removeAll { $0.id.place == place && !inUse.contains($0.id) }
       return before - answers.trash.count
     }
+  }
+
+  public func uninstallPlan() throws -> UninstallReport {
+    try record("removal-plan")
+    return removalPlan
+  }
+
+  public func uninstall(emptyTrash: Bool) throws -> UninstallReport {
+    try record(emptyTrash ? "removal(empty-trash)" : "removal")
+    return removal
   }
 
   /// Waits for its browser while `signInsWait` is on, as the real one

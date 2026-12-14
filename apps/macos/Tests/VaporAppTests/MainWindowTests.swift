@@ -263,4 +263,8 @@ private final class RecordingRuntimeController: AppRuntimeControlling {
   func terminateApplication() {
     operations.append("terminate")
   }
+
+  func endAfterUninstall() {
+    operations.append("end-after-uninstall")
+  }
 }

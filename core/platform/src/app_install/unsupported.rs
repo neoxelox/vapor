@@ -23,6 +23,9 @@ impl AppInstall for NativeAppInstall {
     fn end_app(&self) -> Result<(), AppInstallError> {
         Err(AppInstallError::Unsupported(REASON))
     }
+    fn remove_login_item(&self) -> Result<bool, AppInstallError> {
+        Err(AppInstallError::Unsupported(REASON))
+    }
     fn remove_preferences(&self) -> Result<(), AppInstallError> {
         Err(AppInstallError::Unsupported(REASON))
     }

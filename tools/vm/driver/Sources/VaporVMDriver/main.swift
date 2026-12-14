@@ -16,7 +16,7 @@
 //                         [--until <selector>] [--limit <ms>]
 //                         [--stop-at <text> <file>]
 //   vapor-vm-driver open-menu <app> <selector> [--within <selector>]
-//   vapor-vm-driver key escape
+//   vapor-vm-driver key escape|return
 //   vapor-vm-driver type <text>
 //   vapor-vm-driver move  <app> <window selector> <x> <y>
 //   vapor-vm-driver notifications
@@ -645,8 +645,9 @@ case "type":
   printJSON(["typed": typed.count])
 
 case "key":
-  // Goes where `type` goes. Escape has the same code on every keyboard.
-  let keys: [String: CGKeyCode] = ["escape": 53]
+  // Goes where `type` goes: Return in an alert goes to its default
+  // button. Escape and Return have the same code on every keyboard.
+  let keys: [String: CGKeyCode] = ["escape": 53, "return": 36]
   guard let name = rest.first, let code = keys[name] else {
     fail(.usage, "key expects one of: \(keys.keys.sorted().joined(separator: ", "))")
   }

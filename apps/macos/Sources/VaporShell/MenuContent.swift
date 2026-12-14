@@ -70,8 +70,17 @@ extension AppShellViewModel {
     items[.notice] = state.menuNotice.map(item)
     items[state.isPaused ? .resume : .pause] = syncItem(
       state.isPaused ? "menubar_resume" : "menubar_pause", [.pause, .resume])
+    if !mayUseTheRuntimeDirectory {
+      for id in items.keys where !Self.opensAWindow.contains(id) {
+        items[id]?.isEnabled = false
+      }
+    }
     return MenuContent(items: items)
   }
+
+  /// The items that only open a window. The others act, and without
+  /// `mayUseTheRuntimeDirectory` they are off.
+  static let opensAWindow: Set<AccessibilityID.MenuItem> = [.status, .openVapor, .settings]
 
   /// What waits for the user next to the state: the title is what ends
   /// it, and the second line says why.
@@ -104,6 +113,9 @@ extension AppShellViewModel {
 
   /// A click on an item of the menu.
   public func choose(_ item: AccessibilityID.MenuItem) {
+    guard mayUseTheRuntimeDirectory || Self.opensAWindow.contains(item) else {
+      return
+    }
     switch item {
     case .status:
       openMainWindow(

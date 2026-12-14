@@ -15,6 +15,8 @@ public final class AppShellViewModel: ObservableObject {
   @Published public internal(set) var decisions = DecisionsPane()
   /// The Trash pane.
   @Published public internal(set) var trash = TrashPane()
+  /// "Uninstall Vapor…" in Settings.
+  @Published public internal(set) var uninstallFlow = UninstallFlow.idle
   let daemonLifecycleManager: DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore

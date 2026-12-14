@@ -8,6 +8,10 @@ public protocol AppRuntimeControlling {
   /// A request. macOS can refuse it, and it can come late.
   func askForFront()
   func terminateApplication()
+  /// Ends the app at once, after `vapor uninstall` removed it. AppKit
+  /// does no work at the end: a window that saves its place would write
+  /// the preferences of the app again.
+  func endAfterUninstall()
 }
 
 @MainActor
@@ -21,6 +25,8 @@ public struct NoopAppRuntimeController: AppRuntimeControlling {
   public func askForFront() {}
 
   public func terminateApplication() {}
+
+  public func endAfterUninstall() {}
 }
 
 @MainActor

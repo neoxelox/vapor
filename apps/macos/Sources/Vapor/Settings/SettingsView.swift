@@ -13,7 +13,10 @@ struct SettingsView: View {
       IgnoreSettings(viewModel: viewModel)
       LanguageSettings(viewModel: viewModel)
       BackgroundServiceSettings(viewModel: viewModel)
+      Divider()
+      UninstallSettings(viewModel: viewModel)
     }
+    .disabled(!viewModel.mayUseTheRuntimeDirectory)
     .padding(24)
     .frame(width: 420)
   }

@@ -84,7 +84,27 @@ impl AppInstallHost for NativeAppHost {
             };
             runs() || (run(&["/usr/bin/open", names::MACOS_APP_PATH]).is_ok() && runs())
         })
+        .map_err(|failure| failure.to_string())?;
+        wait_until(PATIENCE, "the app to register its login item", || {
+            self.login_item_registered()
+        })
         .map_err(|failure| failure.to_string())
+    }
+
+    /// `sfltool` prints the records of the background task manager of
+    /// macOS; the record of an app ends with its bundle identifier, a few
+    /// lines after its disposition.
+    fn login_item_registered(&self) -> bool {
+        run(&[
+            "/bin/sh",
+            "-c",
+            &format!(
+                "/usr/bin/sudo -n /usr/bin/sfltool dumpbtm 2>/dev/null \
+                 | grep -B6 'Bundle Identifier: {}$' | grep -q 'Disposition: \\[enabled'",
+                names::MACOS_BUNDLE_ID
+            ),
+        ])
+        .is_ok()
     }
 
     fn put_another_command(&self) -> Result<(), String> {

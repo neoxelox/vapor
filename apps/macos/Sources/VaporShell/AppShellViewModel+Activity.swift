@@ -89,7 +89,9 @@ extension AppShellViewModel {
   }
 
   func readActivity() {
-    guard activity.isOnScreen, !activity.isReading, selectedProfile != nil else {
+    guard activity.isOnScreen, !activity.isReading, selectedProfile != nil,
+      mayUseTheRuntimeDirectory
+    else {
       return
     }
     activity.isReading = true
