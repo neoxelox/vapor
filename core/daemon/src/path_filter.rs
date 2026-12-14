@@ -86,6 +86,9 @@ pub struct EventPathFilter {
     watch_root: PathBuf,
     rules: Vec<CompiledRule>,
     matcher: RuleMatcher,
+    /// The globs of the ignore rules, matched with a compare that folds
+    /// case; `None` when one of them did not build.
+    folded: Option<RuleMatcher>,
     /// The ignore files these rules were read from, each with the
     /// state it had then. A walk that meets an ignore file in another
     /// state, or one that is not here, holds rules that are not in
@@ -344,10 +347,12 @@ impl EventPathFilter {
                 ],
             );
         }
+        let folded = folded_ignore_matcher(&rules, globs_per_set);
         Self {
             watch_root: watch_root.to_path_buf(),
             rules,
             matcher,
+            folded,
             ignore_files,
         }
     }
@@ -409,6 +414,23 @@ impl EventPathFilter {
             &normalized_relative_path,
             is_folder,
         )
+    }
+
+    /// Whether a rule may hide `path` under another spelling of its
+    /// names: a glob of an ignore rule matches it with a compare that
+    /// folds case. A check in memory, so that only such a path costs a
+    /// look at how the disk spells it. A negation can only take a path
+    /// back, so it is left out: the answer is `true` for every path that
+    /// a rule hides under some spelling.
+    pub fn may_hide_another_spelling_of(&self, path: &Path) -> bool {
+        let Some(folded) = &self.folded else {
+            return true;
+        };
+        let Ok(relative_path) = path.strip_prefix(&self.watch_root) else {
+            return false;
+        };
+        let normalized = normalize_relative_path(relative_path);
+        !normalized.is_empty() && folded.sets.iter().any(|(set, _)| set.is_match(&normalized))
     }
 
     /// The rule, as it was written, that keeps `path` out of sync:
@@ -747,6 +769,39 @@ fn parse_rule_line(raw_line: &str) -> Option<(RuleAction, String)> {
     }
 
     Some((RuleAction::Ignore, trimmed.to_string()))
+}
+
+/// The globs of the ignore rules in `rules`, built again to compare
+/// with case folded. `None` when one of them does not build: then any
+/// path may be hidden under another spelling.
+fn folded_ignore_matcher(rules: &[CompiledRule], globs_per_set: usize) -> Option<RuleMatcher> {
+    let mut folded = Vec::new();
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Ignore)
+    {
+        let mut globs = Vec::with_capacity(rule.globs.len());
+        for rule_glob in &rule.globs {
+            let glob = GlobBuilder::new(rule_glob.glob.glob())
+                .literal_separator(true)
+                .backslash_escape(true)
+                .case_insensitive(true)
+                .build()
+                .ok()?;
+            globs.push(RuleGlob {
+                glob,
+                folder_only: rule_glob.folder_only,
+            });
+        }
+        folded.push(CompiledRule {
+            action: RuleAction::Ignore,
+            globs,
+            pattern: String::new(),
+            origin: None,
+        });
+    }
+    let (matcher, left_out) = RuleMatcher::build(&folded, globs_per_set);
+    left_out.is_empty().then_some(matcher)
 }
 
 fn compile_rule(
