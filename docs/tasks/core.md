@@ -69,11 +69,26 @@ are never reused.
         the rule `οδος/` and a folder `οδος` here, a cloud file
         `ΟΔΟΣ/a.txt` reads as spelled as written. The check finds no
         other spelling, and the download lands in the hidden folder. An
-        upload from it and a removal in it pass the check too.
+        upload from it and a removal in it pass the check too. The check
+        in memory passes the path, because its names are not ASCII, so
+        `fold_name` is the one step that misses it.
       - Done when: the compare of two spellings folds as the volume
         does, and a test with the rule `οδος/`, the folder `οδος` here,
         and a download of `ΟΔΟΣ/a.txt` shows that nothing lands in the
         folder.
+- [ ] P-94 Run the check of hidden spellings on a volume that keeps
+      capitals apart and still takes the two Unicode forms of a name for
+      one name, as a case-sensitive APFS volume is believed to do. The
+      check runs only where `folds_case_at` says that the volume folds
+      case. On such a volume, a cloud file under `café` in the
+      decomposed form (NFD) can land in the folder `café` in the
+      composed form (NFC) that the rule `café/` hides. Nobody tested it.
+      - Seen: in the fourth review of the check of hidden spellings, by
+        a read of the code.
+      - Done when: the platform trait says whether a volume folds
+        Unicode forms, on each OS that ships, after a parity review; the
+        check runs on such a volume; and a test on a case-sensitive
+        APFS volume shows that nothing lands in the hidden folder.
 
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
