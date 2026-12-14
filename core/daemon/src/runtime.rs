@@ -1030,6 +1030,9 @@ struct DecisionRetry {
     next_attempt: SystemTime,
     /// The reason last logged, so the same reason is logged once.
     last_error: Option<String>,
+    /// The last try found no route to the cloud: a probe that reaches
+    /// it ends the wait.
+    waits_for_route: bool,
 }
 
 impl Default for DecisionRetry {
@@ -1038,6 +1041,7 @@ impl Default for DecisionRetry {
             failures: 0,
             next_attempt: SystemTime::UNIX_EPOCH,
             last_error: None,
+            waits_for_route: false,
         }
     }
 }
@@ -1110,6 +1114,9 @@ pub struct DaemonRuntime {
     /// aside, so the log names each one time, and once more when it
     /// can be listed again.
     cloud_dirs_set_aside: std::collections::BTreeSet<PathBuf>,
+    /// When the whole-scope walk in work began. Its end ends the
+    /// failures of the paths that it found settled.
+    whole_scan_began: Option<SystemTime>,
     /// A scan that stopped for the provider and keeps its place. Every
     /// other scan of the profile waits until it ends: a scan that starts
     /// in between would take the place of its walk.
@@ -1210,9 +1217,13 @@ pub struct DaemonRuntime {
     cloud_root_call_may_merge: bool,
     /// The answered decision that the probe in flight carries out.
     cloud_answer_call: Option<i64>,
+    /// The last probe of the cloud root that carried no answer found
+    /// the cloud away.
+    cloud_away_at_the_last_plain_probe: bool,
     /// The answered decision that the next probe was started early for.
-    /// Each answer gets one such probe; after that it rides on the
-    /// probes of the hold, at their pace.
+    /// Each answer gets one such probe, and one more when its wait ends
+    /// early; after that it rides on the probes of the hold, at their
+    /// pace.
     cloud_answer_requested: Option<i64>,
     /// A probe carried out this answer (the decision and the identity
     /// that it adopted), and the write that records it has not landed
@@ -1743,8 +1754,11 @@ impl DaemonRuntime {
             self.unsaved_follow_ups.clone_from(&changes);
             let saved = crate::follow_ups::store(&mut self.state_db, changes, now);
             follow_ups_written = saved.is_ok();
+            // Saved with the work that synced the files.
+            let failures_ended = self.end_failures_of_synced_files();
             let report = report?;
             saved?;
+            failures_ended?;
             Ok(report)
         }));
         let committed = self.state_db.commit_batch();
@@ -2300,6 +2314,9 @@ impl DaemonRuntime {
                                     std::mem::take(&mut self.dirs_not_compared_by_walk);
                                 for folder in self.folder_waits.scan_ended(&not_compared, now) {
                                     self.state_db.end_folder_waits_under(&folder, now)?;
+                                }
+                                if let Some(began) = self.whole_scan_began.take() {
+                                    self.end_failures_the_scan_settled(began, &not_compared)?;
                                 }
                                 self.last_whole_scope_scan_at = Some(now);
                                 self.ignored_paths = ignored;
@@ -3347,6 +3364,7 @@ impl DaemonRuntime {
             other_volume_seen_by_walk: std::collections::BTreeMap::new(),
             other_volume_folders: None,
             cloud_dirs_set_aside: std::collections::BTreeSet::new(),
+            whole_scan_began: None,
             scan_that_stopped: None,
             walk_intent_id: None,
             sync_scope,
@@ -3399,6 +3417,7 @@ impl DaemonRuntime {
             cloud_root_call: None,
             cloud_root_call_may_merge: false,
             cloud_answer_call: None,
+            cloud_away_at_the_last_plain_probe: false,
             cloud_answer_requested: None,
             cloud_answer_taken: None,
             cloud_root_taken: cloud_root_ready,
@@ -4475,6 +4494,34 @@ impl DaemonRuntime {
         {
             self.restore_run_state_after_root_recovery("signed in again");
         }
+        // The route to the cloud is back: a probe that carried no answer
+        // found the cloud away, and this one reaches the root that still
+        // holds. An answer whose last try found no route is tried at
+        // once. A refusal keeps its wait, and so does a try that failed
+        // while the probes got through. A probe that carried an answer
+        // and reached the cloud ends the mark of an outage that is over.
+        if answer.is_none() {
+            let away_before = std::mem::replace(
+                &mut self.cloud_away_at_the_last_plain_probe,
+                matches!(outcome, CloudRootOutcome::Away(_)),
+            );
+            if away_before
+                && matches!(
+                    outcome,
+                    CloudRootOutcome::Missing
+                        | CloudRootOutcome::Replaced { .. }
+                        | CloudRootOutcome::Merging
+                        | CloudRootOutcome::NewPlaceIsFree
+                )
+            {
+                self.wake_answers(
+                    |retry| retry.waits_for_route,
+                    "The cloud answers again; the answers that waited for it are tried at once",
+                );
+            }
+        } else if !matches!(outcome, CloudRootOutcome::Away(_)) {
+            self.cloud_away_at_the_last_plain_probe = false;
+        }
         match outcome {
             CloudRootOutcome::Answered { identity } => match answer {
                 // Applied with the rest of the answer, in its one write,
@@ -4624,6 +4671,9 @@ impl DaemonRuntime {
                         ),
                     );
                     self.retry_decision_later(&decision, message.clone(), tick_now);
+                    if let Some(retry) = self.decision_retries.get_mut(&decision_id) {
+                        retry.waits_for_route = self.cloud_root_away;
+                    }
                 }
                 logging::debug(
                     "Cloud root probe failed; retrying at the ensure cadence",
@@ -6466,6 +6516,10 @@ impl DaemonRuntime {
                 self.app
                     .set_run_state(RunState::Running, "user resumed via vapor resume");
                 self.restore_run_state_after_root_recovery("user resumed via vapor resume");
+                self.wake_answers(
+                    |_| true,
+                    "Trying the waiting answers at once on the user's request",
+                );
             }
         }
         if reconcile_request {
@@ -6509,7 +6563,93 @@ impl DaemonRuntime {
                     &[("retries", woken.to_string())],
                 );
             }
+            self.wake_answers(
+                |_| true,
+                "Trying the waiting answers at once on the user's request",
+            );
         }
+        Ok(())
+    }
+
+    /// Ends the failures of each path where a file synced in this tick:
+    /// a transfer, a removal, or a move carried to the other side, as
+    /// the activity timeline records them. An intent that ends proves
+    /// nothing, because it can end with no work: a walk, a step handed
+    /// to another intent, a question.
+    fn end_failures_of_synced_files(&mut self) -> Result<(), DaemonRuntimeError> {
+        if self.synced_files.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<&Path> = self
+            .synced_files
+            .iter()
+            .flat_map(|file| std::iter::once(file.path.as_path()).chain(file.old_path.as_deref()))
+            .collect();
+        let ended = self.state_db.end_failures_at(&paths)?;
+        if ended > 0 {
+            logging::info(
+                "Failures of files that synced are cleared",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("failures", ended.to_string()),
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    /// A whole-scope scan that began at `began` ended, and compared each
+    /// path on both sides but those in `not_compared` and in the cloud
+    /// folders set aside. A failure written before the scan began is
+    /// over when the scan queued nothing for its path or a folder above
+    /// it, and no event of them waits: the path is gone on both sides,
+    /// or the same on both, or out of sync by the user's choice. A
+    /// folder that was not compared keeps the failures under each
+    /// spelling of its name.
+    fn end_failures_the_scan_settled(
+        &mut self,
+        began: SystemTime,
+        not_compared: &[PathBuf],
+    ) -> Result<(), DaemonRuntimeError> {
+        let Some(root) = self.sync_scope.local_root.clone() else {
+            return Ok(());
+        };
+        let failures = self.state_db.failures_a_scan_may_end(&root, began)?;
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let waits = |path: &Path| {
+            let entries = || path.ancestors().take_while(|entry| *entry != root);
+            not_compared
+                .iter()
+                .chain(&self.cloud_dirs_set_aside)
+                .any(|folder| is_under_ignoring_case(path, folder))
+                || entries().any(|entry| self.scheduler.scheduled_intent(entry).is_some())
+                || self.recorder.as_ref().is_some_and(|recorder| {
+                    recorder.with_state(|maps| {
+                        entries().any(|entry| {
+                            maps.pending_event(entry).is_some()
+                                || maps.pending_intent(entry).is_some()
+                        })
+                    })
+                })
+        };
+        let over: Vec<i64> = failures
+            .into_iter()
+            .filter(|(_, path)| !waits(path))
+            .map(|(id, _)| id)
+            .collect();
+        if over.is_empty() {
+            return Ok(());
+        }
+        let ended = self.state_db.end_failures(&over)?;
+        logging::info(
+            "Failures of paths that are in sync now are cleared",
+            &[
+                ("profile_id", self.profile_id.clone()),
+                ("failures", ended.to_string()),
+            ],
+        );
         Ok(())
     }
 
@@ -8426,6 +8566,35 @@ impl DaemonRuntime {
         }
     }
 
+    /// Ends the wait of each answer that `wakes` picks: it is tried at
+    /// once, and its waits start again. An answer about the cloud root
+    /// goes with the next probe, which starts at once.
+    fn wake_answers(&mut self, wakes: impl Fn(&DecisionRetry) -> bool, line: &str) {
+        let mut woken = 0usize;
+        for (id, retry) in self.decision_retries.iter_mut() {
+            if !wakes(retry) {
+                continue;
+            }
+            *retry = DecisionRetry {
+                last_error: retry.last_error.take(),
+                ..DecisionRetry::default()
+            };
+            woken += 1;
+            if self.cloud_answer_requested == Some(*id) {
+                self.cloud_answer_requested = None;
+            }
+        }
+        if woken > 0 {
+            logging::info(
+                line,
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("answers", woken.to_string()),
+                ],
+            );
+        }
+    }
+
     /// Leaves an answer that could not be applied for a later try. The
     /// first failure is a WARNING with the reason; the tries after it
     /// say nothing until the reason changes, so an answer that stays
@@ -8436,11 +8605,17 @@ impl DaemonRuntime {
         error: String,
         now: SystemTime,
     ) {
-        let waits = constants::decision::APPLY_RETRY_SECONDS;
+        use crate::root_identity::RootSide;
+        let waits: &[u64] = match root_of_answer(decision) {
+            Some(RootSide::Local) => &constants::decision::LOCAL_ROOT_APPLY_RETRY_SECONDS,
+            Some(RootSide::Cloud) => &constants::decision::CLOUD_ROOT_APPLY_RETRY_SECONDS,
+            None => &constants::decision::APPLY_RETRY_SECONDS,
+        };
         let retry = self.decision_retries.entry(decision.id).or_default();
         let wait = Duration::from_secs(waits[retry.failures.min(waits.len() - 1)]);
         retry.failures += 1;
         retry.next_attempt = now + wait;
+        retry.waits_for_route = false;
         if retry.last_error.as_deref() != Some(error.as_str()) {
             logging::warning(
                 "Could not apply an answered decision; it is tried again later",
@@ -10051,6 +10226,7 @@ impl DaemonRuntime {
             self.dirs_not_compared_by_walk.clear();
             if running_root == scope_root {
                 self.folder_waits.scan_begins(now);
+                self.whole_scan_began = Some(now);
             }
             let mut walker = crate::reconcile_walk::ReconcileWalker::new(
                 &scope_root,
@@ -10644,6 +10820,34 @@ fn record_an_answer(
         db.enqueue_startup_reconcile_intent(root, now)?;
     }
     db.mark_decision_applied(decision_id, now)
+}
+
+/// Whether `path` is `folder` or under it, each name compared as a
+/// volume that folds case compares it.
+fn is_under_ignoring_case(path: &Path, folder: &Path) -> bool {
+    let mut names = path.components();
+    folder.components().all(|part| {
+        names.next().is_some_and(|name| {
+            vapor_shared::paths::fold_name(&name.as_os_str().to_string_lossy())
+                == vapor_shared::paths::fold_name(&part.as_os_str().to_string_lossy())
+        })
+    })
+}
+
+/// The sync root that `decision` is about, for an answer about a root
+/// that is missing or replaced.
+fn root_of_answer(
+    decision: &crate::state_db::DecisionRecord,
+) -> Option<crate::root_identity::RootSide> {
+    use crate::root_identity::{DECISION_KIND, MISSING_DECISION_KIND, RootSide};
+    if decision.kind != MISSING_DECISION_KIND && decision.kind != DECISION_KIND {
+        return None;
+    }
+    Some(if decision.evidence["side"] == RootSide::Cloud.label() {
+        RootSide::Cloud
+    } else {
+        RootSide::Local
+    })
 }
 
 /// The reason of a requeue at admission, which is no try. A row that
@@ -16611,7 +16815,7 @@ mod tests {
             }
             fixture.tick(6_000);
         }
-        let waits = constants::decision::APPLY_RETRY_SECONDS;
+        let waits = constants::decision::CLOUD_ROOT_APPLY_RETRY_SECONDS;
         let next_try = fixture.runtime.decision_retries[&decision.id].next_attempt;
         assert_eq!(fixture.runtime.decision_retries[&decision.id].failures, 2);
         assert!(!fixture.cloud_root.exists(), "nothing was made");
@@ -22423,6 +22627,73 @@ mod tests {
         assert!(runtime.decision_retries.is_empty());
     }
 
+    #[test]
+    fn an_answer_that_waits_is_tried_at_once_when_the_user_asks_for_sync_or_resumes() {
+        let fixture = OfflineFixture::new();
+        let mut runtime = fixture.run(&[]);
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        runtime.attach_control(control.clone());
+        let id = runtime
+            .state_db
+            .create_decision(
+                "a-kind-from-a-newer-build",
+                crate::state_db::DecisionScope::Profile,
+                None,
+                "A question a newer build asked",
+                &[crate::state_db::DecisionOption {
+                    key: "go".to_string(),
+                    label: "Go".to_string(),
+                }],
+                &serde_json::json!({}),
+                timestamp_ms(1),
+            )
+            .expect("create");
+        runtime
+            .state_db
+            .resolve_decision(id, "go", timestamp_ms(2))
+            .expect("resolve");
+        let waits = constants::decision::APPLY_RETRY_SECONDS;
+        let start = timestamp_ms(10_000);
+        let retry = |runtime: &DaemonRuntime| {
+            let retry = &runtime.decision_retries[&id];
+            (retry.failures, retry.next_attempt)
+        };
+        // Two tries fail, so the next one is a minute away.
+        runtime.apply_resolved_decisions(start).expect("apply");
+        let second = start + Duration::from_secs(waits[0]);
+        runtime.apply_resolved_decisions(second).expect("apply");
+        assert_eq!(retry(&runtime).0, 2);
+
+        // A request for sync tries it at once, and its waits start again.
+        let now = second + Duration::from_secs(1);
+        control.request_reconcile();
+        runtime
+            .apply_pending_control_requests(now)
+            .expect("control");
+        runtime.apply_resolved_decisions(now).expect("apply");
+        assert_eq!(
+            retry(&runtime),
+            (1, now + Duration::from_secs(waits[0])),
+            "a request for sync"
+        );
+
+        // So does the end of a pause.
+        let now = now + Duration::from_secs(waits[0]);
+        runtime.apply_resolved_decisions(now).expect("apply");
+        assert_eq!(retry(&runtime).0, 2);
+        control.request_pause();
+        runtime.apply_pending_control_requests(now).expect("pause");
+        let now = now + Duration::from_secs(1);
+        control.request_resume();
+        runtime.apply_pending_control_requests(now).expect("resume");
+        runtime.apply_resolved_decisions(now).expect("apply");
+        assert_eq!(
+            retry(&runtime),
+            (1, now + Duration::from_secs(waits[0])),
+            "the end of a pause"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_name_that_cannot_be_synced_is_asked_about_once_and_withdrawn_when_renamed() {
@@ -24314,6 +24585,192 @@ mod tests {
             Some(waits_until),
             "the folder keeps its wait"
         );
+    }
+
+    /// A failure for good of an upload of `path`, written now. Returns
+    /// the id of its row.
+    fn seed_a_failure(fixture: &mut BidirectionalFixture, path: &Path) -> i64 {
+        let now = timestamp_ms(fixture.now_ms);
+        let db = fixture.runtime.state_db_mut();
+        db.enqueue_intent(path, PendingIntentKind::Upload, now)
+            .expect("enqueue");
+        let leased = db.lease_next_ready(now).expect("lease").expect("leased");
+        assert_eq!(leased.path, path, "the queue held nothing else");
+        db.finalize_leased_failure(
+            leased.id,
+            crate::retry::RetryFailureKind::Permanent,
+            "refused",
+            now,
+        )
+        .expect("fail");
+        leased.id
+    }
+
+    fn failure_stays(fixture: &BidirectionalFixture, id: i64) -> bool {
+        fixture
+            .runtime
+            .state_db()
+            .failed_record(id)
+            .expect("read")
+            .is_some()
+    }
+
+    #[test]
+    fn a_failure_ends_when_a_new_try_of_its_path_ends_well() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let file = fixture.watch_root.join("refused.txt");
+        let failure = seed_a_failure(&mut fixture, &file);
+        // The cause is gone, and the user saves the file again. While the
+        // new try waits and runs, the failure stays.
+        std::fs::write(&file, b"saved again").expect("write");
+        fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+        let in_the_cloud = fixture.cloud_root.join("refused.txt");
+        assert!(fixture.tick_until(1_000, |fixture| {
+            let ended = !failure_stays(fixture, failure);
+            assert!(
+                !ended || in_the_cloud.is_file(),
+                "the failure ended before the file synced"
+            );
+            ended
+        }));
+        assert_eq!(std::fs::read(&in_the_cloud).expect("cloud"), b"saved again");
+    }
+
+    #[test]
+    fn a_failure_at_a_folder_stays_when_the_walk_of_that_folder_ends() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let folder = fixture.watch_root.join("f");
+        std::fs::create_dir_all(&folder).expect("local folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("f")).expect("cloud folder");
+        fixture.converge(32);
+        let failure = seed_a_failure(&mut fixture, &folder);
+        // The walk of the folder syncs a file in it, and nothing at the
+        // path of the folder.
+        std::fs::write(fixture.cloud_root.join("f/new.txt"), b"new").expect("cloud file");
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(folder.clone(), PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )
+            .expect("queue the walk");
+        assert!(
+            fixture.tick_until(1_000, |fixture| walks_of(fixture, &folder).is_empty()
+                && folder.join("new.txt").is_file()),
+            "the walk ends"
+        );
+        assert!(
+            failure_stays(&fixture, failure),
+            "the walk of the folder ended the failure of the folder"
+        );
+    }
+
+    #[test]
+    fn a_try_that_ends_with_no_work_ends_no_failure() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // The file is on neither side: its new try has nothing to do.
+        let file = fixture.watch_root.join("gone.txt");
+        let failure = seed_a_failure(&mut fixture, &file);
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db_mut()
+            .enqueue_intent(&file, PendingIntentKind::Upload, now)
+            .expect("enqueue");
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .runtime
+                .state_db()
+                .queue_depth()
+                .expect("queue")
+                == 0),
+            "the try ends"
+        );
+        assert!(
+            failure_stays(&fixture, failure),
+            "a try with no work ended the failure"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_a_scan_did_not_compare_keeps_the_failures_under_each_spelling_of_its_name() {
+        let root = Path::new("/r");
+        assert!(is_under_ignoring_case(
+            Path::new("/r/docs/a.txt"),
+            &root.join("Docs")
+        ));
+        assert!(is_under_ignoring_case(
+            Path::new("/r/Docs"),
+            &root.join("docs")
+        ));
+        assert!(!is_under_ignoring_case(
+            Path::new("/r/docsx/a.txt"),
+            &root.join("docs")
+        ));
+        assert!(!is_under_ignoring_case(
+            Path::new("/r/a.txt"),
+            &root.join("docs")
+        ));
+    }
+
+    #[test]
+    fn a_whole_scope_scan_ends_the_failures_of_the_paths_that_it_compared_and_found_settled() {
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        std::fs::create_dir_all(fixture.watch_root.join("a")).expect("local folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("a")).expect("cloud folder");
+        fixture.write_local("kept.txt", b"kept");
+        fixture.converge(32);
+        // The same file on both sides, a file on neither, and a file in a
+        // folder that the scan cannot list in the cloud.
+        let [same, gone, not_compared] = ["kept.txt", "gone.txt", "a/x.txt"].map(|name| {
+            let path = fixture.watch_root.join(name);
+            seed_a_failure(&mut fixture, &path)
+        });
+        fixture.tick(1_000);
+        faults.fail(
+            "a",
+            vapor_providers::ProviderError::permanent("Drive denied the operation (403)"),
+            1,
+        );
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.last_whole_scope_scan_at
+                != scanned_before),
+            "the scan ends"
+        );
+        assert!(!failure_stays(&fixture, same), "the file is in sync");
+        assert!(
+            !failure_stays(&fixture, gone),
+            "the file is on neither side"
+        );
+        assert!(
+            failure_stays(&fixture, not_compared),
+            "the scan did not compare the folder of the file"
+        );
+
+        // A scan that cannot list the cloud folder does not end, and ends
+        // no failure.
+        faults.fail(
+            "",
+            vapor_providers::ProviderError::permanent("Drive denied the operation (403)"),
+            usize::MAX,
+        );
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        for _ in 0..60 {
+            fixture.tick(1_000);
+        }
+        assert_eq!(
+            fixture.runtime.last_whole_scope_scan_at, scanned_before,
+            "a scan ended with no listing of the cloud folder"
+        );
+        assert!(failure_stays(&fixture, not_compared));
     }
 
     #[test]
@@ -31429,6 +31886,26 @@ mod tests {
         fixture.tick(ms);
     }
 
+    /// Ticks on the wall clock until `done`, as long as
+    /// [`BidirectionalFixture::tick_until`] does.
+    fn tick_on_the_wall_clock_until(
+        fixture: &mut BidirectionalFixture,
+        ms: u64,
+        done: impl Fn(&BidirectionalFixture) -> bool,
+    ) -> bool {
+        for _ in 0..2_000 {
+            if done(fixture) {
+                return true;
+            }
+            tick_on_the_wall_clock(fixture, ms);
+            fixture
+                .runtime
+                .tick_waker
+                .wait_timeout(Duration::from_millis(5));
+        }
+        done(fixture)
+    }
+
     /// A two-way profile whose cloud root went, with its question open,
     /// and the calls about the root that its provider lets a test fail.
     fn a_cloud_root_that_went() -> (BidirectionalFixture, Arc<RootCalls>, i64) {
@@ -31659,6 +32136,253 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_refused_recreate_of_the_local_root_is_tried_at_the_pace_of_the_root_check() {
+        use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        std::fs::remove_dir_all(&fixture.watch_root).expect("delete");
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture
+                .open_root_question(MISSING_DECISION_KIND, RootSide::Local)
+                .is_some()
+        }));
+        let question = fixture
+            .open_root_question(MISSING_DECISION_KIND, RootSide::Local)
+            .expect("question")
+            .id;
+        let above = fixture.watch_root.parent().expect("parent").to_path_buf();
+        let new_folders = |permitted: bool| {
+            let mode = if permitted { 0o755 } else { 0o555 };
+            std::fs::set_permissions(&above, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        new_folders(false);
+        if std::fs::create_dir(above.join("probe")).is_ok() {
+            // Permissions do not stop this user.
+            new_folders(true);
+            return;
+        }
+        answer_recreate(&mut fixture, question);
+        // Three tries fail. On the waits of the other answers, the next
+        // try would be ten minutes away.
+        let failures = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .decision_retries
+                .get(&question)
+                .map_or(0, |retry| retry.failures)
+        };
+        let failed = fixture.tick_until(1_000, |fixture| failures(fixture) >= 3);
+        let next_try = fixture
+            .runtime
+            .decision_retries
+            .get(&question)
+            .map(|retry| retry.next_attempt);
+        // The user gives the permission.
+        new_folders(true);
+        assert!(failed, "the tries did not fail");
+        let wait = next_try
+            .expect("a try waits")
+            .duration_since(timestamp_ms(fixture.now_ms))
+            .unwrap_or_default();
+        let check = Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+        assert!(wait <= check, "the next try is {wait:?} away");
+        let repaired_at = fixture.now_ms;
+        assert!(tick_until_applied(&mut fixture, question));
+        assert!(
+            fixture.now_ms - repaired_at <= check.as_millis() as u64 + 5_000,
+            "the folder was made {} ms after the repair",
+            fixture.now_ms - repaired_at
+        );
+        assert!(fixture.watch_root.is_dir(), "the order is carried out");
+        assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+    }
+
+    #[test]
+    fn a_recreate_of_the_cloud_root_with_no_route_is_tried_once_the_route_is_back() {
+        let (mut fixture, calls, question) = a_cloud_root_that_went();
+        let route = |calls: &RootCalls, up: bool| {
+            *calls.root_fails.lock().expect("fails") =
+                (!up).then(|| vapor_providers::ProviderError::transient("no route to the cloud"));
+        };
+        route(&calls, false);
+        answer_recreate(&mut fixture, question);
+        // Two tries fail, so the next one is a minute away, and a probe
+        // with no answer finds the cloud away too.
+        let failures = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .decision_retries
+                .get(&question)
+                .map_or(0, |retry| retry.failures)
+        };
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| failures(fixture) >= 2
+        ));
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| { fixture.runtime.cloud_away_at_the_last_plain_probe }
+        ));
+        let next_try = fixture.runtime.decision_retries[&question].next_attempt;
+        assert_eq!(failures(&fixture), 2, "no try came in between");
+
+        route(&calls, true);
+        let applied = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db()
+                .decision(question)
+                .expect("read")
+                .is_some_and(|decision| decision.applied_at.is_some())
+        };
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| applied(fixture) || timestamp_ms(fixture.now_ms) >= next_try
+        ));
+        assert!(
+            applied(&fixture),
+            "the answer waited for its next try after the route came back"
+        );
+        assert_the_cloud_answer_took_its_folder(&mut fixture);
+    }
+
+    #[test]
+    fn a_recreate_of_the_cloud_root_that_fails_while_the_cloud_answers_keeps_its_wait() {
+        let (mut fixture, calls, question) = a_cloud_root_that_went();
+        // The adoption of the folder gets no answer, and each probe in
+        // between reaches the cloud. The tries keep the pace of a first
+        // contact, a minute, and come no faster.
+        calls
+            .adopt_fails
+            .store(4, std::sync::atomic::Ordering::SeqCst);
+        answer_recreate(&mut fixture, question);
+        let retry = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .decision_retries
+                .get(&question)
+                .map(|retry| (retry.failures, retry.next_attempt))
+        };
+        let ensure = Duration::from_secs(constants::engine::CLOUD_ROOT_ENSURE_RETRY_SECONDS);
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| { retry(fixture).is_some_and(|(failures, _)| failures >= 2) }
+        ));
+        for failures in 2..4 {
+            let (_, next_try) = retry(&fixture).expect("a try waits");
+            let wait = next_try
+                .duration_since(timestamp_ms(fixture.now_ms))
+                .unwrap_or_default();
+            assert!(wait <= ensure, "the next try is {wait:?} away");
+            assert!(tick_on_the_wall_clock_until(
+                &mut fixture,
+                1_000,
+                |fixture| { retry(fixture).is_some_and(|(seen, _)| seen > failures) }
+            ));
+            assert!(
+                timestamp_ms(fixture.now_ms) >= next_try,
+                "a try came before its wait ended"
+            );
+        }
+        assert!(tick_until_applied(&mut fixture, question));
+        assert_the_cloud_answer_took_its_folder(&mut fixture);
+    }
+
+    #[test]
+    fn a_cloud_answer_whose_try_reaches_the_cloud_ends_the_mark_of_an_outage() {
+        let (mut fixture, calls, question) = a_cloud_root_that_went();
+        // An earlier probe with no answer found the cloud away. The try
+        // of the answer reaches the cloud, which refuses it.
+        fixture.runtime.cloud_away_at_the_last_plain_probe = true;
+        *calls.root_fails.lock().expect("fails") = Some(vapor_providers::ProviderError::permanent(
+            "Drive denied the operation (403)",
+        ));
+        answer_recreate(&mut fixture, question);
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| {
+                fixture
+                    .runtime
+                    .decision_retries
+                    .get(&question)
+                    .is_some_and(|retry| retry.failures >= 1)
+            }
+        ));
+        assert!(
+            !fixture.runtime.cloud_away_at_the_last_plain_probe,
+            "a later probe would take the cloud for back from an outage"
+        );
+    }
+
+    #[test]
+    fn a_cloud_answer_whose_wait_ended_is_tried_at_once_on_a_request_for_sync() {
+        let (mut fixture, calls, question) = a_cloud_root_that_went();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        // Each try of the answer reaches the cloud, and its adoption of
+        // the folder gets no answer.
+        calls
+            .adopt_fails
+            .store(10, std::sync::atomic::Ordering::SeqCst);
+        answer_recreate(&mut fixture, question);
+        let failures = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .decision_retries
+                .get(&question)
+                .map_or(0, |retry| retry.failures)
+        };
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| failures(fixture) >= 1
+        ));
+        let first_probe = fixture
+            .runtime
+            .last_cloud_root_attempt_inst
+            .expect("a probe");
+        // The wait of the answer ends before the next probe of the hold,
+        // which the answer rides on.
+        let due = fixture.runtime.decision_retries[&question].next_attempt;
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| timestamp_ms(fixture.now_ms) > due
+        ));
+        assert_eq!(failures(&fixture), 1, "the answer waits for its probe");
+
+        control.request_reconcile();
+        assert!(tick_on_the_wall_clock_until(
+            &mut fixture,
+            1_000,
+            |fixture| fixture
+                .runtime
+                .last_cloud_root_attempt_inst
+                .is_some_and(|probe| probe != first_probe)
+        ));
+        let second_probe = fixture
+            .runtime
+            .last_cloud_root_attempt_inst
+            .expect("a probe");
+        assert!(
+            second_probe.duration_since(first_probe)
+                < Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
+            "the answer waited for the probe of the hold"
+        );
+        assert!(
+            failures(&fixture) <= 1,
+            "the waits of the answer did not start again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_reattach_whose_folder_cannot_be_read_shows_its_cause_in_the_status() {
         use crate::root_identity::{DECISION_KIND, OPTION_REATTACH, RootSide};
         use std::os::unix::fs::PermissionsExt;
@@ -31708,13 +32432,13 @@ mod tests {
     #[test]
     fn a_recreate_whose_tries_fail_for_long_takes_the_folder_that_they_made() {
         let (mut fixture, calls, question) = a_cloud_root_that_went();
-        // Three tries make or find the folder, and the answer of the
+        // Five tries make or find the folder, and the answer of the
         // request that adopts it does not come. The waits after them
-        // are 5 s, 60 s, and 600 s: the fourth try comes long after the
+        // are 5 s, then a minute each: the sixth try comes after the
         // time that a record with no identity counts.
         calls
             .adopt_answers_lost
-            .store(3, std::sync::atomic::Ordering::SeqCst);
+            .store(5, std::sync::atomic::Ordering::SeqCst);
         answer_recreate(&mut fixture, question);
         let answered_at = crate::clock::Clock::now_system(fixture.clock.as_ref());
         assert!(
@@ -31726,7 +32450,7 @@ mod tests {
                 .adopt_answers_lost
                 .load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "three tries failed"
+            "five tries failed"
         );
         assert!(
             crate::clock::Clock::now_system(fixture.clock.as_ref())

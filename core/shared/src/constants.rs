@@ -857,8 +857,21 @@ pub mod decision {
     /// An answer that the daemon could not apply is tried again after
     /// these waits; the last one repeats. The cause is outside the
     /// daemon (a file it cannot move, a provider it cannot reach), so a
-    /// try on every tick only fills the log.
+    /// try on every tick only fills the log. A request for sync, or the
+    /// end of a pause, tries each waiting answer at once.
     pub const APPLY_RETRY_SECONDS: [u64; 3] = [5, 60, 10 * 60];
+    /// The waits of an answer about the local root. Its try makes or
+    /// takes one folder, the work that a first contact does at each
+    /// check of the roots, so it repeats at that cadence: a user who
+    /// gives the permission or connects the disk does not wait long.
+    pub const LOCAL_ROOT_APPLY_RETRY_SECONDS: [u64; 2] =
+        [5, super::engine::ROOT_CHECK_INTERVAL_SECONDS];
+    /// The waits of an answer about the cloud root: the cadence at which
+    /// a first contact tries to make the cloud folder. A probe that
+    /// reaches the cloud tries at once an answer that failed for want
+    /// of a route.
+    pub const CLOUD_ROOT_APPLY_RETRY_SECONDS: [u64; 2] =
+        [5, super::engine::CLOUD_ROOT_ENSURE_RETRY_SECONDS];
 
     /// `root-missing`: create the root again, empty, and let the other
     /// side fill it.

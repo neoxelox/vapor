@@ -42,16 +42,6 @@ are never reused.
         it, or a hash on a worker), an edit here is still undone, and a
         test counts the downloads. Found while a folder that the cloud
         renames during a download got its wait, 2026-12-11.
-- [ ] P-70 Try an answer again soon after the user repairs its cause.
-      An answer that fails, such as `recreate` for a sync folder that
-      the system refuses to make, is tried again after 5 seconds, then
-      after 1 minute, and from then on each 10 minutes
-      (`constants::decision::APPLY_RETRY_SECONDS`). So a user who gives
-      the permission or connects the disk can wait about 10 minutes:
-      `vapor status` still shows the old reason, and the profile does
-      not sync. A restart of the daemon tries the answer at once. Found
-      by the work on the pull request that says why a folder that the
-      user ordered waits, 2026-12-11.
 
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)

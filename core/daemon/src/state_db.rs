@@ -1513,6 +1513,12 @@ impl DurableStateDb {
         };
         let failed_at_ms = system_time_to_millis(failed_at)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        // A path has one failure: the newest.
+        transaction.execute(
+            "DELETE FROM failed_intents WHERE path_text =
+                 (SELECT path_text FROM queue_intents WHERE id = ?1 AND state = ?2)",
+            params![id, STATE_LEASED],
+        )?;
         let inserted = transaction.execute(
             "INSERT INTO failed_intents (
                  id,
@@ -3885,6 +3891,80 @@ impl DurableStateDb {
         due_ms.map(millis_to_system_time).transpose()
     }
 
+    /// The failures that a whole-scope scan of `root` that began at
+    /// `began` may end, as (id, path): written before the scan began,
+    /// with no queue row at their path or at a folder above it under
+    /// `root`. A scan that queues one intent for a folder does not
+    /// compare what the folder holds. A rename keeps its failure while
+    /// the cloud is owed its move ([`Self::record_name_carry`]): the
+    /// row names the new path only.
+    pub fn failures_a_scan_may_end(
+        &self,
+        root: &Path,
+        began: SystemTime,
+    ) -> Result<Vec<(i64, PathBuf)>, StateDbError> {
+        let mut statement = self.connection.prepare(
+            "SELECT failed.id, failed.path_text FROM failed_intents AS failed
+             WHERE failed.failed_at_ms < ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM name_carries WHERE new_path_text = failed.path_text
+               )
+             ORDER BY failed.id",
+        )?;
+        let rows = statement.query_map(params![system_time_to_millis(began)?], |row| {
+            Ok((row.get::<_, i64>(0)?, path_from_text(row.get(1)?)))
+        })?;
+        let failures: Vec<(i64, PathBuf)> = rows.collect::<Result<_, _>>()?;
+        let mut queued = self
+            .connection
+            .prepare_cached("SELECT 1 FROM queue_intents WHERE path_text = ? LIMIT 1")?;
+        let mut may_end = Vec::with_capacity(failures.len());
+        for (id, path) in failures {
+            let mut owed = false;
+            for folder in path.ancestors().take_while(|folder| *folder != root) {
+                if queued.exists(params![path_to_text(folder)?])? {
+                    owed = true;
+                    break;
+                }
+            }
+            if !owed {
+                may_end.push((id, path));
+            }
+        }
+        Ok(may_end)
+    }
+
+    /// Ends the failures `ids`. Returns how many ended.
+    pub fn end_failures(&mut self, ids: &[i64]) -> Result<usize, StateDbError> {
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let mut ended = 0;
+        {
+            let mut statement =
+                transaction.prepare_cached("DELETE FROM failed_intents WHERE id = ?")?;
+            for id in ids {
+                ended += statement.execute(params![id])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(ended)
+    }
+
+    /// Ends the failures of `paths`: a file synced at each of them.
+    /// Returns how many ended.
+    pub fn end_failures_at(&mut self, paths: &[&Path]) -> Result<usize, StateDbError> {
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let mut ended = 0;
+        {
+            let mut statement =
+                transaction.prepare_cached("DELETE FROM failed_intents WHERE path_text = ?")?;
+            for path in paths {
+                ended += statement.execute(params![path_to_text(path)?])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(ended)
+    }
+
     /// Prunes terminally-failed intent records: those older than the
     /// retention window, plus any beyond the newest-N cap. Keeps the
     /// durable DB bounded after a large failure burst (e.g. a revoked
@@ -5315,6 +5395,10 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              attempt_count INTEGER NOT NULL CHECK(attempt_count >= 0),
              last_error TEXT NOT NULL
          );
+         -- A failure ends when a file syncs at its path, or when a scan
+         -- finds the path settled: one seek finds the rows of a path.
+         CREATE INDEX IF NOT EXISTS idx_failed_intents_path
+             ON failed_intents(path_text);
          CREATE TABLE IF NOT EXISTS state_entries (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL,
@@ -9383,6 +9467,150 @@ mod tests {
             .expect("prune");
         assert_eq!(pruned, 1);
         assert_eq!(database.failed_depth().expect("failed depth"), 0);
+    }
+
+    /// Queues an intent of `path`, leases it, and fails it for good at
+    /// `at_ms`.
+    fn fail_for_good(
+        database: &mut DurableStateDb,
+        path: &Path,
+        kind: PendingIntentKind,
+        at_ms: u64,
+    ) -> i64 {
+        database
+            .enqueue_intent(path, kind, timestamp_ms(at_ms))
+            .expect("enqueue");
+        let leased = database
+            .lease_next_ready(timestamp_ms(at_ms))
+            .expect("lease")
+            .expect("leased");
+        database
+            .finalize_leased_failure(
+                leased.id,
+                RetryFailureKind::Permanent,
+                "refused",
+                timestamp_ms(at_ms),
+            )
+            .expect("finalize");
+        leased.id
+    }
+
+    #[test]
+    fn a_failure_ends_when_a_file_syncs_at_its_path_alone() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let repaired = PathBuf::from("/tmp/vapor-root/repaired.txt");
+        let other = PathBuf::from("/tmp/vapor-root/other.txt");
+        fail_for_good(&mut database, &repaired, PendingIntentKind::Upload, 100);
+        let still_failed = fail_for_good(&mut database, &other, PendingIntentKind::Upload, 100);
+
+        // A new try of the path waits, then runs: the failure stays.
+        database
+            .enqueue_intent(&repaired, PendingIntentKind::Upload, timestamp_ms(200))
+            .expect("enqueue");
+        assert_eq!(database.failed_depth().expect("failed"), 2);
+        let leased = database
+            .lease_next_ready(timestamp_ms(200))
+            .expect("lease")
+            .expect("leased");
+        assert_eq!(database.failed_depth().expect("failed"), 2);
+
+        // An intent that ends proves nothing: it can end with no work.
+        assert!(database.complete_leased(leased.id).expect("complete"));
+        assert_eq!(database.failed_depth().expect("failed"), 2);
+
+        assert_eq!(
+            database
+                .end_failures_at(&[repaired.as_path()])
+                .expect("end"),
+            1
+        );
+        assert_eq!(database.failed_depth().expect("failed"), 1);
+        assert!(
+            database
+                .failed_record(still_failed)
+                .expect("read")
+                .is_some(),
+            "the failure of another path stays"
+        );
+    }
+
+    #[test]
+    fn a_path_that_fails_again_keeps_one_failure_the_newest() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/refused.txt");
+        fail_for_good(&mut database, &path, PendingIntentKind::Upload, 100);
+        let newest = fail_for_good(&mut database, &path, PendingIntentKind::Download, 300);
+
+        assert_eq!(database.failed_depth().expect("failed"), 1);
+        let kept = database
+            .failed_record(newest)
+            .expect("read")
+            .expect("the newest failure stays");
+        assert_eq!(kept.failed_at, timestamp_ms(300));
+        assert_eq!(kept.kind, PendingIntentKind::Download);
+    }
+
+    #[test]
+    fn a_scan_may_end_the_failures_it_found_nothing_to_do_for() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let settled = root.join("settled.txt");
+        let queued_again = root.join("queued-again.txt");
+        let renamed = root.join("renamed.txt");
+        let during_the_scan = root.join("during.txt");
+        let under_a_queued_folder = root.join("waits").join("x.txt");
+        let settled_id = fail_for_good(&mut database, &settled, PendingIntentKind::Upload, 100);
+        fail_for_good(&mut database, &queued_again, PendingIntentKind::Upload, 100);
+        fail_for_good(&mut database, &renamed, PendingIntentKind::Rename, 100);
+        fail_for_good(
+            &mut database,
+            &under_a_queued_folder,
+            PendingIntentKind::Upload,
+            100,
+        );
+        // The scan begins. A path fails while it runs; the scan queues
+        // a new try of another, a walk of the folder of a third, and
+        // finds the cloud still owed the move of a fourth.
+        let began = timestamp_ms(1_000);
+        fail_for_good(
+            &mut database,
+            &during_the_scan,
+            PendingIntentKind::Upload,
+            2_000,
+        );
+        database
+            .enqueue_intent(&queued_again, PendingIntentKind::Upload, began)
+            .expect("enqueue");
+        database
+            .enqueue_intent(
+                &root.join("waits"),
+                PendingIntentKind::ReconcileSubtree,
+                began,
+            )
+            .expect("enqueue");
+        database
+            .record_name_carry(
+                &NameCarry {
+                    new: renamed.clone(),
+                    rows_at: root.join("before.txt"),
+                    cloud_at: root.join("before.txt"),
+                },
+                began,
+            )
+            .expect("carry");
+
+        let over = database
+            .failures_a_scan_may_end(&root, began)
+            .expect("read");
+        assert_eq!(over, vec![(settled_id, settled)]);
+        assert_eq!(database.end_failures(&[settled_id]).expect("end"), 1);
+        assert_eq!(database.failed_depth().expect("failed"), 4);
     }
 
     #[test]
