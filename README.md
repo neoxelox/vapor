@@ -49,7 +49,7 @@ Available now:
 - 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall`, or Uninstall Vapor… in Settings, takes Vapor off a Mac again, and leaves your folders alone.
 - 🚪 **First-run setup.** The first start of the Mac app opens a short setup: the cloud, the sign-in, the two folders, and start at login. Nothing lands on your Mac until you press Start, and the same window adds another profile.
 - 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.
-- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add profile… in the Mac app, or `vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on.
+- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add profile… in the Mac app, or `vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on. Its Settings rename a profile, turn it off, switch its mode, move it to other folders, sign it out, or remove it.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
 - 💽 **Room-aware downloads.** A download that your disk has no room for waits, the rest go on, and it lands by itself once you free space. Finder can show more free space than Vapor counts, because it includes space that macOS frees later.
 - 🪶 **Adaptive throttle.** Sync slows down on battery or while you work, and pauses only if the device overheats.
@@ -142,7 +142,7 @@ In flight and coming next:
 
 ## Configuration
 
-Settings live in `vapor.json` inside the runtime directory (`~/.vapor/vapor.json` by default). Change any of them with `vapor config set <key> <value>` or by editing the file; the app's Settings covers start at login, the ignore rules, and the language. A dotted key changes one field of a group (`vapor config set resourceLimits.cpuPercent 10`), and a list takes JSON (`vapor config set postIgnoreRules '["build/", "*.log"]'`). No environment variable overrides a setting.
+Settings live in `vapor.json` inside the runtime directory (`~/.vapor/vapor.json` by default). Change any of them with `vapor config set <key> <value>` or by editing the file; the app's Settings covers start at login, the language, the device limits, the ignore rules, the trash, and each profile. A dotted key changes one field of a group (`vapor config set resourceLimits.cpuPercent 10`), and a list takes JSON (`vapor config set postIgnoreRules '["build/", "*.log"]'`). No environment variable overrides a setting.
 
 The Applies column says when a change takes effect: **live** within a few seconds while the daemon runs; **restart** when the daemon restarts (`vapor service restart`; `vapor status` says one is pending); **app** when the Mac app reads it; **now** in the same command. Edge cases, floors, and how profiles merge: `docs/product/configuration.md`.
 

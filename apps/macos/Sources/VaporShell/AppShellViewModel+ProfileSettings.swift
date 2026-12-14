@@ -1,0 +1,438 @@
+import Foundation
+import VaporCore
+
+/// The Profiles tab of the Settings window: the name, the switch, the
+/// account, the folders, the mode, and the removal of each profile.
+///
+/// The providers are read once while the window is open, and the account
+/// of a profile once, when the tab shows it first and again after a
+/// sign-in or a sign-out. The removals that are not over are read when
+/// the tab comes on the screen and with each look at the daemon while one
+/// is open, because the end of a removal does not change `vapor.json`.
+///
+/// A read, the end of one, a read of the daemon, and a field that loses
+/// its focus start the CLI from here. None does while an uninstall runs
+/// (`mayUseTheRuntimeDirectory`).
+extension AppShellViewModel {
+  /// The changes of the profiles, one after the other.
+  static let profilesQueue = DispatchQueue(label: "sh.arn.vapor.profiles", qos: .userInitiated)
+  /// A look into a cloud can take a minute, so the accounts of two
+  /// profiles are read side by side.
+  static let accountsQueue = DispatchQueue(
+    label: "sh.arn.vapor.accounts", qos: .userInitiated, attributes: .concurrent)
+
+  /// The profiles that the tab lists, in their order in `vapor.json`.
+  public var settingsProfiles: [SyncProfile] {
+    profileSelection.profiles ?? []
+  }
+
+  /// The profile that the tab shows: the one that the user selected, or
+  /// the first one. `nil` while the tab shows the last removal.
+  public var settingsProfile: SyncProfile? {
+    let profiles = settingsProfiles
+    if let selected = profiles.first(where: { $0.id == profilesPane.selectedID }) {
+      return selected
+    }
+    return profilesPane.removed == nil ? profiles.first : nil
+  }
+
+  public func profilesTabAppeared() {
+    profilesPane.isOnScreen = true
+    readRemovals()
+    readProviders()
+  }
+
+  public func profilesTabDisappeared() {
+    profilesPane.isOnScreen = false
+  }
+
+  /// The window closed: what it read is old the next time it opens. The
+  /// confirmations and the mirror counts come from the daemon, and stay.
+  public func settingsWindowClosed() {
+    var pane = ProfilesPane()
+    pane.confirmations = profilesPane.confirmations
+    pane.mirrors = profilesPane.mirrors
+    profilesPane = pane
+    clearProfileFailure()
+  }
+
+  public func selectSettingsProfile(_ id: SyncProfile.ID?) {
+    profilesPane.selectedID = id
+    profilesPane.removed = nil
+    clearProfileFailure()
+    readAccountOfSettingsProfile()
+  }
+
+  // MARK: The account
+
+  /// What the tab says about the account of `profile`.
+  public func account(of profile: SyncProfile) -> ProfilesPane.Account {
+    guard let providers = profilesPane.providers else {
+      return .reading
+    }
+    if providers.first(where: { $0.id == profile.providerKind })?.cloudOnDevice == true {
+      return .none
+    }
+    return profilesPane.accounts[profile.id] ?? .reading
+  }
+
+  private func readProviders() {
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
+    guard profilesPane.providers == nil else {
+      readAccountOfSettingsProfile()
+      return
+    }
+    let manager = daemonLifecycleManager
+    Self.accountsQueue.async { [weak self] in
+      let result = Result { try manager.providers() }
+      DispatchQueue.main.async {
+        guard let self, self.profilesPane.isOnScreen else {
+          return
+        }
+        switch result {
+        case .success(let providers):
+          self.profilesPane.providers = providers
+          self.readAccountOfSettingsProfile()
+        case .failure(let error):
+          self.log("The providers could not be read", error)
+        }
+      }
+    }
+  }
+
+  private func readAccountOfSettingsProfile() {
+    guard mayUseTheRuntimeDirectory, profilesPane.isOnScreen, let profile = settingsProfile,
+      profilesPane.providers != nil, account(of: profile) == .reading,
+      profilesPane.accounts[profile.id] == nil
+    else {
+      return
+    }
+    let id = profile.id
+    profilesPane.accounts[id] = .reading
+    let manager = daemonLifecycleManager
+    Self.accountsQueue.async { [weak self] in
+      let result = Result { try manager.account(profile: id) }
+      DispatchQueue.main.async { self?.show(result, asAccountOf: id) }
+    }
+  }
+
+  private func show(_ result: Result<String?, any Error>, asAccountOf profile: String) {
+    // The window closed, or a sign-in or a sign-out made the read old.
+    guard profilesPane.accounts[profile] == .reading else {
+      return
+    }
+    switch result {
+    case .success(let email):
+      profilesPane.accounts[profile] = .signedIn(email: email)
+    case .failure(VaporCLIServiceError.refused(_, VaporConstants.Profile.accountSignInRequired?, _)):
+      profilesPane.accounts[profile] = .signedOut
+    case .failure(let error):
+      log("The account of a profile could not be read", error, metadata: ["profile": profile])
+      profilesPane.accounts[profile] = .failed(reason: localization.reason(for: error))
+    }
+  }
+
+  /// A sign-in or a sign-out changed the account: the tab reads it again
+  /// when it shows the profile.
+  func accountChanged(of profile: String) {
+    profilesPane.accounts[profile] = nil
+    readAccountOfSettingsProfile()
+  }
+
+  public func askSignOut(of profile: SyncProfile) {
+    if case .signedIn(let email) = account(of: profile) {
+      profilesPane.question = .signOut(profile, email: email)
+    }
+  }
+
+  // MARK: The changes
+
+  /// The name goes as the user typed it. An empty one, or the name the
+  /// profile has, sends nothing.
+  public func rename(_ profile: SyncProfile, to name: String) {
+    guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name != profile.name
+    else {
+      return
+    }
+    change(profile, .renameProfile) { try $0.rename(profile: profile.id, to: name) }
+  }
+
+  public func setEnabled(_ enabled: Bool, of profile: SyncProfile) {
+    guard profile.isEnabled != enabled else {
+      return
+    }
+    change(profile, .switchProfile) { try $0.setEnabled(enabled, profile: profile.id) }
+  }
+
+  /// To a one-way mode the profile waits for a confirmation, which the
+  /// tab asks at once. To `two-way` nothing is asked: it loses nothing.
+  public func setMode(_ mode: String, of profile: SyncProfile) {
+    guard profile.syncMode != mode else {
+      return
+    }
+    change(profile, .changeMode) { try $0.setMode(mode, profile: profile.id) }
+  }
+
+  /// The confirmation that the user cancelled, asked again.
+  public func askModeConfirmation(of profile: SyncProfile) {
+    if let question = profilesPane.confirmations[profile.id] {
+      profilesPane.question = .mode(question, mode: profile.syncMode)
+    }
+  }
+
+  /// `asksAtOnce`: a one-way confirmation that the change opens is asked
+  /// in an alert at once. After another folder, the question about the
+  /// folder in Decisions comes first, and its answer ends a confirmation
+  /// given before it.
+  private func change(
+    _ profile: SyncProfile, _ action: ShellAction, asksAtOnce: Bool = true,
+    _ operation: @escaping @Sendable (DaemonLifecycleManager) throws -> ProfileChange
+  ) {
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
+    let id = profile.id
+    profilesPane.busy.insert(id)
+    perform(action, profile: id, on: Self.profilesQueue, operation) { [weak self] result in
+      guard let self else {
+        return
+      }
+      self.profilesPane.busy.remove(id)
+      guard case .success(let change) = result else {
+        return
+      }
+      if let question = change.question {
+        self.profilesPane.confirmations[id] = question
+        if asksAtOnce {
+          self.profilesPane.question = .mode(question, mode: change.profile.syncMode)
+        }
+      } else if !VaporConstants.SyncModes.isOneWay(change.profile.syncMode) {
+        self.profilesPane.confirmations[id] = nil
+      }
+    }
+  }
+
+  // MARK: The folders
+
+  /// The check of the CLI looks at the new path first, so that the alert
+  /// says what the daemon does with it. The check gets the pair that the
+  /// profile would have, because `profiles set` refuses a pair with a
+  /// problem. A cloud that is not on this device is asked only for its
+  /// own new folder: no rule compares the folders of two such clouds.
+  /// The path that the folder has already sends nothing.
+  public func askFolderChange(_ folder: SetupFolder, of profile: SyncProfile, to path: String) {
+    let current = folder == .local ? profile.localRoot : profile.cloudRoot
+    guard mayUseTheRuntimeDirectory, path != current else {
+      return
+    }
+    let cloudOnDevice = profilesPane.provider(profile.providerKind)?.cloudOnDevice ?? false
+    let request = ProfileCheckRequest(
+      id: profile.id, provider: profile.providerKind,
+      local: folder == .local ? path : profile.localRoot,
+      cloud: folder == .cloud ? path : cloudOnDevice ? profile.cloudRoot : nil,
+      mode: profile.syncMode)
+    let id = profile.id
+    profilesPane.busy.insert(id)
+    state.actionFailure = nil
+    let manager = daemonLifecycleManager
+    Self.accountsQueue.async { [weak self] in
+      let result = Result { try manager.check(request) }
+      DispatchQueue.main.async {
+        self?.folderChecked(result, folder, of: profile, oldPath: current)
+      }
+    }
+  }
+
+  private func folderChecked(
+    _ result: Result<ProfileCheck, any Error>, _ folder: SetupFolder, of profile: SyncProfile,
+    oldPath: String?
+  ) {
+    profilesPane.busy.remove(profile.id)
+    let check: ProfileCheck
+    switch result {
+    case .success(let answer):
+      check = answer
+    case .failure(let error):
+      report(error, of: .changeFolder, profile: profile.id)
+      return
+    }
+    let checked = folder == .local ? check.local : check.cloud
+    logger.info(
+      "Checked another folder for a profile",
+      metadata: [
+        "profile": profile.id, "folder": folder.rawValue,
+        "state": checked?.state.rawValue ?? "",
+        "unchecked": checked?.uncheckedBecause?.code ?? "",
+        "problems": check.problems.map(\.code).joined(separator: " "),
+      ])
+    if let problem = check.problems.first {
+      profilesPane.question = .folderStopped(folder, reason: problem.message, looked: true)
+    } else if let checked,
+      let change = FolderChange(
+        folder, to: checked, mode: profile.syncMode, profileName: profile.name,
+        oldPath: oldPath ?? localized("profiles_settings_folder_not_set"))
+    {
+      profilesPane.question = .folder(change, profile: profile)
+    } else {
+      let reason = checked?.uncheckedBecause?.message ?? checked?.path ?? ""
+      profilesPane.question = .folderStopped(folder, reason: reason, looked: false)
+    }
+  }
+
+  private func setFolder(_ folder: FolderChange, of profile: SyncProfile) {
+    change(profile, .changeFolder, asksAtOnce: false) {
+      try $0.setFolder(folder.folder, to: folder.path, profile: profile.id)
+    }
+  }
+
+  // MARK: The questions of the tab
+
+  /// The user chose the destructive answer of what the tab asked.
+  public func confirmProfileQuestion() {
+    guard let question = profilesPane.question else {
+      return
+    }
+    profilesPane.question = nil
+    switch question {
+    case .mode(let confirmation, _):
+      confirm(confirmation)
+    case .signOut(let profile, _):
+      signOut(profile.id)
+    case .remove(let profile):
+      remove(profile.id, named: profile.name)
+    case .folder(let folder, let profile):
+      setFolder(folder, of: profile)
+    case .folderStopped:
+      break
+    }
+  }
+
+  /// Cancel leaves the profile as it is. One that waits for its
+  /// confirmation keeps waiting, and the tab offers both ways out.
+  public func cancelProfileQuestion() {
+    profilesPane.question = nil
+  }
+
+  private func confirm(_ question: OpenQuestion) {
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
+    let id = question.profileId
+    profilesPane.busy.insert(id)
+    perform(.changeMode, profile: id, on: Self.answerQueue) {
+      try $0.answer(question, with: VaporConstants.Decision.enable)
+    } completion: { [weak self] result in
+      self?.profilesPane.busy.remove(id)
+      if case .success = result {
+        self?.profilesPane.confirmations[id] = nil
+      }
+    }
+  }
+
+  private func signOut(_ profile: String) {
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
+    profilesPane.busy.insert(profile)
+    perform(.signOut, profile: profile, on: Self.profilesQueue) {
+      try $0.signOut(profile: profile)
+    } completion: { [weak self] _ in
+      self?.profilesPane.busy.remove(profile)
+      self?.accountChanged(of: profile)
+    }
+  }
+
+  // MARK: The removal
+
+  public func askRemoval(of profile: SyncProfile) {
+    profilesPane.question = .remove(profile)
+  }
+
+  /// A removal that is not over is tried again with the same command.
+  public func retryRemoval(_ removal: OpenRemoval) {
+    remove(removal.id, named: removal.id)
+  }
+
+  private func remove(_ profile: String, named name: String) {
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
+    profilesPane.busy.insert(profile)
+    perform(.removeProfile, profile: profile, on: Self.profilesQueue) {
+      try $0.removeProfile(profile)
+    } completion: { [weak self] result in
+      guard let self else {
+        return
+      }
+      self.profilesPane.busy.remove(profile)
+      switch result {
+      case .success(var removed):
+        removed.name = name
+        self.profilesPane.removed = removed
+        self.profilesPane.selectedID = nil
+      case .failure(VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _)):
+        // It is gone already: the list says so after the next read.
+        self.clearFailure(of: .removeProfile)
+      case .failure:
+        break
+      }
+      self.readRemovals()
+    }
+  }
+
+  func readRemovals() {
+    guard profilesPane.isOnScreen, mayUseTheRuntimeDirectory else {
+      return
+    }
+    let manager = daemonLifecycleManager
+    Self.profilesQueue.async { [weak self] in
+      let result = Result { try manager.profileRemovals() }
+      DispatchQueue.main.async {
+        guard let self, self.profilesPane.isOnScreen else {
+          return
+        }
+        switch result {
+        case .success(let removals):
+          self.profilesPane.removals = removals
+        case .failure(let error):
+          self.log("The removals of profiles could not be read", error)
+        }
+      }
+    }
+  }
+
+  // MARK: What a look at the daemon says
+
+  func applyProfileSettings(of reading: DaemonReading) {
+    if let status = reading.status {
+      profilesPane.mirrors = Dictionary(
+        status.profiles.map { ($0.id, $0.mirror) }, uniquingKeysWith: { first, _ in first })
+    }
+    if let questions = reading.questions {
+      // A confirmation is for the mode that the profile has. The daemon
+      // withdraws the question of a mode that the profile left a moment
+      // after `vapor.json` changed, and a read in between still lists it.
+      let oneWay = Set(
+        settingsProfiles.filter { VaporConstants.SyncModes.isOneWay($0.syncMode) }.map(\.id))
+      let confirmations = questions.questions.filter {
+        $0.kind == VaporConstants.Decision.oneWayMode && oneWay.contains($0.profileId)
+      }
+      profilesPane.confirmations = Dictionary(
+        confirmations.map { ($0.profileId, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+    if !profilesPane.removals.isEmpty, !reading.isFollowedUp {
+      readRemovals()
+    }
+  }
+
+  private func clearProfileFailure() {
+    for action in [
+      ShellAction.renameProfile, .switchProfile, .changeMode, .changeFolder, .signOut,
+      .removeProfile,
+    ] {
+      clearFailure(of: action)
+    }
+  }
+}

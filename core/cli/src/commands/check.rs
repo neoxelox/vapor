@@ -99,14 +99,25 @@ pub fn check(
     if let Some(problem) = vapor_daemon::profiles::profile_id_problem(id) {
         return Err(ProfilesError::Invalid(problem));
     }
+    // The folders of a profile that exists are checked with its own
+    // provider and mode, unless the request gives others.
+    let own = request.id.as_ref().and_then(|_| {
+        resolve_profiles(config)
+            .into_iter()
+            .find(|profile| profile.id == id)
+    });
     let provider = request
         .provider
         .as_deref()
+        .or(own.as_ref().map(|profile| profile.provider_kind.trim()))
         .unwrap_or(constants::provider::DEFAULT);
     let provider = profiles::known_provider(provider)?;
     let mode = request
         .mode
         .as_deref()
+        .or(own
+            .as_ref()
+            .map(|profile| profile.scope.sync_mode.as_config_value()))
         .unwrap_or(constants::sync_mode::DEFAULT);
     let mode =
         vapor_daemon::sync_directories::parse_sync_mode(mode).map_err(ProfilesError::Invalid)?;

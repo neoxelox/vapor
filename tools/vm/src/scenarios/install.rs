@@ -15,6 +15,7 @@ use crate::guest::{guest_results, guest_stage};
 use crate::scenario::{
     APP_MENU_SETTINGS, APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, NOTICE_ACTION_FAILURE,
     OVERVIEW_AUTO_LAUNCH, PROCESS_TIMEOUT, SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT, Scenario,
+    SettingsTab,
 };
 use crate::service_contract::{PROGRAM, PointResult, Report};
 use crate::ui::{self, Node};
@@ -307,6 +308,7 @@ fn first_start_writes_no_default(ctx: &mut Ctx) -> Result<(), Failure> {
     // The window reads the settings too, and Settings shows them all.
     ctx.open_main_window()?;
     ctx.app().press(APP_MENU_SETTINGS, None)?;
+    ctx.settings_tab(SettingsTab::IgnoreRules)?;
     let toggle = ctx.app().wait_for(SETTINGS_USE_GITIGNORE, None)?;
     let keys = written_keys(ctx)?;
     ensure!(

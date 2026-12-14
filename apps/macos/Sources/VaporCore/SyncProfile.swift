@@ -9,6 +9,8 @@ public struct SyncProfile: Equatable, Identifiable, Sendable {
   /// `nil` while the user has not set the folder.
   public var localRoot: String?
   public var cloudRoot: String?
+  /// `VaporConstants.SyncModes`.
+  public var syncMode: String
   /// A disabled profile stays in the list, and the daemon does not run
   /// it.
   public var isEnabled: Bool
@@ -19,6 +21,7 @@ public struct SyncProfile: Equatable, Identifiable, Sendable {
     providerKind: String,
     localRoot: String? = nil,
     cloudRoot: String? = nil,
+    syncMode: String = VaporConstants.SyncModes.twoWay,
     isEnabled: Bool = true
   ) {
     self.id = id
@@ -26,6 +29,7 @@ public struct SyncProfile: Equatable, Identifiable, Sendable {
     self.providerKind = providerKind
     self.localRoot = localRoot
     self.cloudRoot = cloudRoot
+    self.syncMode = syncMode
     self.isEnabled = isEnabled
   }
 }

@@ -163,6 +163,46 @@ func whileTheCommandRunsTheAppRunsNoCLIAndWritesNoFile() async throws {
 
 @MainActor
 @Test
+func whileTheCommandRunsSettingsReadsNothingAndChangesNothing() async throws {
+  let app = try AppFixture()
+  defer { StructuredLogger.speak(in: app.rootURL) }
+  let home = SyncProfile(id: "default", name: "Home", providerKind: "gdrive")
+  app.controller.profileList = [home]
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  try await app.ask()
+
+  app.viewModel.uninstall(emptyTrash: false)
+  // The Profiles tab comes on the screen, a read of the daemon finds a
+  // removal that is not over, a sign-out ends, and two fields lose their
+  // focus.
+  app.viewModel.profilesTabAppeared()
+  app.viewModel.profilesPane.removals = [
+    OpenRemoval(
+      id: "work",
+      waitsFor: RemovalWait(code: VaporConstants.Profile.removalWaitsForState, message: "busy"))
+  ]
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample()))
+  app.viewModel.accountChanged(of: home.id)
+  app.viewModel.rename(home, to: "Work")
+  app.viewModel.setRetentionDays(app.viewModel.trashSettings.retentionDays + 1)
+  let cpu = app.viewModel.limitSettings.cpuPercent
+  app.viewModel.setLimit(VaporConstants.ResourceLimits.cpuPercent, percent: cpu == 10 ? 20 : 10)
+  await app.settle()
+  await app.settle()
+
+  let ran = app.controller.operations
+  for command in ["removals", "providers", "account(default)", "rename(default Work)"] {
+    #expect(!ran.contains(command), "\(command)")
+  }
+  #expect(!FileManager.default.fileExists(atPath: app.configurationURL.path))
+}
+
+@MainActor
+@Test
 func aRemovalThatStoppedHalfwaySaysWhyAndEndsTheAppOnceRead() async throws {
   for failure in [nil, RecordingServiceController.Failure()] {
     let app = try AppFixture()

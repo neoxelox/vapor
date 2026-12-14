@@ -106,13 +106,9 @@ decides the order; this is the order by what a user loses.
 
 Status: pending and unblocked.
 
-- `macos.md` M3-10: the `trash` settings.
-- `macos.md` M4-1 … M4-5: profiles UX: rename, select, enable,
-  disable, and delete flows, and the create flow from Settings;
-  profile-scoped settings (including the per-profile `syncMode`
-  selector and its one-way question); safe disconnect. The commands
-  underneath are in place:
-  `vapor profiles list|add|enable|disable|rename|set|remove`.
+- `macos.md` M4-6: a change of the provider of a profile. Settings >
+  Profiles renames, enables, disables, and removes a profile, sets its
+  mode and its folders, and adds one with the setup window.
 
 ### Wave 10: macOS distribution hardening
 
