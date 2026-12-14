@@ -14,11 +14,41 @@
 # Tier VM leg needs Tart and the guest image (./scripts/vm.sh --setup).
 # A missing leg fails the gate: a release is not good to go until every
 # provider and the installed app have run.
+#
+# Usage: ./scripts/release.sh [--previous <installer>]
+#
+# `--previous` gives the installer of the last release to Tier VM, for
+# its scenario of an update and a rollback. Without it that scenario is
+# a skip, and the last line of the gate names the skip.
 # Process: docs/operations/release-process.md.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export VAPOR_ENV="dev"
+
+previous=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --previous)
+      # Checked here and not at the Tier VM leg, which runs last: a
+      # value such as --help would end that leg with its usage text.
+      if [[ $# -lt 2 || ! -f "$2" || "$2" != *.pkg ]]; then
+        echo "[release] --previous needs an installer: a file whose name ends with .pkg"
+        exit 2
+      fi
+      previous=(--previous "$2")
+      shift 2
+      ;;
+    -h | --help)
+      awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    *)
+      echo "[release] unknown option: $1 (see --help)"
+      exit 2
+      ;;
+  esac
+done
 
 step() {
   echo
@@ -83,7 +113,10 @@ step "perf --provider gdrive (the Google Drive cases)"
 "$ROOT_DIR/scripts/perf.sh" --provider gdrive --budgets maintainer-mac-gdrive --no-skip
 
 step "vm (Tier VM)"
-"$ROOT_DIR/scripts/vm.sh"
+"$ROOT_DIR/scripts/vm.sh" ${previous[@]+"${previous[@]}"}
 
 echo
 echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive soak cell, the Google Drive latency cases, and Tier VM"
+if [[ ${#previous[@]} -eq 0 ]]; then
+  echo "[release] Tier VM skipped its scenario of an update: the gate had no installer of the last release (--previous <installer>)"
+fi

@@ -49,6 +49,11 @@ enum Cmd {
         /// someone else. A wait behind a run has no limit.
         #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_WAIT.as_secs())]
         wait: u64,
+        /// The installer of an older build, for the scenario of an
+        /// update: it installs this one over it, and it again over this
+        /// one. Without it that scenario is a skip.
+        #[arg(long, value_name = "INSTALLER", value_parser = runner::previous_installer)]
+        previous: Option<PathBuf>,
     },
     /// List the scenarios with the guest each one needs.
     List,
@@ -108,6 +113,7 @@ fn main() -> ExitCode {
             video,
             json,
             wait,
+            previous,
         } => runner::run(&RunOptions {
             repo_root,
             only,
@@ -115,11 +121,13 @@ fn main() -> ExitCode {
             video,
             json,
             wait: Duration::from_secs(wait),
+            previous,
         }),
         Cmd::List => {
             for scenario in scenarios::all() {
                 let guest = match scenario.guest {
                     GuestKind::Fresh => "fresh",
+                    GuestKind::Update => "update",
                     GuestKind::Shared(_) => "shared",
                 };
                 println!(

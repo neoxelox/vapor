@@ -333,6 +333,13 @@ tests is the tree that merges, and the tag step checks it.
      and the guest image on the maintainer's Mac
      (`docs/development/vm-verification.md`), and a missing leg fails
      the gate here too.
+     Its scenario of an update installs this release over the last
+     one and rolls back. Before the gate, download
+     `Vapor-macos-arm64.pkg` of the last release that has one, and
+     run `./scripts/release.sh --previous <that file>`. Without it
+     that scenario is a skip, and the last line of the gate names the
+     skip. No release has shipped an installer yet, so the first one
+     has none to give.
    - If the gate finds a bug, stop the release. Switch to `main` and
      delete the release branch. Fix the bug in a pull request. When
      that pull request is merged, update `main` and start again at

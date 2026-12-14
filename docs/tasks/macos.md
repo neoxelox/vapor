@@ -98,13 +98,6 @@ Exit gate:
       `.p12`, Developer ID Application and Developer ID Installer
       (`docs/operations/release-process.md`). The unsigned installer is
       built and installed on a runner on every pull request.
-- [ ] M5-3 Verify LaunchAgent/login-item behavior stability across upgrades
-      (upgrade from N-1 → N does not leave orphaned plists or duplicate
-      login items). Tier VM (`docs/development/vm-verification.md`)
-      gives the clean Mac for this: a scenario that installs the
-      installer of release N-1 in a fresh guest, then the one of N,
-      then the one of N-1 again, which is a rollback.
-      It needs the older installer as an input of the run.
 - [ ] M5-7 What a signed build shows for the background items. The
       first start gives "Login Item Added" for the app, and one "App
       Background Activity" each for `vapor` and `vapord`. In Login
@@ -120,6 +113,21 @@ Exit gate:
       that `vapor uninstall` removes that app from a terminal that has
       no permission for App Management. macOS protects a notarized app
       with it, and whether it stops root is not known.
+- [ ] M5-8 An install does not end the app that runs. Tier VM `V143`
+      installs a build over another one with the app open. The daemon
+      and the CLI are the installed build within about a minute,
+      through the supervisor, but the app process keeps the code of
+      the build before until the user quits it or logs out, and that
+      app drives the new CLI. The options:
+      1. `must-close` in the distribution of the installer: the
+         Installer asks the user to quit Vapor first, and Quit also
+         stops the daemon, so sync stops until Vapor opens again.
+      2. The app sees its own bundle replaced, as the supervisor sees
+         its binary, and starts itself again. The daemon goes on.
+      3. No change.
+      The owner decides. Until then `V143` notes the build that the
+      open app shows, and asserts the installed build only after Quit
+      and an open.
 
 Exit gate:
 
@@ -214,8 +222,7 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       (`docs/development/vm-verification.md`): the consent of Sign In
       in the browser, the configuration issue box, the ignore rules
       editor and the language picker of Settings, the action Sync now,
-      and the login item approval hint. The upgrade scenarios belong
-      to M5-3.
+      and the login item approval hint.
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg

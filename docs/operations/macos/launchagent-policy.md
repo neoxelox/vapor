@@ -221,7 +221,11 @@ supervisor sees that its own binary was replaced and ends itself;
 launchd starts the new one, which stops a daemon of the old build and
 starts the new daemon. So the CLI, the daemon, and the supervisor run
 the same version within about a minute of an install, with no step by
-the user.
+the user. The app that runs keeps the build before until the user quits
+it. Tier VM `V143` installs a build over an older one and rolls back,
+with the app open, and checks after each install that the two job
+files, the two jobs, and the login item are one set
+(`docs/development/vm-verification.md`, "An update and its rollback").
 
 The `--full` e2e run installs both jobs, kills the daemon, and asserts
 the supervisor alone brings it back.

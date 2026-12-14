@@ -28,6 +28,9 @@ pub const APP_PATH: &str = "/Applications/Vapor.app";
 pub const CLI_PATH: &str = "/usr/local/bin/vapor";
 /// The installer under test, as `apps/macos/scripts/package.sh` names it.
 pub const INSTALLER: &str = "Vapor-macos-arm64.pkg";
+/// The installer of an older build that `--previous` gives, as the
+/// stage holds it.
+pub const PREVIOUS_INSTALLER: &str = "Vapor-previous.pkg";
 /// The sync roots of a scenario's profile, under the guest's home.
 pub const LOCAL_ROOT: &str = "VaporTest/local";
 pub const CLOUD_ROOT: &str = "VaporTest/cloud";
@@ -67,6 +70,10 @@ pub enum Start {
 pub enum GuestKind {
     /// A fresh clone with no Vapor on it. The scenario installs.
     Fresh,
+    /// A fresh clone, and the installer of an older build next to the
+    /// one under test (`--previous`). The scenario installs both. A
+    /// run with no older installer cannot run it.
+    Update,
     /// The guest that scenarios of the installed app share, in turn.
     Shared(Start),
 }
@@ -333,9 +340,18 @@ impl<'a> Ctx<'a> {
     /// Installs the build under test with the system installer, as a
     /// user's double click on the package does.
     pub fn install(&self) -> Result<(), Failure> {
+        self.install_package(INSTALLER)
+    }
+
+    /// Installs the older build that `--previous` gave, the same way.
+    pub fn install_previous(&self) -> Result<(), Failure> {
+        self.install_package(PREVIOUS_INSTALLER)
+    }
+
+    fn install_package(&self, file: &str) -> Result<(), Failure> {
         self.guest
             .sh_ok(&format!(
-                "sudo installer -pkg '{}/{INSTALLER}' -target /",
+                "sudo installer -pkg '{}/{file}' -target /",
                 guest_stage()
             ))
             .map(drop)
