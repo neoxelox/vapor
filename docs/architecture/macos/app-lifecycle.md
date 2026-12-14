@@ -273,16 +273,19 @@ above that no further one follows. It asks the daemon, so it runs only
 while the last read above had an answer of the daemon; with none the
 pane says that the work shows while sync runs. `vapor blocked --profile
 <id> --json`, for the files that cannot sync, runs at the same times,
-but only while the status counts such a file for the profile or the
-daemon does not answer: the list is in the state database. `vapor
-ignored --profile <id> --json` walks the whole local folder, so it runs
-when the pane comes on the screen, when another profile is selected,
-when the count of the last full scan changes, and at Refresh, and never
-with a read above. A daemon that does not answer gives no count, which
-is no new one. One walk runs at a time: a new one ends the one before it,
-and a pane that leaves the screen ends it. A pane that comes back keeps
-the list that it had, unless the count changed. While the pane is not
-on the screen it starts nothing.
+but only while the status counts such a file for the profile, the
+profile does not run, or the daemon does not answer: the list is in the
+state database. `vapor ignored --profile <id> --json` walks the whole
+local folder, so it runs when the user opens the pane, when another
+profile is selected, when the count of the last full scan changes, and
+at Refresh, and never with a read above. A window that was covered and
+shows again starts no walk, and a daemon that does not answer gives no
+count, which is no new one. One walk runs at a time, and the pane keeps
+the list that it has while it runs: an open of the pane while a walk
+runs starts no second one, Refresh ends the walk before it, and a pane
+that leaves the screen ends it. A read that fails shows its reason in
+place of the list until a read succeeds. While the pane is not on the
+screen it starts nothing.
 
 An action that the CLI refuses shows the CLI's own message at the
 place of the action: under its button or toggle, or as the second line

@@ -23,6 +23,9 @@ struct DiagnosticsPane: Equatable {
   var ignored = PaneAnswer<IgnoredList>()
   /// The count of the status when the list of ignored paths was read.
   var ignoredCountAtRead: UInt64?
+  /// The user opened the pane, and its ignored paths are not walked
+  /// since.
+  var ignoredWalkIsDue = false
 }
 
 /// The Diagnostics pane: the pace and the limits, the files that cannot
@@ -33,8 +36,9 @@ struct DiagnosticsPane: Equatable {
 /// the screen. The work and the files that cannot sync are read when the
 /// pane comes on the screen and with each read of the daemon. The ignored
 /// paths are a walk of the whole local folder, so they are read again
-/// only for another profile, a new count of the daemon, or Refresh, and
-/// one walk at a time.
+/// only when the user opens the pane, for another profile, a new count
+/// of the daemon, or Refresh, and one walk at a time. A window that was
+/// covered and shows again starts no walk.
 extension AppShellViewModel {
   /// One stage group of the work list.
   public enum WorkFilter: String, CaseIterable, Sendable {
@@ -141,8 +145,15 @@ extension AppShellViewModel {
 
   public var cannotSyncContent: CannotSyncContent {
     let answer = diagnostics.cannotSync
-    guard let list = answer.value, answer.profileId == selectedProfile?.id else {
-      return answer.failure.map { .unreadable(reason: $0) } ?? .reading
+    guard answer.profileId == selectedProfile?.id else {
+      return .reading
+    }
+    // A read that failed wins over the list of an older one.
+    if let failure = answer.failure {
+      return .unreadable(reason: failure)
+    }
+    guard let list = answer.value else {
+      return .reading
     }
     if list.files.isEmpty, list.unread.isEmpty, list.blocked + list.failed == 0 {
       return .none
@@ -159,8 +170,11 @@ extension AppShellViewModel {
       return .noAnswer
     }
     let answer = diagnostics.work
+    if let failure = answer.failure {
+      return .unreadable(reason: failure)
+    }
     guard let list = answer.value, let profile = selectedProfile else {
-      return answer.failure.map { .unreadable(reason: $0) } ?? .reading
+      return .reading
     }
     let cannotSync = Set(
       diagnostics.cannotSync.profileId == profile.id
@@ -189,8 +203,14 @@ extension AppShellViewModel {
 
   public var ignoredContent: IgnoredContent {
     let answer = diagnostics.ignored
-    guard let list = answer.value, answer.profileId == selectedProfile?.id else {
-      return answer.failure.map { .unreadable(reason: $0) } ?? .reading
+    guard answer.profileId == selectedProfile?.id else {
+      return .reading
+    }
+    if let failure = answer.failure {
+      return .unreadable(reason: failure)
+    }
+    guard let list = answer.value else {
+      return .reading
     }
     let root = selectedProfile?.localRoot
     return .paths(
@@ -236,6 +256,21 @@ extension AppShellViewModel {
     } else {
       endIgnoredWalk()
     }
+  }
+
+  /// The user opened the pane, from the sidebar or with a window that
+  /// opens on it: the ignored paths are walked again, so that a change
+  /// of the rules shows with no Refresh.
+  public func diagnosticsOpened() {
+    diagnostics.ignoredWalkIsDue = true
+    readIgnored(again: false)
+  }
+
+  /// A read of the daemon that failed has no answer of it, so the pane
+  /// asks it for no work until a read answers.
+  func readDiagnosticsAfterFailedReading() {
+    diagnostics.status = nil
+    readDiagnostics()
   }
 
   /// With each read of the daemon, and with the last one of several.
@@ -331,8 +366,9 @@ extension AppShellViewModel {
       return
     }
     // The status counts the files of a profile that runs, so a count of
-    // none needs no process.
-    if let row = selectedStatusRow, row.blocked + row.failed == 0 {
+    // none needs no process. A profile that does not run, which has no
+    // pace of its own, counts none whatever its database holds.
+    if let row = selectedStatusRow, row.throttle != nil, row.blocked + row.failed == 0 {
       diagnostics.cannotSync = PaneAnswer(value: CannotSyncList(), profileId: profile)
       return
     }
@@ -354,12 +390,15 @@ extension AppShellViewModel {
       diagnostics.cannotSync = PaneAnswer(value: list, profileId: profile)
     case .failure(let error):
       let reason = localization.reason(for: error)
-      if diagnostics.cannotSync.failure != reason {
+      let held = diagnostics.cannotSync
+      if held.profileId != profile || held.failure != reason {
         logger.warning(
           "The files that cannot sync could not be read",
           metadata: ["profile_id": profile, "error": String(describing: error)])
       }
-      diagnostics.cannotSync.failure = reason
+      diagnostics.cannotSync = PaneAnswer(
+        value: held.profileId == profile ? held.value : nil, profileId: profile,
+        failure: reason)
     }
     // The profile changed while the read ran.
     if selectedProfile?.id != profile {
@@ -379,7 +418,12 @@ extension AppShellViewModel {
     let isCurrent =
       held.profileId == profile && (count == nil || diagnostics.ignoredCountAtRead == count)
       && (held.value != nil || held.isReading || held.failure != nil)
-    guard again || !isCurrent else {
+    // An open of the pane while a walk of this profile runs starts no
+    // second one.
+    let isOpened =
+      diagnostics.ignoredWalkIsDue && !(held.profileId == profile && held.isReading)
+    diagnostics.ignoredWalkIsDue = false
+    guard again || isOpened || !isCurrent else {
       return
     }
     // One walk at a time: a new read ends the one before it.

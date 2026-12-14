@@ -73,6 +73,9 @@ struct DiagnosticsView: View {
     .accessibilityIdentifier(AccessibilityID.Diagnostics.pane)
     .frame(minWidth: 520, minHeight: 360)
     .onPaneVisibilityChange { viewModel.setDiagnosticsOnScreen($0) }
+    // A window that shows again after it was covered appears no second
+    // time, so only an open of the pane walks the folder again.
+    .onAppear { viewModel.diagnosticsOpened() }
     .onChange(of: viewModel.selectedProfile?.id) { viewModel.readDiagnostics() }
   }
 }

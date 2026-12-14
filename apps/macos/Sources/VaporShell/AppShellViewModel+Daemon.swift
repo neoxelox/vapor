@@ -136,7 +136,7 @@ extension AppShellViewModel {
   /// app that never had one says why instead of checking for ever.
   func applyFailedReading(_ error: any Error) {
     readActivity()
-    readDiagnostics()
+    readDiagnosticsAfterFailedReading()
     readOpenQuestions()
     readTrash()
     guard state.syncState == .checking, !state.daemonIsReachable else {

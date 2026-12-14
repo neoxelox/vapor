@@ -59,8 +59,15 @@ private struct DiagnosticsApp {
     }
   }
 
+  /// The pane on the screen, as a window that was covered shows again.
   func show() {
     viewModel.setDiagnosticsOnScreen(true)
+  }
+
+  /// The user opens the pane, from the sidebar or with a window.
+  func open() {
+    viewModel.setDiagnosticsOnScreen(true)
+    viewModel.diagnosticsOpened()
   }
 
   /// A read of the daemon, as the app makes one.
@@ -139,13 +146,20 @@ func aFileThatCannotSyncIsInItsOwnListAndNotInTheWork() async throws {
         isCut: false, unread: []))
   #expect(app.workIds == [5])
 
-  // The work of another profile, and no list of files for it to read.
+  // Another profile, which does not run: its row counts no file
+  // whatever its state database holds, so the database is read.
+  let stopped = CannotSyncFile(
+    id: 9, profileId: "work", hasFailed: true, path: "/Users/test/Work/9.txt",
+    action: "upload", reason: "permission denied")
+  app.controller.cannotSync["work"] = CannotSyncList(files: [stopped], blocked: 0, failed: 1)
   app.viewModel.selectProfile("work")
   app.controller.operations = []
   app.viewModel.readDiagnostics()
   await app.settle()
-  #expect(app.reads == ["diagnostics", "ignored(work)"])
-  #expect(app.viewModel.cannotSyncContent == .none)
+  #expect(app.reads == ["blocked(work)", "diagnostics", "ignored(work)"])
+  #expect(
+    app.viewModel.cannotSyncContent
+      == .files(waiting: [], stopped: [stopped], count: 1, isCut: false, unread: []))
   #expect(app.workIds == [6])
 }
 
@@ -206,11 +220,76 @@ func aWorkReadThatFailsWhileTheDaemonAnswersShowsInThePaneAndTheLog() async thro
 
 @MainActor
 @Test
-func theIgnoredPathsAreWalkedForANewProfileOrCountOrRefreshOnly() async throws {
+func aReadThatFailsAfterAGoodOneShowsItsReasonInPlaceOfTheList() async throws {
+  let app = try await DiagnosticsApp(status(homeFailed: 1), onScreen: false)
+  let failed = cannotSync(2, failed: true)
+  let ignored = IgnoredPath(path: "\(homeRoot)/a.log", isFolder: false, rule: "*.log")
+  app.controller.workListAnswer = WorkList(items: [work(5)])
+  app.controller.cannotSync["home"] = CannotSyncList(files: [failed], blocked: 0, failed: 1)
+  app.controller.ignored["home"] = IgnoredList(paths: [ignored])
+  app.show()
+  await app.settle()
+  #expect(app.workIds == [5])
+  #expect(
+    app.viewModel.cannotSyncContent
+      == .files(waiting: [], stopped: [failed], count: 1, isCut: false, unread: []))
+  guard case .paths(let rows, _, _, _) = app.viewModel.ignoredContent, rows.count == 1 else {
+    Issue.record("the pane shows \(app.viewModel.ignoredContent)")
+    return
+  }
+
+  let reason = "the state database is locked"
+  let failure = VaporCLIServiceError.commandFailed(
+    arguments: [], exitCode: 1, standardError: "vapor: \(reason)\n")
+  app.controller.failures = [
+    "diagnostics": failure, "blocked(home)": failure, "ignored(home)": failure,
+  ]
+  await app.readDaemon()
+  app.viewModel.readIgnoredAgain()
+  await app.settle()
+  #expect(app.viewModel.workContent == .unreadable(reason: reason))
+  #expect(app.viewModel.cannotSyncContent == .unreadable(reason: reason))
+  #expect(app.viewModel.ignoredContent == .unreadable(reason: reason))
+
+  // The next good read shows the list again.
+  app.controller.failures = [:]
+  await app.readDaemon()
+  app.viewModel.readIgnoredAgain()
+  await app.settle()
+  #expect(app.workIds == [5])
+  #expect(
+    app.viewModel.cannotSyncContent
+      == .files(waiting: [], stopped: [failed], count: 1, isCut: false, unread: []))
+  guard case .paths = app.viewModel.ignoredContent else {
+    Issue.record("the pane shows \(app.viewModel.ignoredContent)")
+    return
+  }
+}
+
+@MainActor
+@Test
+func aReadOfTheDaemonThatFailedAsksItForNoWork() async throws {
+  let app = try await DiagnosticsApp()
+  #expect(app.workIds == [])
+  app.controller.operations = []
+  app.viewModel.applyFailedReading(
+    VaporCLIServiceError.commandFailed(
+      arguments: [], exitCode: 1, standardError: "vapor: the service could not be read\n"))
+  await app.settle()
+  // The state database needs no daemon, and the count of the ignored
+  // paths is not a new one.
+  #expect(app.reads == ["blocked(home)"])
+  #expect(app.viewModel.workContent == .noAnswer)
+}
+
+@MainActor
+@Test
+func theIgnoredPathsAreWalkedAtAnOpenANewProfileOrCountOrRefreshOnly() async throws {
   let app = try await DiagnosticsApp()
   #expect(app.reads.filter { $0.hasPrefix("ignored") } == ["ignored(home)"])
 
-  // The same count: the list that the pane holds stays.
+  // The same count, and a window that was covered shows again: the list
+  // that the pane holds stays.
   app.controller.operations = []
   await app.readDaemon()
   app.viewModel.setDiagnosticsOnScreen(false)
@@ -218,7 +297,22 @@ func theIgnoredPathsAreWalkedForANewProfileOrCountOrRefreshOnly() async throws {
   await app.settle()
   #expect(!app.reads.contains("ignored(home)"))
 
+  // The user opens the pane again, for example after Edit Rules.
+  app.viewModel.setDiagnosticsOnScreen(false)
+  app.open()
+  await app.settle()
+  #expect(app.reads.filter { $0.hasPrefix("ignored") } == ["ignored(home)"])
+
+  // The same, with the open before the pane is on the screen.
+  app.controller.operations = []
+  app.viewModel.setDiagnosticsOnScreen(false)
+  app.viewModel.diagnosticsOpened()
+  app.show()
+  await app.settle()
+  #expect(app.reads.filter { $0.hasPrefix("ignored") } == ["ignored(home)"])
+
   // A full scan that counted another number.
+  app.controller.operations = []
   await app.readDaemon(status(ignoredPaths: 4))
   #expect(app.reads.filter { $0.hasPrefix("ignored") } == ["ignored(home)"])
 
@@ -271,6 +365,10 @@ func oneWalkRunsAtATimeAndAHiddenPaneEndsIt() async throws {
   }
   app.show()
   waitFor(started)
+
+  // An open of the pane while the walk runs starts no second one.
+  app.viewModel.diagnosticsOpened()
+  #expect(app.viewModel.diagnostics.ignored.isReading)
 
   // Refresh ends the first walk, and the second one starts.
   app.viewModel.readIgnoredAgain()

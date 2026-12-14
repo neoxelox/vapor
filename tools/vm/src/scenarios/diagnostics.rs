@@ -12,7 +12,7 @@ use vapor_e2e::{Failure, ensure};
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH,
-    SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
+    SIDEBAR_DIAGNOSTICS, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::states::wait_run_state;
 use crate::ui::{self, Node};
@@ -62,7 +62,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V114",
             name: "diagnostics-ignored-paths",
-            proves: "the Diagnostics pane gives the count of the last full scan and lists each path that an ignore rule keeps out, with its rule, as vapor ignored gives them; Edit Rules opens Settings",
+            proves: "the Diagnostics pane gives the count of the last full scan and lists each path that an ignore rule keeps out, with its rule, as vapor ignored gives them; Edit Rules opens Settings, and a file that a rule keeps out after the scan shows when the user opens the pane again, with no Refresh",
             guest: GuestKind::Shared(Start::Profile),
             run: ignored_paths,
         },
@@ -442,7 +442,30 @@ fn ignored_paths(ctx: &mut Ctx) -> Result<(), Failure> {
         "Edit Rules to open Settings",
         Node::is_on_screen,
     )?;
-    ctx.shot("edit-rules")
+    ctx.shot("edit-rules")?;
+
+    // A file that a rule keeps out after the scan shows when the user
+    // opens the pane again, with no Refresh and no new full scan.
+    let name = "b.log";
+    ctx.guest
+        .sh_ok(&format!("cd ~/{LOCAL_ROOT} && echo log > {name}"))?;
+    ctx.open_main_window()?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+    open_diagnostics(ctx)?;
+    let new_row = format!("id=diagnostics.ignored.{name}");
+    wait_for(STATUS_TIMEOUT, "the pane to list the new file", || {
+        ctx.app().find(&new_row, Some(MAIN_WINDOW)).ok().flatten()
+    })?;
+    let row = reveal(ctx, &new_row)?;
+    ensure!(row.text() == name, "the new row shows `{}`", row.text());
+    let now = ctx
+        .status()
+        .and_then(|status| profile_row(&status)?["ignoredPaths"].as_u64());
+    ensure!(
+        now == Some(count),
+        "a full scan counted {now:?} paths, not {count}, so the count and not the open walked"
+    );
+    ctx.shot("after-an-open")
 }
 
 // -- V115 -------------------------------------------------------------

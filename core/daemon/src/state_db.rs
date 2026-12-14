@@ -7341,17 +7341,18 @@ mod tests {
 
         let list = database.files_that_cannot_sync(10).expect("list");
         assert_eq!((list.blocked, list.failed), (1, 2));
-        let names: Vec<(bool, String)> = list
+        let names: Vec<(bool, &Path)> = list
             .files
             .iter()
-            .map(|file| (file.failed, file.path.display().to_string()))
+            .map(|file| (file.failed, file.path.as_path()))
             .collect();
+        let root = Path::new("/tmp/vapor-root");
         assert_eq!(
             names,
             [
-                (false, "/tmp/vapor-root/locked.txt".to_string()),
-                (true, "/tmp/vapor-root/new.txt".to_string()),
-                (true, "/tmp/vapor-root/old.txt".to_string()),
+                (false, locked.as_path()),
+                (true, root.join("new.txt").as_path()),
+                (true, root.join("old.txt").as_path()),
             ]
         );
         let blocked = &list.files[0];

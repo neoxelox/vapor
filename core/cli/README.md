@@ -189,10 +189,11 @@ the reason in `problems`.
 `blocked` lists each file that cannot sync, from the state database of
 each enabled profile, or of the one that `--profile` names, disabled or
 not; it needs no daemon. An entry has `id`, `profileId`, `kind`,
-`path`, `action`, `reason`, and `attempts`. The kind `blocked` is a file
-that Vapor tries again, with `nextAttemptMs`; these come first, the
-oldest first. The kind `failed` is a file that Vapor stopped trying,
-with `failedAtMs`; these come after, the newest first. The answer has
+`path`, `action`, `reason`, and `attempts`. The list goes profile by
+profile. In a profile, the kind `blocked`, a file that Vapor tries
+again, with `nextAttemptMs`, comes first, the oldest first. The kind
+`failed`, a file that Vapor stopped trying, with `failedAtMs`, comes
+after, the newest first. The answer has
 the counts `blocked` and `failed`, whatever the list holds,
 `truncated` at 1 000 entries, and `unread`, with `profileId` and
 `reason`, for a state database that could not be read. A profile with

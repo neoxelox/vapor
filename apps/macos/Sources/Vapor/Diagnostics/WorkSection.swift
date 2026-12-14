@@ -26,13 +26,16 @@ struct WorkSection: View {
           text: viewModel.localized("diagnostics_work_unreadable_format", reason),
           identifier: AccessibilityID.Diagnostics.workUnreadable, isWarning: true)
       case .items(let items, let isCut, let droppedEvents, let suppressedEchoes):
-        if items.isEmpty {
+        if !items.isEmpty {
+          controls
+          list(AppShellViewModel.work(items, in: filter, matching: search))
+        } else if !isCut {
+          // A cut list can hold only files that cannot sync, which are
+          // in their own section: then more work waits, and the note of
+          // the cut says so.
           DiagnosticsNote(
             text: viewModel.localized("diagnostics_work_none"),
             identifier: AccessibilityID.Diagnostics.workNone)
-        } else {
-          controls
-          list(AppShellViewModel.work(items, in: filter, matching: search))
         }
         if isCut {
           DiagnosticsNote(

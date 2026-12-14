@@ -916,6 +916,12 @@ is not counted as open work (`README.md`).
       Vapor never removes such a copy on the word of a rule
       (`docs/product/ignore-rules.md`). Found by the fix that makes a
       file wait for the ignore rules of its folder, 2026-12-13.
+- [ ] P-86 The `--json` commands that ask the daemon say with an exit
+      code that the daemon does not run, so that a surface can tell a
+      stopped daemon from a fault. Today each failure exits 1, so the
+      Mac app logs a WARNING when the daemon stops during a read of the
+      Diagnostics pane. Found by the review of the pull request that
+      builds the Diagnostics pane, 2026-12-14.
 - [ ] P-91 Ignore the AppleDouble files that macOS writes on FAT and
       exFAT. Such a volume keeps no extended attributes, so macOS puts
       those of a file into a `._<name>` file next to it. Vapor syncs
