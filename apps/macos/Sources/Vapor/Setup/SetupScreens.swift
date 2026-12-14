@@ -13,7 +13,7 @@ struct NameScreen: View {
   var body: some View {
     TextField(
       viewModel.localized("setup_name_label"),
-      text: Binding(get: { setup.flow.name }, set: setup.setName)
+      text: Binding(get: { setup.flow.name }, set: { setup.setName($0) })
     )
     .textFieldStyle(.roundedBorder)
     .onSubmit(setup.goOn)
@@ -246,7 +246,7 @@ struct StartScreen: View {
         VStack(alignment: .leading, spacing: 4) {
           Toggle(
             viewModel.localized("settings_start_at_login"),
-            isOn: Binding(get: { setup.flow.startAtLogin }, set: setup.setStartAtLogin)
+            isOn: Binding(get: { setup.flow.startAtLogin }, set: { setup.setStartAtLogin($0) })
           )
           .toggleStyle(.checkbox)
           .accessibilityIdentifier(AccessibilityID.Setup.startAtLogin)
