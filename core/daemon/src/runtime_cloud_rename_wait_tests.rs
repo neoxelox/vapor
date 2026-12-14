@@ -2,8 +2,6 @@
 //! work runs or waits under it on this device. It stays one folder on
 //! both sides, and no act of the user in it is lost.
 
-use std::collections::BTreeSet;
-
 use super::*;
 use crate::folder_waits::LONGEST;
 use constants::engine::{
@@ -78,28 +76,6 @@ fn rest(device: &mut Device, waker: &TickWaker) {
             && device.runtime().staged_executor.active_stages().is_empty();
         quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
         quiet_ticks >= 4
-    });
-}
-
-/// Ticks until `gate` holds the work of each file that has any left. The
-/// watcher of these tests reports a folder as new when a file lands in
-/// it, so a look at each file in it runs too. A rename in the cloud in
-/// the middle of such a look fails the look, and it counts a try.
-fn tick_until_it_holds_what_is_left(
-    device: &mut Device,
-    waker: &TickWaker,
-    gate: &OpenAtTheEnd,
-    passes: usize,
-) {
-    tick_with_workers_until(device, waker, |device| {
-        let rows = device.runtime().state_db().list_queue_intents(64);
-        let files: BTreeSet<_> = rows
-            .expect("queue")
-            .into_iter()
-            .map(|row| row.path)
-            .collect();
-        let held = gate.passes() - passes;
-        held > 0 && files.len() == held
     });
 }
 

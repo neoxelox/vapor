@@ -4537,6 +4537,28 @@ fn tick_with_workers_until(
     panic!("the device did not get there");
 }
 
+/// Ticks until `gate` holds the work of each file that has any left. The
+/// watcher of these tests reports a folder as new when a file lands in
+/// it, so a look at each file in it runs too. A rename in the cloud in
+/// the middle of such a look fails the look, and it counts a try.
+fn tick_until_it_holds_what_is_left(
+    device: &mut Device,
+    waker: &TickWaker,
+    gate: &OpenAtTheEnd,
+    passes: usize,
+) {
+    tick_with_workers_until(device, waker, |device| {
+        let rows = device.runtime().state_db().list_queue_intents(64);
+        let files: std::collections::BTreeSet<_> = rows
+            .expect("queue")
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        let held = gate.passes() - passes;
+        held > 0 && files.len() == held
+    });
+}
+
 #[test]
 fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename() {
     let mut device = Device::synced(
@@ -4562,9 +4584,11 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
     let passes = landed.passes();
 
     // A new file under the folder lands in the cloud and waits for its
-    // answer.
+    // answer. The looks at the files next to it end first: one that is
+    // still queued when the rename comes waits for it too, and would be
+    // held next to the work of the user below.
     std::fs::write(device.local("docs/big.bin"), b"a large file").expect("new file");
-    tick_with_workers_until(&mut device, &waker, |_| landed.passes() > passes);
+    tick_until_it_holds_what_is_left(&mut device, &waker, &landed, passes);
     let before = device.cloud.traffic();
 
     // Another device gives the folder other capitals, and a scan finds
@@ -4709,9 +4733,9 @@ fn work_under_a_folder_whose_capitals_the_feed_leaves_to_a_walk_waits_from_the_r
     let passes = landed.passes();
 
     // A new file under the folder lands in the cloud and waits for its
-    // answer.
+    // answer. The looks at the files next to it end first.
     std::fs::write(device.local("docs/big.bin"), b"a large file").expect("new file");
-    tick_with_workers_until(&mut device, &waker, |_| landed.passes() > passes);
+    tick_until_it_holds_what_is_left(&mut device, &waker, &landed, passes);
     let before = device.cloud.traffic();
 
     // Another device gives the folder other capitals, and the feed says
