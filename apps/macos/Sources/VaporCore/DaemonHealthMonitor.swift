@@ -109,16 +109,22 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   }
 
   /// What a status says about the questions that wait: how many each
-  /// profile has, and why a profile is in error, which names the
-  /// question that holds it.
+  /// profile has, the revision of them, and why a profile is in error,
+  /// which names the question that holds it. The revision moves at each
+  /// change of what the state database holds of a question, its words
+  /// included, so the words and the numbers here stay current. It does
+  /// not move when the CLI derives another `loss` or `mark` at the
+  /// read, which is why the Decisions pane reads its own list.
   private struct QuestionCount: Equatable {
     let profileId: String
     let count: UInt64
+    let revision: UInt64
     let error: String?
 
     init(_ profile: ProfileStatusSnapshot) {
       profileId = profile.id
       count = profile.decisions
+      revision = profile.decisionsRevision
       error = profile.runState == VaporConstants.RunState.error ? profile.runReason : nil
     }
   }

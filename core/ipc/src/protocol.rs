@@ -407,6 +407,13 @@ pub struct ProfileStatus {
     pub blocked: u64,
     #[serde(default)]
     pub decisions: u64,
+    /// A number that goes up at each change of a question of this
+    /// profile: one that comes, is answered, opens again, gets other
+    /// words, or ends. Compare it only for equality. It covers what the
+    /// state database holds of the questions, not the `loss` or the
+    /// `mark` that `vapor decisions list` derives at the read.
+    #[serde(default)]
+    pub decisions_revision: u64,
     #[serde(default)]
     pub mirror: MirrorCounts,
     /// The profile was stopped by its configuration or by repeated

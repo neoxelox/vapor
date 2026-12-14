@@ -92,6 +92,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Fixed
 
+- The Mac app no longer keeps an old list of questions when one question ends and another comes at about the same time. A question that changes shows its new words in the Overview and the menu, and a question that opens again gets its notification. `vapor status --json` gives each profile a `decisionsRevision` that moves at each change of a question.
 - The findings of a session of heavy use: a cloud event that changes no bytes no longer makes a conflict copy of a local edit, two uploads of one file in the same moment keep both versions, a burst of files starts to sync in 2 seconds and not 30, a crashed daemon is back in a second and one that hangs is ended, a sign-in from a terminal is read by the daemon, a folder renamed or moved in Google Drive reaches the other devices in seconds, and `vapor status` lists the files that cannot sync.
 - A rename that changes only the case of a name no longer removes the file from the cloud.
 - A file that takes the name of a synced folder no longer keeps the sync busy when another device put something new in the cloud folder. Vapor asks which one stays, names that item, and removes nothing until you answer. The question closes by itself when the file or the cloud folder goes. A `pull-only` profile now replaces such a file with the cloud folder, where before it waited.

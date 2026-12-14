@@ -431,12 +431,13 @@ extension ProfileStatusSnapshot {
     id: String = "default", name: String = "", provider: String = "filesystem",
     runState: String = "running", runReason: String? = nil, reconcileState: String = "",
     reconcileDetail: String = "", queued: UInt64 = 0, failed: UInt64 = 0, blocked: UInt64 = 0,
-    firstBlockedFile: BlockedFile? = nil, decisions: UInt64 = 0, signInRequired: Bool = false
+    firstBlockedFile: BlockedFile? = nil, decisions: UInt64 = 0, decisionsRevision: UInt64 = 0,
+    signInRequired: Bool = false
   ) -> ProfileStatusSnapshot {
     ProfileStatusSnapshot(
       id: id, name: name, provider: provider, runState: runState, runReason: runReason,
       reconcileState: reconcileState, reconcileDetail: reconcileDetail, queued: queued,
       failed: failed, blocked: blocked, firstBlockedFile: firstBlockedFile, decisions: decisions,
-      signInRequired: signInRequired)
+      decisionsRevision: decisionsRevision, signInRequired: signInRequired)
   }
 }

@@ -203,8 +203,11 @@ One read is `vapor service status --json` and, when the daemon runs,
   supervisor.
 
 The status counts the open questions and does not hold them. So a read
-also asks for `vapor decisions list --json` when the counts changed, and
-when the menu or the window opens.
+also asks for `vapor decisions list --json` when the count or the
+revision of the questions of a profile changed, and when the menu or
+the window opens. The revision moves at each change of a question: one
+that comes or goes in the same 30 seconds as another one, and one that
+gets other words, both keep the count.
 
 The status has no row for a disabled profile, and no row at all while
 the daemon is stopped. So a read also has the list of the profiles

@@ -450,3 +450,30 @@ func theCountAndTheWayToThePaneFollowTheProfiles() async throws {
   await app.settleDecisions()
   #expect(app.viewModel.openQuestionCount == 0)
 }
+
+/// The daemon gives an open question other words under its number: the
+/// count stays, and the Overview and the menu show the new words.
+@MainActor
+@Test
+func aQuestionThatGetsOtherWordsShowsThemInTheOverviewAndTheMenu() async throws {
+  let asked = question(1)
+  let app = try await AppFixture.withProfiles([home], questions: [asked])
+  let shown = {
+    (
+      app.viewModel.state.profiles.map(app.viewModel.stateReason(of:)),
+      app.viewModel.menuContent.items[.status]?.detail
+    )
+  }
+  #expect(shown() == ([asked.text], asked.text))
+
+  var rewritten = asked
+  rewritten.text = "Which one stays, of the three?"
+  app.controller.questions = [rewritten]
+  app.controller.statuses = [
+    .sample(profiles: [.sample(id: "home", decisions: 1, decisionsRevision: 2)])
+  ]
+  app.viewModel.healthMonitor.readNow()
+  await app.settleDecisions()
+
+  #expect(shown() == ([rewritten.text], rewritten.text))
+}

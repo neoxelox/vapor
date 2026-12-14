@@ -955,6 +955,7 @@ impl MultiProfileRuntime {
                 RootSide::Local,
                 &root.display().to_string(),
                 mode,
+                now,
             )
             .map_err(|error| format!("cannot open the question again: {error}"))?;
             self.timeline.push(
@@ -2746,7 +2747,11 @@ impl MultiProfileRuntime {
                         }
                     }));
             }
-            let decisions = slot.runtime.state_db().open_decision_count().unwrap_or(0) as u64;
+            let decisions = slot
+                .runtime
+                .state_db()
+                .decisions_tally()
+                .unwrap_or_default();
             let (reverts, deletes) = slot.runtime.mirror_counters();
             let reconcile = slot.runtime.reconcile_status();
             let writer_wait = slot.runtime.writer_wait(now);
@@ -2770,7 +2775,8 @@ impl MultiProfileRuntime {
                 queued,
                 failed,
                 blocked,
-                decisions,
+                decisions: decisions.open,
+                decisions_revision: decisions.revision,
                 mirror: vapor_ipc::MirrorCounts { reverts, deletes },
                 suspended: slot.failed.is_some(),
                 sign_in_required: slot.runtime.sign_in_required(),
@@ -2813,7 +2819,7 @@ impl MultiProfileRuntime {
             snapshot.queued += queued;
             snapshot.failed += failed;
             snapshot.blocked += blocked;
-            snapshot.decisions += decisions;
+            snapshot.decisions += decisions.open;
             snapshot.mirror.reverts += reverts;
             snapshot.mirror.deletes += deletes;
             snapshot.waiting_for_writer.local += writer_wait.local;
@@ -5082,6 +5088,7 @@ mod tests {
             &decision.question,
             &offered,
             &decision.evidence,
+            clock.now_system(),
         )
         .expect("an older question");
         db.resolve_decision(
@@ -7979,6 +7986,56 @@ mod tests {
         let summaries = fixture.multi.profile_summaries();
         let doomed = summaries.iter().find(|s| s.id == "doomed").expect("doomed");
         assert!(doomed.failed_reason.is_some());
+    }
+
+    /// A question that gets other words keeps the count: the revision in
+    /// the status row is what tells a surface to read the list again.
+    #[test]
+    fn the_status_of_a_profile_carries_the_revision_of_its_questions() {
+        let mut fixture = MultiFixture::new(&[("only", SyncMode::TwoWay, false)]);
+        fixture.tick(6_000);
+        let row = |fixture: &MultiFixture| {
+            let status = fixture.multi.aggregate_status(fixture.clock.now_system());
+            let profile = &status.profiles[0];
+            (profile.decisions, profile.decisions_revision)
+        };
+        assert_eq!(row(&fixture), (0, 0), "no question");
+
+        let now = fixture.clock.now_system();
+        let options = [crate::state_db::DecisionOption {
+            key: "a.txt".to_string(),
+            label: "Keep a.txt".to_string(),
+        }];
+        let database = fixture
+            .multi
+            .runtime_for("only")
+            .expect("runtime")
+            .state_db_mut();
+        let id = database
+            .create_decision(
+                "conflict",
+                crate::state_db::DecisionScope::Path,
+                Some(Path::new("/r/a.txt")),
+                "Which one stays?",
+                &options,
+                &serde_json::json!({}),
+                now,
+            )
+            .expect("question");
+        let (open, asked) = row(&fixture);
+        assert_eq!(open, 1);
+        assert!(asked > 0, "a question moves the revision");
+
+        fixture
+            .multi
+            .runtime_for("only")
+            .expect("runtime")
+            .state_db_mut()
+            .update_open_decision(id, "Which one?", &options, &serde_json::json!({}), now)
+            .expect("rewrite");
+        let (open, rewritten) = row(&fixture);
+        assert_eq!(open, 1, "the same count");
+        assert_ne!(rewritten, asked, "another revision");
     }
 
     #[test]

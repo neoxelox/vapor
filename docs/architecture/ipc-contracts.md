@@ -160,6 +160,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "throttle": { "state": "light", "reason": "on battery" },
       "reconcile": { "state": "idle", "detail": "" },
       "queued": 0, "failed": 0, "blocked": 1, "decisions": 1,
+      "decisionsRevision": 1795364849500,
       "mirror": { "reverts": 0, "deletes": 0 },
       "suspended": false, "signInRequired": false, "localRootFull": false,
       "ignoredPaths": 214,
@@ -212,6 +213,15 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   folder is back or the profile gets another folder or another mode.
   The shape of an option there, with the `loss` that a surface reads
   before it asks for a confirmation: `data-flow.md` §Decisions.
+- `decisionsRevision` on a profile row is a number that goes up at each
+  change of a question of this profile: one that comes, is answered,
+  opens again, gets other words, or ends. A surface compares it only
+  for equality, and it is 0 before the first question. It covers what
+  the state database holds of the questions: which are open, and their
+  words, options, and evidence. It does not cover what `vapor
+  decisions list` derives at the read, so the `loss` of an option, the
+  `mark`, and a conflict that is settled on disk can change with the
+  same number.
 - `blocked` counts the files that cannot be synced for now: a queued
   item that failed `BLOCKED_AFTER_ATTEMPTS` (5) times in a row, with the
   tries minutes apart (a file that cannot be read, a target that is

@@ -106,6 +106,10 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   /// blocked files can have none here.
   public var firstBlockedFile: BlockedFile?
   public var decisions: UInt64
+  /// Goes up at each change of a question of the profile: one that
+  /// comes, is answered, opens again, gets other words, or ends. Only
+  /// its equality means something.
+  public var decisionsRevision: UInt64
   public var signInRequired: Bool
   /// The throttle state of the profile and its reason. `nil` for a
   /// profile that does not run.
@@ -129,6 +133,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     blocked: UInt64 = 0,
     firstBlockedFile: BlockedFile? = nil,
     decisions: UInt64 = 0,
+    decisionsRevision: UInt64 = 0,
     signInRequired: Bool = false,
     throttle: Throttle? = nil,
     ignoredPaths: UInt64? = nil,
@@ -146,6 +151,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.blocked = blocked
     self.firstBlockedFile = firstBlockedFile
     self.decisions = decisions
+    self.decisionsRevision = decisionsRevision
     self.signInRequired = signInRequired
     self.throttle = throttle
     self.ignoredPaths = ignoredPaths

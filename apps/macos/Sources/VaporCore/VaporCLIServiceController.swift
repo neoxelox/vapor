@@ -761,6 +761,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let failed: UInt64?
       let blocked: UInt64?
       let decisions: UInt64?
+      let decisionsRevision: UInt64?
       let signInRequired: Bool?
       let otherVolumeFolderCount: UInt64?
       let otherVolumeFolders: [String]?
@@ -844,6 +845,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           blocked: profile.blocked ?? 0,
           firstBlockedFile: blocked.map { BlockedFile(path: $0.path, reason: $0.reason ?? "") },
           decisions: profile.decisions ?? 0,
+          decisionsRevision: profile.decisionsRevision ?? 0,
           signInRequired: profile.signInRequired ?? false,
           throttle: profile.throttle.map { Throttle(state: $0.state, reason: $0.reason ?? "") },
           ignoredPaths: profile.ignoredPaths,

@@ -245,6 +245,15 @@ func theQuestionsAreListedOnlyWhenTheStatusOfThemChanges() {
   #expect(reads.readings.last?.questions?.questions == [question], "the last answer stands")
 
   #expect(operations([.sample(id: "home", decisions: 2)]).last == "questions")
+  // One question goes and another comes, or one gets other words: the
+  // number stays, and the revision moves.
+  let rewritten = OpenQuestion(
+    profileId: "home", kind: "conflict", scope: "path", text: "Which one stays now?")
+  reads.controller.questions = [rewritten]
+  let moved = [ProfileStatusSnapshot.sample(id: "home", decisions: 2, decisionsRevision: 9)]
+  #expect(operations(moved).last == "questions")
+  #expect(reads.readings.last?.questions?.questions == [rewritten])
+  #expect(operations(moved) == twoProcesses)
   #expect(
     operations([.sample(id: "home", decisions: 1), .sample(id: "work", decisions: 1)]).last
       == "questions", "the same number, in other profiles")

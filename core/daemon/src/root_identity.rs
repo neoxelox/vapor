@@ -2020,15 +2020,16 @@ pub fn refuse_recreate(
     side: RootSide,
     root: &str,
     sync_mode: vapor_shared::SyncMode,
+    now: SystemTime,
 ) -> Result<String, StateDbError> {
     let question = missing_question(side, root, sync_mode);
     let options = missing_options(side, sync_mode);
     state_db.in_one_write(|state_db| {
-        state_db.reopen_decision(decision.id)?;
+        state_db.reopen_decision(decision.id, now)?;
         // The folder that the refused answer was to make is no
         // folder of the profile.
         forget_local_creation_of(state_db, decision.id)?;
-        state_db.update_open_decision(decision.id, &question, &options, &decision.evidence)?;
+        state_db.update_open_decision(decision.id, &question, &options, &decision.evidence, now)?;
         Ok(())
     })?;
     let reason = format!(
@@ -3627,6 +3628,7 @@ mod tests {
             RootSide::Local,
             &root.display().to_string(),
             SyncMode::PushOnly,
+            at(7),
         )
         .expect("refuse");
         assert!(state_db.state(key).expect("read").is_none());
