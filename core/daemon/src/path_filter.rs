@@ -418,16 +418,20 @@ impl EventPathFilter {
 
     /// Whether a rule or one of Vapor's own names may hide `path` under
     /// another spelling of its names: a glob of an ignore rule matches
-    /// it with a compare that folds case and Unicode forms, or a name of
-    /// it folds to one of Vapor's own. A check in memory, so that only
-    /// such a path costs a look at how the disk spells it. A negation can
-    /// only take a path back, so it is left out: the answer is `true` for
-    /// every path that is hidden under some spelling.
+    /// it with a compare that folds ASCII capitals, or a name of it folds
+    /// to one of Vapor's own. The globs fold no other letter and no
+    /// Unicode form, so a path with a name that is not ASCII may always
+    /// be hidden. A check in memory, so that only such a path costs a
+    /// look at how the disk spells it. A negation can only take a path
+    /// back, so it is left out: the answer is `true` for every path that
+    /// is hidden under some spelling.
     pub fn may_hide_another_spelling_of(&self, path: &Path) -> bool {
-        use unicode_normalization::UnicodeNormalization;
         let Ok(relative_path) = path.strip_prefix(&self.watch_root) else {
             return false;
         };
+        if !relative_path.as_os_str().is_ascii() {
+            return true;
+        }
         if relative_path.components().any(|component| {
             component
                 .as_os_str()
@@ -439,7 +443,7 @@ impl EventPathFilter {
         let Some(folded) = &self.folded else {
             return true;
         };
-        let normalized: String = normalize_relative_path(relative_path).nfc().collect();
+        let normalized = normalize_relative_path(relative_path);
         !normalized.is_empty() && folded.sets.iter().any(|(set, _)| set.is_match(&normalized))
     }
 
@@ -782,17 +786,15 @@ fn parse_rule_line(raw_line: &str) -> Option<(RuleAction, String)> {
 }
 
 /// The globs of the ignore rules in `rules`, built again to compare
-/// with case folded, in the composed Unicode form (NFC) that the path
-/// takes too. The rules in `left_out` apply to no path, so they are left
-/// out here too. `None` when one of the others does not build: then any
-/// path may be hidden under another spelling.
+/// with ASCII capitals folded. The rules in `left_out` apply to no path,
+/// so they are left out here too. `None` when one of the others does
+/// not build: then any path may be hidden under another spelling.
 fn folded_ignore_matcher(
     rules: &[CompiledRule],
     left_out: &[usize],
     globs_per_set: usize,
     build_set: SetBuilder,
 ) -> Option<RuleMatcher> {
-    use unicode_normalization::UnicodeNormalization;
     let mut folded = Vec::new();
     for rule in rules
         .iter()
@@ -802,8 +804,7 @@ fn folded_ignore_matcher(
     {
         let mut globs = Vec::with_capacity(rule.globs.len());
         for rule_glob in &rule.globs {
-            let composed: String = rule_glob.glob.glob().nfc().collect();
-            let glob = GlobBuilder::new(&composed)
+            let glob = GlobBuilder::new(rule_glob.glob.glob())
                 .literal_separator(true)
                 .backslash_escape(true)
                 .case_insensitive(true)

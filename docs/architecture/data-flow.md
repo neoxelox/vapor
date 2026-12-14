@@ -1592,13 +1592,16 @@ its row. In `two-way`, the expansion of a removed folder leaves in the
 cloud each file under it with no row and no record of its upload, or
 with a marked row, and each folder that holds such a file. In
 `push-only`, the folder leaves the cloud whole. The planner first
-matches the globs of the rules in memory, with capitals folded and
-both sides in the composed Unicode form, and checks whether a name
-folds to one of Vapor's own; a rule that is left out as too large to
-match is left out there too. Only a path that this check passes costs
+matches the globs of the rules in memory, with ASCII capitals folded,
+and checks whether a name folds to one of Vapor's own; a rule that is
+left out as too large to match is left out there too. A path with a
+name that is not ASCII always passes this check, because the globs
+fold no other letter and no Unicode form. Only a path that passes costs
 a question to the volume, a read of how the disk spells the deepest
-entry on the way that is here, and one `lstat` for each name down to
-it. In `two-way`, a scan that finds a synced folder under
+entry on the way that is here, a look for a link above it, and one
+`lstat` for each name down to it. An entry behind a link reads as
+spelled as written, so the check then reads the folders above the
+link. In `two-way`, a scan that finds a synced folder under
 capitals that a rule hides queues the removal of the cloud folder,
 except in the merge after an answer about a root. In the one-way
 modes, in that merge, and when no row under the folder is left, the

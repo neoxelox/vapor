@@ -6259,11 +6259,13 @@ fn stored_under_a_hidden_spelling<'s>(
 /// that the disk spells as it is written is for the rules alone.
 ///
 /// The disk is read only when a rule or one of Vapor's own names may
-/// hide the path under another spelling, a check in memory, and only on
-/// a volume that folds names: the spelling of the deepest entry here,
-/// then one `lstat` for each name down to it. `spelling_of_path` gives
-/// how the disk spells `path` itself, so that a caller that read it
-/// already pays no second read.
+/// hide the path under another spelling, a check in memory that passes
+/// each path with a name that is not ASCII, and only on a volume that
+/// folds names: the spelling of the deepest entry here and a look for a
+/// link above it, then one `lstat` for each name down to it. Each read
+/// asks for metadata only: no folder is listed and no file is read.
+/// `spelling_of_path` gives how the disk spells `path` itself, so that a
+/// caller that read it already pays no second read.
 fn hidden_under_the_spelling_of_the_disk<'s>(
     filter: &crate::fs_events::SharedEventPathFilter,
     root: &Path,
@@ -6333,14 +6335,18 @@ fn spelled_as_on_the_disk<'s>(
             LocalSpelling::Other(stored) => {
                 return Some(stored.join(path.strip_prefix(entry).ok()?));
             }
+            // The answer for an entry behind a link is about the place
+            // where the link leads, not about the folders on the way.
             LocalSpelling::Exact
                 if fs::symlink_metadata(entry)
-                    .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file()) =>
+                    .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file())
+                    && matches!(vapor_shared::paths::link_above(root, entry), Ok(None)) =>
             {
                 return None;
             }
-            // Not here, or a link or a special file: such an entry reads
-            // as exact whatever the spelling of the folders above it.
+            // Not here, behind a link, or a link or a special file: such
+            // an entry reads as exact whatever the spelling of the
+            // folders above it.
             LocalSpelling::Exact | LocalSpelling::Absent => {}
         }
         entry = entry.parent()?;
@@ -28865,6 +28871,10 @@ mod tests {
                 "a file of Vapor's own under other capitals"),
             row(&["caf\u{e9}/"], &["caf\u{e9}/"], "cafe\u{301}/b.txt", FILE, true,
                 "the folder on the way in the other Unicode form"),
+            row(&["\u{e9}cole/"], &["\u{e9}cole/"], "\u{c9}cole/b.txt", FILE, true,
+                "a capital that is not ASCII"),
+            row(&["Cafe*/"], &["Cafe\u{301} Photos/"], "Caf\u{e9} Photos/a.txt", FILE, true,
+                "a wildcard that takes the combining mark of the disk"),
         ];
         #[cfg(unix)]
         #[rustfmt::skip]
@@ -28880,6 +28890,9 @@ mod tests {
                 "a link on the way is no folder: the planning meets the link"),
             row(&["link/"], &["docs/", "docs/link -> ../elsewhere"], "Docs/link", FOLDER, false,
                 "a link here is no folder, whatever kind the caller gives"),
+            row(&["archive/"], &["archive/", "elsewhere/", "elsewhere/b.txt", "archive/link -> ../elsewhere"],
+                "Archive/link/b.txt", FILE, true,
+                "a path behind a live link in a hidden folder"),
         ];
         #[cfg(not(unix))]
         let links = Vec::new();
@@ -28892,7 +28905,8 @@ mod tests {
         std::fs::write(probe.path().join("caf\u{e9}"), b"").expect("probe");
         let folds_forms = probe.path().join("cafe\u{301}").exists();
         for row in common.into_iter().chain(links) {
-            let other_form = row.asked.contains('\u{301}');
+            let other_form = row.asked.contains('\u{301}')
+                || row.disk.iter().any(|entry| entry.contains('\u{301}'));
             if other_form && !folds_forms {
                 continue;
             }
