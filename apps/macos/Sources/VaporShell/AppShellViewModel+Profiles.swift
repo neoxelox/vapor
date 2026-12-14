@@ -15,7 +15,8 @@ extension AppShellViewModel {
     let last = profileSelection.lastChosenID
     profileSelection.choose(id)
     if profileSelection.lastChosenID != last {
-      memoryStore.save(AppMemory(selectedProfile: profileSelection.lastChosenID))
+      memory.selectedProfile = profileSelection.lastChosenID
+      saveMemory()
     }
   }
 

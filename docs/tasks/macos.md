@@ -28,7 +28,8 @@ says the worst state, and offers its one action, Pause sync and Resume
 sync, Sync now, and Start Vapor at login. Every action drives the CLI
 and shows its reason when it fails. The menu bar mark has a sign while
 sync is in progress and while sync does not run, and it has a sign and
-the brand colour while something waits for the user.
+the brand colour while something waits for the user. A notification of
+macOS tells the user, with a click that opens the window at that thing.
 
 - [ ] M3-3 Implement diagnostics panel (throttle reason, queue depth,
       conflicts, failures, effective ceilings, utilization, the
@@ -42,25 +43,9 @@ the brand colour while something waits for the user.
       has `blocked` and `blockedFiles` (path, reason, next try). The
       state of a profile gives their count and the first one with its
       reason; the diagnostics panel has to name each of them.
-- [ ] M3-8 Conflict notification: native user notification on
-      `conflict` timeline events, opening the Decisions pane. Timeline events
-      are the trigger, never the ledger: the pane always lists from
-      `vapor decisions list`, so the timeline's cap can never hide a
-      conflict. The event's message names the file, and says how many
-      more when one tick made several.
-- [ ] M3-9 Decision notification: a native user notification on
-      `decision` timeline events, opening the Decisions pane on the
-      profile of the question. The pane itself is built.
 - [ ] M3-10 The `trash` settings in Settings: `enabled`,
       `retentionDays`, `useSystem`. The Trash pane itself is built: it
       lists, restores, and empties.
-- [ ] M3-13 Sign-in notification: a native user notification when a
-      profile starts needing a sign-in (the `sign-in` timeline event),
-      opening the app at the sign-in notice. Shares the notification
-      plumbing with M3-8 and M3-9. A prerelease build asks for a
-      sign-in again after each update, because the keychain item names
-      the binaries that may read it
-      (`docs/operations/provider-auth-operations.md`).
 - [ ] M3-14 Ignored paths: show the count that `vapor status --json`
       gives for each profile (`ignoredPaths`) and the list from `vapor
       ignored --json`, with the rule that hides each path.

@@ -127,11 +127,61 @@ on its profile, also when another one starts to need the user. The
 switcher marks that one with its state.
 
 The app keeps the last selection of the user between two starts in
-`<vapor_dir>/state/app.json`, which no other part of Vapor reads. It
-writes the file when the selection changes, through a temporary file
-with the mode `0600` and a rename, and it makes no directory for it. A
-file that is missing, damaged, or about a profile that is gone means
-that there is no last selection.
+`<vapor_dir>/state/app.json`, which no other part of Vapor reads, with
+what its notifications told (below). It writes the file when one of
+them changes, through a temporary file with the mode `0600` and a
+rename, and it makes no directory for it. A file that is missing,
+damaged, or about a profile that is gone means that there is no last
+selection and nothing told.
+
+## The notifications
+
+The app tells the user through a notification of macOS what waits for
+them: a question, a sign-in, files that cannot sync, or the pause after
+repeated crashes. The trigger is each read of the daemon below, the
+status and the list of questions: no read of its own, and never the
+timeline, which the daemon keeps in memory only. `NotificationPlanner`
+turns a read into posts and removals, and `MacUserNotifier` gives them
+to Notification Center.
+
+- macOS asks the user one time. The app asks at the first read that
+  finds a profile, and posts nothing until the user answers. A post at
+  the moment of Allow shows no banner, so the app waits 3 seconds
+  (`VaporConstants.Notification.firstPostDelaySeconds`) and reads again.
+- Each profile and kind has one entry in Notification Center, which a
+  new post replaces. A read that finds new things of several profiles or
+  kinds gives one notification, "Vapor needs you", with a count of each.
+  A group that it names loses its own entry. That entry changes with
+  what it names: when one of those things ends
+  or its count changes, it shows the new counts, and with one thing left
+  that thing gets its own entry. A click on it opens the profile of all
+  those things, if they have one.
+- One entry gets at most one banner in 10 minutes
+  (`bannerIntervalSeconds`). A new thing inside that time changes the
+  entry with no banner (a passive notification). Files that cannot sync
+  get a banner when a profile goes from none to some. A count that
+  changes later, up or down, only changes the entry.
+- `app.json` holds what was told: the questions by profile, the
+  sign-ins, the count of files that cannot sync, the pause, and the time
+  of each banner. A new start tells what came while the app did not
+  run, and nothing that it told before. A read with no status, as while
+  the daemon is stopped, changes none of it. Nor does a profile that
+  starts, or that starts again with new settings: until its first check
+  of the cloud folder it does not know whether a sign-in waits.
+- When a thing ends, its entry leaves Notification Center.
+- While the main window is open and in front, a notification goes to
+  Notification Center with no banner.
+- A click opens the window through `openMainWindow` on the profile of
+  the notification: at Decisions for a question, at the Overview for
+  the rest.
+- A notification names at most a file, by its name, and a count. A log
+  line names the kind and the profile, never a file.
+- With notifications refused, the app posts nothing and remembers
+  nothing new, so a later Allow in System Settings tells what waits.
+  The window and the menu say the same things in every case.
+- While "Uninstall Vapor…" removes Vapor, the app asks nothing, posts
+  nothing, and writes no `app.json`, also for a read that came before
+  the removal. A click on a notification opens nothing then.
 
 ## When the app reads the daemon
 

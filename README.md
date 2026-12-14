@@ -65,12 +65,12 @@ Available now:
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings, from a proxy script (PAC) on macOS, also one the network announces, or from the environment, and trusts the certificates your device trusts, also one added while it runs, so an office network that inspects traffic can carry sync. A SOCKS proxy and a proxy sign-in other than a user and a password are not followed yet.
 - 🔑 **Sign-in hold.** An expired cloud sign-in puts sync on hold, and signing in again resumes it where it stopped.
 - 🔕 **Menu bar app.** No window unless you ask. The mark shows a sign while sync is in progress or does not run, and turns orange only when Vapor needs you.
+- 🔔 **Notifications.** A notification when Vapor needs you, for a question, a sign-in, or files that cannot sync, and a click opens the app right there. A burst stays one notification, never a stream of banners.
 
 In flight and coming next:
 
 - 🪟 **Diagnostics window.** Throttle reason and queue in the Mac app.
 - 🚪 **First-run setup.** The Mac app asks for the cloud and the two folders, in place of the terminal command.
-- 🔔 **Notifications.** A system notification when Vapor has a question for you.
 - 🖥️ **Windows and Linux apps.** The same runtime as the Mac app.
 - 🐧 **Linux packages for servers.** A `.deb` and an `.rpm` that install on a server with no desktop, with Docker and systemd recipes.
 - 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.

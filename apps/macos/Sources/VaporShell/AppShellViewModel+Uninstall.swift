@@ -15,6 +15,16 @@ extension AppShellViewModel {
     uninstallFlow != .removing
   }
 
+  /// Writes what the app remembers. Every write of `app.json` goes
+  /// through here, so none makes the runtime directory again while the
+  /// command removes it.
+  func saveMemory() {
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
+    memoryStore.save(memory)
+  }
+
   /// Reads what a removal takes and keeps, for the question.
   public func prepareUninstall() {
     switch uninstallFlow {

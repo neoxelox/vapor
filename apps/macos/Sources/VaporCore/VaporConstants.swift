@@ -451,4 +451,16 @@ public enum VaporConstants {
     public static let never = "never"
     public static let all = [auto, always, never]
   }
+
+  /// The notifications that the app gives through macOS. The app alone
+  /// gives them, so nothing in the Rust core mirrors these.
+  public enum Notification {
+    /// One profile and one kind get at most one banner in this time. A
+    /// new thing inside it changes the entry in Notification Center
+    /// with no banner.
+    public static let bannerIntervalSeconds: TimeInterval = 10 * 60
+    /// macOS shows no banner for a post at the moment that the user
+    /// allows notifications, and one some seconds later.
+    public static let firstPostDelaySeconds: TimeInterval = 3
+  }
 }

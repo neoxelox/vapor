@@ -9,9 +9,6 @@
 
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
-use vapor_shared::constants::runtime::{
-    APP_LOG_FILE_NAME, LOGS_DIRECTORY_NAME, VAPOR_DIRECTORY_NAME,
-};
 
 use super::states::{STEADY_FILE_MEGABYTES, make_work, wait_converged, wait_run_state, with_pace};
 use crate::scenario::{
@@ -87,9 +84,7 @@ fn faults(log: &str) -> Vec<&str> {
 /// The log of the app holds its start, and no line at the WARNING or the
 /// ERROR level.
 fn expect_no_fault_in_app_log(ctx: &mut Ctx) -> Result<(), Failure> {
-    let log = ctx.guest.sh_ok(&format!(
-        "cat ~/{VAPOR_DIRECTORY_NAME}/{LOGS_DIRECTORY_NAME}/{APP_LOG_FILE_NAME}"
-    ))?;
+    let log = ctx.app_log()?;
     ensure!(
         !log.trim().is_empty(),
         "the log of the app is empty, so it does not say how the app started"

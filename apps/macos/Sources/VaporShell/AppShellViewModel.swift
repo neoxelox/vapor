@@ -21,6 +21,24 @@ public final class AppShellViewModel: ObservableObject {
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore
   let memoryStore: AppMemoryStore
+  /// What the app remembers between two starts. It is saved whole.
+  var memory: AppMemory
+  /// The notifications of macOS. The app sets it; with none, the app
+  /// notifies nothing.
+  public var notifier: (any UserNotifying)?
+  var hasAskedToNotify = false
+  /// The user allowed notifications a moment ago, and macOS shows no
+  /// banner yet.
+  var waitsAfterTheGrant = false
+  /// The time of the notifications, and how one waits. Tests set both.
+  var notificationClock: () -> Date = Date.init
+  var notificationDelay: (TimeInterval, @escaping @MainActor () -> Void) -> Void = {
+    seconds, action in
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(seconds))
+      action()
+    }
+  }
   var configuration: VaporConfiguration
   var localization: VaporLocalizedCatalog
   let logger = StructuredLogger(component: "app-shell")
@@ -44,7 +62,7 @@ public final class AppShellViewModel: ObservableObject {
   /// The sidebar item that the main window shows, the first one when
   /// `nil`.
   @Published public var selectedPane: String?
-  var isMainWindowOpen = false
+  public internal(set) var isMainWindowOpen = false
   /// The user opened the main window in Vapor, and it does not show yet.
   var userOpensMainWindow = false
   var hasScheduledBootstrap = false
@@ -94,7 +112,8 @@ public final class AppShellViewModel: ObservableObject {
     self.localizationStore = localizationStore
     self.memoryStore = AppMemoryStore(
       vaporDirectoryURL: configurationStore.resolveVaporDirectoryURL())
-    self.profileSelection = ProfileSelection(lastChosenID: memoryStore.load().selectedProfile)
+    self.memory = memoryStore.load()
+    self.profileSelection = ProfileSelection(lastChosenID: memory.selectedProfile)
     self.configuration = resolvedConfiguration
     self.localization = localizationStore.resolve(languageCode: resolvedConfiguration.language)
 

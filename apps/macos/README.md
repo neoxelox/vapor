@@ -225,6 +225,24 @@ The menu bar page has no rule for a state sign on a menu bar item. SF
 Symbols set a badge into a symbol the same way, at a corner with a clear
 band around it.
 
+## The notifications
+
+The app gives a notification of macOS when Vapor needs the user: a
+question, a sign-in, files that cannot sync, or the pause after
+repeated crashes. A click opens the window at that thing. The menu and
+the window say the same, so a user who refused notifications misses
+nothing. How the app decides what to post:
+`docs/architecture/macos/app-lifecycle.md` (The notifications).
+
+The notifications follow the Human Interface Guidelines for
+[notifications](https://developer.apple.com/design/human-interface-guidelines/notifications):
+the app asks when it has something to sync, and not at a start with no
+profile; a notification is about something that the user can act on;
+a burst is one notification, and a new thing inside ten minutes
+changes the entry with no second banner; no banner covers the window
+that already shows the thing; a notification names at most a file and
+a count, never a path or an account; and it plays no sound.
+
 ## Source layout
 
 One file for each feature, so that two changes to two features do not
