@@ -65,8 +65,6 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.vapor_ok(&format!("config set cloudRoot \"$HOME/{CLOUD_ROOT}\""))?;
     ctx.launch_app()?;
     ctx.wait_service_running()?;
-    let mut files = Vec::new();
-    sync_new_file(ctx, "first", &mut files)?;
     wait_daemon_build(ctx, &older)?;
     wait_until(
         PROCESS_TIMEOUT,
@@ -74,6 +72,10 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
         || ctx.login_item_saved(),
     )?;
     installed_as(ctx, "older", &older)?;
+    let mut files = Vec::new();
+    keeps_syncing(ctx, "older", &mut files)?;
+    // What the user had. Every later install and start keeps it.
+    let configuration = configuration(ctx)?;
     let mut schema = schema_version(ctx)?;
     ctx.note(format!(
         "the state database of {older} has schema version {schema}"
@@ -87,7 +89,6 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
             (&older, &newer)
         };
         let apps = app_processes(ctx)?;
-        let configuration = configuration(ctx)?;
         let set_aside_before = set_aside(ctx, None)?;
         let set_aside_of_schema = set_aside(ctx, Some(schema))?;
         let set_aside_lines_before = set_aside_lines(ctx)?;
@@ -119,21 +120,25 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
             )),
         }
         configuration_kept(ctx, step, &configuration)?;
-        files_kept(ctx, step, &files)?;
-        sync_new_file(ctx, step, &mut files)?;
+        keeps_syncing(ctx, step, &mut files)?;
 
         // The file synced, so the daemon of the installed build has
         // opened the database.
         let after = schema_version(ctx)?;
+        let set_aside_after = set_aside(ctx, None)?;
         if after == schema {
             ensure!(
-                set_aside(ctx, None)? == set_aside_before,
+                set_aside_after == set_aside_before,
                 "the {step} set a state database aside, and its schema version stayed {schema}"
             );
         } else {
             ensure!(
+                set_aside_after == set_aside_before + 1,
+                "the {step} changed the schema version from {schema} to {after}, and the databases set aside went from {set_aside_before} to {set_aside_after}, expected one more"
+            );
+            ensure!(
                 set_aside(ctx, Some(schema))? == set_aside_of_schema + 1,
-                "the {step} changed the schema version from {schema} to {after}, and the database of version {schema} was not set aside one time"
+                "the {step} changed the schema version from {schema} to {after}, and the database set aside is not the one of version {schema}"
             );
             ensure!(
                 set_aside_lines(ctx)? > set_aside_lines_before,
@@ -172,8 +177,15 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
             "after the {step} and an open, Diagnostics shows `{shown}`; the installed build is {to}"
         );
         wait_daemon_build(ctx, to)?;
-        installed_as(ctx, &format!("{step}-open-again"), to)?;
-        ctx.shot(&format!("{step}-open-again"))?;
+        let again = format!("{step}-open-again");
+        installed_as(ctx, &again, to)?;
+        configuration_kept(ctx, &again, &configuration)?;
+        keeps_syncing(ctx, &again, &mut files)?;
+        ensure!(
+            set_aside(ctx, None)? == set_aside_after,
+            "after the {again}, the daemon set a state database aside"
+        );
+        ctx.shot(&again)?;
     }
     Ok(())
 }
@@ -257,70 +269,108 @@ fn one_set_of_jobs(ctx: &Ctx, step: &str, version: &str) -> Result<(), Failure> 
 }
 
 /// The records of the background task manager of macOS: exactly one of
-/// the app and one of each job. macOS records a job some seconds after
-/// launchd has it, so the check waits until each has a record. The last
-/// dump goes with the evidence.
+/// the app and one of each job, each switched on. macOS records a job
+/// some seconds after launchd has it, so the check waits until each has
+/// a record. The last dump goes with the evidence.
 fn one_login_item(ctx: &Ctx, step: &str) -> Result<(), Failure> {
-    let app_line = format!("Bundle Identifier: {}", names::MACOS_BUNDLE_ID);
-    // The identifier of a job record is its type, a dot, and its label.
-    let counts = |dump: &str| {
-        let job = |label: &str| {
-            let end = format!(".{label}");
-            records(dump, |line| {
-                line.strip_prefix("Identifier: ")
-                    .is_some_and(|identifier| identifier.ends_with(&end))
-            })
-        };
-        [
-            (
-                "login items of the app",
-                records(dump, |line| line == app_line),
-            ),
-            ("records of the daemon job", job(DAEMON_LABEL)),
-            ("records of the supervisor job", job(SUPERVISOR_LABEL)),
-        ]
-    };
     let mut dump = String::new();
     let recorded = wait_until(
         PROCESS_TIMEOUT,
-        "macOS to record the app and both jobs",
+        "macOS to record the app and both jobs, each switched on and allowed",
         || {
             dump = ctx
                 .guest
                 .sh_ok("sudo sfltool dumpbtm 2>/dev/null")
                 .unwrap_or_default();
-            counts(&dump).iter().all(|(_, count)| *count >= 1)
+            items_of(&dump).iter().all(|(_, found)| {
+                !found.is_empty() && found.iter().all(|record| missing_flag(record).is_none())
+            })
         },
     );
     fs::write(ctx.dir().join(format!("btm-{step}.txt")), &dump)?;
-    recorded?;
-    for (what, count) in counts(&dump) {
+    for (what, found) in items_of(&dump) {
         ensure!(
-            count == 1,
-            "after the {step}, macOS has {count} {what}, expected one (btm-{step}.txt)"
+            found.len() == 1,
+            "after the {step}, macOS has {} records of {what}, expected one (btm-{step}.txt)",
+            found.len()
         );
+        if let Some(flag) = missing_flag(&found[0]) {
+            return Err(Failure::new(format!(
+                "after the {step}, the disposition of the record of {what} does not have `{flag}`:\n{}",
+                found[0].join("\n")
+            )));
+        }
     }
-    Ok(())
+    recorded
 }
 
-/// How many records of `sfltool dumpbtm` have a line that `matches`. A
-/// record starts with a line such as `#3:`.
-fn records(dump: &str, matches: impl Fn(&str) -> bool) -> usize {
-    let mut count = 0;
-    let mut matched = false;
+/// The records of the app and of each job of Vapor in a dump of
+/// `sfltool dumpbtm`. The app is found by its bundle identifier, and a
+/// job by its identifier, which is its type, a dot, and its label.
+fn items_of(dump: &str) -> [(&'static str, Vec<Vec<&str>>); 3] {
+    let records = records(dump);
+    let with = |matches: &dyn Fn(&str) -> bool| -> Vec<Vec<&str>> {
+        records
+            .iter()
+            .filter(|record| record.iter().any(|line| matches(line)))
+            .cloned()
+            .collect()
+    };
+    let app_line = format!("Bundle Identifier: {}", names::MACOS_BUNDLE_ID);
+    let job = |label: &str| {
+        let end = format!(".{label}");
+        with(&|line: &str| {
+            line.strip_prefix("Identifier: ")
+                .is_some_and(|identifier| identifier.ends_with(&end))
+        })
+    };
+    [
+        ("the app", with(&|line: &str| line == app_line)),
+        ("the daemon job", job(DAEMON_LABEL)),
+        ("the supervisor job", job(SUPERVISOR_LABEL)),
+    ]
+}
+
+/// The records of `sfltool dumpbtm`, each as its lines. A record starts
+/// with a line such as `#3:` and ends at an empty line.
+fn records(dump: &str) -> Vec<Vec<&str>> {
+    let mut records: Vec<Vec<&str>> = Vec::new();
+    let mut open = false;
     for line in dump.lines().map(str::trim) {
         let starts_record = line
             .strip_prefix('#')
             .and_then(|rest| rest.strip_suffix(':'))
             .is_some_and(|number| number.parse::<u32>().is_ok());
         if starts_record {
-            matched = false;
-        } else if !matched && matches(line) {
-            matched = true;
-            count += 1;
+            records.push(Vec::new());
+            open = true;
+        } else if line.is_empty() {
+            open = false;
+        } else if open && let Some(record) = records.last_mut() {
+            record.push(line);
         }
     }
-    count
+    records
+}
+
+/// The flag that a record lacks for its item to run, if any. Apple does
+/// not document `sfltool`; its dump gives the state of an item as a list
+/// of flags, such as `Disposition: [enabled, allowed, notified] (0xb)`.
+/// `enabled` or `disabled` says whether the item is switched on, and
+/// `allowed` or `disallowed` is the switch of the user in Login Items of
+/// System Settings. A failure prints the record, so a change of that
+/// format reads as one.
+fn missing_flag(record: &[&str]) -> Option<&'static str> {
+    let flags: Vec<&str> = record
+        .iter()
+        .find_map(|line| line.strip_prefix("Disposition: ["))
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(list, _)| list.split(',').map(str::trim).collect())
+        .unwrap_or_default();
+    [("enabled", "disabled"), ("allowed", "disallowed")]
+        .into_iter()
+        .find(|(on, off)| !flags.contains(on) || flags.contains(off))
+        .map(|(on, _)| on)
 }
 
 // -- Builds -------------------------------------------------------------
@@ -390,8 +440,8 @@ fn configuration(ctx: &Ctx) -> Result<Value, Failure> {
     ))?)?)
 }
 
-/// Every key of the settings from before the install has its value. A
-/// build may add a key; that is a note.
+/// Every key of the settings that the user had keeps its value. A build
+/// may add a key; that is a note of the run.
 fn configuration_kept(ctx: &mut Ctx, step: &str, before: &Value) -> Result<(), Failure> {
     let after = configuration(ctx)?;
     let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
@@ -418,6 +468,24 @@ fn configuration_kept(ctx: &mut Ctx, step: &str, before: &Value) -> Result<(), F
     Ok(())
 }
 
+/// A new file syncs; then, when the daemon has no scan and nothing in
+/// its queue, both folders hold every file that synced. The daemon
+/// queues its scan at start, before other work, so a scan that removed
+/// a file shows here.
+fn keeps_syncing(ctx: &Ctx, step: &str, files: &mut Vec<String>) -> Result<(), Failure> {
+    sync_new_file(ctx, step, files)?;
+    wait_until(
+        SYNC_TIMEOUT,
+        &format!("the daemon to finish its scans and its queue after the {step}"),
+        || {
+            ctx.status().is_some_and(|status| {
+                status["reconcile"]["state"] == "idle" && status["queued"] == 0
+            })
+        },
+    )?;
+    files_kept(ctx, step, files)
+}
+
 /// Writes a new file into the local folder and waits until the cloud
 /// folder has it.
 fn sync_new_file(ctx: &Ctx, name: &str, files: &mut Vec<String>) -> Result<(), Failure> {
@@ -436,8 +504,8 @@ fn sync_new_file(ctx: &Ctx, name: &str, files: &mut Vec<String>) -> Result<(), F
     Ok(())
 }
 
-/// Both folders hold exactly the files that synced before the install,
-/// each with its content.
+/// Both folders hold exactly the files that synced, each with its
+/// content.
 fn files_kept(ctx: &Ctx, step: &str, files: &[String]) -> Result<(), Failure> {
     let mut expected: Vec<String> = files.iter().map(|name| format!("{name}.txt")).collect();
     expected.sort();
@@ -503,15 +571,66 @@ fn set_aside_lines(ctx: &Ctx) -> Result<usize, Failure> {
 }
 
 /// How many databases were set aside next to the state database: of
-/// the schema version `schema`, or of any.
+/// the schema version `schema`, or, with `None`, for either reason, a
+/// schema version or damage.
 fn set_aside(ctx: &Ctx, schema: Option<u32>) -> Result<usize, Failure> {
     let dir = state_dir(ctx)?;
-    let version = schema.map_or("*".to_string(), |schema| format!("{schema}-*"));
-    let count = ctx.guest.sh_ok(&format!(
-        "find '{dir}' -maxdepth 1 -name '{SQLITE_DATABASE_FILE_NAME}.schema-v{version}' | wc -l"
-    ))?;
+    let db = SQLITE_DATABASE_FILE_NAME;
+    let names = match schema {
+        Some(schema) => format!("-name '{db}.schema-v{schema}-*'"),
+        None => format!("\\( -name '{db}.schema-v*' -o -name '{db}.corrupt-*' \\)"),
+    };
+    let count = ctx
+        .guest
+        .sh_ok(&format!("find '{dir}' -maxdepth 1 {names} | wc -l"))?;
     count
         .trim()
         .parse()
         .map_err(|_| Failure::new(format!("cannot count the databases set aside: `{count}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dump_gives_each_item_of_vapor_its_whole_records() {
+        let bundle = names::MACOS_BUNDLE_ID;
+        let dump = format!(
+            "\
+ Items:
+
+ #1:
+                 Type: legacy agent (0x10008)
+          Disposition: [disabled, allowed, notified] (0xa)
+           Identifier: 8.{DAEMON_LABEL}
+ Embedded Item Identifiers:
+    #1: 16.{SUPERVISOR_LABEL}
+
+ #2:
+                 Type: legacy agent (0x10008)
+          Disposition: [enabled, disallowed, notified] (0x9)
+           Identifier: 8.{SUPERVISOR_LABEL}
+
+ #3:
+                 Type: app (0x2)
+          Disposition: [enabled, allowed, notified] (0xb)
+           Identifier: 2.{bundle}
+    Bundle Identifier: {bundle}
+
+ Items:
+           Identifier: 8.{DAEMON_LABEL}
+"
+        );
+        let found: Vec<(usize, Option<&str>)> = items_of(&dump)
+            .iter()
+            .map(|(_, records)| (records.len(), missing_flag(&records[0])))
+            .collect();
+        // The app; the daemon job, switched off; the supervisor job, which
+        // the user does not allow.
+        assert_eq!(
+            found,
+            [(1, None), (1, Some("enabled")), (1, Some("allowed"))]
+        );
+    }
 }

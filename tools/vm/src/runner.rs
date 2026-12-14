@@ -271,17 +271,13 @@ pub fn stage(paths: &Paths, previous: Option<&Path>) -> Result<(), Failure> {
         installer.display()
     );
     fs::copy(&installer, paths.stage.join(INSTALLER))?;
-    // The older installer of an earlier run must not stand in for one
-    // that this run did not get.
-    let staged = paths.stage.join(PREVIOUS_INSTALLER);
-    match previous {
-        Some(previous) => {
-            fs::copy(previous, &staged).map_err(|error| {
-                Failure::new(format!("cannot copy {}: {error}", previous.display()))
-            })?;
-        }
-        None if staged.exists() => fs::remove_file(&staged)?,
-        None => {}
+    // Only a run with `--previous` runs the scenario that reads this
+    // file, and it copies its own first. A copy of an earlier run stays,
+    // so a run that stages next to a running one takes nothing from it.
+    if let Some(previous) = previous {
+        fs::copy(previous, paths.stage.join(PREVIOUS_INSTALLER)).map_err(|error| {
+            Failure::new(format!("cannot copy {}: {error}", previous.display()))
+        })?;
     }
     stage_driver(paths)?;
 

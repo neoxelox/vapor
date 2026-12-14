@@ -30,7 +30,12 @@ previous=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --previous)
-      [[ $# -ge 2 ]] || { echo "[release] --previous needs the path of an installer"; exit 2; }
+      # Checked here and not at the Tier VM leg, which runs last: a
+      # value such as --help would end that leg with its usage text.
+      if [[ $# -lt 2 || ! -f "$2" || "$2" != *.pkg ]]; then
+        echo "[release] --previous needs an installer: a file whose name ends with .pkg"
+        exit 2
+      fi
       previous=(--previous "$2")
       shift 2
       ;;

@@ -718,21 +718,33 @@ then asserts:
   folder of launchd holds another one. Each file runs a program inside
   the app, and launchd has the two jobs, which run;
 - `sudo sfltool dumpbtm` has one record of the app and one of each
-  job. macOS records a job some seconds after launchd has it, so the
-  check waits for the three records. macOS keys the record of the app
-  by its bundle identifier, not by its signature, so two builds with
-  other ad hoc signatures give one record. Each dump goes with the
-  evidence as `btm-<step>.txt`;
+  job, and each record is switched on and allowed: its `Disposition`
+  has `enabled` and `allowed`, the switch of the user in Login Items,
+  and neither `disabled` nor `disallowed`. Apple does not document this
+  dump, so a record that does not match is printed in the failure. macOS records a job some
+  seconds after launchd has it, so the check waits for the three
+  records. macOS keys the record of the app by its bundle identifier,
+  not by its signature, so two builds with other ad hoc signatures
+  give one record. Each dump goes with the evidence as
+  `btm-<step>.txt`;
 - `/usr/local/bin/vapor` links to the CLI of the app;
-- every key of `vapor.json` keeps its value, and a key that a build adds
-  is a note;
-- both folders hold the files that synced before, and a new file
-  syncs.
+- every key of `vapor.json` from after the first install keeps its
+  value, and a key that a build adds is a note in `report.json`;
+- a new file syncs. Then the scenario waits until `vapor status` has
+  no scan (`reconcile.state` is `idle`) and an empty queue, and both
+  folders hold every file that synced. The daemon queues its scan at
+  start before other work, so a file that the scan removed shows
+  here.
+
+After Quit and an open, the settings, a new file, and the folders get
+the same checks.
 
 The scenario reads the schema version of the state database before and
-after each install. When the version changed, the database of the old
-version must be set aside one time, with its line in the log of the
-daemon. When it did not change, nothing is set aside.
+after each install, and counts the databases set aside, for another
+schema version or for damage. When the version changed, exactly one
+more is set aside, the one of the old version, with its line in the
+log of the daemon. When it did not change, and after each open of the
+app, nothing more is set aside.
 
 An install does not end the app that runs. The daemon and the CLI are
 the installed build within about a minute, but the open app keeps the
