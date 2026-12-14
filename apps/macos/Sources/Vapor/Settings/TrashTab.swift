@@ -17,7 +17,7 @@ struct TrashTab: View {
           unit: viewModel.localized("trash_settings_days"),
           // The value of the file as it is: the field steps from 1, and
           // a 0 that the app finds shows as 0.
-          value: trash.retentionDays, range: 1...Int(UInt32.max),
+          value: trash.retentionDays, range: VaporConstants.TrashSettings.retentionDaysRange,
           identifier: AccessibilityID.Settings.retentionDays,
           stepperIdentifier: AccessibilityID.Settings.retentionDaysStepper
         ) { viewModel.setRetentionDays($0) }

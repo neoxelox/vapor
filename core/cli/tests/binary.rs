@@ -918,6 +918,30 @@ fn init_exits_one_when_nobody_can_sign_in_here() {
     );
 }
 
+/// Where no secret store opens, a sign-out cannot know whether there was
+/// a sign-in, so it refuses with the code that a sign-in gets. The
+/// keychain of macOS always opens, so the test runs elsewhere.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_sign_out_where_no_store_opens_is_refused() {
+    let home = TempDir::new().expect("home");
+    let refused = command(home.path(), &["auth", "logout", "--json"])
+        .env_remove(vapor_shared::constants::env::VAPOR_SECRETS_COMMAND)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .expect("vapor binary runs");
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+    assert_eq!(stderr(&refused), "");
+    let refusal = json(&refused);
+    assert_eq!(refusal["code"], "store-unavailable", "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("keeps no sign-in")),
+        "{refusal}"
+    );
+}
+
 /// `VAPOR_SECRETS_COMMAND` names the program that keeps the sign-ins,
 /// on macOS as on Linux.
 ///

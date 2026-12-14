@@ -41,24 +41,12 @@ private struct SignInRow: View {
           .font(.caption)
           .foregroundStyle(Color.vaporPrimary)
           .accessibilityIdentifier(AccessibilityID.Notice.signIn)
-        if progress == .waitsForBrowser {
-          Text(viewModel.localized("sign_in_waiting_for_browser"))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier(AccessibilityID.Notice.signInProgress)
-        }
-        Button(
-          viewModel.localized(
-            progress == .waitsForBrowser ? "sign_in_again_button" : "sign_in_button")
-        ) {
-          viewModel.signIn(profile: request.profileId)
-        }
+        SignInControls(
+          viewModel: viewModel, profile: request.profileId,
+          buttonIdentifier: AccessibilityID.Notice.signInButton,
+          progressIdentifier: AccessibilityID.Notice.signInProgress
+        )
         .controlSize(.small)
-        .help(viewModel.localized("sign_in_hint"))
-        .accessibilityIdentifier(AccessibilityID.Notice.signInButton)
-        if case .failed(let failure) = progress {
-          ActionFailureText(viewModel: viewModel, failure: failure)
-        }
       }
     }
     .accessibilityElement(children: .contain)
@@ -74,5 +62,37 @@ private struct SignInRow: View {
       return viewModel.localized("sign_in_required_profile_format", providerName, profileName)
     }
     return viewModel.localized("sign_in_required_format", providerName)
+  }
+}
+
+/// The sign-in button of a profile and what its sign-in says while it
+/// runs: one view, so the notice of the main window and Settings never
+/// differ. The button stays on while the browser waits: the user may
+/// have closed the page, and a press starts the sign-in again.
+struct SignInControls: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let profile: String
+  let buttonIdentifier: String
+  let progressIdentifier: String
+
+  var body: some View {
+    let progress = viewModel.state.signIns[profile]
+    if progress == .waitsForBrowser {
+      Text(viewModel.localized("sign_in_waiting_for_browser"))
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier(progressIdentifier)
+    }
+    Button(
+      viewModel.localized(progress == .waitsForBrowser ? "sign_in_again_button" : "sign_in_button")
+    ) {
+      viewModel.signIn(profile: profile)
+    }
+    .help(viewModel.localized("sign_in_hint"))
+    .accessibilityIdentifier(buttonIdentifier)
+    if case .failed(let failure) = progress {
+      ActionFailureText(viewModel: viewModel, failure: failure)
+    }
   }
 }

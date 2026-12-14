@@ -10,12 +10,14 @@ extension AppShellViewModel {
   /// none), hands its result to `completion`, and reads the daemon.
   /// `profile` is the one that the action is for, `nil` for all of them.
   /// `isSettled` says when the daemon shows the effect of an action that
-  /// worked; the reads until then are bounded.
+  /// worked; the reads until then are bounded. `settledAfter` says it
+  /// from what the action answered, in place of `isSettled`.
   func perform<Value: Sendable>(
     _ action: ShellAction,
     profile: String? = nil,
     on queue: DispatchQueue? = nil,
     until isSettled: @escaping DaemonHealthMonitor.Settled = { reading, _ in reading.isSettled },
+    settledAfter: (@MainActor (Value) -> DaemonHealthMonitor.Settled)? = nil,
     _ operation: @escaping @Sendable (DaemonLifecycleManager) throws -> Value,
     completion: @escaping @MainActor (Result<Value, any Error>) -> Void = { _ in }
   ) {
@@ -31,10 +33,10 @@ extension AppShellViewModel {
           return
         }
         switch result {
-        case .success:
+        case .success(let value):
           self.clearFailure(of: action)
           completion(result)
-          self.healthMonitor.readNow(until: isSettled)
+          self.healthMonitor.readNow(until: settledAfter?(value) ?? isSettled)
         case .failure(let error):
           self.report(error, of: action, profile: profile)
           completion(result)

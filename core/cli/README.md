@@ -49,17 +49,19 @@ long it waits on stderr, also with `--json`. `auth status --json` has
 the sign-ins of the profiles in `profiles` (`profileId`, `provider`,
 `state`) and the ones that wait for their profile in `pending`
 (`profileId`, `provider`). The sign-in of a profile whose removal is
-not over is in neither: the removal deletes it. `auth logout --json`
-gives `profileId` and `removed`, which is false when there was no
-sign-in to remove. On a host with no secret store it has the
-reason in `problem`, and no sign-in can be made. A refusal of the two
-is `{"code", "message"}` with `--json`:
+not over is in neither: the removal deletes it. On a host with no
+secret store, `auth status --json` has the reason in `problem`, and no
+sign-in can be made. `auth logout --json` gives `profileId` and
+`removed`, which is false when there was no sign-in to remove. On a
+host with no secret store, `auth logout` is refused with
+`store-unavailable`. A refusal of `auth login` or `auth logout` is
+`{"code", "message"}` with `--json`:
 
 | `code` | Meaning |
 |---|---|
 | `invalid-request` | The provider, the profile, or the token does not fit: an unknown name, a provider other than the one of the profile, a provider with no account, or a token given as an argument. |
 | `provider-unavailable` | This build cannot sign in to the provider; `providers` gives the same reason. |
-| `store-unavailable` | The secret store cannot be used now: there is none on this host, or it is locked. Nobody was asked to sign in. |
+| `store-unavailable` | The secret store cannot be used now: there is none on this host, or it is locked. Nobody was asked to sign in, and no sign-in was removed. |
 | `store-failed` | The secret store refused the read or the write. |
 | `sign-in-denied` | The user said no in the browser. |
 | `sign-in-timed-out` | No answer came from the browser in 30 minutes. |

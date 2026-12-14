@@ -75,8 +75,10 @@ extension AppShellViewModel {
   }
 
   /// A value under 1 is never written: the control steps from 1.
+  /// The value goes into the range that the core takes.
   public func setRetentionDays(_ days: Int) {
-    let days = max(1, days)
+    let range = VaporConstants.TrashSettings.retentionDaysRange
+    let days = min(max(days, range.lowerBound), range.upperBound)
     guard trashSettings.retentionDays != days else {
       return
     }
@@ -133,8 +135,12 @@ extension AppShellViewModel {
   }
 
   /// The trash and the limits as `vapor.json` holds them now: the
-  /// window shows what a command changed while the app ran.
+  /// window shows what a command changed while the app ran. While an
+  /// uninstall runs, the window shows what it read last.
   public func readSettingGroups() {
+    guard mayUseTheRuntimeDirectory else {
+      return
+    }
     let groups = configurationStore.loadResult().configuration.additionalKeys
     for key in [trashGroup, limitsGroup, VaporConstants.ConfigKeys.idleBoost] {
       configuration.additionalKeys[key] = groups[key]

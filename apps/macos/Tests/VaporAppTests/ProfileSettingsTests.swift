@@ -214,6 +214,47 @@ func aCancelledConfirmationLeavesTheProfileWaitingWithBothWaysOut() async throws
   #expect(app.viewModel.profilesPane.confirmations["home"] == nil)
 }
 
+/// `profiles set` opens the confirmation at once, and the daemon counts
+/// it at its next tick: a read in between does not take it away, and the
+/// app reads again until the daemon lists it.
+@MainActor
+@Test
+func aConfirmationThatAChangeReturnedStaysUntilTheDaemonListsIt() async throws {
+  let app = try await ProfilesApp()
+  let followUps = app.fixture.holdFollowUps()
+  app.controller.statuses = [.sample(), .sample(profiles: [.sample(id: "home", decisions: 1)])]
+
+  app.viewModel.setMode(VaporConstants.SyncModes.pullOnly, of: home)
+  await app.settle()
+  app.viewModel.cancelProfileQuestion()
+  let question = try #require(app.viewModel.profilesPane.confirmations["home"])
+  #expect(followUps.count == 1, "one more read follows")
+
+  followUps.runNext()
+  await app.settle()
+  #expect(app.viewModel.profilesPane.confirmations["home"] == question)
+  #expect(app.viewModel.profilesPane.returnedConfirmations.isEmpty, "the daemon lists it now")
+  #expect(followUps.count == 0)
+}
+
+/// With no answer of the daemon its questions are not known: the
+/// confirmation that the change returned stays.
+@MainActor
+@Test
+func aDaemonThatDoesNotAnswerTakesNoConfirmationAway() async throws {
+  let app = try await ProfilesApp()
+  let followUps = app.fixture.holdFollowUps()
+  app.controller.statuses = [nil]
+
+  app.viewModel.setMode(VaporConstants.SyncModes.pullOnly, of: home)
+  await app.settle()
+  app.viewModel.cancelProfileQuestion()
+  followUps.runNext()
+  await app.settle()
+
+  #expect(app.viewModel.profilesPane.confirmations["home"] != nil)
+}
+
 /// The daemon withdraws the question a moment after the mode changed in
 /// `vapor.json`, and a read in between still lists it.
 @MainActor
@@ -359,6 +400,16 @@ func anotherFolderIsCheckedFirstAndTheAlertSaysWhatTheDaemonDoes() async throws 
   #expect(app.count("folder(work cloud /Work 2)") == 1)
   #expect(app.viewModel.profilesPane.question == nil)
 
+  // The local folder of that profile goes alone: no call to the cloud.
+  app.viewModel.askFolderChange(.local, of: work, to: "/Users/alice/Work 2")
+  await app.settle()
+  #expect(
+    app.controller.checks.last
+      == ProfileCheckRequest(
+        id: "work", provider: "gdrive", local: "/Users/alice/Work 2", cloud: nil,
+        mode: VaporConstants.SyncModes.twoWay))
+  app.viewModel.cancelProfileQuestion()
+
   // A folder on a disk is checked with the other one: two folders on
   // this device can overlap.
   app.viewModel.askFolderChange(.local, of: home, to: "/Users/alice/Elsewhere")
@@ -373,7 +424,7 @@ func anotherFolderIsCheckedFirstAndTheAlertSaysWhatTheDaemonDoes() async throws 
   // The folder that the profile has already sends nothing.
   app.viewModel.askFolderChange(.local, of: home, to: "/Users/alice/Home")
   await app.settle()
-  #expect(app.controller.checks.count == 2)
+  #expect(app.controller.checks.count == 3)
   #expect(app.viewModel.profilesPane.question == nil)
 }
 
@@ -472,6 +523,93 @@ func aMirrorWithAnotherFolderWaitsForItsConfirmationWithNoAlert() async throws {
   #expect(app.viewModel.profilesPane.confirmations["home"] != nil)
 }
 
+/// The answer of a check that comes after the user went on takes the
+/// place of no other alert, and opens on no tab that the user left.
+@MainActor
+@Test
+func aLateAnswerOfACheckOpensNoAlert() async throws {
+  let app = try await ProfilesApp()
+  app.controller.checkAnswer = { request in
+    ProfileCheck(local: request.local.map { CheckedFolder(path: $0, state: .exists) })
+  }
+
+  app.viewModel.askFolderChange(.local, of: work, to: "/Users/alice/Work 2")
+  app.viewModel.askRemoval(of: home)
+  await app.settle()
+  #expect(app.viewModel.profilesPane.question == .remove(home))
+  app.viewModel.cancelProfileQuestion()
+
+  app.viewModel.askFolderChange(.local, of: work, to: "/Users/alice/Work 3")
+  app.viewModel.profilesTabDisappeared()
+  await app.settle()
+  #expect(app.viewModel.profilesPane.question == nil)
+  #expect(!app.viewModel.profilesPane.isBusy("work"))
+}
+
+/// A profile that the list shows after the providers were read gets its
+/// account read too, as the first profile of an install does.
+@MainActor
+@Test
+func theAccountIsReadWhenTheProfileComesAfterTheProviders() async throws {
+  let app = try await ProfilesApp([])
+  _ = app.fixture.holdFollowUps()
+  #expect(app.viewModel.settingsProfile == nil)
+
+  app.controller.profileList = [work]
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+
+  #expect(app.viewModel.settingsProfile == work)
+  #expect(app.viewModel.account(of: work) == .signedOut)
+}
+
+/// The providers that could not be read say so where the account is,
+/// and the tab reads them again when it comes back.
+@MainActor
+@Test
+func providersThatCouldNotBeReadSaySoAndAreReadAgain() async throws {
+  let app = try await ProfilesApp()
+  app.viewModel.settingsWindowClosed()
+  app.controller.failures["providers"] = VaporCLIServiceError.refused(
+    arguments: [], code: VaporConstants.Profile.refusedUnreadable, reason: "vapor.json is broken")
+  app.viewModel.profilesTabAppeared()
+  app.viewModel.selectSettingsProfile("work")
+  await app.settle()
+  #expect(app.viewModel.account(of: work) == .failed(reason: "vapor.json is broken"))
+
+  app.controller.failures["providers"] = nil
+  app.viewModel.profilesTabDisappeared()
+  app.viewModel.profilesTabAppeared()
+  await app.settle()
+  #expect(app.viewModel.account(of: work) == .signedOut)
+}
+
+/// Two commands for one profile: the profile is free when both ended.
+@MainActor
+@Test
+func aProfileStaysBusyUntilItsLastCommandEnded() async throws {
+  let app = try await ProfilesApp()
+  let checks = DispatchSemaphore(value: 0)
+  app.controller.onOperation = { operation in
+    if operation == "check" {
+      checks.wait()
+    }
+  }
+  app.controller.checkAnswer = { request in
+    ProfileCheck(local: request.local.map { CheckedFolder(path: $0, state: .exists) })
+  }
+
+  app.viewModel.askFolderChange(.local, of: work, to: "/Users/alice/Work 2")
+  app.viewModel.rename(work, to: "Office")
+  await app.fixture.settle(AppShellViewModel.profilesQueue)
+  #expect(app.count("rename(work Office)") == 1)
+  #expect(app.viewModel.profilesPane.isBusy("work"), "the check still runs")
+
+  checks.signal()
+  await app.settle()
+  #expect(!app.viewModel.profilesPane.isBusy("work"))
+}
+
 // MARK: The trash and the limits
 
 @MainActor
@@ -482,7 +620,7 @@ private func group(_ key: String, in app: AppFixture) throws -> [String: Any]? {
 
 @MainActor
 @Test
-func aTrashSettingWritesItsFieldAndNeverADayUnderOne() async throws {
+func aTrashSettingWritesItsFieldAndOnlyADayThatTheCoreTakes() async throws {
   let app = try AppFixture(vaporJSON: #"{"language": "en", "trash": {"retentionDays": 30}}"#)
 
   app.viewModel.setTrashEnabled(false)
@@ -494,6 +632,11 @@ func aTrashSettingWritesItsFieldAndNeverADayUnderOne() async throws {
   app.viewModel.setRetentionDays(0)
   #expect(try group("trash", in: app)?["retentionDays"] as? Int == 1)
   #expect(app.viewModel.trashSettings.retentionDays == 1)
+  // Over the range the core would drop the group, and the trash that
+  // the user turned off would be on again.
+  app.viewModel.setRetentionDays(5_000_000_000)
+  #expect(try group("trash", in: app)?["retentionDays"] as? Int == Int(UInt32.max))
+  #expect(try group("trash", in: app)?["enabled"] as? Bool == false)
   #expect(try app.writtenKeys() == ["language", "trash"])
 }
 

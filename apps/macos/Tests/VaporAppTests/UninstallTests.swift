@@ -191,6 +191,13 @@ func whileTheCommandRunsSettingsReadsNothingAndChangesNothing() async throws {
   app.viewModel.setRetentionDays(app.viewModel.trashSettings.retentionDays + 1)
   let cpu = app.viewModel.limitSettings.cpuPercent
   app.viewModel.setLimit(VaporConstants.ResourceLimits.cpuPercent, percent: cpu == 10 ? 20 : 10)
+  // The window keeps the groups that it shows. With no `vapor.json`, a
+  // read would give the defaults.
+  var shown = app.viewModel.trashSettings
+  shown.retentionDays += 23
+  app.viewModel.trashSettings = shown
+  app.viewModel.readSettingGroups()
+  #expect(app.viewModel.trashSettings == shown)
   await app.settle()
   await app.settle()
 
