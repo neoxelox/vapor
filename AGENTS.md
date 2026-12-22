@@ -617,13 +617,13 @@ that it starts (owner, 2026-11-26). Every other agent follows the same
 rule when it chooses a provider or a model for a delegated task or a
 reviewer.
 
-- In T3 Code, use only a provider instance whose display name starts
-  with `Personal`. Never start work on another instance, whatever
-  model it offers. When no personal instance can run the work, say so
-  and stop.
+- In T3 Code, use only a provider instance that the owner enabled.
+  The name of an instance does not say whose account it is (owner,
+  2026-12-22). When no enabled instance can run the work, say so and
+  stop.
 - Implementation runs on the latest Claude Fable or Claude Opus model.
   When a model has no usage left, the work can move to the same
-  Claude model on another personal instance that lists it, to the
+  Claude model on another enabled instance that lists it, to the
   other one of the two Claude models, or to the latest Gemini Neon
   model (owner, 2026-11-26). An agent tries them in that order.
 - The adversarial review of a pull request (§10) runs on the latest

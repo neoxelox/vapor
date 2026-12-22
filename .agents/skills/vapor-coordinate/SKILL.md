@@ -1,6 +1,6 @@
 ---
 name: vapor-coordinate
-description: Runs a Vapor project as a coordinated build in T3 Code. One coordinator thread plans stages, starts one worker thread for each stage on the owner's personal providers, follows each worker to a merge-ready pull request, and ends every message to the owner with a status table. Use when the owner asks to coordinate a project, to act as a coordinator, or to run work as parallel threads or stages.
+description: Runs a Vapor project as a coordinated build in T3 Code. One coordinator thread plans stages, starts one worker thread for each stage on the owner's providers, follows each worker to a merge-ready pull request, and ends every message to the owner with a status table. Use when the owner asks to coordinate a project, to act as a coordinator, or to run work as parallel threads or stages.
 license: GPL-3.0-only
 ---
 
@@ -21,21 +21,21 @@ the others below). In a session without them, say so and stop.
 ## Providers and models
 
 Every thread and every task that a coordinator starts runs on a
-personal provider of the owner (`AGENTS.md` §8.12).
+provider instance that the owner enabled (`AGENTS.md` §8.12).
 
 1. Call `orchestrator_capabilities` one time, at setup. Use only an
-   instance whose `displayName` starts with `Personal`. Two of them
-   matter: the Claude instance, which lists Claude models only, and
-   the Gemini instance, which lists the Gemini models and can list
-   Claude models too. In the status file, write for each of them its
+   instance that it does not show as disabled. Two of them matter:
+   the Claude instance, which lists Claude models only, and the
+   Gemini instance, which lists the Gemini models and can list Claude
+   models too. In the status file, write for each of them its
    `providerInstanceId` and each model of the table that it lists,
    with the thinking option of that model on that instance.
 2. Never start a worker, a research task, or a reviewer on another
    instance, whatever model it offers. A message to a thread starts a
    turn on the instance of that thread, so the rule also covers a
    thread that you did not start.
-3. Read your own thread with `t3_thread_configure({})`. If it does not
-   run on a `Personal` instance, start nothing, tell the owner, and
+3. Read your own thread with `t3_thread_configure({})`. If it runs on
+   neither of those two instances, start nothing, tell the owner, and
    stop.
 
 | Work | Instance | Model |
@@ -72,7 +72,7 @@ the limit.
 Each time, move the worker to the first of these that it did not try
 and whose limit is not in force:
 
-1. the same Claude model on another `Personal` instance that lists
+1. the same Claude model on another enabled instance that lists
    it, with the thinking option of that instance;
 2. the other Claude model of the two, on the Claude instance. A limit
    can apply to one model only;
@@ -839,10 +839,11 @@ or a new thread to continue a project:
    Do not merge until the owner gives the permission to this thread.
 3. Read each open worker thread with `t3_thread_configure({threadId,
    environmentId})`: it gives the instance, the model, and the
-   options. Send no message to a thread on an instance that is not a
-   `Personal` one. Move it first with `t3_thread_configure`, and tell
-   the owner that you moved it. Set the level of "Which thinking
-   level" on each thread that has another one.
+   options. Send no message to a thread on an instance that is not
+   one of the two of "Providers and models". Move it first with
+   `t3_thread_configure`, and tell the owner that you moved it. Set
+   the level of "Which thinking level" on each thread that has
+   another one.
 4. Rename each open worker thread to `[<KEY>] <ID>: <name>`
    (`t3_thread_update({threadId, environmentId, action:"rename",
    title})`).
