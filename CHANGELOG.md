@@ -224,6 +224,7 @@ in its pull request and in the documents under `docs/`.
 - The JSON library `serde_json` is 1.0.157, so the dependency check passes again. Its two new advisories (RUSTSEC-2026-0649, and a stack overflow on a crafted document) need its `raw_value` feature, which Vapor does not build.
 - A Google Drive soak reports the quota units and rate-limited answers of each minute, and fails when its own driver uses over a quarter of Google's limit for one user. The release gate holds the Google Drive cases of the latency suite to budgets measured on the maintainer's Mac.
 - Tier VM: `V143` installs this build over an older one with the app open, and the older one again, and checks that the jobs, the login item, the command, the settings, and the synced files stay one set. `./scripts/vm.sh --previous <installer>` and `./scripts/release.sh --previous <installer>` give it the older installer, and without one it is a skip that the last line names.
+- The contributor rules name no personal or work provider instance of T3 Code. An agent uses the provider instances that the owner enabled.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

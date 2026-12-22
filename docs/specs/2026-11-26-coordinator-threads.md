@@ -1,7 +1,8 @@
 # A coordinator and its worker threads
 
 Status: implemented 2026-11-26; round 6 implemented 2026-12-05; round
-7 implemented 2026-12-06. The open points wait for the owner.
+7 implemented 2026-12-06; round 8 implemented 2026-12-22. The open
+points wait for the owner.
 
 ## Goal
 
@@ -23,6 +24,7 @@ pull request.
   `t3_thread_configure`, `t3_environment_read`).
 - The provider list of T3 Code gives each instance a display name. The
   owner's personal instances have names that start with `Personal`.
+  D34 ended that on 2026-12-22.
 - Before this change, the adversarial review of a pull request was the
   work of the agent's own subagents, so the model that wrote a change
   also reviewed it (`AGENTS.md` §10).
@@ -70,7 +72,7 @@ them with one "ok". D14 is the owner's addition.
 | D11 | A worker that stops on a usage limit tries the other one of the two Claude models one time before it moves to Gemini Neon. A limit can apply to one model only. |
 | D12 | The coordinator writes the spec. It opens no pull request, so the spec is a draft next to the status file until the first stage of the design copies it, unchanged, into `docs/specs/`. When that stage merges or is dropped, another stage takes the spec. |
 | D13 | A stage always starts from `origin/main`. A stage that needs the code of another stage waits for its merge, because `vapor-pr` would put both stages into one commit and one pull request. Changed by D27. |
-| D14 | A worker that stops on a usage limit can continue on the same Claude model on another personal instance that lists it. |
+| D14 | A worker that stops on a usage limit can continue on the same Claude model on another personal instance that lists it. Changed by D34. |
 
 ### Round 3, 2026-11-26
 
@@ -136,6 +138,16 @@ use it in xhigh from now on, do it in high reasoning level please".
 |---|---|
 | D33 | A Gemini Neon reviewer runs at the thinking level `high`. A worker, and a reviewer on another model, still run at `xhigh` or at the highest level that their model lists. The level is still in each call. D33 replaces the part of D16 on a Gemini Neon reviewer. |
 
+### Round 8, 2026-12-22
+
+The owner ended the split between personal and work provider
+instances in T3 Code: those instances "dont exist anymore". The name
+of an instance no longer says whose account it is.
+
+| # | Decision |
+|---|---|
+| D34 | An agent uses only a provider instance that the owner enabled in T3 Code. D34 replaces the check of the name `Personal`. In D14, "another personal instance" is now another enabled instance. D2 still holds. |
+
 ## Design
 
 - The skill is `.agents/skills/vapor-coordinate/SKILL.md`. It keeps the
@@ -171,6 +183,9 @@ use it in xhigh from now on, do it in high reasoning level please".
   D31.
 - D33 is in `AGENTS.md` §8.12, in step 5 of `vapor-pr`, and in "Which
   thinking level" of `vapor-coordinate`.
+- D34 is in `AGENTS.md` §8.12, in step 5 of `vapor-pr`, and in
+  "Providers and models" and "Taking over a running project" of
+  `vapor-coordinate`.
 
 ## Verification
 
@@ -242,6 +257,10 @@ use it in xhigh from now on, do it in high reasoning level please".
   matter parses, and each `description` is still true.
 - Round 7: `./scripts/lint.sh docs` on the change, and the same load
   check for the four changed skills.
+- Round 8: `./scripts/lint.sh docs` on the change, and the same load
+  check for the two changed skills. `orchestrator_capabilities` gives
+  a disabled instance the constraint "Provider instance is disabled."
+  (read on 2026-12-22).
 
 ## Open points
 
