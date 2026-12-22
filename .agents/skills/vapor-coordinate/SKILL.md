@@ -23,20 +23,22 @@ the others below). In a session without them, say so and stop.
 Every thread and every task that a coordinator starts runs on a
 provider instance that the owner enabled (`AGENTS.md` §8.12).
 
-1. Call `orchestrator_capabilities` one time, at setup. Use only an
-   instance that it does not show as disabled. Two of them matter:
-   the Claude instance, which lists Claude models only, and the
-   Gemini instance, which lists the Gemini models and can list Claude
-   models too. In the status file, write for each of them its
-   `providerInstanceId` and each model of the table that it lists,
-   with the thinking option of that model on that instance.
-2. Never start a worker, a research task, or a reviewer on another
+1. Call `orchestrator_capabilities` one time, at setup. Its list
+   holds the disabled instances too, with their models: each has a
+   constraint that says that it is disabled. Use only an instance
+   with no such constraint. Two of them matter: the Claude instance,
+   which lists Claude models only, and the Gemini instance, which
+   lists the Gemini models and can list Claude models too. In the
+   status file, write for each of them its `providerInstanceId` and
+   each model of the table that it lists, with the thinking option of
+   that model on that instance.
+2. Never start a worker, a research task, or a reviewer on a disabled
    instance, whatever model it offers. A message to a thread starts a
    turn on the instance of that thread, so the rule also covers a
    thread that you did not start.
-3. Read your own thread with `t3_thread_configure({})`. If it runs on
-   neither of those two instances, start nothing, tell the owner, and
-   stop.
+3. Read your own thread with `t3_thread_configure({})`. If its
+   instance is a disabled one, or is not in the list, start nothing,
+   tell the owner, and stop.
 
 | Work | Instance | Model |
 | --- | --- | --- |
@@ -839,11 +841,10 @@ or a new thread to continue a project:
    Do not merge until the owner gives the permission to this thread.
 3. Read each open worker thread with `t3_thread_configure({threadId,
    environmentId})`: it gives the instance, the model, and the
-   options. Send no message to a thread on an instance that is not
-   one of the two of "Providers and models". Move it first with
-   `t3_thread_configure`, and tell the owner that you moved it. Set
-   the level of "Which thinking level" on each thread that has
-   another one.
+   options. Send no message to a thread on a disabled instance
+   ("Providers and models"). Move it first with `t3_thread_configure`,
+   and tell the owner that you moved it. Set the level of "Which
+   thinking level" on each thread that has another one.
 4. Rename each open worker thread to `[<KEY>] <ID>: <name>`
    (`t3_thread_update({threadId, environmentId, action:"rename",
    title})`).

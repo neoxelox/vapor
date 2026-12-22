@@ -305,16 +305,21 @@ names (`vapor-coordinate`).
   "review"`, the brief as `task`, and `target: {providerInstanceId,
   model, options}`. `orchestrator_capabilities` lists the instances,
   the model ids, and the thinking levels of each model. Use only an
-  instance that the owner enabled (`AGENTS.md` §8.12). With the
-  default `shared` isolation the reviewer reads this worktree. Its
-  result returns to your thread.
+  instance that the owner enabled (`AGENTS.md` §8.12). The list holds
+  the disabled ones too, with their models: each has a constraint
+  that says that it is disabled. With the default `shared` isolation
+  the reviewer reads this worktree. Its result returns to your
+  thread.
 - Give the reviewer the thinking level `xhigh`, or the highest level
   that its model lists on that instance when it has no `xhigh`. A
   Gemini Neon reviewer gets `high` (owner, 2026-12-05). With no
   `options` it runs at the default level of its model, which can be
   lower.
 - Where no such tool exists, or the other family cannot run (no usage
-  left, a provider error), your own subagents review.
+  left, a provider error), your own subagents review. In T3 Code,
+  check first that the instance of your own thread
+  (`t3_thread_configure({})`) is an enabled one. If it is not, start
+  no reviewer and tell the owner.
 - The report names the model that reviewed.
 
 **Size.** A review is as deep as the change needs, and no deeper
