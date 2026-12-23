@@ -10,16 +10,18 @@ fixtures="$(mktemp -d)"
 trap 'rm -rf "$fixtures"' EXIT
 mkdir "$fixtures/logs"
 
-# usage: check <case> <Swift source> <catalog>, both on one line or more
+# usage: check <case> <Swift source> <catalog> [other Swift source]
 #
 # The script reads the tree next to its own scripts/ directory, so a copy
 # in a fixture reads the fixture. The source goes into the file that
-# holds the menu, where each pattern of the script applies.
+# holds the menu, where each pattern of the script applies, and the other
+# one into a file next to it.
 check() {
   local tree="$fixtures/$1"
   mkdir -p "$tree/scripts" "$tree/assets/locales" "$tree/apps/macos/Sources"
   cp "$ROOT_DIR/scripts/titles.sh" "$tree/scripts/titles.sh"
   printf '%s\n' "$2" >"$tree/apps/macos/Sources/MenuContent.swift"
+  printf '%s\n' "${4:-}" >"$tree/apps/macos/Sources/Other.swift"
   printf '%s\n' "$3" >"$tree/assets/locales/en.json"
   bash "$tree/scripts/titles.sh"
 }
@@ -41,15 +43,26 @@ each_kind_of_title_is_checked() {
     .settings: .init(title: localized("a_menu_title"), detail: localized("a_sentence"))
     GeneralTab().tabItem { Label(viewModel.localized("a_tab"), systemImage: "gearshape") }
     Text(viewModel.localized("a_choice")).tag(Mode.first)
+    Text(
+      viewModel.localized("a_long_choice", name)
+    )
+    .tag(Mode.second)
+    Button(isLast ? viewModel.localized("one_way") : otherWay) { act() }
+    var otherWay: String { localized("other_way") }
+    Button(viewModel.fromAnotherFile(step)) { act() }
+    Content(aField: viewModel.localized("a_field"), label: localized("a_sentence"))
+    NSMenuItem(title: content.aField, action: nil, keyEquivalent: "")
     Window(viewModel.localized("a_window"), id: "main") { content }
     content.navigationTitle(viewModel.localized("a_window_title"))
     Section(viewModel.localized("a_section")) { content }'
   local keys=(a_button a_button_with_a_value a_property another_property a_function
-    an_alert_button a_named_button a_menu_item a_sync_item a_menu_title a_tab a_choice a_window
-    a_window_title a_section notification_question_title notification_blocked_title_format)
+    an_alert_button a_named_button a_menu_item a_sync_item a_menu_title a_tab a_choice
+    a_long_choice one_way other_way another_file a_field a_window a_window_title a_section
+    notification_question_title notification_blocked_title_format)
+  local other='func fromAnotherFile(_ step: Step) -> String { localized("another_file") }'
   local key catalog='{"a_sentence": "This is no title"' output status=0
   for key in "${keys[@]}"; do catalog+=", \"$key\": \"Sync now\""; done
-  output="$(check kinds "$source" "$catalog}" 2>&1)" || status=$?
+  output="$(check kinds "$source" "$catalog}" "$other" 2>&1)" || status=$?
   [[ "$status" == 1 ]] || fail "titles in sentence case must fail: status $status, $output"
   for key in "${keys[@]}"; do
     [[ "$output" == *"the title \"Sync now\" ($key) must be \"Sync Now\""* ]] ||
@@ -61,7 +74,7 @@ each_kind_of_title_is_checked() {
   [[ "$output" == *"AGENTS.md §8.7"* && "$output" == *"PHRASAL_VERBS in scripts/titles.sh"* ]] ||
     fail "the message names the rule and the list: $output"
 
-  check kinds "$source" "${catalog//Sync now/Sync Now}}"
+  check kinds "$source" "${catalog//Sync now/Sync Now}}" "$other"
 }
 
 labels_and_sentences_are_no_titles() {
@@ -71,14 +84,28 @@ labels_and_sentences_are_no_titles() {
     Toggle(viewModel.localized("a_text"), isOn: isOn)
     TextField(viewModel.localized("a_text"), text: $text)
     Text(viewModel.localized("a_text"))
-    LabeledContent(viewModel.localized("a_text")) { content }' \
-    '{"a_button": "Sync Now", "a_text": "Keep items for", "notification_question_body": "Sync waits."}'
+    LabeledContent(viewModel.localized("a_text")) { content }
+    // Button(localized("a_text")) is no control, and "this quote is open.
+    /* Section(localized("a_text"))
+       Window(localized("a_text")) */
+    Button(
+      // The name of the server ("https://example.com").
+      localized("a_button")
+    ) { say(localized("a_text")) }
+    Button(action: { say(localized("a_text")) }) { icon }
+    Section(footer: Text(localized("a_text"))) { content }
+    Button(answer.option.label) { act() }' \
+    '{"a_button": "Sync Now", "a_text": "Keep items for", "notification_question_body": "Sync waits."}' \
+    'Message(title: viewModel.localized("a_text"), symbolName: "tray")
+    Item(title: localized("a_text"))
+    var label: String { localized("a_text") }
+    var option: String { localized("a_text") }'
 }
 
 each_word_follows_the_rule() {
   local good=("Sign In to %@…" "Turn On Start Vapor at Login" "Show in Finder" "Use Two-Way"
     "Acknowledge and Resume" "%lld Files Cannot Sync" "Open macOS Settings…" "Edit vapor.json"
-    "Export as a PDF" "What to Sign In To" "OK")
+    "Export as a PDF" "What to Sign In To" "OK" "Re-create the Folder")
   local bad=("Sign in to %@…" "Turn on Start Vapor at Login" "Show In Finder" "Use Two-way"
     "Acknowledge And Resume" "%lld files Cannot Sync" "Remove This profile" "sync Now")
   local index=0 text catalog='{"' source=''

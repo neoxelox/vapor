@@ -27,16 +27,21 @@ LOWERCASE = set(
 # What stands before the text of a control.
 CONTROL = re.compile(
     r"\bButton\(|\baddButton\(withTitle:|\bbutton:\s*(?=\")|\bNSMenuItem\(title:"
-    r"|\.tabItem\s*\{\s*Label\(|\bText\((?=[^\n]*\)\s*\.tag\()"
+    r"|\.tabItem\s*\{\s*Label\(|\bText\("
     r"|\bWindow\(|\.navigationTitle\(|\bSection\("
 )
 MENU_ITEM = re.compile(r"\btitle:\s*(?=\w+\()|\bsyncItem\(")
 NOTIFICATION = re.compile(r"notification_\w*title")
 
+# A string, which stays, or a comment, which goes.
+COMMENT = re.compile(r'("(?:\\.|[^"\\\n])*")|//[^\n]*|/\*.*?\*/', re.S)
+
 root = Path(sys.argv[1])
 catalog = json.loads((root / "assets/locales/en.json").read_text(encoding="utf-8"))
 sources = {
-    path: path.read_text(encoding="utf-8")
+    path: COMMENT.sub(
+        lambda found: found[1] or "\n" * found[0].count("\n"), path.read_text(encoding="utf-8")
+    )
     for path in sorted((root / "apps/macos/Sources").rglob("*.swift"))
 }
 
@@ -72,6 +77,20 @@ def keys(text):
     return [key for key in re.findall(r'"(\w+)"', text) if key in catalog]
 
 
+def named(text, source):
+    """The keys behind the names in `text`: a property or a function of
+    the view or of the view model, or a value that the same file gives to
+    a field, as `addProfile: localized("…")` for `content.addProfile`."""
+    found = []
+    for owner, name, is_call in re.findall(r"((?:\w+\.)*)\b([a-z]\w*)\b(\()?", text):
+        if owner in ("", "self.", "viewModel."):
+            found += keys(body(name, bool(is_call), source)) if name != "localized" else []
+        else:
+            for given in re.finditer(rf"\b{name}:\s*(?=[\w.]*localized\()", source):
+                found += keys(until(source, given.end(), ",)"))
+    return found
+
+
 def title(text):
     """`text` in title case. A name such as macOS or vapor.json stays."""
     words, result = text.split(" "), []
@@ -79,6 +98,9 @@ def title(text):
         bare = [re.sub(r"[^\w-]", "", near).lower() for near in words[max(at - 1, 0) : at + 1]]
         if "%" in word or word[1:] != word[1:].lower() or re.search(r"\w\.\w", word):
             result.append(word)
+        elif bare[-1] == "re-create":
+            # "Re" is a prefix, and no word that takes a capital.
+            result.append("Re-create")
         elif bare[-1] in LOWERCASE and 0 < at < len(words) - 1 and " ".join(bare) not in PHRASAL_VERBS:
             result.append(word.lower())
         else:
@@ -94,10 +116,11 @@ for path, source in sources.items():
         calls += MENU_ITEM.finditer(source)
     for call in calls:
         text = until(source, call.end(), ",)")
-        used = keys(text)
-        for name, is_call in [] if used else re.findall(r"\b([a-z]\w*)\b(\()?", text):
-            if name != "localized":
-                used += keys(body(name, bool(is_call), source))
+        end = call.end() + len(until(source, call.end(), ")"))
+        if call[0] == "Text(" and not re.match(r"\)\s*\.tag\(", source[end:]):
+            continue
+        # `Button(action: …)` and `Section(footer: …)` begin with no title.
+        used = [] if re.match(r"\s*\w+:", text) else keys(text) + named(text, source)
         controls += len(used)
         line = source.count("\n", 0, call.start()) + 1
         for key in used:

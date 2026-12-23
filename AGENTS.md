@@ -483,8 +483,8 @@ how to read a red run: the `vapor-validate` skill.
   1. user `language` selection (default `en`),
   2. English (`en`) fallback if that catalog is unavailable.
 - When adding or changing user-facing UI text, contributors must update `en.json` (and any other available catalogs) in the same change set.
-- In the Mac app, the title of a button, a menu item, a tab, or a
-  notification takes title case, as Apple's guidelines ask, and so does
+- In the Mac app, the title of a button, a menu item, a tab, a section,
+  or a notification takes title case, as Apple's guidelines ask, and so does
   the title of a window or a sheet that repeats the button that opens
   it: "Sync Now", "Sign In to Google Drive…", "Use Two-Way", "Vapor
   Needs You". The rule for each word is the entry "capitalization" of
@@ -495,8 +495,8 @@ how to read a red run: the `vapor-validate` skill.
   device name in an answer stays as it is (owner, 2026-12-23).
   `./scripts/lint.sh` checks the titles of the app, and a test of the
   daemon checks the answers. Lint does not see a label or a sentence in
-  title case, the title of a sheet, or a control that is made in a new
-  way.
+  title case, the title of a sheet, a control that is made in a new way,
+  or a text that the catalog does not hold.
 - If a translation key is missing in a non-English catalog, fallback behavior must remain deterministic and resolve to English.
 
 ## 8.8) Brand assets policy

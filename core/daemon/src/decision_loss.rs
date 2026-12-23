@@ -413,7 +413,12 @@ mod tests {
             .skip_while(|line| *line != "pub mod decision {")
             .take_while(|line| *line != "}")
             .filter_map(|line| line.trim().strip_prefix("pub const KIND_"))
-            .filter_map(|constant| constant.split('"').nth(1))
+            .map(|constant| {
+                constant
+                    .split('"')
+                    .nth(1)
+                    .expect("a value on the same line")
+            })
             .collect();
         assert!(kinds.contains(KIND_CONFLICT), "{kinds:?}");
         assert_eq!(

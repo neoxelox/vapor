@@ -772,11 +772,13 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
             &format!("the button to say \"{label}\""),
             |node| node.is_on_screen() && node.text() == label,
         )?;
-        let [x, _, width, _] = area(&button)?;
+        let answer = area(&button)?;
         ensure!(
-            x >= window[0] && x + width <= window[0] + window[2],
-            "the answer \"{label}\" runs out of the window: {:?} in {window:?}",
-            button.frame
+            (0..2).all(|side| {
+                answer[side] >= window[side]
+                    && answer[side] + answer[side + 2] <= window[side] + window[side + 2]
+            }),
+            "the answer \"{label}\" runs out of the window: {answer:?} in {window:?}"
         );
     }
     ctx.shot("the-longest-answers")?;
@@ -789,8 +791,8 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
         "the file at the name, and the folder under a conflict name",
         || {
             ctx.guest.succeeds(&format!(
-                "cmp -s ~/{LOCAL_ROOT}/{NAME} ~/{CLOUD_ROOT}/{NAME} \
-                 && cat ~/{LOCAL_ROOT}/{NAME}~conflict-*/page.txt"
+                "test \"$(cat ~/{LOCAL_ROOT}/{NAME} ~/{CLOUD_ROOT}/{NAME})\" = \"$(printf 'one file\\none file')\" \
+                 && test \"$(cat ~/{LOCAL_ROOT}/{NAME}~conflict-*/page.txt)\" = 'a page'"
             ))
         },
     )
