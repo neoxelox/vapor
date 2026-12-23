@@ -6282,23 +6282,53 @@ mod tests {
         );
     }
 
-    /// Ticks with the provider calls on workers, as in the daemon, until
-    /// `done`, and gives the workers a moment between two ticks. At most
-    /// `ticks` ticks, so a test that fails ends.
+    /// Ticks until `done`: `ticks` ticks, then more until 30 seconds of
+    /// real time have passed, so a test that fails ends. Each call that a
+    /// worker ends wakes the next tick, so a number of ticks alone is over
+    /// in less time than one slow worker takes. `tick` gets `true` during
+    /// the first `ticks`, when it may move the clock; after them the clock
+    /// stands still.
+    fn tick_until_with_a_floor<S>(
+        state: &mut S,
+        ticks: usize,
+        mut tick: impl FnMut(&mut S, bool),
+        mut done: impl FnMut(&mut S) -> bool,
+    ) -> bool {
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut ticked = 0;
+        while ticked < ticks || Instant::now() < end {
+            if done(state) {
+                return true;
+            }
+            tick(state, ticked < ticks);
+            ticked += 1;
+        }
+        done(state)
+    }
+
+    /// `ticks` ticks with the provider calls on workers, as in the daemon,
+    /// and a moment for the workers between two ticks.
+    fn tick_on_workers(multi: &mut MultiProfileRuntime, clock: &ManualClock, ticks: usize) {
+        for _ in 0..ticks {
+            multi.tick_all(clock.now_system());
+            multi.tick_waker.wait_timeout(Duration::from_millis(5));
+        }
+    }
+
+    /// Ticks with the provider calls on workers until `done`, with the
+    /// floor of [`tick_until_with_a_floor`]. The clock stands still.
     fn tick_on_workers_until(
         multi: &mut MultiProfileRuntime,
         clock: &ManualClock,
         ticks: usize,
         done: impl Fn(&MultiProfileRuntime) -> bool,
     ) -> bool {
-        for _ in 0..ticks {
-            if done(multi) {
-                return true;
-            }
-            multi.tick_all(clock.now_system());
-            multi.tick_waker.wait_timeout(Duration::from_millis(5));
-        }
-        done(multi)
+        tick_until_with_a_floor(
+            multi,
+            ticks,
+            |multi, _| tick_on_workers(multi, clock, 1),
+            |multi| done(multi),
+        )
     }
 
     fn reason_of(multi: &MultiProfileRuntime, profile_id: &str) -> String {
@@ -6361,7 +6391,7 @@ mod tests {
             "{}",
             reason_of(&multi, "two")
         );
-        tick_on_workers_until(&mut multi, &clock, 50, |_| false);
+        tick_on_workers(&mut multi, &clock, 50);
         assert!(waits(&multi), "{}", reason_of(&multi, "two"));
         assert!(held_profiles(&multi).is_empty());
         assert_eq!(
@@ -6547,7 +6577,7 @@ mod tests {
                 .any(|profile| profile.id == "one")
         };
         assert!(tick_on_workers_until(&mut multi, &clock, 50, waits));
-        tick_on_workers_until(&mut multi, &clock, 20, |_| false);
+        tick_on_workers(&mut multi, &clock, 20);
         assert!(
             waits(&multi) && !runs(&multi),
             "the profile ran before its runtime ended"
@@ -6602,7 +6632,7 @@ mod tests {
             "{}",
             reason_of(&multi, "two")
         );
-        tick_on_workers_until(&mut multi, &clock, 50, |_| false);
+        tick_on_workers(&mut multi, &clock, 50);
         assert!(two_waits_for_one(&multi), "{}", reason_of(&multi, "two"));
         assert_eq!(
             work_of(&calls, "two"),
@@ -9810,30 +9840,24 @@ mod tests {
             if workers {
                 profile.multi.enable_transfer_workers();
             }
-            // After 400 ticks the clock stands still, and the ticks go on
-            // for 30 seconds of real time: each call that a worker ends
-            // wakes the next tick, so a number of ticks is over in less
-            // time than one slow worker takes.
             let tick_until =
                 |profile: &mut ChangingProfile, done: &dyn Fn(&ChangingProfile) -> bool| {
-                    let end = Instant::now() + Duration::from_secs(30);
-                    let mut ticked = 0;
-                    while ticked < 400 || Instant::now() < end {
-                        if done(profile) {
-                            return true;
-                        }
-                        if ticked < 400 {
-                            profile.tick();
-                        } else {
-                            profile.multi.tick_all(profile.clock.now_system());
-                        }
-                        profile
-                            .multi
-                            .tick_waker
-                            .wait_timeout(Duration::from_millis(5));
-                        ticked += 1;
-                    }
-                    done(profile)
+                    tick_until_with_a_floor(
+                        profile,
+                        400,
+                        |profile, moves| {
+                            if moves {
+                                profile.tick();
+                            } else {
+                                profile.multi.tick_all(profile.clock.now_system());
+                            }
+                            profile
+                                .multi
+                                .tick_waker
+                                .wait_timeout(Duration::from_millis(5));
+                        },
+                        |profile| done(profile),
+                    )
                 };
             profile.set_folders("Vapor", "cloud-b");
             assert!(
@@ -10540,26 +10564,21 @@ mod tests {
     }
 
     impl HeldProfile {
-        /// Ticks, 6 seconds later each time, until `done`. After `ticks`
-        /// of them the clock stands still, and the ticks go on for 30
-        /// seconds of real time. Each call that a worker ends wakes the
-        /// next tick, so a number of ticks is over in less time than one
-        /// slow write of another worker takes.
+        /// Ticks, 6 seconds later each time, until `done`, with the floor
+        /// of [`tick_until_with_a_floor`].
         fn tick_until(&mut self, ticks: usize, done: impl Fn(&mut Self) -> bool) -> bool {
-            let end = Instant::now() + Duration::from_secs(30);
-            let mut ticked = 0;
-            while ticked < ticks || Instant::now() < end {
-                if done(self) {
-                    return true;
-                }
-                if ticked < ticks {
-                    self.clock.advance(Duration::from_secs(6));
-                    self.clock.advance_system(Duration::from_secs(6));
-                }
-                self.tick_and_wait();
-                ticked += 1;
-            }
-            done(self)
+            tick_until_with_a_floor(
+                self,
+                ticks,
+                |fixture, moves| {
+                    if moves {
+                        fixture.clock.advance(Duration::from_secs(6));
+                        fixture.clock.advance_system(Duration::from_secs(6));
+                    }
+                    fixture.tick_and_wait();
+                },
+                done,
+            )
         }
 
         /// `ticks` ticks, 6 seconds later each time.
