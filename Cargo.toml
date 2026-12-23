@@ -40,6 +40,18 @@ unicode-normalization = "=0.1.25"
 rusqlite = "=0.42.0"
 proptest = "=1.11.0"
 
+# The tests of the daemon compile the ignore rules thousands of times.
+# These crates do that work, and with no optimization it was a quarter of
+# the time of the tests. They change only with a new version, so a
+# checkout compiles them once. A release build takes nothing from here.
+[profile.dev.package]
+aho-corasick = { opt-level = 3 }
+bstr = { opt-level = 3 }
+globset = { opt-level = 3 }
+memchr = { opt-level = 3 }
+regex-automata = { opt-level = 3 }
+regex-syntax = { opt-level = 3 }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

@@ -319,4 +319,5 @@ Fast facts for local dev:
 - The GitHub release pipeline validates the tag ref first, then runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` in parallel; one `package (<platform>)` job per shipping platform proceeds only with `needs: [preflight, lint, test, perf, soak]`, and `publish` assembles the release from their assets.
 - Stable tag releases provision signing and notarization material on the runner before packaging.
 - Rust release profile uses `opt-level=3`, `lto=fat`, `codegen-units=1`, `panic=unwind`, and `strip=symbols`. A panic unwinds so that the daemon can suspend one profile and keep the others running.
+- Debug and test builds do not optimize, except the crates that compile the ignore rules (`[profile.dev.package]` in `Cargo.toml`): each fixture of a daemon test makes those rules. A release build does not read that section.
 - Swift release build uses whole-module and cross-module optimization flags.
