@@ -8,7 +8,9 @@
 # Both scripts build here: what the first one checks is what the second
 # one packages, and it compiles nothing.
 vapor_build_shipping_binaries() {
-  cargo build --manifest-path "$1/Cargo.toml" --locked --release \
+  # Both scripts source scripts/heavy.sh before this file.
+  vapor_heavy build \
+    cargo build --manifest-path "$1/Cargo.toml" --locked --release \
     --package vapor-daemon --bin vapord \
     --package vapor-cli --bin vapor
 }

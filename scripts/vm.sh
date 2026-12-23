@@ -25,6 +25,8 @@
 #                                   as a real cloud provider
 #   ./scripts/vm.sh --guest-stop    stop and delete every guest of this
 #                                   checkout: manual, kept, or left over
+#   ./scripts/vm.sh --build-only    build what a run needs, and start no
+#                                   guest; also with --e2e or --guest
 #   ./scripts/vm.sh --list          list scenarios
 #   ./scripts/vm.sh --clean         delete this checkout's guests, and
 #                                   the prepared guests unless another
@@ -71,6 +73,7 @@ VM_BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/vapor-vm"
 subcommand="run"
 args=()
 skip_build=0
+build_only=0
 for arg in "$@"; do
   case "$arg" in
     --setup) subcommand="setup" ;;
@@ -80,18 +83,41 @@ for arg in "$@"; do
     --list) subcommand="list" ;;
     --clean) subcommand="clean" ;;
     --skip-build) skip_build=1 ;;
+    --build-only) build_only=1 ;;
     *) args+=("$arg") ;;
   esac
 done
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+case "$subcommand" in
+  run | e2e | guest | setup)
+    if [[ "$build_only" -eq 0 ]]; then
+      # Two jobs, one after the other: every build, then the run. So no
+      # guest run waits for a build while it keeps the lane of the guests.
+      # A manual guest stays up after its command ended.
+      "$BASH" "${BASH_SOURCE[0]}" --build-only "$@"
+      vapor_heavy_exec guest \
+        "$VM_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"}
+    fi
+    vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
+    ;;
+esac
+
 mkdir -p "$VM_ROOT"
-cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-vm
+# A run can wait for the place of a manual guest. So the commands that
+# stop a guest use the harness that is there, and wait for no job.
+if [[ ("$subcommand" != "guest-stop" && "$subcommand" != "clean") || ! -x "$VM_BIN" ]]; then
+  vapor_heavy build \
+    cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-vm
+fi
 # The harness reads the options before anything else is built, so an
 # option that it does not know ends here and starts nothing.
 "$VM_BIN" --repo-root "$ROOT_DIR" --check-options "$subcommand" ${args[@]+"${args[@]}"}
 
 build_driver() {
-  swift build --quiet -c release \
+  vapor_heavy build \
+    swift build --quiet -c release \
     --package-path "$ROOT_DIR/tools/vm/driver" \
     --scratch-path "$VM_ROOT/driver-build"
 }
@@ -100,7 +126,8 @@ build_driver() {
 # built-in Google Drive client, so these are built without one, as
 # `scripts/e2e.sh` builds them.
 build_e2e() {
-  env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+  vapor_heavy build \
+    env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
     cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-e2e -p vapor-cli -p vapor-daemon
 }
@@ -130,4 +157,6 @@ case "$subcommand" in
     ;;
 esac
 
-exec "$VM_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"}
+if [[ "$build_only" -eq 0 ]]; then
+  exec "$VM_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"}
+fi

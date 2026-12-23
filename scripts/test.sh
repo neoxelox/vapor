@@ -3,6 +3,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
+
 export VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}"
 export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
@@ -38,16 +42,18 @@ bash "$ROOT_DIR/scripts/tests/notes.sh"
 # script. Each process that a test starts is one more chance, and the
 # tests of version.sh and scope.sh start thousands. The fake `gh` of the
 # rollback test is a shell script, which Python cannot start on Windows.
+# That bash has no program that locks a file, so heavy.sh locks nothing.
 # The release gate runs on a Mac only, because of its Tier VM leg.
 case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW* | MSYS* | CYGWIN*)
-    echo "[test] Host is Windows. Skipping the script tests of version.sh, scope.sh, rollback.sh, and release.sh."
+    echo "[test] Host is Windows. Skipping the script tests of version.sh, scope.sh, rollback.sh, release.sh, and heavy.sh."
     ;;
   *)
     bash "$ROOT_DIR/scripts/tests/version.sh"
     bash "$ROOT_DIR/scripts/tests/scope.sh"
     bash "$ROOT_DIR/scripts/tests/rollback.sh"
     bash "$ROOT_DIR/scripts/tests/release.sh"
+    bash "$ROOT_DIR/scripts/tests/heavy.sh"
     ;;
 esac
 # The installer's script and the checks of a package build are a macOS

@@ -2,6 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
+
 # The app name, its executable, and the bundle identifier are fixed
 # (AGENTS.md §2.2).
 APP_NAME="Vapor"

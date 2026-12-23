@@ -482,6 +482,20 @@ check (`cargo deny`), which needs that tool installed and a network
 connection. Which tier a change needs and
 how to read a red run: the `vapor-validate` skill.
 
+Heavy jobs take turns on a contributor's machine, in two lanes: one
+build job runs next to one guest run, and a script that takes both lanes
+runs alone (owner, 2026-12-23). A build job compiles or tests on the
+machine: `lint`, `test`, `build`, `fuzz`, the packaging, and the
+pre-commit hook. A guest run is a run of `vm`, which builds first, as a
+build job, and then takes the lane of the guests. `e2e`, `soak`, `perf`,
+and `release` take both lanes. The rule counts the whole machine: every
+checkout, every agent, and the person. The scripts hold it: each takes
+the lock of its lanes (`scripts/heavy.sh`), and a job whose lane is
+taken waits and says for which job. So a heavy job always goes through a
+script: a raw `cargo build` or `swift test` takes no lock. A new script
+that compiles takes the lock too, and a Tier 1 test fails when one does
+not. No variable turns the rule off, and none is to be added.
+
 ## 8.5) Runtime data directory policy
 
 - Runtime artifacts must live under a single vapor directory root (`vapor_dir`): config, logs, and durable state.
@@ -977,7 +991,8 @@ invariants:
   request. What stays on the host is the evidence under the repo-local
   `.vapor/vm/` (removed by `./scripts/clean.sh`), one empty lock file
   and one list of who holds a place for a guest in the user's
-  temporary directory, and in Tart's store the image and
+  temporary directory, next to the lock files of the rule for heavy
+  jobs (§8.4), and in Tart's store the image and
   the prepared guests that every run clones (removed by
   `./scripts/vm.sh --clean` and `tart delete`).
 - The tier also runs what no contributor's Mac runs: the scenarios of
@@ -1159,6 +1174,9 @@ for what is already granted nor acts on what is not.
   account, above, is the one exception), or run agent work on a
   provider account that is not one of the owner's personal ones
   (§8.12).
+- Never go around the lanes for heavy jobs (§8.4; owner, 2026-12-23):
+  no raw `cargo` or `swift` build or test, which takes no lock, and no
+  end of the job of someone else to get its turn.
 - Never change a setting of the contributor's machine (owner,
   2026-12-05). On a Mac: no `defaults write`, `defaults delete`, or
   `defaults import`, also not with the path of a private file, because

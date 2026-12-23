@@ -20,6 +20,10 @@ case "$MODE" in
     ;;
 esac
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
+
 "$ROOT_DIR/scripts/version.sh" check-sync >/dev/null
 
 MANIFEST="$ROOT_DIR/Cargo.toml"

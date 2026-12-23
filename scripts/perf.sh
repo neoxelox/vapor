@@ -63,6 +63,8 @@ needs_value() {
   fi
 }
 
+# The loop below uses the arguments up, and the job gets them again.
+arguments=("$@")
 budgets=""
 rounds="1"
 only=""
@@ -105,6 +107,10 @@ if [[ ! "$rounds" =~ ^[1-9][0-9]*$ ]]; then
   echo "[perf] --rounds needs a number from 1 up, and got: $rounds" >&2
   exit 2
 fi
+
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+vapor_heavy_script "guest build" "${BASH_SOURCE[0]}" ${arguments[@]+"${arguments[@]}"}
 
 # The tool is built for release: one of its cases times the provider
 # inside the tool's own process. It is built first, so that a gate on a
