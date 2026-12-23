@@ -60,8 +60,10 @@ source can override an earlier one.
   decide that. When one of them shows the folder again, as `!build/`
   does, the ignore files in it count like the ones of every other
   folder.
-- Vapor looks for no ignore file inside `.git`. The folder syncs, and
-  git keeps no rules of yours in it.
+- Vapor reads no rules that git keeps in another place:
+  `.git/info/exclude`, and the ignore file for all your repositories
+  (`core.excludesFile`). Put such rules in a `.vaporignore`. Inside
+  `.git`, which syncs, Vapor looks for no ignore file.
 
 ## How a rule is read
 
@@ -81,8 +83,9 @@ build/           # a folder named build, and not a file of that name
 - A `!` rule shows what it names and nothing else. `!build/` shows the
   folder `build`, and a file in it that another rule hides stays
   hidden: `secret.env` when `build/.gitignore` names it, and `app.log`
-  because of the built-in `*.log`. To show everything in the folder,
-  add `!build/**`.
+  because of the built-in `*.log`. To show everything in it, add
+  `!**/build/**`. With no `**/` before it, a rule with a `/` inside names
+  only the folder next to its ignore file.
 - `*`, `?`, `**`, and classes such as `[a-c]`, `[!a]`, and
   `[[:space:]]` work as in git. `{`, `}`, and `,` are plain characters:
   `{{name}}/.env` names the folder `{{name}}`, and for two kinds of file

@@ -41,7 +41,8 @@ impl EventPathFilterOptions {
 fn parse_rule_lines(rules: &[String]) -> Vec<String> {
     rules
         .iter()
-        .map(|rule| trim_rule(rule))
+        // A rule in a wrong form stays, so that the log can name it.
+        .map(|rule| trim_rule(rule).unwrap_or(rule))
         .filter(|rule| !rule.is_empty())
         .map(ToOwned::to_owned)
         .collect()
@@ -1143,6 +1144,8 @@ fn append_rules_from_bytes(
     for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
         // The end of a line that Windows writes.
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // git ends a rule at a NUL, which a damaged file can hold.
+        let line = line.split(|byte| *byte == 0).next().unwrap_or(line);
         let mut rule = String::with_capacity(line.len());
         for chunk in line.utf8_chunks() {
             rule.push_str(chunk.valid());
@@ -1187,19 +1190,21 @@ fn append_rule_line(
     line_number: Option<usize>,
     base_directory: Option<&Path>,
 ) {
-    let Some((action, pattern)) = parse_rule_line(raw_line) else {
-        return;
-    };
-
-    match compile_rule(action, pattern.as_str(), base_directory) {
-        Ok(mut rule) => {
+    let rule = trim_rule(raw_line).and_then(|rule| {
+        parse_rule_line(rule)
+            .map(|(action, pattern)| compile_rule(action, &pattern, base_directory))
+            .transpose()
+    });
+    match rule {
+        Ok(None) => {}
+        Ok(Some(mut rule)) => {
             rule.origin = source_path.map(Path::to_path_buf).zip(line_number);
             rules.push(rule);
         }
         Err(error) => {
             let mut metadata = vec![
                 ("source", source.to_string()),
-                ("pattern", pattern),
+                ("pattern", raw_line.to_string()),
                 ("error", error),
             ];
             if let Some(path) = source_path {
@@ -1222,11 +1227,11 @@ fn append_rule_line(
 /// carriage return, which ends the name of the file with the icon of a
 /// folder on a Mac.
 ///
-/// Empty for a `!` rule in a form in which git reads another name: with
+/// An error for a `!` rule in a form in which git reads another name: with
 /// other white space around it, or with `//` at an end. An ignore rule in
 /// such a form still hides what it seems to name, so in doubt a file
 /// stays hidden.
-fn trim_rule(line: &str) -> &str {
+fn trim_rule(line: &str) -> Result<&str, String> {
     let from_the_rule = line.trim_start();
     let end = from_the_rule.trim_end_matches(|sign: char| sign.is_whitespace() && sign != '\r');
     let escapes = end.len() - end.trim_end_matches('\\').len();
@@ -1236,18 +1241,22 @@ fn trim_rule(line: &str) -> &str {
         _ => end,
     };
     let Some(shown) = rule.strip_prefix('!') else {
-        return rule;
+        return Ok(rule);
     };
     let names_another_path_in_git = from_the_rule.len() < line.len()
         || after.chars().any(|sign| sign != ' ')
         || shown.starts_with(char::is_whitespace)
         || shown.starts_with("//")
         || shown.ends_with("//");
-    if names_another_path_in_git { "" } else { rule }
+    if names_another_path_in_git {
+        return Err("a `!` rule with white space or `//` at an end shows nothing".to_string());
+    }
+    Ok(rule)
 }
 
-fn parse_rule_line(raw_line: &str) -> Option<(RuleAction, String)> {
-    let trimmed = trim_rule(raw_line);
+/// The rule in `trimmed`, a line after [`trim_rule`]; `None` for a line
+/// with no rule.
+fn parse_rule_line(trimmed: &str) -> Option<(RuleAction, String)> {
     if trimmed.is_empty() {
         return None;
     }
@@ -2361,7 +2370,7 @@ mod tests {
         fs::write(
             watch_root.join(".gitignore"),
             b"# caf\xe9 menu, saved as Latin-1\n.env\n*.k\0ey\n*.key\nnotes\xff.txt\n\
-              [e\xe9]tude.txt\n",
+              [e\xe9]tude.txt\n[a-\xe9]*.bak\nx[\xe9-z]y\ncut.env\0\0\n",
         )
         .expect("rules");
 
@@ -2373,6 +2382,13 @@ mod tests {
         assert!(!filter.should_ignore(&watch_root.join("notes\u{fffd}.txt")));
         // The rest of a line with such a byte still holds.
         assert!(filter.should_ignore(&watch_root.join("etude.txt")));
+        // Such a byte comes after `z`, also in a range.
+        assert!(filter.should_ignore(&watch_root.join("b.bak")));
+        assert!(!filter.should_ignore(&watch_root.join("B.bak")));
+        assert!(!filter.should_ignore(&watch_root.join("xay")));
+        // A NUL ends a rule, as in git.
+        assert!(filter.should_ignore(&watch_root.join("cut.env")));
+        assert!(filter.should_ignore(&watch_root.join("server.k")));
     }
 
     #[test]

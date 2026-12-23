@@ -6,8 +6,9 @@
 //! inside a class; and it lets a class match a `/`. Without this, a file
 //! that a rule hides in git could go to the cloud.
 
-/// The glob for `pattern`, which has no `!` and no `/` at its ends. An
-/// error for a pattern that names nothing in git either.
+/// The glob for `pattern`, which has no `!` and no `/` at its ends. A NUL
+/// in it stands for a byte that is not UTF-8. An error for a pattern that
+/// names nothing in git either.
 pub(crate) fn glob_of(pattern: &str) -> Result<String, String> {
     let mut glob = String::with_capacity(pattern.len());
     let mut rest = pattern;
@@ -70,7 +71,14 @@ fn class(rest: &mut &str) -> Result<String, String> {
                 if to == '\\' {
                     to = next(rest)?;
                 }
-                ranges.push((from, to));
+                // A byte that is not UTF-8 comes after every ASCII letter,
+                // so a range to it holds all that follows `from`, and a
+                // range from it holds nothing.
+                match (from, to) {
+                    ('\0', _) => {}
+                    (_, '\0') => ranges.push((from, char::MAX)),
+                    _ => ranges.push((from, to)),
+                }
                 None
             }
             ('[', _) if rest.starts_with(':') => {
