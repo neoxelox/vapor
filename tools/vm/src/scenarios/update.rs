@@ -20,11 +20,12 @@ use vapor_shared::constants::service::{
 
 use super::app::CLOSE_BUTTON;
 use super::menu;
-use super::uninstall::settings_window;
+use super::settings::ADD_PROFILE;
+use super::uninstall::settings_with;
 use crate::scenario::{
     APP_PATH, CLI_PATH, CLOUD_ROOT, Ctx, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT, MAIN_WINDOW,
-    MENU_QUIT, MENU_SETTINGS, MENU_STATE_ACTION, PROCESS_TIMEOUT, SETTINGS_UNINSTALL,
-    SIDEBAR_DIAGNOSTICS, Scenario,
+    MENU_QUIT, MENU_SETTINGS, MENU_STATE_ACTION, PROCESS_TIMEOUT, SETTINGS_UNINSTALL, SETUP_CANCEL,
+    SETUP_WINDOW, SIDEBAR_DIAGNOSTICS, Scenario, SettingsTab,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -39,14 +40,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V153",
             name: "update-waits-for-window",
-            proves: "with the main window or Settings open, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes",
+            proves: "with the main window, Settings, or the setup of a profile open, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes",
             guest: GuestKind::Update,
             run: update_waits_for_window,
         },
         Scenario {
             id: "V154",
             name: "update-keeps-sync-stopped",
-            proves: "after `vapor service stop`, an install makes the app start itself again and starts no daemon, and Start sync then runs the installed build; an app that is moved away and back stays the process that it was",
+            proves: "after `vapor service stop`, an install makes the app start itself again and starts no daemon, and Start Sync then runs the installed build; an app that is moved away and back stays the process that it was",
             guest: GuestKind::Update,
             run: update_keeps_sync_stopped,
         },
@@ -56,6 +57,9 @@ pub fn scenarios() -> Vec<Scenario> {
 /// How long the app takes to start itself again after an install. macOS
 /// tells it about the change of its bundle some seconds later.
 const APP_UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longer than the first read of the daemon after a start.
+const NO_WINDOW_COMES: Duration = Duration::from_secs(5);
 
 /// Longer than the app waits for macOS to report a change of its bundle.
 const APP_STAYS: Duration = Duration::from_secs(12);
@@ -221,8 +225,9 @@ fn update_waits_for_window(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // Settings alone gives the app no Dock icon.
     ctx.click_menu_item(MENU_SETTINGS)?;
+    ctx.settings_tab(SettingsTab::General)?;
     ctx.app().wait_for(SETTINGS_UNINSTALL, None)?;
-    let settings = settings_window(ctx)?;
+    let settings = settings_with(ctx, SETTINGS_UNINSTALL)?;
     let apps = app_processes(ctx)?;
     let waits = app_log_lines(ctx, WAITS_LINE)?;
     ctx.install_previous()?;
@@ -230,7 +235,25 @@ fn update_waits_for_window(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("settings-open")?;
     ctx.app().click(CLOSE_BUTTON, Some(&settings))?;
     started_itself_again(ctx, "close of Settings", &apps)?;
-    shows_build(ctx, "close of Settings", &older)
+    shows_build(ctx, "close of Settings", &older)?;
+
+    // The setup alone, which a click on Cancel closes and no button of
+    // the window.
+    ctx.click_menu_item(MENU_SETTINGS)?;
+    ctx.settings_tab(SettingsTab::Profiles)?;
+    ctx.app().click(ADD_PROFILE, None)?;
+    ctx.app().wait_for(SETUP_WINDOW, None)?;
+    ctx.app()
+        .click(CLOSE_BUTTON, Some(&settings_with(ctx, ADD_PROFILE)?))?;
+    ctx.app().wait_gone(ADD_PROFILE, None)?;
+    let apps = app_processes(ctx)?;
+    let waits = app_log_lines(ctx, WAITS_LINE)?;
+    ctx.install()?;
+    waits_for_its_window(ctx, "setup", &apps, waits, SETUP_WINDOW)?;
+    ctx.shot("setup-open")?;
+    ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;
+    started_itself_again(ctx, "cancel of the setup", &apps)?;
+    shows_build(ctx, "cancel of the setup", &newer)
 }
 
 fn update_keeps_sync_stopped(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -262,9 +285,9 @@ fn update_keeps_sync_stopped(ctx: &mut Ctx) -> Result<(), Failure> {
         "the app that was moved away to stay the one process",
         || app_processes(ctx).is_ok_and(|now| now == apps),
     );
-    ctx.guest
-        .sh_ok(&format!("sudo mv '{aside}' '{APP_PATH}'"))?;
-    stays?;
+    // The reason of the first failure stays.
+    let back = ctx.guest.sh_ok(&format!("sudo mv '{aside}' '{APP_PATH}'"));
+    stays.and(back.map(drop))?;
     hold_for(
         APP_STAYS,
         "the app that was moved back to stay the one process",
@@ -313,17 +336,19 @@ fn started_itself_again(ctx: &mut Ctx, step: &str, before: &[u32]) -> Result<(),
     )
     .map_err(|failure| Failure::new(format!("{failure}; it runs as {now:?}, before {before:?}")))?;
     ctx.wait_menu_bar_item()?;
-    let windows: Vec<String> = ctx
-        .app()
-        .tree()?
-        .iter()
-        .filter(|node| node.role == "AXWindow")
-        .map(|node| node.title.clone().unwrap_or_default())
-        .collect();
-    ensure!(
-        windows.is_empty(),
-        "after the {step}, the app that started itself shows the windows {windows:?}"
-    );
+    // The first read of the daemon comes after the menu bar item, and it
+    // is what could open a window.
+    hold_for(
+        NO_WINDOW_COMES,
+        &format!("the app that started itself after the {step} to be one process with no window"),
+        || {
+            app_processes(ctx).is_ok_and(|processes| processes == now)
+                && ctx
+                    .app()
+                    .tree()
+                    .is_ok_and(|nodes| nodes.iter().all(|node| node.role != "AXWindow"))
+        },
+    )?;
 
     let log = ctx.app_log()?;
     let at = |line: Option<&str>| -> Option<u64> { line?.split_whitespace().next()?.parse().ok() };

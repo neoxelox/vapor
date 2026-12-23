@@ -83,7 +83,7 @@ if [[ ${#previous[@]} -eq 0 ]]; then
     exit 1
   fi
   if [[ -n "$last" ]]; then
-    echo "[release] the gate has no installer of the last release, so it stops. The update test of Tier VM installs this build over that installer, and $last is published with one. Download it, and give it to the gate:"
+    echo "[release] the gate has no installer of the last release, so it stops. The update tests of Tier VM install this build over that installer, and $last is published with one. Download it, and give it to the gate:"
     # Not in dist/: the Tier VM leg builds the installer of this version
     # there, under the same name.
     echo "  gh release download $last --pattern $installer --dir .context/previous --clobber"

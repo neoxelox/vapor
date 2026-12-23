@@ -684,7 +684,7 @@ fn uninstall_in_settings_partly(ctx: &mut Ctx) -> Result<(), Failure> {
     let files = synced_files(ctx)?;
 
     ask_in_settings(ctx)?;
-    let settings = settings_window(ctx)?;
+    let settings = settings_with(ctx, SETTINGS_UNINSTALL)?;
     ctx.app().click(UNINSTALL_CONFIRM, None)?;
     dialog(ctx)?;
     // A `vapor.json` that nobody can change makes a step fail: the
@@ -727,11 +727,11 @@ fn uninstall_in_settings_partly(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("after")
 }
 
-/// The window that shows "Uninstall Vapor…", as a selector of its title,
-/// which macOS gives it.
-pub(super) fn settings_window(ctx: &Ctx) -> Result<String, Failure> {
+/// The window that shows `control`, a control of Settings with an
+/// identifier, as a selector of its title, which macOS gives it.
+pub(super) fn settings_with(ctx: &Ctx, control: &str) -> Result<String, Failure> {
     let nodes = ctx.app().tree()?;
-    let id = SETTINGS_UNINSTALL.trim_start_matches("id=");
+    let id = control.trim_start_matches("id=");
     let title = nodes
         .iter()
         .position(|node| node.id.as_deref() == Some(id))

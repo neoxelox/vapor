@@ -70,6 +70,31 @@ private struct Hold: CustomTestStringConvertible {
         app.controller.failures["sign-in(home)"] = RecordingServiceController.Failure()
         app.controller.finishSignIn(of: "home")
       }),
+    // A window counts from the request: `isInUse` stays false here, as it
+    // does until SwiftUI puts the window on the screen.
+    Hold(
+      testDescription: "the main window is on its way",
+      begin: { $0.viewModel.openMainWindow() },
+      end: { $0.viewModel.handleMainWindowClosed() }),
+    Hold(
+      testDescription: "Settings is on its way",
+      begin: { $0.viewModel.openSettings() },
+      end: { $0.viewModel.handleWindowClosed() }),
+    Hold(
+      testDescription: "the setup is on its way",
+      begin: { app in
+        app.viewModel.healthMonitor.readNow()
+        await app.settle()
+        app.viewModel.openSetup()
+      },
+      end: { $0.viewModel.setup?.cancel() }),
+    Hold(
+      testDescription: "a sign-in ended well and opens the main window",
+      begin: { app in
+        app.viewModel.signIn(profile: "home")
+        await app.settle()
+      },
+      end: { $0.viewModel.handleMainWindowClosed() }),
     Hold(
       testDescription: "the question of an uninstall is open",
       begin: { app in
@@ -96,6 +121,53 @@ private func anUpdateWaitsForTheUserAndGoesOnAfter(hold: Hold) async throws {
 
   #expect(app.steps == ["start-installed-app", "terminate"])
   #expect(!app.controller.operations.contains("stop"))
+}
+
+@MainActor
+// One after the other: each case holds a queue that the others wait for.
+@Test(.serialized, arguments: ["restore(", "answer(", "remove("])
+func anActionThatOutlivesItsWindowEndsBeforeTheAppDoes(action: String) async throws {
+  let app = try UpdateFixture()
+  app.isReplaced = true
+  // The command runs until the test lets it end.
+  let goesOn = DispatchSemaphore(value: 0)
+  app.controller.onOperation = {
+    if $0.hasPrefix(action) {
+      goesOn.wait()
+    }
+  }
+  let held: DispatchQueue
+  switch action {
+  case "restore(":
+    held = AppShellViewModel.trashQueue
+    app.viewModel.restore(
+      TrashItem(
+        id: TrashItem.ID(profileId: "home", location: .device, entry: "1"),
+        originalPath: "/home/1.txt", restoresTo: "/home/1.txt"))
+  case "answer(":
+    held = AppShellViewModel.answerQueue
+    app.answerAQuestion()
+  default:
+    held = AppShellViewModel.profilesQueue
+    app.viewModel.retryRemoval(
+      OpenRemoval(
+        id: "home",
+        waitsFor: RemovalWait(code: VaporConstants.Profile.removalWaitsForState, message: "busy")))
+  }
+
+  app.viewModel.lookForUpdate()
+  // Every queue but the one that the command holds, twice: a look that
+  // did not wait for the command has come through then.
+  let free = app.viewModel.actionQueues.filter { $0 !== held }
+  for queue in free + free {
+    await app.settle(queue)
+  }
+  #expect(app.steps.isEmpty)
+
+  goesOn.signal()
+  await app.settle()
+  #expect(app.steps == ["start-installed-app", "terminate"])
+  #expect(app.operationsAtTheStart?.contains { $0.hasPrefix(action) } == true)
 }
 
 @MainActor
@@ -153,15 +225,36 @@ func quitVaporEndsVaporAlsoWhenAnUpdateWaits() async throws {
   app.viewModel.lookForUpdate()
   await app.settle()
 
-  // The menu closes, and its item Quit Vapor acts.
+  // The menu closes, and then its item Quit Vapor acts.
   app.isInUse = false
-  app.viewModel.choose(.quit)
   app.viewModel.goOnWithUpdate()
+  app.viewModel.choose(.quit)
+  // From the click on, and not from the first step of the quit.
+  #expect(app.viewModel.isQuitting)
   await app.untilTheAppEnds()
   await app.settle()
 
   #expect(app.steps == ["terminate"])
   #expect(app.controller.operations == ["stop"])
+}
+
+@MainActor
+@Test
+func aQuitWhileTheInstalledAppStartsDoesNotStopTheDaemonOfThatApp() async throws {
+  let app = try UpdateFixture()
+  app.isReplaced = true
+  app.startWaits = true
+  app.viewModel.lookForUpdate()
+  await app.settle()
+  #expect(app.steps == ["start-installed-app"])
+
+  app.viewModel.choose(.quit)
+  await app.settle()
+  app.endStart()
+  await app.settle()
+
+  #expect(app.steps == ["start-installed-app", "terminate"])
+  #expect(app.controller.operations.isEmpty)
 }
 
 @MainActor
@@ -238,6 +331,16 @@ private final class UpdateFixture {
     set { macOS.startFailure = newValue }
   }
 
+  /// Whether macOS takes its time to report the start.
+  var startWaits: Bool {
+    get { macOS.startWaits }
+    set { macOS.startWaits = newValue }
+  }
+
+  func endStart() {
+    macOS.endStart()
+  }
+
   /// The starts and the ends of the app, in their order.
   var steps: [String] { macOS.steps }
 
@@ -246,11 +349,28 @@ private final class UpdateFixture {
 
   func settle() async {
     await app.settle()
+    await untilTheLookEnds()
+  }
+
+  func settle(_ queue: DispatchQueue) async {
+    await app.settle(queue)
   }
 
   /// `settle` also waits for the end of each sign-in.
   func untilTheLookEnds() async {
-    await app.settle(app.viewModel.lifecycleQueue)
+    for queue in viewModel.actionQueues {
+      await app.settle(queue)
+    }
+  }
+
+  /// Answers the one question of the daemon.
+  func answerAQuestion() {
+    let option = OpenQuestion.Option(key: "keep-local", label: "Keep this one", loss: .nothing)
+    let question = OpenQuestion(
+      profileId: "home", number: 1, kind: "type-mismatch", scope: "path", path: "/home/1",
+      text: "Which one stays?", options: [option])
+    controller.questions = [question]
+    viewModel.answer(question, with: option)
   }
 
   /// Waits on a thread of its own, so that no thread of a test is held.
@@ -289,6 +409,8 @@ private final class FakeMacOS: InstalledAppStarting, AppRuntimeControlling {
   private let controller: RecordingServiceController
   var isInUse = false
   var startFailure: (any Error)?
+  var startWaits = false
+  private(set) var endStart: () -> Void = {}
   var steps: [String] = []
   var operationsAtTheStart: [String]?
   var onTerminate: () -> Void = {}
@@ -300,7 +422,10 @@ private final class FakeMacOS: InstalledAppStarting, AppRuntimeControlling {
   func startInstalledApp(_ done: @escaping @MainActor ((any Error)?) -> Void) {
     steps.append("start-installed-app")
     operationsAtTheStart = controller.operations
-    done(startFailure)
+    endStart = { [startFailure] in done(startFailure) }
+    if !startWaits {
+      endStart()
+    }
   }
 
   func terminateApplication() {

@@ -238,7 +238,12 @@ nothing else:
   This is no trust check. Whoever can write the bundle already runs at
   the next login.
 - The app waits while a window or its menu is open, a sign-in waits for
-  the browser, or "Uninstall Vapor…" asks or runs.
+  the browser, or "Uninstall Vapor…" asks or runs. A window counts from
+  the click that asks for it. An action that was clicked ends first,
+  also a restore that goes on after its window closed.
+- Quit Vapor wins over an update that waits. In the tenths of a second
+  in which the new app already starts, Quit Vapor does nothing: it would
+  stop the daemon and leave the new app.
 - It opens the bundle as a new instance with the argument
   `--after-update <process id>`, and ends when macOS has started it.
   The new app waits for that process to end, up to 10 seconds, before

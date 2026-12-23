@@ -29,15 +29,35 @@ extension AppShellViewModel {
 
   /// Something in the bundle changed. Starts the installed build when it
   /// is another one, whole, and nobody uses this one. The look runs
-  /// behind the actions that were clicked, so each of them ends first.
+  /// behind the actions that were clicked, on each of their queues, so
+  /// every one of them ends first: a restore can go on for minutes after
+  /// its window closed.
   public func lookForUpdate() {
     guard let isReplaced = bundleIsReplaced else {
       return
     }
-    lifecycleQueue.async { [weak self] in
+    Self.run(behind: actionQueues[...]) { [weak self] in
       let isReplaced = isReplaced()
       DispatchQueue.main.async { self?.take(isReplaced: isReplaced) }
     }
+  }
+
+  /// The queues of the actions that change something. The setup has one of
+  /// its own, and it holds an update back as long as it is open.
+  var actionQueues: [DispatchQueue] {
+    [lifecycleQueue, Self.answerQueue, Self.trashQueue, Self.profilesQueue]
+  }
+
+  /// Runs `look` once each of `queues` has done what it has now. It goes
+  /// from one to the next and holds none.
+  private nonisolated static func run(
+    behind queues: ArraySlice<DispatchQueue>, _ look: @escaping @Sendable () -> Void
+  ) {
+    guard let queue = queues.first else {
+      look()
+      return
+    }
+    queue.async { run(behind: queues.dropFirst(), look) }
   }
 
   /// Something that can hold an update back ended: a window or the menu
@@ -46,6 +66,12 @@ extension AppShellViewModel {
     if updateWaits {
       lookForUpdate()
     }
+  }
+
+  /// A window with a title bar closed, whichever it was.
+  public func handleWindowClosed() {
+    settingsWereOpened = false
+    goOnWithUpdate()
   }
 
   private func take(isReplaced: Bool) {
@@ -82,8 +108,11 @@ extension AppShellViewModel {
   }
 
   /// The new app opens no window, so a window of this one would vanish
-  /// in front of the user, with what was typed into it.
+  /// in front of the user, with what was typed into it. A window that was
+  /// asked for counts from the request: SwiftUI can take a second to put
+  /// it on the screen.
   private func mayEndForUpdate(_ starter: any InstalledAppStarting) -> Bool {
-    !isQuitting && !starter.isInUse && signInCancellations.isEmpty && uninstallFlow == .idle
+    let hasWindow = isMainWindowOpen || setup != nil || settingsWereOpened || starter.isInUse
+    return !hasWindow && !isQuitting && signInCancellations.isEmpty && uninstallFlow == .idle
   }
 }

@@ -24,7 +24,9 @@ public final class AppShellViewModel: ObservableObject {
   /// What ends the walk of the ignored paths that runs.
   var ignoredWalk: VaporCLICancellation?
   /// The setup window, while it is open.
-  @Published public internal(set) var setup: SetupModel?
+  @Published public internal(set) var setup: SetupModel? {
+    didSet { goOnWithUpdate() }
+  }
   /// The Profiles tab of the Settings window.
   @Published public internal(set) var profilesPane = ProfilesPane()
   /// The `trash` group of `vapor.json`, for the Trash tab of the Settings
@@ -79,6 +81,8 @@ public final class AppShellViewModel: ObservableObject {
   var startsInstalledApp = false
   /// The user quits Vapor, so no update starts it again.
   var isQuitting = false
+  /// Settings was asked for, and no window closed since.
+  var settingsWereOpened = false
   /// Puts the main window on the screen. The app sets it, because only
   /// SwiftUI opens the window of a scene.
   public var presentMainWindow: () -> Void = {}

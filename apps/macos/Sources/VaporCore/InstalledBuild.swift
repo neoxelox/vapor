@@ -123,13 +123,14 @@ public final class BundleWatcher {
     else {
       return nil
     }
-    self.stream = stream
     FSEventStreamSetDispatchQueue(stream, queue)
     guard FSEventStreamStart(stream) else {
       FSEventStreamInvalidate(stream)
       FSEventStreamRelease(stream)
       return nil
     }
+    // Last: with the property set, a failure would also run `deinit`.
+    self.stream = stream
   }
 
   deinit {

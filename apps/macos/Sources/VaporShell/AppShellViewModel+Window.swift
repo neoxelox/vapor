@@ -28,6 +28,7 @@ extension AppShellViewModel {
   public func handleMainWindowClosed() {
     isMainWindowOpen = false
     userOpensMainWindow = false
+    goOnWithUpdate()
     // The setup window keeps the app in the Dock.
     guard setup == nil else {
       return
@@ -70,11 +71,11 @@ extension AppShellViewModel {
   }
 
   public func openSettings() {
+    settingsWereOpened = true
     presentSettings()
   }
 
   public func handleQuitFromMenuBar() async {
-    isQuitting = true
     // Drain the health tick off the main actor first: `stop()` blocks on
     // the health queue behind any in-flight `vapor service status`, which
     // could otherwise beachball the main thread. Running it on

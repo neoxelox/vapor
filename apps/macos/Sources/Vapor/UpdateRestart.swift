@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import VaporCore
 import VaporShell
 
@@ -10,6 +11,7 @@ final class UpdateRestart: InstalledAppStarting {
   private let bundleURL = Bundle.main.bundleURL
   private let menuIsOpen: () -> Bool
   private var watcher: BundleWatcher?
+  private var observers: [AnyCancellable] = []
   /// The app was hidden with a window open. macOS then says that none of
   /// its windows is visible.
   private var hidesWindow = false
@@ -24,26 +26,25 @@ final class UpdateRestart: InstalledAppStarting {
       StructuredLogger(component: "app-lifecycle").warning(
         "macOS gave no watch on the app bundle; after an update, Vapor has to be quit and opened")
     }
-    // The window that closes is on the screen until the next turn.
-    NotificationCenter.default.addObserver(
-      forName: NSWindow.willCloseNotification, object: nil, queue: .main
-    ) { [weak viewModel] _ in
-      DispatchQueue.main.async { viewModel?.goOnWithUpdate() }
-    }
-    NotificationCenter.default.addObserver(
-      forName: NSApplication.willHideNotification, object: nil, queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated { self?.hidesWindow = Self.hasOpenWindow }
-    }
-    NotificationCenter.default.addObserver(
-      forName: NSApplication.didUnhideNotification, object: nil, queue: .main
-    ) { [weak self, weak viewModel] _ in
-      MainActor.assumeIsolated {
+    let center = NotificationCenter.default
+    observers = [
+      center.publisher(for: NSWindow.willCloseNotification).sink { [weak viewModel] closing in
+        guard let window = closing.object as? NSWindow, window.styleMask.contains(.titled) else {
+          return
+        }
+        // It is on the screen until the next turn.
+        DispatchQueue.main.async { viewModel?.handleWindowClosed() }
+      },
+      center.publisher(for: NSApplication.willHideNotification).sink { [weak self] _ in
+        self?.hidesWindow = Self.hasOpenWindow
+      },
+      center.publisher(for: NSApplication.didUnhideNotification).sink {
+        [weak self, weak viewModel] _ in
         self?.hidesWindow = false
         // The window can have closed while the app was hidden.
         viewModel?.goOnWithUpdate()
-      }
-    }
+      },
+    ]
     // An install can have ended between the start of this process and
     // the watch.
     viewModel.lookForUpdate()
