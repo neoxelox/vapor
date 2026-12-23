@@ -1529,13 +1529,15 @@ pub fn look_at_local_root(
 /// Whether an entry of a sync root says nothing about the files of the
 /// user: what Vapor itself puts there, and what an OS writes by itself
 /// into a folder or keeps at the root of a volume. An AppleDouble file is
-/// what the name after its prefix is.
+/// what the name after its prefix is, and `._.` is the one of the root of
+/// a volume.
 pub fn is_no_file_of_the_user(name: &str) -> bool {
     use constants::filtering;
     let name = name
         .strip_prefix(filtering::APPLE_DOUBLE_PREFIX)
         .unwrap_or(name);
-    crate::path_filter::is_internal_name(name)
+    name == "."
+        || crate::path_filter::is_internal_name(name)
         || filtering::is_os_folder_file(name)
         || filtering::is_os_volume_folder(name)
 }
