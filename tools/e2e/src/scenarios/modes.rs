@@ -2184,7 +2184,7 @@ fn old_local_root_respelled(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.ok(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--local",
         &home.local.to_string_lossy(),
     ])?;
