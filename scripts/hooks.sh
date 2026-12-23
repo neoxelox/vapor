@@ -63,19 +63,29 @@ set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 
-# Every worktree of the clone runs this hook. A branch from before that
-# file has no lock to take.
-if [[ -f "$REPO_ROOT/scripts/heavy.sh" ]]; then
+# Every worktree of the clone runs this hook. A branch from before
+# parts.sh checks the whole repository, and one from before heavy.sh has
+# no lock to take.
+changed=()
+takes_a_lane=true
+if [[ -f "$REPO_ROOT/scripts/parts.sh" ]]; then
+  changed=(--changed)
+  # A commit of documents only compiles nothing, so it waits for nobody.
+  # With nothing staged the parts are those of the checkout, and they do
+  # not say what the commit holds.
+  # shellcheck source=scripts/parts.sh
+  source "$REPO_ROOT/scripts/parts.sh"
+  if ! git diff --cached --quiet && [[ "$(vapor_changed_parts)" == docs ]]; then
+    takes_a_lane=false
+  fi
+fi
+if [[ "$takes_a_lane" == true && -f "$REPO_ROOT/scripts/heavy.sh" ]]; then
   # shellcheck source=scripts/heavy.sh
   source "$REPO_ROOT/scripts/heavy.sh"
   vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
 fi
 
 cd "$REPO_ROOT"
-
-# A branch from before that file checks the whole repository.
-changed=()
-[[ ! -f "$REPO_ROOT/scripts/parts.sh" ]] || changed=(--changed)
 
 echo "Linting source files..."
 "$REPO_ROOT/scripts/lint.sh" ${changed[@]+"${changed[@]}"}

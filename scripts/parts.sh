@@ -7,8 +7,8 @@
 #   vapor_parts
 #       Reads changed files, one on a line as `<status><tab><path>`, and
 #       prints the parts of the repository to check, one on a line.
-#   vapor_changed_files
-#       The files of the next commit in that form.
+#   vapor_changed_parts
+#       The parts to check for the next commit.
 #
 # The parts are finer than the classes:
 #
@@ -174,15 +174,32 @@ vapor_changed_files() {
   printf '%s\n' "$files"
 }
 
-# The parts of the next commit. When git does not say what changed, that
-# is everything.
+# The files that this branch changes, in the same form: the index against
+# the commit where the branch left `main`.
+vapor_branch_files() {
+  local base
+  base="$(git -C "$VAPOR_PARTS_ROOT" merge-base HEAD origin/main 2>/dev/null)" || return 1
+  git -C "$VAPOR_PARTS_ROOT" -c core.quotePath=false diff --cached --name-status --no-renames "$base"
+}
+
+# The parts to check for the next commit. With nothing staged in a clean
+# checkout they are those of the whole branch, after the line `branch`:
+# that is an amend after a rebase, which brought other code under the
+# branch. When git gives no answer, it is everything.
 vapor_changed_parts() {
   local files
-  if files="$(vapor_changed_files)"; then
-    printf '%s\n' "$files" | vapor_parts
-  else
-    echo "everything (git does not say what changed)"
+  if ! files="$(vapor_changed_files)"; then
+    echo "everything git does not say what changed"
+    return
   fi
+  if [[ -z "$files" ]]; then
+    echo branch
+    if ! files="$(vapor_branch_files)"; then
+      echo "everything git knows no commit that this branch shares with origin/main"
+      return
+    fi
+  fi
+  printf '%s\n' "$files" | vapor_parts
 }
 
 # The names of the parts of a kind: `vapor_names_of 'crate|reader' "$parts"`.
@@ -191,11 +208,17 @@ vapor_has_part() { grep -qE "^$1( |\$)" <<<"$2"; }
 
 # The line of `--changed`: vapor_say_plan <step> <parts> <what runs>.
 vapor_say_plan() {
-  local parts
+  local parts what="the next commit changes"
+  if vapor_has_part branch "$2"; then
+    what="nothing is staged, so this checks the whole branch, which changes"
+  fi
   parts="$(awk '
     $1 == "everything" { sub(/^everything /, ""); all = all sep $0; sep = ", "; next }
-    $1 == "docs" { next }
+    $1 == "docs" || $1 == "branch" { next }
     { print }
     END { if (all) print "files of the whole repository (" all ")" }' <<<"$2" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
-  echo "[$1] the next commit changes ${parts:-documents only}. This runs $3. CI runs every check before a merge."
+  if [[ -z "$parts" ]]; then
+    if vapor_has_part docs "$2"; then parts="documents only"; else parts="nothing"; fi
+  fi
+  echo "[$1] $what $parts. This runs $3. CI runs every check before a merge."
 }

@@ -12,8 +12,9 @@ mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 #   docs       the text checks only: what a change to documents needs, and
 #              what CI runs when a change touches no code (scripts/scope.sh)
 #   --changed  what the next commit needs: the staged files, or every
-#              change of the checkout when nothing is staged. The
-#              pre-commit hook runs this, and CI runs every check.
+#              change of the checkout when nothing is staged, or the whole
+#              branch when the checkout is clean. The pre-commit hook runs
+#              this, and CI runs every check.
 MODE="${1:-all}"
 case "$MODE" in
   all | docs | --changed) ;;
