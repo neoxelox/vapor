@@ -152,6 +152,7 @@ func anActionThatOutlivesItsWindowEndsBeforeTheAppDoes(action: String) async thr
     app.viewModel.retryRemoval(
       OpenRemoval(
         id: "home",
+        name: "Home",
         waitsFor: RemovalWait(code: VaporConstants.Profile.removalWaitsForState, message: "busy")))
   }
 
