@@ -1566,13 +1566,13 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 &storage,
                 &id,
                 profiles_cmd::RemovalHost {
-                    confirm: &mut |profile| {
+                    confirm: &mut |question| {
                         if yes {
                             return Ok(true);
                         }
                         profiles_cmd::Prompter::confirm(
                             &mut profiles_cmd::TerminalPrompter,
-                            &profiles_cmd::remove_question(profile),
+                            question,
                         )
                     },
                     keep_the_daemon_out:

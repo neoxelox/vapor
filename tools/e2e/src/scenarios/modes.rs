@@ -18,7 +18,7 @@ use crate::scenario::{
 };
 use crate::scenarios::resilience::{large_payload, staged_bytes};
 use crate::scenarios::structure::inode_of;
-use crate::scenarios::sync::start_primary;
+use crate::scenarios::sync::{set_mode, start_primary};
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -309,6 +309,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: profile_removal_survives_a_stop,
+        },
+        Scenario {
+            id: "S247",
+            name: "profile-removal-asked-for-again",
+            proves: "a removal that cannot delete the sync state stays open, and vapor profiles list --json shows it with the name of the profile; each later vapor profiles remove names both folders as the first one did, in the JSON, which has the name too, and in the text, and ends the removal once nothing is in its way; no file on either side is touched",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: profile_removal_asked_for_again,
         },
         Scenario {
             id: "S214",
@@ -2597,6 +2605,93 @@ fn profile_removal_survives_a_stop(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.set_oracle(OracleMode::Skip(
         "the profiles are removed; their files are compared above".to_string(),
     ));
+    Ok(())
+}
+
+/// Every request for a removal names the profile and both folders, also
+/// one that comes after `vapor.json` forgot them.
+fn profile_removal_asked_for_again(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    let (mut work, local, cloud) = profile_on_disk(ctx, "work");
+    work["name"] = "Work".into();
+    cli.config_set("profiles", &serde_json::json!([work]).to_string())?;
+    let daemon = ctx.start_daemon()?;
+    write_file(&local.join("kept.txt"), "kept\n")?;
+    ctx.wait_exists(&cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(daemon)?;
+
+    // A folder that nobody may change, so the removal cannot delete it.
+    ctx.allow_warning("The removal of a profile is not over");
+    let state = home.state_db().with_file_name("profiles").join("work");
+    set_mode(&state, 0o555)?;
+    let asked = ask_for_the_removal_twice(&cli, &local, &cloud);
+    // Always, so that the sandbox can be deleted.
+    set_mode(&state, 0o755)?;
+    asked?;
+
+    let over = cli.json(&["profiles", "remove", "work", "--yes", "--json"])?;
+    names_both_folders(&over, &local, &cloud)?;
+    ensure!(
+        over["ending"] == false && over["name"] == "Work" && !state.exists(),
+        "the removal does not end, or loses its name, once nothing is in its way: {over}"
+    );
+    for root in [&local, &cloud] {
+        ensure!(
+            read_string(&root.join("kept.txt"))? == "kept\n",
+            "the removal touched {}",
+            root.display()
+        );
+    }
+    ctx.set_oracle(OracleMode::Skip(
+        "the profile is removed; its files are compared above".to_string(),
+    ));
+    Ok(())
+}
+
+fn ask_for_the_removal_twice(cli: &Cli, local: &Path, cloud: &Path) -> Result<(), Failure> {
+    let mut answers = Vec::new();
+    for request in ["the first", "the second"] {
+        let open = cli.json(&["profiles", "remove", "work", "--yes", "--json"])?;
+        ensure!(
+            open["ending"] == true && open["waitsFor"]["code"] == "state",
+            "{request} request says that the removal is over: {open}"
+        );
+        names_both_folders(&open, local, cloud)?;
+        answers.push(open);
+    }
+    ensure!(
+        answers.iter().all(|answer| answer["name"] == "Work"),
+        "an answer does not name the profile: {answers:?}"
+    );
+    let removals = cli.json(&["profiles", "list", "--json"])?["removals"].clone();
+    ensure!(
+        removals[0]["id"] == "work" && removals[0]["name"] == "Work",
+        "profiles list does not name the profile that goes: {removals}"
+    );
+    let text = cli.ok(&["profiles", "remove", "work", "--yes"])?;
+    let stay = format!(
+        "The files stay: {} and {}.",
+        local.display(),
+        cloud.display()
+    );
+    ensure!(
+        text.contains(&stay),
+        "the text does not name both folders: {text}"
+    );
+    Ok(())
+}
+
+fn names_both_folders(
+    answer: &serde_json::Value,
+    local: &Path,
+    cloud: &Path,
+) -> Result<(), Failure> {
+    ensure!(
+        answer["localRoot"] == local.to_string_lossy().as_ref()
+            && answer["cloudRoot"] == cloud.to_string_lossy().as_ref(),
+        "the answer does not name both folders: {answer}"
+    );
     Ok(())
 }
 

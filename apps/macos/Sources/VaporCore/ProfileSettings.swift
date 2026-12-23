@@ -34,11 +34,19 @@ public struct RemovalWait: Equatable, Sendable {
 /// only when the removal is over.
 public struct OpenRemoval: Equatable, Identifiable, Sendable {
   public var id: String
+  /// The name that the profile had, for the words of the tab.
+  public var name: String
   public var waitsFor: RemovalWait
+  /// Whether `vapor.json` names another profile with this id, as after an
+  /// edit by hand. The command that tries the removal again would remove
+  /// that profile, and it asks nothing.
+  public var isIDTaken: Bool
 
-  public init(id: String, waitsFor: RemovalWait) {
+  public init(id: String, name: String, waitsFor: RemovalWait, isIDTaken: Bool = false) {
     self.id = id
+    self.name = name
     self.waitsFor = waitsFor
+    self.isIDTaken = isIDTaken
   }
 }
 
@@ -72,6 +80,7 @@ public struct RemovedProfile: Equatable, Sendable {
   public var id: String
   /// The name that the profile had, for the words of the tab.
   public var name: String
+  /// `nil` for a folder that nobody knows any more.
   public var localRoot: String?
   public var cloudRoot: String?
   /// What the end of the removal waits for, `nil` when it is over.

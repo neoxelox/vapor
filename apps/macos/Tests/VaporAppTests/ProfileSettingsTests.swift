@@ -322,7 +322,8 @@ func aRemovalThatIsNotOverIsListedAndReadAgainWithEachLookAtTheDaemon() async th
   app.viewModel.askRemoval(of: work)
   app.viewModel.confirmProfileQuestion()
   await app.settle()
-  #expect(app.viewModel.profilesPane.removals == [OpenRemoval(id: "work", waitsFor: waits)])
+  let open = OpenRemoval(id: "work", name: "Work", waitsFor: waits)
+  #expect(app.viewModel.profilesPane.removals == [open])
   #expect(app.viewModel.profilesPane.removed?.waitsFor == waits)
 
   let reads = app.count("removals")
@@ -332,10 +333,38 @@ func aRemovalThatIsNotOverIsListedAndReadAgainWithEachLookAtTheDaemon() async th
 
   // The same command tries again, and the row goes when it is over.
   app.controller.removalWaits = [:]
-  app.viewModel.retryRemoval(OpenRemoval(id: "work", waitsFor: waits))
+  app.viewModel.retryRemoval(open)
   await app.settle()
   #expect(app.count("remove(work)") == 2)
   #expect(app.viewModel.profilesPane.removals.isEmpty)
+  let removed = try #require(app.viewModel.profilesPane.removed)
+  #expect(removed.name == "Work")
+  #expect(removed.waitsFor == nil)
+  let stay = app.viewModel.whereFilesStay(after: removed)
+  #expect(stay == "The files stay in /Users/alice/Work and in /Work.")
+
+  // Only the folder that is known, and never a word for the other one.
+  var known = removed
+  known.localRoot = nil
+  #expect(app.viewModel.whereFilesStay(after: known) == "The files stay in /Work.")
+  known.cloudRoot = nil
+  #expect(app.viewModel.whereFilesStay(after: known) == "The files on both sides stay.")
+}
+
+/// The command that tries a removal again takes the profile in
+/// `vapor.json` first, and it asks nothing.
+@MainActor
+@Test
+func aRemovalWhoseIDAnotherProfileHasIsNotTriedAgain() async throws {
+  let app = try await ProfilesApp()
+  let waits = RemovalWait(
+    code: VaporConstants.Profile.removalWaitsForState, message: "a file cannot be deleted")
+
+  app.viewModel.retryRemoval(
+    OpenRemoval(id: "work", name: "Old work", waitsFor: waits, isIDTaken: true))
+  await app.settle()
+  #expect(app.count("remove(work)") == 0)
+  #expect(app.viewModel.settingsProfiles.contains(work))
 }
 
 @MainActor

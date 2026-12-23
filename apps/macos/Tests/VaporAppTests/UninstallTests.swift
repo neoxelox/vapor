@@ -179,7 +179,7 @@ func whileTheCommandRunsSettingsReadsNothingAndChangesNothing() async throws {
   app.viewModel.profilesTabAppeared()
   app.viewModel.profilesPane.removals = [
     OpenRemoval(
-      id: "work",
+      id: "work", name: "Work",
       waitsFor: RemovalWait(code: VaporConstants.Profile.removalWaitsForState, message: "busy"))
   ]
   app.viewModel.apply(

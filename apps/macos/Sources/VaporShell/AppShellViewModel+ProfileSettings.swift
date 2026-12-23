@@ -367,7 +367,7 @@ extension AppShellViewModel {
     case .signOut(let profile, _):
       signOut(profile.id)
     case .remove(let profile):
-      remove(profile.id, named: profile.name)
+      remove(profile.id)
     case .folder(let folder, let profile):
       setFolder(folder, of: profile)
     case .folderStopped:
@@ -419,10 +419,13 @@ extension AppShellViewModel {
 
   /// A removal that is not over is tried again with the same command.
   public func retryRemoval(_ removal: OpenRemoval) {
-    remove(removal.id, named: removal.id)
+    guard !removal.isIDTaken else {
+      return
+    }
+    remove(removal.id)
   }
 
-  private func remove(_ profile: String, named name: String) {
+  private func remove(_ profile: String) {
     guard mayUseTheRuntimeDirectory else {
       return
     }
@@ -435,8 +438,7 @@ extension AppShellViewModel {
       }
       self.profilesPane.end(profile)
       switch result {
-      case .success(var removed):
-        removed.name = name
+      case .success(let removed):
         self.profilesPane.removed = removed
         self.profilesPane.selectedID = nil
       case .failure(VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _)):
@@ -446,6 +448,19 @@ extension AppShellViewModel {
         break
       }
       self.readRemovals()
+    }
+  }
+
+  /// Where the files of a removed profile stay. A folder that nobody
+  /// knows any more is left out.
+  public func whereFilesStay(after removed: RemovedProfile) -> String {
+    switch (removed.localRoot, removed.cloudRoot) {
+    case (let local?, let cloud?):
+      localized("profiles_settings_removed_files_format", local, cloud)
+    case (let folder?, nil), (nil, let folder?):
+      localized("profiles_settings_removed_files_one_format", folder)
+    case (nil, nil):
+      localized("profiles_settings_removed_files_unknown")
     }
   }
 

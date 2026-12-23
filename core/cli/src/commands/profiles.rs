@@ -185,6 +185,7 @@ pub struct ProfilesListReport {
 #[serde(rename_all = "camelCase")]
 pub struct OpenRemoval {
     pub id: String,
+    pub name: String,
     pub waits_for: WaitsFor,
 }
 
@@ -400,6 +401,7 @@ pub fn list(config_path: &Path, storage: &ProfileStorage) -> ProfilesListReport 
         removals: removals
             .into_iter()
             .map(|order| OpenRemoval {
+                name: order.name.unwrap_or_else(|| order.profile_id.clone()),
                 id: order.profile_id,
                 waits_for: order.waits_for.unwrap_or_else(WaitsFor::work),
             })
@@ -2001,7 +2003,9 @@ fn checked_settings(settings: &Settings) -> Result<CheckedSettings, ProfilesErro
 #[serde(rename_all = "camelCase")]
 pub struct RemoveOutcome {
     pub removed: String,
-    /// The folders stay where they are; this names them.
+    pub name: String,
+    /// The folders stay where they are; this names the ones that are
+    /// known.
     pub local_root: Option<String>,
     pub cloud_root: Option<String>,
     /// Whether the sync state or the sign-in is still here. The daemon
@@ -2015,6 +2019,10 @@ pub struct RemoveOutcome {
     /// The places of its trash that could not be read, where such files
     /// can be too.
     pub unread_trash: Vec<UnreadPlaceJson>,
+    /// Whether an earlier removal of the id, of another profile, was
+    /// open. For the text alone.
+    #[serde(skip)]
+    pub ends_an_earlier_one: bool,
 }
 
 impl RemoveOutcome {
@@ -2037,11 +2045,16 @@ impl RemoveOutcome {
                 waits_for.message
             ),
         };
-        out.push_str(&format!(
-            "The files stay: {} and {}.\n",
-            self.local_root.as_deref().unwrap_or("(no local folder)"),
-            self.cloud_root.as_deref().unwrap_or("(no cloud folder)"),
-        ));
+        if self.ends_an_earlier_one {
+            out.push_str(&format!(
+                "An earlier removal of {id} was not over; it ends with this one.\n"
+            ));
+        }
+        out.push_str(&match (&self.local_root, &self.cloud_root) {
+            (Some(local), Some(cloud)) => format!("The files stay: {local} and {cloud}.\n"),
+            (Some(folder), None) | (None, Some(folder)) => format!("The files stay: {folder}.\n"),
+            (None, None) => "The files on both sides stay.\n".to_string(),
+        });
         for folder in &self.trash {
             out.push_str(&format!(
                 "Files that Vapor removed for this profile are still in {}. {}\n",
@@ -2067,8 +2080,10 @@ impl RemoveOutcome {
     }
 }
 
-/// The question `remove` asks on a terminal.
-pub fn remove_question(profile: &ProfileRow) -> String {
+/// The question `remove` asks on a terminal. An earlier removal of the
+/// same id can be open while `vapor.json` names the id again, for
+/// another profile: the one that goes now.
+fn remove_question(profile: &ProfileRow, ends_an_earlier_one: bool) -> String {
     if profile.problem.as_deref() == Some(LEFT_THE_CONFIGURATION) {
         return format!(
             "Profile {} is not in vapor.json any more. Remove what Vapor still keeps about it \
@@ -2076,12 +2091,16 @@ pub fn remove_question(profile: &ProfileRow) -> String {
             profile.id
         );
     }
-    format!(
+    let mut question = format!(
         "Remove profile {}? Vapor stops syncing {} with {}. The files on both sides stay.",
         profile.id,
         profile.local_root.as_deref().unwrap_or("its local folder"),
         profile.cloud_root.as_deref().unwrap_or("its cloud folder"),
-    )
+    );
+    if ends_an_earlier_one {
+        question.push_str(" An earlier removal of this id is not over; this command ends it too.");
+    }
+    question
 }
 
 /// What a row says about a profile that `vapor.json` no longer names
@@ -2140,7 +2159,9 @@ fn removable_profile(
         .or_else(|| {
             let order = profile_removal::read_order(&storage.state, profile_id)?;
             Some(ProfileRow {
+                name: order.name.unwrap_or_else(|| profile_id.to_string()),
                 provider: order.provider.unwrap_or_default(),
+                local_root: order.local_root,
                 cloud_root: order.cloud_root,
                 ..left_the_configuration(profile_id)
             })
@@ -2150,8 +2171,8 @@ fn removable_profile(
 
 /// What a removal needs from the host. A test gives its own.
 pub struct RemovalHost<'a> {
-    /// Asks the person whether the profile goes.
-    pub confirm: &'a mut dyn FnMut(&ProfileRow) -> io::Result<bool>,
+    /// Asks the person the question whether the profile goes.
+    pub confirm: &'a mut dyn FnMut(&str) -> io::Result<bool>,
     /// Takes the lock that a daemon holds for its whole life, so that
     /// none starts during the removal.
     pub keep_the_daemon_out: &'a dyn Fn() -> Result<SingletonLock, SingletonLockError>,
@@ -2174,7 +2195,10 @@ pub fn remove(
     host: RemovalHost<'_>,
 ) -> Result<RemoveOutcome, ProfilesError> {
     let (config, profile) = find_removable(config_path, storage, profile_id)?;
-    if !(host.confirm)(&profile)? {
+    let ends_an_earlier_one = profile_removal::is_in_the_configuration(&config, &profile.id)
+        && profile_removal::read_order(&storage.state, &profile.id)
+            .is_some_and(|order| order.committed);
+    if !(host.confirm)(&remove_question(&profile, ends_an_earlier_one))? {
         return Err(ProfilesError::Declined);
     }
     let began = (host.now)();
@@ -2193,12 +2217,14 @@ pub fn remove(
     let waits_for = end_the_removal(storage, profile_id, host, began);
     Ok(RemoveOutcome {
         removed: profile.id,
+        name: profile.name,
         local_root: profile.local_root,
         cloud_root: profile.cloud_root,
         ending: waits_for.is_some(),
         waits_for,
         trash: folders,
         unread_trash: unread,
+        ends_an_earlier_one,
     })
 }
 
@@ -2245,13 +2271,15 @@ fn order_the_removal(
         }
         let is_in_the_file = profile_removal::is_in_the_configuration(&config, &profile.id);
         // An earlier removal of the id that is not over still stands.
-        let stands = profile_removal::read_order(&storage.state, &profile.id)
-            .is_some_and(|order| order.committed);
+        let earlier = profile_removal::read_order(&storage.state, &profile.id)
+            .filter(|order| order.committed);
         let mut order = RemovalOrder {
             profile_id: profile.id.clone(),
             provider: Some(profile.provider.clone()).filter(|provider| !provider.is_empty()),
+            name: Some(profile.name.clone()),
+            local_root: profile.local_root.clone(),
             cloud_root: profile.cloud_root.clone(),
-            committed: stands || !is_in_the_file,
+            committed: earlier.is_some() || !is_in_the_file,
             waits_for: None,
         };
         profile_removal::write_order(&storage.state, &order)?;
@@ -2272,12 +2300,16 @@ fn order_the_removal(
                 order.committed = true;
                 let _ = profile_removal::write_order(&storage.state, &order);
             }
-            // An order that is not committed, and whose profile is in the
-            // file, orders nothing, so one that stays here does no harm.
-            Err(_) if !stands => {
-                let _ = profile_removal::delete_order(&storage.state, &profile.id);
+            // The profile stays in the file, so the order must not name
+            // it: the earlier one comes back. With no earlier one, an
+            // order that is not committed and whose profile is in the
+            // file orders nothing, so one that stays here does no harm.
+            Err(_) => {
+                let _ = match &earlier {
+                    Some(earlier) => profile_removal::write_order(&storage.state, earlier),
+                    None => profile_removal::delete_order(&storage.state, &profile.id),
+                };
             }
-            Err(_) => {}
         }
         written
     })
@@ -2504,8 +2536,8 @@ mod tests {
                 &storage(&self.temp),
                 profile,
                 RemovalHost {
-                    confirm: &mut |row| {
-                        self.asked.borrow_mut().push(remove_question(row));
+                    confirm: &mut |question| {
+                        self.asked.borrow_mut().push(question.to_string());
                         Ok(self.answer.get())
                     },
                     keep_the_daemon_out: &|| self.daemon_lock(),
@@ -3721,6 +3753,56 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_that_is_asked_for_again_names_what_vapor_json_forgot() {
+        let install = one_to_remove();
+        let path = install.path();
+        change(&path, "work", &Change::Rename("Work".to_string())).expect("rename");
+        let before = list(&path).profiles[0].clone();
+        let folders = (before.local_root.clone(), before.cloud_root.clone());
+        assert!(folders.0.is_some() && folders.1.is_some(), "{before:?}");
+
+        let daemon = install.daemon_lock().expect("the lock");
+        let open = install.remove_while("work", &mut |_| {}).expect("remove");
+        assert!(open.ending);
+        assert_eq!(list(&path).removals[0].name, "Work");
+        drop(daemon);
+        let over = install.remove("work").expect("remove");
+        assert!(!over.ending);
+        for outcome in [&open, &over] {
+            assert_eq!(outcome.name, "Work");
+            assert_eq!(
+                (outcome.local_root.clone(), outcome.cloud_root.clone()),
+                folders
+            );
+        }
+
+        // An order that does not name everything: the text names the
+        // folder that is known, and no other.
+        let orders = install.state().join("removals");
+        let cloud = install.temp.path().join("work-cloud").display().to_string();
+        for (order, says) in [
+            (
+                json!({ "provider": "filesystem", "cloudRoot": cloud, "committed": true }),
+                format!("The files stay: {cloud}.\n"),
+            ),
+            (
+                json!({ "committed": true }),
+                "The files on both sides stay.\n".to_string(),
+            ),
+        ] {
+            std::fs::write(orders.join("work.json"), order.to_string()).expect("order");
+            assert_eq!(list(&path).removals[0].name, "work");
+            let outcome = install.remove("work").expect("remove");
+            assert_eq!(
+                (outcome.name.as_str(), outcome.local_root.as_ref()),
+                ("work", None)
+            );
+            let text = outcome.render_text(Path::new("/trash"));
+            assert!(text.contains(&says), "{text}");
+        }
+    }
+
+    #[test]
     fn a_profile_that_takes_the_id_of_an_open_removal_can_be_removed_too() {
         let install = one_to_remove();
         let path = install.path();
@@ -3746,12 +3828,52 @@ mod tests {
         assert_eq!(report.removals.len(), 1, "the removal still stands");
 
         drop(daemon);
-        assert!(!install.remove("work").expect("remove").ending);
+        let outcome = install.remove("work").expect("remove");
+        assert!(!outcome.ending);
+        // The question is about the profile in the file, and it and the
+        // text say that the earlier removal ends too.
+        let (first, second) = {
+            let asked = install.asked.borrow();
+            (asked[0].clone(), asked[1].clone())
+        };
+        assert!(!first.contains("earlier removal"), "{first}");
+        assert!(second.starts_with("Remove profile work?"), "{second}");
+        assert!(second.contains("An earlier removal of this id"), "{second}");
+        let text = outcome.render_text(Path::new("/trash"));
+        assert!(text.contains("An earlier removal of work"), "{text}");
         let report = list(&path);
         assert_eq!(report.profiles.len(), 1);
         assert_eq!(report.profiles[0].id, "home");
         assert!(report.removals.is_empty());
         assert!(!install.state().join("profiles/work").exists());
+    }
+
+    #[test]
+    fn a_profile_that_cannot_leave_the_file_does_not_take_over_an_open_removal() {
+        let install = one_to_remove();
+        let _daemon = install.daemon_lock().expect("the lock");
+        let mut entry = document(&install.path())["profiles"][0].clone();
+        let open = install.remove_while("work", &mut |_| {}).expect("remove");
+        assert!(open.ending);
+        let before = profile_removal::read_order(&install.state(), "work").expect("the order");
+
+        // An edit by hand gives the id to another profile, in a file whose
+        // name leaves no room for the one of its temporary copy, so the
+        // file cannot be written.
+        entry["name"] = json!("Another");
+        entry["localRoot"] = json!(install.temp.path().join("another").display().to_string());
+        let path = install.temp.path().join("v".repeat(250));
+        std::fs::write(&path, json!({ "profiles": [entry] }).to_string()).expect("write");
+        let storage = storage(&install.temp);
+        let (_, another) = find_removable(&path, &storage, "work").expect("in the file");
+        assert_eq!(another.name, "Another");
+        order_the_removal(&path, &storage, &another).expect_err("the file cannot be written");
+
+        assert_eq!(document(&path)["profiles"][0]["name"], "Another");
+        assert_eq!(
+            profile_removal::read_order(&install.state(), "work"),
+            Some(before)
+        );
     }
 
     #[test]
@@ -4996,6 +5118,7 @@ mod tests {
             remove(),
             json!({
                 "removed": FIRST,
+                "name": "Shape",
                 "localRoot": local,
                 "cloudRoot": "/Shape",
                 "ending": true,
@@ -5010,17 +5133,18 @@ mod tests {
             json!({
                 "profiles": [],
                 "problems": [],
-                "removals": [{ "id": FIRST, "waitsFor": waits_for }],
+                "removals": [{ "id": FIRST, "name": "Shape", "waitsFor": waits_for }],
                 "inEffect": in_effect(&[])
             })
         );
-        // Asked for again, it ends here. Only `vapor.json` named the
-        // local folder.
+        // Asked for again, it ends here, and the answer still names what
+        // `vapor.json` no longer does.
         assert_eq!(
             remove(),
             json!({
                 "removed": FIRST,
-                "localRoot": null,
+                "name": "Shape",
+                "localRoot": local,
                 "cloudRoot": "/Shape",
                 "ending": false,
                 "waitsFor": null,

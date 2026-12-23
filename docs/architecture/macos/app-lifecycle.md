@@ -398,5 +398,7 @@ The Profiles tab reads more than a read of the daemon gives:
   goes into the log of the app.
 - The removals that are not over, from `vapor profiles list --json`:
   when the tab opens, after a removal, and, while one is listed, with
-  each read of the daemon that no further read follows.
+  each read of the daemon that no further read follows. The app tries
+  none again while a listed profile has its id: the command would remove
+  that profile. The row then says that Vapor goes on by itself.
 - The counts of a one-way mirror, from the status of each read.

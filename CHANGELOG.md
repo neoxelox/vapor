@@ -196,6 +196,7 @@ in its pull request and in the documents under `docs/`.
 - In `pull-only`, a change that the system reports at a file that still holds the bytes of the cloud no longer downloads the file again. Vapor compares the file with the last sync first, by its size and its time, and reads a file of up to 8 MiB whose time changed.
 - Commands that only read the sync state, such as `vapor blocked` and `vapor decisions list`, no longer wait for the daemon's writes or hold them up.
 - A rename to a name that an ignore rule hides no longer moves the file or the folder to that name in the cloud, also when only the capitals change or the rule came after the rename. The old name is a removal and the file stays here; a file that leaves a hidden name is a new file. When only the capitals change, a cloud file that the removal does not take no longer lands in the hidden folder: it stays in the cloud.
+- When the removal of a profile cannot end at once, a later `vapor profiles remove` and the Mac app still name the profile and both of its folders. The record of an open removal (`state/removals/<id>.json`) now holds the name and the local folder. One that an earlier build wrote names only the cloud folder, and its removal still ends.
 
 ### Docs
 

@@ -295,9 +295,12 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let arguments = ["profiles", "list", "--json"]
     let data = try runExpectingSuccess(arguments: arguments)
     let response: ProfilesListResponse = try decode(data: data, arguments: arguments)
+    let listed = Set(response.profiles.map(\.id))
     return response.removals.map {
       OpenRemoval(
-        id: $0.id, waitsFor: RemovalWait(code: $0.waitsFor.code, message: $0.waitsFor.message))
+        id: $0.id, name: $0.name,
+        waitsFor: RemovalWait(code: $0.waitsFor.code, message: $0.waitsFor.message),
+        isIDTaken: listed.contains($0.id))
     }
   }
 
@@ -349,7 +352,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let data = try runExpectingSuccess(arguments: arguments)
     let response: RemoveResponse = try decode(data: data, arguments: arguments)
     return RemovedProfile(
-      id: response.removed, name: response.removed, localRoot: response.localRoot,
+      id: response.removed, name: response.name, localRoot: response.localRoot,
       cloudRoot: response.cloudRoot,
       waitsFor: response.waitsFor.map { RemovalWait(code: $0.code, message: $0.message) },
       trash: response.trash.map { RemovedTrashFolder(location: $0.location, path: $0.path) },
@@ -1022,6 +1025,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   private struct ProfilesListResponse: Decodable {
     struct Removal: Decodable {
       let id: String
+      let name: String
       let waitsFor: WaitsForResponse
     }
 
@@ -1045,6 +1049,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
 
     let removed: String
+    let name: String
     let localRoot: String?
     let cloudRoot: String?
     let waitsFor: WaitsForResponse?

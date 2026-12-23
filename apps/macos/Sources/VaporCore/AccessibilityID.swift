@@ -334,6 +334,9 @@ public enum AccessibilityID {
     public static func retryRemoval(_ profileId: String) -> String {
       "settings.profiles.removal.\(profileId).retry"
     }
+    public static func removalIDTaken(_ profileId: String) -> String {
+      removalRow(profileId) + ".id-taken"
+    }
     public static let noProfile = "settings.profiles.none"
     public static let profileName = "settings.profile.name"
     public static let profileEnabled = "settings.profile.enabled"

@@ -42,6 +42,11 @@ pub struct RemovalOrder {
     /// `None` when `vapor.json` did not name the profile any more: it
     /// can have had any provider, and a sign-in with it.
     pub provider: Option<String>,
+    /// The name and the folders that the profile had. `vapor.json` does
+    /// not name them any more, so whoever reports about the removal
+    /// reads them here. `None` for one that was not known.
+    pub name: Option<String>,
+    pub local_root: Option<String>,
     pub cloud_root: Option<String>,
     /// Whether the profile is known to have left `vapor.json` for this
     /// removal. A stop right after the commit leaves it false; who takes
@@ -657,6 +662,44 @@ mod tests {
         // No store at all holds no sign-in.
         let none = || Err(SecretStoreError::Unsupported("no store"));
         carry_out(state, &order("work", Some("gdrive")), &none).expect("removed");
+    }
+
+    #[test]
+    fn a_try_that_fails_keeps_the_name_and_the_folders_in_the_order() {
+        let temp = TempDir::new().expect("temp");
+        let state = temp.path();
+        let asked_for = RemovalOrder {
+            name: Some("Work".to_string()),
+            local_root: Some("/Users/alice/Work".to_string()),
+            cloud_root: Some("/Work".to_string()),
+            committed: true,
+            ..order("work", Some("gdrive"))
+        };
+        write_order(state, &asked_for).expect("order");
+        let locked = || Err(SecretStoreError::Unavailable("locked".to_string()));
+        let failed = carry_out(state, &asked_for, &locked).expect_err("the store is locked");
+        assert_eq!(
+            read_order(state, "work"),
+            Some(RemovalOrder {
+                waits_for: Some(failed.waits_for),
+                ..asked_for
+            })
+        );
+
+        // An order with no name and no local folder still stands.
+        std::fs::write(
+            order_path(state, "work"),
+            r#"{"provider": "gdrive", "cloudRoot": "/Work", "committed": true}"#,
+        )
+        .expect("order");
+        assert_eq!(
+            read_order(state, "work"),
+            Some(RemovalOrder {
+                cloud_root: Some("/Work".to_string()),
+                committed: true,
+                ..order("work", Some("gdrive"))
+            })
+        );
     }
 
     fn load_of(config: &VaporConfig) -> VaporConfigLoadResult {
