@@ -12,7 +12,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 12;
+const CURRENT_SCHEMA_VERSION: i64 = 13;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -2270,6 +2270,17 @@ pub enum HiddenRows {
     AtAndUnder,
 }
 
+/// What keeps a file of this device out of sight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HiddenBy {
+    /// The user leaves the file out of sync: for the sync it does not
+    /// exist, on either side.
+    IgnoreRule,
+    /// A disk that is mounted over it. Nobody chose to leave the file
+    /// out, and the disk hides nothing of what the cloud did.
+    MountedDisk,
+}
+
 /// Per-path last-synced state. One row per path that has
 /// completed a transfer in either direction; the conflict machinery
 /// compares current local/remote state against it to distinguish
@@ -2426,7 +2437,8 @@ impl DurableStateDb {
                      remote_modified_at_ms = excluded.remote_modified_at_ms,
                      last_op_id = excluded.last_op_id,
                      updated_at_ms = excluded.updated_at_ms,
-                     hidden_since_ms = NULL",
+                     hidden_since_ms = NULL,
+                     hidden_by_rule = 0",
             )?
             .execute(params![
                 path_text,
@@ -2913,16 +2925,20 @@ impl DurableStateDb {
         path: &Path,
         at: SystemTime,
     ) -> Result<usize, StateDbError> {
-        self.mark_hidden_rows(path, HiddenRows::AtAndUnder, at)
+        self.mark_hidden_rows(path, HiddenRows::AtAndUnder, HiddenBy::IgnoreRule, at)
     }
 
-    /// [`Self::mark_sync_index_hidden`] for a part of these rows: a rule
+    /// [`Self::mark_sync_index_hidden`] for a part of these rows (a rule
     /// can hide the folder of a name and not the file, and the other way
-    /// round.
+    /// round), or for a mounted disk. The mark of a disk says only that a
+    /// file which is gone from here was not removed here: the row stays
+    /// evidence for a removal in the cloud. Where a rule hides the file
+    /// too, the rule decides.
     pub fn mark_hidden_rows(
         &mut self,
         path: &Path,
         rows: HiddenRows,
+        by: HiddenBy,
         at: SystemTime,
     ) -> Result<usize, StateDbError> {
         let (its_own, under) = (rows != HiddenRows::Under, rows != HiddenRows::At);
@@ -2930,8 +2946,9 @@ impl DurableStateDb {
         let path_text = path_to_text(path)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let marked = transaction.execute(
-            "UPDATE sync_index SET hidden_since_ms = ?1
-             WHERE hidden_since_ms IS NULL
+            "UPDATE sync_index SET hidden_since_ms = coalesce(hidden_since_ms, ?1),
+                                   hidden_by_rule = ?7
+             WHERE (hidden_since_ms IS NULL OR (?7 AND NOT hidden_by_rule))
                AND ((?5 AND path_text = ?2) OR (?6 AND path_text >= ?3 AND path_text < ?4))",
             params![
                 system_time_to_millis(at)?,
@@ -2939,7 +2956,8 @@ impl DurableStateDb {
                 lower,
                 upper,
                 its_own,
-                under
+                under,
+                by == HiddenBy::IgnoreRule
             ],
         )?;
         let mut records = match under {
@@ -2955,20 +2973,29 @@ impl DurableStateDb {
     }
 
     /// [`Self::synced_row`] for a removal in the cloud that would remove
-    /// the file here. A row with the mark of
-    /// [`Self::mark_sync_index_hidden`] is no evidence for it.
+    /// the file here. The row of a file that an ignore rule hid is no
+    /// evidence for it.
     pub fn row_behind_a_cloud_removal(
         &self,
         path: &Path,
     ) -> Result<Option<SyncIndexEntry>, StateDbError> {
         Ok(match self.synced_row(path)? {
-            Some(_) if self.sync_index_was_hidden(path)? => None,
+            Some(_) if self.sync_index_was_hidden_by_a_rule(path)? => None,
             row => row,
         })
     }
 
-    /// Whether the row of `path` carries the mark of
-    /// [`Self::mark_sync_index_hidden`].
+    /// Whether the row of `path` carries the mark of a rule.
+    pub fn sync_index_was_hidden_by_a_rule(&self, path: &Path) -> Result<bool, StateDbError> {
+        Ok(self
+            .connection
+            .prepare_cached("SELECT 1 FROM sync_index WHERE path_text = ? AND hidden_by_rule")?
+            .query_row(params![path_to_text(path)?], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether the row of `path` carries the mark of a rule or of a disk.
     pub fn sync_index_was_hidden(&self, path: &Path) -> Result<bool, StateDbError> {
         Ok(self
             .connection
@@ -2980,7 +3007,34 @@ impl DurableStateDb {
             .is_some())
     }
 
-    /// The files directly in `directory` whose rows carry that mark.
+    /// The files under `directory` whose rows carry the mark of a disk, in
+    /// the order of their paths: the first `limit` ones behind `after`.
+    pub fn files_under_a_disk(
+        &self,
+        directory: &Path,
+        after: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        // No row is at the lower bound: it ends in a separator.
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let after = after.map(path_to_text).transpose()?.unwrap_or(lower);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index
+             WHERE hidden_since_ms IS NOT NULL AND NOT hidden_by_rule
+               AND path_text > ?1 AND path_text < ?2
+             ORDER BY path_text LIMIT ?3",
+        )?;
+        let files = statement
+            .query_map(
+                params![after, upper, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|path| path.map(path_from_text))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(files)
+    }
+
+    /// The files directly in `directory` whose rows carry a mark.
     pub fn sync_index_hidden_files_in(
         &self,
         directory: &Path,
@@ -3009,7 +3063,7 @@ impl DurableStateDb {
     /// Takes that mark off the row of `path`.
     pub fn clear_sync_index_hidden(&mut self, path: &Path) -> Result<usize, StateDbError> {
         Ok(self.connection.execute(
-            "UPDATE sync_index SET hidden_since_ms = NULL
+            "UPDATE sync_index SET hidden_since_ms = NULL, hidden_by_rule = 0
              WHERE path_text = ? AND hidden_since_ms IS NOT NULL",
             params![path_to_text(path)?],
         )?)
@@ -5898,9 +5952,13 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              remote_modified_at_ms INTEGER,
              last_op_id TEXT NOT NULL,
              updated_at_ms INTEGER NOT NULL,
-             -- Set while an ignore rule hides the path: what happened
-             -- to the file in that time was not watched.
+             -- Set while an ignore rule hides the path, or a mounted
+             -- disk covers it: what happened to the file in that time
+             -- was not watched.
              hidden_since_ms INTEGER,
+             -- A rule did it. The row is no evidence for a removal in
+             -- the cloud then.
+             hidden_by_rule INTEGER NOT NULL DEFAULT 0,
              -- The id that the provider has for the cloud object, when
              -- it has ids. It stays with the object under a new name.
              remote_id TEXT
@@ -9398,6 +9456,42 @@ mod tests {
         assert_eq!(recorded(&database, &file), None);
         assert!(database.sync_index_was_hidden(&file).expect("mark"));
         assert!(recorded(&database, &other).is_some());
+    }
+
+    /// The row under a disk stays evidence for a removal in the cloud. A
+    /// rule that hides the same file decides, whichever came first. A row
+    /// that lost its mark, or that a transfer wrote again, is evidence.
+    #[test]
+    fn a_rule_decides_over_a_disk_about_a_removal_in_the_cloud() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let file = PathBuf::from("/tmp/vapor-root/photos/a.jpg");
+        let state = |database: &DurableStateDb| {
+            let row = database.row_behind_a_cloud_removal(&file).expect("row");
+            let hidden = database.sync_index_was_hidden(&file).expect("mark");
+            (hidden, row.is_some())
+        };
+        let mark = |database: &mut DurableStateDb, by| {
+            database
+                .mark_hidden_rows(&file, HiddenRows::AtAndUnder, by, timestamp_ms(5))
+                .expect("mark");
+        };
+        for a_disk_first in [true, false] {
+            // At the second turn, the row has the mark of a rule here.
+            seed_row(&mut database, &file, 1);
+            assert_eq!(state(&database), (false, true), "written by a transfer");
+            if a_disk_first {
+                mark(&mut database, HiddenBy::MountedDisk);
+                assert_eq!(state(&database), (true, true), "under a disk");
+                mark(&mut database, HiddenBy::IgnoreRule);
+            } else {
+                mark(&mut database, HiddenBy::IgnoreRule);
+                mark(&mut database, HiddenBy::MountedDisk);
+            }
+            assert_eq!(state(&database), (true, false), "a rule decides");
+            database.clear_sync_index_hidden(&file).expect("clear");
+            assert_eq!(state(&database), (false, true), "in sight again");
+            mark(&mut database, HiddenBy::IgnoreRule);
+        }
     }
 
     #[test]

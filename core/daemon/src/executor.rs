@@ -2440,7 +2440,7 @@ impl StagedExecutor {
                     // A disk was mounted at the path while the probe
                     // ran: nothing is written to it or recorded for it.
                     _ if is_on_another_volume(env, &intent.path) => {
-                        ends_at_a_disk(env, state_db, &intent, now)
+                        PlanOutcome::Noop(ON_ANOTHER_VOLUME)
                     }
                     _ if probe.folder_gone => PlanOutcome::FolderGone,
                     PendingPlan::Upload { plan, index } => {
@@ -6426,11 +6426,11 @@ fn waits_for_the_ignore_rules(env: &ExecutionEnv<'_>, path: &Path) -> bool {
     })
 }
 
-/// Ends the work of `intent` at a path that a rule hides or a mounted disk
-/// covers. When the cloud removed the name, its row gets the mark that a
-/// walk gives the row of such a name: it is no evidence of a removal from
-/// then on, also when the rule or the disk goes before the next walk.
-fn ends_out_of_sight(
+/// Ends the work of `intent` at a path that a rule hides. When the cloud
+/// removed the name, its row gets the mark that a walk gives the row of a
+/// hidden name: it is no evidence of a removal from then on, also when the
+/// rule goes before the next walk.
+fn ends_at_the_hidden_path(
     state_db: &mut DurableStateDb,
     intent: &DurableIntentRecord,
     now: SystemTime,
@@ -6445,26 +6445,6 @@ fn ends_out_of_sight(
         };
     }
     PlanOutcome::Noop(why)
-}
-
-/// Ends the work of `intent` at a path that a mounted disk keeps out of
-/// sync. A disk on this device covers the file, as a rule hides one. A disk
-/// in the cloud folder leaves the file here in sight, so its row stays
-/// evidence.
-fn ends_at_a_disk(
-    env: &ExecutionEnv<'_>,
-    state_db: &mut DurableStateDb,
-    intent: &DurableIntentRecord,
-    now: SystemTime,
-) -> PlanOutcome {
-    let covers_the_file = env.volumes.is_some_and(|volumes| {
-        volumes.look().side_of_the_disk(&intent.path) == Some(crate::volumes::DiskSide::ThisDevice)
-    });
-    if covers_the_file {
-        ends_out_of_sight(state_db, intent, now, ON_ANOTHER_VOLUME)
-    } else {
-        PlanOutcome::Noop(ON_ANOTHER_VOLUME)
-    }
 }
 
 /// The folder with unknown ignore rules that holds `intent` back.
@@ -6873,7 +6853,7 @@ fn plan_intent(
             | PendingIntentKind::ApplyRemoteDelete
     ) && path_here.outside
     {
-        return ends_at_a_disk(env, state_db, intent, now);
+        return PlanOutcome::Noop(ON_ANOTHER_VOLUME);
     }
 
     // Direction gates: a one-way mode drops intents of
@@ -6905,7 +6885,7 @@ fn plan_intent(
             .path_filter
             .is_some_and(|filter| filter.should_ignore(&intent.path))
     {
-        return ends_out_of_sight(state_db, intent, now, "an ignore rule hides the path");
+        return ends_at_the_hidden_path(state_db, intent, now, "an ignore rule hides the path");
     }
     if intent.kind.ends_at_a_hidden_path()
         && stored_under_a_hidden_spelling(
@@ -6921,7 +6901,7 @@ fn plan_intent(
             || path_here.spelling(),
         )
     {
-        return ends_out_of_sight(
+        return ends_at_the_hidden_path(
             state_db,
             intent,
             now,
@@ -12151,9 +12131,6 @@ fn remove_dir_preserving_unsynced(
             .is_some_and(|volumes| volumes.entry_is_outside(&child, &metadata))
         {
             kept = true;
-            state_db
-                .mark_sync_index_hidden(&child, now)
-                .map_err(|error| format!("cannot mark the rows under a disk: {error}"))?;
             continue;
         }
         if is_os_folder_file(&child, &metadata) && matches!(state_db.sync_index(&child), Ok(None)) {
@@ -12286,7 +12263,7 @@ fn queue_removal_on_a_worker(
 
 /// Whether a file under a remotely-deleted directory is safe to remove:
 /// only when the sync index proves it is exactly what was last synced.
-/// Unknown provenance, a row from before the file was out of sight, or
+/// Unknown provenance, a row from before an ignore rule hid the file, or
 /// any divergence fails safe to `false` (preserve).
 fn child_delete_is_safe(
     state_db: &mut DurableStateDb,
@@ -15211,66 +15188,6 @@ mod tests {
                 "with its folder: {with_its_folder}"
             );
         }
-    }
-
-    /// The same for a disk that is mounted over a synced folder: the disk
-    /// can leave before a scan marks what it covered.
-    #[test]
-    fn a_cloud_removal_under_a_mounted_disk_marks_the_rows_that_it_covers() {
-        for with_its_folder in [false, true] {
-            let mut fixture = Fixture::new();
-            let file = fixture.local_root.join("trip/photos/a.jpg");
-            std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
-            std::fs::write(&file, b"synced").expect("file");
-            seed_synced_index(&mut fixture, &file, b"synced");
-            let mut volumes = crate::volumes::VolumeBoundary::new(&fixture.local_root);
-            volumes.pretend_outside(&fixture.local_root.join("trip/photos"));
-            fixture.volumes = Some(volumes);
-            let removed = match with_its_folder {
-                true => fixture.local_root.join("trip"),
-                false => file.clone(),
-            };
-            let removal = fixture.enqueue_and_lease(&removed, PendingIntentKind::ApplyRemoteDelete);
-            start(&mut fixture, removal);
-            fixture.run_to_quiescence(16);
-            assert!(file.is_file());
-            assert!(
-                fixture.state_db.sync_index_was_hidden(&file).expect("mark"),
-                "with its folder: {with_its_folder}"
-            );
-        }
-    }
-
-    /// A disk that is mounted in the cloud folder covers nothing here. The
-    /// row stays evidence, so the removal is made when the disk leaves.
-    #[test]
-    fn a_cloud_removal_under_a_disk_in_the_cloud_folder_marks_no_row() {
-        let mut fixture = Fixture::new();
-        let file = fixture.local_root.join("album/a.jpg");
-        std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
-        std::fs::write(&file, b"synced").expect("file");
-        seed_synced_index(&mut fixture, &file, b"synced");
-        let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
-            "/",
-        )]));
-        let provider = vapor_providers::FilesystemProvider::with_root(&fixture.cloud_root)
-            .expect("provider")
-            .with_mounts(mounts.clone(), Duration::ZERO);
-        std::fs::create_dir(fixture.cloud_root.join("album")).expect("the mount point");
-        mounts.mount(
-            vapor_shared::paths::canonicalize(&fixture.cloud_root)
-                .expect("canonical cloud root")
-                .join("album"),
-        );
-        fixture.volumes = Some(
-            crate::volumes::VolumeBoundary::new(&fixture.local_root)
-                .with_provider(Arc::new(provider)),
-        );
-        let removal = fixture.enqueue_and_lease(&file, PendingIntentKind::ApplyRemoteDelete);
-        start(&mut fixture, removal);
-        fixture.run_to_quiescence(16);
-        assert!(file.is_file());
-        assert!(!fixture.state_db.sync_index_was_hidden(&file).expect("mark"));
     }
 
     /// A file left this device under a rule, so it comes back from the cloud

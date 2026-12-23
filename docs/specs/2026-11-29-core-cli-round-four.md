@@ -360,7 +360,16 @@ comes back from the cloud. The owner decided:
 
 | # | Decision |
 |---|---|
-| D65 | For the sync, a file that a rule hides is as if it did not exist (owner, 2026-12-23). A removal in the cloud in that time removes nothing here. When the rule goes, the file goes up as a new file, alone or with its folder. The row from before the rule is evidence for no deletion, in neither direction. It still says which side changed a file that both sides have, so one edit is no conflict. The same holds for a file that a disk covered, mounted over a synced folder: both were out of sight, and in doubt a file stays (coordinator, 2026-12-23). A `pull-only` and a `push-only` mirror keep their rules (coordinator, 2026-12-23). |
+| D65 | For the sync, a file that a rule hides is as if it did not exist (owner, 2026-12-23). A removal in the cloud in that time removes nothing here. When the rule goes, the file goes up as a new file, alone or with its folder. The row from before the rule is evidence for no deletion, in neither direction. It still says which side changed a file that both sides have, so one edit is no conflict. The same holds for a file that a disk covered, mounted over a synced folder: both were out of sight, and in doubt a file stays (coordinator, 2026-12-23); replaced on the same day, below). A `pull-only` and a `push-only` mirror keep their rules (coordinator, 2026-12-23). |
+
+A disk is no ignore rule (coordinator, 2026-12-23). This replaces the
+part of D65 about a disk. The owner's words are about a file that the user
+chose to ignore, and nobody chose that with a disk. A disk hides what
+happened on this device, not what the cloud did. So the row of a file
+under a disk stays evidence for a removal in the cloud. When the disk
+leaves, a removal or a rename that another device made in that time is
+made here, and the copies go to the trash. That is what scenario S97
+records since the first build of the rule for disks.
 
 What follows from it (coordinator, 2026-12-23):
 

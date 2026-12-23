@@ -31579,6 +31579,193 @@ mod tests {
         );
     }
 
+    /// A disk is mounted at `folder` of this device, with a file of its own.
+    /// What the folder held is out of sight, at the path that this returns.
+    fn mount_a_disk_over(fixture: &mut BidirectionalFixture, folder: &std::path::Path) -> PathBuf {
+        let covered = fixture.watch_root.with_file_name("under-the-disk");
+        std::fs::rename(folder, &covered).expect("out of sight");
+        std::fs::create_dir(folder).expect("the mount point");
+        std::fs::write(folder.join("of-the-disk.txt"), b"disk").expect("a file of the disk");
+        let volumes = fixture.runtime.volumes.as_mut();
+        volumes
+            .expect("a boundary for the local root")
+            .pretend_outside(folder);
+        covered
+    }
+
+    /// That disk leaves, and what it covered is back at `folder`.
+    fn the_disk_leaves(
+        fixture: &mut BidirectionalFixture,
+        covered: &std::path::Path,
+        folder: &std::path::Path,
+    ) {
+        std::fs::remove_dir_all(folder).expect("the disk leaves");
+        std::fs::rename(covered, folder).expect("in sight again");
+        let volumes = fixture.runtime.volumes.as_mut();
+        volumes
+            .expect("a boundary for the local root")
+            .pretend_nothing_outside();
+    }
+
+    /// A disk covers a synced folder on this device, and another device
+    /// gives the folder another name in the cloud, or removes it. Nobody
+    /// chose to leave the folder out, so that change is made here when the
+    /// disk leaves, whether a scan saw the disk or not: the copies go to the
+    /// trash, and nothing goes up.
+    #[test]
+    fn what_the_cloud_did_to_a_folder_under_a_disk_is_made_here_when_the_disk_leaves() {
+        for (renamed, a_scan_saw_the_disk) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let case = format!("renamed: {renamed}, a scan saw the disk: {a_scan_saw_the_disk}");
+            let mut fixture = BidirectionalFixture::new();
+            let trash = TempDir::new().expect("trash");
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                trash.path().join("default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+            let scan = |fixture: &mut BidirectionalFixture| {
+                fixture
+                    .runtime
+                    .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+                    .expect("queue a whole-scope scan");
+                fixture.converge(40);
+            };
+            let albums = fixture.watch_root.join("albums");
+            let names = ["first.txt", "more/second.txt"];
+            std::fs::create_dir_all(albums.join("more")).expect("folders");
+            for name in names {
+                std::fs::write(albums.join(name), name.as_bytes()).expect("seed");
+            }
+            scan(&mut fixture);
+            let (old, new) = (
+                fixture.cloud_root.join("albums"),
+                fixture.cloud_root.join("archive"),
+            );
+            assert!(old.join("more/second.txt").is_file(), "{case}");
+
+            let covered = mount_a_disk_over(&mut fixture, &albums);
+            if a_scan_saw_the_disk {
+                scan(&mut fixture);
+            }
+            if renamed {
+                std::fs::rename(&old, &new).expect("another name in the cloud");
+            } else {
+                std::fs::remove_dir_all(&old).expect("removed in the cloud");
+            }
+            for name in names {
+                let now = timestamp_ms(fixture.now_ms);
+                fixture.feed.emit_removed(old.join(name), now);
+                if renamed {
+                    fixture.feed.emit_created(new.join(name), now);
+                }
+            }
+            for _ in 0..3 {
+                fixture.tick(6_000);
+            }
+            fixture.converge(40);
+            for name in names {
+                assert!(
+                    covered.join(name).is_file(),
+                    "{case}: {name} under the disk"
+                );
+                assert_eq!(
+                    fixture
+                        .runtime
+                        .state_db()
+                        .sync_index_was_hidden(&albums.join(name))
+                        .expect("mark"),
+                    a_scan_saw_the_disk,
+                    "{case}: {name}"
+                );
+            }
+
+            assert_eq!(names_in(&albums), ["of-the-disk.txt"], "{case}");
+            the_disk_leaves(&mut fixture, &covered, &albums);
+            scan(&mut fixture);
+            for name in names {
+                assert!(!albums.join(name).exists(), "{case}: {name} stays here");
+                if renamed {
+                    for side in [&new, &fixture.watch_root.join("archive")] {
+                        assert_eq!(
+                            std::fs::read(side.join(name)).expect("the new name"),
+                            name.as_bytes(),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+            assert!(!old.exists(), "{case}: the folder went up again");
+            assert_eq!(
+                fixture.runtime.trash().expect("trash").list().len(),
+                names.len(),
+                "{case}: the copies in the trash"
+            );
+        }
+    }
+
+    /// A rule hides one file of the folder that the disk covers, and goes
+    /// before the disk does. The cloud loses the folder in that time. The
+    /// hidden file is new for the sync, and it goes up again; the file that
+    /// no rule hid goes to the trash.
+    #[test]
+    fn a_rule_for_a_file_under_a_disk_decides_about_a_removal_in_the_cloud() {
+        let mut fixture = BidirectionalFixture::new();
+        let trash = TempDir::new().expect("trash");
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            trash.path().join("default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        let scan = |fixture: &mut BidirectionalFixture| {
+            fixture
+                .runtime
+                .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+                .expect("queue a whole-scope scan");
+            fixture.converge(40);
+        };
+        let photos = fixture.watch_root.join("photos");
+        let (hidden, plain) = (photos.join("2019/a.raw"), photos.join("2019/b.jpg"));
+        std::fs::create_dir_all(photos.join("2019")).expect("folders");
+        for file in [&hidden, &plain] {
+            std::fs::write(file, b"a photo").expect("seed");
+        }
+        scan(&mut fixture);
+        let cloud = fixture.cloud_root.join("photos/2019");
+        assert!(cloud.join("a.raw").is_file());
+
+        let covered = mount_a_disk_over(&mut fixture, &photos);
+        let filter = fixture.runtime.path_filter.clone().expect("a path filter");
+        let rules = fixture.watch_root.join(".vaporignore");
+        std::fs::write(&rules, "*.raw\n").expect("rule");
+        filter.request_reload();
+        fixture.converge(40);
+        assert!(filter.should_ignore(&hidden), "the rule is in force");
+        scan(&mut fixture);
+        std::fs::remove_dir_all(&cloud).expect("removed in the cloud");
+        fixture
+            .feed
+            .emit_removed(cloud.clone(), timestamp_ms(fixture.now_ms));
+        fixture.converge(40);
+        std::fs::write(&rules, "").expect("the rule goes");
+        filter.request_reload();
+        fixture.converge(40);
+        assert!(!filter.should_ignore(&hidden), "the rule is gone");
+        scan(&mut fixture);
+
+        the_disk_leaves(&mut fixture, &covered, &photos);
+        scan(&mut fixture);
+        assert_eq!(std::fs::read(&hidden).expect("it stays"), b"a photo");
+        assert_eq!(
+            std::fs::read(cloud.join("a.raw")).expect("it goes up again"),
+            b"a photo"
+        );
+        assert!(!plain.exists() && !cloud.join("b.jpg").exists());
+    }
+
     #[test]
     fn only_a_start_after_a_stop_that_was_not_in_order_holds_work_behind_its_scan() {
         use crate::clock::Clock as _;

@@ -202,11 +202,16 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    file `build` stays evidence. Google Drive can hold both under one name,
    and its listing shows one of them. The other one did not leave the cloud
    then: the walk removes nothing and sends nothing under a name that the
-   listing shows in part. The rows of files that a mounted disk covers get
-   the same mark, and the same holds for them. A limit: Google Drive can hide an
-   object that nobody removed. When that is so at the end of the rule, the
-   file goes up as a second object, and the first one stays in the trash of
-   Drive.
+   listing shows in part. The rows of files that a mounted disk covers get a
+   mark too, and the row says that a disk made it. That mark says one thing
+   only: a file that is gone from this device was not removed here. Nobody
+   chose to leave such a file out, so the row stays evidence for a removal
+   in the cloud: when the disk leaves, a removal or a rename that the cloud
+   made in that time is made here. Where a rule hides the file too, the rule
+   decides, also about one file in the folder under the disk. A limit:
+   Google Drive can hide an object that nobody removed. When that is so at
+   the end of the rule, the file goes up as a second object, and the first
+   one stays in the trash of Drive.
 3. Loop prevention filters self-originated writes.
 4. Apply pipeline writes local changes and records conflict outcomes. A
    deletion leaves no tombstone: the sync index row of the path is the
@@ -1298,9 +1303,10 @@ does not compare a folder that is itself on one. The planner ends an
 upload, a download, or a deletion for a path on another volume with no
 action; a path that is gone is judged by its nearest folder that is
 left. A disk that is mounted over a folder with synced files hides
-them: their index rows get the mark that the rows of an ignored name
-get, so they are no evidence for a deletion, and the files sync again
-when the disk is away. A folder under the mount point whose rows all
+them: their index rows get the mark of a disk, so they are no evidence
+for a deletion on this device, and the files sync again when the disk
+is away. What the cloud removed or renamed in that time is then made
+here. A folder under the mount point whose rows all
 have that mark is no folder that this device removed. The daemon log
 names each such folder one time.
 
