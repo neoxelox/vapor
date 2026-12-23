@@ -40,7 +40,7 @@ struct SettingsView: View {
     // On every tab: the alerts of "Uninstall Vapor…" are sheets on this
     // window, also when it opens on another tab.
     .background(SettingsWindowReader())
-    .onAppear { viewModel.readSettingGroups() }
+    .onAppear { viewModel.settingsWindowOpened() }
     .onDisappear { viewModel.settingsWindowClosed() }
   }
 }

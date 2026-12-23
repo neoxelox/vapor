@@ -1498,6 +1498,10 @@ pub struct ChangeOutcome {
     scope_changed: bool,
     #[serde(skip)]
     limits_changed: bool,
+    /// The provider that the profile had, when a `set` gave it another
+    /// one.
+    #[serde(skip)]
+    provider_before: Option<String>,
     /// The limits that this `set` wrote and that the daemon does not
     /// use as written: a more cautious value holds, or a boost ceiling
     /// under its base counts as the base.
@@ -1519,6 +1523,12 @@ fn limits_apply(live: bool) -> &'static str {
 }
 
 impl ChangeOutcome {
+    /// The provider that the profile had, when a `set` gave it another
+    /// one.
+    pub fn provider_before(&self) -> Option<&str> {
+        self.provider_before.as_deref()
+    }
+
     pub fn render_text(&self) -> String {
         let profile = &self.profile;
         let id = &profile.id;
@@ -1662,6 +1672,7 @@ pub fn change(
                 change: change.clone(),
                 scope_changed: false,
                 limits_changed: false,
+                provider_before: None,
                 not_as_written: Vec::new(),
             };
         if let Some(settings) = &settings
@@ -1806,10 +1817,12 @@ pub fn change(
         }
         let mut scope_changed = false;
         let mut limits_changed = false;
+        let before = current.provider_kind.trim();
+        let provider_before = (changed.provider_kind.trim() != before).then(|| before.to_string());
         if matches!(change, Change::Set(_)) {
             // What reads the same to the daemon is no change: another
             // spelling of a path composes no profile again.
-            scope_changed = changed.provider_kind.trim() != current.provider_kind.trim()
+            scope_changed = provider_before.is_some()
                 || changed.scope != current.scope
                 || changed.invalid != current.invalid;
             limits_changed =
@@ -1828,6 +1841,7 @@ pub fn change(
         Ok(ChangeOutcome {
             scope_changed,
             limits_changed,
+            provider_before,
             not_as_written,
             ..outcome(changed, &after_config, true)
         })

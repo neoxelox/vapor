@@ -32,6 +32,13 @@ and `--idle-boost-ramp-down-seconds`. The value `null` takes a field
 away, so the profile follows the top-level value. All flags of one
 call go into one write. The ranges are in
 `docs/product/configuration.md`.
+Another `--provider` than the profile has needs `--cloud`, the folder
+there. When that provider has accounts, its sign-in comes first (`auth
+login --profile <id> --provider <provider>`): without it `set` is refused
+with `sign-in-required`, and on a host with no secret store with
+`store-unavailable`, and nothing is written. After the change `set`
+removes the sign-in to the provider before. When it cannot, a note on
+stderr has the reason and the command that removes it.
 `providers --json` is what an onboarding needs before anything is set
 up. Each row of `providers` has `id`, `name`, `signIn` (the provider
 has an account, so `auth login` comes first), `available`, a `reason`
@@ -48,18 +55,26 @@ stored. A sign-in in the browser writes the address to open and how
 long it waits on stderr, also with `--json`. `auth status --json` has
 the sign-ins of the profiles in `profiles` (`profileId`, `provider`,
 `state`) and the ones that wait for their profile in `pending`
-(`profileId`, `provider`). The sign-in of a profile whose removal is
-not over is in neither: the removal deletes it. On a host with no
-secret store, `auth status --json` has the reason in `problem`, and no
+(`profileId`, `provider`). `switching` has, with the same two fields,
+each sign-in of a profile that exists to another provider than its own:
+`auth login --profile <id> --provider <provider>` makes it, the profile
+syncs on with the provider that it has, and `profiles set <id>
+--provider <provider> --cloud <folder>` uses it. With no `--profile`
+such a sign-in is refused with `invalid-request`, because it can be for
+a new profile. The sign-in of a profile whose removal is
+not over is in none of the three: the removal deletes it. On a host with
+no secret store, `auth status --json` has the reason in `problem`, and no
 sign-in can be made. `auth logout --json` gives `profileId` and
-`removed`, which is false when there was no sign-in to remove. On a
+`removed`, which is false when there was no sign-in to remove. It
+removes every sign-in of the profile, or with `--provider` that one
+alone. On a
 host with no secret store, `auth logout` is refused with
 `store-unavailable`. A refusal of `auth login` or `auth logout` is
 `{"code", "message"}` with `--json`:
 
 | `code` | Meaning |
 |---|---|
-| `invalid-request` | The provider, the profile, or the token does not fit: an unknown name, a provider other than the one of the profile, a provider with no account, or a token given as an argument. |
+| `invalid-request` | The provider, the profile, or the token does not fit: an unknown name, another provider than the one of the only profile with no `--profile`, a provider with no account, or a token given as an argument. |
 | `provider-unavailable` | This build cannot sign in to the provider; `providers` gives the same reason. |
 | `store-unavailable` | The secret store cannot be used now: there is none on this host, or it is locked. Nobody was asked to sign in, and no sign-in was removed. |
 | `store-failed` | The secret store refused the read or the write. |
@@ -80,7 +95,9 @@ out, and on a disk hidden folders and links too. A list holds 5 000
 folders at most, and `truncated` says that there are more: a typed
 path reaches them. With no `--path` it lists the top: My Drive, or the
 home directory for `filesystem`. It uses the sign-in of `--profile`,
-or the one that waits for the first profile. `vapord cloud` reads the
+or the one that waits for the first profile. With `--profile` and
+another `--provider` than the profile has, it uses the sign-in that waits
+for the change of the provider. `vapord cloud` reads the
 sign-in and asks the cloud, so no token leaves `vapord`. A look writes
 its lines in the log and no other file, and it ends after 60 seconds.
 `profiles check --json` checks the folders of a profile with the rules
@@ -98,8 +115,10 @@ the `--id` of a profile that exists, the check takes its provider and
 its mode, unless they are given.
 `auth account --json` gives `profileId`, `provider`, and `email`: the
 account of the sign-in, as the cloud says it. `email` is `null` for a
-provider with no account. No file and no log keeps it. With no
-profile of the id, it is the sign-in that waits for one. With no such
+provider with no account. No file and no log keeps it. With
+`--provider` it is the sign-in of the profile to that provider, also one
+that waits for the change. With no profile of the id, it is the sign-in
+that waits for one. With no such
 sign-in it refuses with `sign-in-required`, or with `invalid-request`
 when other profiles exist and none has the id.
 `init`, `profiles add`, `profiles check`, `profiles rename`,

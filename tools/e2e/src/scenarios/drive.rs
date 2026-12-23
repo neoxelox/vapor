@@ -317,6 +317,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(mirror_compares_before_it_downloads(ctx)),
         },
+        Scenario {
+            id: "S241",
+            name: "drive-a-profile-changes-its-provider",
+            proves: "a profile that syncs a folder on a disk signs in to Google Drive while it syncs on, and vapor folders list, vapor auth account, and vapor profiles check answer for that sign-in; vapor profiles set then moves it to a new folder in Google Drive, which the daemon makes and fills; it moves back to a disk folder and leaves no sign-in; at a second change to Google Drive, to a folder that holds other files, the daemon asks, and the answer reattach merges the two sides; each folder that the profile left keeps every file, and nothing goes to the trash",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(a_profile_changes_its_provider(ctx)),
+        },
     ]
 }
 
@@ -2823,6 +2831,32 @@ fn each_synced_file_has_a_row(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Signs in to Google Drive for no profile, or for a profile of another
+/// provider that `arguments` names. The document goes on stdin alone,
+/// and into the store of the sandbox, which holds no other sign-in.
+fn sign_in_to_drive(ctx: &Ctx, home: &Home, arguments: &[&str]) -> Result<(), Failure> {
+    let cli = ctx.cli_for(home);
+    crate::secret_agent::ensure_in_use(&cli)?;
+    let mut login = std::process::Command::new(&cli.bin);
+    login
+        .args(["auth", "login", "--provider", "gdrive", "--token", "-"])
+        .args(arguments);
+    home.apply_env(&mut login);
+    let sign_in = format!("{}\n", ctx.drive()?.sign_in()?.document());
+    let finished = crate::process::run_bounded(
+        login,
+        Some(sign_in.as_bytes()),
+        crate::scenario::SIGN_IN_LIMIT,
+        "vapor auth login --provider gdrive --token -",
+    )?;
+    ensure!(
+        finished.status.success() && ctx.stored_names(home).len() == 1,
+        "the sign-in must land in the store of the sandbox: {}",
+        finished.stderr.trim()
+    );
+    Ok(())
+}
+
 /// S211.
 fn cloud_folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(), Failure> {
     use crate::scenarios::cli::refusal_code;
@@ -2861,24 +2895,9 @@ fn cloud_folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(),
         .cloud_side(&shelf, &ctx.sandbox.root.join("shelf-side"))?
         .write("notes.txt", b"notes")?;
 
-    // The onboarding signs in first. The document goes on stdin alone.
+    // The onboarding signs in first.
     let cli = ctx.cli_for(&home);
-    crate::secret_agent::ensure_in_use(&cli)?;
-    let mut login = std::process::Command::new(&cli.bin);
-    login.args(["auth", "login", "--provider", "gdrive", "--token", "-"]);
-    home.apply_env(&mut login);
-    let sign_in = format!("{}\n", drive.sign_in()?.document());
-    let finished = crate::process::run_bounded(
-        login,
-        Some(sign_in.as_bytes()),
-        crate::scenario::SIGN_IN_LIMIT,
-        "vapor auth login --provider gdrive --token -",
-    )?;
-    ensure!(
-        finished.status.success() && ctx.stored_names(&home).len() == 1,
-        "a sign-in with no profile must land in the store of the sandbox: {}",
-        finished.stderr.trim()
-    );
+    sign_in_to_drive(ctx, &home, &[])?;
     // A look may write its lines in the log, and no other file.
     let logs = home.dir.join(constants::runtime::LOGS_DIRECTORY_NAME);
     let written = || -> Result<_, Failure> {
@@ -3043,6 +3062,199 @@ fn cloud_folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(),
     wait_for_the_cloud(TO_THE_CLOUD, "kept.txt in the new cloud folder", || {
         Ok(side.read("kept.txt")?.as_deref() == Some(document("kept").as_slice()))
     })
+}
+
+/// S241.
+fn a_profile_changes_its_provider(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenario::CONVERGE_TIMEOUT;
+    use crate::scenarios::modes::open_decisions;
+    use serde_json::json;
+    use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
+
+    // The profile syncs with a folder on this disk.
+    let on_disk = ctx.primary.clone();
+    crate::scenarios::sync::start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&on_disk.local.join("kept.txt"), document("kept"))?;
+    write_file(&on_disk.local.join("album/photo.txt"), document("photo"))?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&on_disk.cloud.join("album/photo.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let drive = ctx.drive()?;
+    let (home, taken) = ctx.drive_home(&on_disk)?;
+    let taken_root = home.cloud.to_string_lossy().into_owned();
+    let new_root = format!("{taken_root}-new");
+    let cli = ctx.cli_for(&home);
+    let local = home.local.to_string_lossy().into_owned();
+    let set = |provider: &str, cloud: &str| {
+        let answer = cli.json_given(
+            &["profiles", "set", DEFAULT_PROFILE_ID, "--stdin", "--json"],
+            &json!({ "provider": provider, "cloud": cloud }),
+        )?;
+        ensure!(
+            answer["profile"]["provider"] == provider && answer["profile"]["cloudRoot"] == cloud,
+            "set did not change the provider and its folder: {answer}"
+        );
+        Ok(())
+    };
+    // A folder on a disk that the profile left holds `names` and not
+    // `other`, which came after.
+    let keeps = |root: &Path, names: &[&str], other: &str| {
+        for name in names {
+            let bytes = document(match *name {
+                "album/photo.txt" => "photo",
+                name => name.trim_end_matches(".txt"),
+            });
+            ensure!(
+                file_holds(&root.join(name), &bytes),
+                "the folder that the profile left lost {name}"
+            );
+        }
+        ensure!(
+            !root.join(other).exists(),
+            "{other} reached a folder that the profile left"
+        );
+        Ok(())
+    };
+
+    // The sign-in that waits answers for its account and its folders,
+    // and the profile syncs on.
+    sign_in_to_drive(ctx, &home, &["--profile", DEFAULT_PROFILE_ID])?;
+    let of_drive = [
+        "--profile",
+        DEFAULT_PROFILE_ID,
+        "--provider",
+        "gdrive",
+        "--json",
+    ];
+    let account = cli.json(&[&["auth", "account"], &of_drive[..]].concat())?;
+    ensure!(
+        account["provider"] == constants::provider::GDRIVE
+            && account["email"]
+                .as_str()
+                .is_some_and(|email| email.contains('@')),
+        "auth account must name the account of the sign-in that waits"
+    );
+    let folders = cli.json_given(
+        &["folders", "list", "--stdin", "--json"],
+        &json!({ "profile": DEFAULT_PROFILE_ID, "provider": "gdrive", "path": format!("/{}", drive.folder()) }),
+    )?;
+    ensure!(
+        folders["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|folder| folder["path"] == taken_root.as_str()),
+        "folders list does not list the folders of the sign-in that waits: {folders}"
+    );
+    for (cloud, state) in [
+        (&new_root, constants::folders::STATE_NEW),
+        (&taken_root, constants::folders::STATE_EXISTS),
+    ] {
+        let checked = cli.json_given(
+            &["profiles", "check", "--stdin", "--json"],
+            &json!({ "id": DEFAULT_PROFILE_ID, "provider": "gdrive", "local": local, "cloud": cloud }),
+        )?;
+        ensure!(
+            checked["cloud"]["state"] == state && checked["problems"] == json!([]),
+            "profiles check for the change of the provider: {checked}"
+        );
+    }
+
+    // A new folder in Google Drive: it is made and filled.
+    set(constants::provider::GDRIVE, &new_root)?;
+    let begun = Instant::now();
+    wait_for_the_cloud(TO_THE_CLOUD, "the daemon to make the new folder", || {
+        Ok(drive.folder_id(&new_root)?.is_some())
+    })?;
+    let made = drive.cloud_side(&new_root, &ctx.sandbox.root.join("made-side"))?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the files in the new folder", || {
+        let files = made.listing()?.files;
+        Ok(files.len() == 2
+            && files.contains_key("kept.txt")
+            && files.contains_key("album/photo.txt"))
+    })?;
+    measured(ctx, "change of the provider to a filled folder", begun);
+    cli.wait_run_state(constants::run_state::RUNNING, TO_THE_CLOUD)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("later.txt"), document("later"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &made,
+        &mark,
+        "later.txt",
+        Some(&document("later")),
+        "a file after the change of the provider",
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let first = ["kept.txt", "album/photo.txt"];
+    keeps(&on_disk.cloud, &first, "later.txt")?;
+
+    // Back to a folder on this disk. Google Drive still owes a look at
+    // what it just made, and nobody carries that out now.
+    ctx.allow_warning("The profile syncs with another provider now");
+    let third = ctx.sandbox.root.join("cloud-third");
+    set(constants::provider::FILESYSTEM, &third.to_string_lossy())?;
+    ensure!(
+        ctx.stored_names(&home).is_empty(),
+        "the sign-in to the provider before is still in the store"
+    );
+    for name in ["kept.txt", "album/photo.txt", "later.txt"] {
+        ctx.wait_exists(&third.join(name), CONVERGE_TIMEOUT)?;
+    }
+    cli.wait_run_state(constants::run_state::RUNNING, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        made.listing()?.files.len() == 3,
+        "the change of the provider removed a file from Google Drive"
+    );
+
+    // A folder in Google Drive that holds other files: the daemon asks.
+    taken.write("theirs.txt", &document("theirs"))?;
+    sign_in_to_drive(ctx, &home, &["--profile", DEFAULT_PROFILE_ID])?;
+    set(constants::provider::GDRIVE, &taken_root)?;
+    ctx.allow_warning("Sync root replaced");
+    let question =
+        crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", TO_THE_CLOUD)?;
+    ensure!(
+        !home.local.join("theirs.txt").exists() && taken.listing()?.files.len() == 1,
+        "something synced with a folder that was not adopted"
+    );
+    cli.json(&[
+        "decisions",
+        "resolve",
+        &question["id"].to_string(),
+        "--profile",
+        DEFAULT_PROFILE_ID,
+        "--choose",
+        constants::decision::OPTION_REATTACH,
+        "--json",
+    ])?;
+    ctx.wait_exists(&home.local.join("theirs.txt"), FROM_THE_CLOUD)?;
+    cli.wait_run_state(constants::run_state::RUNNING, TO_THE_CLOUD)?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let merged = taken.listing()?.files;
+    ensure!(
+        merged.len() == 4 && open_decisions(&cli)?.is_empty(),
+        "the two sides did not merge: {:?}",
+        merged.keys().collect::<Vec<_>>()
+    );
+    keeps(&on_disk.cloud, &first, "later.txt")?;
+    keeps(
+        &third,
+        &["kept.txt", "album/photo.txt", "later.txt"],
+        "theirs.txt",
+    )?;
+    ensure!(
+        made.listing()?.files.len() == 3,
+        "the change of the provider removed a file from Google Drive"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a change of the provider put a file in the trash"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]

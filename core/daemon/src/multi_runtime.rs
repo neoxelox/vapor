@@ -3046,9 +3046,11 @@ struct SlotComposer {
     /// reload observed by the deduplicated watcher reaches every runtime
     /// that filters through it.
     filters_by_root: BTreeMap<PathBuf, Arc<SharedEventPathFilter>>,
-    /// The polls of ended runtimes that are still out, by profile: the
-    /// runtime composed next for the profile polls after them.
-    earlier_polls: BTreeMap<String, Vec<crate::remote_sync::EarlierPoll>>,
+    /// The polls of ended runtimes that are still out, by profile and
+    /// provider: the runtime composed next for the profile with that
+    /// provider polls after them. A provider of another kind holds none
+    /// of their work, and a poll that hangs does not hold it up.
+    earlier_polls: BTreeMap<(String, &'static str), Vec<crate::remote_sync::EarlierPoll>>,
     /// The providers that this daemon made, by profile. A call that
     /// outlives its runtime holds its provider, and can write a token
     /// that it refreshed.
@@ -3118,7 +3120,7 @@ impl SlotComposer {
         let polls = runtime.take_polls_in_flight();
         if !polls.is_empty() {
             self.earlier_polls
-                .entry(profile_id.to_string())
+                .entry((profile_id.to_string(), runtime.provider_name()))
                 .or_default()
                 .extend(polls);
         }
@@ -3186,7 +3188,7 @@ fn provider_for(
 ) -> Result<Box<dyn vapor_providers::Provider>, vapor_providers::ProviderError> {
     #[cfg(test)]
     if let Some(provider) = tests::PROVIDERS_OF_THE_TEST
-        .with(|make| make.borrow().as_ref().map(|make| make(profile_id)))
+        .with(|make| make.borrow().as_ref().map(|make| make(kind, profile_id)))
     {
         return Ok(provider);
     }
@@ -3447,7 +3449,10 @@ fn compose_slot(
     }
     let control = Arc::new(RuntimeControl::new());
     runtime.attach_control(control.clone());
-    if let Some(polls) = composer.earlier_polls.remove(&profile.id) {
+    if let Some(polls) = composer
+        .earlier_polls
+        .remove(&(profile.id.clone(), runtime.provider_name()))
+    {
         runtime.poll_after(polls);
     }
     // The schedule of the startup reconcile is a write to the state
@@ -3900,8 +3905,9 @@ mod tests {
     use vapor_platform::fs_watch::WatchEventKind;
     use vapor_shared::SyncMode;
 
-    /// A maker of the provider of each profile, by its id.
-    type ProvidersOfTheTest = Box<dyn Fn(&str) -> Box<dyn vapor_providers::Provider>>;
+    /// A maker of the provider of each profile, by its kind and the id
+    /// of the profile.
+    type ProvidersOfTheTest = Box<dyn Fn(&str, &str) -> Box<dyn vapor_providers::Provider>>;
 
     thread_local! {
         /// What `provider_for` gives in a test that sets it, for a
@@ -6426,7 +6432,7 @@ mod tests {
             }
         }
         PROVIDERS_OF_THE_TEST.with(|make| {
-            *make.borrow_mut() = Some(Box::new(move |profile_id: &str| {
+            *make.borrow_mut() = Some(Box::new(move |_kind: &str, profile_id: &str| {
                 let chains = chains.clone();
                 let id = profile_id.to_string();
                 let calls = calls
@@ -10560,7 +10566,12 @@ mod tests {
         upload: Arc<WorkGate>,
         /// The upload of `slow.txt` panics after its gate.
         upload_panics: Arc<std::sync::atomic::AtomicBool>,
-        changes: Arc<Mutex<Vec<vapor_providers::FollowUpChange>>>,
+        /// The gate of each poll of a folder on a disk.
+        poll: Arc<WorkGate>,
+        /// The cloud of the other kinds cannot be reached.
+        away: Arc<std::sync::atomic::AtomicBool>,
+        /// What the providers reported, each with its kind.
+        changes: Arc<Mutex<Vec<(&'static str, vapor_providers::FollowUpChange)>>>,
         /// The records that a new runtime handed back to its provider.
         resumed: Arc<Mutex<Vec<String>>>,
         /// The files that a move of files that do not sync took out.
@@ -10568,11 +10579,11 @@ mod tests {
     }
 
     impl HeldWork {
-        fn report(&self, record: String) {
+        fn report(&self, kind: &'static str, record: String) {
             self.changes
                 .lock()
                 .expect("lock")
-                .push(vapor_providers::FollowUpChange::Started(record));
+                .push((kind, vapor_providers::FollowUpChange::Started(record)));
         }
     }
 
@@ -10581,14 +10592,36 @@ mod tests {
     /// [`HeldWork`], and reports a record for it after the gate, as a
     /// provider that compares what it takes out does.
     struct HeldWorkProvider {
+        /// The kind of the profile: a folder on a disk stands in for
+        /// the cloud of any other kind.
+        kind: &'static str,
+        /// The folder that stands in for the top of the cloud of any
+        /// other kind. `None` for a folder on a disk.
+        top: Option<PathBuf>,
         inner: vapor_providers::FilesystemProvider,
         _feed: vapor_providers::filesystem::ManualFeedHandle,
         work: HeldWork,
     }
 
+    impl HeldWorkProvider {
+        /// The folder on this disk of the cloud folder `dir`.
+        fn folder(&self, dir: &str) -> Result<String, vapor_providers::ProviderError> {
+            let Some(top) = &self.top else {
+                return Ok(dir.to_string());
+            };
+            if self.work.away.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(vapor_providers::ProviderError::transient(
+                    "the cloud cannot be reached",
+                ));
+            }
+            let folder = top.join(dir.trim_start_matches('/'));
+            Ok(folder.to_str().expect("a text path").to_string())
+        }
+    }
+
     impl vapor_providers::Provider for HeldWorkProvider {
         fn name(&self) -> &'static str {
-            self.inner.name()
+            self.kind
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
             self.inner.capabilities()
@@ -10597,27 +10630,27 @@ mod tests {
             self.inner.content_hash_algorithm()
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.ensure_cloud_root(dir)
+            self.inner.ensure_cloud_root(&self.folder(dir)?)
         }
         fn take_cloud_root(
             &self,
             dir: &str,
             identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.inner.take_cloud_root(dir, identity)
+            self.inner.take_cloud_root(&self.folder(dir)?, identity)
         }
         fn root_identity(
             &self,
             dir: &str,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.inner.root_identity(dir)
+            self.inner.root_identity(&self.folder(dir)?)
         }
         fn adopt_root(
             &self,
             dir: &str,
             device_id: &str,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.inner.adopt_root(dir, device_id)
+            self.inner.adopt_root(&self.folder(dir)?, device_id)
         }
         fn enumerate(
             &self,
@@ -10674,7 +10707,8 @@ mod tests {
                     &self.work.gate
                 };
                 gate.pass();
-                self.work.report(format!("compare the deletion of {path}"));
+                self.work
+                    .report(self.kind, format!("compare the deletion of {path}"));
             }
             self.inner.delete(path, op_id, seen)
         }
@@ -10692,6 +10726,9 @@ mod tests {
             cursor: Option<&str>,
             max: usize,
         ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
+            if self.top.is_none() {
+                self.work.poll.pass();
+            }
             self.inner.poll_changes(cursor, max)
         }
         fn remove_unlisted(
@@ -10708,7 +10745,7 @@ mod tests {
                 }
                 self.work.gate.pass();
                 self.work
-                    .report(format!("move {} to the trash", object.name));
+                    .report(self.kind, format!("move {} to the trash", object.name));
                 self.work
                     .moved
                     .lock()
@@ -10719,7 +10756,13 @@ mod tests {
             Ok(removal)
         }
         fn take_follow_up_changes(&self) -> Vec<vapor_providers::FollowUpChange> {
-            std::mem::take(&mut self.work.changes.lock().expect("lock"))
+            let mut changes = self.work.changes.lock().expect("lock");
+            let (own, others) = std::mem::take(&mut *changes)
+                .into_iter()
+                .partition(|(kind, _)| *kind == self.kind);
+            *changes = others;
+            let own: Vec<_> = own;
+            own.into_iter().map(|(_, change)| change).collect()
         }
         fn resume_follow_ups(&self, records: Vec<String>) -> Vec<String> {
             self.work.resumed.lock().expect("lock").extend(records);
@@ -10792,20 +10835,30 @@ mod tests {
         let work = HeldWork::default();
         let shared = work.clone();
         let root = cloud.clone();
+        let top = vapor_shared::paths::canonicalize(temp.path()).expect("canonical folder");
         PROVIDERS_OF_THE_TEST.with(|make| {
-            *make.borrow_mut() = Some(Box::new(move |profile_id: &str| {
+            *make.borrow_mut() = Some(Box::new(move |kind: &str, profile_id: &str| {
                 let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> = Arc::new(
                     vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host(),
                 );
-                let root = if profile_id == "other" {
-                    &other_cloud
-                } else {
-                    &root
+                let kind = *constants::provider::ALL
+                    .iter()
+                    .find(|known| **known == kind)
+                    .expect("a kind of provider");
+                let on_disk = kind == constants::provider::FILESYSTEM;
+                // Another kind starts at the top of its cloud, and makes no
+                // folder before the daemon asks for one.
+                let root = match (on_disk, profile_id) {
+                    (false, _) => &top,
+                    (true, "other") => &other_cloud,
+                    (true, _) => &root,
                 };
                 let (inner, feed) =
                     vapor_providers::FilesystemProvider::with_manual_feed(root, caps)
                         .expect("provider");
                 Box::new(HeldWorkProvider {
+                    kind,
+                    top: (!on_disk).then(|| top.clone()),
                     inner,
                     _feed: feed,
                     work: shared.clone(),
@@ -10848,6 +10901,7 @@ mod tests {
             self.work.gate.release();
             self.work.last.release();
             self.work.upload.release();
+            self.work.poll.release();
             let mut ends: Vec<std::thread::JoinHandle<()>> = self
                 .multi
                 .slots
@@ -11032,9 +11086,271 @@ mod tests {
         fn resumed(&self) -> Vec<String> {
             self.work.resumed.lock().expect("lock").clone()
         }
+
+        fn state_db(&mut self) -> &mut DurableStateDb {
+            self.multi
+                .runtime_for("only")
+                .expect("runtime")
+                .state_db_mut()
+        }
+
+        /// The questions that wait for an answer.
+        fn questions(&mut self) -> Vec<crate::state_db::DecisionRecord> {
+            self.state_db().decisions(false).expect("decisions")
+        }
+
+        /// Leaves work that is for the cloud of now: the provider still
+        /// owes the comparison of a deletion, `doc.txt`, and the queue
+        /// holds a deletion that did not reach the cloud, `queued.txt`.
+        fn owe_and_queue(&mut self) {
+            self.delete_and_hold();
+            self.work.gate.release();
+            assert!(
+                self.tick_until(300, |fixture| {
+                    fixture.stored_records() == [RECORD_OF_THE_DELETION]
+                }),
+                "the provider owes the comparison"
+            );
+            let queued = self.local.join("queued.txt");
+            std::fs::remove_file(&queued).expect("the local deletion");
+            let now = self.clock.now_system();
+            self.state_db()
+                .enqueue_intent(
+                    &queued,
+                    crate::event_intents::PendingIntentKind::Delete,
+                    now,
+                )
+                .expect("intent");
+        }
+
+        /// Gives the profile Google Drive, with the cloud folder
+        /// `/new-cloud`, while the daemon runs. Returns the folder on
+        /// this disk that stands in for it.
+        fn change_the_provider(&mut self, mode: &str) -> PathBuf {
+            let mut config: serde_json::Value = serde_json::from_str(&held_profile_config(
+                &self.local,
+                Path::new("/new-cloud"),
+                mode,
+            ))
+            .expect("json");
+            config["profiles"][0]["provider"] = constants::provider::GDRIVE.into();
+            rewrite_config(&self.config_path, &config.to_string(), 5);
+            self.temp.path().join("new-cloud")
+        }
+
+        /// Gives the profile the provider and the folder that it had.
+        fn set_the_provider_back(&mut self) {
+            let config = held_profile_config(&self.local, &self.cloud, "two-way");
+            rewrite_config(&self.config_path, &config, 10);
+        }
+
+        /// Whether the profile runs with the provider `kind`.
+        fn runs_with(&mut self, kind: &str) -> bool {
+            self.multi
+                .runtime_for("only")
+                .is_some_and(|runtime| runtime.provider_name() == kind)
+        }
     }
 
     const RECORD_OF_THE_DELETION: &str = "compare the deletion of doc.txt";
+
+    #[test]
+    fn a_profile_that_gets_another_provider_fills_its_folder_and_deletes_nothing() {
+        let mut fixture = held_profile_with(&["doc.txt", "queued.txt", "kept.txt"]);
+        fixture.owe_and_queue();
+        let new_cloud = fixture.change_the_provider("two-way");
+        assert!(
+            fixture.tick_until(300, |fixture| {
+                fixture.runs_with(constants::provider::GDRIVE)
+                    && new_cloud.join("kept.txt").is_file()
+                    && fixture.state_db().queue_depth().expect("queue") == 0
+            }),
+            "the new folder is made and filled"
+        );
+        fixture.tick_times(20);
+
+        assert_eq!(fixture.questions(), [], "a first contact asks nothing");
+        assert_eq!(fixture.stored_records(), Vec::<String>::new());
+        assert_eq!(
+            fixture.resumed(),
+            Vec::<String>::new(),
+            "the new provider gets no work of the one before"
+        );
+        assert!(fixture.local.join("kept.txt").is_file());
+        assert!(!new_cloud.join("queued.txt").exists());
+        for file in ["queued.txt", "kept.txt"] {
+            assert!(
+                fixture.cloud.join(file).is_file(),
+                "{file}: the change deleted a file in the folder of the provider before"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_that_is_set_back_before_the_new_one_answers_goes_on_with_its_work() {
+        let mut fixture = held_profile_with(&["doc.txt", "queued.txt", "kept.txt"]);
+        fixture.owe_and_queue();
+        // It also asked for fewer requests, for a day.
+        let now = fixture.clock.now_system();
+        let until = (now + Duration::from_secs(24 * 60 * 60))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("a time after 1970")
+            .as_millis();
+        fixture
+            .state_db()
+            .set_state(
+                constants::state::RETRY_SLOWDOWN_UNTIL_KEY,
+                &until.to_string(),
+                now,
+            )
+            .expect("the slowdown");
+        let is_slowed = |fixture: &mut HeldProfile| {
+            let runtime = fixture.multi.runtime_for("only").expect("runtime");
+            runtime.app().retry_slowdown_until().is_some()
+        };
+        fixture
+            .work
+            .away
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.change_the_provider("two-way");
+        assert!(
+            fixture.tick_until(300, |fixture| {
+                fixture.runs_with(constants::provider::GDRIVE)
+            }),
+            "the profile runs with the new provider"
+        );
+        fixture.tick_times(20);
+        assert_eq!(fixture.stored_records(), [RECORD_OF_THE_DELETION]);
+        assert_eq!(
+            fixture.resumed(),
+            Vec::<String>::new(),
+            "the new provider gets no work of the one before"
+        );
+        assert!(!is_slowed(&mut fixture), "the new provider did not ask");
+
+        fixture.set_the_provider_back();
+        assert!(
+            fixture.tick_until(300, |fixture| {
+                fixture.runs_with(constants::provider::FILESYSTEM)
+                    && !fixture.cloud.join("queued.txt").exists()
+            }),
+            "the deletion that waited reaches the cloud"
+        );
+        assert_eq!(fixture.resumed(), [RECORD_OF_THE_DELETION]);
+        assert!(is_slowed(&mut fixture), "its slowdown still holds");
+        assert_eq!(fixture.questions(), [], "it is the folder of the profile");
+        assert!(fixture.cloud.join("kept.txt").is_file());
+    }
+
+    #[test]
+    fn a_poll_that_hangs_holds_up_its_own_provider_and_no_other() {
+        let mut fixture = held_profile_with(&["kept.txt"]);
+        let polls_before = fixture.work.poll.passes();
+        fixture.work.poll.hold();
+        assert!(
+            fixture.tick_until(300, |fixture| fixture.work.poll.passes() > polls_before),
+            "a poll of the folder on the disk hangs"
+        );
+        let polls = fixture.work.poll.passes();
+        let new_cloud = fixture.change_the_provider("two-way");
+        assert!(
+            fixture.tick_until(300, |_| new_cloud.join("kept.txt").is_file()),
+            "the new folder is filled while the poll hangs"
+        );
+
+        // The provider that comes back still polls after that poll.
+        fixture.set_the_provider_back();
+        let asks = |fixture: &mut HeldProfile| {
+            fixture.runs_with(constants::provider::FILESYSTEM) && !fixture.questions().is_empty()
+        };
+        assert!(
+            fixture.tick_until(300, asks),
+            "the daemon asks about the folder that exists"
+        );
+        let question = fixture.questions().remove(0);
+        let now = fixture.clock.now_system();
+        fixture
+            .state_db()
+            .resolve_decision(question.id, crate::root_identity::OPTION_REATTACH, now)
+            .expect("resolve");
+        fixture.tick_times(40);
+        assert_eq!(fixture.questions(), []);
+        assert_eq!(fixture.work.poll.passes(), polls, "it waits");
+        fixture.work.poll.release();
+        assert!(
+            fixture.tick_until(300, |fixture| fixture.work.poll.passes() > polls),
+            "it polls when that poll is over"
+        );
+    }
+
+    #[test]
+    fn a_profile_that_gets_another_provider_asks_about_a_folder_that_exists_and_merges_it() {
+        let mut fixture = held_profile_with(&["doc.txt", "queued.txt", "kept.txt"]);
+        fixture.owe_and_queue();
+        let new_cloud = fixture.temp.path().join("new-cloud");
+        std::fs::create_dir(&new_cloud).expect("a folder of the new provider");
+        for file in ["queued.txt", "theirs.txt"] {
+            std::fs::write(new_cloud.join(file), b"theirs").expect("its file");
+        }
+        fixture.change_the_provider("two-way");
+        assert!(
+            fixture.tick_until(300, |fixture| {
+                fixture.runs_with(constants::provider::GDRIVE)
+                    && fixture
+                        .questions()
+                        .iter()
+                        .any(|question| question.kind == crate::root_identity::DECISION_KIND)
+            }),
+            "the daemon asks about the folder"
+        );
+        fixture.tick_times(20);
+        assert!(!new_cloud.join("kept.txt").exists() && !fixture.local.join("theirs.txt").exists());
+
+        let question = fixture.questions().remove(0);
+        let now = fixture.clock.now_system();
+        fixture
+            .state_db()
+            .resolve_decision(question.id, crate::root_identity::OPTION_REATTACH, now)
+            .expect("resolve");
+        assert!(
+            fixture.tick_until(300, |fixture| {
+                fixture.local.join("theirs.txt").is_file()
+                    && fixture.local.join("queued.txt").is_file()
+                    && new_cloud.join("kept.txt").is_file()
+            }),
+            "the two sides merge"
+        );
+        fixture.tick_times(20);
+        // The queued deletion was for the folder of the provider before.
+        for folder in [&fixture.local, &new_cloud] {
+            assert_eq!(
+                std::fs::read(folder.join("queued.txt")).expect("merged"),
+                b"theirs"
+            );
+        }
+        for file in ["queued.txt", "kept.txt"] {
+            assert!(fixture.cloud.join(file).is_file(), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_pull_only_profile_that_gets_another_provider_makes_no_empty_source() {
+        let mut fixture = held_profile_with(&["doc.txt", "queued.txt", "kept.txt"]);
+        fixture.owe_and_queue();
+        let new_cloud = fixture.change_the_provider("pull-only");
+        assert!(
+            fixture.tick_until(300, |fixture| {
+                fixture.runs_with(constants::provider::GDRIVE)
+                    && fixture.questions().iter().any(|question| {
+                        question.kind == crate::root_identity::MISSING_DECISION_KIND
+                    })
+            }),
+            "the profile waits for the folder"
+        );
+        fixture.tick_times(20);
+        assert!(!new_cloud.exists());
+        assert!(fixture.local.join("kept.txt").is_file());
+    }
 
     #[test]
     fn a_suspended_profile_stores_the_record_of_a_deletion_that_ends_after_the_suspension() {

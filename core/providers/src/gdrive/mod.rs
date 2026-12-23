@@ -645,8 +645,9 @@ impl TokenManager {
 
     fn sign_in_hint(&self) -> String {
         format!(
-            "sign in again with `vapor auth login --profile {}`",
-            self.config.profile_id
+            "sign in again with `vapor auth login --profile {} --provider {}`",
+            self.config.profile_id,
+            vapor_shared::constants::provider::GDRIVE
         )
     }
 
@@ -966,6 +967,47 @@ struct ReplacedCheckAtPath {
 enum FollowUpRecord {
     ReplacedCheck(ReplacedCheck),
     ReplacedCheckAtPath(ReplacedCheckAtPath),
+}
+
+/// One record of each kind that this provider stores, with every field
+/// set, as a test of the records of two providers needs them.
+#[cfg(test)]
+pub(crate) fn follow_up_records_of_each_kind(now_ms: u64) -> Vec<String> {
+    let checks = [
+        FollowUpRecord::ReplacedCheck(ReplacedCheck {
+            root_id: "root-id".to_string(),
+            file_id: "file-e".to_string(),
+            parent_id: "folder-docs".to_string(),
+            file_name: "e.txt".to_string(),
+            base_md5: "5d41402abc4b2a76b9719d911017c592".to_string(),
+            own_md5: "7d793037a0760186574b0282f2f435e7".to_string(),
+            commit_took_ms: 20,
+            op_id: "op-e".to_string(),
+            landed_at_ms: now_ms,
+            looked_at_ms: Some(now_ms),
+            sent_after_ms: Some(now_ms),
+            base_revision_id: Some("revision-1".to_string()),
+            own_revision_id: Some("revision-2".to_string()),
+        }),
+        FollowUpRecord::ReplacedCheckAtPath(ReplacedCheckAtPath {
+            root_id: "root-id".to_string(),
+            path: "/docs/f.txt".to_string(),
+            base_md5: "5d41402abc4b2a76b9719d911017c592".to_string(),
+            own_md5: "7d793037a0760186574b0282f2f435e7".to_string(),
+            op_id: "op-f".to_string(),
+            noted_at_ms: now_ms,
+            sent_after_ms: Some(now_ms),
+        }),
+    ];
+    deletions::records_of_each_kind(now_ms)
+        .into_iter()
+        .chain(twins::records_of_each_kind(now_ms))
+        .chain(
+            checks
+                .iter()
+                .map(|check| serde_json::to_string(check).expect("a record serializes")),
+        )
+        .collect()
 }
 
 impl FollowUpRecord {

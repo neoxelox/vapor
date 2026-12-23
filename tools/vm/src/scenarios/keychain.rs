@@ -58,7 +58,7 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(20);
 
 /// A token document with plainly fake values. The guest has no route to
 /// the Internet, so nothing can use it.
-const TOKEN: &str =
+pub(super) const TOKEN: &str =
     r#"{"accessToken":"ya29.test","refreshToken":"1//vapor-vm-test","expiresAtMs":4102444800000}"#;
 
 /// The processes that show a keychain dialog: the dialogs of the

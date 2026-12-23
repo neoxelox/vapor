@@ -90,6 +90,42 @@ pub(super) struct TakenUnlisted {
     path: String,
 }
 
+/// One record of each kind that this provider stores, with every field
+/// set, as a test of the records of two providers needs them.
+#[cfg(test)]
+pub(crate) fn records_of_each_kind(root: &Path, noted_at_ms: u64) -> Vec<String> {
+    let root = root.display().to_string();
+    [
+        DiskDeletion::DeletionCheck(TakenOut {
+            root: root.clone(),
+            root_id: Some("root-identity".to_string()),
+            path: "/docs/a.txt".to_string(),
+            place: Some("comparing/1/a.txt".to_string()),
+            size: 5,
+            modified_s: 1_700_000_000,
+            modified_ns: 1,
+            keep: true,
+            noted_at_ms,
+        }),
+        DiskDeletion::UnlistedCheck(TakenUnlisted {
+            root,
+            root_id: Some("root-identity".to_string()),
+            folder: "/docs".to_string(),
+            name: hex_of(b"b.txt"),
+            place: Some("comparing/2".to_string()),
+            directory: false,
+            size: Some(5),
+            modified_at_ms: 1_700_000_000_000,
+            keep: true,
+            noted_at_ms,
+            path: "/docs/b.txt".to_string(),
+        }),
+    ]
+    .iter()
+    .map(|record| serde_json::to_string(record).expect("a record serializes"))
+    .collect()
+}
+
 impl DeletionRecord for DiskDeletion {
     /// Each deletion takes out an object of its own, to a place of its
     /// own in the trash.

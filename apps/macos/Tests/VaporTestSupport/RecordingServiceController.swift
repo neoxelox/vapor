@@ -462,6 +462,18 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   ) throws {
     let profile = profile ?? VaporConstants.Defaults.profileId
     try waitForBrowser(of: profile, "sign-in-new(\(provider) \(profile))", cancellation)
+    let stored = PendingSignIn(profileId: profile, provider: provider)
+    lock.withLock {
+      answers.pendingSignIns.removeAll { $0 == stored }
+      answers.pendingSignIns.append(stored)
+    }
+  }
+
+  /// The profile has the provider now, and uses its sign-in.
+  private func takeSignIn(of profile: String, to provider: String) {
+    lock.withLock {
+      answers.pendingSignIns.removeAll { $0.profileId == profile && $0.provider == provider }
+    }
   }
 
   private func waitForBrowser(
@@ -497,8 +509,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return pendingSignInList
   }
 
-  public func account(profile: String?) throws -> String? {
-    try record("account(\(profile ?? "first"))")
+  public func account(profile: String?, provider: String?) throws -> String? {
+    try record("account(\(Self.words(profile ?? "first", provider)))")
     // With no profile the CLI answers for the first one.
     guard let account = accounts[profile ?? VaporConstants.Defaults.profileId] else {
       throw VaporCLIServiceError.refused(
@@ -508,9 +520,18 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return account
   }
 
-  public func signOut(profile: String) throws -> Bool {
-    try record("sign-out(\(profile))")
+  public func signOut(profile: String, provider: String?) throws -> Bool {
+    try record("sign-out(\(Self.words(profile, provider)))")
+    lock.withLock {
+      answers.pendingSignIns.removeAll {
+        $0.profileId == profile && (provider == nil || $0.provider == provider)
+      }
+    }
     return lock.withLock { answers.accounts.removeValue(forKey: profile) != nil }
+  }
+
+  private static func words(_ words: String?...) -> String {
+    words.compactMap { $0 }.joined(separator: " ")
   }
 
   public func check(_ request: ProfileCheckRequest) throws -> ProfileCheck {
@@ -535,6 +556,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public func add(_ profile: NewProfile) throws -> AddedProfile {
     lock.withLock { answers.starts.append(profile) }
     try record("add(\(profile.id ?? ""))")
+    takeSignIn(of: profile.id ?? "", to: profile.provider)
     return AddedProfile(id: profile.id ?? "", question: addQuestion)
   }
 
@@ -583,12 +605,31 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     -> ProfileChange
   {
     try record("folder(\(profile) \(folder.rawValue) \(path))")
-    var change = change(profile) {
-      switch folder {
-      case .local: $0.localRoot = path
-      case .cloud: $0.cloudRoot = path
-      }
-    }
+    return asksAgain(
+      change(profile) {
+        switch folder {
+        case .local: $0.localRoot = path
+        case .cloud: $0.cloudRoot = path
+        }
+      }, mark: path)
+  }
+
+  /// The same with another provider.
+  public func setProvider(_ provider: String, cloud: String, profile: String) throws
+    -> ProfileChange
+  {
+    try record("provider(\(profile) \(provider) \(cloud))")
+    takeSignIn(of: profile, to: provider)
+    return asksAgain(
+      change(profile) {
+        $0.providerKind = provider
+        $0.cloudRoot = cloud
+      }, mark: "\(provider) \(cloud)")
+  }
+
+  private func asksAgain(_ change: ProfileChange, mark: String) -> ProfileChange {
+    var change = change
+    let profile = change.profile.id
     let mode = change.profile.syncMode
     guard VaporConstants.SyncModes.isOneWay(mode) else {
       return change
@@ -599,7 +640,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
         kind: VaporConstants.Decision.oneWayMode, scope: VaporConstants.Decision.profileScope,
         text: "\(mode) replaces what differs.",
         options: [OpenQuestion.Option(key: VaporConstants.Decision.enable, label: "Enable")],
-        mark: "\(profile)-\(mode)-\(path)")
+        mark: "\(profile)-\(mode)-\(mark)")
       answers.questions.append(question)
       return question
     }

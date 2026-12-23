@@ -55,10 +55,7 @@ struct SetupView: View {
         .padding(.vertical, 14)
     }
     .frame(width: Self.size.width, height: Self.size.height)
-    .navigationTitle(
-      viewModel.localized(
-        flow.purpose == .firstRun ? "setup_window_title" : "setup_add_window_title")
-    )
+    .navigationTitle(windowTitle)
     .alert(
       viewModel.localized(
         "decisions_confirm_title_format",
@@ -89,7 +86,11 @@ struct SetupView: View {
     case .cloudFolder:
       CloudFolderScreen(viewModel: viewModel, setup: setup)
     case .start:
-      StartScreen(viewModel: viewModel, setup: setup)
+      if let before = setup.flow.before {
+        ProviderChangeScreen(viewModel: viewModel, flow: setup.flow, before: before)
+      } else {
+        StartScreen(viewModel: viewModel, setup: setup)
+      }
     }
   }
 
@@ -137,7 +138,22 @@ struct SetupView: View {
     guard setup.flow.screen == .start else {
       return "setup_continue"
     }
-    return setup.flow.purpose == .firstRun ? "setup_start" : "setup_add"
+    switch setup.flow.purpose {
+    case .firstRun: return "setup_start"
+    case .addProfile: return "setup_add"
+    case .changeProvider: return "setup_change"
+    }
+  }
+
+  private var windowTitle: String {
+    switch setup.flow.purpose {
+    case .firstRun:
+      viewModel.localized("setup_window_title")
+    case .addProfile:
+      viewModel.localized("setup_add_window_title")
+    case .changeProvider(let profile):
+      viewModel.localized("setup_change_window_title_format", profile.name)
+    }
   }
 
   private var providerName: String {
@@ -165,7 +181,9 @@ struct SetupView: View {
     case .name:
       return viewModel.localized("setup_name_title")
     case .provider:
-      return viewModel.localized("setup_provider_title")
+      return setup.flow.before.map {
+        viewModel.localized("setup_change_provider_title_format", $0.name)
+      } ?? viewModel.localized("setup_provider_title")
     case .signIn:
       return viewModel.localized("setup_sign_in_title_format", providerName)
     case .localFolder:
@@ -173,7 +191,9 @@ struct SetupView: View {
     case .cloudFolder:
       return viewModel.localized("setup_cloud_title")
     case .start:
-      return viewModel.localized("setup_start_title")
+      return setup.flow.before.map {
+        viewModel.localized("setup_change_title_format", $0.name)
+      } ?? viewModel.localized("setup_start_title")
     }
   }
 
@@ -183,21 +203,30 @@ struct SetupView: View {
     case .name:
       return viewModel.localized("setup_name_message")
     case .provider:
-      return viewModel.localized("setup_provider_message")
+      return flow.before.map {
+        viewModel.localized("setup_change_provider_message_format", $0.name, $0.providerName)
+      } ?? viewModel.localized("setup_provider_message")
     case .signIn:
       return viewModel.localized("setup_sign_in_message_format", providerName)
     case .localFolder:
       return viewModel.localized("setup_local_message")
     case .cloudFolder:
+      let isChange = flow.before != nil
       return flow.provider?.cloudOnDevice == true
-        ? viewModel.localized("setup_cloud_on_device_message")
-        : viewModel.localized("setup_cloud_message_format", providerName)
+        ? viewModel.localized(
+          isChange ? "setup_change_cloud_on_device_message" : "setup_cloud_on_device_message")
+        : viewModel.localized(
+          isChange ? "setup_change_cloud_message_format" : "setup_cloud_message_format",
+          providerName)
     case .start:
       if let oneWay = flow.oneWay, oneWay.declined {
         return viewModel.localized("setup_one_way_waits_format", modeName)
       }
-      return viewModel.localized(
-        flow.purpose == .firstRun ? "setup_start_message" : "setup_add_message")
+      switch flow.purpose {
+      case .firstRun: return viewModel.localized("setup_start_message")
+      case .addProfile: return viewModel.localized("setup_add_message")
+      case .changeProvider: return viewModel.localized("setup_change_message")
+      }
     }
   }
 }

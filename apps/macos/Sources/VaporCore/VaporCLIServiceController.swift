@@ -322,6 +322,13 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     try changeProfile(["set", profile, "--stdin"], input: [folder.rawValue: path])
   }
 
+  public func setProvider(_ provider: String, cloud: String, profile: String) throws
+    -> ProfileChange
+  {
+    try changeProfile(
+      ["set", profile, "--stdin"], input: ["provider": provider, "cloud": cloud])
+  }
+
   /// Runs `vapor profiles <command> --json`, with `input` as the JSON
   /// object on its standard input: each text that the user typed or
   /// chose goes there, so it reaches `vapor.json` with its own letters.
@@ -340,8 +347,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       question: response.question?.openQuestion)
   }
 
-  public func signOut(profile: String) throws -> Bool {
-    let arguments = ["auth", "logout", "--profile", profile, "--json"]
+  public func signOut(profile: String, provider: String?) throws -> Bool {
+    let arguments =
+      ["auth", "logout", "--profile", profile] + Self.providerOption(provider) + ["--json"]
     let data = try runExpectingSuccess(arguments: arguments)
     let response: SignedOutResponse = try decode(data: data, arguments: arguments)
     return response.removed

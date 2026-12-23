@@ -152,8 +152,10 @@ public struct ProfilesPane: Equatable, Sendable {
   /// The profile that the tab shows. `nil` shows the first one.
   public var selectedID: String?
   /// Read once for each profile while the window is open, and again
-  /// after a sign-in or a sign-out.
+  /// after a sign-in, a sign-out, or a change of the provider.
   public var accounts: [String: Account] = [:]
+  /// The provider that each account was read for.
+  public var accountProviders: [String: String] = [:]
   /// The read of each account that the tab waits for. The answer of
   /// another read is old: a sign-in or a sign-out came after it.
   public var accountReads: [String: UUID] = [:]
@@ -183,6 +185,14 @@ public struct ProfilesPane: Equatable, Sendable {
   /// The provider of `kind`, `nil` until the providers are read.
   public func provider(_ kind: String) -> ProviderChoice? {
     providers?.first { $0.id == kind }
+  }
+
+  /// The account of `profile` is another one now. The answer of a read
+  /// that still runs is old.
+  public mutating func forgetAccount(of profile: String) {
+    accounts[profile] = nil
+    accountProviders[profile] = nil
+    accountReads[profile] = nil
   }
 
   public func isBusy(_ profile: String) -> Bool {

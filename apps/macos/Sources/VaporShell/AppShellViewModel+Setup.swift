@@ -1,19 +1,39 @@
 import Foundation
 import VaporCore
 
-/// The setup of a profile: the first run, and "Add Profile". One window,
-/// one setup at a time.
+/// The setup of a profile: the first run, "Add Profile", and the change
+/// of the provider of a profile. One window, one setup at a time.
 extension AppShellViewModel {
   /// The way to the setup, for every entry: the menu, the Overview, the
   /// profile switcher, and Settings. It sets up the first profile while
   /// the last read found none, and adds one while there is one. A second
   /// call brings the open window to the front.
   public func openSetup() {
+    openSetup(for: setupPurpose)
+  }
+
+  /// "Change…" of the provider in Settings: the setup of a profile that
+  /// exists, which keeps its folder on this device and its mode.
+  public func openProviderChange(of profile: SyncProfile) {
+    guard let provider = profilesPane.provider(profile.providerKind),
+      let local = profile.localRoot
+    else {
+      return
+    }
+    openSetup(
+      for: .changeProvider(
+        ProfileBeforeChange(
+          id: profile.id, name: profile.name, provider: provider.id,
+          providerName: provider.name, needsSignIn: provider.needsSignIn, local: local,
+          cloud: profile.cloudRoot, mode: profile.syncMode)))
+  }
+
+  private func openSetup(for purpose: SetupFlow.Purpose?) {
     if setup == nil {
       guard mayUseTheRuntimeDirectory else {
         return
       }
-      guard let purpose = setupPurpose else {
+      guard let purpose else {
         logger.info("The setup does not open: the profiles could not be read")
         return
       }
@@ -27,11 +47,18 @@ extension AppShellViewModel {
         mayRun: { [weak self] in self?.mayUseTheRuntimeDirectory ?? false },
         onEnd: { [weak self] in self?.setupEnded($0) })
       setup = model
-      logger.info("The setup opens", metadata: ["purpose": "\(purpose)"])
+      logger.info("The setup opens", metadata: ["purpose": purpose.name])
       model.load()
     }
     lifecycleCoordinator?.handleOpenFromMenuBar()
     presentSetup()
+  }
+
+  /// The setup that changes the provider of `profile` is open. It says
+  /// what happens with the folder and the mode that the profile had when
+  /// it opened, so the settings of the profile wait for its end.
+  public func changesProvider(of profile: SyncProfile) -> Bool {
+    setup?.flow.before?.id == profile.id
   }
 
   /// `nil` while the app cannot tell whether a profile exists: before
@@ -51,9 +78,7 @@ extension AppShellViewModel {
     dismissSetup()
     switch end {
     case .cancelled:
-      if !isMainWindowOpen {
-        lifecycleCoordinator?.handleMainWindowClosed()
-      }
+      goBackFromSetup()
     case .started(let profileId):
       // `vapor init` registered the jobs, so no second bootstrap.
       bootstrapFoundNoProfile = false
@@ -64,6 +89,21 @@ extension AppShellViewModel {
         // Its last step said that Vapor asks to notify.
         askToNotify()
       }
+    case .changedProvider(let change):
+      goBackFromSetup()
+      // No alert asks for a one-way confirmation now: the question about
+      // the new cloud folder in Decisions comes before it.
+      takeConfirmation(of: change)
+      healthMonitor.readNow(until: Self.shows(change))
+    }
+  }
+
+  /// The setup is gone and opens no main window. Settings comes to the
+  /// front when it is the only window that is left.
+  private func goBackFromSetup() {
+    leaveDockWithLastWindow()
+    if isSettingsWindowOpen, !isMainWindowOpen {
+      presentSettings()
     }
   }
 

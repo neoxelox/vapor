@@ -45,9 +45,9 @@ public final class AppLifecycleCoordinator {
     self.logger = logger
   }
 
-  public func handleMainWindowClosed() {
+  public func handleLastWindowClosed() {
     runtimeController.setDockVisible(false)
-    logger.info("Main window closed; switched to menubar-only surface")
+    logger.info("No window is open; Vapor shows in the menu bar only")
   }
 
   public func handleOpenFromMenuBar() {

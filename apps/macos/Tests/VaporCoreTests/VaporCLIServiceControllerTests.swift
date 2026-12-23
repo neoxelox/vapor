@@ -1260,6 +1260,12 @@ func aChangeOfAProfileSendsWhatTheUserTypedOnItsInput() throws {
   #expect(set.question?.number == 4)
   #expect(set.question?.mark == "m-4")
   #expect(set.question?.options.map(\.key) == [VaporConstants.Decision.enable])
+
+  // The provider and its cloud folder change in one command, and the
+  // path goes with its own letters.
+  _ = try controller.setProvider("gdrive", cloud: "/Caf\u{e9}", profile: "default")
+  #expect(runner.invocations.last == ["profiles", "set", "default", "--stdin", "--json"])
+  #expect(runner.lastInput == ["provider": "gdrive", "cloud": "/Caf\u{e9}"])
 }
 
 @Test
@@ -1283,10 +1289,10 @@ func aSignOutSaysWhetherThereWasASignIn() throws {
   let runner = ScriptedCLIRunner(standardOutput: #"{"profileId": "work", "removed": true}"#)
   let controller = VaporCLIServiceController(runner: runner)
 
-  #expect(try controller.signOut(profile: "work"))
+  #expect(try controller.signOut(profile: "work", provider: nil))
   #expect(runner.invocations.last == ["auth", "logout", "--profile", "work", "--json"])
   runner.standardOutput = #"{"profileId": "work", "removed": false}"#
-  #expect(try !controller.signOut(profile: "work"))
+  #expect(try !controller.signOut(profile: "work", provider: nil))
 }
 
 @Test

@@ -130,7 +130,10 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - Login/startup flow should initialize Vapor as menubar-first (no automatic main-window presentation) while keeping daemon lifecycle bootstrap active.
 - Closing the main window is a UI action only:
   - close the window
-  - remove Dock presence for the UI app surface
+  - remove Dock presence for the UI app surface, when no other window of
+    Vapor (Settings, the setup) is open: an app that leaves the Dock goes
+    behind the other apps with each window that it still has. The rule is
+    the same for the close of each window
   - keep menubar surface active
   - keep daemon runtime active
 - Reopen flow (`Open Vapor` from menubar) must focus the existing main window when already open, or restore it when closed, without restarting the daemon.

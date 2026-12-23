@@ -147,7 +147,8 @@ public enum AccessibilityID {
     public static let message = "setup.message"
     public static let cancel = "setup.cancel"
     public static let back = "setup.back"
-    /// Continue, and on the last screen Start or Add Profile.
+    /// Continue, and on the last screen Start, Add Profile, or Change
+    /// Provider.
     public static let goOn = "setup.continue"
     /// Why the last command of the screen did not work.
     public static let failure = "setup.failure"
@@ -159,16 +160,22 @@ public enum AccessibilityID {
     public static let localPath = "setup.local-path"
     public static let chooseLocal = "setup.choose-local"
     public static let localResult = "setup.local-result"
+    public static let checkLocalAgain = "setup.check-local-again"
     public static let cloudPath = "setup.cloud-path"
     /// The folder panel, for a cloud folder on this Mac.
     public static let chooseCloud = "setup.choose-cloud"
     public static let cloudResult = "setup.cloud-result"
+    public static let checkCloudAgain = "setup.check-cloud-again"
     public static let advanced = "setup.advanced"
     public static func mode(_ mode: String) -> String { "setup.mode.\(mode)" }
     public static let summaryLocal = "setup.summary-local"
     public static let summaryCloud = "setup.summary-cloud"
     public static let summaryAccount = "setup.summary-account"
     public static let summaryMode = "setup.summary-mode"
+    /// The change of a provider: the cloud folder before it, and what
+    /// happens.
+    public static let summaryBefore = "setup.summary-before"
+    public static let changeEffect = "setup.change-effect"
     public static let startAtLogin = "setup.start-at-login"
     public static let notifications = "setup.notifications"
     /// The alert of a one-way mode after Start, and what the screen
@@ -341,6 +348,10 @@ public enum AccessibilityID {
     public static let profileName = "settings.profile.name"
     public static let profileEnabled = "settings.profile.enabled"
     public static let profileDisabled = "settings.profile.disabled"
+    public static let provider = "settings.profile.provider"
+    public static let changeProvider = "settings.profile.provider.change"
+    /// The setup that changes the provider is open.
+    public static let providerChanges = "settings.profile.provider.changes"
     public static let account = "settings.profile.account"
     public static let signIn = "settings.profile.sign-in"
     public static let signInProgress = "settings.profile.sign-in-progress"

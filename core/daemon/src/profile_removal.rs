@@ -608,7 +608,7 @@ mod tests {
         let signed_in = |profile: &str| store.get(&secret_key(profile, "gdrive", "token")).is_ok();
 
         // A filesystem profile can have a sign-in of an earlier
-        // provider.
+        // provider, or one that waits for the change of its provider.
         for (profile, provider) in [
             ("work", "filesystem"),
             (constants::profile::DEFAULT_PROFILE_ID, "gdrive"),

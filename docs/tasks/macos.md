@@ -45,14 +45,9 @@ Exit gate:
 
 ## Profiles UX
 
-- [ ] M4-6 Change the provider of a profile from Settings, with the
-      onboarding steps for a profile that exists: the provider, its
-      sign-in, and the cloud folder. The CLI needs two changes first:
-      a sign-in for another provider of a profile that exists, which
-      waits for the switch (`vapor auth login --profile <id> --provider
-      <other>` refuses it today), and a `vapor profiles set --provider`
-      that removes the sign-in of the old provider, as `add` and `init`
-      do.
+What already ships: Settings > Profiles adds, renames, turns off, and
+removes a profile, and changes its provider, its account, its folders,
+and its mode (`apps/macos/README.md`).
 
 Exit gate:
 

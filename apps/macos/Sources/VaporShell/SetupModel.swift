@@ -7,6 +7,8 @@ public enum SetupEnd: Equatable, Sendable {
   /// Start wrote the profile. `profileId` is `nil` when the report of
   /// `vapor init` did not name it.
   case started(profileId: String?)
+  /// The profile has another provider now.
+  case changedProvider(ProfileChange)
 }
 
 /// The setup window: the flow on the screen, and the commands of its
@@ -31,9 +33,9 @@ public final class SetupModel: ObservableObject {
   let signIns = DispatchQueue(
     label: "sh.arn.vapor.setup.sign-in", qos: .userInitiated, attributes: .concurrent)
   private var signInCancellation: VaporCLICancellation?
-  /// The ids under which a sign-in of this setup was stored. A sign-in
-  /// that waited before the setup opened is none of them.
-  private var storedSignIns: Set<String> = []
+  /// The sign-ins that this setup stored. One that waited before the
+  /// setup opened is none of them.
+  private var storedSignIns: Set<PendingSignIn> = []
   /// The check of each folder that waits for its pause.
   private var pendingChecks: [SetupFolder: DispatchWorkItem] = [:]
   private let onEnd: (SetupEnd) -> Void
@@ -44,10 +46,9 @@ public final class SetupModel: ObservableObject {
   /// are off then.
   private let mayRun: () -> Bool
   private var hasEnded = false
-  /// After the end, the profile and the cloud of the sign-in that a
-  /// profile takes. In "Add Profile" a sign-in that ends later under any
-  /// other one goes.
-  private var kept: (profile: String?, provider: String?)?
+  /// After the end, the sign-in that a profile takes. Any other one that
+  /// ends later goes, but in a first run.
+  private var kept: PendingSignIn?
   /// How long a check that the removal of Vapor holds back waits before
   /// it asks again.
   private static let removalPause: TimeInterval = 1
@@ -71,9 +72,17 @@ public final class SetupModel: ObservableObject {
 
   public var purpose: SetupFlow.Purpose { flow.purpose }
 
-  /// The id that the commands of a new profile use: the one of an added
-  /// profile, or none for the first one.
+  /// The id that the commands use: the one of an added profile or of the
+  /// profile that changes, or none for the first one.
   private var profileId: String? { flow.profileId }
+
+  /// The sign-in of the choices on the screen, `nil` in a first run.
+  private var chosenSignIn: PendingSignIn? {
+    guard let profileId, let provider = flow.providerId else {
+      return nil
+    }
+    return PendingSignIn(profileId: profileId, provider: provider)
+  }
 
   // MARK: - The window
 
@@ -136,9 +145,10 @@ public final class SetupModel: ObservableObject {
   }
 
   /// Cancel, and the close button of the window. Each sign-in that this
-  /// "Add Profile" stored goes: no profile comes for it. One of a first
-  /// run stays, and the next setup goes on at the folders with it, as
-  /// does one that waited before the setup opened.
+  /// "Add Profile", or this change of a provider, stored goes: no
+  /// profile comes for it. One of a first run stays, and the next setup
+  /// goes on at the folders with it, as does one that waited before the
+  /// setup opened.
   public func cancel() {
     guard !hasEnded else {
       return
@@ -154,31 +164,45 @@ public final class SetupModel: ObservableObject {
     logger.info("The user cancelled the setup", metadata: ["screen": "\(flow.screen)"])
     if flow.screen == .start && flow.isBusy {
       // The profile that Start writes takes its sign-in.
-      kept = (profileId, flow.providerId)
-    } else if flow.purpose == .addProfile {
+      kept = chosenSignIn
+    } else if flow.purpose != .firstRun {
       signOut(storedSignIns)
     }
     end(.cancelled)
   }
 
-  /// Removes the sign-ins of `profiles`, which no profile uses. Not
-  /// while Vapor is removed: a removal that worked removes them itself,
-  /// and after one that changed nothing the next "Add Profile" with
-  /// such an id goes on at the folders with it.
-  private func signOut(_ profiles: Set<String>) {
-    guard !profiles.isEmpty, mayRun() else {
+  /// Removes those of `signIns` that no profile uses, and no other one of
+  /// their profiles. A terminal can have given a profile the provider of
+  /// one since, and a command that the app stopped waiting for can have
+  /// done its work: the CLI says which ones still wait. Not while Vapor is
+  /// removed: a removal that worked removes them itself, and after one
+  /// that changed nothing the next setup for such a sign-in goes on at the
+  /// folders with it.
+  private func signOut(_ signIns: Set<PendingSignIn>) {
+    guard !signIns.isEmpty, mayRun() else {
       return
     }
     let manager = self.manager
     let logger = self.logger
     writes.async {
-      for profile in profiles.sorted() {
+      let waiting: Set<PendingSignIn>
+      do {
+        waiting = Set(try manager.pendingSignIns())
+      } catch {
+        logger.error(
+          "The sign-ins that no profile uses could not be read; they stay",
+          metadata: ["error": String(describing: error)])
+        return
+      }
+      for signIn in signIns.intersection(waiting).sorted(by: {
+        ($0.profileId, $0.provider) < ($1.profileId, $1.provider)
+      }) {
         do {
-          try manager.signOut(profile: profile)
+          try manager.signOut(profile: signIn.profileId, provider: signIn.provider)
         } catch {
           logger.error(
             "A sign-in that no profile uses was not removed",
-            metadata: ["profile": profile, "error": String(describing: error)])
+            metadata: ["profile": signIn.profileId, "error": String(describing: error)])
         }
       }
     }
@@ -187,14 +211,12 @@ public final class SetupModel: ObservableObject {
   /// The commands that a screen runs when it comes.
   private func enterScreen() {
     switch flow.screen {
-    case .localFolder where flow.local == .notChecked:
-      setLocal(flow.localPath)
+    case .localFolder:
+      checkLocalAgain()
     case .cloudFolder:
-      if flow.cloud == .notChecked {
-        setCloud(flow.cloudPath)
-      }
+      checkCloudAgain()
       showCloudFolders()
-    case .name, .provider, .signIn, .localFolder, .start:
+    case .name, .provider, .signIn, .start:
       break
     }
   }
@@ -204,6 +226,9 @@ public final class SetupModel: ObservableObject {
   /// The CLI gives the id of the new profile from its name, as the
   /// terminal does.
   private func checkName() {
+    guard mayRun() else {
+      return
+    }
     flow.begin()
     let request = ProfileCheckRequest(name: flow.name)
     let manager = self.manager
@@ -254,7 +279,7 @@ public final class SetupModel: ObservableObject {
   /// Opens the consent page in the browser. A second press ends the
   /// first one, as "Open the Browser Again".
   public func signIn() {
-    guard let provider = flow.providerId else {
+    guard let provider = flow.providerId, mayRun() else {
       return
     }
     signInCancellation?.cancel()
@@ -278,11 +303,10 @@ public final class SetupModel: ObservableObject {
     if case .success = result, let profile {
       // Stored, whatever came since: the end of the setup removes it
       // when no profile takes it.
-      storedSignIns.insert(profile)
-      if hasEnded, flow.purpose == .addProfile,
-        kept?.profile != profile || kept?.provider != provider
-      {
-        signOut([profile])
+      let stored = PendingSignIn(profileId: profile, provider: provider)
+      storedSignIns.insert(stored)
+      if hasEnded, flow.purpose != .firstRun, kept != stored {
+        signOut([stored])
       }
     }
     // The end of one that a later press took the place of is no news,
@@ -327,18 +351,20 @@ public final class SetupModel: ObservableObject {
       return
     }
     let profile = profileId
+    let provider = flow.providerId
+    let round = flow.round
     let manager = self.manager
     let logger = self.logger
     reads.async { [weak self] in
       let account: String?
       do {
-        account = try manager.account(profile: profile)
+        account = try manager.account(profile: profile, provider: provider)
       } catch {
         logger.info(
           "The account of the sign-in was not read", metadata: ["error": String(describing: error)])
         account = nil
       }
-      DispatchQueue.main.async { self?.flow.take(account: account) }
+      DispatchQueue.main.async { self?.flow.take(account: account, round: round) }
     }
   }
 
@@ -351,6 +377,29 @@ public final class SetupModel: ObservableObject {
       return
     }
     later(.local, delay) { $0.checkLocal(path) }
+  }
+
+  /// Checks the local folder of the screen, unless it has its answer.
+  public func checkLocalAgain() {
+    if flow.local.needsCheck {
+      setLocal(flow.localPath)
+    }
+  }
+
+  /// The same for the cloud folder.
+  public func checkCloudAgain() {
+    if flow.cloud.needsCheck {
+      setCloud(flow.cloudPath)
+    }
+  }
+
+  /// "Try Again" of the cloud screen: the folder and the list, each when
+  /// the cloud gave no answer about it.
+  public func askCloudAgain() {
+    checkCloudAgain()
+    if let cloudBrowser, cloudBrowser.browser.gotNoAnswer {
+      cloudBrowser.tryAgain()
+    }
   }
 
   /// The folder alone. A problem that the mode makes is one of the pair,
@@ -419,19 +468,22 @@ public final class SetupModel: ObservableObject {
     }
     let cloud = flow.cloudPath
     let mode = flow.mode
+    let round = flow.round
     let request = ProfileCheckRequest(
       id: profileId, provider: flow.providerId, local: local, cloud: cloud, mode: mode)
     let manager = self.manager
     reads.async { [weak self] in
       let result = Result { try manager.check(request) }
-      DispatchQueue.main.async { self?.pairChecked(result, cloud, local, mode) }
+      DispatchQueue.main.async { self?.pairChecked(result, cloud, local, mode, round) }
     }
   }
 
   private func pairChecked(
-    _ result: Result<ProfileCheck, any Error>, _ cloud: String, _ local: String, _ mode: String
+    _ result: Result<ProfileCheck, any Error>, _ cloud: String, _ local: String, _ mode: String,
+    _ round: Int
   ) {
-    flow.take(checkResult(result, of: .cloud), ofCloud: cloud, local: local, mode: mode)
+    flow.take(
+      checkResult(result, of: .cloud), ofCloud: cloud, local: local, mode: mode, round: round)
   }
 
   /// The answer of a check, with a line in the log for what the screen
@@ -443,7 +495,7 @@ public final class SetupModel: ObservableObject {
     case .success(let check):
       let checked = folder == .local ? check.local : check.cloud
       logger.info(
-        "Checked a folder of the new profile",
+        "Checked a folder of the setup",
         metadata: [
           "folder": folder.rawValue, "state": checked?.state.rawValue ?? "",
           "unchecked": checked?.uncheckedBecause?.code ?? "",
@@ -489,12 +541,24 @@ public final class SetupModel: ObservableObject {
   // MARK: - Start
 
   private func start() {
-    guard let profile = flow.newProfile else {
+    guard let profile = flow.newProfile, mayRun() else {
       return
     }
     flow.begin()
     let manager = self.manager
     switch flow.purpose {
+    case .changeProvider(let before):
+      logger.info(
+        "Changing the provider of a profile",
+        metadata: ["profile": before.id, "from": before.provider, "to": profile.provider])
+      // The model stays until the answer, also when the window closes
+      // before it: a refusal leaves a sign-in to remove.
+      writes.async {
+        let result = Result {
+          try manager.setProvider(profile.provider, cloud: profile.cloud, profile: before.id)
+        }
+        DispatchQueue.main.async { self.providerChanged(result) }
+      }
     case .firstRun:
       let startAtLogin = flow.startAtLogin
       logger.info(
@@ -511,9 +575,10 @@ public final class SetupModel: ObservableObject {
       logger.info(
         "Adding a profile",
         metadata: ["profile": profile.id ?? "", "provider": profile.provider, "mode": profile.mode])
-      writes.async { [weak self] in
+      // As above.
+      writes.async {
         let result = Result { try manager.add(profile) }
-        DispatchQueue.main.async { self?.added(result) }
+        DispatchQueue.main.async { self.added(result) }
       }
     }
   }
@@ -577,7 +642,7 @@ public final class SetupModel: ObservableObject {
     switch result {
     case .success(let added):
       // The sign-ins of the ids that the user left on the way.
-      signOut(storedSignIns.subtracting([added.id]))
+      signOut(storedSignIns.filter { $0.profileId != added.id })
       if let question = added.question {
         flow.asks(SetupFlow.OneWay(profileId: added.id, question: question))
       } else {
@@ -585,7 +650,33 @@ public final class SetupModel: ObservableObject {
       }
     case .failure(let error):
       logger.error("The profile was not added", metadata: ["error": String(describing: error)])
-      flow.fail(localization.reason(for: error))
+      if hasEnded {
+        signOut(storedSignIns)
+      } else {
+        flow.fail(localization.reason(for: error))
+      }
+    }
+  }
+
+  /// A refusal leaves the profile with the provider that it had, and the
+  /// reason on the last screen.
+  private func providerChanged(_ result: Result<ProfileChange, any Error>) {
+    switch result {
+    case .success(let change):
+      end(.changedProvider(change))
+    case .failure(let error):
+      logger.error(
+        "The provider of the profile was not changed",
+        metadata: ["error": String(describing: error)])
+      if hasEnded {
+        signOut(storedSignIns)
+      } else if refusalCode(of: error) == VaporConstants.CloudLook.signInRequired {
+        // Something took the sign-in away since: another one comes first.
+        flow.end()
+        signInAgain()
+      } else {
+        flow.fail(localization.reason(for: error))
+      }
     }
   }
 
@@ -676,9 +767,14 @@ public final class SetupModel: ObservableObject {
     hasEnded = true
     // No sign-in waits past the end of the setup.
     signInCancellation?.cancel()
-    if case .started(let profileId) = end {
-      kept = (profileId, flow.providerId)
+    switch end {
+    case .cancelled:
+      break
+    case .started(let profileId):
+      kept = chosenSignIn
       logger.info("The setup ended with a new profile", metadata: ["profile": profileId ?? ""])
+    case .changedProvider:
+      kept = chosenSignIn
     }
     onEnd(end)
   }

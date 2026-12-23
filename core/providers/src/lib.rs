@@ -1725,4 +1725,60 @@ mod tests {
             vapor_shared::RetryFailureKind::Permanent
         );
     }
+
+    /// A profile can change its provider, and its state database then
+    /// holds what the provider before it owed. A provider never takes
+    /// the record of another kind: it would act on ids, paths, or a
+    /// folder of another cloud.
+    #[test]
+    fn no_provider_takes_a_follow_up_record_of_another_kind() {
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("a time after the epoch")
+            .as_millis() as u64;
+        let folder = tempfile::tempdir().expect("tempdir");
+        let caps = std::sync::Arc::new(
+            vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host(),
+        );
+        let disk = || {
+            filesystem::FilesystemProvider::with_manual_feed(folder.path(), caps.clone())
+                .expect("provider")
+                .0
+        };
+        let drive = || {
+            gdrive::GoogleDriveProvider::new(
+                gdrive::GdriveConfig {
+                    client_id: "client".to_string(),
+                    client_secret: None,
+                    profile_id: "default".to_string(),
+                },
+                std::sync::Arc::new(vapor_platform::InMemorySecretStore::new()),
+                std::sync::Arc::new(http::ScriptedHttpTransport::new()),
+            )
+        };
+        let disk_records = filesystem::follow_up_records_of_each_kind(folder.path(), now_ms);
+        let drive_records = gdrive::follow_up_records_of_each_kind(now_ms);
+        assert_eq!(disk_records.len(), 2);
+        assert_eq!(drive_records.len(), 7);
+
+        // Each provider takes all of its own, so each sample is a
+        // record that its provider reads.
+        assert_eq!(
+            disk().resume_follow_ups(disk_records.clone()),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            drive().resume_follow_ups(drive_records.clone()),
+            Vec::<String>::new()
+        );
+
+        assert_eq!(
+            drive().resume_follow_ups(disk_records.clone()),
+            disk_records
+        );
+        assert_eq!(
+            disk().resume_follow_ups(drive_records.clone()),
+            drive_records
+        );
+    }
 }

@@ -192,6 +192,19 @@ fn recorded_place(
     Ok(state_db.state(side.place_key())?.map(|entry| entry.value))
 }
 
+/// The provider of the cloud root that the profile adopted. `None`
+/// before an adoption, and for a root that a build adopted which
+/// recorded no place.
+pub fn adopted_cloud_provider(state_db: &DurableStateDb) -> Result<Option<String>, StateDbError> {
+    Ok(
+        recorded_place(state_db, RootSide::Cloud)?.and_then(|place| {
+            place
+                .split_once('\n')
+                .map(|(provider, _)| provider.to_string())
+        }),
+    )
+}
+
 /// Records where the adopted local root is: `root`, with its links
 /// resolved, as the paths of the sync index and of the queue start.
 /// When the profile adopted its root at another path, everything that
@@ -885,10 +898,15 @@ pub fn forget_local_creation_of(
 /// that the cloud deleted. With no row, nothing is deleted on either
 /// side. Every question about a path goes in that write too, with an
 /// answer to one that was not applied yet: it is about the folder
-/// before, and an answer would act on this one. A folder of another provider ends the acknowledgement of a
-/// one-way mode in the same write: the acknowledgement names the two
-/// paths and not the provider, and another provider is another pair of
-/// roots. Returns whether the profile had another folder before.
+/// before, and an answer would act on this one. The position in the
+/// changes feed goes too: it is a position in the feed of the folder
+/// before, and another provider cannot read it.
+///
+/// A folder of another provider also ends, in the same write, the
+/// acknowledgement of a one-way mode (it names the two paths and not the
+/// provider, and another provider is another pair of roots), the
+/// slowdown that the provider before asked for, and the work that it
+/// still owed. Returns whether the profile had another folder before.
 pub fn adopt_cloud(
     state_db: &mut DurableStateDb,
     provider: &str,
@@ -896,28 +914,25 @@ pub fn adopt_cloud(
     identity: &str,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
-    state_db.in_one_write(|state_db| {
+    let (dropped, ended) = state_db.in_one_write(|state_db| {
         let another_folder = recorded_identity(state_db, RootSide::Cloud)?.is_some();
-        let another_provider = recorded_place(state_db, RootSide::Cloud)?.is_some_and(|place| {
-            place
-                .split_once('\n')
-                .is_some_and(|(recorded, _)| recorded != provider)
-        });
+        let another_provider =
+            adopted_cloud_provider(state_db)?.is_some_and(|recorded| recorded != provider);
         if another_provider {
             crate::one_way::end_acknowledgement(state_db, now)?;
+            state_db.delete_state(constants::state::RETRY_SLOWDOWN_UNTIL_KEY)?;
         }
+        let ended = crate::follow_ups::end_the_records_of_other_providers(state_db, provider)?;
+        let mut dropped = None;
         if another_folder {
             let rows = state_db.forget_the_sync_index()?;
+            for cursor in
+                state_db.states_with_prefix(constants::provider::CHANGES_CURSOR_STATE_KEY_PREFIX)?
+            {
+                state_db.delete_state(&cursor.key)?;
+            }
             state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
-            let questions = state_db.withdraw_path_questions(now)?;
-            crate::logging::info(
-                "The cloud root is another folder; dropped the sync index and the questions about paths of the folder before",
-                &[
-                    ("cloud_root", cloud_root.to_string()),
-                    ("index_rows", rows.to_string()),
-                    ("questions", questions.to_string()),
-                ],
-            );
+            dropped = Some((rows, state_db.withdraw_path_questions(now)?));
         }
         record_identity(state_db, RootSide::Cloud, identity, now)?;
         state_db.set_state(
@@ -926,8 +941,22 @@ pub fn adopt_cloud(
             now,
         )?;
         forget_cloud_creation(state_db)?;
-        Ok(another_folder)
-    })
+        Ok((dropped, ended))
+    })?;
+    // Said after the write: one that fails drops nothing, and the next
+    // try would say it again.
+    crate::follow_ups::log_the_end_of_records(provider, ended);
+    if let Some((rows, questions)) = &dropped {
+        crate::logging::info(
+            "The cloud root is another folder; dropped the sync index and the questions about paths of the folder before",
+            &[
+                ("cloud_root", cloud_root.to_string()),
+                ("index_rows", rows.to_string()),
+                ("questions", questions.to_string()),
+            ],
+        );
+    }
+    Ok(dropped.is_some())
 }
 
 /// Records where the adopted cloud root is, when the record is missing
@@ -4002,9 +4031,23 @@ mod tests {
         // Another folder: the rows describe the folder before. The
         // queue names local paths, and those did not change.
         record_cloud_creation(&mut state_db, "filesystem", "/cloud/Other", at(2)).expect("record");
+        let cursor = format!(
+            "{}main",
+            constants::provider::CHANGES_CURSOR_STATE_KEY_PREFIX
+        );
+        let slowdown = constants::state::RETRY_SLOWDOWN_UNTIL_KEY;
+        for key in [cursor.as_str(), slowdown] {
+            state_db.set_state(key, "9000", at(2)).expect("record");
+        }
+        let holds = |state_db: &DurableStateDb, key| state_db.state(key).expect("read").is_some();
         assert!(
             adopt_cloud(&mut state_db, "filesystem", "/cloud/Other", "xyz", at(3)).expect("adopt")
         );
+        assert!(
+            !holds(&state_db, &cursor),
+            "a position in the feed of the folder before"
+        );
+        assert!(holds(&state_db, slowdown), "the same provider asked for it");
         assert_eq!(state_db.sync_index_count().expect("count"), 0);
         assert_eq!(state_db.queue_depth().expect("depth"), 1);
         // The question was about a path of the folder before: an
@@ -4032,6 +4075,10 @@ mod tests {
                 .is_none(),
             "the record of the creation goes with the adoption"
         );
+
+        // Another provider did not ask for the slowdown.
+        assert!(adopt_cloud(&mut state_db, "gdrive", "/Other", "id", at(4)).expect("adopt"));
+        assert!(!holds(&state_db, slowdown));
     }
 
     #[test]

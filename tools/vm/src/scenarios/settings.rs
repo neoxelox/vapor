@@ -3,9 +3,11 @@
 //! and removes a profile, and adds one. A scenario reads each change where it lands:
 //! `vapor.json`, or the answers of the installed CLI.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
-use vapor_e2e::wait::wait_until;
+use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::config::{
     KEY_IDLE_BOOST, KEY_PROFILES, KEY_RESOURCE_LIMITS, KEY_TRASH,
@@ -13,11 +15,13 @@ use vapor_shared::constants::config::{
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::{auth, decision, env, idle_boost, resource_limits, sync_mode, trash};
 
+use super::app::{CLOSE_BUTTON, finder_to_the_front};
 use super::keychain::{FAKE_CLIENT_ID, FAKE_CLIENT_SECRET};
+use super::uninstall::settings_with;
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MENU_SETTINGS, PROCESS_TIMEOUT, READ_TIMEOUT,
-    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_CANCEL, SETUP_WINDOW, STATUS_TIMEOUT,
-    Scenario, SettingsTab, Start,
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_SETTINGS, PROCESS_TIMEOUT,
+    READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_CANCEL, SETUP_WINDOW,
+    STATUS_TIMEOUT, Scenario, SettingsTab, Start,
 };
 use crate::scenarios::window::{profile_state, wait_profile_state};
 use crate::ui::{self, Node};
@@ -59,7 +63,7 @@ const PANEL_OPEN: &str = "title=Open";
 
 /// The profile of a guest that starts with one: it has no name, and
 /// the app shows its id.
-const DEFAULT: &str = DEFAULT_PROFILE_ID;
+pub(super) const DEFAULT: &str = DEFAULT_PROFILE_ID;
 /// The second profile, which a scenario adds with the CLI.
 const WORK: (&str, &str) = ("work", "Work");
 const WORK_LOCAL: &str = "VaporTest/work";
@@ -147,11 +151,18 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V141",
             name: "profile-account",
-            proves: "a profile whose cloud folder is on a disk has no account; a Google Drive profile with no sign-in says so and offers Sign In; Add Profile… opens the setup, and its Cancel leaves the entry and the sign-in state of that profile as they were",
+            proves: "a profile whose cloud folder is on a disk has no account; a Google Drive profile with no sign-in says so and offers Sign In; Add Profile… opens the setup, and its Cancel leaves the entry and the sign-in state of that profile as they were, with Settings in front again",
             // The app gets a client of Google Drive when it starts, and
             // no shared guest keeps it.
             guest: GuestKind::Fresh,
             run: profile_account,
+        },
+        Scenario {
+            id: "V156",
+            name: "main-window-closes-next-to-settings",
+            proves: "with the main window and Settings open, a close of the main window leaves Settings in front of a window of Finder and Vapor in the Dock; the close of Settings, the last window, takes Vapor out of the Dock; the same again with Settings opened a second time",
+            guest: GuestKind::Shared(Start::Profile),
+            run: main_window_closes_next_to_settings,
         },
     ]
 }
@@ -208,9 +219,82 @@ fn status_has_row(ctx: &Ctx, id: &str) -> bool {
 // -- The window -------------------------------------------------------
 
 /// Opens Settings from the menu, as a user does, on one tab.
-fn open_settings(ctx: &Ctx, tab: SettingsTab) -> Result<(), Failure> {
+pub(super) fn open_settings(ctx: &Ctx, tab: SettingsTab) -> Result<(), Failure> {
     ctx.click_menu_item(MENU_SETTINGS)?;
     ctx.settings_tab(tab)
+}
+
+/// Settings, on the tab with the title `tab` (a key of the catalog), is
+/// the first window of an app on the screen, and stays it. The app in
+/// front as macOS names it says nothing here: Settings opens with the app
+/// out of the Dock, and macOS then names the app behind it. The caller
+/// opened a window of another app before Settings, which would show a
+/// fault.
+pub(super) fn settings_is_in_front(ctx: &Ctx, tab: &str) -> Result<(), Failure> {
+    let title = ctx.copy.get(tab)?;
+    let is_first = || {
+        // One call of the driver that fails says nothing about a window.
+        ui::windows(ctx.guest)
+            .or_else(|_| ui::windows(ctx.guest))
+            .unwrap_or_default()
+            .into_iter()
+            // Layer 0 has the windows of apps, the one in front first.
+            .find(|window| window.layer == 0)
+            .is_some_and(|window| window.owner == "Vapor" && window.title == title)
+    };
+    wait_until(PROCESS_TIMEOUT, "Settings to be in front", is_first)?;
+    hold_for(
+        Duration::from_secs(3),
+        "no other window comes over Settings",
+        is_first,
+    )
+}
+
+/// Whether the app is in the Dock, as macOS has it.
+fn is_in_the_dock(ctx: &Ctx) -> Result<bool, Failure> {
+    let said = ctx.guest.sh_ok(
+        "lsappinfo info -only ApplicationType \"$(lsappinfo find bundleid=sh.arn.vapor)\"",
+    )?;
+    let kind = said
+        .split_once("type=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(kind, _)| kind);
+    match kind {
+        Some("Foreground") => Ok(true),
+        Some("UIElement") => Ok(false),
+        _ => Err(Failure::new(format!(
+            "macOS does not say how it shows Vapor: {said}"
+        ))),
+    }
+}
+
+/// The close of the main window next to Settings, two times: Settings
+/// opens again for the second one.
+fn main_window_closes_next_to_settings(ctx: &mut Ctx) -> Result<(), Failure> {
+    for step in ["first", "again"] {
+        finder_to_the_front(ctx)?;
+        ctx.open_main_window()?;
+        open_settings(ctx, SettingsTab::General)?;
+        ensure!(is_in_the_dock(ctx)?, "{step}: Vapor is not in the Dock");
+        ctx.app().press(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+        ctx.app().wait_gone(MAIN_WINDOW, None)?;
+        settings_is_in_front(ctx, "settings_tab_general")?;
+        ensure!(
+            is_in_the_dock(ctx)?,
+            "{step}: Vapor left the Dock with Settings open"
+        );
+        ctx.shot(step)?;
+        ctx.app().press(
+            CLOSE_BUTTON,
+            Some(&settings_with(ctx, SETTINGS_AUTO_LAUNCH)?),
+        )?;
+        wait_until(
+            PROCESS_TIMEOUT,
+            "the last window that closes to take Vapor out of the Dock",
+            || is_in_the_dock(ctx).is_ok_and(|is_in| !is_in),
+        )?;
+    }
+    Ok(())
 }
 
 fn profile_row(id: &str) -> String {
@@ -370,7 +454,7 @@ fn wait_folder_question(ctx: &Ctx, title: &str, words: &str) -> Result<(), Failu
 
 /// The row of a profile in `vapor profiles list --json` has `value` in
 /// `field`.
-fn wait_listed(ctx: &Ctx, id: &str, field: &str, value: &str) -> Result<(), Failure> {
+pub(super) fn wait_listed(ctx: &Ctx, id: &str, field: &str, value: &str) -> Result<(), Failure> {
     wait_until(
         PROCESS_TIMEOUT,
         &format!("`profiles list` to give {id} the {field} \"{value}\""),
@@ -972,6 +1056,7 @@ fn profile_account(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.launch_app()?;
     ctx.wait_service_running()?;
     wait_profile_state(ctx, DEFAULT, "running")?;
+    finder_to_the_front(ctx)?;
     open_settings(ctx, SettingsTab::Profiles)?;
     ctx.wait_text(ACCOUNT, None, "profiles_settings_no_account", READ_TIMEOUT)?;
     ensure!(
@@ -1011,6 +1096,8 @@ fn profile_account(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("the-setup")?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;
     ctx.app().wait_gone(SETUP_WINDOW, None)?;
+    settings_is_in_front(ctx, "settings_tab_profiles")?;
+    ctx.shot("after-the-setup")?;
     ensure!(
         profile_entry(ctx, id)? == before,
         "Cancel of the setup changed the entry of {id}"
@@ -1024,7 +1111,7 @@ fn profile_account(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 /// The entry of a profile in `vapor.json`, or `null` when it has none.
-fn profile_entry(ctx: &Ctx, id: &str) -> Result<Value, Failure> {
+pub(super) fn profile_entry(ctx: &Ctx, id: &str) -> Result<Value, Failure> {
     Ok(group(ctx, KEY_PROFILES)?
         .as_array()
         .and_then(|entries| entries.iter().find(|entry| entry["id"] == id))
@@ -1033,7 +1120,7 @@ fn profile_entry(ctx: &Ctx, id: &str) -> Result<Value, Failure> {
 }
 
 /// The state that `vapor auth status --json` gives a profile.
-fn sign_in_state(ctx: &Ctx, id: &str) -> Result<String, Failure> {
+pub(super) fn sign_in_state(ctx: &Ctx, id: &str) -> Result<String, Failure> {
     let report: Value = serde_json::from_str(&ctx.vapor_ok("auth status --json")?)?;
     Ok(report["profiles"]
         .as_array()

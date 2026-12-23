@@ -16,6 +16,9 @@ struct CloudFolderBrowserView: View {
   /// Where the user signs in again when the cloud does not take the
   /// sign-in. `nil` hides the button.
   var signInAgain: (() -> Void)?
+  /// Reads the level again after the cloud gave no answer, with what
+  /// else on the screen waits for the cloud. `nil` reads the level.
+  var tryAgain: (() -> Void)?
 
   @State private var namesNewFolder = false
   @State private var newFolderName = ""
@@ -92,7 +95,7 @@ struct CloudFolderBrowserView: View {
     case .noRoute(let reason):
       VStack(alignment: .leading, spacing: 8) {
         message(viewModel.localized("folders_no_route_format", providerName, reason))
-        tryAgain
+        tryAgainButton
       }
     case .signInNeeded:
       VStack(alignment: .leading, spacing: 8) {
@@ -105,13 +108,13 @@ struct CloudFolderBrowserView: View {
     case .failed(let reason):
       VStack(alignment: .leading, spacing: 8) {
         message(reason)
-        tryAgain
+        tryAgainButton
       }
     }
   }
 
-  private var tryAgain: some View {
-    Button(viewModel.localized("folders_try_again")) { model.tryAgain() }
+  private var tryAgainButton: some View {
+    Button(viewModel.localized("folders_try_again")) { tryAgain?() ?? model.tryAgain() }
       .accessibilityIdentifier(AccessibilityID.CloudFolders.tryAgain)
   }
 

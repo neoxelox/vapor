@@ -34,6 +34,9 @@ mod deletions;
 mod feed;
 mod trash_room;
 
+#[cfg(test)]
+pub(crate) use deletions::records_of_each_kind as follow_up_records_of_each_kind;
+
 pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, purge_trash_of_stored};
 pub use deletions::end_comparisons_of_removed;
 pub use feed::ManualFeedHandle;

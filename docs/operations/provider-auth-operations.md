@@ -39,6 +39,27 @@ are provider-neutral unless a section says otherwise.
   into the account runs in `vapord cloud`, which reads the stored
   sign-in: on a build with no Developer ID the keychain gives the
   stored item to `vapord` only ("A look into the account" below).
+- A profile that exists changes its provider with two commands, and a
+  terminal needs no app for it:
+
+  1. `vapor auth login --profile <id> --provider <provider>` signs in to
+     the new provider. The sign-in waits, and the profile syncs on with
+     the provider that it has. A provider with no sign-in needs no such
+     step.
+  2. `vapor profiles set <id> --provider <provider> --cloud <folder>`
+     changes the provider and the cloud folder, and removes the sign-in
+     to the provider before. A running daemon follows within seconds.
+
+  `vapor auth status` lists a sign-in that waits for the change under
+  `switching`, `vapor auth account --provider` and `vapor folders list
+  --provider` answer for it, and `vapor auth logout --profile <id>
+  --provider <provider>` removes it alone. With no `--provider`, a
+  sign-out removes every sign-in of the profile. The first command needs
+  `--profile`: with no id, the sign-in could be for a new profile. The
+  second one is refused with `sign-in-required` and writes nothing while
+  the new provider needs a sign-in that is not there. What the daemon
+  does with the new cloud folder is in `docs/architecture/data-flow.md`
+  §Root identity.
 - No backend takes part. PKCE and the loopback redirect protect the
   code exchange, and the app talks to Google directly.
 - Requested scope is `https://www.googleapis.com/auth/drive` (full
@@ -396,8 +417,9 @@ file, so it holds the profile instead of failing work
 - `vapor auth logout --profile <id>` removes every credential the
   profile holds; `vapor auth status` reports each profile as
   `signed-in`, `signed-out`, or `not-needed` without ever revealing
-  token values, and a sign-in whose profile does not exist yet as
-  waiting (`pending`). A daemon that runs follows within about 30 seconds:
+  token values, a sign-in whose profile does not exist yet as waiting
+  (`pending`), and one for the change of a provider as `switching`. A
+  daemon that runs follows within about 30 seconds:
   the provider looks at the secret store that often. A store with no
   tokens at two looks, 2 seconds apart, is a sign-out: the provider
   stops using the tokens it holds in memory, and the profile holds for
@@ -441,7 +463,7 @@ on its standard output. So `vapord` reads the token, as it must on a
 build with no team signature, and no token leaves it. A look works
 with and without a running daemon, and before the profile exists: it
 uses the sign-in stored under the id of the profile, also one that
-waits for the first profile. A look writes its lines in
+waits for the first profile or for the change of a provider. A look writes its lines in
 `logs/vapord.log` and no other file. An access token
 that has ended is renewed in memory, and the store keeps the sign-in
 as it was. A look ends after 60 seconds. A `vapor` with no `vapord`

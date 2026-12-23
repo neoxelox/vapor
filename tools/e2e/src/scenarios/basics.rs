@@ -446,7 +446,7 @@ fn an_onboarding_signs_in_before_the_profile(ctx: &mut Ctx) -> Result<(), Failur
             .collect();
         let status = cli.json(&["auth", "status", "--json"])?;
         ensure!(
-            status == serde_json::json!({"profiles": [], "pending": wanted}),
+            status == serde_json::json!({"profiles": [], "pending": wanted, "switching": []}),
             "auth status must list the sign-ins for no profile {ids:?}: {status}"
         );
         Ok(())

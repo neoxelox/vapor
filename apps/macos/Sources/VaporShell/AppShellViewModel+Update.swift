@@ -112,7 +112,7 @@ extension AppShellViewModel {
   /// asked for counts from the request: SwiftUI can take a second to put
   /// it on the screen.
   private func mayEndForUpdate(_ starter: any InstalledAppStarting) -> Bool {
-    let hasWindow = isMainWindowOpen || setup != nil || settingsWereOpened || starter.isInUse
-    return !hasWindow && !isQuitting && signInCancellations.isEmpty && uninstallFlow == .idle
+    let isInUse = hasOpenWindow || settingsWereOpened || starter.isInUse
+    return !isInUse && !isQuitting && signInCancellations.isEmpty && uninstallFlow == .idle
   }
 }

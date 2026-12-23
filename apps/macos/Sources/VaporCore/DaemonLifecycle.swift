@@ -355,22 +355,26 @@ public protocol LaunchAgentControlling {
   /// The providers a new profile can sync with (`vapor providers
   /// --json`).
   func providers() throws -> [ProviderChoice]
-  /// The sign-ins that no profile uses yet (`vapor auth status --json`).
+  /// The sign-ins that no profile uses yet (`pending` and `switching` of
+  /// `vapor auth status --json`).
   func pendingSignIns() throws -> [PendingSignIn]
   /// The browser sign-in of a profile that does not exist yet (`vapor
   /// auth login --provider <provider> [--profile <profile>] --browser`):
-  /// the first profile when `profile` is `nil`. It stores the sign-in
-  /// and blocks as `signIn(profile:cancellation:)` does.
+  /// the first profile when `profile` is `nil`. For a profile that
+  /// exists and has another provider, the sign-in waits for the change
+  /// of the provider. It stores the sign-in and blocks as
+  /// `signIn(profile:cancellation:)` does.
   func signIn(provider: String, profile: String?, cancellation: VaporCLICancellation) throws
   /// The address of the account of a sign-in, as the cloud says it
   /// (`vapor auth account --json`); `nil` for a provider with no
-  /// account.
-  func account(profile: String?) throws -> String?
-  /// Removes the sign-in of a profile, also one that waits for its
-  /// profile (`vapor auth logout --profile <profile> --json`). Returns
-  /// whether there was one.
+  /// account. With no `provider`, the one that the profile has.
+  func account(profile: String?, provider: String?) throws -> String?
+  /// Removes the sign-in of a profile to `provider`, or each one that it
+  /// has with `nil`, also one that waits (`vapor auth logout --profile
+  /// <profile> [--provider <provider>] --json`). Returns whether there
+  /// was one.
   @discardableResult
-  func signOut(profile: String) throws -> Bool
+  func signOut(profile: String, provider: String?) throws -> Bool
   /// What is at the folders of a profile, and what keeps them from
   /// syncing (`vapor profiles check --stdin --json`).
   func check(_ request: ProfileCheckRequest) throws -> ProfileCheck
@@ -401,6 +405,11 @@ public protocol LaunchAgentControlling {
   /// with its own letters.
   func setFolder(_ folder: SetupFolder, to path: String, profile: String) throws
     -> ProfileChange
+  /// Gives a profile another provider and the cloud folder there
+  /// (`vapor profiles set <id> --stdin --json`), and removes its sign-in
+  /// to the provider before. Refused while the new provider needs a
+  /// sign-in that is not there.
+  func setProvider(_ provider: String, cloud: String, profile: String) throws -> ProfileChange
   /// Removes a profile (`vapor profiles remove <id> --yes --json`). Asks
   /// nothing: the caller has the confirmation of the user. The files in
   /// both folders and in the trash stay.
@@ -524,9 +533,9 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
     provider _: String, profile _: String?, cancellation _: VaporCLICancellation
   ) throws {}
 
-  public func account(profile _: String?) throws -> String? { nil }
+  public func account(profile _: String?, provider _: String?) throws -> String? { nil }
 
-  public func signOut(profile _: String) throws -> Bool { false }
+  public func signOut(profile _: String, provider _: String?) throws -> Bool { false }
 
   public func check(_: ProfileCheckRequest) throws -> ProfileCheck { ProfileCheck() }
 
@@ -574,6 +583,13 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
       profile: SyncProfile(
         id: profile, name: profile, providerKind: VaporConstants.Provider.defaultKind),
       changed: false)
+  }
+
+  public func setProvider(_ provider: String, cloud _: String, profile: String) throws
+    -> ProfileChange
+  {
+    ProfileChange(
+      profile: SyncProfile(id: profile, name: profile, providerKind: provider), changed: false)
   }
 
   public func removeProfile(_ profile: String) throws -> RemovedProfile {
@@ -862,25 +878,27 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     provider: String, profile: String?, cancellation: VaporCLICancellation
   ) throws {
     let metadata = ["provider": provider, "profile": profile ?? "first"]
-    logger.info("Starting the browser sign-in of a new profile", metadata: metadata)
+    logger.info("Starting the browser sign-in of a setup", metadata: metadata)
     try launchAgentController.signIn(
       provider: provider, profile: profile, cancellation: cancellation)
     logger.info("Sign-in stored", metadata: metadata)
   }
 
   /// No log line here: the account is a person's address.
-  public func account(profile: String?) throws -> String? {
-    try launchAgentController.account(profile: profile)
+  public func account(profile: String?, provider: String? = nil) throws -> String? {
+    try launchAgentController.account(profile: profile, provider: provider)
   }
 
   /// The sign-in of a profile in Settings, or of one that the setup
   /// did not add.
   @discardableResult
-  public func signOut(profile: String) throws -> Bool {
-    let removed = try launchAgentController.signOut(profile: profile)
+  public func signOut(profile: String, provider: String? = nil) throws -> Bool {
+    let removed = try launchAgentController.signOut(profile: profile, provider: provider)
     logger.info(
       "Removed the sign-in of a profile",
-      metadata: ["profile": profile, "removed": String(removed)])
+      metadata: [
+        "profile": profile, "provider": provider ?? "every", "removed": String(removed),
+      ])
     return removed
   }
 
@@ -964,6 +982,21 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
       "Changed a folder of a profile",
       metadata: [
         "profile": profile, "folder": folder.rawValue,
+        "waits_for_confirmation": String(change.question != nil),
+      ])
+    return change
+  }
+
+  /// The path stays out of the log here too.
+  public func setProvider(_ provider: String, cloud: String, profile: String) throws
+    -> ProfileChange
+  {
+    let change = try launchAgentController.setProvider(
+      provider, cloud: cloud, profile: profile)
+    logger.info(
+      "Changed the provider of a profile",
+      metadata: [
+        "profile": profile, "provider": provider,
         "waits_for_confirmation": String(change.question != nil),
       ])
     return change
