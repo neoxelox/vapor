@@ -605,9 +605,11 @@ goes on at the normal pace.
    reason on each waiting item. A waiting download is not a blocked
    file. The start of the wait logs one WARNING and one `device-full`
    timeline entry. A wait that needs nothing of the user does none of
-   this: when the trash gives the room once the downloads that run now
-   end, the reason says so in the place of the free room, and the run
-   state stays `running`.
+   this: when the trash gives the room once the other downloads end,
+   the reason says so in the place of the free room, and the run state
+   stays `running`. A download that needs the user comes first in the
+   status. Each look at the room follows a wait that changed from one
+   kind to the other.
 8. While a download that did not fit waits, a worker reads the room of
    the local folder at each check of the roots, each 15 seconds. A
    local folder that is gone reads no room: the volume of a folder
@@ -643,7 +645,9 @@ write can only make the download wait. A claim can be larger than what
 comes, and the bytes of a step that runs count on the disk and in the
 claim. So days go only when the download then starts at once, also
 beside the others. When the days would not be enough for that, and the
-whole trash is, the download waits until the others end.
+whole trash is, the download waits until the others end. So a long line
+of large files on a full disk comes down more slowly, and the trash
+keeps its days as long as it can.
 An entry that a discard of the daemon still fills does not count, nor
 does an entry with no item whose folder changed in the last hour, so a
 discard that runs keeps its entry; a link in the trash is not

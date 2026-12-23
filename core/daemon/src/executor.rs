@@ -148,13 +148,14 @@ pub struct StagedExecutorReport {
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
     pub cloud_storage_full: Option<String>,
-    /// The reason and the payload size of the smallest download that
-    /// found no room on this device during this advance. The download
-    /// went back to the queue with no try spent; the runtime tells the
-    /// user and reads the room until it holds the payload. The size is
-    /// `None` when only writes found no room: a read of the room cannot
-    /// tell when those fit.
-    pub device_full: Option<FoundNoRoom>,
+    /// Whether a download found no room on this device during this
+    /// advance. It went back to the queue with no try spent, and its row
+    /// says why.
+    pub device_full: bool,
+    /// The smallest payload of them, which the runtime reads the room
+    /// for. `None` when only writes found no room: a read of the room
+    /// cannot tell when those fit.
+    pub smallest_without_room: Option<u64>,
     /// Provider calls that failed because the cloud sync root itself is
     /// gone. The runtime reacts by blocking admission and re-ensuring
     /// the root (self-healing), so these intents retry rather than fail.
@@ -3890,7 +3891,14 @@ impl StagedExecutor {
                 ProviderJobOutcome::NoRoom(no_room) => {
                     app.release_work(permit);
                     let message = no_room.describe(&shown_in_root(env, &plan.local_path));
-                    wait_for_device_room(state_db, &intent, message, no_room, now, report)?;
+                    wait_for_device_room(
+                        state_db,
+                        &intent,
+                        message,
+                        no_room.size.unwrap_or(0),
+                        now,
+                        report,
+                    )?;
                     Ok(None)
                 }
                 ProviderJobOutcome::TransferFailed { error, .. }
@@ -13015,26 +13023,15 @@ fn gives_way_to_a_queued_twin(
     Ok(true)
 }
 
-/// The downloads that found no room on this device during one advance.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FoundNoRoom {
-    pub message: String,
-    /// The smallest payload; `None` when only writes found no room.
-    pub size: Option<u64>,
-    /// Each of them gets its room from the trash once the downloads that
-    /// run end, so the user has nothing to do.
-    pub trash_gives_later: bool,
-}
-
 /// A download that this device has no room for waits in the queue with
 /// no try spent, and does not count as blocked: nothing is wrong with
-/// the file. The runtime reads the room until it holds the smallest one
-/// that waits.
+/// the file. `size` is its payload; the runtime reads the room until it
+/// holds the smallest one that waits.
 fn wait_for_device_room(
     state_db: &mut DurableStateDb,
     intent: &DurableIntentRecord,
     message: String,
-    no_room: crate::device_room::NoRoom,
+    size: u64,
     now: SystemTime,
     report: &mut StagedExecutorReport,
 ) -> Result<(), StateDbError> {
@@ -13050,32 +13047,9 @@ fn wait_for_device_room(
             vapor_shared::logging::sanitize_diagnostic_text(&message)
         )),
     )?;
-    let size = no_room.size.unwrap_or(0);
-    let found = FoundNoRoom {
-        message,
-        size: Some(size),
-        trash_gives_later: no_room.trash_gives_later,
-    };
-    match &mut report.device_full {
-        None => report.device_full = Some(found),
-        Some(shown) => {
-            // The user reads of one that the trash gives no room, when
-            // there is one, and then of the smallest.
-            let smaller = shown.size.is_none_or(|smallest| size < smallest);
-            let names_it = match (shown.trash_gives_later, found.trash_gives_later) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => smaller,
-            };
-            if names_it {
-                shown.message = found.message;
-            }
-            if smaller {
-                shown.size = found.size;
-            }
-            shown.trash_gives_later &= found.trash_gives_later;
-        }
-    }
+    report.device_full = true;
+    let smallest = report.smallest_without_room;
+    report.smallest_without_room = Some(smallest.map_or(size, |smallest| smallest.min(size)));
     report.retried += 1;
     Ok(())
 }
@@ -13112,19 +13086,7 @@ fn wait_after_a_write_with_no_room(
             vapor_shared::logging::sanitize_diagnostic_text(&message)
         )),
     )?;
-    match &mut report.device_full {
-        None => {
-            report.device_full = Some(FoundNoRoom {
-                message,
-                ..FoundNoRoom::default()
-            });
-        }
-        Some(shown) if shown.trash_gives_later => {
-            shown.message = message;
-            shown.trash_gives_later = false;
-        }
-        Some(_) => {}
-    }
+    report.device_full = true;
     report.retried += 1;
     Ok(())
 }

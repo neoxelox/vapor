@@ -1861,6 +1861,10 @@ pub mod engine {
     /// device starts. The queue row is the record of the wait, so a
     /// daemon that starts finds the waiting downloads.
     pub const DEVICE_FULL_WAIT_PREFIX: &str = "waits for room on this device: ";
+    /// How the reason of such a wait goes on when the trash gives the
+    /// room once the other downloads end. It needs nothing of the user.
+    pub const DEVICE_ROOM_FROM_THE_TRASH_LATER: &str =
+        "the trash gives the room when the other downloads end";
     /// How the stored error of a download whose write found no room
     /// starts, though the read of the room said there was (a quota, a
     /// payload of no known size). A read of the room does not end that

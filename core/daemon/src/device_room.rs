@@ -138,6 +138,14 @@ impl Claims {
             .fold(0, u64::saturating_add)
     }
 
+    /// [`Self::written_on`] with only what is known to be there.
+    fn surely_written_on(&self, volume: Option<&VolumeId>) -> u64 {
+        self.written
+            .iter()
+            .find(|(on, _)| on.as_ref() == volume)
+            .map_or(0, |(_, bytes)| *bytes)
+    }
+
     /// The download of the claim `id` wrote `bytes` more.
     fn wrote(&mut self, id: u64, bytes: u64) {
         let Some(claim) = self.live.iter().find(|claim| claim.id == id) else {
@@ -154,9 +162,16 @@ impl Claims {
     }
 }
 
-/// How the reason of a wait ends that needs nothing of the user.
-pub const WAITS_FOR_THE_TRASH: &str =
-    "the trash gives the room when the downloads that run now end";
+/// What a look at the room says of a payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Look {
+    /// It fits, or the trash gives the room at once.
+    Fits,
+    /// The trash gives the room once the other downloads end.
+    FitsLater,
+    /// The user has to make room.
+    NoRoom,
+}
 
 /// The room that a download did not find.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,11 +185,12 @@ pub struct NoRoom {
     /// may have to, with those that they wrote while the room was read:
     /// the reading may not count them.
     claimed: u64,
-    /// What the downloads wrote on the volume since the daemon started.
+    /// What the downloads surely wrote on the volume since the daemon
+    /// started.
     written: u64,
     reserve: u64,
-    /// The trash gives the room once the downloads that run end.
-    pub trash_gives_later: bool,
+    /// The trash gives the room once the other downloads end.
+    trash_gives_later: bool,
 }
 
 impl NoRoom {
@@ -196,10 +212,17 @@ impl NoRoom {
         self.lacks_beside(0)
     }
 
-    /// Whether the download starts at once when the oldest days go, the
-    /// fewest that cover what the disk alone lacks. `days` has the bytes
-    /// of each day, oldest first.
-    fn starts_with(&self, days: &[u64]) -> bool {
+    /// The bytes that have to be freed for the payload to fit beside the
+    /// other downloads.
+    fn need_beside_the_others(&self) -> u64 {
+        self.lacks_beside(self.claimed)
+    }
+
+    /// What the trash can do. `days` has the bytes of each day, oldest
+    /// first. It gives the room at once when the oldest days, the fewest
+    /// that cover what the disk alone lacks, also let the download start
+    /// beside the others.
+    fn with_the_trash(&self, days: &[u64]) -> Look {
         let mut given = 0_u64;
         for bytes in days {
             if given >= self.need() {
@@ -207,7 +230,15 @@ impl NoRoom {
             }
             given = given.saturating_add(*bytes);
         }
-        given >= self.lacks_beside(self.claimed)
+        if given >= self.need_beside_the_others() {
+            return Look::Fits;
+        }
+        let all = days.iter().copied().fold(0, u64::saturating_add);
+        if all >= self.need_beside_the_others() {
+            Look::FitsLater
+        } else {
+            Look::NoRoom
+        }
     }
 
     /// The bytes that the volume got back since `before`. What the
@@ -220,22 +251,23 @@ impl NoRoom {
 
     /// What the status says of the download of `path`.
     pub fn describe(&self, path: &str) -> String {
-        let room = if self.trash_gives_later {
-            WAITS_FOR_THE_TRASH.to_string()
-        } else {
-            format!(
-                "{} is free, and {} stays free",
-                vapor_shared::size_text(self.available.saturating_sub(self.claimed)),
-                vapor_shared::size_text(self.reserve)
-            )
-        };
-        match self.size {
+        let needs = match self.size {
             Some(size) => format!(
-                "{path} needs {} on this device; {room}",
+                "{path} needs {} on this device",
                 vapor_shared::size_text(size)
             ),
-            None => format!("{path} has no room on this device; {room}"),
+            None => format!("{path} has no room on this device"),
+        };
+        // In front, so that no long path cuts it off in the queue.
+        if self.trash_gives_later {
+            let later = constants::engine::DEVICE_ROOM_FROM_THE_TRASH_LATER;
+            return format!("{later}; {needs}");
         }
+        format!(
+            "{needs}; {} is free, and {} stays free",
+            vapor_shared::size_text(self.available.saturating_sub(self.claimed)),
+            vapor_shared::size_text(self.reserve)
+        )
     }
 }
 
@@ -267,7 +299,7 @@ impl DeviceRoom {
 
     /// [`Self::claim`] for a download of `profile_id`. A payload that
     /// does not fit takes room from the oldest days of Vapor's trash on
-    /// its volume, when it can start with them ([`NoRoom::starts_with`]).
+    /// its volume, when it can start with them ([`NoRoom::with_the_trash`]).
     /// Removes files, so it runs on a worker.
     pub fn claim_with_the_trash(
         self: &Arc<Self>,
@@ -296,18 +328,27 @@ impl DeviceRoom {
             return Err(short);
         };
         let now = SystemTime::now();
-        let most = short.lacks_beside(short.claimed);
-        if self.trash_gave_no_room_on(&volume, now)
-            || self
-                .counted_trash_on(&volume)
-                .is_some_and(|days| sum_of(&days) < most)
-        {
+        if self.trash_gave_no_room_on(&volume, now) {
             return Err(short);
         }
+        // A count that still holds answers with no walk of the trash.
+        if let Some(days) = self.counted_trash_on(&volume) {
+            let look = short.with_the_trash(&days);
+            if look != Look::Fits {
+                short.trash_gives_later = look == Look::FitsLater;
+                return Err(short);
+            }
+        }
         let days = self.count_trash(home, &folder, &volume, now);
-        let each = bytes_of_each(&days);
-        if !short.starts_with(&each) {
-            short.trash_gives_later = sum_of(&each) >= most;
+        // The walk can take long, and the disk of this moment says how
+        // many days go.
+        short = match self.claim(payload, size) {
+            Err(short) => short,
+            fits => return fits,
+        };
+        let look = short.with_the_trash(&bytes_of_each(&days));
+        if look != Look::Fits {
+            short.trash_gives_later = look == Look::FitsLater;
             return Err(short);
         }
         let Some(giving) = crate::trash::days_that_give(&days, short.need()) else {
@@ -321,12 +362,15 @@ impl DeviceRoom {
         // download, or another program, can take the room that came
         // before the claim: that is no reason to pause either. A volume
         // that did not get the room back is, and so is a take whose
-        // every removal failed. A volume that cannot be read lets the
-        // claim through.
+        // every removal failed. The take was for the room beside the
+        // others: against that, the bytes of a step that did not end yet
+        // are too few to look like room that came. A volume that cannot
+        // be read lets the claim through.
         let room_came = match &claimed {
             Ok(_) => true,
             Err(after) => {
-                bytes > 0 && after.room_since(&short) >= (bytes.min(short.need()) / 2).max(1)
+                let expected = bytes.min(short.need_beside_the_others());
+                bytes > 0 && after.room_since(&short) >= (expected / 2).max(1)
             }
         };
         if !room_came {
@@ -478,11 +522,11 @@ impl DeviceRoom {
                 size,
                 available: reading.available_bytes,
                 claimed: held.saturating_add(written.saturating_sub(written_before)),
-                written,
+                written: claims.surely_written_on(volume),
                 reserve: reserve_for(reading.capacity_bytes),
                 trash_gives_later: false,
             };
-            if short.lacks_beside(short.claimed) == 0 {
+            if short.need_beside_the_others() == 0 {
                 return (claims, Ok(None));
             }
             if short.lacks_beside(held) > 0 || reads == constants::engine::DEVICE_ROOM_READS {
@@ -497,38 +541,33 @@ impl DeviceRoom {
     /// worker. `folder` is the local root, and a root that is gone
     /// reads no room: the volume of a folder above it is another disk,
     /// or the one that a gone disk was mounted on.
-    pub fn holds(&self, folder: &Path, size: u64) -> std::io::Result<bool> {
+    pub fn look(&self, folder: &Path, size: u64) -> std::io::Result<Look> {
         if !std::fs::metadata(folder)?.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotADirectory,
                 "the local folder is not a folder",
             ));
         }
-        self.holds_on(folder, fs_ops::volume_of(folder).ok(), size)
+        self.look_on(folder, fs_ops::volume_of(folder).ok(), size)
     }
 
-    fn holds_on(
-        &self,
-        folder: &Path,
-        volume: Option<VolumeId>,
-        size: u64,
-    ) -> std::io::Result<bool> {
+    fn look_on(&self, folder: &Path, volume: Option<VolumeId>, size: u64) -> std::io::Result<Look> {
         let (claims, short) = self.check(folder, volume.as_ref(), Some(size));
         drop(claims);
         let Some(short) = short? else {
-            return Ok(true);
+            return Ok(Look::Fits);
         };
         let (Some(home), Some(volume)) = (&self.trash, volume) else {
-            return Ok(false);
+            return Ok(Look::NoRoom);
         };
         if self.trash_gave_no_room_on(&volume, SystemTime::now()) {
-            return Ok(false);
+            return Ok(Look::NoRoom);
         }
         let days = match self.counted_trash_on(&volume) {
             Some(days) => days,
             None => bytes_of_each(&self.count_trash(home, folder, &volume, SystemTime::now())),
         };
-        Ok(short.starts_with(&days))
+        Ok(short.with_the_trash(&days))
     }
 
     fn lock(&self) -> MutexGuard<'_, Claims> {
@@ -544,10 +583,6 @@ impl DeviceRoom {
 
 fn bytes_of_each(days: &[crate::trash::TrashDay]) -> Vec<u64> {
     days.iter().map(|day| day.bytes).collect()
-}
-
-fn sum_of(days: &[u64]) -> u64 {
-    days.iter().copied().fold(0, u64::saturating_add)
 }
 
 /// The nearest folder of `path` that exists, and its volume when the
@@ -613,28 +648,22 @@ pub struct ClaimedSession {
 
 impl ClaimedSession {
     pub fn new(inner: Box<dyn TransferSession>, claim: RoomClaim) -> Self {
-        let session = Self {
+        // The session read the size of the remote file when it began, so
+        // it knows better than the claim, which has the size of the probe
+        // or none.
+        if let Some(left) = inner.remaining_bytes() {
+            claim.has_left(left);
+        }
+        Self {
             inner,
             claim,
             written: 0,
-        };
-        session.claim_what_is_left();
-        session
-    }
-
-    /// The session read the size of the remote file when it began, so it
-    /// knows better than the claim, which has the size of the probe or
-    /// none.
-    fn claim_what_is_left(&self) {
-        if let Some(left) = self.inner.remaining_bytes() {
-            self.claim.has_left(left);
         }
     }
 }
 
 impl TransferSession for ClaimedSession {
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
-        self.claim_what_is_left();
         let step = self.inner.step(max_bytes);
         match &step {
             Ok(TransferStep::Progressed { bytes_transferred }) => {
@@ -678,6 +707,12 @@ mod tests {
         /// The free bytes less what the others still write.
         fn free(&self) -> u64 {
             self.available.saturating_sub(self.claimed)
+        }
+    }
+
+    impl DeviceRoom {
+        fn holds(&self, folder: &Path, size: u64) -> std::io::Result<bool> {
+            Ok(self.look(folder, size)? == Look::Fits)
         }
     }
 
@@ -938,6 +973,7 @@ mod tests {
         // lacks a little over 5 000 bytes for the payload, which one day
         // gives. With the other download it is 35 000, so the payload
         // would still not fit.
+        let mut counted = None;
         for volume in [fs_ops::volume_of(folder).ok(), None] {
             let other = room
                 .claim_on(folder, volume, Some(30_000))
@@ -950,13 +986,19 @@ mod tests {
             assert_eq!(
                 short.describe("new.bin"),
                 format!(
-                    "new.bin needs {} on this device; the trash gives the room when the \
-                     downloads that run now end",
+                    "the trash gives the room when the other downloads end; new.bin needs {} \
+                     on this device",
                     vapor_shared::size_text(40_000)
                 )
             );
-            assert!(!room.holds(folder, 40_000).expect("a reading"));
+            assert_eq!(room.look(folder, 40_000).expect("read"), Look::FitsLater);
             assert_eq!(trash.list().len(), 2, "the days stay");
+            let at = room.trash_counts.lock().expect("not poisoned")[0].1;
+            assert!(
+                counted.is_none_or(|earlier| earlier == at),
+                "a refusal walked the trash again"
+            );
+            counted = Some(at);
             drop(other);
         }
 
@@ -989,7 +1031,7 @@ mod tests {
         // The other one needs more than the trash has: the user has to
         // make room.
         assert!(!short.trash_gives_later, "{short:?}");
-        assert!(!room.holds(folder, 10_000).expect("a reading"));
+        assert_eq!(room.look(folder, 10_000).expect("read"), Look::NoRoom);
         assert_eq!(trash.list().len(), 1, "the day stays");
         assert!(room.take_gifts_of("p").is_empty());
         assert!(room.no_room_from_trash.lock().expect("held").is_empty());
@@ -1000,24 +1042,62 @@ mod tests {
         assert_eq!(trash.list().len(), 1);
     }
 
+    /// A volume of 100 000 bytes that reads as the numbers of `free` say,
+    /// one after the other, and then as the last of them. While the last
+    /// one is read, the step of the other download ends, with 8 000 bytes.
+    struct NumberedVolume {
+        free: Vec<u64>,
+        reads: AtomicU64,
+        other: Mutex<Option<RoomClaim>>,
+    }
+
+    impl VolumeSpace for NumberedVolume {
+        fn reading(&self, _path: &Path) -> std::io::Result<VolumeSpaceReading> {
+            let last = self.free.len() - 1;
+            let read = (self.reads.fetch_add(1, Ordering::SeqCst) as usize).min(last);
+            if read == last
+                && let Some(other) = self.other.lock().expect("not poisoned").as_ref()
+            {
+                other.wrote(8_000);
+            }
+            Ok(VolumeSpaceReading {
+                available_bytes: self.free[read],
+                capacity_bytes: 100_000,
+            })
+        }
+    }
+
+    /// Room on such a volume, with a trash of one day of 30 000 bytes.
+    fn a_numbered_volume(
+        free: &[u64],
+    ) -> (
+        tempfile::TempDir,
+        Arc<DeviceRoom>,
+        Arc<NumberedVolume>,
+        crate::trash::LocalTrash,
+    ) {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let trash = a_trash_of(&home, &[30_000]);
+        let volume = Arc::new(NumberedVolume {
+            free: free.to_vec(),
+            reads: AtomicU64::new(0),
+            other: Mutex::new(None),
+        });
+        let room = DeviceRoom::with_trash(volume.clone(), Some(home), "this-device");
+        (temp, room, volume, trash)
+    }
+
     #[test]
     fn the_bytes_of_a_step_that_runs_remove_no_day() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let folder = temp.path();
-        let home = folder.join("trash");
-        let trash = a_trash_of(&home, &[30_000]);
         // The other download has 30 000 bytes left. Its step wrote 8 000
         // of them and did not end yet: they are in the reading and in the
         // claim, and the payload fits beside the rest.
-        let space = Arc::new(InMemoryVolumeSpace::new(VolumeSpaceReading {
-            available_bytes: 52_000,
-            capacity_bytes: 100_000,
-        }));
-        let room = DeviceRoom::with_trash(space, Some(home), "this-device");
+        let (temp, room, _volume, trash) = a_numbered_volume(&[52_000]);
         let other = room
-            .claim(&folder.join("other.bin"), Some(30_000))
+            .claim(&temp.path().join("other.bin"), Some(30_000))
             .expect("fits");
-        let payload = folder.join("new.bin");
+        let payload = temp.path().join("new.bin");
         room.claim_with_the_trash("p", &payload, Some(21_000))
             .expect_err("the step did not end");
         assert_eq!(trash.list().len(), 1, "the day stays");
@@ -1026,6 +1106,43 @@ mod tests {
         room.claim_with_the_trash("p", &payload, Some(21_000))
             .expect("fits once the step ended");
         assert_eq!(trash.list().len(), 1);
+    }
+
+    #[test]
+    fn room_that_comes_while_the_trash_is_counted_saves_the_day() {
+        // No room at the two looks before the walk of the trash, and
+        // enough after it.
+        let (temp, room, _volume, trash) = a_numbered_volume(&[10_000, 10_000, 90_000]);
+        room.claim_with_the_trash("p", &temp.path().join("new.bin"), Some(20_000))
+            .expect("another program freed the room");
+        assert_eq!(trash.list().len(), 1, "the day stays");
+    }
+
+    #[test]
+    fn the_bytes_of_a_step_do_not_look_like_room_that_came() {
+        // The blocks of the day do not come back, as under a snapshot. The
+        // step of the other download has 6 000 bytes on the disk before
+        // the take, in no count, and it ends during the take: 8 000 bytes
+        // are written, and only 2 000 leave the free room.
+        let (temp, room, volume, trash) =
+            a_numbered_volume(&[40_000, 40_000, 40_000, 40_000, 38_000]);
+        let other = room
+            .claim(&temp.path().join("other.bin"), Some(20_000))
+            .expect("fits");
+        *volume.other.lock().expect("not poisoned") = Some(other);
+
+        // The disk alone lacks 1 000 bytes. The take is for the 21 000
+        // that the payload lacks beside the other download.
+        room.claim_with_the_trash("p", &temp.path().join("new.bin"), Some(36_000))
+            .expect_err("no room came");
+        assert!(trash.list().is_empty(), "the day went");
+        let gifts = room.take_gifts_of("p");
+        assert!(gifts.len() == 1 && !gifts[0].room_came, "{gifts:?}");
+        assert_eq!(
+            room.no_room_from_trash.lock().expect("not poisoned").len(),
+            1,
+            "the next look takes no other day"
+        );
     }
 
     #[test]
@@ -1346,7 +1463,7 @@ mod tests {
     fn a_take_while_another_download_writes_or_grows_starts_no_pause() {
         // While the oldest day goes for a second download, the first one
         // writes its last 9 000 bytes and another program 14 000: the free
-        // bytes grow by a third of what the take was for, and with what
+        // bytes grow by a quarter of what the take was for, and with what
         // the first one wrote by more than half. Or the remote file of the
         // first one grew, and 50 000 bytes are left of it.
         for (written, left, others) in [(9_000, 0, 14_000), (0, 50_000, 0)] {
@@ -1617,11 +1734,13 @@ mod tests {
             .claim_on(folder, None, Some(30 * MIB))
             .expect_err("the two can be on one volume");
         assert_eq!((short.need(), short.free()), (0, 10 * MIB));
-        assert!(!room.holds_on(folder, None, 30 * MIB).expect("a reading"));
+        let look = room.look_on(folder, None, 30 * MIB).expect("a reading");
+        assert_eq!(look, Look::NoRoom);
 
         // The first look after the other download ends finds the room.
         drop(first);
-        assert!(room.holds_on(folder, None, 30 * MIB).expect("a reading"));
+        let look = room.look_on(folder, None, 30 * MIB).expect("a reading");
+        assert_eq!(look, Look::Fits);
         let unknown = room
             .claim_on(folder, None, Some(30 * MIB))
             .expect("fits alone");
