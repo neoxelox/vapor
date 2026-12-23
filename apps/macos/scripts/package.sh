@@ -173,10 +173,9 @@ echo "[package] Building release daemon + CLI executables"
 source "$ROOT_DIR/scripts/dotenv.sh"
 vapor_load_build_env "$ROOT_DIR"
 vapor_report_build_env "package"
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
-  --package vapor-daemon --bin vapord \
-  --package vapor-cli --bin vapor \
-  --release
+# shellcheck source=scripts/rust/shipping.sh
+source "$ROOT_DIR/scripts/rust/shipping.sh"
+vapor_build_shipping_binaries "$ROOT_DIR"
 
 # The notices of the Rust crates that the two binaries link, from the
 # licence files of the sources that the build fetched. It reads no

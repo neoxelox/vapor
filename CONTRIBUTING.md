@@ -53,7 +53,7 @@ Current verified baseline:
 git clone https://github.com/neoxelox/vapor.git
 cd vapor
 cargo install cargo-deny --locked   # the dependency check that lint runs
-./scripts/build.sh          # Rust workspace + Swift app
+./scripts/build.sh          # vapor, vapord, and the Mac app
 ./scripts/hooks.sh install  # optional: pre-commit runs lint -> test
 ```
 

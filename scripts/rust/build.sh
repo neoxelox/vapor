@@ -59,8 +59,11 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
     exit 1
   fi
 
-  echo "[rust-build] cargo build --workspace --release"
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
+  # Only what ships: lint and the tests compile every other crate.
+  echo "[rust-build] building the vapor and vapord that ship"
+  # shellcheck source=scripts/rust/shipping.sh
+  source "$ROOT_DIR/scripts/rust/shipping.sh"
+  vapor_build_shipping_binaries "$ROOT_DIR"
 
   # The shipping binaries stay small: each one under 25 MiB, stripped.
   # A dependency that grows one of them past that fails here, and not

@@ -10,8 +10,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::Failure;
+
+/// Scenarios run side by side, and their disks come and go one at a
+/// time. The system gives the number of a detached disk to the next one,
+/// and `hdiutil create` takes a number too. With this lock, a number that
+/// was looked up is still the one of the same image when it is used.
+static DISKS: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    // It guards no data, so a scenario that panicked spoiled nothing.
+    DISKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageFs {
@@ -44,10 +56,6 @@ impl ImageFs {
 pub struct DiskImage {
     pub image_path: PathBuf,
     pub mount_point: PathBuf,
-    /// The device of the image (`/dev/disk8`). The image is detached
-    /// by it: the mount point can have moved, when the folder above it
-    /// got another name or went to a trash.
-    device: Option<String>,
     attached: bool,
 }
 
@@ -112,6 +120,7 @@ impl DiskImage {
         let image_path = image_path.to_path_buf();
         let mount_point = mount_point.to_path_buf();
         std::fs::create_dir_all(&mount_point)?;
+        let turn = one_at_a_time();
         let create = Command::new("hdiutil")
             .args([
                 "create",
@@ -125,6 +134,7 @@ impl DiskImage {
             ])
             .arg(&image_path)
             .output()?;
+        drop(turn);
         if !create.status.success() {
             return Err(Failure::new(format!(
                 "hdiutil create failed: {}",
@@ -138,9 +148,9 @@ impl DiskImage {
             return Err(failure);
         }
         let mut image = Self {
-            image_path,
+            // The spelling that `hdiutil info` has for it.
+            image_path: vapor_shared::paths::canonicalize(&image_path)?,
             mount_point,
-            device: None,
             attached: false,
         };
         if let Err(failure) = image.connect() {
@@ -163,8 +173,8 @@ impl DiskImage {
     }
 
     fn attach(&mut self, read_only: bool) -> Result<(), Failure> {
+        let _turn = one_at_a_time();
         std::fs::create_dir_all(&self.mount_point)?;
-        // Not quiet: the output names the device of the image.
         let attach = Command::new("hdiutil")
             .args(["attach", "-nobrowse", "-noautoopen"])
             .args(read_only.then_some("-readonly"))
@@ -178,11 +188,6 @@ impl DiskImage {
                 String::from_utf8_lossy(&attach.stderr)
             )));
         }
-        self.device = String::from_utf8_lossy(&attach.stdout)
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .find(|word| word.starts_with("/dev/disk"))
-            .map(str::to_owned);
         self.attached = true;
         Ok(())
     }
@@ -199,38 +204,51 @@ impl DiskImage {
         if !self.attached {
             return;
         }
-        // By the device when it is known: a scenario that fails can
-        // leave the mount point under another path, and the image must
-        // not stay mounted then.
-        let target = self
-            .device
-            .as_ref()
-            .map_or(self.mount_point.as_os_str(), |device| device.as_ref());
         // A daemon may still hold a file open for a moment; retry.
-        let mut detached = false;
-        for _ in 0..10 {
-            detached = Command::new("hdiutil")
-                .args(["detach", "-quiet"])
-                .arg(target)
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false);
-            if detached {
-                break;
+        for attempt in 0..=10 {
+            let force = attempt == 10;
+            match self.try_detach(force) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => println!("[e2e]   {error}"),
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        // Only for an image that is still attached. After a detach the
-        // system gives the number of the device to the next disk, and
-        // a forced detach would then eject that one.
-        if !detached {
-            let _ = Command::new("hdiutil")
-                .args(["detach", "-quiet", "-force"])
-                .arg(target)
-                .status();
+            if !force {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
         self.attached = false;
         let _ = std::fs::remove_dir(&self.mount_point);
+    }
+
+    /// Detaches the image one time, and says whether it is detached now.
+    /// Between two tries another scenario can attach a disk, so each one
+    /// looks up the device. The mount point would not do: a scenario that
+    /// fails can leave it under another path.
+    fn try_detach(&self, force: bool) -> Result<bool, Failure> {
+        let _turn = one_at_a_time();
+        let Some(device) = self.device()? else {
+            return Ok(true);
+        };
+        let detach = Command::new("hdiutil")
+            .args(["detach", "-quiet"])
+            .args(force.then_some("-force"))
+            .arg(device)
+            .status()?;
+        Ok(detach.success())
+    }
+
+    /// The device that the image has now (`/dev/disk8`), or `None` when
+    /// it is not attached.
+    fn device(&self) -> Result<Option<String>, Failure> {
+        let info = Command::new("hdiutil").arg("info").output()?;
+        if !info.status.success() {
+            return Err(Failure::new(format!(
+                "hdiutil info failed: {}",
+                String::from_utf8_lossy(&info.stderr)
+            )));
+        }
+        let info = String::from_utf8_lossy(&info.stdout);
+        Ok(device_of(&info, &self.image_path))
     }
 }
 
@@ -269,9 +287,97 @@ impl Drop for DiskImage {
     }
 }
 
+/// The device of `image` in what `hdiutil info` prints: for each
+/// attached image a line with its path, and after it one line for each
+/// device, the whole disk first.
+fn device_of(info: &str, image: &Path) -> Option<String> {
+    let mut is_the_image = false;
+    for line in info.lines() {
+        if let Some((name, path)) = line.split_once(" : ")
+            && name.trim() == "image-path"
+        {
+            is_the_image = Path::new(path) == image;
+        } else if is_the_image && line.starts_with("/dev/disk") {
+            return line.split_whitespace().next().map(str::to_owned);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TWO_DISKS: &str = "\
+framework       : 675
+driver          : 27.0
+================================================
+image-path      : /sandbox/S95/other-card.dmg
+image-alias     : /sandbox/S95/other-card.dmg
+image-type      : read/write
+writeable       : TRUE
+/dev/disk4\tFDisk_partition_scheme\t
+/dev/disk4s1\tWindows_NTFS\t/sandbox/S95/other-card-mnt
+================================================
+image-path      : /sandbox/S96/a : disk.dmg
+image-type      : read/write
+/dev/disk12\tGUID_partition_scheme\t
+/dev/disk12s1\tApple_APFS\t
+/dev/disk13\tEF57347C-0000-11AA-AA11-00306543ECAC\t
+/dev/disk13s1\t41504653-0000-11AA-AA11-00306543ECAC\t/sandbox/S96/mnt
+";
+
+    #[test]
+    fn a_disk_is_found_by_its_image_and_by_nothing_else() {
+        let device = |image: &str| device_of(TWO_DISKS, Path::new(image));
+        assert_eq!(
+            device("/sandbox/S95/other-card.dmg").as_deref(),
+            Some("/dev/disk4")
+        );
+        assert_eq!(
+            device("/sandbox/S96/a : disk.dmg").as_deref(),
+            Some("/dev/disk12")
+        );
+        // An image that is gone has no device, whoever has its number.
+        assert_eq!(device("/sandbox/S95/card.dmg"), None);
+        assert_eq!(device_of("", Path::new("/sandbox/S95/card.dmg")), None);
+    }
+
+    /// The system gives the number of a detached disk to the next one. On
+    /// a machine that makes no disk image, the test above is what checks
+    /// the lookup.
+    #[test]
+    fn a_detach_leaves_the_disk_that_got_the_number() {
+        if DiskImage::blocker().is_some() {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let disk = |name: &str| {
+            DiskImage::create(directory.path(), name, 16, ImageFs::ExFat).expect("a disk image")
+        };
+        let pair = |round: u32| {
+            let first = disk(&format!("first-{round}"));
+            let number = first.device().expect("a lookup");
+            assert!(number.is_some(), "the first disk is attached");
+            // Something else takes the first disk away.
+            let gone = Command::new("hdiutil")
+                .args(["detach", "-quiet"])
+                .args(&number)
+                .status()
+                .expect("hdiutil");
+            assert!(gone.success(), "the first disk is detached");
+            let second = disk(&format!("second-{round}"));
+            let same = second.device().expect("a lookup") == number;
+            same.then_some((first, second, number))
+        };
+        // macOS attaches images of its own, and one of them can take the
+        // number first. Then the pair shows nothing, and the next one can.
+        let (mut first, second, number) = (0..5)
+            .find_map(pair)
+            .expect("a disk with the number of the one before it");
+        first.disconnect();
+        assert_eq!(second.device().expect("a lookup"), number);
+    }
 
     #[test]
     fn a_machine_that_is_no_virtual_mac_makes_no_disk_image() {

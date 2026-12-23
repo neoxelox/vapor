@@ -158,9 +158,9 @@ runs it against the native installer and the real launchd of a guest
 (scenario `V28`): the native installer registers real jobs, which no
 test may do on a contributor's Mac. So the module is public and always
 compiled, as the in-memory fakes are, and no shipping code calls it. A
-crate feature would be the other way to expose it, and it would build
-`vapor-platform` twice in a release: once with the feature for the
-workspace build, once without it for the installer.
+crate feature would be the other way to expose it, and `vapor-platform`
+would then be one crate in the tests and another one in the build that
+ships.
 
 Each installer configures the OS restart policy so the OS respects the
 backoff computed by `core/lifecycle::CrashLoopGuard`:

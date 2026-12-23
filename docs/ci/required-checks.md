@@ -219,8 +219,7 @@ PR opens, next to CI and the review (the `vapor-pr` skill, step 3).
 
 `./scripts/lint.sh` includes the format check, the dependency check
 (`cargo deny`), the locale catalog check, the check of the titles of
-the Mac app, and the em dash check. CI
-also builds every binary in `build.yml`; `./scripts/build.sh` does the
-same locally.
+the Mac app, and the em dash check. CI also builds the binaries that
+ship in `build.yml`; `./scripts/build.sh` does the same locally.
 
 Release workflow is tag-driven and should not be configured as a required status check for pull requests on `main`.

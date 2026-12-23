@@ -4,7 +4,7 @@
 //! sandbox and prints diagnostics; a green run removes everything
 //! unless asked to keep it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,22 +38,28 @@ pub struct RunOptions {
     /// Scenarios run at once. Each has its own sandbox, runtime
     /// directory, and socket, so they are independent; what they share
     /// is the host's CPU and disk, which the deadline scale accounts
-    /// for. Scenarios that mount disk images run one at a time among
-    /// themselves, and the host-mutating service round-trip runs alone
-    /// after everything else.
+    /// for.
     pub jobs: usize,
 }
 
 /// One scenario per core. A scenario is mostly a daemon waiting on its
 /// own timers, so the host stays far from saturated: twelve at once
 /// on twelve cores used a third of the CPU and moved no scenario's
-/// clock.
+/// clock. A virtual Mac takes more, because no person works on it. A
+/// GitHub-hosted one has three cores, and one scenario for each made the
+/// suite last 22 minutes.
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism()
-        .map(|cores| cores.get())
-        .unwrap_or(1)
-        .max(1)
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    if vapor_virtual_mac::refusal().is_none() {
+        cores * JOBS_PER_CORE_OF_A_VIRTUAL_MAC
+    } else {
+        cores
+    }
 }
+
+/// A guest with four cores ran the suite at this number with a quarter of
+/// its CPU.
+const JOBS_PER_CORE_OF_A_VIRTUAL_MAC: usize = 3;
 
 /// How many Google Drive scenarios run at a time. Every one of them
 /// talks to one account, which other runs and other people use at the
@@ -311,7 +317,9 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
         summary: Summary::default(),
     };
 
-    let jobs = options.jobs.max(1);
+    // One scenario alone shares the host with nobody, so its deadlines
+    // stay as they are.
+    let jobs = options.jobs.clamp(1, scenarios.len().max(1));
     crate::wait::set_deadline_scale_percent(deadline_scale_percent(jobs));
     if jobs > 1 {
         println!(
@@ -412,60 +420,62 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
     Ok(report)
 }
 
+/// The scenarios that take 45 seconds or more, the longest first. A run
+/// with no record of an earlier one, as on a CI runner, starts with them,
+/// so that none of them starts last and keeps the run open alone.
+const LONGEST: [&str; 10] = [
+    "S225", "S218", "S244", "S123", "S95", "S122", "S98", "S192", "S150", "S170",
+];
+
+/// The scenarios in the order that they start, each with its place in the
+/// catalog. The launchd round-trip is the first one: real crash-loop
+/// backoff and the tick of the supervisor make it long. Then the ones
+/// that the last run has no time for, and then the longest first, by the
+/// time of the last run.
+fn start_order(
+    scenarios: &[Scenario],
+    last_durations: &BTreeMap<String, f64>,
+) -> VecDeque<(usize, Scenario)> {
+    let rank = |scenario: &Scenario| {
+        if scenario.needs.contains(&Need::Launchd) {
+            return (3, 0.0);
+        }
+        if let Some(seconds) = last_durations.get(scenario.id) {
+            return (0, *seconds);
+        }
+        match LONGEST.iter().rev().position(|id| *id == scenario.id) {
+            Some(place) => (2, place as f64),
+            None => (1, 0.0),
+        }
+    };
+    let mut ordered: Vec<(usize, Scenario)> = scenarios.iter().copied().enumerate().collect();
+    // A stable sort: the order of the catalog breaks a tie.
+    ordered.sort_by(|(_, a), (_, b)| {
+        let (a, b) = (rank(a), rank(b));
+        b.0.cmp(&a.0).then(b.1.total_cmp(&a.1))
+    });
+    ordered.into()
+}
+
 /// Runs every scenario, `jobs` at a time, and returns the results in
-/// catalog order. Disk-image scenarios take a lock among themselves
-/// (one `hdiutil` at a time). The launchd round-trip goes first: it
-/// is the longest scenario by far (real crash-loop backoff and the
-/// supervisor's tick), and its LaunchAgent points at its own sandbox,
-/// so it shares nothing with the others.
+/// catalog order.
 fn run_all(
     scenarios: &[Scenario],
     jobs: usize,
-    last_durations: &std::collections::BTreeMap<String, f64>,
+    last_durations: &BTreeMap<String, f64>,
     run: &Run,
 ) -> Vec<ScenarioResult> {
-    let mut ordered: Vec<(usize, Scenario)> = scenarios
-        .iter()
-        .enumerate()
-        .map(|(index, scenario)| (index, *scenario))
-        .collect();
-    // Longest first, by the previous run's clock; the launchd round-trip
-    // and then any scenario without a record go ahead of the known
-    // short ones. Catalog order breaks ties, so a run with no history
-    // keeps it.
-    ordered.sort_by(|(a_index, a), (b_index, b)| {
-        let seconds = |scenario: &Scenario| {
-            if scenario.needs.contains(&Need::Launchd) {
-                return f64::MAX;
-            }
-            last_durations
-                .get(scenario.id)
-                .copied()
-                .unwrap_or(f64::MAX / 2.0)
-        };
-        seconds(b)
-            .partial_cmp(&seconds(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a_index.cmp(b_index))
-    });
-    let queue = Mutex::new(VecDeque::from(ordered));
+    let queue = Mutex::new(start_order(scenarios, last_durations));
     let results: Mutex<Vec<(usize, ScenarioResult)>> = Mutex::new(Vec::new());
-    let disk_images = Mutex::new(());
-    let workers = jobs.min(scenarios.len().max(1));
     std::thread::scope(|scope| {
-        for _ in 0..workers {
+        for _ in 0..jobs {
             scope.spawn(|| {
                 loop {
                     let next = queue.lock().expect("queue").pop_front();
                     let Some((index, scenario)) = next else {
                         break;
                     };
-                    let guard = scenario
-                        .needs
-                        .contains(&Need::DiskImage)
-                        .then(|| disk_images.lock().expect("disk image lock"));
                     let result = run_one(&scenario, run);
-                    drop(guard);
                     results.lock().expect("results").push((index, result));
                 }
             });
@@ -752,6 +762,30 @@ pub fn discover_repo_root() -> Result<PathBuf, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_longest_scenarios_start_first() {
+        let all = scenarios::all();
+        let ids = |last: &BTreeMap<String, f64>| -> Vec<&str> {
+            start_order(&all, last)
+                .iter()
+                .map(|(_, scenario)| scenario.id)
+                .collect()
+        };
+        // With no record: the round-trip, the known long ones, and the
+        // rest in the order of the catalog.
+        let order = ids(&BTreeMap::new());
+        assert_eq!(order.len(), all.len());
+        assert_eq!(order[0], "R01");
+        assert_eq!(order[1..=LONGEST.len()], LONGEST, "an id of no scenario?");
+        assert_eq!(order[LONGEST.len() + 1..][..2], ["S01", "S02"]);
+        // With one, the time of the last run counts, and a scenario that
+        // it does not know goes before.
+        let mut last: BTreeMap<String, f64> = all.iter().map(|s| (s.id.to_string(), 1.0)).collect();
+        last.insert("S03".to_string(), 9.0);
+        last.remove("S05");
+        assert_eq!(ids(&last)[..4], ["R01", "S05", "S03", "S01"]);
+    }
 
     #[test]
     fn a_run_with_full_ends_on_a_machine_that_cannot_take_it() {
