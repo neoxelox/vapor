@@ -131,15 +131,16 @@ extension AppShellViewModel {
     }
     let status = reading.status
     state.crashLoopPaused = reading.service.health == .crashLoopPaused
-    // A toggle that runs shows what the user asked for; a read that
-    // started before it would put the old value back.
-    if autoLaunchChangesInProgress == 0,
-      state.autoLaunchEnabled != reading.service.autoLaunchEnabled
-    {
-      state.autoLaunchEnabled = reading.service.autoLaunchEnabled
-      clearFailure(of: .startAtLogin)
+    // A setting that the CLI cannot read stays as the app knows it.
+    if let autoLaunchEnabled = reading.service.autoLaunchEnabled {
+      // A toggle that runs shows what the user asked for; a read that
+      // started before it would put the old value back.
+      if autoLaunchChangesInProgress == 0, state.autoLaunchEnabled != autoLaunchEnabled {
+        state.autoLaunchEnabled = autoLaunchEnabled
+        clearFailure(of: .startAtLogin)
+      }
+      state.loginItemRequiresApproval = reading.loginItemIsBlocked
     }
-    state.loginItemRequiresApproval = reading.loginItemIsBlocked
     state.serviceIsStopped = [.stoppedExpected, .notInstalled].contains(reading.service.health)
     state.showStates(of: reading, copy: localization)
     state.scanIsWaiting = status?.scanIsWaiting ?? false
@@ -205,16 +206,9 @@ extension AppShellViewModel {
   /// app that never had one says why instead of checking for ever, after
   /// the last of the reads that follow each other.
   func applyFailedReading(_ error: any Error, isFollowedUp: Bool = false) {
-    // The CLI refuses a file that does not parse, so this can be the read
-    // that finds it broken, or repaired. After a repair another read of
-    // the daemon follows.
-    guard !readChangedConfiguration() else {
-      return
-    }
-    if state.hasConfigurationIssue {
-      state.showConfigurationIssueWithNoAnswer()
-    }
-    guard !isFollowedUp else {
+    // The file says what it says without the CLI. After a repair another
+    // read of the daemon follows.
+    guard !readChangedConfiguration(), !isFollowedUp else {
       return
     }
     readActivity()

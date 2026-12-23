@@ -80,6 +80,7 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
         "label": "sh.arn.vapor.daemon",
         "health": "crash-loop-paused",
         "autoLaunch": true,
+        "autoLaunchAgrees": true,
         "crashLoop": {
           "paused": true,
           "consecutiveCrashes": 5,
@@ -97,7 +98,7 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
 
   func health(_ health: String, paused: Bool = false) throws -> ServiceHealthOutcome {
     runner.standardOutput = """
-      {"health":"\(health)","remainingSeconds":2.0,"autoLaunch":false,
+      {"health":"\(health)","remainingSeconds":2.0,"autoLaunch":false,"autoLaunchAgrees":true,
        "crashLoop":{"paused":\(paused)}}
       """
     return try controller.status().health
@@ -108,7 +109,15 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
   #expect(try health("not-reached") == .notInstalled)
   #expect(try health("stopped-expected") == .stoppedExpected)
   #expect(try health("restart-deferred") == .restartDeferred(2.0))
-  #expect(try !controller.status().autoLaunchEnabled)
+  #expect(try controller.status().autoLaunchEnabled == false)
+
+  // The CLI could not read the key, and says what it assumes.
+  runner.standardOutput = """
+    {"health":"running","autoLaunch":true,"autoLaunchAgrees":null,
+     "note":"vapor.json cannot be read","crashLoop":{"paused":false}}
+    """
+  #expect(
+    try controller.status() == ServiceStatusSnapshot(health: .running, autoLaunchEnabled: nil))
 
   // Quit Vapor stops the daemon on purpose, and the pause outlives it.
   // A daemon that login started next to a pause runs all the same.

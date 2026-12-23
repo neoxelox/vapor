@@ -50,7 +50,7 @@ func aGroupThatIsNotAnObjectIsTheUsersToFixAndIsNeverOverwritten() throws {
   defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
   #expect(throws: VaporConfigurationStoreError.self) {
-    try store.saveField("cpuPercent", of: "resourceLimits", as: .number(20))
+    try store.saveField("cpuPercent", of: "resourceLimits", as: .integer(20))
   }
   #expect(try String(contentsOf: url, encoding: .utf8) == text)
 }
@@ -58,7 +58,7 @@ func aGroupThatIsNotAnObjectIsTheUsersToFixAndIsNeverOverwritten() throws {
 @Test
 func theGroupsShowWhatTheFileHoldsAndTheDefaultsForWhatItDoesNot() {
   let trash = TrashSettings(
-    group: .object(["enabled": .bool(false), "retentionDays": .number(0)]))
+    group: .object(["enabled": .bool(false), "retentionDays": .integer(0)]))
   #expect(!trash.isEnabled)
   #expect(trash.retentionDays == 0, "a value that the app would not write shows as it is")
   #expect(trash.usesSystemTrash == VaporConstants.TrashSettings.defaultUseSystem)
@@ -68,7 +68,7 @@ func theGroupsShowWhatTheFileHoldsAndTheDefaultsForWhatItDoesNot() {
   #expect(defaults.retentionDays == VaporConstants.TrashSettings.defaultRetentionDays)
 
   let limits = LimitSettings(
-    limits: .object(["cpuPercent": .number(40), "memoryPercent": .string("much")]),
+    limits: .object(["cpuPercent": .integer(40), "memoryPercent": .string("much")]),
     idleBoost: .object(["enabled": .bool(false)]))
   #expect(limits.cpuPercent == 40)
   #expect(limits.memoryPercent == VaporConstants.ResourceLimits.defaultMemoryPercent)

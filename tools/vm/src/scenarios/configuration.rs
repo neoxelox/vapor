@@ -32,6 +32,10 @@ const SAVE_RULES: &str = "id=settings.save-ignore-rules";
 const USE_VAPORIGNORE: &str = "id=settings.use-vaporignore";
 const LANGUAGE: &str = "id=settings.language";
 
+/// A comma that an edit by hand leaves. The JSON reader of macOS takes it,
+/// and the one of the daemon does not.
+const LAST_COMMA: &str = r#"{ "useGitignore": true, }"#;
+
 /// A write that stopped in the middle.
 const CUT_OFF: &str = r#"{ "useGitignore": tru"#;
 
@@ -40,7 +44,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V147",
             name: "configuration-issue",
-            proves: "a vapor.json that stops parsing while the app runs, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu, and no profile keeps its old state; the app leaves the file as it is, and the last control of General stays in reach; when the user repairs the file by hand the box and the state go with no new start of the app, and the daemon that the broken file kept from its start runs, and Settings shows the rules of the file; a value of the wrong type is named, and a change of that setting ends the box too",
+            proves: "a vapor.json that stops parsing while the app runs, with a comma at its end that macOS takes and the daemon does not, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu, and each profile still shows what the daemon does, also after a pause and a resume from a terminal; the app leaves the file as it is, and the last control of General stays in reach; when the user repairs the file by hand the box and the state go with no new start of the app, and the daemon that the broken file kept from its start runs, and Settings shows the rules of the file; a value of the wrong type is named, and a change of that setting ends the box too",
             guest: GuestKind::Shared(Start::Profile),
             run: configuration_issue,
         },
@@ -215,7 +219,7 @@ fn configuration_issue(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
     let mut whole: Value = serde_json::from_str(&file(ctx)?)?;
     whole[KEY_PRE_IGNORE_RULES] = json!(["by-hand/"]);
-    // What the broken file has to take away shows first.
+    // The state that the broken file covers shows first.
     let profile = format!("id=overview.profile-state.{DEFAULT_PROFILE_ID}");
     ctx.open_main_window()?;
     for state in [OVERVIEW_STATUS, profile.as_str()] {
@@ -227,24 +231,39 @@ fn configuration_issue(ctx: &mut Ctx) -> Result<(), Failure> {
         )?;
     }
 
-    // The file breaks while the app runs. The CLI refuses it too, so the
-    // app has no answer for a profile, and what it knew is old.
-    write_by_hand(ctx, CUT_OFF)?;
+    // The file breaks while the app runs. The daemon goes on with what it
+    // applied, and the app follows it.
+    write_by_hand(ctx, LAST_COMMA)?;
     let says_json = |reason: &str| reason.contains("not valid JSON");
     expect_issue(ctx, "what is wrong", says_json, "breaks-while-open")?;
     ctx.wait_text(
         &profile,
         Some(MAIN_WINDOW),
-        "sync_state_checking_label",
+        "sync_state_idle_label",
         READ_TIMEOUT,
     )?;
     expect_status(ctx, "sync_state_error_label", "", "breaks-while-open-menu")?;
+    for (command, label) in [
+        ("pause", "sync_state_paused_label"),
+        ("resume", "sync_state_idle_label"),
+    ] {
+        ctx.vapor_ok(command)?;
+        ctx.wait_text(&profile, Some(MAIN_WINDOW), label, STATUS_TIMEOUT)?;
+        ctx.wait_text(
+            OVERVIEW_STATUS,
+            Some(MAIN_WINDOW),
+            "sync_state_error_label",
+            READ_TIMEOUT,
+        )?;
+        ctx.shot(&format!("breaks-while-open-after-{command}"))?;
+    }
     // Quit stops the daemon, and the CLI starts none for a broken file. So
     // the repair has to do the start that opening the app asked for.
     ctx.click_menu_item(MENU_QUIT)?;
     wait_until(PROCESS_TIMEOUT, "the app and the daemon to end", || {
         !ctx.process_runs("Vapor") && !ctx.process_runs("vapord")
     })?;
+    write_by_hand(ctx, CUT_OFF)?;
     ctx.launch_app()?;
     expect_issue(ctx, "what is wrong", says_json, "cut-off")?;
     let kept = file(ctx)?;

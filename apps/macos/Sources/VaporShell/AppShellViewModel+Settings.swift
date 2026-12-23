@@ -88,7 +88,7 @@ extension AppShellViewModel {
     }
     saveField(
       .trashSettings, VaporConstants.TrashSettings.retentionDays, of: trashGroup,
-      .number(Double(days)))
+      .integer(days))
   }
 
   public func setUsesSystemTrash(_ enabled: Bool) {
@@ -116,7 +116,7 @@ extension AppShellViewModel {
     guard current != percent else {
       return
     }
-    saveField(.limits, field, of: limitsGroup, .number(Double(percent)))
+    saveField(.limits, field, of: limitsGroup, .integer(percent))
   }
 
   /// `nil` is automatic, which the file says with no value.
@@ -126,7 +126,7 @@ extension AppShellViewModel {
     }
     saveField(
       .limits, VaporConstants.ResourceLimits.concurrentTransfers, of: limitsGroup,
-      count.map { .number(Double($0)) })
+      count.map { .integer($0) })
   }
 
   public func setUsesIdleBoost(_ enabled: Bool) {
@@ -238,6 +238,7 @@ extension AppShellViewModel {
       return false
     }
     logger.info("The issue of vapor.json ended")
+    healthMonitor.forgetQuestions()
     // What did not work with the broken file says nothing about this one,
     // and the issue hid what the daemon does.
     state.actionFailure = nil
@@ -272,7 +273,12 @@ extension AppShellViewModel {
           != VaporConfiguration.editorText(for: configuration[keyPath: $0.rules])
       }
       .map { (list: $0, text: state[keyPath: $0.text], base: self[keyPath: $0.base]) }
+    let autoLaunch = configuration.autoLaunch
     configuration = fresh
+    // The daemon keeps the value that it applied, too.
+    if fresh.invalidKeys.contains(VaporConstants.ConfigKeys.autoLaunch) {
+      configuration.autoLaunch = autoLaunch
+    }
     localization = localizationStore.resolve(languageCode: fresh.language)
     showConfiguration()
     showSettingGroups()

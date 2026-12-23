@@ -54,7 +54,12 @@ extension JSONValue {
   }
 
   fileprivate var number: Double? {
-    if case .number(let number) = self { number } else { nil }
+    switch self {
+    case .integer(let number): Double(number)
+    case .large(let number): Double(number)
+    case .number(let number): number
+    default: nil
+    }
   }
 }
 

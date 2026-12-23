@@ -2668,8 +2668,7 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
                     outcome
                 }
                 Err(reason) => service_cmd::ServiceCommandOutcome::Status(
-                    service_cmd::not_reached_status(&service.manager, reason, now)
-                        .map_err(|e| e.to_string())?,
+                    service_cmd::not_reached_status(&service.manager, reason, now),
                 ),
             },
             ServiceRequest::Command(ServiceCommand::Bootstrap) => {

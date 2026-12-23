@@ -29,7 +29,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var restored: [TrashItem.ID: RestoredItem] = [:]
     var itemsInUse: Set<TrashItem.ID> = []
     var keptPlaces: Set<TrashPlace> = []
-    var autoLaunchEnabled = true
+    var autoLaunchEnabled: Bool? = true
     var profiles: [SyncProfile] = []
     var removalPlan = UninstallReport(uninstalled: false, directory: "/v")
     var removal = UninstallReport(uninstalled: true, directory: "/v")
@@ -181,7 +181,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 
   /// The start-at-login setting, which an install and an uninstall that
   /// work change.
-  public var autoLaunchEnabled: Bool {
+  public var autoLaunchEnabled: Bool? {
     get { lock.withLock { answers.autoLaunchEnabled } }
     set { lock.withLock { answers.autoLaunchEnabled = newValue } }
   }

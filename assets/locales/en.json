@@ -172,6 +172,8 @@
   "config_issue_settings_differ": "Settings may not show what the file holds until you fix or replace it.",
   "config_issue_invalid_keys_format": "ignoring invalid %@; using the default",
   "config_issue_not_an_object": "The file is not a JSON object.",
+  "config_issue_not_json_format": "The file is not valid JSON at line %@, column %@.",
+  "config_issue_not_utf8": "The file is not text in UTF-8.",
   "runtime_directory_format": "Runtime directory: %@",
   "settings_uninstall": "Uninstall Vapor…",
   "settings_uninstall_hint": "Removes Vapor from this device. Your synced folders and their files stay.",

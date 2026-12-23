@@ -39,10 +39,11 @@ public enum ServiceHealthOutcome: Equatable, Sendable {
 /// Decoded `vapor service status --json`: the subset the app uses.
 public struct ServiceStatusSnapshot: Equatable, Sendable {
   public var health: ServiceHealthOutcome
-  /// The start-at-login setting as `vapor.json` holds it now.
-  public var autoLaunchEnabled: Bool
+  /// The start-at-login setting as `vapor.json` holds it now, `nil` when
+  /// the CLI could not read it.
+  public var autoLaunchEnabled: Bool?
 
-  public init(health: ServiceHealthOutcome, autoLaunchEnabled: Bool) {
+  public init(health: ServiceHealthOutcome, autoLaunchEnabled: Bool?) {
     self.health = health
     self.autoLaunchEnabled = autoLaunchEnabled
   }

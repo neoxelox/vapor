@@ -146,10 +146,11 @@ pub struct ServiceStatusReport {
     pub reached: bool,
     /// Whether `autoLaunch` and the jobs of this install agree: the key
     /// true with both jobs registered, or false with neither. `None`
-    /// when the service manager was not reached.
+    /// when the service manager was not reached, or the key not read.
     pub auto_launch_agrees: Option<bool>,
     /// What else the user needs to know about the service: why it was
-    /// not reached, or which install the jobs on this device serve.
+    /// not reached, why `autoLaunch` could not be read, or which install
+    /// the jobs on this device serve.
     pub note: Option<String>,
 }
 
@@ -285,10 +286,11 @@ pub fn dispatch(
             // A definition that cannot be read (rewritten as a binary
             // plist, say) names no store, and the status stays readable.
             let installed = installer.installed_environment().ok();
+            let (auto_launch, unreadable) = reported_auto_launch(manager);
             Ok(ServiceCommandOutcome::Status(ServiceStatusReport {
                 status,
                 label: constants::service::DAEMON_LABEL.to_string(),
-                auto_launch: manager.auto_launch_enabled()?,
+                auto_launch,
                 crash_loop: manager.crash_loop_state(now),
                 health: manager.observe_daemon_health_for(probed, now)?,
                 supervisor_installed: false,
@@ -298,7 +300,7 @@ pub fn dispatch(
                     .map(|environment| secret_store_of_the_job(&environment)),
                 reached: true,
                 auto_launch_agrees: None,
-                note: None,
+                note: unreadable,
             }))
         }
         ServiceCommand::Check => Ok(ServiceCommandOutcome::Health(
@@ -1018,9 +1020,26 @@ pub fn auto_launch_agrees(auto_launch: bool, daemon: &JobOwner, supervisor: &Job
     }
 }
 
+/// `autoLaunch` for a report, and why it could not be read. A report
+/// changes nothing, so it answers also with a broken `vapor.json`: a key
+/// that cannot be read is not off, as for the supervisor. `bootstrap`
+/// follows the key, so it refuses one that it cannot read.
+fn reported_auto_launch(manager: &DaemonLifecycleManager) -> (bool, Option<String>) {
+    match manager.auto_launch_enabled() {
+        Ok(auto_launch) => (auto_launch, None),
+        Err(error) => (
+            true,
+            Some(format!(
+                "vapor.json cannot be read, so autoLaunch counts as true: {error}"
+            )),
+        ),
+    }
+}
+
 /// Fills what a status report knows from the two jobs: the supervisor,
 /// whether the key agrees with the jobs, and which install the jobs on
-/// this device serve when it is not this one.
+/// this device serve when it is not this one. A key that could not be
+/// read agrees with nothing, and the reason stays in the note.
 pub fn complete_status(
     report: &mut ServiceStatusReport,
     jobs: &Jobs,
@@ -1028,11 +1047,20 @@ pub fn complete_status(
     let daemon = jobs.daemon.owner()?;
     let supervisor = jobs.supervisor.owner()?;
     report.supervisor_installed = supervisor == JobOwner::ThisInstall;
-    report.auto_launch_agrees = Some(auto_launch_agrees(report.auto_launch, &daemon, &supervisor));
-    report.note = [&daemon, &supervisor]
+    let unreadable = report.note.take();
+    report.auto_launch_agrees = unreadable
+        .is_none()
+        .then(|| auto_launch_agrees(report.auto_launch, &daemon, &supervisor));
+    let refusal = [&daemon, &supervisor]
         .into_iter()
         .find_map(JobOwner::refusal);
+    report.note = joined_notes([unreadable, refusal]);
     Ok(())
+}
+
+fn joined_notes(notes: [Option<String>; 2]) -> Option<String> {
+    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// The status report of a service manager that was not reached: the key
@@ -1041,11 +1069,12 @@ pub fn not_reached_status(
     manager: &DaemonLifecycleManager,
     reason: &str,
     now: Instant,
-) -> Result<ServiceStatusReport, ServiceCommandError> {
-    Ok(ServiceStatusReport {
+) -> ServiceStatusReport {
+    let (auto_launch, unreadable) = reported_auto_launch(manager);
+    ServiceStatusReport {
         status: ServiceStatus::NotInstalled,
         label: constants::service::DAEMON_LABEL.to_string(),
-        auto_launch: manager.auto_launch_enabled()?,
+        auto_launch,
         crash_loop: manager.crash_loop_state(now),
         health: DaemonHealthCheckOutcome::NotInstalled,
         supervisor_installed: false,
@@ -1053,8 +1082,8 @@ pub fn not_reached_status(
         secret_store: None,
         reached: false,
         auto_launch_agrees: None,
-        note: Some(reason.to_string()),
-    })
+        note: joined_notes([Some(reason.to_string()), unreadable]),
+    }
 }
 
 /// The environment a service definition carries: the runtime directory
@@ -1247,9 +1276,10 @@ pub fn ensure_supervisor(
 ///
 /// An install whose `vapor.json` names no profile and has no problem is
 /// not set up: the bootstrap registers nothing, because the first job
-/// comes with the first profile (`vapor init`). A file that cannot be
-/// read, an empty one included, is not that: the daemon starts, syncs
-/// nothing, and says what is wrong with it.
+/// comes with the first profile (`vapor init`). An empty file is not
+/// that: the daemon starts, syncs nothing, and says what is wrong with
+/// it. A file that does not parse, or an `autoLaunch` of the wrong type,
+/// ends the bootstrap with the reason.
 pub fn bootstrap_with_supervisor(
     manager: &DaemonLifecycleManager,
     installer: &dyn ServiceInstaller,
@@ -1513,9 +1543,11 @@ fn next_wait(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
     use vapor_lifecycle::{
         AutoLaunchSettingStore, CrashLoopPolicy, FixedWallClock, InMemoryAutoLaunchSettingStore,
-        InMemoryLifecycleStateStore, JsonFileError, LifecycleStateStore, PersistedLifecycleState,
+        InMemoryLifecycleStateStore, JsonFileAutoLaunchSettingStore, JsonFileError,
+        LifecycleStateStore, PersistedLifecycleState,
     };
     use vapor_platform::{InMemoryServiceInstaller, ServiceDescriptor};
 
@@ -3438,6 +3470,54 @@ mod tests {
             text.contains("while autoLaunch is false it restarts no daemon that exited on its own"),
             "{text}"
         );
+    }
+
+    /// The Mac app follows the daemon by this answer, so a `vapor.json`
+    /// that breaks must not end it. The jobs say nothing about a key that
+    /// nobody can read.
+    #[test]
+    fn a_status_answers_when_the_key_cannot_be_read_and_says_so() {
+        let temp = TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        for text in ["{ \"autoLaunch\": fal", "{ \"autoLaunch\": \"no\" }"] {
+            std::fs::write(&path, text).expect("write");
+            let doors = doors_over(
+                Arc::new(JsonFileAutoLaunchSettingStore::new(path.clone())),
+                INSTALL,
+                None,
+            );
+            doors.daemon.set_status_for_testing(ServiceStatus::Running);
+            let Ok(jobs) = &doors.service.jobs else {
+                unreachable!()
+            };
+            let now = Instant::now();
+            let manager = &doors.service.manager;
+            let mut outcome = dispatch(ServiceCommand::Status, manager, jobs.daemon.as_ref(), now)
+                .expect("a status");
+            let ServiceCommandOutcome::Status(report) = &mut outcome else {
+                panic!("a status");
+            };
+            complete_status(report, jobs).expect("complete");
+            let json = render_json(&outcome);
+            assert_eq!(json["status"], "running", "{json}");
+            assert_eq!(json["autoLaunch"], true, "a key nobody can read is not off");
+            assert_eq!(json["autoLaunchAgrees"], serde_json::Value::Null);
+            let note = json["note"].as_str().expect("a note");
+            assert!(note.starts_with("vapor.json cannot be read"), "{note}");
+            assert!(render_text(&outcome).contains(note));
+
+            // The same with no service manager, whose reason comes first.
+            let report = not_reached_status(manager, "HOME is not set", now);
+            assert_eq!(report.auto_launch_agrees, None);
+            let note = report.note.expect("a note");
+            assert!(note.starts_with("HOME is not set; vapor.json"), "{note}");
+
+            // A command that registers a job guesses nothing.
+            manager
+                .bootstrap_if_needed(now)
+                .expect_err("the file is the user's to fix");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+        }
     }
 
     // --- JSON contract (the macOS app shim parses these shapes) ---
