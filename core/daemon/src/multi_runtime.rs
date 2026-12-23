@@ -10142,7 +10142,7 @@ mod tests {
                 // A new disk, and a stop while the marker was written.
                 &[".fseventsd/", ".Trash-501/", ".vapor-tmp-root-1"],
                 // The same on exFAT.
-                &["._.", "._.Trashes", "._.vapor-root"],
+                &["._.Trashes", "._.vapor-root"],
             ] {
                 let what = format!("{mode} {holds:?}");
                 let temp = folders_with_an_empty_source(mode, holds);

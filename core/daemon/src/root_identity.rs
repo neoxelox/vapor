@@ -2666,6 +2666,17 @@ mod tests {
         }
     }
 
+    /// By the name alone: Windows makes no file whose name ends in a dot.
+    #[test]
+    fn an_apple_double_file_is_what_the_name_after_its_prefix_is() {
+        for name in ["._.", "._.Trashes", "._.DS_Store", "._.vapor-root"] {
+            assert!(is_no_file_of_the_user(name), "{name}");
+        }
+        for name in ["._plan.txt", "._", "plan.txt"] {
+            assert!(!is_no_file_of_the_user(name), "{name}");
+        }
+    }
+
     /// A disk mounts at the path after the marker went into the empty
     /// folder there: the listing after the adoption finds its files.
     #[test]
