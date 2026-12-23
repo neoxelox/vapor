@@ -339,7 +339,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   auto-launch setting, the service state, and the crash-loop state
   from `core/lifecycle`, with the daemon running or not. Its `answers`
   key is the one thing it asks the socket: whether a daemon whose
-  process runs answers a handshake.
+  process runs answers a handshake. A `vapor.json` that cannot be read
+  does not end it: `autoLaunch` is then `true`, `autoLaunchAgrees` is
+  `null`, and `note` gives the reason.
 
 ### Controls
 

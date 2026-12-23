@@ -300,6 +300,12 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   hand edit of `vapor.json` changes no job; `vapor service status` and
   the `auto-launch` row of `vapor doctor` say when the key and the jobs
   disagree.
+- `vapor service status` answers also with a file that does not parse
+  or a key of the wrong type, because it only reports and the Mac app
+  follows the daemon by it. The key then counts as `true`,
+  `autoLaunchAgrees` is `null`, and `note` says why the key cannot be
+  read. `bootstrap` and each command that registers a job refuse such a
+  file: the user can have switched the key off before it broke.
 - With the key off and the jobs still there, the supervisor restarts no
   daemon that crashed, also not after the acknowledgement of a pause.
   It counts no crash then, and `vapor service status` gives the health

@@ -132,8 +132,10 @@ extension AppShellViewModel {
     let status = reading.status
     state.crashLoopPaused = reading.service.health == .crashLoopPaused
     // A toggle that runs shows what the user asked for; a read that
-    // started before it would put the old value back.
-    if autoLaunchChangesInProgress == 0,
+    // started before it would put the old value back. With a file that
+    // cannot be read, the CLI reports the setting as on: the app keeps
+    // what it read last.
+    if autoLaunchChangesInProgress == 0, !state.hasConfigurationIssue,
       state.autoLaunchEnabled != reading.service.autoLaunchEnabled
     {
       state.autoLaunchEnabled = reading.service.autoLaunchEnabled
@@ -205,16 +207,9 @@ extension AppShellViewModel {
   /// app that never had one says why instead of checking for ever, after
   /// the last of the reads that follow each other.
   func applyFailedReading(_ error: any Error, isFollowedUp: Bool = false) {
-    // The CLI refuses a file that does not parse, so this can be the read
-    // that finds it broken, or repaired. After a repair another read of
-    // the daemon follows.
-    guard !readChangedConfiguration() else {
-      return
-    }
-    if state.hasConfigurationIssue {
-      state.showConfigurationIssueWithNoAnswer()
-    }
-    guard !isFollowedUp else {
+    // The file says what it says without the CLI. After a repair another
+    // read of the daemon follows.
+    guard !readChangedConfiguration(), !isFollowedUp else {
       return
     }
     readActivity()

@@ -309,12 +309,14 @@ func aFileThatTheUserRepairsIsTakenAsANewStartTakesIt() async throws {
   #expect(app.store.load().postIgnoreRules == ["mine/"])
 }
 
-/// The CLI refuses a file that does not parse, so the reads of the daemon
-/// fail from the moment that it breaks until its repair.
+/// The daemon goes on with what it applied when the file breaks, and
+/// `vapor service status` still answers.
 @MainActor
 @Test
-func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndNoProfileKeepsItsState() async throws {
-  let app = try AppFixture(vaporJSON: "{}")
+func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndTheAppFollowsTheDaemon() async throws {
+  let whole = #"{"autoLaunch": false}"#
+  let app = try AppFixture(vaporJSON: whole)
+  app.controller.autoLaunchEnabled = false
   app.controller.profileList = [
     SyncProfile(id: "home", name: "Home", providerKind: "filesystem", isEnabled: true)
   ]
@@ -324,33 +326,37 @@ func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndNoProfileKeepsItsState() asy
   #expect(app.viewModel.state.syncState == .idle)
   #expect(app.viewModel.state.profiles.map(\.syncState) == [.idle])
 
-  let refused = VaporCLIServiceError.commandFailed(
-    arguments: ["service", "status"], exitCode: 1, standardError: "parse error")
   try app.writeConfiguration("{ \"useGitignore\": tru")
   // Not while an uninstall removes the file.
   app.viewModel.uninstallFlow = .removing
-  app.viewModel.applyFailedReading(refused)
+  app.viewModel.settingsWindowOpened()
   #expect(!app.viewModel.state.hasConfigurationIssue)
   app.viewModel.uninstallFlow = .idle
 
-  app.viewModel.applyFailedReading(refused)
+  // The CLI reports a key that nobody can read as on. The user pauses
+  // sync in a terminal.
+  app.controller.autoLaunchEnabled = true
+  app.controller.statuses = [
+    .sample(runState: "paused", profiles: [.sample(id: "home", runState: "paused")])
+  ]
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
   let state = app.viewModel.state
   #expect(state.configurationIssuePath == app.configurationURL.path)
   #expect(state.syncState == .error)
   #expect(state.syncDetail == state.configurationIssueReason)
-  #expect(state.profiles.map(\.syncState) == [.checking])
-  #expect(!state.daemonIsReachable, "a control has nobody to ask")
+  #expect(state.profiles.map(\.syncState) == [.paused])
+  #expect(state.canSync, "the daemon still does what the user asks")
+  #expect(!state.autoLaunchEnabled, "the app keeps what it read last")
 
-  // The same file again, and then its repair.
-  app.viewModel.applyFailedReading(refused)
-  #expect(app.viewModel.state.syncState == .error)
-  try app.writeConfiguration("{}")
-  app.viewModel.applyFailedReading(refused)
+  app.controller.autoLaunchEnabled = false
+  try app.writeConfiguration(whole)
+  app.viewModel.settingsWindowOpened()
   #expect(!app.viewModel.state.hasConfigurationIssue)
   #expect(app.viewModel.state.syncState == .checking, "the read that follows says the state")
   #expect(app.viewModel.state.syncDetail == nil, "the reason was the one of the issue")
   await app.settle()
-  #expect(app.viewModel.state.profiles.map(\.syncState) == [.idle])
+  #expect(app.viewModel.state.syncState == .paused)
 }
 
 /// The user edits the ignore rules in an editor while the app runs, and
@@ -455,8 +461,7 @@ func whileTheFileIsBrokenTheAppKeepsWhatItReadAndWritesNothing() async throws {
   app.viewModel.updatePostIgnoreRulesDraft("")
   let broken = #"{"postIgnoreRules": ["last/", "#
   try app.writeConfiguration(broken)
-  app.viewModel.applyFailedReading(
-    VaporCLIServiceError.commandFailed(arguments: [], exitCode: 1, standardError: "parse error"))
+  app.viewModel.settingsWindowOpened()
   #expect(app.viewModel.state.hasConfigurationIssue)
   #expect(app.viewModel.state.providerName == "Google Drive")
   #expect(app.viewModel.trashSettings.retentionDays == 7)
@@ -487,7 +492,7 @@ func theRepairDoesTheStartThatTheBrokenFileRefused() async throws {
   // With no daemon at the start of the app.
   let app = try AppFixture(vaporJSON: "{")
   #expect(app.viewModel.state.syncDetail == app.viewModel.state.configurationIssueReason)
-  app.controller.failures = ["bootstrap": refused, "service-status": refused]
+  app.controller.failures = ["bootstrap": refused]
   app.controller.statuses = [nil]
   app.controller.healths = [.stoppedExpected]
   app.viewModel.bootstrapDaemonLifecycleIfNeeded()
@@ -507,8 +512,7 @@ func theRepairDoesTheStartThatTheBrokenFileRefused() async throws {
   // A daemon ran at the start of the app. It has stopped since then, and
   // only the user stops one.
   let other = try AppFixture(vaporJSON: "{")
-  // The CLI refuses the status too, so no read tells that one runs.
-  other.controller.failures = ["bootstrap": refused, "service-status": refused]
+  other.controller.failures = ["bootstrap": refused]
   other.viewModel.bootstrapDaemonLifecycleIfNeeded()
   await other.settle()
   await other.settle()
@@ -555,7 +559,7 @@ func aRepairThatComesBeforeTheAppWaitsForItDoesTheStartToo() async throws {
   // While the app asks whether a daemon runs. The one `status` is that
   // question, because no read finds a service that runs.
   let late = try AppFixture(vaporJSON: "{")
-  late.controller.failures = ["bootstrap": refused, "service-status": refused]
+  late.controller.failures = ["bootstrap": refused]
   late.controller.statuses = [nil]
   late.controller.healths = [.stoppedExpected]
   let answer = DispatchSemaphore(value: 0)
@@ -588,7 +592,7 @@ func aRepairThatComesBeforeTheAppWaitsForItDoesTheStartToo() async throws {
   #expect(late.controller.operations.filter { $0 == "bootstrap" }.count == 2)
 }
 
-/// A read that fails for somebody who looks is followed by others for
+/// A read fails when the CLI gives no answer at all. Others follow it for
 /// some 20 seconds, and the user learns of the file at the first one.
 @MainActor
 @Test
@@ -607,7 +611,7 @@ func theFirstFailedReadShowsTheBrokenFileAndStartsNoOtherCommand() async throws 
   #expect(app.controller.operations.contains("timeline"), "the pane reads")
 
   let refused = VaporCLIServiceError.commandFailed(
-    arguments: ["service", "status"], exitCode: 1, standardError: "parse error")
+    arguments: ["service", "status"], exitCode: 1, standardError: "no answer")
   app.controller.failures["service-status"] = refused
   app.controller.operations = []
   try app.writeConfiguration("{")
@@ -616,7 +620,7 @@ func theFirstFailedReadShowsTheBrokenFileAndStartsNoOtherCommand() async throws 
   await app.settle(AppShellViewModel.activityQueue)
   #expect(app.viewModel.state.configurationIssuePath == app.configurationURL.path)
   #expect(app.viewModel.state.syncState == .error)
-  #expect(app.viewModel.state.profiles.map(\.syncState) == [.checking])
+  #expect(app.viewModel.state.profiles.map(\.syncState) == [.idle], "as after each such read")
   #expect(followUps.count == 1, "another read follows")
   #expect(app.controller.operations == ["service-status"])
 }

@@ -238,15 +238,4 @@ extension AppShellState {
     syncState = install.syncState
     syncDetail = install.reason
   }
-
-  /// Shows that `vapor.json` cannot be used and that no daemon answered,
-  /// because the CLI refuses the file too. What the profiles did before is
-  /// old then, so they have no state but that the app asks.
-  public mutating func showConfigurationIssueWithNoAnswer() {
-    syncState = .error
-    syncDetail = configurationIssueReason
-    profiles = profiles.map { $0.unanswered(in: .checking) }
-    unnamedProfileState = .checking
-    daemonIsReachable = false
-  }
 }

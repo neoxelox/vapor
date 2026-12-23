@@ -214,6 +214,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: blocked_names_each_file_that_cannot_sync,
         },
+        Scenario {
+            id: "S248",
+            name: "service-status-with-a-broken-file",
+            proves: "while a vapor.json does not parse, or autoLaunch has a value of the wrong type, vapor service status still answers, counts autoLaunch as true, and says in its note why; the daemon goes on and vapor status follows its pause; after the repair the note is gone",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: service_status_with_a_broken_file,
+        },
     ]
 }
 
@@ -2538,5 +2546,64 @@ fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure
         })
     })?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// The note of `vapor service status --json` about a file that cannot be
+/// read. In a sandbox the service manager is not reached, and the note
+/// says that too.
+fn unreadable_note(status: &serde_json::Value) -> Option<&str> {
+    let note = status["note"].as_str()?;
+    note.contains("vapor.json cannot be read").then_some(note)
+}
+
+fn service_status_with_a_broken_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let config = ctx.primary.dir.join("vapor.json");
+    let whole = fs::read(&config)?;
+    let status = || cli.json(&["service", "status", "--json"]);
+    let before = status()?;
+    ensure!(
+        unreadable_note(&before).is_none(),
+        "the file is good: {before}"
+    );
+
+    for broken in ["{ \"autoLaunch\": fal", "{ \"autoLaunch\": \"no\" }"] {
+        fs::write(&config, broken)?;
+        let answer = status()?;
+        ensure!(
+            answer["autoLaunch"] == true
+                && answer["autoLaunchAgrees"].is_null()
+                && unreadable_note(&answer).is_some(),
+            "with `{broken}` the status must answer and say why: {answer}"
+        );
+        fs::write(&config, &whole)?;
+    }
+
+    // The daemon keeps what it applied, and still does what it is asked.
+    fs::write(&config, "{ \"autoLaunch\": fal")?;
+    cli.ok(&["pause"])?;
+    wait::wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to report the pause while the file is broken",
+        || {
+            cli.json(&["status", "--json"])
+                .is_ok_and(|status| status["run"]["state"] == "paused")
+        },
+    )?;
+    ensure!(
+        unreadable_note(&status()?).is_some(),
+        "the file is still broken"
+    );
+    cli.ok(&["resume"])?;
+    fs::write(&config, &whole)?;
+    let after = status()?;
+    ensure!(
+        after == before,
+        "after the repair the status is as before: {after}, not {before}"
+    );
+    ctx.allow_warning("Configuration file changed but does not parse");
+    ctx.allow_warning("Configuration file has keys Vapor cannot use");
     Ok(())
 }
