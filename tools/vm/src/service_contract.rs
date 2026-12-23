@@ -309,8 +309,12 @@ fn live_reports(directory: &Path) -> Vec<JobReport> {
         .filter_map(|path| {
             let lock = File::open(path.with_extension("lock")).ok()?;
             match lock.try_lock() {
-                // Nobody holds it: the process is gone.
-                Ok(()) => None,
+                // Nobody holds it: the process is gone. The close alone
+                // would free it only when no child has a copy.
+                Ok(()) => {
+                    let _ = lock.unlock();
+                    None
+                }
                 Err(TryLockError::WouldBlock) => {
                     serde_json::from_slice::<JobReport>(&fs::read(&path).ok()?).ok()
                 }
@@ -442,7 +446,13 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "only the owner reads a report");
         }
 
+        // The lock belongs to every copy of the open file. A program that
+        // another test starts in this moment has one until it runs, so a
+        // close frees nothing then, and an unlock always does.
+        let copy = held.try_clone().expect("the file has a copy");
         drop(held);
+        assert_eq!(live_reports(directory.path()).len(), 1);
+        copy.unlock().expect("the lock goes");
         assert!(live_reports(directory.path()).is_empty());
     }
 

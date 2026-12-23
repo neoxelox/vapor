@@ -1044,6 +1044,81 @@ impl Keeper {
     }
 }
 
+/// Answers one connection as a daemon of an earlier build does, which
+/// knows no method that the test asks for, and gives the methods that the
+/// command called.
+#[cfg(unix)]
+fn older_daemon(home: &Path) -> std::sync::mpsc::Receiver<Vec<String>> {
+    use vapor_ipc::{ErrorBody, HelloAck, Response, ResponseBody, read_frame, write_frame};
+    let socket = home.join(vapor_shared::constants::ipc::SOCKET_FILE_NAME);
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("the socket");
+    let (called, calls) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a connection");
+        let (current, minimum) = vapor_ipc::daemon_supported_versions();
+        let mut methods = Vec::new();
+        while let Ok(Some(frame)) = read_frame(&mut stream) {
+            let request: serde_json::Value = serde_json::from_slice(&frame).expect("a request");
+            let answer = if request["kind"] == "Hello" {
+                Response::Ok(ResponseBody::HelloAck(HelloAck {
+                    schema_version: current,
+                    supported_min_version: minimum,
+                    server_id: "vapord/older".to_string(),
+                }))
+            } else {
+                let method = request["payload"]["method"].as_str().expect("a method");
+                methods.push(method.to_string());
+                Response::Err(ErrorBody::MethodNotFound(method.to_string()))
+            };
+            let answer = serde_json::to_vec(&answer).expect("an answer");
+            if write_frame(&mut stream, &answer).is_err() {
+                break;
+            }
+        }
+        let _ = called.send(methods);
+    });
+    calls
+}
+
+/// The daemon of an earlier build finds a sign-out by itself. The command
+/// tells it, and waits for nothing that it cannot say.
+#[cfg(unix)]
+#[test]
+fn a_sign_out_ends_well_with_a_daemon_that_does_not_know_the_message() {
+    let keeper = Keeper::new();
+    let local = keeper.home.path().join("local").display().to_string();
+    let added = keeper.run(
+        &[
+            "profiles",
+            "add",
+            "--provider",
+            "gdrive",
+            "--local",
+            &local,
+            "--cloud",
+            "/Vapor",
+        ],
+        None,
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let login = keeper.run(&["auth", "login", "--token", "-"], Some(TOKEN));
+    assert!(login.status.success(), "{}", stderr(&login));
+
+    let calls = older_daemon(keeper.home.path());
+    let logout = keeper.run(&["auth", "logout", "--json"], None);
+    assert!(logout.status.success(), "{}", stderr(&logout));
+    assert_eq!(stderr(&logout), "");
+    assert_eq!(
+        json(&logout),
+        serde_json::json!({ "profileId": FIRST, "removed": true })
+    );
+    assert!(keeper.kept_files().is_empty());
+    let called = calls
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the command told the daemon");
+    assert_eq!(called, ["SignInChanged"], "and did not wait for it");
+}
+
 /// `VAPOR_SECRETS_COMMAND` names the program that keeps the sign-ins,
 /// on macOS as on Linux.
 ///

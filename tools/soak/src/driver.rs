@@ -253,7 +253,7 @@ pub struct Driver {
     drive: Option<DriveCloud>,
     /// The secret store of the sandbox, which holds the sign-in of
     /// the test account for the daemon. Alive while the run is.
-    secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
+    _secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
     busy_pauses: u32,
     /// The proxy that carries the route of the daemon to Google Drive,
     /// when the run cuts that route.
@@ -474,7 +474,7 @@ impl Driver {
             cloud_locked_mode: None,
             cloud_full_hold_until: None,
             drive,
-            secrets,
+            _secrets: secrets,
             busy_pauses: 0,
             proxy,
             cuts: Vec::new(),
@@ -1609,16 +1609,6 @@ impl Driver {
         let Some(drive) = &self.drive else {
             return false;
         };
-        // The daemon refreshed its access token on its own; the search
-        // looks for the one that its store holds now too.
-        if let Some(document) = self
-            .secrets
-            .as_ref()
-            .and_then(|store| store.the_one_value())
-            && let Err(error) = drive.watch_sign_in(&document)
-        {
-            println!("[soak] the store of the sandbox holds no sign-in to search for: {error}");
-        }
         let mut roots = roots.to_vec();
         let harness = vapor_shared::runtime_paths::vapor_directory();
         roots.push(&harness);

@@ -140,9 +140,17 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(refused_sign_in_holds_the_profile(ctx)),
         },
         Scenario {
+            id: "S265",
+            name: "drive-sign-out-stops-the-profile-at-once",
+            proves: "vapor auth logout in the middle of an upload stops it: the status right after the command asks for a sign-in, the cloud gets no whole file, and nothing fails; vapor auth login ends the hold within seconds, and the file arrives",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(sign_out_stops_the_profile_at_once(ctx)),
+        },
+        Scenario {
             id: "S106",
             name: "drive-expired-access-token-is-refreshed",
-            proves: "a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user",
+            proves: "a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user and no write into the secret store",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(expired_access_token_is_refreshed(ctx)),
@@ -150,7 +158,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S107",
             name: "drive-refused-access-token-is-refreshed",
-            proves: "a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user",
+            proves: "a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user and no write into the secret store",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(refused_access_token_is_refreshed(ctx)),
@@ -1216,10 +1224,6 @@ fn refused_sign_in_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
     let cli = ctx.cli_for(&home);
 
-    let command = format!(
-        "vapor auth login --profile {}",
-        constants::profile::DEFAULT_PROFILE_ID
-    );
     let started = Instant::now();
     ctx.wait_until(
         STARTUP,
@@ -1229,12 +1233,22 @@ fn refused_sign_in_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
                 status.profiles.iter().any(|profile| {
                     profile.sign_in_required
                         && profile.run.state == constants::run_state::ERROR
-                        && profile.run.reason.contains(&command)
+                        && profile.run.reason
+                            == "Vapor needs to sign in to Google Drive: sync is on hold until then"
                 })
             })
         },
     )?;
     measured(ctx, "start to the sign-in hold", started);
+    let command = format!(
+        "(vapor auth login --profile {})",
+        constants::profile::DEFAULT_PROFILE_ID
+    );
+    let text = cli.ok(&["status"])?;
+    ensure!(
+        text.contains(&command),
+        "vapor status does not name the command {command}: {text}"
+    );
 
     // A change made during the hold waits. Nothing fails.
     write_file(
@@ -1279,6 +1293,92 @@ fn refused_sign_in_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         "the profile still asks for a sign-in after one was given"
     );
     ctx.allow_warning("OAuth token request rejected");
+    ctx.allow_warning(
+        "The provider refused the sign-in; sync is on hold until the user signs in again",
+    );
+    Ok(())
+}
+
+fn sign_out_stops_the_profile_at_once(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(29).wrapping_add(11))
+        .collect();
+    write_file(&home.local.join("footage.bin"), &payload)?;
+    let cli = ctx.cli_for(&home);
+    let is_uploading = |report: &serde_json::Value| {
+        report["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("footage.bin"))
+                    && item["stage"] == constants::intent::STAGE_UPLOADING
+            })
+        })
+    };
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of footage.bin to be on its way",
+        || {
+            cli.json(&["diagnostics", "--json"])
+                .is_ok_and(|report| is_uploading(&report))
+        },
+    )?;
+
+    // One look right after the command, with no wait: the command ends
+    // when the daemon holds the profile.
+    let started = Instant::now();
+    cli.ok(&["auth", "logout"])?;
+    measured(ctx, "the sign-out", started);
+    let waits = |status: &vapor_ipc::StatusResponse| {
+        status.profiles.iter().any(|profile| {
+            profile.sign_in_required && profile.run.state == constants::run_state::ERROR
+        })
+    };
+    ensure!(
+        cli.status().is_some_and(|status| waits(&status)),
+        "the profile still runs right after the sign-out"
+    );
+    let db = ctx.db_for(&home);
+    wait::hold_for(
+        Duration::from_secs(5),
+        "the upload waits in the queue and nothing fails",
+        || {
+            db.failed_intents() == Some(0)
+                && db.pending_intents().is_some_and(|pending| pending >= 1)
+                && cli.status().is_some_and(|status| waits(&status))
+        },
+    )?;
+    ensure!(
+        cloud.entry("footage.bin")?.is_none(),
+        "the file reached the cloud after the sign-out, or before it: then the sign-out came \
+         too late to land in the upload"
+    );
+
+    let sign_in = ctx.drive()?.sign_in()?;
+    let started = Instant::now();
+    ctx.drive_sign_in(&home, &sign_in.document())?;
+    cli.wait_run_state(constants::run_state::RUNNING, SIGN_IN_TAKES_EFFECT)?;
+    measured(ctx, "a new sign-in to running", started);
+    // A daemon that nobody told finds the sign-in by itself some seconds
+    // later, and Drive can be slow: the log says what ended the hold.
+    let told = std::fs::read_to_string(home.daemon_log())
+        .unwrap_or_default()
+        .matches("The sign-in of the profile changed; asking the cloud again now")
+        .count();
+    ensure!(
+        told == 2,
+        "the daemon was told of {told} changes of the sign-in: the sign-out and the new sign-in \
+         are two"
+    );
+    let expected = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
+    wait_for_the_cloud(LARGE_UPLOAD, "the whole file in the cloud", || {
+        Ok(cloud
+            .entry("footage.bin")?
+            .is_some_and(|entry| entry.content_hash.as_deref() == Some(expected.as_str())))
+    })?;
+    ctx.settle(LARGE_UPLOAD)?;
     ctx.allow_warning(
         "The provider refused the sign-in; sync is on hold until the user signs in again",
     );
@@ -2129,15 +2229,10 @@ fn syncs_after_a_refresh(ctx: &mut Ctx, stored: &str, what: &str) -> Result<(), 
             .all(|profile| !profile.sign_in_required),
         "the profile asks the user for a sign-in, and a refresh was enough"
     );
-    // The daemon wrote what the refresh gave into the store: the same
-    // refresh token, and an access token that is no longer the made-up
-    // one.
-    let now = ctx
-        .stored_sign_in(&home)
-        .ok_or_else(|| Failure::new("the store of the sandbox lost the sign-in"))?;
+    // A write of the refresh could undo a sign-out of that moment.
     ensure!(
-        now != stored && SignIn::parse(&now)?.is_a_refresh_of(&SignIn::parse(stored)?),
-        "the store of the sandbox does not hold a refreshed sign-in"
+        ctx.stored_sign_in(&home).as_deref() == Some(stored),
+        "the refresh wrote into the store of the sandbox"
     );
     Ok(())
 }

@@ -161,15 +161,6 @@ impl SignIn {
         Self::render("made-up-and-expired", "made-up-refresh-token", 1)
     }
 
-    /// Whether this sign-in is what a refresh makes of `before`: the
-    /// same refresh token, another access token, and a later end.
-    pub fn is_a_refresh_of(&self, before: &SignIn) -> bool {
-        self.refresh_token == before.refresh_token
-            && self.access_token != before.access_token
-            && !self.access_token.is_empty()
-            && self.expires_at_ms > epoch_millis()
-    }
-
     fn watch(&self, guard: &SecretGuard) {
         guard.watch("the access token of the test account", &self.access_token);
         guard.watch("the refresh token of the test account", &self.refresh_token);
@@ -750,9 +741,8 @@ impl DriveRun {
         Ok(sign_in)
     }
 
-    /// Adds the tokens of `document`, a sign-in that a sandbox holds
-    /// (a daemon refreshes its access token on its own), to what the
-    /// leak search looks for.
+    /// Adds the tokens of `document`, a sign-in that a sandbox holds, to
+    /// what the leak search looks for.
     pub fn watch_sign_in(&self, document: &str) -> Result<(), Failure> {
         SignIn::parse(document)?.watch(&self.guard);
         Ok(())

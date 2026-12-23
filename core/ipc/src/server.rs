@@ -38,6 +38,10 @@ pub trait Service: Send + Sync {
         unsupported_ack("reconcile")
     }
 
+    fn sign_in_changed(&self, _profile: Option<&str>) -> AckResponse {
+        unsupported_ack("sign-in change")
+    }
+
     fn diagnostics(&self) -> DiagnosticsResponse {
         let (current, _) = crate::daemon_supported_versions();
         DiagnosticsResponse {
@@ -243,6 +247,7 @@ fn dispatch_method(service: &dyn Service, method: Method, profile: Option<&str>)
         Method::Pause => Response::Ok(ResponseBody::Ack(service.pause(profile))),
         Method::Resume => Response::Ok(ResponseBody::Ack(service.resume(profile))),
         Method::Reconcile => Response::Ok(ResponseBody::Ack(service.reconcile(profile))),
+        Method::SignInChanged => Response::Ok(ResponseBody::Ack(service.sign_in_changed(profile))),
         Method::Timeline => Response::Ok(ResponseBody::Timeline(service.timeline())),
         Method::Diagnostics => Response::Ok(ResponseBody::Diagnostics(service.diagnostics())),
     }

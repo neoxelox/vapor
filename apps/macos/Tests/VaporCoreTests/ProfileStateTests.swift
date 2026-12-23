@@ -77,11 +77,11 @@ func aHoldExplainsTheErrorOfItsProfile() {
       == .init(.needsYou, "Enable the mirror?"))
 
   let signIn = ProfileStatusSnapshot.sample(
-    runState: "error", runReason: "Vapor needs to sign in to gdrive", decisions: 1,
+    runState: "error", runReason: "Vapor needs to sign in to Google Drive", decisions: 1,
     signInRequired: true)
   #expect(
     state(signIn, questions: [question("root-missing", scope: "profile", "Create it again?")])
-      == .init(.needsYou, "Vapor needs to sign in to gdrive"),
+      == .init(.needsYou, "Vapor needs to sign in to Google Drive"),
     "no folder can be checked before the sign-in")
 
   // A pause covers the run state of a hold, and not the hold.

@@ -226,8 +226,7 @@ is not visible in another: sign in again there.
   the removal, still leaves the profile with no sign-in, and the user
   signs in again. For the daemon a locked keychain is a store that
   cannot be asked (below): it waits, asks for no new sign-in, and its
-  run reason gives the same way to unlock. A refreshed token that the
-  daemon cannot store leaves the stored sign-in as it is.
+  run reason gives the same way to unlock.
 - Without a GUI session (SSH, CI) the keychain refuses any operation
   that would need a prompt with `errSecInteractionNotAllowed`; the
   error surfaces verbatim in `vapor auth` output and in the daemon's
@@ -330,8 +329,17 @@ keeps the login keychain and a Linux desktop the Secret Service.
 - Access tokens refresh proactively 60 seconds before `expiresAtMs`.
 - A `401` on an API call triggers one forced refresh + retry before the
   failure is surfaced.
-- Google usually omits the refresh token in refresh responses; the
-  previous refresh token is retained so the chain never breaks.
+- A refresh keeps the new access token in memory and writes nothing
+  into the secret store, which holds the sign-in as the user made it. So
+  no refresh can undo a sign-out, or put an old sign-in over a new one,
+  whatever the moment. A daemon that starts more than an hour after the
+  sign-in asks Google for a token of its own, and so does each look into
+  the account for a list of folders.
+- Google omits the refresh token in refresh responses; the previous
+  refresh token is retained so the chain never breaks. A response that
+  holds a new one is the one case in which a refresh writes: only over
+  the sign-in that it refreshed, and not after a sign-out or a sign-in
+  that the daemon was told of.
 - Failure classification (`ProviderErrorKind`):
   - `invalid_grant`, `invalid_client`, `unauthorized_client` →
     `Authentication` (user-action-required; the message names the
@@ -375,9 +383,10 @@ file, so it holds the profile instead of failing work
   retry attempt.
 - **What the user sees.** The profile's `signInRequired` is `true`
   in `vapor status --json`, its run state is `error` with the reason
-  `Vapor needs to sign in to gdrive: sync is on hold until then
-  (vapor auth login --profile <id>)`, `vapor status` prints a
-  `Sign-in required` line, and the timeline records a `sign-in` entry.
+  `Vapor needs to sign in to Google Drive: sync is on hold until then`,
+  `vapor status` prints a `Sign-in required` line with the command
+  (`vapor auth login --profile <id>`), and the timeline records a
+  `sign-in` entry.
   The daemon logs one WARNING when the hold starts and an INFO line
   when it lifts. A sign-in that is given while the cloud cannot be
   reached ends the ask at the next check: the daemon read the stored
@@ -406,10 +415,10 @@ file, so it holds the profile instead of failing work
 - **After the consent.** The app opens its main window in front of the
   browser and says that the sign-in is stored, until the daemon has
   read it (below).
-- **Recovery.** `vapor auth login` replaces the stored token set. The
-  provider dropped its cached tokens when Google refused them, so the
-  daemon's next root check (every 15 seconds) reads the secret store
-  again, gets through, and lifts the hold. The queue resumes as it
+- **Recovery.** `vapor auth login` replaces the stored token set and
+  tells the daemon. Its check of the cloud root starts at once, reads the
+  secret store again, gets through, and lifts the hold. With no such
+  message the next root check does it (every 15 seconds). The queue resumes as it
   stood, deletions included, with no restart. The provider also
   remembers the refused refresh token: while the store still holds it,
   a check fails without another token request.
@@ -422,12 +431,19 @@ file, so it holds the profile instead of failing work
   profile holds; `vapor auth status` reports each profile as
   `signed-in`, `signed-out`, or `not-needed` without ever revealing
   token values, a sign-in whose profile does not exist yet as waiting
-  (`pending`), and one for the change of a provider as `switching`. A
-  daemon that runs follows within about 30 seconds:
-  the provider looks at the secret store that often. A store with no
-  tokens at two looks, 2 seconds apart, is a sign-out: the provider
-  stops using the tokens it holds in memory, and the profile holds for
-  a sign-in. One look is not enough, because the keychain replaces an
+  (`pending`), and one for the change of a provider as `switching`.
+- **A sign-out while the daemon runs.** `vapor auth logout` tells the
+  daemon after it removed the credential (`SignInChanged`,
+  `docs/architecture/ipc-contracts.md`). The daemon uses the tokens in
+  its memory for no request after that, so an upload on its way stops at
+  its next part, and the profile holds for a sign-in. The command ends
+  when the daemon says so, or after 5 seconds. `vapor auth login` tells
+  the daemon the same way, and the hold ends at once.
+- **A change that nobody told the daemon of**, such as an item that a
+  person removed in Keychain Access. The provider looks at the secret
+  store every 30 seconds. A store with no tokens at two looks, 2 seconds
+  apart, is a sign-out: the provider stops using the tokens it holds in
+  memory, and the profile holds for a sign-in. One look is not enough, because the keychain replaces an
   item by a delete and an add. A store that cannot be asked is not a
   sign-out, and it is no reason to sign in again: a keychain that is
   locked, a keyring that is locked, or a keyring service that gives no
@@ -438,14 +454,11 @@ file, so it holds the profile instead of failing work
   and gives the reason from the store, and it reads the sign-in at the
   first check of the cloud folder after the store opens. A profile
   that waits for a sign-in keeps waiting while the store cannot be
-  asked, and its run reason gives the reason from the store in place
-  of the sign-in command. A
+  asked, and its run reason gives the reason from the store. A
   store that answers and refuses (an item that names another build) is
-  different: there a new sign-in is the way out. A token refresh never
-  writes into a
-  store that holds no tokens or the tokens of another sign-in, and a
-  sign-in with another account replaces the tokens in memory at the
-  next look.
+  different: there a new sign-in is the way out. A sign-in with another
+  account that nobody told the daemon of replaces the tokens in memory at
+  the next look.
 - `vapor profiles remove <id>` removes every credential of the profile
   with its sync state. A store that cannot be asked keeps the removal
   open, and `vapor profiles list` says so; the next start of the daemon

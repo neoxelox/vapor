@@ -727,6 +727,22 @@ pub fn logout_from(
     Ok(removed)
 }
 
+/// Whether a sign-out of `profile_id` from `provider`, or from each one,
+/// takes the sign-in that the profile syncs with: not one that waits for
+/// a change of the provider, and not one of a profile that needs none.
+pub fn is_the_sign_in_in_use(
+    config: &VaporConfig,
+    profile_id: &str,
+    provider: Option<&str>,
+) -> bool {
+    resolve_profiles(config).iter().any(|profile| {
+        let current = profile.provider_kind.trim();
+        profile.id == profile_id
+            && needs_sign_in(current)
+            && provider.is_none_or(|provider| provider == current)
+    })
+}
+
 /// One profile's sign-in state; never the token itself.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1526,6 +1542,19 @@ pub(super) mod tests {
             cloud_root: Some("/tmp/vapor-auth-test/cloud".to_string()),
             ..VaporConfig::default()
         }
+    }
+
+    /// A sign-out waits for the daemon only when it takes the sign-in
+    /// that the profile syncs with.
+    #[test]
+    fn a_sign_in_that_waits_for_another_provider_is_not_the_one_in_use() {
+        let config = config_with(&[("drive", "gdrive"), ("disk", "filesystem")]);
+        assert!(is_the_sign_in_in_use(&config, "drive", None));
+        assert!(is_the_sign_in_in_use(&config, "drive", Some("gdrive")));
+        assert!(!is_the_sign_in_in_use(&config, "drive", Some("another")));
+        assert!(!is_the_sign_in_in_use(&config, "disk", None));
+        assert!(!is_the_sign_in_in_use(&config, "disk", Some("gdrive")));
+        assert!(!is_the_sign_in_in_use(&config, "nobody", None));
     }
 
     #[test]

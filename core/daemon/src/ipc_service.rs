@@ -169,6 +169,7 @@ impl DaemonIpcService {
                 ControlRequest::Pause => self.control.request_pause(),
                 ControlRequest::Resume => self.control.request_resume(),
                 ControlRequest::Reconcile => self.control.request_reconcile(),
+                ControlRequest::SignInChanged => self.control.note_sign_in_change(),
             }
             return Self::ack(true, note);
         };
@@ -183,13 +184,23 @@ impl DaemonIpcService {
             return Self::ack(false, format!("no profile '{profile}'; {listed}"));
         };
         if status.suspended {
-            // The profile does not run, so nothing scans now. A pause
-            // or a resume is kept for the time it runs again.
-            if request == ControlRequest::Reconcile {
+            // The profile does not run, so nothing scans now. A pause or a
+            // resume is kept for the time it runs again. The news of the
+            // sign-in is handed on: a profile that is held for the cloud
+            // folder of a neighbour looks there with the one in memory.
+            if request == ControlRequest::SignInChanged {
+                self.control.request_for_profile(profile, request);
+            }
+            let later = match request {
+                ControlRequest::Reconcile => Some("it scans when it runs again"),
+                ControlRequest::SignInChanged => Some("it reads the sign-in when it runs again"),
+                ControlRequest::Pause | ControlRequest::Resume => None,
+            };
+            if let Some(later) = later {
                 return Self::ack(
                     false,
                     format!(
-                        "profile '{profile}' does not run now ({}); it scans when it runs again",
+                        "profile '{profile}' does not run now ({}); {later}",
                         status.run.reason
                     ),
                 );
@@ -274,6 +285,14 @@ impl Service for DaemonIpcService {
             profile,
             ControlRequest::Reconcile,
             "reconcile requested; the scan runs under any throttle state but suspended and deferred work is released",
+        )
+    }
+
+    fn sign_in_changed(&self, profile: Option<&str>) -> AckResponse {
+        self.control_request(
+            profile,
+            ControlRequest::SignInChanged,
+            "the sign-in in memory goes; the cloud is asked again on the next tick",
         )
     }
 
@@ -509,6 +528,13 @@ mod tests {
             "the other profiles got no request"
         );
 
+        assert!(service.sign_in_changed(Some("home")).accepted);
+        assert_eq!(
+            control.take_profile_requests(),
+            vec![("home".to_string(), ControlRequest::SignInChanged)]
+        );
+        assert!(!control.take_sign_in_change(), "work got no request");
+
         // A name with no profile behind it changes nothing, and the
         // note says which names there are.
         let ack = service.reconcile(Some("wrok"));
@@ -539,6 +565,15 @@ mod tests {
         assert!(ack.note.contains("does not run now"), "{}", ack.note);
         assert!(ack.note.contains("overlaps"), "{}", ack.note);
         assert!(control.take_profile_requests().is_empty());
+
+        // Its sign-in changes nothing that a user sees, and what looks
+        // into the cloud for it drops the one in memory.
+        let ack = service.sign_in_changed(Some("work"));
+        assert!(!ack.accepted);
+        assert_eq!(
+            control.take_profile_requests(),
+            vec![("work".to_string(), ControlRequest::SignInChanged)]
+        );
 
         // A pause is kept for the time the profile runs again.
         let ack = service.pause(Some("work"));

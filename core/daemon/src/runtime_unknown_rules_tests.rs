@@ -85,7 +85,6 @@ impl Device {
             .collect()
     }
 
-    /// The one row that a folder with an unread `.gitignore` gives.
     /// What the status says of the folders that wait for their rules.
     fn folders_with_unread_rules(&self) -> Option<u64> {
         let blocked = self
@@ -96,6 +95,7 @@ impl Device {
         self.runtime().folders_with_unread_rules(blocked as u64)
     }
 
+    /// The one row that a folder with an unread `.gitignore` gives.
     fn waits_for_the_rules_of(&self, folder: &str) -> Vec<(String, &'static str, u32, String)> {
         let folder_here = self.local(folder);
         let unknown = UnknownRules {

@@ -356,8 +356,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
 ### Controls
 
-- `Pause` / `Resume`, `Reconcile` (the user's on-demand scan). Each
-  answers with an `Ack`. Settings are not an IPC control: `vapor config
+- `Pause` / `Resume`, `Reconcile` (the user's on-demand scan), and
+  `SignInChanged`. Each answers with an `Ack`. Settings are not an IPC
+  control: `vapor config
   set`, the app, and `vapor service` write `vapor.json`, and the daemon
   reloads it.
 - A control is for every profile, or for one: the `Call` payload takes
@@ -371,10 +372,25 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   request for every profile replaces the requests for one profile
   that came before it and were not applied yet. A `Pause` or a
   `Resume` for a profile that does not run now (it is suspended) is
-  accepted and holds when the profile runs again; a `Reconcile` for it
-  is not accepted, and the `note` gives the reason the profile does
-  not run. A profile with `enabled: false` is not a profile the daemon
-  has.
+  accepted and holds when the profile runs again; a `Reconcile` or a
+  `SignInChanged` for it is not accepted, and the `note` gives the reason
+  the profile does not run. The daemon still drops the sign-in that it
+  has in memory for the looks of a profile that is held for the cloud
+  folder of another one. A profile with `enabled: false` is not a profile
+  the daemon has.
+- `SignInChanged` says that the secret store holds another sign-in of
+  the profile, or none. `vapor auth login`, `vapor auth logout`, and a
+  `vapor init` that signs in a profile of an install send it after their
+  write. The daemon uses the sign-in that it has in memory
+  for no request that begins after that, so an upload on its way stops at
+  its next part, and it asks the cloud for the root of the profile at
+  once: a sign-out puts the profile on hold, and a sign-in ends the hold.
+  The payload names the profile and never holds a secret. `vapor auth
+  logout` then reads `Status` for up to 5 seconds, until the profile has
+  `signInRequired`, so a status right after the command is true. A daemon
+  of an earlier build answers `MethodNotFound`. The command ends as well
+  then, with no wait, and such a daemon finds the change by itself within
+  about half a minute, as one that does not answer.
 - A `Call` that names a method the daemon does not know is answered
   with the `MethodNotFound` error and the name.
 

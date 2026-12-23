@@ -360,7 +360,8 @@ folder through the provider crate, as the e2e harness does.
   own output without the tokens of the account, and a token that would
   have been in them is a `secret-leak` violation. At the end it
   searches every file of the sandbox and its own runtime directory for
-  the tokens, the one that the daemon refreshed included, and searches
+  the tokens, and for anything with the shape of a Google token, which
+  is how it finds one that the daemon got from a refresh. It searches
   its directory once more after the run folder went to the trash. A
   file that holds one is removed and is a violation. A frozen run
   keeps its daemon up for triage, so a file that the daemon writes

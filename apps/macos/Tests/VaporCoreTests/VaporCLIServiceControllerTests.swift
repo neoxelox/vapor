@@ -948,7 +948,7 @@ func daemonStatusListsTheProfilesWaitingOnASignIn() throws {
     standardOutput: """
       {
         "provider": "gdrive",
-        "run": {"state": "error", "reason": "Vapor needs to sign in to gdrive again"},
+        "run": {"state": "error", "reason": "Vapor needs to sign in to Google Drive again"},
         "throttle": {"state": "light"},
         "queued": 2,
         "failed": 0,

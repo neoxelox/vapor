@@ -103,8 +103,8 @@ User-visible state:
 
 Recovery verification:
 
-- Within one root check (15 seconds) of the sign-in the daemon logs
-  that the hold is lifted, and `signInRequired` is `false`.
+- Some seconds after the sign-in the daemon logs that the hold is
+  lifted, and `signInRequired` is `false`.
 - The queue count in `vapor status` goes down with no restart.
 
 ## 3) Provider rate-limit storm

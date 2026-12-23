@@ -174,7 +174,7 @@ pub struct Bench {
     /// The cloud root in the Google Drive test account, when the bench
     /// has one, and the store of the sandbox that holds the sign-in.
     pub drive: Option<DriveCloud>,
-    secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
+    _secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
     /// On Google Drive, the requests of the daemons of this bench that
     /// Drive refused for its rate limit or its quota, read before each
     /// daemon stopped: a new daemon counts from zero.
@@ -302,7 +302,7 @@ impl Bench {
             daemon: None,
             host: HostControls::default(),
             drive,
-            secrets,
+            _secrets: secrets,
             daemon_rate_limited: 0,
         })
     }
@@ -315,15 +315,6 @@ impl Bench {
         let Some(drive) = &self.drive else {
             return Ok(());
         };
-        // The daemon refreshed its access token on its own; the search
-        // looks for the one that its store holds now too.
-        if let Some(document) = self
-            .secrets
-            .as_ref()
-            .and_then(|store| store.the_one_value())
-        {
-            drive.watch_sign_in(&document)?;
-        }
         let ended = drive.finish(keep);
         let leaks = drive.leaks(&[&self.root, &self.log_dir]);
         for leak in &leaks {

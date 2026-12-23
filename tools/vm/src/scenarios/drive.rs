@@ -18,7 +18,9 @@ use vapor_shared::constants::{auth, provider};
 
 use super::activity::{fresh_timeline, message, open_activity, wait_file_within, wait_list};
 use super::menu::{expect_item, expect_status};
-use super::settings::{ACCOUNT, CANCEL, CONFIRM, DEFAULT, QUESTION, open_settings, sign_in_state};
+use super::settings::{
+    ACCOUNT, CANCEL, CONFIRM, DEFAULT, QUESTION, open_settings, profile_row, sign_in_state,
+};
 use super::setup::{
     ADVANCED, CLOUD_PATH, CLOUD_RESULT, LOCAL_PATH, LOCAL_RESULT, expect_go_on, go_on, home,
     is_new, open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
@@ -61,7 +63,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V162",
             name: "drive-sign-out",
-            proves: "Settings names the account that Google gives, and Cancel of Sign Out… keeps it; Sign Out holds the profile, the menu says Needs you, a new file waits, and no file goes on either side; the same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google",
+            proves: "Settings names the account that Google gives, and Cancel of Sign Out… keeps it; Sign Out holds the profile at once, the list of profiles and the menu say Needs you, a new file waits, and no file goes on either side; the same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google",
             guest: GuestKind::Drive,
             run: sign_out,
         },
@@ -445,10 +447,27 @@ fn sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().click(CONFIRM, Some(QUESTION))?;
     let signed_out = text(ctx, "profiles_settings_signed_out_format", &[GOOGLE_DRIVE])?;
     wait_account(ctx, &signed_out, "the tab to say that nobody is signed in")?;
-    wait_until(
-        DRIVE_TIMEOUT,
-        "the daemon to hold the profile for a sign-in",
-        || asks_for_a_sign_in(ctx),
+    ensure!(
+        asks_for_a_sign_in(ctx),
+        "the daemon still runs the profile after the sign-out"
+    );
+    // The app reads the daemon right after the command.
+    let needs_you = text(
+        ctx,
+        "profiles_settings_row_detail_format",
+        &[GOOGLE_DRIVE, ctx.copy.get("sync_state_needs_you_label")?],
+    )?;
+    ctx.app().wait(
+        &profile_row(DEFAULT),
+        None,
+        READ_TIMEOUT,
+        &format!("the list of profiles to say \"{needs_you}\""),
+        |node| {
+            [&node.title, &node.desc, &node.value]
+                .into_iter()
+                .flatten()
+                .any(|text| text.contains(&needs_you))
+        },
     )?;
     ctx.shot("signed-out")?;
     expect_status(ctx, "sync_state_needs_you_label", "", "needs-you")?;

@@ -481,7 +481,10 @@ impl AddOutcome {
         );
         out.push_str("A running daemon starts it within a few seconds.\n");
         if let Some(command) = &self.sign_in {
-            out.push_str(&format!("Sign in to {}: {command}\n", profile.provider));
+            out.push_str(&format!(
+                "Sign in to {}: {command}\n",
+                constants::provider::display_name(&profile.provider)
+            ));
         }
         if self.one_way == Some("asks") {
             out.push_str(
@@ -1572,7 +1575,7 @@ impl ChangeOutcome {
                 if self.scope_changed {
                     text.push_str(&format!(
                         "Changed profile {id}: {} syncs {} with {}, {}.\n",
-                        profile.provider,
+                        constants::provider::display_name(&profile.provider),
                         profile.local_root.as_deref().unwrap_or("no local folder"),
                         profile.cloud_root.as_deref().unwrap_or("no cloud folder"),
                         profile.sync_mode,

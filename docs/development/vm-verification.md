@@ -216,6 +216,10 @@ screen that does not move, and the screenshots say everything about
 it. Ask for a video when the change itself moves: a window that opens,
 a transition, a state that changes while you look.
 
+Do not ask for a video of a scenario that waits for a banner. macOS
+shows no banner while the screen is recorded, so `V49`, `V159`, and `V163`
+fail with `--video`, although the log of the app says that it told the user.
+
 A scenario whose recording ended before the scenario did is a `FAIL`,
 and the reason names the recorder, the file, the time, and the exit
 status. It is no fault of Vapor. macOS can end a recording by itself,
@@ -746,7 +750,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V64 `no-profile` | shared | With no profile the switcher is there and says so, and the Overview says so too. |
 | V160 `drive-setup` | drive | With a sign-in to Google Drive for no profile yet, Set Up Vapor… goes on at the folders. The cloud step lists the folders of the account one level at a time, with no file, also one that is below what the list shows. Use This Folder takes the open one, and Start gives a profile that brings the file of that folder to this Mac. |
 | V161 `drive-both-ways` | drive | A file of this Mac reaches Google Drive, and a file that another device puts there reaches this Mac, each with its bytes. The Activity pane names both, each with its direction. |
-| V162 `drive-sign-out` | drive | Settings names the account that Google gives, and Cancel of Sign Out… keeps it. Sign Out holds the profile, the menu says Needs you, a new file waits, and no file goes on either side. The same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google. |
+| V162 `drive-sign-out` | drive | Settings names the account that Google gives, and Cancel of Sign Out… keeps it. Sign Out holds the profile at once, the list of profiles and the menu say Needs you, a new file waits, and no file goes on either side. The same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google. |
 | V163 `drive-sign-in-refused` | drive | A sign-in that Google refuses comes as a banner and shows as Needs you in the menu and as the Sign In button in the window, with no file gone on either side. A good sign-in ends all of that with no restart, and sends the file that waited. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |

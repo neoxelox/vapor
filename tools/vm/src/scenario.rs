@@ -687,23 +687,15 @@ impl<'a> Ctx<'a> {
     /// Waits for a banner of Vapor with this title and gives it. The app
     /// reads the daemon within one tick, and a banner stays on the screen
     /// for about five seconds.
-    ///
-    /// macOS tells once in each guest that the programs of Vapor can run
-    /// in the background. Those alerts stay until somebody closes them,
-    /// and no banner shows next to them.
     pub fn wait_banner(&self, title: &str) -> Result<ui::Notification, Failure> {
         wait_for(
             STATUS_TIMEOUT,
             &format!("a banner of Vapor that says \"{title}\""),
             || {
-                let shown = ui::notifications(self.guest).ok()?;
-                let banner = shown
-                    .iter()
-                    .find(|notification| notification.title == title);
-                if banner.is_none() {
-                    ui::close_background_activity(self.guest, &shown);
-                }
-                banner.cloned()
+                ui::notifications(self.guest)
+                    .ok()?
+                    .into_iter()
+                    .find(|notification| notification.title == title)
             },
         )
     }

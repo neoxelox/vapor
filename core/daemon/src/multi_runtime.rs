@@ -127,22 +127,31 @@ struct ProfileSlot {
     waits_for_its_workers: bool,
 }
 
+impl ProfileSlot {
+    /// The user signed the profile out, or in again. The looks of a held
+    /// profile use a provider of their own, with the sign-in in memory.
+    fn note_sign_in_change(&mut self, now: Instant) {
+        self.control.note_sign_in_change();
+        if let Some(hold) = self.neighbour_hold.as_mut() {
+            if let Some(provider) = hold.provider.get() {
+                provider.sign_in_changed();
+            }
+            hold.next_look = now;
+        }
+    }
+}
+
 /// The looks at the cloud folder of a profile that is held for the
 /// cloud folder of a neighbour.
 struct NeighbourHold {
     next_look: Instant,
     /// The provider of the looks, from the first one on: a new one
-    /// would sign in again at each look.
-    provider: Option<Arc<dyn vapor_providers::Provider>>,
-    look: Option<crate::provider_jobs::ProviderCall<NeighbourLook>>,
+    /// would sign in again at each look. The worker of the first look
+    /// makes it.
+    provider: Arc<std::sync::OnceLock<Arc<dyn vapor_providers::Provider>>>,
+    /// The ids of the folders on the way to the cloud root, the root last.
+    look: Option<crate::provider_jobs::ProviderCall<Result<Vec<String>, String>>>,
 }
-
-/// A look on a worker: its provider, and the ids of the folders on the
-/// way to the cloud root, the root last.
-type NeighbourLook = (
-    Option<Arc<dyn vapor_providers::Provider>>,
-    Result<Vec<String>, String>,
-);
 
 #[derive(Clone, Copy, Debug)]
 struct RuntimeRetry {
@@ -1372,7 +1381,7 @@ impl MultiProfileRuntime {
             stand_in.neighbour_hold = Some(NeighbourHold {
                 next_look: self.clock.now()
                     + Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
-                provider: None,
+                provider: Arc::default(),
                 look: None,
             });
             let running = std::mem::replace(&mut self.slots[later], stand_in);
@@ -1472,7 +1481,7 @@ impl MultiProfileRuntime {
                     let kind = slot.profile.provider_kind.clone();
                     let profile_id = slot.profile.id.clone();
                     let cloud_root = slot.profile.scope.cloud_root.as_str().to_string();
-                    let provider = hold.provider.take();
+                    let kept = hold.provider.clone();
                     // The look can make its provider on the worker, so a
                     // mark that lives as long as the look counts for it.
                     let in_use: Arc<dyn Send + Sync> = Arc::new(());
@@ -1483,18 +1492,16 @@ impl MultiProfileRuntime {
                         "neighbour-look",
                         move || {
                             let _in_use = in_use;
-                            let provider = match provider {
-                                Some(provider) => provider,
-                                None => match provider_for(&kind, &profile_id) {
-                                    Ok(provider) => Arc::from(provider),
-                                    Err(error) => return (None, Err(error.message)),
-                                },
-                            };
-                            let chain = provider
+                            if kept.get().is_none() {
+                                let made = provider_for(&kind, &profile_id)
+                                    .map_err(|error| error.message)?;
+                                let _ = kept.set(Arc::from(made));
+                            }
+                            let provider = kept.get().ok_or("no provider")?;
+                            provider
                                 .root_identity(&cloud_root)
                                 .map(|_| provider.root_ancestry())
-                                .map_err(|error| error.message);
-                            (Some(provider), chain)
+                                .map_err(|error| error.message)
                         },
                     ));
                 }
@@ -1504,14 +1511,7 @@ impl MultiProfileRuntime {
                 continue;
             };
             hold.look = None;
-            let chain = match result {
-                Ok((provider, chain)) => {
-                    hold.provider = provider;
-                    chain
-                }
-                Err(panic) => Err(panic),
-            };
-            match chain {
+            match result.unwrap_or_else(Err) {
                 Ok(chain) => found.push((index, chain)),
                 Err(error) => logging::debug(
                     "A look at the cloud folder of a held profile failed; it stays held",
@@ -2595,14 +2595,16 @@ impl MultiProfileRuntime {
         };
         let pause = external.take_pause_request();
         let reconcile = external.take_reconcile_request();
+        let sign_in_changed = external.take_sign_in_change();
         let for_profile = external.take_profile_requests();
+        let now_inst = self.clock.now();
         if let Some(pause) = pause {
             self.paused_by_user = pause;
             // The whole daemon was just paused or resumed: what was
             // said about single profiles before no longer holds.
             self.paused_profiles.clear();
         }
-        for slot in &self.slots {
+        for slot in &mut self.slots {
             match pause {
                 Some(true) => slot.control.request_pause(),
                 Some(false) => slot.control.request_resume(),
@@ -2610,6 +2612,9 @@ impl MultiProfileRuntime {
             }
             if reconcile {
                 slot.control.request_reconcile();
+            }
+            if sign_in_changed {
+                slot.note_sign_in_change(now_inst);
             }
         }
         for (profile, request) in &for_profile {
@@ -2632,17 +2637,22 @@ impl MultiProfileRuntime {
                     }
                     self.paused_profiles.remove(profile);
                 }
-                ControlRequest::Reconcile => {}
+                ControlRequest::Reconcile | ControlRequest::SignInChanged => {}
             }
-            if let Some(slot) = self.slots.iter().find(|slot| &slot.profile.id == profile) {
+            if let Some(slot) = self
+                .slots
+                .iter_mut()
+                .find(|slot| &slot.profile.id == profile)
+            {
                 match request {
                     ControlRequest::Pause => slot.control.request_pause(),
                     ControlRequest::Resume => slot.control.request_resume(),
                     ControlRequest::Reconcile => slot.control.request_reconcile(),
+                    ControlRequest::SignInChanged => slot.note_sign_in_change(now_inst),
                 }
             }
         }
-        pause.is_some() || reconcile || !for_profile.is_empty()
+        pause.is_some() || reconcile || sign_in_changed || !for_profile.is_empty()
     }
 
     /// Whether the daemon could not end the removal of an earlier profile
@@ -6479,6 +6489,8 @@ mod tests {
     struct CallCounts {
         root: std::sync::atomic::AtomicUsize,
         work: std::sync::atomic::AtomicUsize,
+        /// How often the provider heard that the sign-in changed.
+        sign_in_changes: std::sync::atomic::AtomicUsize,
     }
 
     impl CallCounts {
@@ -6516,6 +6528,11 @@ mod tests {
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
             vapor_providers::ProviderCapabilities::FILESYSTEM
+        }
+        fn sign_in_changed(&self) {
+            self.calls
+                .sign_in_changes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         fn ensure_cloud_root(
             &self,
@@ -7278,6 +7295,37 @@ mod tests {
                 .cloud_root_ancestry(),
             ["top", "sub"]
         );
+    }
+
+    #[test]
+    fn a_sign_out_reaches_the_looks_of_a_profile_that_is_held_for_a_neighbour() {
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let calls: Arc<Mutex<BTreeMap<String, Arc<CallCounts>>>> = Arc::default();
+        let config_path = nested_pair(&temp, Arc::default(), calls.clone(), Arc::default());
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        let control = Arc::new(RuntimeControl::new());
+        multi.attach_control(control.clone());
+        tick_until_held(&mut multi, &clock, &["two"]);
+        let of_two = calls.lock().expect("calls")["two"].clone();
+        let count = |counter: &std::sync::atomic::AtomicUsize| {
+            counter.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        // The first look makes the provider of the looks.
+        clock.advance(Duration::from_secs(
+            constants::engine::ROOT_CHECK_INTERVAL_SECONDS,
+        ));
+        multi.tick_all(clock.now_system());
+        multi.tick_all(clock.now_system());
+
+        // It hears of the change, and the next look waits for nothing.
+        let (told, looks) = (count(&of_two.sign_in_changes), count(&of_two.root));
+        control.request_for_profile("two", ControlRequest::SignInChanged);
+        multi.tick_all(clock.now_system());
+        multi.tick_all(clock.now_system());
+        assert_eq!(count(&of_two.sign_in_changes), told + 1);
+        assert_eq!(count(&of_two.root), looks + 1);
+        assert_eq!(held_profiles(&multi), ["two"]);
     }
 
     #[test]
@@ -8890,6 +8938,33 @@ mod tests {
         control.request_for_profile("work", ControlRequest::Resume);
         fixture.converge(16);
         assert!(fixture.cloud_roots["work"].join("note.txt").exists());
+    }
+
+    #[test]
+    fn the_news_of_a_changed_sign_in_reaches_the_profile_that_it_names() {
+        let mut fixture = MultiFixture::new(&[
+            ("work", SyncMode::TwoWay, false),
+            ("home", SyncMode::TwoWay, false),
+        ]);
+        let control = Arc::new(RuntimeControl::new());
+        fixture.multi.attach_control(control.clone());
+        let told = |fixture: &MultiFixture| -> Vec<String> {
+            fixture
+                .multi
+                .slots
+                .iter()
+                .filter(|slot| slot.control.take_sign_in_change())
+                .map(|slot| slot.profile.id.clone())
+                .collect()
+        };
+
+        control.request_for_profile("home", ControlRequest::SignInChanged);
+        assert!(fixture.multi.forward_external_control());
+        assert_eq!(told(&fixture), ["home"]);
+
+        control.note_sign_in_change();
+        assert!(fixture.multi.forward_external_control());
+        assert_eq!(told(&fixture).len(), 2, "with no name it is for each one");
     }
 
     #[test]

@@ -911,7 +911,8 @@ fn sign_in_required_holds_the_queue(ctx: &mut Ctx) -> Result<(), Failure> {
                     profile.id == SIGNED_OUT_PROFILE
                         && profile.sign_in_required
                         && profile.run.state == constants::run_state::ERROR
-                        && profile.run.reason.contains(&command)
+                        && profile.run.reason
+                            == "Vapor needs to sign in to Google Drive: sync is on hold until then"
                 })
             })
         },
