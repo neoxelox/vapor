@@ -139,7 +139,8 @@ pub mod state {
     /// digest of the mark of its volume for the top folder of a card,
     /// for a root whose marker could not be written (a full disk, a
     /// quota, a read-only volume). Each check tries the marker again,
-    /// and the key goes when it lands.
+    /// and the key goes when it lands. With no such record for a root
+    /// with an empty identity, the profile holds.
     pub const LOCAL_ROOT_FOLDER_KEY: &str = "root_identity.local_folder";
     pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
     /// The cloud place where the profile found no folder and makes

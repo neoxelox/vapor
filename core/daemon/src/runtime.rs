@@ -572,8 +572,10 @@ fn probe_cloud_root(
         }
     }
     match status {
-        RootStatus::Ready if holds_the_root => CloudRootOutcome::Ready { adopted: None },
-        RootStatus::Ready => {
+        RootStatus::Ready | RootStatus::Taken if holds_the_root => {
+            CloudRootOutcome::Ready { adopted: None }
+        }
+        RootStatus::Ready | RootStatus::Taken => {
             match take_the_root(provider.as_ref(), cloud_root, &adopted.identity) {
                 Ok(Taken::Yes) => CloudRootOutcome::Ready { adopted: None },
                 // The root went away between the read and the take.
@@ -595,9 +597,10 @@ fn probe_cloud_root(
         }
         RootStatus::Missing if adopted.elsewhere => CloudRootOutcome::NewPlaceIsFree,
         RootStatus::Missing => CloudRootOutcome::Missing,
-        RootStatus::Unreachable(message) | RootStatus::Full(message) => {
-            CloudRootOutcome::Unreachable(message)
-        }
+        RootStatus::Unreachable(message)
+        | RootStatus::Unknown(crate::root_identity::UnknownRoot {
+            reason: message, ..
+        }) => CloudRootOutcome::Unreachable(message),
         // The folder that this profile made before a stop that came
         // ahead of the record of its adoption: at a place that the user
         // set, or for the answer `recreate`.
@@ -1171,11 +1174,9 @@ pub struct DaemonRuntime {
     /// start on it. The guards hold every lease on the root, and status
     /// says why, until a look finds the adopted folder.
     local_root_in_doubt: Option<String>,
-    /// Why the profile waits at its first contact with a local root
-    /// that holds no marker for want of room, and that nothing else
-    /// tells from another folder. No work is leased until a check
-    /// adopts the folder.
-    local_root_full: Option<String>,
+    /// Why the profile cannot tell its local root from another folder.
+    /// No work is leased until the folder takes its marker.
+    local_root_unknown: Option<crate::root_identity::UnknownRoot>,
     running_reconcile_intent_id: Option<i64>,
     /// Set while a queued reconcile was refused a start because the
     /// throttle is not idle; cleared the moment one starts. Carries
@@ -1684,7 +1685,7 @@ impl DaemonRuntime {
             && self.root_holds.any().is_none()
             && !self.first_local_check_pending
             && self.local_root_elsewhere.is_none()
-            && self.local_root_full.is_none()
+            && self.local_root_unknown.is_none()
             && self.neighbour_wait.is_none()
             && self.one_way_hold.is_none()
             && !self.sign_in_hold
@@ -3114,7 +3115,8 @@ impl DaemonRuntime {
                 }
             };
             match status {
-                crate::root_identity::RootStatus::Ready => local_root_is_the_adopted_one = true,
+                crate::root_identity::RootStatus::Ready
+                | crate::root_identity::RootStatus::Taken => local_root_is_the_adopted_one = true,
                 crate::root_identity::RootStatus::Missing => {
                     return Err(DaemonRuntimeError::LocalRootMissing(
                         local_root.to_path_buf(),
@@ -3128,7 +3130,7 @@ impl DaemonRuntime {
                 }
                 crate::root_identity::RootStatus::Unreachable(_) => {}
                 // The first look of the first tick holds the profile.
-                crate::root_identity::RootStatus::Full(_) => first_local_check_pending = true,
+                crate::root_identity::RootStatus::Unknown(_) => first_local_check_pending = true,
             }
         }
         let configured_local_root = sync_scope.local_root.clone();
@@ -3398,7 +3400,7 @@ impl DaemonRuntime {
             local_root_unreadable: None,
             local_root_unreadable_this_walk: false,
             local_root_in_doubt: None,
-            local_root_full: None,
+            local_root_unknown: None,
             running_reconcile_intent_id: None,
             reconcile_wait_reason: None,
             startup_reconstruction_barrier: false,
@@ -3560,10 +3562,10 @@ impl DaemonRuntime {
                 .is_some_and(|hold| hold.missing)
     }
 
-    /// Whether the profile waits for room on the disk of its local root
-    /// before it can adopt the folder: `vapor status` says so.
-    pub fn local_root_full(&self) -> bool {
-        self.local_root_full.is_some()
+    /// Why the profile holds for a local root that nothing tells from
+    /// another folder: `vapor status` says so.
+    pub fn local_root_unknown(&self) -> Option<&crate::root_identity::UnknownRoot> {
+        self.local_root_unknown.as_ref()
     }
 
     /// No watcher could start on the local root, and no check has seen
@@ -4373,7 +4375,7 @@ impl DaemonRuntime {
             || self.cloud_root_in_question
             || self.first_local_check_pending
             || self.local_root_elsewhere.is_some()
-            || self.local_root_full.is_some()
+            || self.local_root_unknown.is_some()
             || self.cloud_ancestry_unjudged
             || self.neighbour_wait.is_some()
             || self.one_way_hold.is_some()
@@ -5139,13 +5141,17 @@ impl DaemonRuntime {
         (true, lasting.is_some())
     }
 
-    /// A local root or a root marker that cannot be read, or a first
-    /// contact that waits for room on the disk of the local root.
+    /// A local root or a root marker that cannot be read, or a local
+    /// root that nothing tells from another folder.
     fn local_root_error(&self) -> Option<String> {
         self.local_root_unreadable
             .clone()
             .or_else(|| self.local_root_in_doubt.clone())
-            .or_else(|| self.local_root_full.clone())
+            .or_else(|| {
+                self.local_root_unknown
+                    .as_ref()
+                    .map(|unknown| unknown.reason.clone())
+            })
     }
 
     /// What waits for room: uploads for a full cloud, downloads for a
@@ -6339,6 +6345,22 @@ impl DaemonRuntime {
         ))
     }
 
+    /// Records the place of the local root, once for each runtime. When
+    /// the user moved the folder there, the sync index and the queue
+    /// still name the path before, and they go before anything reads
+    /// them: the scan of the start with them. Returns whether they went.
+    fn settle_the_local_place(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
+        if self.local_place_settled {
+            return Ok(false);
+        }
+        let Some(local_root) = self.sync_scope.local_root.clone() else {
+            return Ok(false);
+        };
+        let moved = crate::root_identity::settle_local_path(&mut self.state_db, &local_root, now)?;
+        self.local_place_settled = true;
+        Ok(moved)
+    }
+
     /// Acts on what a look at the local root found: the hold it starts
     /// or lifts, and the end of the start of the profile.
     fn note_local_root_status(
@@ -6352,27 +6374,23 @@ impl DaemonRuntime {
             RootStatus::Unreachable(_) => false,
             _ => self.local_root_in_doubt.take().is_some(),
         };
-        let was_full = match &status {
-            RootStatus::Full(_) => false,
-            _ => self.local_root_full.take().is_some(),
+        // A folder that cannot be read ends no hold for an unknown one.
+        let was_unknown = match &status {
+            RootStatus::Unknown(_) | RootStatus::Unreachable(_) => false,
+            _ => self.local_root_unknown.take().is_some(),
         };
         match status {
-            RootStatus::Ready => {
-                let mut moved = false;
-                if !self.local_place_settled
-                    && let Some(local_root) = self.sync_scope.local_root.clone()
-                {
-                    // The adopted folder, found at the path that the
-                    // profile has now. When the user moved it there, the
-                    // sync index and the queue still name the path
-                    // before, and they go before anything reads them:
-                    // the scan of the start with them.
-                    moved = crate::root_identity::settle_local_path(
-                        &mut self.state_db,
-                        &local_root,
-                        now,
-                    )?;
-                    self.local_place_settled = true;
+            RootStatus::Ready | RootStatus::Taken => {
+                let moved = self.settle_the_local_place(now)?;
+                let taken = status == RootStatus::Taken;
+                if taken {
+                    // What the watchers and the feed told before is about
+                    // a folder that nobody could tell from another one,
+                    // and the disk can have left and come back between
+                    // two checks.
+                    self.forget_the_outage()?;
+                    self.decision_changes += 1;
+                    self.local_root_changed = true;
                 }
                 let was_held = self.root_holds.of(RootSide::Local).is_some();
                 if was_held {
@@ -6383,12 +6401,15 @@ impl DaemonRuntime {
                 // watchers follow the folder that is there now.
                 self.local_root_changed |= was_in_doubt;
                 let scan_is_owed = std::mem::take(&mut self.reconcile_after_root_check);
-                if was_held || was_in_doubt || scan_is_owed || moved {
+                if was_held || was_in_doubt || scan_is_owed || moved || taken {
                     self.enqueue_startup_reconstruction_reconcile(now)?;
+                }
+                if taken {
+                    self.ask_for_the_mirror_again(RootSide::Local, now);
                 }
                 if was_held {
                     self.restore_run_state_after_root_recovery("local root is back");
-                } else if (first_check || was_in_doubt || was_full)
+                } else if (first_check || was_in_doubt || was_unknown)
                     && (!self.first_cloud_probe_pending || self.cloud_root_ready)
                 {
                     // A first probe of the cloud root that has not
@@ -6416,11 +6437,10 @@ impl DaemonRuntime {
             // about which folder this is. The guards hold every lease on
             // the root until a read works, and status says why.
             RootStatus::Unreachable(reason) => {
-                // Only a look that reads its folder tells a root known
-                // by nothing from another folder at its path. Until one
-                // does, the start goes on.
-                if first_check && crate::root_identity::local_root_known_by_nothing(&self.state_db)?
-                {
+                // Only a look that reads the folder says whether an
+                // unknown root has its marker now. Until one does, the
+                // start goes on.
+                if first_check && crate::root_identity::local_root_is_unknown(&self.state_db)? {
                     self.first_local_check_pending = true;
                 }
                 if self.local_root_in_doubt.as_ref() != Some(&reason) {
@@ -6437,17 +6457,27 @@ impl DaemonRuntime {
                     self.restore_run_state_after_root_recovery("local root checked");
                 }
             }
-            RootStatus::Full(reason) => {
-                if self.local_root_full.as_ref() != Some(&reason) {
+            RootStatus::Unknown(unknown) => {
+                self.settle_the_local_place(now)?;
+                if self.local_root_unknown.is_none() {
+                    // A folder is at the path, so the root is not
+                    // missing, and no other folder is in its place.
+                    if self.root_holds.of(RootSide::Local).is_some() {
+                        self.root_holds.clear(RootSide::Local);
+                        self.local_root_changed = true;
+                    }
+                    self.withdraw_root_questions(RootSide::Local, now)?;
+                }
+                if self.local_root_unknown.as_ref() != Some(&unknown) {
                     logging::warning(
-                        "The disk of the local root is full, and only a root marker would tell the folder from another one; holding the profile until the disk has room",
+                        "Nothing tells the local root from another folder; holding the profile until the folder takes its root marker",
                         &[
                             ("profile_id", self.profile_id.clone()),
-                            ("reason", reason.clone()),
+                            ("reason", unknown.reason.clone()),
                         ],
                     );
                 }
-                self.local_root_full = Some(reason);
+                self.local_root_unknown = Some(unknown);
                 if !self.first_cloud_probe_pending || self.cloud_root_ready {
                     self.restore_run_state_after_root_recovery("local root checked");
                 }
@@ -9485,12 +9515,12 @@ impl DaemonRuntime {
                         return Err(error);
                     }
                     // Nothing but a marker would tell this folder from
-                    // another one later: the answer waits for room.
-                    LocalRootLook::Adopted(Err(no_marker)) if no_marker.waits_for_room() => {
-                        self.say_why_a_root_answer_waits(
-                            side,
-                            crate::root_identity::local_root_full_reason(&root),
-                        );
+                    // another one later: the answer waits until the
+                    // folder takes it.
+                    LocalRootLook::Adopted(Err(no_marker)) if no_marker.folder.is_none() => {
+                        if let Some(unknown) = no_marker.unknown(&root) {
+                            self.say_why_a_root_answer_waits(side, unknown.reason);
+                        }
                         return Err(no_marker.cause);
                     }
                     LocalRootLook::Refused(reason) => {
@@ -20397,69 +20427,382 @@ mod tests {
         assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
     }
 
-    /// A first contact on a full disk, with a folder whose volume keeps
-    /// no creation time for it and has no mark: only a marker would tell
-    /// the folder from another one, so nothing syncs until the marker
-    /// fits.
+    /// A disk that takes no marker, for a folder that its volume gives no
+    /// creation time and no mark: nothing tells it from another disk.
+    fn nothing_tells_the_folder(refusal: std::io::ErrorKind) {
+        crate::root_identity::NO_FOLDER_TIME.set(true);
+        crate::root_identity::ADOPT_FAILS.set(Some(refusal));
+    }
+
+    /// A first contact with such a folder syncs nothing, in either
+    /// direction, until the folder takes its marker. After that the
+    /// disk can be read-only again.
     #[test]
-    fn a_first_contact_on_a_full_disk_with_no_folder_time_holds_the_profile_until_it_has_room() {
-        use crate::root_identity::{
-            ADOPT_FAILS, DiskHooks, NO_FOLDER_TIME, RootSide, recorded_identity,
-        };
+    fn a_first_contact_with_a_folder_that_nothing_tells_apart_holds_the_profile() {
+        use crate::root_identity::{ADOPT_FAILS, DiskHooks, RootSide, recorded_identity};
+        use std::io::ErrorKind;
+        for (refusal, full, words) in [
+            (ErrorKind::ReadOnlyFilesystem, false, "from another one"),
+            (ErrorKind::StorageFull, true, "the disk is full"),
+        ] {
+            let _hooks = DiskHooks;
+            nothing_tells_the_folder(refusal);
+            let mut fixture = BidirectionalFixture::new();
+            fixture.write_local("kept.txt", b"kept");
+            std::fs::write(fixture.cloud_root.join("cloud.txt"), b"cloud").expect("cloud file");
+            for _ in 0..6 {
+                fixture.tick(6_000);
+            }
+            let held = |fixture: &BidirectionalFixture| {
+                let unknown = fixture.runtime.local_root_unknown().expect("the hold");
+                assert_eq!(unknown.full, full);
+                let snapshot = fixture.runtime.app.snapshot();
+                assert_eq!(snapshot.run_state, RunState::Error);
+                assert!(
+                    snapshot.reason.contains(words)
+                        && snapshot
+                            .reason
+                            .contains(&fixture.watch_root.display().to_string()),
+                    "{:?}",
+                    snapshot.reason
+                );
+                assert!(!fixture.cloud_root.join("kept.txt").exists(), "{refusal:?}");
+                assert!(
+                    !fixture.watch_root.join("cloud.txt").exists(),
+                    "{refusal:?}"
+                );
+            };
+            held(&fixture);
+
+            // The hold outlives a restart.
+            let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+            fixture
+                .runtime
+                .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+                .expect("the scan of the start");
+            for _ in 0..6 {
+                fixture.tick(6_000);
+            }
+            held(&fixture);
+
+            // The disk leaves and comes back, and still takes no marker:
+            // the question about the missing folder goes, and the hold
+            // stands.
+            let away = fixture._temp.path().join("away");
+            std::fs::rename(&fixture.watch_root, &away).expect("the disk leaves");
+            for _ in 0..6 {
+                fixture.tick(6_000);
+            }
+            assert!(open_root_question(
+                &fixture,
+                crate::root_identity::MISSING_DECISION_KIND
+            ));
+            std::fs::rename(&away, &fixture.watch_root).expect("the disk is back");
+            for _ in 0..6 {
+                fixture.tick(6_000);
+            }
+            assert!(!open_root_question(
+                &fixture,
+                crate::root_identity::MISSING_DECISION_KIND
+            ));
+            held(&fixture);
+
+            // The marker fits: a check takes the folder, and sync starts
+            // with no restart and no question.
+            ADOPT_FAILS.set(None);
+            let synced = fixture.tick_until(6_000, |fixture| {
+                fixture.cloud_root.join("kept.txt").is_file()
+                    && fixture.watch_root.join("cloud.txt").is_file()
+            });
+            assert!(synced, "{refusal:?}: both files sync");
+            assert!(fixture.runtime.local_root_unknown().is_none());
+            assert!(
+                recorded_identity(fixture.runtime.state_db(), RootSide::Local)
+                    .expect("read")
+                    .is_some_and(|identity| !identity.is_empty())
+            );
+            assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+
+            ADOPT_FAILS.set(Some(refusal));
+            fixture.write_local("later.txt", b"later");
+            let synced = fixture.tick_until(6_000, |fixture| {
+                fixture.cloud_root.join("later.txt").is_file()
+            });
+            assert!(synced, "{refusal:?}: the marker vouches for the folder");
+            assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+            assert_eq!(
+                fixture
+                    .runtime
+                    .state_db()
+                    .decisions_tally()
+                    .expect("tally")
+                    .open,
+                0
+            );
+        }
+    }
+
+    /// The disk leaves while a confirmed push-only profile holds for it:
+    /// the user turns its write protection off. An empty folder made or
+    /// adopted at the path would have the mirror empty the cloud folder.
+    #[test]
+    fn a_push_only_profile_that_holds_never_mirrors_a_folder_in_place_of_its_disk() {
+        use crate::root_identity::{ADOPT_FAILS, DiskHooks, NO_FOLDER_TIME};
+        use std::io::ErrorKind;
+        for refusal in [ErrorKind::ReadOnlyFilesystem, ErrorKind::StorageFull] {
+            let _hooks = DiskHooks;
+            nothing_tells_the_folder(refusal);
+            let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PushOnly);
+            let cloud_file = fixture.cloud_root.join("only-in-cloud.txt");
+            std::fs::write(&cloud_file, b"kept").expect("cloud file");
+            fixture.write_local("on-the-disk.txt", b"disk");
+            let ticks = |fixture: &mut BidirectionalFixture| {
+                for _ in 0..12 {
+                    fixture.tick(6_000);
+                }
+                assert!(
+                    cloud_file.is_file(),
+                    "{refusal:?}: the cloud keeps its file"
+                );
+            };
+            ticks(&mut fixture);
+            assert!(fixture.runtime.local_root_unknown().is_some());
+
+            // The disk leaves, and its folder with it.
+            let disk = fixture._temp.path().join("disk");
+            let root = fixture.watch_root.clone();
+            std::fs::rename(&root, &disk).expect("the disk leaves");
+            ADOPT_FAILS.set(None);
+            ticks(&mut fixture);
+            assert!(!root.exists(), "{refusal:?}: no folder is made");
+            assert!(
+                open_root_question(&fixture, crate::root_identity::MISSING_DECISION_KIND),
+                "{refusal:?}"
+            );
+
+            // The empty folder under the mount point shows: it has a
+            // creation time.
+            std::fs::create_dir(&root).expect("the folder under the mount point");
+            NO_FOLDER_TIME.set(false);
+            ticks(&mut fixture);
+            assert!(
+                open_root_question(&fixture, crate::root_identity::DECISION_KIND),
+                "{refusal:?}"
+            );
+            assert!(
+                !vapor_providers::root_marker::marker_path(&root).exists(),
+                "{refusal:?}"
+            );
+
+            // The disk is back, and takes its marker. The mirror asks
+            // again before it runs.
+            std::fs::remove_dir(&root).expect("covered again");
+            std::fs::rename(&disk, &root).expect("the disk is back");
+            NO_FOLDER_TIME.set(true);
+            ticks(&mut fixture);
+            assert!(vapor_providers::root_marker::marker_path(&root).is_file());
+            let snapshot = fixture.runtime.app.snapshot().clone();
+            assert!(
+                snapshot.reason.contains("needs your confirmation"),
+                "{refusal:?}: {:?}",
+                snapshot.reason
+            );
+            fixture
+                .runtime
+                .acknowledge_one_way_mode(timestamp_ms(fixture.now_ms));
+            let mirrored = fixture.tick_until(6_000, |fixture| {
+                fixture.cloud_root.join("on-the-disk.txt").is_file() && !cloud_file.exists()
+            });
+            assert!(mirrored, "{refusal:?}: the confirmed mirror runs");
+        }
+    }
+
+    fn open_root_question(fixture: &BidirectionalFixture, kind: &str) -> bool {
+        fixture
+            .runtime
+            .state_db()
+            .decisions(false)
+            .expect("decisions")
+            .iter()
+            .any(|decision| decision.kind == kind)
+    }
+
+    /// The local root as a build before left it: adopted with an empty
+    /// identity, no record of its folder, and no marker, with files that
+    /// synced. Another disk at the path must never read as deletions.
+    #[test]
+    fn a_root_that_a_build_before_adopted_with_nothing_to_compare_holds_at_the_first_look() {
+        use crate::root_identity::{ADOPT_FAILS, DiskHooks};
         let _hooks = DiskHooks;
-        NO_FOLDER_TIME.set(true);
-        ADOPT_FAILS.set(Some(std::io::ErrorKind::StorageFull));
         let mut fixture = BidirectionalFixture::new();
-        fixture.write_local("kept.txt", b"kept");
+        fixture.tick(6_000);
+        fixture.write_local("first.txt", b"first disk");
+        fixture.converge(12);
+        assert!(fixture.cloud_root.join("first.txt").is_file());
+        adopted_with_nothing_to_compare(&mut fixture);
+
+        nothing_tells_the_folder(std::io::ErrorKind::ReadOnlyFilesystem);
+        std::fs::rename(&fixture.watch_root, fixture._temp.path().join("first"))
+            .expect("the first disk leaves");
+        std::fs::create_dir(&fixture.watch_root).expect("another disk");
+        std::fs::write(fixture.watch_root.join("second.txt"), b"second disk").expect("write");
+        let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("the scan of the start");
+        for _ in 0..12 {
+            fixture.tick(6_000);
+        }
+        assert!(fixture.runtime.local_root_unknown().is_some());
+        assert!(fixture.cloud_root.join("first.txt").is_file());
+        assert!(!fixture.cloud_root.join("second.txt").exists());
+
+        // The folder takes the marker: the two sides merge, and nothing
+        // is deleted.
+        ADOPT_FAILS.set(None);
+        let merged = fixture.tick_until(6_000, |fixture| {
+            fixture.cloud_root.join("second.txt").is_file()
+                && fixture.watch_root.join("first.txt").is_file()
+        });
+        assert!(merged, "both disks' files are on both sides");
+        assert!(fixture.cloud_root.join("first.txt").is_file());
+    }
+
+    /// The path of the local root changed since the last run, and nothing
+    /// tells the folder there apart. What the queue held about the path
+    /// before goes when the hold starts, the scan of the start with it:
+    /// the folder gets a scan when it takes its marker.
+    #[test]
+    fn an_unknown_root_at_another_path_gets_a_scan_when_it_takes_its_marker() {
+        use crate::root_identity::{ADOPT_FAILS, DiskHooks};
+        let _hooks = DiskHooks;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        adopted_with_nothing_to_compare(&mut fixture);
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db_mut()
+            .set_state(constants::state::LOCAL_ROOT_PATH_KEY, "/before", now)
+            .expect("the path before");
+        std::fs::write(fixture.watch_root.join("there.txt"), b"before the start").expect("write");
+
+        nothing_tells_the_folder(std::io::ErrorKind::ReadOnlyFilesystem);
+        let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("the scan of the start");
         for _ in 0..6 {
             fixture.tick(6_000);
         }
+        assert!(fixture.runtime.local_root_unknown().is_some());
+        ADOPT_FAILS.set(None);
+        let synced = fixture.tick_until(6_000, |fixture| {
+            fixture.cloud_root.join("there.txt").is_file()
+        });
+        assert!(synced, "a scan finds the file");
+    }
+
+    /// A disk that nothing tells from another one takes the place of an
+    /// adopted root, and the user answers `reattach`: the answer waits,
+    /// with the reason in the status, until the disk takes the marker.
+    #[test]
+    fn a_reattach_answer_waits_for_the_marker_of_a_folder_that_nothing_tells_apart() {
+        use crate::root_identity::{ADOPT_FAILS, DECISION_KIND, DiskHooks, OPTION_REATTACH};
+        let _hooks = DiskHooks;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        fixture.write_local("kept.txt", b"kept");
+        fixture.converge(12);
+        assert!(fixture.cloud_root.join("kept.txt").is_file());
+
+        nothing_tells_the_folder(std::io::ErrorKind::ReadOnlyFilesystem);
+        std::fs::rename(&fixture.watch_root, fixture._temp.path().join("adopted"))
+            .expect("the adopted folder leaves");
+        std::fs::create_dir(&fixture.watch_root).expect("another disk");
+        for _ in 0..6 {
+            fixture.tick(6_000);
+        }
+        let question = fixture
+            .runtime
+            .state_db()
+            .decisions(false)
+            .expect("decisions")
+            .into_iter()
+            .find(|decision| decision.kind == DECISION_KIND)
+            .expect("a root-replaced question");
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, OPTION_REATTACH, now)
+            .expect("answer");
+        for _ in 0..12 {
+            fixture.tick(6_000);
+        }
         let snapshot = fixture.runtime.app.snapshot().clone();
-        assert!(fixture.runtime.local_root_full());
-        assert_eq!(snapshot.run_state, RunState::Error);
         assert!(
-            snapshot.reason.contains("the disk is full")
-                && snapshot
-                    .reason
-                    .contains(&fixture.watch_root.display().to_string()),
+            snapshot.reason.contains("from another one"),
             "{:?}",
             snapshot.reason
         );
-        assert!(
-            !fixture.cloud_root.join("kept.txt").exists(),
-            "no work is leased"
-        );
-        assert_eq!(
-            recorded_identity(fixture.runtime.state_db(), RootSide::Local).expect("read"),
-            None
-        );
-
-        // The disk has room again: a check adopts the folder, and sync
-        // starts with no restart.
-        ADOPT_FAILS.set(None);
-        let synced = fixture.tick_until(6_000, |fixture| {
-            fixture.cloud_root.join("kept.txt").is_file()
-        });
-        NO_FOLDER_TIME.set(false);
-        assert!(synced, "the file syncs once the marker fits");
-        assert!(!fixture.runtime.local_root_full());
-        assert!(
-            recorded_identity(fixture.runtime.state_db(), RootSide::Local)
-                .expect("read")
-                .is_some_and(|identity| !identity.is_empty())
-        );
-        assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
-        // Where the folder was adopted, as after a first look that adopts
-        // it: a move of the folder later drops what names the path before.
-        assert!(
+        assert!(!fixture.watch_root.join("kept.txt").exists());
+        let waits = |fixture: &BidirectionalFixture| {
             fixture
                 .runtime
                 .state_db()
-                .state(constants::state::LOCAL_ROOT_PATH_KEY)
+                .decision_waits_to_be_applied(question.id)
                 .expect("read")
-                .is_some(),
-            "the place of the root is recorded"
+        };
+        assert!(waits(&fixture), "the answer is not applied yet");
+
+        ADOPT_FAILS.set(None);
+        let applied = fixture.tick_until(60_000, |fixture| {
+            fixture.watch_root.join("kept.txt").is_file()
+        });
+        assert!(applied, "the cloud fills the disk");
+        assert!(!waits(&fixture), "the answer is applied");
+        assert!(fixture.cloud_root.join("kept.txt").is_file());
+        assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+    }
+
+    /// What an hour of the hold costs on a disk that stays read-only: a
+    /// read of the marker and one failed write at each root check, and
+    /// no write to the state database.
+    #[test]
+    fn a_profile_that_holds_for_its_local_root_only_tries_the_marker() {
+        use crate::root_identity::{DiskHooks, MARKER_CONTENT_IO};
+        let _hooks = DiskHooks;
+        nothing_tells_the_folder(std::io::ErrorKind::ReadOnlyFilesystem);
+        let mut fixture = BidirectionalFixture::new();
+        for _ in 0..30 {
+            fixture.tick(1_000);
+        }
+        assert!(fixture.runtime.local_root_unknown().is_some());
+        let written = |fixture: &BidirectionalFixture| fixture.runtime.state_db().rows_written();
+        let (tries, rows) = (MARKER_CONTENT_IO.get(), written(&fixture));
+        for _ in 0..3_600 {
+            fixture.tick(1_000);
+        }
+        // The feed of the cloud is not read either: a change there would
+        // write to the queue.
+        let changed = fixture.cloud_root.join("changed.txt");
+        std::fs::write(&changed, b"cloud").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(changed, timestamp_ms(fixture.now_ms));
+        for _ in 0..60 {
+            fixture.tick(1_000);
+        }
+        let checks = 3_660 / constants::engine::ROOT_CHECK_INTERVAL_SECONDS as usize;
+        let tries = MARKER_CONTENT_IO.get() - tries;
+        assert!(
+            (2 * checks - 2..=2 * checks + 2).contains(&tries),
+            "{tries} reads and writes in {checks} checks"
         );
+        assert_eq!(written(&fixture), rows, "no write to the state database");
     }
 
     /// A first contact on a full card, whose volume keeps no creation
@@ -20481,7 +20824,7 @@ mod tests {
             fixture.cloud_root.join("kept.txt").is_file()
         });
         assert!(synced, "the file syncs with no marker");
-        assert!(!fixture.runtime.local_root_full());
+        assert!(fixture.runtime.local_root_unknown().is_none());
         assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
         assert_eq!(
             recorded_identity(fixture.runtime.state_db(), RootSide::Local)
@@ -20497,9 +20840,9 @@ mod tests {
         );
     }
 
-    /// The local root as a build before left it when its marker did not
-    /// fit: an empty identity, no record of its folder, and no marker.
-    fn known_by_nothing(fixture: &mut BidirectionalFixture) {
+    /// Leaves the local root as a build before left one whose marker did
+    /// not fit: an empty identity, no record of its folder, no marker.
+    fn adopted_with_nothing_to_compare(fixture: &mut BidirectionalFixture) {
         let now = timestamp_ms(fixture.now_ms);
         let state_db = fixture.runtime.state_db_mut();
         state_db
@@ -20514,45 +20857,33 @@ mod tests {
         .expect("no marker");
     }
 
-    /// Only a look that reads the folder tells a root known by nothing
-    /// from another folder at its path. A first look that cannot read it
-    /// holds the profile: the sync index never meets the other folder.
+    /// A first look that cannot read the folder of an unknown root goes
+    /// on with the hold of the start: the sync index meets no folder
+    /// before a look read it.
     #[test]
-    fn a_root_known_by_nothing_leases_nothing_until_a_look_reads_it() {
-        use crate::root_identity::{AFTER_MARKER_READ, DiskHooks};
+    fn an_unknown_root_leases_nothing_until_a_look_reads_it() {
+        use crate::root_identity::{DiskHooks, NO_FOLDER_TIME};
         let _hooks = DiskHooks;
         let mut fixture = BidirectionalFixture::new();
         fixture.tick(6_000);
         fixture.write_local("kept.txt", b"kept");
         fixture.converge(12);
         assert!(fixture.cloud_root.join("kept.txt").is_file());
-        known_by_nothing(&mut fixture);
+        adopted_with_nothing_to_compare(&mut fixture);
 
-        // Another folder, with a marker of its own, is at the path when
-        // the daemon starts again. While the first look reads its
-        // marker, a third folder takes the path.
-        std::fs::rename(&fixture.watch_root, fixture._temp.path().join("adopted"))
-            .expect("the folder goes");
-        std::fs::create_dir(&fixture.watch_root).expect("another folder");
-        vapor_providers::root_marker::adopt(&fixture.watch_root, "other", SystemTime::UNIX_EPOCH)
-            .expect("a marker of its own");
+        // The file is gone from the folder when the daemon starts again,
+        // and something that is no file has the name of the marker.
+        std::fs::remove_file(fixture.watch_root.join("kept.txt")).expect("another disk");
+        let marker = vapor_providers::root_marker::marker_path(&fixture.watch_root);
+        std::fs::create_dir(&marker).expect("a folder under the name");
+        NO_FOLDER_TIME.set(true);
         let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
         fixture
             .runtime
             .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
             .expect("the scan of the start");
-        assert!(fixture.runtime.first_local_check_pending);
-        let path = fixture.watch_root.clone();
-        let other = fixture._temp.path().join("other");
-        AFTER_MARKER_READ.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                std::fs::rename(&path, &other).expect("the other folder goes");
-                std::fs::create_dir(&path).expect("a third folder");
-            }));
-        });
-        // Inside the interval of the root checks: one look only.
         for _ in 0..12 {
-            fixture.tick(1_000);
+            fixture.tick(6_000);
         }
         assert!(
             fixture.cloud_root.join("kept.txt").is_file(),
@@ -20565,13 +20896,14 @@ mod tests {
         let snapshot = fixture.runtime.app.snapshot().clone();
         assert_eq!(snapshot.run_state, RunState::Error);
         assert!(
-            snapshot.reason.contains("changed while it was read"),
+            snapshot.reason.contains("cannot read"),
             "{:?}",
             snapshot.reason
         );
 
-        // The next look reads the folder that is there. It starts from
-        // an empty index, and the file comes back down.
+        // The next look reads the folder. It starts from an empty index,
+        // and the file comes back down.
+        std::fs::remove_dir(&marker).expect("the name is free");
         let back = fixture.tick_until(6_000, |fixture| {
             fixture.watch_root.join("kept.txt").is_file()
         });
@@ -20579,44 +20911,6 @@ mod tests {
         assert!(!fixture.runtime.first_local_check_pending);
         assert!(fixture.cloud_root.join("kept.txt").is_file());
         assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
-    }
-
-    /// A root known by nothing that the user moved while the daemon was
-    /// stopped. The first look that reads it records its place, and the
-    /// queue of the path before goes, the scan of the start with it. The
-    /// scan runs all the same.
-    #[test]
-    fn a_root_known_by_nothing_moved_while_stopped_gets_the_scan_of_the_start() {
-        let mut fixture = BidirectionalFixture::new();
-        fixture.tick(6_000);
-        fixture.write_local("kept.txt", b"kept");
-        fixture.converge(12);
-        known_by_nothing(&mut fixture);
-        let moved = fixture._temp.path().join("moved");
-        std::fs::rename(&fixture.watch_root, &moved).expect("the user moves the folder");
-        fixture.watch_root = moved;
-        std::fs::write(fixture.watch_root.join("added.txt"), b"added while stopped")
-            .expect("write");
-        let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
-        fixture
-            .runtime
-            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
-            .expect("the scan of the start");
-        let synced = fixture.tick_until(1_000, |fixture| {
-            fixture.cloud_root.join("added.txt").is_file()
-        });
-        assert!(synced, "the scan of the start finds the file");
-        assert_eq!(
-            fixture
-                .runtime
-                .state_db()
-                .state(constants::state::LOCAL_ROOT_PATH_KEY)
-                .expect("read")
-                .map(|entry| entry.value),
-            vapor_shared::paths::canonicalize(&fixture.watch_root)
-                .ok()
-                .map(|path| path.display().to_string())
-        );
     }
 
     #[test]

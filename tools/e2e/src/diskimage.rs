@@ -21,6 +21,9 @@ pub enum ImageFs {
     ExFat,
     /// FAT32: as exFAT, with no file over 4 GiB.
     Fat32,
+    /// FAT32 with no serial number: nothing on the disk tells its top
+    /// folder from the one of another disk.
+    Fat32NoSerial,
 }
 
 impl ImageFs {
@@ -29,7 +32,7 @@ impl ImageFs {
             ImageFs::ApfsCaseSensitive => "Case-sensitive APFS",
             ImageFs::Apfs => "APFS",
             ImageFs::ExFat => "ExFAT",
-            ImageFs::Fat32 => "MS-DOS FAT32",
+            ImageFs::Fat32 | ImageFs::Fat32NoSerial => "MS-DOS FAT32",
         }
     }
 }
@@ -107,6 +110,12 @@ impl DiskImage {
                 "hdiutil create failed: {}",
                 String::from_utf8_lossy(&create.stderr)
             )));
+        }
+        if fs == ImageFs::Fat32NoSerial
+            && let Err(failure) = clear_fat32_serial(&image_path)
+        {
+            let _ = std::fs::remove_file(&image_path);
+            return Err(failure);
         }
         let mut image = Self {
             image_path,
@@ -203,6 +212,35 @@ impl DiskImage {
         self.attached = false;
         let _ = std::fs::remove_dir(&self.mount_point);
     }
+}
+
+/// Clears the serial number in the two boot sectors of the first
+/// partition of a raw FAT32 image. No tool of macOS formats a disk
+/// without one.
+fn clear_fat32_serial(image_path: &Path) -> Result<(), Failure> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    const SECTOR: u64 = 512;
+    let mut image = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(image_path)?;
+    let mut sector = [0u8; SECTOR as usize];
+    image.read_exact(&mut sector)?;
+    let mut first = [0u8; 4];
+    first.copy_from_slice(&sector[454..458]);
+    let partition = u64::from(u32::from_le_bytes(first));
+    image.seek(SeekFrom::Start(partition * SECTOR))?;
+    image.read_exact(&mut sector)?;
+    if &sector[82..90] != b"FAT32   " {
+        return Err(Failure::new("the disk image holds no FAT32 volume"));
+    }
+    let backup = u64::from(u16::from_le_bytes([sector[50], sector[51]]));
+    for boot_sector in [partition, partition + backup] {
+        image.seek(SeekFrom::Start(boot_sector * SECTOR + 67))?;
+        image.write_all(&[0; 4])?;
+    }
+    Ok(())
 }
 
 impl Drop for DiskImage {

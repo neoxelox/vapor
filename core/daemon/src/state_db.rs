@@ -5155,6 +5155,12 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// The rows that this connection inserted, changed, and deleted.
+    #[cfg(test)]
+    pub(crate) fn rows_written(&self) -> u64 {
+        self.connection.total_changes()
+    }
+
     /// Number of paths the sync index knows.
     #[cfg(test)]
     pub fn sync_index_count(&self) -> Result<usize, StateDbError> {

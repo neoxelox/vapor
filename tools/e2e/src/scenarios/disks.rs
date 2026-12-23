@@ -105,6 +105,22 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: local_root_on_a_full_card,
         },
+        Scenario {
+            id: "S244",
+            name: "read-only-local-root-holds",
+            proves: "a local folder that is the top folder of a read-only FAT32 card with no serial number, which nothing tells from another card, holds its profile: nothing syncs, and vapor status --json says why; connected writable one time, it syncs both ways, and read-only again it syncs on with no question; another such card at its path asks root-replaced and no file leaves the cloud",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: read_only_local_root_holds,
+        },
+        Scenario {
+            id: "S245",
+            name: "held-local-root-ejected",
+            proves: "a confirmed push-only profile that holds for a full card with no serial number makes no folder when the card is ejected, asks root-missing, and leaves the cloud folder as it is; when the card is back and has room, the mirror asks for its confirmation again before it runs",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: held_local_root_ejected,
+        },
     ]
 }
 
@@ -350,6 +366,173 @@ fn local_root_on_a_full_card(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.keep_alive(Box::new(card));
     ctx.keep_alive(Box::new(other));
+    Ok(())
+}
+
+/// Longer than the wait for a check of a root, so a folder that the
+/// check takes has time to sync.
+const PAST_A_ROOT_CHECK: Duration =
+    Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 8);
+
+/// Waits until `vapor status --json` says that the profile holds for
+/// its local folder, with `flags` on its row, and why.
+fn wait_held_local_root(
+    ctx: &Ctx,
+    local: &Path,
+    flags: impl Fn(&vapor_ipc::ProfileStatus) -> bool,
+) -> Result<(), Failure> {
+    let local = local.display().to_string();
+    let cli = ctx.cli();
+    wait::wait_until(
+        CONVERGE_TIMEOUT,
+        "the profile to hold for its local folder",
+        || {
+            cli.status().is_some_and(|status| {
+                status.profiles.iter().any(|profile| {
+                    flags(profile)
+                        && profile.run.state == "error"
+                        && profile.run.reason.contains(&local)
+                })
+            })
+        },
+    )
+}
+
+fn read_only_local_root_holds(ctx: &mut Ctx) -> Result<(), Failure> {
+    let mut home = ctx.primary.clone();
+    let mut card = DiskImage::create(&ctx.sandbox.root, "card", 40, ImageFs::Fat32NoSerial)?;
+    home.local = card.mount_point.clone();
+    let names = ["a.txt", "docs/b.txt"];
+    for name in names {
+        write_file(&home.local.join(name), format!("{name}\n"))?;
+    }
+    let only_in_cloud = home.cloud.join("only-in-cloud.txt");
+    write_file(&only_in_cloud, "cloud\n")?;
+    // FAT32 keeps no mode: each file on the card reads as executable.
+    crate::scenarios::sync::set_mode(&only_in_cloud, 0o755)?;
+    let mut other = other_card(ctx, ImageFs::Fat32NoSerial)?;
+    card.disconnect();
+    card.connect_read_only()?;
+    ctx.register_home(home.clone());
+    ctx.allow_warning("Nothing tells the local root from another folder");
+    ctx.allow_warning("Sync root is missing");
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    wait::hold_for(
+        PAST_A_ROOT_CHECK,
+        "nothing goes from the read-only card to the cloud",
+        || names.iter().all(|name| !home.cloud.join(name).exists()),
+    )?;
+    wait_held_local_root(ctx, &home.local, |profile| {
+        profile.local_root_unknown && !profile.local_root_full
+    })?;
+
+    // The user turns the write protection off for one connection.
+    let marker = home.local.join(constants::provider::ROOT_MARKER_FILE_NAME);
+    card.disconnect();
+    card.connect()?;
+    ctx.wait_exists(&marker, CONVERGE_TIMEOUT)?;
+    for name in names.iter().chain(&["only-in-cloud.txt"]) {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    let cli = ctx.cli();
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // Read-only again, the card is known by its marker.
+    card.disconnect();
+    card.connect_read_only()?;
+    wait::hold_for(
+        PAST_A_ROOT_CHECK,
+        "the cloud keeps the files of the card",
+        || names.iter().all(|name| home.cloud.join(name).is_file()),
+    )?;
+    wait_no_open_question(&cli, "no question about the card with its marker")?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ensure!(
+        cli.status().is_some_and(|status| status
+            .profiles
+            .iter()
+            .all(|profile| !profile.local_root_unknown)),
+        "the profile still holds for a card that has its marker"
+    );
+
+    swap_cards(ctx, &mut card, &mut other, true, &names, &home.cloud)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(card));
+    ctx.keep_alive(Box::new(other));
+    Ok(())
+}
+
+fn held_local_root_ejected(ctx: &mut Ctx) -> Result<(), Failure> {
+    let mut home = ctx.primary.clone();
+    let mut card = DiskImage::create(&ctx.sandbox.root, "card", 40, ImageFs::Fat32NoSerial)?;
+    home.local = card.mount_point.clone();
+    write_file(&home.local.join("a.txt"), "a\n")?;
+    let uploaded = home.cloud.join("a.txt");
+    let only_in_cloud = home.cloud.join("only-in-cloud.txt");
+    write_file(&only_in_cloud, "cloud\n")?;
+    let cloud_is_untouched = || only_in_cloud.is_file() && !uploaded.exists();
+    let filler = home
+        .local
+        .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+        .join("filler.bin");
+    fs::create_dir_all(filler.parent().expect("the filler has a folder"))?;
+    fill_volume_but(&filler, 0)?;
+    ctx.register_home(home.clone());
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
+    ctx.allow_warning("Nothing tells the local root from another folder");
+    ctx.allow_warning("Sync root is missing");
+    ctx.configure_scope(&home)?;
+    let cli = ctx.cli();
+    cli.config_set(
+        constants::config::KEY_SYNC_MODE,
+        constants::sync_mode::PUSH_ONLY,
+    )?;
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    ctx.confirm_one_way(&home)?;
+    wait_held_local_root(ctx, &home.local, |profile| profile.local_root_full)?;
+
+    // The card is ejected. An empty folder in its place would be the
+    // source of the mirror.
+    card.disconnect();
+    wait::hold_for(
+        PAST_A_ROOT_CHECK,
+        "the cloud keeps its file, and no folder comes in place of the card",
+        || cloud_is_untouched() && !home.local.exists(),
+    )?;
+    crate::scenarios::resilience::wait_open_decision(
+        &cli,
+        constants::decision::KIND_ROOT_MISSING,
+        Duration::from_secs(60),
+    )?;
+
+    // The card is back, and has room for the marker.
+    card.connect()?;
+    fs::remove_file(&filler)?;
+    ctx.wait_exists(
+        &home.local.join(constants::provider::ROOT_MARKER_FILE_NAME),
+        CONVERGE_TIMEOUT,
+    )?;
+    crate::scenarios::resilience::wait_open_decision(
+        &cli,
+        constants::decision::KIND_ONE_WAY_MODE,
+        Duration::from_secs(60),
+    )?;
+    wait::hold_for(
+        Duration::from_secs(5),
+        "the mirror waits for its confirmation",
+        cloud_is_untouched,
+    )?;
+    ctx.confirm_one_way(&home)?;
+    ctx.wait_absent(&only_in_cloud, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&uploaded, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(card));
     Ok(())
 }
 

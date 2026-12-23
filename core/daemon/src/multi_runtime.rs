@@ -823,10 +823,14 @@ impl MultiProfileRuntime {
                     continue;
                 }
                 // Nothing but a marker would tell the folder from another
-                // one later: the answer waits for room.
-                LocalRootLook::Adopted(Err(no_marker)) if no_marker.waits_for_room() => (
+                // one later: the answer waits until the folder takes it.
+                LocalRootLook::Adopted(Err(no_marker)) if no_marker.folder.is_none() => (
                     RootHold::Take,
-                    format!("the disk is full ({})", no_marker.cause),
+                    if no_marker.full {
+                        format!("the disk is full ({})", no_marker.cause)
+                    } else {
+                        format!("the folder takes no marker of Vapor ({})", no_marker.cause)
+                    },
                 ),
                 LocalRootLook::Adopted(adopted) => {
                     let sync_mode = self.slots[slot_index].profile.scope.sync_mode;
@@ -2780,7 +2784,11 @@ impl MultiProfileRuntime {
                 mirror: vapor_ipc::MirrorCounts { reverts, deletes },
                 suspended: slot.failed.is_some(),
                 sign_in_required: slot.runtime.sign_in_required(),
-                local_root_full: slot.runtime.local_root_full(),
+                local_root_unknown: slot.runtime.local_root_unknown().is_some(),
+                local_root_full: slot
+                    .runtime
+                    .local_root_unknown()
+                    .is_some_and(|unknown| unknown.full),
                 ignored_paths: slot.runtime.ignored_paths(),
                 other_volume_folder_count,
                 other_volume_folders,
@@ -3299,6 +3307,13 @@ fn compose_slot(
             return retried_placeholder(composer, profile, reason);
         }
     };
+    if let Some(local_root) = profile.scope.local_root.as_deref()
+        && let Err(error) =
+            crate::root_identity::leave_an_unknown_local_root(&mut state_db, local_root, now)
+    {
+        let reason = format!("the state database cannot be written: {error}");
+        return retried_placeholder(composer, profile, reason);
+    }
     // The folder of a first contact is made here, where a refusal of
     // the system can hold the profile with its cause. An adopted root
     // that is gone is left to the runtime: nothing makes it again on
@@ -5055,6 +5070,106 @@ mod tests {
                 .as_deref(),
             Some("withdrawn")
         );
+    }
+
+    /// The user gives a profile another local folder while it holds for
+    /// one that nothing tells apart, as the status advises: that is a
+    /// first contact, with no question and no deletion.
+    #[test]
+    fn a_profile_that_holds_for_its_local_root_takes_another_folder_with_no_question() {
+        use vapor_shared::constants::state;
+        let (temp, clock, local_root) = synced_profile_in(SyncMode::TwoWay);
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let now = clock.now_system();
+        db.set_state(state::LOCAL_ROOT_IDENTITY_KEY, "", now)
+            .expect("no identity");
+        db.delete_state(state::LOCAL_ROOT_MARKER_KEY)
+            .expect("no marker");
+        let held = vapor_shared::paths::canonicalize(temp.path())
+            .expect("canonical")
+            .join("home/card");
+        db.set_state(
+            state::LOCAL_ROOT_PATH_KEY,
+            held.to_str().expect("text"),
+            now,
+        )
+        .expect("the path before");
+        drop(db);
+        std::fs::remove_dir_all(&local_root).expect("not the folder of the run before");
+        std::fs::create_dir_all(&local_root).expect("the chosen folder");
+        std::fs::write(local_root.join("chosen.txt"), b"chosen").expect("its file");
+
+        let mut multi = start_one_profile(&temp, &clock, SyncMode::TwoWay);
+        let cloud_root = temp.path().join("cloud");
+        for _ in 0..30 {
+            clock.advance(Duration::from_secs(6));
+            clock.advance_system(Duration::from_secs(6));
+            multi.tick_all(clock.now_system());
+        }
+        let runtime = multi.runtime_for("default").expect("runtime");
+        assert_eq!(runtime.app().snapshot().run_state, RunState::Running);
+        assert_eq!(runtime.state_db().decisions_tally().expect("tally").open, 0);
+        assert!(cloud_root.join("chosen.txt").is_file());
+        assert!(cloud_root.join("kept.txt").is_file(), "nothing is deleted");
+        assert!(local_root.join("kept.txt").is_file(), "the sides merge");
+    }
+
+    /// A `recreate` answer whose folder takes no marker, and that nothing
+    /// tells from another one, waits with the cause in the status.
+    #[test]
+    fn a_recreate_answer_waits_for_the_marker_of_a_folder_that_nothing_tells_apart() {
+        use crate::root_identity::{ADOPT_FAILS, DiskHooks, NO_FOLDER_TIME};
+        let _hooks = DiskHooks;
+        let (temp, clock, mut multi, local_root) = parked_profile_in(SyncMode::TwoWay);
+        let mut db = DurableStateDb::open(temp.path().join("state/profiles/default/vapor.sqlite"))
+            .expect("open");
+        let decision = db
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+            .expect("a root-missing question");
+        db.resolve_decision(
+            decision.id,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("recreate");
+        drop(db);
+        NO_FOLDER_TIME.set(true);
+        ADOPT_FAILS.set(Some(std::io::ErrorKind::ReadOnlyFilesystem));
+        let ticks = |multi: &mut MultiProfileRuntime| {
+            for _ in 0..12 {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                multi.tick_all(clock.now_system());
+            }
+        };
+        ticks(&mut multi);
+        let runtime = multi
+            .runtime_for("default")
+            .expect("composed on the folder that the answer made");
+        assert!(
+            runtime
+                .state_db()
+                .decision_waits_to_be_applied(decision.id)
+                .expect("read"),
+            "the answer is not applied yet"
+        );
+        let snapshot = runtime.app().snapshot().clone();
+        assert_eq!(snapshot.run_state, RunState::Error);
+        assert!(
+            snapshot.reason.contains("from another one"),
+            "{:?}",
+            snapshot.reason
+        );
+        assert!(!local_root.join("kept.txt").exists());
+
+        ADOPT_FAILS.set(None);
+        ticks(&mut multi);
+        assert!(local_root.join("kept.txt").is_file(), "the cloud fills it");
     }
 
     #[test]

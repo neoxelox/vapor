@@ -2927,20 +2927,53 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   device of the volume. The record holds a digest of the mark and never
   the mark: the evidence of a question shows the record, and a mark can
   name a card of the user. A full card does not wait for room at the
-  first contact, because its mark tells it from another card. A top
-  folder with no creation time on a volume with no mark (Windows reads
-  none yet) has nothing but a marker. When its disk is full at the
-  first contact, the profile waits for room and syncs nothing: the
-  status says that the disk is full, and `vapor status --json` sets
-  `localRootFull` on the profile. When its volume is read-only, it can
-  never take a marker: the profile adopts it with nothing to compare,
-  and another disk at its path reads as the same root. A root that a
-  build before this one adopted with no marker and no record of its
-  folder gets either one at the first check that can make it, and its
-  sync index starts again: nothing told that folder from another one
-  before. At a start, such a profile leases nothing before that check.
-  The empty folder that a waiting `recreate` answer made is the
-  answer's: a check only reads it, and the answer gives it its marker.
+  first contact, because its mark tells it from another card.
+- **A local root that nothing tells from another folder.** Some folders
+  take no marker, and have no creation time and no volume mark: the top
+  folder of a read-only or full FAT disk with no serial number, and
+  each folder of a disc or a disc image (macOS gives those no creation
+  time and no mark). On Linux it is a folder whose file system keeps no
+  creation time (`statx` gives none), when it is not the top folder of
+  a volume with a mark. On Windows no volume has a mark yet. Another
+  disk at the path of such a folder would read as the same root, and
+  the files of the first one as deletions. So the profile holds until
+  the folder takes its marker one time (owner, 2026-12-23):
+  - **The state** is an empty identity with no record of the folder. It
+    is written at the first look that finds nothing to compare, so a
+    restart keeps the hold. No work is leased, polled, or scanned, and
+    neither the guard of the tick nor the one of a worker takes any
+    folder for the root.
+  - **The status** is an error that names the folder, the cause, and
+    what to do. `vapor status --json` sets `localRootUnknown` on the
+    profile, and `localRootFull` too when the cause is a full disk. No
+    question opens, because no answer could end the hold. A disc can
+    never take a marker, and the reason then says to choose another
+    folder.
+  - **Each root check** has a worker try the marker again. It writes
+    only into a folder that nothing tells apart either. A folder with a
+    creation time or a mark is another folder and gets the
+    `root-replaced` question: the empty folder under the mount point of
+    an ejected card is one, and a mirror over it would empty the cloud
+    folder. With no folder at the path, the profile asks
+    `root-missing`, and makes none.
+  - **The end.** When the marker lands, the profile takes the folder as
+    an answer takes one: the sync index and the queued deletions go,
+    the next scan merges with no deletion, and a one-way mode asks for
+    its confirmation again. Nothing proves that this is the folder that
+    the profile or the user knew. From then on the marker tells the
+    folder, also when its disk is read-only again.
+  - **An answer** that meets such a folder (`reattach`, `recreate`)
+    waits until the marker lands. The empty folder that a waiting
+    `recreate` answer made is the answer's: a check only reads it, and
+    the answer gives it its marker.
+  - **Another path.** The profile adopted nothing at the path before,
+    so another folder that the user gives it is a first contact, with
+    no question. What the state database holds about the path before
+    goes when the profile is composed.
+
+  A root that an older build adopted with no marker and no record of
+  its folder has the same state. When its folder has a creation time or
+  a mark, the profile asks `root-replaced` once.
 - **Where the adopted root is.** Next to each identity the profile
   records the place of the root (`root_identity.local_path`,
   `root_identity.cloud_path`): the local root with its links resolved,
@@ -3245,6 +3278,7 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   root with no marker is compared, on the tick and on a worker, by the
   number and the creation time of its folder, which its metadata
   gives, or by the mark of its volume for the top folder of a card.
+  With neither, no folder passes the check.
   The cloud side has the same check before each
   local removal that a cloud state asks for: the worker that finds the
   cloud object gone then reads the identity of the cloud root
@@ -3329,7 +3363,8 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   `recreate` of a parked profile) ends the confirmation
   (`one_way.acknowledged`) in the one write that records the new
   identity, and the profile holds behind a new `one-way-mode`
-  question. The question about the pair before goes in that write,
+  question. So does the write that gives its marker to a root that
+  nothing told from another folder. The question about the pair before goes in that write,
   and so does an answer to it that was given and not applied yet: it
   was for the folder before. A stop after the answer finds no
   confirmation, so the next start holds too. Nothing is removed or

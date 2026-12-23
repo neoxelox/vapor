@@ -162,7 +162,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "queued": 0, "failed": 0, "blocked": 1, "decisions": 1,
       "decisionsRevision": 1795364849500,
       "mirror": { "reverts": 0, "deletes": 0 },
-      "suspended": false, "signInRequired": false, "localRootFull": false,
+      "suspended": false, "signInRequired": false,
+      "localRootUnknown": false, "localRootFull": false,
       "ignoredPaths": 214,
       "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Vapor/Backup"],
       "waitingForWriter": { "local": 1, "cloud": 0 },
@@ -245,12 +246,12 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   missing and Vapor waits for it (`run.reason` says which). A profile
   that could not be composed at all is listed the same way.
   `signInRequired` means the provider refused its sign-in.
-  `localRootFull` means the disk of the local folder was full at the
-  first contact, and only a root marker would tell the folder from
-  another one (a top folder with no creation time, on a volume with no
-  mark): nothing syncs until the disk has room, and
-  `run.reason` says that the disk is full (`data-flow.md` §Root
-  identity).
+  `localRootUnknown` means the local folder takes no root marker, and
+  nothing else tells it from another folder (no creation time, on a
+  volume with no mark): nothing syncs until the folder takes the marker
+  one time, and `run.reason` says why and what to do. `localRootFull`
+  comes with it when the cause is a disk with no room: the hold ends
+  when the disk has room (`data-flow.md` §Root identity).
 - `throttle` on a profile row is the state and the reason of the
   throttle of that profile. Each profile has its own controller, so a
   row can differ from the `throttle` at the top. A profile that does not

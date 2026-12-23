@@ -99,6 +99,10 @@ sixth.
 | D7 | Fuzz targets for the parsers run on the nightly toolchain in the perf gate job only, with the reason in the toolchain document. The `loom` task is closed with no build, because the two types that it names hold a `Mutex` each (owner, 2026-11-29). |
 | D8 | The `filesystem` provider pairs a renamed folder by the inode of the folder and a check of the content, on a volume that keeps inodes. Files, and folders on other volumes, work file by file as before (owner, 2026-11-29). D8 replaces D10 of `2026-11-25-cloud-folder-rename.md` for folders. |
 
+A later ruling on a local root with no marker is D86 of
+`2026-11-29-mac-app-ux.md`: when nothing tells the folder from another
+one, its profile holds until the folder takes the marker.
+
 ### Round 2, 2026-11-29
 
 Two cases that the build of D8 of
