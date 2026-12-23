@@ -239,11 +239,15 @@ public struct VaporConfiguration: Codable, Equatable, Sendable {
 public enum VaporConfigurationStoreError: Error, CustomStringConvertible {
   /// `vapor.json` exists but is not a JSON object the app can read.
   case unreadableFile(String)
+  /// A group of `vapor.json` is not an object: the path, then the key.
+  case notAGroup(String, String)
 
   public var description: String {
     switch self {
     case .unreadableFile(let path):
       return "\(path) cannot be read; fix or remove it before changing settings"
+    case .notAGroup(let path, let group):
+      return "`\(group)` in \(path) is not an object; fix or remove it before changing settings"
     }
   }
 }
@@ -365,6 +369,49 @@ public final class VaporConfigurationStore {
         "keys": keys.sorted().joined(separator: ","),
       ]
     )
+  }
+
+  /// Writes one field of a group of `vapor.json`, such as
+  /// `trash.retentionDays`, under the same lock, and returns the group as
+  /// written. The other fields of the group and every other key keep the
+  /// value on disk. `nil` removes the field, which then takes its
+  /// default. A group that is not an object is the user's to fix and is
+  /// never overwritten.
+  @discardableResult
+  public func saveField(_ field: String, of group: String, as value: JSONValue?) throws
+    -> JSONValue
+  {
+    let vaporDirectoryURL = resolveVaporDirectoryURL()
+    try VaporPaths.prepareRuntimeDirectories(
+      vaporDirectoryURL: vaporDirectoryURL,
+      fileManager: fileManager
+    )
+    let configurationURL = VaporPaths.configurationFileURL(vaporDirectoryURL: vaporDirectoryURL)
+    var written = JSONValue.null
+    try withConfigurationLock(configurationURL) {
+      var document = try readDocument(at: configurationURL)
+      var fields: [String: JSONValue]
+      switch document[group] {
+      case nil:
+        fields = [:]
+      case .object(let existing):
+        fields = existing
+      default:
+        throw VaporConfigurationStoreError.notAGroup(configurationURL.path, group)
+      }
+      fields[field] = value
+      written = .object(fields)
+      document[group] = written
+      var data = try encoder.encode(document)
+      data.append(contentsOf: Array("\n".utf8))
+      try data.write(to: configurationURL, options: .atomic)
+      try VaporPaths.ensurePrivateFile(at: configurationURL, fileManager: fileManager)
+    }
+    logger.info(
+      "Persisted vapor configuration",
+      metadata: ["config_path": configurationURL.path, "keys": "\(group).\(field)"]
+    )
+    return written
   }
 
   /// The file as a JSON object: empty when it is missing or blank.

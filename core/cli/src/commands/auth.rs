@@ -323,6 +323,15 @@ pub fn pending_provider(
         .map(|account| account.provider))
 }
 
+/// What `vapor auth logout --json` did. Each sign-in of the profile is
+/// gone either way; `removed` says whether there was one.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedOut {
+    pub profile_id: String,
+    pub removed: bool,
+}
+
 /// Whose account a profile is signed in to. No file and no log has it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -469,7 +469,8 @@ enum ProfilesAction {
         /// the id that the profile gets.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// The cloud provider: `filesystem` (the default) or `gdrive`.
+        /// The cloud provider: `filesystem` or `gdrive` (default: the
+        /// one of the profile `--id`, else `filesystem`).
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
         /// The folder on this device.
@@ -478,7 +479,8 @@ enum ProfilesAction {
         /// The folder in the cloud.
         #[arg(long, value_name = "PATH")]
         cloud: Option<String>,
-        /// `two-way` (the default), `pull-only`, or `push-only`.
+        /// `two-way`, `pull-only`, or `push-only` (default: the one of
+        /// the profile `--id`, else `two-way`).
         #[arg(long, value_name = "MODE")]
         mode: Option<String>,
         /// Read the options from stdin, as one JSON object with their
@@ -510,7 +512,12 @@ enum ProfilesAction {
     /// show; the id stays.
     Rename {
         id: String,
-        name: String,
+        #[arg(required_unless_present = "stdin")]
+        name: Option<String>,
+        /// Read the name from stdin, as the JSON object `{"name": ...}`.
+        /// The name keeps its accents as they are.
+        #[arg(long)]
+        stdin: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -542,6 +549,11 @@ enum ProfilesAction {
         /// confirmation before it runs.
         #[arg(long, value_name = "MODE")]
         mode: Option<String>,
+        /// Read `provider`, `local`, `cloud`, and `mode` from stdin, as
+        /// one JSON object with their names. A path keeps its accents
+        /// as they are.
+        #[arg(long)]
+        stdin: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -697,6 +709,9 @@ enum AuthAction {
         /// The profile to sign out (default: the only profile).
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show which profiles are signed in. Never prints a token.
     Status {
@@ -1451,26 +1466,66 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
         ProfilesAction::Disable { id, json } => {
             change_profile(&path, &id, profiles_cmd::Change::Disable, json)
         }
-        ProfilesAction::Rename { id, name, json } => {
+        ProfilesAction::Rename {
+            id,
+            mut name,
+            stdin,
+            json,
+        } => {
+            if stdin
+                && let Err(refusal) =
+                    values::fill_from(&mut std::io::stdin().lock(), &mut [("name", &mut name)])
+            {
+                return refuse(refusal, json);
+            }
+            let Some(name) = name else {
+                return refuse(
+                    refusal::Refusal {
+                        code: vapor_shared::constants::auth::REFUSAL_INVALID_REQUEST,
+                        message: "--stdin gave no `name`".to_string(),
+                    },
+                    json,
+                );
+            };
             change_profile(&path, &id, profiles_cmd::Change::Rename(name), json)
         }
         ProfilesAction::Set {
             id,
-            provider,
-            local,
-            cloud,
-            mode,
+            mut provider,
+            mut local,
+            mut cloud,
+            mut mode,
+            stdin,
             json,
             limits,
         } => {
+            // A cloud folder on stdin has the letters that it is to
+            // have. One that was typed takes those of the cloud.
+            let typed = cloud.is_some();
+            if stdin
+                && let Err(refusal) = values::fill_from(
+                    &mut std::io::stdin().lock(),
+                    &mut [
+                        ("provider", &mut provider),
+                        ("local", &mut local),
+                        ("cloud", &mut cloud),
+                        ("mode", &mut mode),
+                    ],
+                )
+            {
+                return refuse(refusal, json);
+            }
             let config = vapor_shared::config::load_from(&path).config;
             let cloud = match (cloud, auth_cmd::select_profile(&config, Some(&id))) {
-                (Some(typed), Ok(profile)) => {
+                (Some(given), Ok(profile)) if typed => {
                     let account = auth_cmd::Account {
                         profile_id: id.clone(),
                         provider: provider.clone().unwrap_or(profile.provider_kind),
                     };
-                    Some(stored_cloud(&account, typed, json).map_err(|refusal| refusal.message)?)
+                    match stored_cloud(&account, given, json) {
+                        Ok(cloud) => Some(cloud),
+                        Err(refusal) => return refuse(refusal, json),
+                    }
                 }
                 // The command refuses an id that no profile has.
                 (cloud, _) => cloud,
@@ -1626,7 +1681,31 @@ fn change_profile(
     change: profiles_cmd::Change,
     json: bool,
 ) -> Result<ExitCode, String> {
-    let outcome = profiles_cmd::change(config_path, id, &change).map_err(|e| e.to_string())?;
+    let mut outcome = match profiles_cmd::change(config_path, id, &change) {
+        Ok(outcome) => outcome,
+        Err(error) => return refuse(refusal::Refusal::from(error), json),
+    };
+    // A surface shows the warning of a one-way mode right after the
+    // change that makes the profile wait for it.
+    let starts = matches!(
+        change,
+        profiles_cmd::Change::Enable | profiles_cmd::Change::Set(_)
+    );
+    if json && starts {
+        match profiles_cmd::open_question(
+            config_path,
+            &profiles_cmd::ProfileStorage::of_this_install(),
+            id,
+            std::time::SystemTime::now(),
+        ) {
+            Ok(question) => outcome.question = question,
+            Err(refusal) => eprintln!(
+                "vapor: note: the question about profile {id} cannot be written now, and the \
+                 daemon asks it when it starts: {}",
+                refusal.message
+            ),
+        }
+    }
     if json {
         println!(
             "{}",
@@ -2129,8 +2208,9 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
     let json = match &action {
         AuthAction::Login { json, .. }
         | AuthAction::Status { json, .. }
-        | AuthAction::Account { json, .. } => *json,
-        AuthAction::Logout { .. } | AuthAction::Expired { .. } => false,
+        | AuthAction::Account { json, .. }
+        | AuthAction::Logout { json, .. } => *json,
+        AuthAction::Expired { .. } => false,
     };
     // With no file that names the profiles, each sign-in would read as
     // one that is for no profile.
@@ -2239,13 +2319,27 @@ fn run_auth(
                 ))
             }
         }
-        AuthAction::Logout { profile } => {
+        AuthAction::Logout { profile, json } => {
+            // The stand-in store holds nothing: a sign-out from it would
+            // say that there was none to remove.
+            if let Some(reason) = no_store {
+                return Err(refusal::Refusal {
+                    code: vapor_shared::constants::auth::REFUSAL_STORE_UNAVAILABLE,
+                    message: format!("this host keeps no sign-in: {reason}"),
+                });
+            }
             let profile = auth_cmd::logout_target(store.as_ref(), config, profile.as_deref())?;
-            Ok(if auth_cmd::logout_from(store.as_ref(), &profile)? {
-                format!("Signed profile {profile} out.")
+            let removed = auth_cmd::logout_from(store.as_ref(), &profile)?;
+            if json {
+                print_json(serde_json::to_string_pretty(&auth_cmd::SignedOut {
+                    profile_id: profile,
+                    removed,
+                }))
+            } else if removed {
+                Ok(format!("Signed profile {profile} out."))
             } else {
-                format!("Profile {profile} was not signed in.")
-            })
+                Ok(format!("Profile {profile} was not signed in."))
+            }
         }
         AuthAction::Status { profile, json } => {
             let report = auth_cmd::AuthStatusReport {

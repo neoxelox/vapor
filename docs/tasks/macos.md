@@ -34,10 +34,6 @@ The Diagnostics pane shows, for the selected profile, each file that
 cannot sync, the pace and the limits, the work in progress, and the
 ignored paths.
 
-- [ ] M3-10 The `trash` settings in Settings: `enabled`,
-      `retentionDays`, `useSystem`. The Trash pane itself is built: it
-      lists, restores, and empties.
-
 Exit gate:
 
 - User can understand "what is happening" and "why" from the app without
@@ -49,34 +45,14 @@ Exit gate:
 
 ## Profiles UX
 
-- [ ] M4-1 App UI flows to create, rename, enable/disable, and
-      delete profiles; bind each profile to a provider + authenticated
-      account. The create flow is the setup window, which Settings
-      opens with `AppShellViewModel.openSetup()`; the others drive `vapor profiles enable`,
-      `disable`, `rename`, and `remove`, and a running daemon takes
-      each with no restart.
-- [ ] M4-2 Settings UI for profile-scoped override knobs (sync roots,
-      ignore rules, resource ceilings, idle-boost, and the per-profile
-      `syncMode` selector: `two-way` / `pull-only` / `push-only`). Surface
-      each profile's effective mode and its mirror-driven revert/delete
-      counts.
-- [ ] M4-3 The delete flow of a profile in the app: one alert that says
-      what goes and what stays, then `vapor profiles remove --yes --json`,
-      which runs with the daemon up and leaves the other profiles alone.
-      The app shows the trash folders that the answer names, and a
-      removal that is not over with what it waits for
-      (`core/cli/README.md`).
-- [ ] M4-5 Strict-mirror safety UX for the one-way modes. The daemon
-      already holds a one-way profile behind a `one-way-mode` decision
-      until its warning is acknowledged. The Decisions pane shows that
-      question, with the destructive-action confirmation that Apple HIG
-      asks for, and the setup of a profile asks it after Start. What is
-      left is the same where Settings changes the mode.
-      The copy states what cannot be undone, in the words of
-      `docs/architecture/sync-modes.md` §Safety: the local trash keeps
-      what a mirror removes on this device, each provider keeps what a
-      mirror removes in the cloud in a trash, and an overwrite has no
-      undo.
+- [ ] M4-6 Change the provider of a profile from Settings, with the
+      onboarding steps for a profile that exists: the provider, its
+      sign-in, and the cloud folder. The CLI needs two changes first:
+      a sign-in for another provider of a profile that exists, which
+      waits for the switch (`vapor auth login --profile <id> --provider
+      <other>` refuses it today), and a `vapor profiles set --provider`
+      that removes the sign-in of the old provider, as `add` and `init`
+      do.
 
 Exit gate:
 

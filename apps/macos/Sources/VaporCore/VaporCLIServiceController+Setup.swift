@@ -62,10 +62,6 @@ extension VaporCLIServiceController {
     return response.email
   }
 
-  public func signOut(profile: String) throws {
-    _ = try runExpectingSuccess(arguments: ["auth", "logout", "--profile", profile])
-  }
-
   public func check(_ request: ProfileCheckRequest) throws -> ProfileCheck {
     let arguments = ["profiles", "check", "--stdin", "--json"]
     let input = try Self.values([
@@ -146,10 +142,6 @@ extension VaporCLIServiceController {
       data: run(arguments, input: input, timeoutSeconds: Self.lookBoundSeconds),
       arguments: arguments)
     return AddedProfile(id: response.profile.id, question: response.question?.openQuestion)
-  }
-
-  public func setMode(profile: String, mode: String) throws {
-    _ = try runExpectingSuccess(arguments: ["profiles", "set", profile, "--mode", mode, "--json"])
   }
 
   /// How much longer than a look the app waits for `init`, which also

@@ -23,6 +23,13 @@ public final class AppShellViewModel: ObservableObject {
   var ignoredWalk: VaporCLICancellation?
   /// The setup window, while it is open.
   @Published public internal(set) var setup: SetupModel?
+  /// The Profiles tab of the Settings window.
+  @Published public internal(set) var profilesPane = ProfilesPane()
+  /// The `trash` group of `vapor.json`, for the Trash tab of the Settings
+  /// window.
+  @Published public internal(set) var trashSettings: TrashSettings
+  /// The limits of the General tab.
+  @Published public internal(set) var limitSettings: LimitSettings
   let daemonLifecycleManager: DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore
@@ -131,6 +138,11 @@ public final class AppShellViewModel: ObservableObject {
     self.profileSelection = ProfileSelection(lastChosenID: memory.selectedProfile)
     self.configuration = resolvedConfiguration
     self.localization = localizationStore.resolve(languageCode: resolvedConfiguration.language)
+    self.trashSettings = TrashSettings(
+      group: resolvedConfiguration.additionalKeys[VaporConstants.ConfigKeys.trash])
+    self.limitSettings = LimitSettings(
+      limits: resolvedConfiguration.additionalKeys[VaporConstants.ConfigKeys.resourceLimits],
+      idleBoost: resolvedConfiguration.additionalKeys[VaporConstants.ConfigKeys.idleBoost])
 
     // Startup reads must stay in-process (config file only): a read of
     // the daemon spawns the `vapor` CLI, so the state stays `Checking`
@@ -261,6 +273,10 @@ public final class AppShellViewModel: ObservableObject {
 
   public func localized(_ key: String, _ arguments: CVarArg...) -> String {
     localization.formatted(key, arguments)
+  }
+
+  public func localized(_ sentence: CatalogSentence) -> String {
+    localization.formatted(sentence.key, sentence.values.map { $0 as CVarArg })
   }
 
   /// Builds the production lifecycle manager: a thin facade over the

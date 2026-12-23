@@ -19,8 +19,8 @@ use super::keychain::{GUEST_PASSWORD, LOGIN_KEYCHAIN};
 use crate::guest::guest_stage;
 use crate::scenario::{
     CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, MENU_SETTINGS, PROCESS_TIMEOUT,
-    SETTINGS_UNINSTALL, SETTINGS_UNINSTALLING, Scenario, UNINSTALL_CONFIRM, UNINSTALL_EMPTY_TRASH,
-    UNINSTALL_QUIT, UNINSTALL_REFUSED_OK,
+    SETTINGS_UNINSTALL, SETTINGS_UNINSTALLING, Scenario, SettingsTab, UNINSTALL_CONFIRM,
+    UNINSTALL_EMPTY_TRASH, UNINSTALL_QUIT, UNINSTALL_REFUSED_OK,
 };
 use crate::ui::{self, Node, Ui};
 
@@ -463,11 +463,12 @@ fn uninstall_with_the_dialog(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("after")
 }
 
-/// Opens Settings, when it is not open, and the question of "Uninstall
-/// Vapor…".
+/// Opens the General tab of Settings, when it is not on the screen, and
+/// the question of "Uninstall Vapor…".
 fn ask_in_settings(ctx: &Ctx) -> Result<(), Failure> {
     if ctx.app().lacks(SETTINGS_UNINSTALL, None) {
         ctx.click_menu_item(MENU_SETTINGS)?;
+        ctx.settings_tab(SettingsTab::General)?;
     }
     ctx.app().wait(
         SETTINGS_UNINSTALL,

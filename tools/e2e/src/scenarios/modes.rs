@@ -212,6 +212,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: changed_local_folder,
         },
         Scenario {
+            id: "S229",
+            name: "a-mode-set-from-an-app-gives-its-question",
+            proves: "vapor profiles set --stdin --json, as the Settings of an app run it, gives the one-way question in its answer; the daemon that runs asks that same question, with the same id and mark, and removes nothing until it has the answer; the answer by that mark makes the mirror run, and what it removes is in the trash; a change back to two-way gives no question",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_mode_set_from_an_app_gives_its_question,
+        },
+        Scenario {
+            id: "S230",
+            name: "a-new-cloud-folder-from-stdin-keeps-its-letters",
+            proves: "a cloud folder path that names no folder, given to vapor profiles set on stdin as an app gives it, is written in vapor.json and made with the letters that were given, then adopted and filled from the device with no question",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_new_cloud_folder_from_stdin_keeps_its_letters,
+        },
+        Scenario {
             id: "S46",
             name: "type-mismatch-decision",
             proves: "a name that is a file here and a folder in the cloud opens a type-mismatch decision and touches nothing; keep-both moves the file to a conflict name and brings the folder down",
@@ -1788,6 +1804,156 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
         compare_mode: cfg!(unix),
     })?;
     let report = oracle.compare(&home.local, &third)?;
+    ensure!(report.is_clean(), "{}", report.summary(10));
+    ctx.set_oracle(OracleMode::Skip(
+        "the profile ends on another cloud folder; compared explicitly above".to_string(),
+    ));
+    Ok(())
+}
+
+fn a_mode_set_from_an_app_gives_its_question(ctx: &mut Ctx) -> Result<(), Failure> {
+    use vapor_shared::constants::decision::{KIND_ONE_WAY_MODE, OPTION_ENABLE};
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    write_file(&home.local.join("synced.txt"), "synced\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("synced.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let set = ["profiles", "set", "default", "--stdin", "--json"];
+    let answer = cli.json_given(&set, &serde_json::json!({ "mode": "pull-only" }))?;
+    let question = answer["question"].clone();
+    ensure!(
+        answer["changed"] == true
+            && question["kind"] == KIND_ONE_WAY_MODE
+            && question["options"][0]["key"] == OPTION_ENABLE
+            && question["options"][0]["loss"] == "permanent",
+        "the answer of set has no question to show: {answer}"
+    );
+    // The daemon composes the profile again and holds it behind that
+    // same question: there is one, whoever asked first.
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the profile to hold for the answer",
+        || {
+            cli.status().is_some_and(|status| {
+                status.profiles.iter().any(|profile| {
+                    profile.id == "default"
+                        && profile.run.state == "error"
+                        && profile
+                            .run
+                            .reason
+                            .contains("pull-only needs your confirmation")
+                })
+            })
+        },
+    )?;
+    let open = open_decisions(&cli)?;
+    ensure!(
+        open.len() == 1 && open[0]["id"] == question["id"] && open[0]["mark"] == question["mark"],
+        "the daemon asks another question than set gave: {open:?} / {question}"
+    );
+    let only_here = home.local.join("only-here.txt");
+    write_file(&only_here, "a mirror removes me\n")?;
+    wait::hold_for(
+        Duration::from_secs(5),
+        "a mirror with no answer removes nothing",
+        || only_here.exists(),
+    )?;
+
+    // The answer by the mark of the question in the answer of set.
+    cli.json(&[
+        "decisions",
+        "resolve",
+        &question["id"].to_string(),
+        "--profile",
+        "default",
+        "--choose",
+        OPTION_ENABLE,
+        "--mark",
+        question["mark"].as_str().unwrap_or_default(),
+        "--json",
+    ])?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&only_here, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry["originalPath"].as_str() == only_here.to_str())
+        }),
+        "what the mirror removed is not in the trash: {trash}"
+    );
+
+    let back = cli.json_given(&set, &serde_json::json!({ "mode": "two-way" }))?;
+    ensure!(
+        back.get("question").is_none(),
+        "two-way gave a question: {back}"
+    );
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn a_new_cloud_folder_from_stdin_keeps_its_letters(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::folders::ONE_LETTER;
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let parent = ctx.sandbox.root.join("clouds");
+    fs::create_dir_all(&parent)?;
+    let given = parent.join(ONE_LETTER);
+    let given_text = given.to_string_lossy().into_owned();
+    let answer = cli.json_given(
+        &["profiles", "set", "default", "--stdin", "--json"],
+        &serde_json::json!({ "cloud": given_text }),
+    )?;
+    ensure!(
+        answer["profile"]["cloudRoot"].as_str() == Some(given_text.as_str()),
+        "set wrote another cloud folder: {answer}"
+    );
+    ctx.wait_exists(&given.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let open = open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "a new cloud folder opened a question: {open:?}"
+    );
+
+    // The letters, byte for byte: in vapor.json and on the disk.
+    let config: serde_json::Value = serde_json::from_str(&read_string(&home.config_path())?)
+        .map_err(|error| Failure::new(format!("vapor.json does not parse: {error}")))?;
+    let written = config["profiles"][0]["cloudRoot"]
+        .as_str()
+        .or(config["cloudRoot"].as_str());
+    ensure!(
+        written == Some(given_text.as_str()),
+        "vapor.json has other letters: {written:?}"
+    );
+    let made: Vec<Vec<u8>> = fs::read_dir(&parent)?
+        .map(|entry| entry.map(|entry| entry.file_name().as_encoded_bytes().to_vec()))
+        .collect::<Result<_, _>>()?;
+    ensure!(
+        made == vec![ONE_LETTER.as_bytes().to_vec()],
+        "the cloud folder was made with other letters: {made:?}"
+    );
+
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    let report = oracle.compare(&home.local, &given)?;
     ensure!(report.is_clean(), "{}", report.summary(10));
     ctx.set_oracle(OracleMode::Skip(
         "the profile ends on another cloud folder; compared explicitly above".to_string(),

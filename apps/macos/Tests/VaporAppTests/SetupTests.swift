@@ -26,7 +26,7 @@ private func appThatStarts(
   app.controller.profileList = profiles
   app.controller.providerChoices = [filesystem, drive]
   app.controller.pendingSignInList = pending
-  app.controller.accountAnswer = account
+  app.controller.accounts = account.map { ["default": $0] } ?? [:]
   if profiles.isEmpty {
     app.controller.bootstrapResult = .notSetUp
     app.controller.healths = [.notInstalled]
@@ -454,7 +454,7 @@ func aSignInThatWaitedNamesItsAccountAsAfterABrowserSignIn() async throws {
   let added = try await appThatStarts(
     with: [home], pending: [PendingSignIn(profileId: "photos", provider: drive.id)])
   added.controller.checkAnswer = everyFolderIsNew
-  added.controller.accountAnswer = "ana@example.com"
+  added.controller.accounts = ["photos": "ana@example.com"]
   added.viewModel.openSetup()
   let adding = try #require(added.viewModel.setup)
   await settle(added, adding)
@@ -501,7 +501,7 @@ func aOneWayModeAsksAfterStartAndTwoWayEndsTheSetup() async throws {
   setup.useTwoWay()
   await settle(app, setup)
 
-  #expect(app.controller.operations.contains("set-mode(default two-way)"))
+  #expect(app.controller.operations.contains("mode(default two-way)"))
   #expect(app.viewModel.setup == nil)
 }
 

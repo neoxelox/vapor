@@ -12,24 +12,26 @@ struct UninstallSettings: View {
   @ObservedObject var viewModel: AppShellViewModel
 
   var body: some View {
-    HStack {
-      Button(viewModel.localized("settings_uninstall")) {
-        viewModel.prepareUninstall()
+    Section {
+      HStack {
+        Button(viewModel.localized("settings_uninstall")) {
+          viewModel.prepareUninstall()
+        }
+        .disabled(isBusy)
+        .accessibilityIdentifier(AccessibilityID.Settings.uninstall)
+        if viewModel.uninstallFlow == .removing {
+          ProgressView()
+            .controlSize(.small)
+          Text(viewModel.localized("settings_uninstalling"))
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier(AccessibilityID.Settings.uninstalling)
+        }
       }
-      .disabled(isBusy)
-      .accessibilityIdentifier(AccessibilityID.Settings.uninstall)
-      if viewModel.uninstallFlow == .removing {
-        ProgressView()
-          .controlSize(.small)
-        Text(viewModel.localized("settings_uninstalling"))
-          .foregroundStyle(.secondary)
-          .accessibilityIdentifier(AccessibilityID.Settings.uninstalling)
-      }
+    } footer: {
+      Text(viewModel.localized("settings_uninstall_hint"))
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
-    .background(SettingsWindowReader())
-    Text(viewModel.localized("settings_uninstall_hint"))
-      .font(.caption)
-      .foregroundStyle(.secondary)
   }
 
   private var isBusy: Bool {
@@ -123,7 +125,7 @@ private enum SettingsWindow {
 }
 
 /// Names the window that it is in as the one of Settings.
-private struct SettingsWindowReader: NSViewRepresentable {
+struct SettingsWindowReader: NSViewRepresentable {
   func makeNSView(context: Context) -> NSView {
     Reader()
   }

@@ -122,6 +122,9 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   public var ignoredPaths: UInt64?
   /// Files that wait for their writer, on this device and in the cloud.
   public var filesStillWritten: UInt64
+  /// What a one-way mirror changed since the daemon last started the
+  /// profile.
+  public var mirror: MirrorCounts
 
   public init(
     id: String,
@@ -140,7 +143,8 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     signInRequired: Bool = false,
     throttle: Throttle? = nil,
     ignoredPaths: UInt64? = nil,
-    filesStillWritten: UInt64 = 0
+    filesStillWritten: UInt64 = 0,
+    mirror: MirrorCounts = .none
   ) {
     self.id = id
     self.name = name
@@ -159,6 +163,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.throttle = throttle
     self.ignoredPaths = ignoredPaths
     self.filesStillWritten = filesStillWritten
+    self.mirror = mirror
   }
 
   /// A scan of the sync folders waits or runs. A folder with a change
@@ -362,8 +367,10 @@ public protocol LaunchAgentControlling {
   /// account.
   func account(profile: String?) throws -> String?
   /// Removes the sign-in of a profile, also one that waits for its
-  /// profile (`vapor auth logout --profile <profile>`).
-  func signOut(profile: String) throws
+  /// profile (`vapor auth logout --profile <profile> --json`). Returns
+  /// whether there was one.
+  @discardableResult
+  func signOut(profile: String) throws -> Bool
   /// What is at the folders of a profile, and what keeps them from
   /// syncing (`vapor profiles check --stdin --json`).
   func check(_ request: ProfileCheckRequest) throws -> ProfileCheck
@@ -376,8 +383,28 @@ public protocol LaunchAgentControlling {
   func initialize(_ profile: NewProfile, startAtLogin: Bool) throws -> InitReport
   /// Start of "Add profile" (`vapor profiles add --stdin --json`).
   func add(_ profile: NewProfile) throws -> AddedProfile
-  /// Gives a profile another sync mode (`vapor profiles set --mode`).
-  func setMode(profile: String, mode: String) throws
+  /// The removals of profiles that are not over (`removals` of `vapor
+  /// profiles list --json`). Throws when the file cannot be read.
+  func profileRemovals() throws -> [OpenRemoval]
+  /// Gives a profile another name (`vapor profiles rename <id> --stdin
+  /// --json`). Throws the refusal of the CLI, with its code.
+  func rename(profile: String, to name: String) throws -> ProfileChange
+  /// Switches a profile on or off (`vapor profiles enable|disable <id>
+  /// --json`). Off keeps its sync state, its sign-in, and its files.
+  func setEnabled(_ enabled: Bool, profile: String) throws -> ProfileChange
+  /// Sets the sync mode of a profile (`vapor profiles set <id> --stdin
+  /// --json`). To a one-way mode the answer has the confirmation that
+  /// the profile waits for.
+  func setMode(_ mode: String, profile: String) throws -> ProfileChange
+  /// Gives a profile another folder on this device or in the cloud
+  /// (`vapor profiles set <id> --stdin --json`). The path goes on stdin,
+  /// with its own letters.
+  func setFolder(_ folder: SetupFolder, to path: String, profile: String) throws
+    -> ProfileChange
+  /// Removes a profile (`vapor profiles remove <id> --yes --json`). Asks
+  /// nothing: the caller has the confirmation of the user. The files in
+  /// both folders and in the trash stay.
+  func removeProfile(_ profile: String) throws -> RemovedProfile
 }
 
 /// Outcome of a login-item registration attempt, surfaced so the UI
@@ -499,7 +526,7 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
 
   public func account(profile _: String?) throws -> String? { nil }
 
-  public func signOut(profile _: String) throws {}
+  public func signOut(profile _: String) throws -> Bool { false }
 
   public func check(_: ProfileCheckRequest) throws -> ProfileCheck { ProfileCheck() }
 
@@ -517,7 +544,41 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
     AddedProfile(id: profile.id ?? "")
   }
 
-  public func setMode(profile _: String, mode _: String) throws {}
+  public func profileRemovals() throws -> [OpenRemoval] { [] }
+
+  public func rename(profile: String, to name: String) throws -> ProfileChange {
+    ProfileChange(
+      profile: SyncProfile(
+        id: profile, name: name, providerKind: VaporConstants.Provider.defaultKind),
+      changed: false)
+  }
+
+  public func setEnabled(_ enabled: Bool, profile: String) throws -> ProfileChange {
+    ProfileChange(
+      profile: SyncProfile(
+        id: profile, name: profile, providerKind: VaporConstants.Provider.defaultKind,
+        isEnabled: enabled),
+      changed: false)
+  }
+
+  public func setMode(_ mode: String, profile: String) throws -> ProfileChange {
+    ProfileChange(
+      profile: SyncProfile(
+        id: profile, name: profile, providerKind: VaporConstants.Provider.defaultKind,
+        syncMode: mode),
+      changed: false)
+  }
+
+  public func setFolder(_: SetupFolder, to _: String, profile: String) throws -> ProfileChange {
+    ProfileChange(
+      profile: SyncProfile(
+        id: profile, name: profile, providerKind: VaporConstants.Provider.defaultKind),
+      changed: false)
+  }
+
+  public func removeProfile(_ profile: String) throws -> RemovedProfile {
+    RemovedProfile(id: profile, name: profile)
+  }
 }
 
 /// Thin coordinator over the `LaunchAgentControlling` seam. Owns
@@ -799,14 +860,20 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     logger.info("Sign-in stored", metadata: metadata)
   }
 
+  /// No log line here: the account is a person's address.
   public func account(profile: String?) throws -> String? {
     try launchAgentController.account(profile: profile)
   }
 
-  public func signOut(profile: String) throws {
-    try launchAgentController.signOut(profile: profile)
+  /// The sign-in of a profile in Settings, or of one that the setup
+  /// did not add.
+  @discardableResult
+  public func signOut(profile: String) throws -> Bool {
+    let removed = try launchAgentController.signOut(profile: profile)
     logger.info(
-      "Removed the sign-in of a profile that was not added", metadata: ["profile": profile])
+      "Removed the sign-in of a profile",
+      metadata: ["profile": profile, "removed": String(removed)])
+    return removed
   }
 
   public func check(_ request: ProfileCheckRequest) throws -> ProfileCheck {
@@ -848,9 +915,61 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     return added
   }
 
-  public func setMode(profile: String, mode: String) throws {
-    try launchAgentController.setMode(profile: profile, mode: mode)
-    logger.info("Changed the sync mode", metadata: ["profile": profile, "mode": mode])
+  /// The removals that are not over. Read-only, as `daemonStatus`.
+  public func profileRemovals() throws -> [OpenRemoval] {
+    try launchAgentController.profileRemovals()
+  }
+
+  /// The changes of a profile stay off the lifecycle queue, as an
+  /// answer: a removal waits up to half a minute for the daemon.
+  public func rename(profile: String, to name: String) throws -> ProfileChange {
+    let change = try launchAgentController.rename(profile: profile, to: name)
+    logger.info("Renamed a profile", metadata: ["profile": profile])
+    return change
+  }
+
+  public func setEnabled(_ enabled: Bool, profile: String) throws -> ProfileChange {
+    let change = try launchAgentController.setEnabled(enabled, profile: profile)
+    logger.info(
+      enabled ? "Switched a profile on" : "Switched a profile off",
+      metadata: ["profile": profile])
+    return change
+  }
+
+  public func setMode(_ mode: String, profile: String) throws -> ProfileChange {
+    let change = try launchAgentController.setMode(mode, profile: profile)
+    logger.info(
+      "Set the sync mode of a profile",
+      metadata: [
+        "profile": profile, "mode": mode,
+        "waits_for_confirmation": String(change.question != nil),
+      ])
+    return change
+  }
+
+  /// The path stays out of the log: it can name a person.
+  public func setFolder(_ folder: SetupFolder, to path: String, profile: String) throws
+    -> ProfileChange
+  {
+    let change = try launchAgentController.setFolder(folder, to: path, profile: profile)
+    logger.info(
+      "Changed a folder of a profile",
+      metadata: [
+        "profile": profile, "folder": folder.rawValue,
+        "waits_for_confirmation": String(change.question != nil),
+      ])
+    return change
+  }
+
+  public func removeProfile(_ profile: String) throws -> RemovedProfile {
+    let removed = try launchAgentController.removeProfile(profile)
+    logger.info(
+      "Removed a profile",
+      metadata: [
+        "profile": profile, "waits_for": removed.waitsFor?.code ?? "nothing",
+        "trash_folders": String(removed.trash.count),
+      ])
+    return removed
   }
 
   /// Whether macOS keeps the app from starting at login although the

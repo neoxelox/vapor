@@ -28,7 +28,7 @@ use vapor_shared::paths::stored_name;
 
 use super::refusal::Refusal;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionOptionJson {
     pub key: String,
@@ -38,7 +38,7 @@ pub struct DecisionOptionJson {
     pub loss: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionJson {
     pub profile_id: String,

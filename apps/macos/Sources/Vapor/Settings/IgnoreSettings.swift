@@ -23,7 +23,7 @@ struct IgnoreSettings: View {
           .foregroundStyle(.secondary)
         TextEditor(text: preIgnoreRulesBinding)
           .font(.system(.body, design: .monospaced))
-          .frame(minHeight: 110)
+          .frame(height: 110)
           .accessibilityIdentifier(AccessibilityID.Settings.preIgnoreRules)
       }
 
@@ -35,7 +35,7 @@ struct IgnoreSettings: View {
           .foregroundStyle(.secondary)
         TextEditor(text: postIgnoreRulesBinding)
           .font(.system(.body, design: .monospaced))
-          .frame(minHeight: 110)
+          .frame(height: 110)
           .accessibilityIdentifier(AccessibilityID.Settings.postIgnoreRules)
       }
 
