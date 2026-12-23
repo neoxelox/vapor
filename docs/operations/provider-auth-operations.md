@@ -371,9 +371,10 @@ file, so it holds the profile instead of failing work
   retry attempt.
 - **What the user sees.** The profile's `signInRequired` is `true`
   in `vapor status --json`, its run state is `error` with the reason
-  `Vapor needs to sign in to gdrive: sync is on hold until then
-  (vapor auth login --profile <id>)`, `vapor status` prints a
-  `Sign-in required` line, and the timeline records a `sign-in` entry.
+  `Vapor needs to sign in to Google Drive: sync is on hold until then`,
+  `vapor status` prints a `Sign-in required` line with the command
+  (`vapor auth login --profile <id>`), and the timeline records a
+  `sign-in` entry.
   The daemon logs one WARNING when the hold starts and an INFO line
   when it lifts. A sign-in that is given while the cloud cannot be
   reached ends the ask at the next check: the daemon read the stored
@@ -418,12 +419,19 @@ file, so it holds the profile instead of failing work
   profile holds; `vapor auth status` reports each profile as
   `signed-in`, `signed-out`, or `not-needed` without ever revealing
   token values, a sign-in whose profile does not exist yet as waiting
-  (`pending`), and one for the change of a provider as `switching`. A
-  daemon that runs follows within about 30 seconds:
-  the provider looks at the secret store that often. A store with no
-  tokens at two looks, 2 seconds apart, is a sign-out: the provider
-  stops using the tokens it holds in memory, and the profile holds for
-  a sign-in. One look is not enough, because the keychain replaces an
+  (`pending`), and one for the change of a provider as `switching`.
+- **A sign-out while the daemon runs.** `vapor auth logout` tells the
+  daemon after it removed the credential (`SignInChanged`,
+  `docs/architecture/ipc-contracts.md`). The daemon uses the tokens in
+  its memory for no request after that, so an upload on its way stops at
+  its next part, and the profile holds for a sign-in. The command ends
+  when the daemon says so, or after 5 seconds. `vapor auth login` tells
+  the daemon the same way, and the hold ends at once.
+- **A change that nobody told the daemon of**, such as an item that a
+  person removed in Keychain Access. The provider looks at the secret
+  store every 30 seconds. A store with no tokens at two looks, 2 seconds
+  apart, is a sign-out: the provider stops using the tokens it holds in
+  memory, and the profile holds for a sign-in. One look is not enough, because the keychain replaces an
   item by a delete and an add. A store that cannot be asked is not a
   sign-out, and it is no reason to sign in again: a keychain that is
   locked, a keyring that is locked, or a keyring service that gives no

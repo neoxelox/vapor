@@ -84,6 +84,10 @@ pub enum Method {
     /// under any throttle state but `Suspended`, and deferred work
     /// released for a short window so what the scan finds moves at once.
     Reconcile,
+    /// The sign-in of a profile changed in the secret store: the user
+    /// signed out, or in again. The daemon drops the one that it holds in
+    /// memory and asks the cloud again at once.
+    SignInChanged,
     /// Read the bounded daemon activity timeline.
     Timeline,
     /// Per-intent "why stuck" diagnostics.
@@ -98,7 +102,7 @@ pub enum Request {
     Call {
         method: Method,
         /// The profile a control request is for (`Pause`, `Resume`,
-        /// `Reconcile`). Left out, the request is for every profile.
+        /// `Reconcile`, `SignInChanged`). Left out, the request is for every profile.
         /// The other methods take none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,

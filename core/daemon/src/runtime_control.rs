@@ -14,6 +14,8 @@
 //!   admitted under any throttle state but `Suspended`, plus a short
 //!   boost that releases deferred work, so what the scan finds moves at
 //!   once.
+//! - `sign_in_changed`: the sign-in of a profile changed in the secret
+//!   store, so the one in memory is not used again.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,12 +26,13 @@ pub struct RuntimeControl {
     inner: Mutex<RuntimeControlInner>,
 }
 
-/// One of the three control requests.
+/// One of the control requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlRequest {
     Pause,
     Resume,
     Reconcile,
+    SignInChanged,
 }
 
 #[derive(Debug, Default)]
@@ -38,6 +41,7 @@ struct RuntimeControlInner {
     /// to flip back to `Running`. `None` means no pending request.
     pause_request: Option<bool>,
     reconcile_pending: bool,
+    sign_in_changed: bool,
     /// Requests for one profile each, in the order they came. Only the
     /// daemon's own control holds any: the multi-profile runtime hands
     /// each one to the control of the profile it names.
@@ -82,15 +86,20 @@ impl RuntimeControl {
     fn request_pause_or_resume(&self, pause: bool) {
         self.with_inner(|inner| {
             inner.pause_request = Some(pause);
-            inner
-                .for_profile
-                .retain(|(_, request)| *request == ControlRequest::Reconcile);
+            inner.for_profile.retain(|(_, request)| {
+                !matches!(request, ControlRequest::Pause | ControlRequest::Resume)
+            });
         });
         self.notify_waker();
     }
 
     pub fn request_reconcile(&self) {
         self.with_inner(|inner| inner.reconcile_pending = true);
+        self.notify_waker();
+    }
+
+    pub fn note_sign_in_change(&self) {
+        self.with_inner(|inner| inner.sign_in_changed = true);
         self.notify_waker();
     }
 
@@ -115,6 +124,11 @@ impl RuntimeControl {
         self.with_inner(|inner| std::mem::take(&mut inner.reconcile_pending))
     }
 
+    /// Returns + clears the news of a changed sign-in.
+    pub fn take_sign_in_change(&self) -> bool {
+        self.with_inner(|inner| std::mem::take(&mut inner.sign_in_changed))
+    }
+
     fn with_inner<R>(&self, body: impl FnOnce(&mut RuntimeControlInner) -> R) -> R {
         let mut guard = self.inner.lock().expect("RuntimeControl mutex poisoned");
         body(&mut guard)
@@ -130,6 +144,7 @@ mod order_tests {
         let control = RuntimeControl::new();
         control.request_for_profile("work", ControlRequest::Pause);
         control.request_for_profile("work", ControlRequest::Reconcile);
+        control.request_for_profile("work", ControlRequest::SignInChanged);
         control.request_resume();
         control.request_for_profile("home", ControlRequest::Pause);
 
@@ -138,6 +153,7 @@ mod order_tests {
             control.take_profile_requests(),
             vec![
                 ("work".to_string(), ControlRequest::Reconcile),
+                ("work".to_string(), ControlRequest::SignInChanged),
                 ("home".to_string(), ControlRequest::Pause),
             ],
             "the pause of work came before the resume of everything, and is gone"

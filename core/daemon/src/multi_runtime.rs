@@ -2591,6 +2591,7 @@ impl MultiProfileRuntime {
         };
         let pause = external.take_pause_request();
         let reconcile = external.take_reconcile_request();
+        let sign_in_changed = external.take_sign_in_change();
         let for_profile = external.take_profile_requests();
         if let Some(pause) = pause {
             self.paused_by_user = pause;
@@ -2606,6 +2607,9 @@ impl MultiProfileRuntime {
             }
             if reconcile {
                 slot.control.request_reconcile();
+            }
+            if sign_in_changed {
+                slot.control.note_sign_in_change();
             }
         }
         for (profile, request) in &for_profile {
@@ -2628,17 +2632,18 @@ impl MultiProfileRuntime {
                     }
                     self.paused_profiles.remove(profile);
                 }
-                ControlRequest::Reconcile => {}
+                ControlRequest::Reconcile | ControlRequest::SignInChanged => {}
             }
             if let Some(slot) = self.slots.iter().find(|slot| &slot.profile.id == profile) {
                 match request {
                     ControlRequest::Pause => slot.control.request_pause(),
                     ControlRequest::Resume => slot.control.request_resume(),
                     ControlRequest::Reconcile => slot.control.request_reconcile(),
+                    ControlRequest::SignInChanged => slot.control.note_sign_in_change(),
                 }
             }
         }
-        pause.is_some() || reconcile || !for_profile.is_empty()
+        pause.is_some() || reconcile || sign_in_changed || !for_profile.is_empty()
     }
 
     /// Whether the daemon could not end the removal of an earlier profile
@@ -8921,6 +8926,33 @@ mod tests {
         control.request_for_profile("work", ControlRequest::Resume);
         fixture.converge(16);
         assert!(fixture.cloud_roots["work"].join("note.txt").exists());
+    }
+
+    #[test]
+    fn the_news_of_a_changed_sign_in_reaches_the_profile_that_it_names() {
+        let mut fixture = MultiFixture::new(&[
+            ("work", SyncMode::TwoWay, false),
+            ("home", SyncMode::TwoWay, false),
+        ]);
+        let control = Arc::new(RuntimeControl::new());
+        fixture.multi.attach_control(control.clone());
+        let told = |fixture: &MultiFixture| -> Vec<String> {
+            fixture
+                .multi
+                .slots
+                .iter()
+                .filter(|slot| slot.control.take_sign_in_change())
+                .map(|slot| slot.profile.id.clone())
+                .collect()
+        };
+
+        control.request_for_profile("home", ControlRequest::SignInChanged);
+        assert!(fixture.multi.forward_external_control());
+        assert_eq!(told(&fixture), ["home"]);
+
+        control.note_sign_in_change();
+        assert!(fixture.multi.forward_external_control());
+        assert_eq!(told(&fixture).len(), 2, "with no name it is for each one");
     }
 
     #[test]

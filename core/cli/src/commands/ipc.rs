@@ -18,6 +18,7 @@ use std::error::Error;
 use std::fmt::{self, Display};
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use vapor_ipc::{
     AckResponse, Client, ClientError, DiagnosticsResponse, FrameError, StatusResponse,
@@ -154,6 +155,43 @@ pub fn resume(profile: Option<&str>) -> Result<AckResponse, IpcCliError> {
 pub fn reconcile(profile: Option<&str>) -> Result<AckResponse, IpcCliError> {
     let mut client = connect()?;
     client.reconcile(profile).map_err(IpcCliError::from)
+}
+
+/// Tells a daemon that runs that the secret store holds another sign-in
+/// of `profile` now, or none. Whether it has the profile and took the
+/// news: with no daemon, or one that does not run the profile, there is
+/// nothing to tell, and a daemon that does not answer finds it out by
+/// itself.
+pub fn sign_in_changed(profile: &str) -> bool {
+    connect()
+        .and_then(|mut client| {
+            client
+                .sign_in_changed(Some(profile))
+                .map_err(IpcCliError::from)
+        })
+        .is_ok_and(|ack| ack.accepted)
+}
+
+/// How long a sign-out waits for the daemon, and how often it asks. The
+/// daemon stops the profile as soon as its look into the secret store
+/// ended, which takes a moment.
+const SIGN_OUT_WAIT: Duration = Duration::from_secs(5);
+const SIGN_OUT_POLL: Duration = Duration::from_millis(50);
+
+/// Waits until the daemon holds `profile` for a sign-in, so that the
+/// status right after a sign-out is true. The sign-out is done by then,
+/// so an end of the wait is no failure.
+pub fn wait_for_the_sign_out(profile: &str) {
+    let end = Instant::now() + SIGN_OUT_WAIT;
+    while Instant::now() < end {
+        let Ok(status) = status() else {
+            return;
+        };
+        match status.profiles.iter().find(|row| row.id == profile) {
+            Some(row) if !row.sign_in_required => std::thread::sleep(SIGN_OUT_POLL),
+            _ => return,
+        }
+    }
 }
 
 pub fn timeline() -> Result<TimelineResponse, IpcCliError> {
@@ -564,7 +602,7 @@ mod tests {
             provider: "filesystem".to_string(),
             run: StateReason {
                 state: "error".to_string(),
-                reason: "Vapor needs to sign in to gdrive again".to_string(),
+                reason: "Vapor needs to sign in to Google Drive again".to_string(),
             },
             throttle: StateReason {
                 state: "idle".to_string(),
@@ -600,7 +638,7 @@ mod tests {
                     sync_mode: "two-way".to_string(),
                     run: StateReason {
                         state: "error".to_string(),
-                        reason: "Vapor needs to sign in to gdrive again".to_string(),
+                        reason: "Vapor needs to sign in to Google Drive again".to_string(),
                     },
                     sign_in_required: true,
                     ..vapor_ipc::ProfileStatus::default()
@@ -619,7 +657,9 @@ mod tests {
             ..StatusResponse::default()
         };
         let rendered = render_status(&status);
-        assert!(rendered.contains("Run state: error (Vapor needs to sign in to gdrive again)"));
+        assert!(
+            rendered.contains("Run state: error (Vapor needs to sign in to Google Drive again)")
+        );
         assert!(rendered.contains("Throttle: idle (idle, plugged in, and cool)"));
         assert!(rendered.contains("Provider: filesystem"));
         assert!(rendered.contains("Daemon: vapord/0.2.0-alpha.3"));
@@ -930,7 +970,7 @@ mod tests {
             sync_mode: "two-way".to_string(),
             run: StateReason {
                 state: "error".to_string(),
-                reason: "Vapor needs to sign in to gdrive again".to_string(),
+                reason: "Vapor needs to sign in to Google Drive again".to_string(),
             },
             decisions: 2,
             decisions_revision: 1_795_364_849_500,
@@ -948,7 +988,7 @@ mod tests {
   "syncMode": "two-way",
   "run": {
     "state": "error",
-    "reason": "Vapor needs to sign in to gdrive again"
+    "reason": "Vapor needs to sign in to Google Drive again"
   },
   "reconcile": {
     "state": "",

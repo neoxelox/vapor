@@ -7144,6 +7144,58 @@ fn look_at_the_store_now(provider: &GoogleDriveProvider, confirm: Duration) {
 }
 
 #[test]
+fn a_sign_out_that_the_provider_is_told_of_stops_it_at_its_next_request() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+
+    secrets
+        .delete("auth.default.gdrive.token")
+        .expect("sign out");
+    provider.sign_in_changed();
+    let before = transport.recorded_requests().len();
+    let error = provider
+        .ensure_cloud_root("/Vapor")
+        .expect_err("signed out");
+    assert_eq!(error.kind, ProviderErrorKind::Authentication);
+    assert_eq!(transport.recorded_requests().len(), before, "no request");
+
+    // The news of a sign-in is followed the same way.
+    secrets
+        .set(
+            "auth.default.gdrive.token",
+            &format!(
+                r#"{{"accessToken":"ya29.new","refreshToken":"1//new","expiresAtMs":{}}}"#,
+                u64::MAX / 2
+            ),
+        )
+        .expect("sign in");
+    provider.sign_in_changed();
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+    assert!(
+        transport.recorded_requests()[before]
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Authorization" && value == "Bearer ya29.new")
+    );
+}
+
+/// The engine says it on the tick thread, and a worker can wait for a
+/// store that takes its time.
+#[test]
+fn the_news_of_a_sign_out_waits_for_no_look_into_the_store() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport, secrets, u64::MAX / 2);
+    let _look = provider.tokens.look.lock().expect("look");
+    let _cached = provider.tokens.cached.lock().expect("cached");
+    provider.sign_in_changed();
+}
+
+#[test]
 fn a_sign_out_stops_a_provider_that_holds_the_tokens_in_memory() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let secrets = Arc::new(InMemorySecretStore::new());

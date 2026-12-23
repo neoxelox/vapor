@@ -4296,12 +4296,6 @@ impl DaemonRuntime {
         let profile_id = profile_id.into();
         self.remote_poller = RemotePoller::new(&profile_id);
         self.profile_id = profile_id;
-        // A hold found at startup was phrased before the id was known.
-        if self.app.snapshot().run_state != RunState::Paused
-            && let Some(reason) = self.sign_in_reason()
-        {
-            self.app.set_run_state(RunState::Error, reason);
-        }
     }
 
     /// The provider refused the sign-in and the profile waits for the
@@ -4310,20 +4304,24 @@ impl DaemonRuntime {
         self.sign_in_hold
     }
 
-    /// The run-state reason while the sign-in hold is on: what happened
-    /// and the command that ends it.
+    /// The run-state reason while the sign-in hold is on. It names no
+    /// command: an app shows it next to its own button, and `vapor status`
+    /// adds a line with the command.
     fn sign_in_reason(&self) -> Option<String> {
         self.sign_in_hold.then(|| match &self.store_unavailable {
             // The sign-in cannot be read until the store answers, so
             // what to do about the store comes first.
             Some(reason) => reason.clone(),
             None => format!(
-                "Vapor needs to sign in to {}: sync is on hold until then \
-                 (vapor auth login --profile {})",
-                self.app.provider_name(),
-                self.profile_id
+                "Vapor needs to sign in to {}: sync is on hold until then",
+                self.provider_display_name()
             ),
         })
+    }
+
+    /// The name of the provider in a text that a user reads.
+    fn provider_display_name(&self) -> &str {
+        constants::provider::display_name(self.app.provider_name())
     }
 
     /// Keeps what the last probe of the cloud root said of the secret
@@ -4454,7 +4452,7 @@ impl DaemonRuntime {
                 self.profile_id.clone(),
                 format!(
                     "Vapor needs to sign in to {}; sync is on hold until then",
-                    self.app.provider_name()
+                    self.provider_display_name()
                 ),
                 now,
             );
@@ -4483,7 +4481,7 @@ impl DaemonRuntime {
                 self.profile_id.clone(),
                 format!(
                     "a sign-in to {} is stored; the cloud is not reachable yet",
-                    self.app.provider_name()
+                    self.provider_display_name()
                 ),
                 now,
             );
@@ -4510,7 +4508,7 @@ impl DaemonRuntime {
                 self.profile_id.clone(),
                 format!(
                     "signed in to {} again; sync resumes",
-                    self.app.provider_name()
+                    self.provider_display_name()
                 ),
                 now,
             );
@@ -6976,6 +6974,27 @@ impl DaemonRuntime {
         self.check_roots_if_due(now)
     }
 
+    /// The user signed this profile out, or in again. The provider drops
+    /// the sign-in that it holds in memory, so the next request of a
+    /// transfer on its way is refused too. A probe of the cloud root
+    /// starts now: after a sign-out it puts the profile on hold, and after
+    /// a sign-in it ends the hold.
+    fn follow_the_sign_in(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        logging::info(
+            "The sign-in of the profile changed; asking the cloud again now",
+            &[("profile_id", self.profile_id.clone())],
+        );
+        self.app.provider().sign_in_changed();
+        // A probe on its way can have read the root with the sign-in
+        // before. One that carries an answer goes on.
+        if self.cloud_answer_call.is_none() {
+            self.cloud_root_call = None;
+        }
+        self.last_cloud_root_attempt_inst = None;
+        self.last_root_check_inst = None;
+        self.check_roots_if_due(now)
+    }
+
     /// Drains any pause / resume / flush / reconcile requests recorded
     /// on the attached `RuntimeControl` and applies them. Called at
     /// the top of every tick.
@@ -6986,13 +7005,18 @@ impl DaemonRuntime {
         // Snapshot the pending requests up-front so we can drop the
         // immutable borrow on `self.runtime_control` before mutating
         // `self` via `enqueue_startup_reconstruction_reconcile`.
-        let (pause_request, reconcile_request) = match self.runtime_control.as_ref() {
-            Some(control) => (
-                control.take_pause_request(),
-                control.take_reconcile_request(),
-            ),
-            None => (None, false),
-        };
+        let (pause_request, reconcile_request, sign_in_changed) =
+            match self.runtime_control.as_ref() {
+                Some(control) => (
+                    control.take_pause_request(),
+                    control.take_reconcile_request(),
+                    control.take_sign_in_change(),
+                ),
+                None => (None, false, false),
+            };
+        if sign_in_changed {
+            self.follow_the_sign_in(now)?;
+        }
         // `vapor reconcile` is the user's own request: a whole-scope
         // scan now, plus the boost that releases deferred work, so what
         // the scan finds moves at once.
@@ -14718,6 +14742,39 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_follows_a_sign_out_and_a_sign_in_that_it_is_told_of_at_once() {
+        /// Far less than the time to the next poll or check of the root.
+        const AT_ONCE_MS: u64 = 10;
+        let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(false);
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        fixture.converge(4);
+        assert_eq!(
+            fixture.runtime.app().snapshot().run_state,
+            RunState::Running
+        );
+
+        signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.tick(AT_ONCE_MS);
+        assert!(!fixture.runtime.sign_in_required(), "nothing was due");
+        control.note_sign_in_change();
+        fixture.tick(AT_ONCE_MS);
+        assert!(fixture.runtime.sign_in_required());
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+
+        signed_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        fixture.tick(AT_ONCE_MS);
+        assert!(fixture.runtime.sign_in_required(), "nothing was due");
+        control.note_sign_in_change();
+        fixture.tick(AT_ONCE_MS);
+        assert!(!fixture.runtime.sign_in_required());
+        assert_eq!(
+            fixture.runtime.app().snapshot().run_state,
+            RunState::Running
+        );
+    }
+
+    #[test]
     fn a_refused_sign_in_holds_the_queue_and_signing_in_again_resumes_it() {
         let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(false);
         fixture.tick(6_000);
@@ -14752,12 +14809,9 @@ mod tests {
         );
         let snapshot = fixture.runtime.app().snapshot();
         assert_eq!(snapshot.run_state, RunState::Error);
-        assert!(
-            snapshot
-                .reason
-                .contains(&format!("vapor auth login --profile {DEFAULT_PROFILE_ID}")),
-            "the reason names the command that ends the hold: {}",
-            snapshot.reason
+        assert_eq!(
+            snapshot.reason, "Vapor needs to sign in to Filesystem: sync is on hold until then",
+            "the name that a user knows, and no command: an app has a button"
         );
         assert!(!fixture.cloud_root.join("fresh.txt").exists());
 
@@ -14844,14 +14898,12 @@ mod tests {
     #[test]
     fn a_daemon_that_starts_signed_out_waits_for_the_sign_in() {
         let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(true);
-        fixture.runtime.set_profile_id("work");
         assert!(fixture.runtime.sign_in_required());
         let snapshot = fixture.runtime.app().snapshot();
         assert_eq!(snapshot.run_state, RunState::Error);
-        assert!(
-            snapshot.reason.contains("--profile work"),
-            "the startup reason names the profile once it is known: {}",
-            snapshot.reason
+        assert_eq!(
+            snapshot.reason,
+            "Vapor needs to sign in to Filesystem: sync is on hold until then"
         );
 
         let local = fixture.watch_root.join("draft.txt");

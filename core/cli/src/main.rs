@@ -2369,6 +2369,7 @@ fn run_auth(
                     read_auth_token().map(auth_cmd::NewSignIn::from)
                 }
             })?;
+            ipc_cmd::sign_in_changed(&account.profile_id);
             let said = auth_cmd::render_login(config, &account);
             let signed_in = auth_cmd::AuthStatusEntry {
                 profile_id: account.profile_id,
@@ -2401,6 +2402,12 @@ fn run_auth(
                 .map_err(|error| auth_cmd::AuthError::Invalid(error.to_string()))?;
             let profile = auth_cmd::logout_target(store.as_ref(), config, profile.as_deref())?;
             let removed = auth_cmd::logout_from(store.as_ref(), &profile, provider.as_deref())?;
+            if removed
+                && ipc_cmd::sign_in_changed(&profile)
+                && auth_cmd::is_the_sign_in_in_use(config, &profile, provider.as_deref())
+            {
+                ipc_cmd::wait_for_the_sign_out(&profile);
+            }
             if json {
                 print_json(serde_json::to_string_pretty(&auth_cmd::SignedOut {
                     profile_id: profile,

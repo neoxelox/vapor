@@ -736,6 +736,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S103 | with Google Drive, a file that changed on this device and in the cloud while Vapor did not run keeps both versions on both sides, and the timeline names the file |
 | S104 | with Google Drive, a daemon that is killed while a large upload is on its way sends the file again after the restart: the cloud holds it one time, byte for byte |
 | S105 | a sign-in that Google refuses holds the profile with its queue intact and names the command; a new sign-in ends the hold with no restart, and the file that waited reaches the cloud (Google Drive mode) |
+| S265 | `vapor auth logout` in the middle of an upload stops it: the status right after the command asks for a sign-in, the cloud gets no whole file, and nothing fails; `vapor auth login` ends the hold within seconds, and the file arrives (Google Drive mode) |
 | S106 | a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user (Google Drive mode) |
 | S107 | a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user (Google Drive mode) |
 | S108 | with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed |

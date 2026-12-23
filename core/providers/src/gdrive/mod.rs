@@ -303,8 +303,8 @@ impl GdriveConfig {
 }
 
 /// How long the tokens in memory stand with no look at the secret
-/// store. A sign-out removes the tokens from the store and a new
-/// sign-in replaces them; a daemon that runs follows both this soon.
+/// store. `vapor auth` tells a daemon that runs of a sign-out and of a
+/// new sign-in. This look finds the ones that nobody told it of.
 const TOKEN_STORE_CHECK: Duration = Duration::from_secs(30);
 /// How long a store with no tokens must go on saying so before the
 /// profile counts as signed out. One read is not enough: the keychain
@@ -331,6 +331,12 @@ struct TokenManager {
     transport: Arc<dyn HttpTransport>,
     cached: Mutex<Option<StoredTokens>>,
     look: Mutex<StoreLook>,
+    /// How often the engine said that the user signed out or in again,
+    /// and the count that the tokens in memory are of. With two numbers
+    /// the engine takes no lock: a worker can hold one for as long as
+    /// the store takes to answer.
+    sign_in_changes: AtomicU64,
+    followed_changes: AtomicU64,
     /// The refresh token Google last refused. While the secret store
     /// still holds it, a call fails without another token request; a
     /// new sign-in stores a different one and the next call uses it.
@@ -375,6 +381,11 @@ impl TokenManager {
     /// it are not used again, and tokens of another sign-in take the
     /// place of the ones in memory.
     fn cached_and_still_stored(&self) -> Result<Option<StoredTokens>, ProviderError> {
+        let changes = self.sign_in_changes.load(Ordering::SeqCst);
+        if self.followed_changes.swap(changes, Ordering::SeqCst) != changes {
+            self.forget_the_sign_in();
+            return Ok(None);
+        }
         let Some(tokens) = self
             .cached
             .lock()
@@ -445,31 +456,36 @@ impl TokenManager {
 
     /// Reads the tokens from the secret store and keeps them in memory.
     fn read_store(&self) -> Result<StoredTokens, ProviderError> {
-        let raw = self
-            .secrets
-            .get(&self.config.token_secret_name())
-            .map_err(|error| match error {
-                vapor_platform::SecretStoreError::NotFound(_) => self.signed_out(),
-                // The store could not be asked (a locked keychain, a
-                // keyring service that is away). The sign-in may be
-                // there, and a new one would not help: the call is
-                // tried again.
-                vapor_platform::SecretStoreError::Unavailable(reason) => ProviderError::new(
-                    vapor_shared::ProviderErrorKind::StoreUnavailable,
-                    format!(
-                        "the sign-in of profile '{}' cannot be read now: {reason}",
-                        self.config.profile_id
-                    ),
+        let answer = loop {
+            let changes = self.sign_in_changes.load(Ordering::SeqCst);
+            let answer = self.secrets.get(&self.config.token_secret_name());
+            // An answer from before a change is about another sign-in.
+            if self.sign_in_changes.load(Ordering::SeqCst) == changes {
+                break answer;
+            }
+        };
+        let raw = answer.map_err(|error| match error {
+            vapor_platform::SecretStoreError::NotFound(_) => self.signed_out(),
+            // The store could not be asked (a locked keychain, a
+            // keyring service that is away). The sign-in may be
+            // there, and a new one would not help: the call is
+            // tried again.
+            vapor_platform::SecretStoreError::Unavailable(reason) => ProviderError::new(
+                vapor_shared::ProviderErrorKind::StoreUnavailable,
+                format!(
+                    "the sign-in of profile '{}' cannot be read now: {reason}",
+                    self.config.profile_id
                 ),
-                // The store holds something and did not give it: the
-                // keychain would have asked, or it failed. A new
-                // sign-in writes an item this build can read.
-                refused => ProviderError::authentication(format!(
-                    "the Google Drive credentials for profile '{}' could not be read ({refused}); {}",
-                    self.config.profile_id,
-                    self.sign_in_hint()
-                )),
-            })?;
+            ),
+            // The store holds something and did not give it: the
+            // keychain would have asked, or it failed. A new
+            // sign-in writes an item this build can read.
+            refused => ProviderError::authentication(format!(
+                "the Google Drive credentials for profile '{}' could not be read ({refused}); {}",
+                self.config.profile_id,
+                self.sign_in_hint()
+            )),
+        })?;
         let tokens: StoredTokens = serde_json::from_str(&raw).map_err(|_| {
             ProviderError::authentication(format!(
                 "stored Google Drive credentials are unreadable; {}",
@@ -2058,6 +2074,8 @@ impl GoogleDriveProvider {
                 secrets,
                 transport,
                 cached: Mutex::new(None),
+                sign_in_changes: AtomicU64::new(0),
+                followed_changes: AtomicU64::new(0),
                 look: Mutex::new(StoreLook {
                     due: None,
                     missing_since: None,
@@ -4970,6 +4988,10 @@ impl Provider for GoogleDriveProvider {
 
     fn rate_limit_answers(&self) -> u64 {
         self.tokens.account.count()
+    }
+
+    fn sign_in_changed(&self) {
+        self.tokens.sign_in_changes.fetch_add(1, Ordering::SeqCst);
     }
 
     fn root_ancestry(&self) -> Vec<String> {

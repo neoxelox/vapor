@@ -297,7 +297,7 @@ fn main_window_closes_next_to_settings(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-fn profile_row(id: &str) -> String {
+pub(super) fn profile_row(id: &str) -> String {
     format!("id=settings.profiles.row.{id}")
 }
 

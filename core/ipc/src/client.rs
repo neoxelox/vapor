@@ -180,6 +180,10 @@ impl Client {
         self.call_for_ack(Method::Reconcile, profile)
     }
 
+    pub fn sign_in_changed(&mut self, profile: Option<&str>) -> Result<AckResponse, ClientError> {
+        self.call_for_ack(Method::SignInChanged, profile)
+    }
+
     pub fn diagnostics(&mut self) -> Result<DiagnosticsResponse, ClientError> {
         match self.call(Method::Diagnostics)? {
             ResponseBody::Diagnostics(diagnostics) => Ok(diagnostics),
