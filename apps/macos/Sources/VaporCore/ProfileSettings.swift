@@ -37,11 +37,16 @@ public struct OpenRemoval: Equatable, Identifiable, Sendable {
   /// The name that the profile had, for the words of the tab.
   public var name: String
   public var waitsFor: RemovalWait
+  /// Whether `vapor.json` names another profile with this id, as after an
+  /// edit by hand. The command that tries the removal again would remove
+  /// that profile, and it asks nothing.
+  public var isIDTaken: Bool
 
-  public init(id: String, name: String, waitsFor: RemovalWait) {
+  public init(id: String, name: String, waitsFor: RemovalWait, isIDTaken: Bool = false) {
     self.id = id
     self.name = name
     self.waitsFor = waitsFor
+    self.isIDTaken = isIDTaken
   }
 }
 

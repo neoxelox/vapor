@@ -419,6 +419,9 @@ extension AppShellViewModel {
 
   /// A removal that is not over is tried again with the same command.
   public func retryRemoval(_ removal: OpenRemoval) {
+    guard !removal.isIDTaken else {
+      return
+    }
     remove(removal.id)
   }
 

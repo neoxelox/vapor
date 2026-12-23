@@ -1337,6 +1337,18 @@ func theRemovalsThatAreNotOverComeWithTheListOfProfiles() throws {
           code: VaporConstants.Profile.removalWaitsForWork, message: "its last upload"))
     ])
   #expect(runner.invocations == [["profiles", "list", "--json"]])
+
+  // An edit of `vapor.json` by hand gave the id to another profile.
+  runner.standardOutput = """
+    {"profiles": [{"id": "work", "name": "Another", "provider": "filesystem",
+       "localRoot": "/Users/alice/Another", "cloudRoot": "/Volumes/Disk/Another",
+       "syncMode": "two-way", "enabled": true}],
+     "problems": [],
+     "removals": [
+       {"id": "work", "name": "Work", "waitsFor": {"code": "state", "message": "busy"}},
+       {"id": "photos", "name": "Photos", "waitsFor": {"code": "state", "message": "busy"}}]}
+    """
+  #expect(try controller.profileRemovals().map(\.isIDTaken) == [true, false])
 }
 
 /// macOS gives a command each argument with its accents decomposed, so a

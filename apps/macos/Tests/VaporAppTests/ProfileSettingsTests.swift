@@ -351,6 +351,22 @@ func aRemovalThatIsNotOverIsListedAndReadAgainWithEachLookAtTheDaemon() async th
   #expect(app.viewModel.whereFilesStay(after: known) == "The files on both sides stay.")
 }
 
+/// The command that tries a removal again takes the profile in
+/// `vapor.json` first, and it asks nothing.
+@MainActor
+@Test
+func aRemovalWhoseIDAnotherProfileHasIsNotTriedAgain() async throws {
+  let app = try await ProfilesApp()
+  let waits = RemovalWait(
+    code: VaporConstants.Profile.removalWaitsForState, message: "a file cannot be deleted")
+
+  app.viewModel.retryRemoval(
+    OpenRemoval(id: "work", name: "Old work", waitsFor: waits, isIDTaken: true))
+  await app.settle()
+  #expect(app.count("remove(work)") == 0)
+  #expect(app.viewModel.settingsProfiles.contains(work))
+}
+
 @MainActor
 @Test
 func aProfileThatIsGoneAlreadyIsNoFailureAndARefusalSaysWhy() async throws {

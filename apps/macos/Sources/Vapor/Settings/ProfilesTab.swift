@@ -167,8 +167,15 @@ private struct ProfileList: View {
           Button(viewModel.localized("profiles_settings_try_again")) {
             viewModel.retryRemoval(removal)
           }
-          .disabled(viewModel.profilesPane.isBusy(removal.id))
+          .disabled(viewModel.profilesPane.isBusy(removal.id) || removal.isIDTaken)
           .accessibilityIdentifier(AccessibilityID.Settings.retryRemoval(removal.id))
+          if removal.isIDTaken {
+            Text(viewModel.localized("profiles_settings_removal_id_taken"))
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .accessibilityIdentifier(AccessibilityID.Settings.removalIDTaken(removal.id))
+          }
           ActionFailureNotice(viewModel: viewModel, actions: [.removeProfile], profile: removal.id)
         }
         .selectionDisabled()

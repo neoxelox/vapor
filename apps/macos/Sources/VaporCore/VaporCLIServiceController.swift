@@ -295,10 +295,12 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let arguments = ["profiles", "list", "--json"]
     let data = try runExpectingSuccess(arguments: arguments)
     let response: ProfilesListResponse = try decode(data: data, arguments: arguments)
+    let listed = Set(response.profiles.map(\.id))
     return response.removals.map {
       OpenRemoval(
         id: $0.id, name: $0.name,
-        waitsFor: RemovalWait(code: $0.waitsFor.code, message: $0.waitsFor.message))
+        waitsFor: RemovalWait(code: $0.waitsFor.code, message: $0.waitsFor.message),
+        isIDTaken: listed.contains($0.id))
     }
   }
 

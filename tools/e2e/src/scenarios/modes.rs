@@ -313,7 +313,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S247",
             name: "profile-removal-asked-for-again",
-            proves: "a removal that cannot delete the sync state stays open, and vapor profiles list shows it with the name of the profile; each later vapor profiles remove names the profile and both folders as the first one did, in the JSON and in the text, and ends the removal once nothing is in its way; no file on either side is touched",
+            proves: "a removal that cannot delete the sync state stays open, and vapor profiles list --json shows it with the name of the profile; each later vapor profiles remove names both folders as the first one did, in the JSON, which has the name too, and in the text, and ends the removal once nothing is in its way; no file on either side is touched",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: profile_removal_asked_for_again,

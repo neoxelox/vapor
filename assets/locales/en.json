@@ -96,6 +96,7 @@
   "profiles_settings_disabled": "Disabled",
   "profiles_settings_row_detail_format": "%@ · %@",
   "profiles_settings_removal_format": "Being removed: %@",
+  "profiles_settings_removal_id_taken": "Another profile has this id now. Vapor goes on with this removal by itself, at its next start at the latest.",
   "profiles_settings_try_again": "Try Again",
   "profiles_settings_name": "Name",
   "profiles_settings_enabled": "Enabled",
