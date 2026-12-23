@@ -3,12 +3,14 @@
 //! the harness only ever changes a VM whose name starts with
 //! [`VM_PREFIX`], and it never pulls an image during a run.
 
+use std::io;
 use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vapor_e2e::Failure;
+use vapor_e2e::wait::stop_requested;
 
 use crate::host::{Clock, Host, Printed, Running, ThisMac};
 
@@ -324,24 +326,33 @@ impl Tart {
         timeout: Duration,
     ) -> Result<Output, Failure> {
         ours(name)?;
-        let call: Vec<&str> = ["exec", name]
-            .into_iter()
-            .chain(arguments.iter().copied())
-            .collect();
-        self.host
-            .tart(&call, Printed::Kept, timeout)
-            .map_err(|error| {
-                Failure::new(format!(
-                    "could not start tart to run a command in a guest: {error}"
-                ))
-            })?
-            .ok_or_else(|| {
-                Failure::new(format!(
-                    "a command in the guest `{name}` did not end within {}s: {}",
-                    timeout.as_secs(),
-                    arguments.join(" ")
-                ))
-            })
+        let call = [&["exec", name][..], arguments].concat();
+        exec_output(
+            self.host.tart(&call, Printed::Kept, timeout),
+            name,
+            arguments,
+            timeout,
+        )
+    }
+
+    /// Like [`Tart::exec`], for a command that reads `input` from its
+    /// standard input. That is the way of a secret into a guest: no
+    /// argument has it, on the host or in the guest.
+    pub fn exec_with_input(
+        &self,
+        name: &str,
+        arguments: &[&str],
+        input: &str,
+        timeout: Duration,
+    ) -> Result<Output, Failure> {
+        ours(name)?;
+        let call = [&["exec", "-i", name][..], arguments].concat();
+        exec_output(
+            self.host.tart_with_input(&call, input, timeout),
+            name,
+            arguments,
+            timeout,
+        )
     }
 
     /// Tells a running VM to save itself to disk. Its `tart run` ends
@@ -372,6 +383,11 @@ impl Tart {
         let clock = self.clock();
         let deadline = clock.now() + limit;
         while !probe() {
+            if stop_requested() {
+                return Err(Failure::new(format!(
+                    "the run was stopped while it waited for: {what}"
+                )));
+            }
             if clock.now() >= deadline {
                 return Err(Failure::new(format!(
                     "timed out after {}s waiting for: {what}",
@@ -418,6 +434,28 @@ impl Store for Tart {
         self.call_ok(&["delete", name], "delete a VM", CHANGE_LIMIT)
             .map(drop)
     }
+}
+
+/// The output of a command in a guest, or why there is none.
+fn exec_output(
+    outcome: io::Result<Option<Output>>,
+    name: &str,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<Output, Failure> {
+    outcome
+        .map_err(|error| {
+            Failure::new(format!(
+                "could not start tart to run a command in a guest: {error}"
+            ))
+        })?
+        .ok_or_else(|| {
+            Failure::new(format!(
+                "a command in the guest `{name}` did not end within {}s: {}",
+                timeout.as_secs(),
+                arguments.join(" ")
+            ))
+        })
 }
 
 pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {

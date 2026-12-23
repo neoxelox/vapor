@@ -59,6 +59,8 @@ impl Start {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Call {
     pub arguments: Vec<String>,
+    /// What the call got on its standard input.
+    pub input: String,
     /// Whether a process of the tier had the lock during the call.
     pub locked: bool,
 }
@@ -384,7 +386,7 @@ impl Mac {
                 }
                 Ok(String::new())
             }
-            ["exec", name, command @ ..] => {
+            ["exec", "-i", name, command @ ..] | ["exec", name, command @ ..] => {
                 let run = runs.get_mut(*name).ok_or("the VM does not run")?;
                 let answers = run.ended.is_none()
                     && run.start == Start::Works
@@ -475,11 +477,21 @@ impl Host for Mac {
         _printed: Printed,
         limit: Duration,
     ) -> io::Result<Option<Output>> {
+        self.tart_with_input(arguments, "", limit)
+    }
+
+    fn tart_with_input(
+        &self,
+        arguments: &[&str],
+        input: &str,
+        limit: Duration,
+    ) -> io::Result<Option<Output>> {
         let locked = self.is_locked();
         let hangs = {
             let mut state = self.state();
             state.calls.push(Call {
                 arguments: arguments.iter().map(ToString::to_string).collect(),
+                input: input.to_string(),
                 locked,
             });
             state.hangs == Some(arguments[0])
@@ -508,6 +520,7 @@ impl Host for Mac {
         let mut state = self.state();
         state.calls.push(Call {
             arguments: arguments.to_vec(),
+            input: String::new(),
             locked,
         });
         let start = state.starts.pop_front().unwrap_or_default();

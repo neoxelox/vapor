@@ -55,6 +55,13 @@ enum Cmd {
         /// this one. Without it those scenarios are a skip.
         #[arg(long, value_name = "INSTALLER", value_parser = runner::previous_installer)]
         previous: Option<PathBuf>,
+        /// Run the scenarios against Google Drive, and no other. The
+        /// guest has a route to the Internet and the sign-in of the
+        /// dedicated test account, which ends after 7 days: a run with
+        /// none, or with one that is over, stops before it starts a
+        /// guest.
+        #[arg(long, conflicts_with_all = ["keep", "previous"])]
+        drive: bool,
     },
     /// Run scenarios of Tier E2E in a guest. With no `--only`: each one
     /// that attaches a disk image, which no Mac of a contributor runs.
@@ -127,6 +134,7 @@ fn main() -> ExitCode {
             json,
             wait,
             previous,
+            drive,
         } => runner::run(&RunOptions {
             repo_root,
             only,
@@ -135,6 +143,7 @@ fn main() -> ExitCode {
             json,
             wait: Duration::from_secs(wait),
             previous,
+            drive,
         }),
         Cmd::E2e { only, wait } => e2e::run(&E2eOptions {
             repo_root,
@@ -147,6 +156,7 @@ fn main() -> ExitCode {
                     GuestKind::Fresh => "fresh",
                     GuestKind::Update => "update",
                     GuestKind::Shared(_) => "shared",
+                    GuestKind::Drive => "drive",
                 };
                 println!(
                     "{}  {:<24} {:<7} {}",

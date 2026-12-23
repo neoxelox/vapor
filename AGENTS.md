@@ -1008,8 +1008,10 @@ invariants:
   --guest --internet`) or as a run of the harness (owner, 2026-11-29).
   Such a test uses the dedicated test account of §9.8, never the
   owner's own, and an agent starts it without asking (owner,
-  2026-11-25). The harness changes only VMs named `vapor-vm-*`, and a
-  checkout only its own.
+  2026-11-25). The run of the harness is `./scripts/vm.sh --drive`: the
+  app against Google Drive, also a leg of `./scripts/release.sh`. The
+  harness changes only VMs named `vapor-vm-*`, and a checkout only its
+  own.
 - A run deletes every guest it made; only `--keep` leaves one, on
   request. What stays on the host is the evidence under the repo-local
   `.vapor/vm/` (removed by `./scripts/clean.sh`), one empty lock file

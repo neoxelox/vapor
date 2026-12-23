@@ -424,6 +424,9 @@ A Google Drive soak that keeps its sandbox keeps its folder too, with a
 record under `.vapor/drive-runs/` that `./scripts/clean.sh` keeps. The
 next Drive run, of the e2e suite or of the soak, moves that folder to
 the trash once its sandbox is gone (`docs/development/soak-testing.md`).
+A run of the Mac app against Google Drive (`./scripts/vm.sh --drive`)
+works in `/VaporVM-<run id>` and keeps its record in the same place
+until the folder is gone.
 
 ### The other device
 

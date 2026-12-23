@@ -3,6 +3,8 @@
 //! installed `vapor timeline --json` gives every expected text, so a
 //! scenario compares the screen with the answer that the app reads too.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
@@ -130,7 +132,7 @@ fn events(ctx: &Ctx, profile: &str) -> Option<Vec<Value>> {
     Some(events)
 }
 
-fn message(event: &Value) -> &str {
+pub(super) fn message(event: &Value) -> &str {
     event["message"].as_str().unwrap_or_default()
 }
 
@@ -149,8 +151,19 @@ fn wait_event(ctx: &Ctx, profile: &str, kind: &str, subject: &str) -> Result<Val
 
 /// Waits for the row of the file at `path` with this action.
 fn wait_file(ctx: &Ctx, profile: &str, path: &str, action: &str) -> Result<Value, Failure> {
+    wait_file_within(ctx, STATUS_TIMEOUT, profile, path, action)
+}
+
+/// [`wait_file`] with its limit, for a cloud that takes its time.
+pub(super) fn wait_file_within(
+    ctx: &Ctx,
+    limit: Duration,
+    profile: &str,
+    path: &str,
+    action: &str,
+) -> Result<Value, Failure> {
     wait_for(
-        STATUS_TIMEOUT,
+        limit,
         &format!("the timeline to have a row `{action}` for the file `{path}`"),
         || {
             events(ctx, profile)?.into_iter().find(|event| {
@@ -163,7 +176,7 @@ fn wait_file(ctx: &Ctx, profile: &str, path: &str, action: &str) -> Result<Value
 /// Starts the daemon again on neutral inputs, so that the timeline holds
 /// the events of this scenario alone, and waits for the scan at its
 /// start, whose row would end a group of files.
-fn fresh_timeline(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn fresh_timeline(ctx: &Ctx) -> Result<(), Failure> {
     wait_running(ctx, DEFAULT)?;
     ctx.restart_daemon_on_neutral_inputs()?;
     wait_running(ctx, DEFAULT)?;
@@ -361,7 +374,7 @@ fn open_runs(ctx: &Ctx) -> Option<bool> {
 /// Waits until the pane shows the events of `profile` from the newest
 /// on, with each group of files open. macOS gives only the rows that are
 /// on the screen, so a long list is compared as far as it shows.
-fn wait_list(ctx: &Ctx, profile: &str) -> Result<Vec<String>, Failure> {
+pub(super) fn wait_list(ctx: &Ctx, profile: &str) -> Result<Vec<String>, Failure> {
     let mut last = (Vec::new(), Vec::new());
     let mut opening = false;
     wait_for(

@@ -14,6 +14,12 @@
 #                                   attaches a disk image, in a guest;
 #                                   --only S95,S96 names others. It
 #                                   builds no installer
+#   ./scripts/vm.sh --drive         run the scenarios against Google
+#                                   Drive, in a guest with a route to the
+#                                   Internet and the dedicated test
+#                                   account. The sign-in of that account
+#                                   ends after 7 days: with none, or with
+#                                   one that is over, no guest starts
 #   ./scripts/vm.sh --setup         pull the guest image (one time, 36 GB)
 #   ./scripts/vm.sh --guest         start a guest for manual work
 #   ./scripts/vm.sh --guest --window  the same, with its screen in a
@@ -40,6 +46,11 @@
 #
 # `--previous` gives the installer of an older build, for the scenarios
 # of an update and its rollback. Without it those scenarios are a skip.
+#
+# `--drive` reads the OAuth client and the sign-in of the test account
+# from the environment or from the gitignored `.env`, as Google Drive mode
+# of ./scripts/e2e.sh does. Renew the sign-in with
+# ./scripts/e2e.sh --drive-sign-in. A normal run never uses the account.
 #
 # A Mac has two places for guests, and every checkout shares them. A
 # run or a `--guest` that finds its place taken waits in a queue;
@@ -74,6 +85,7 @@ subcommand="run"
 args=()
 skip_build=0
 build_only=0
+drive=0
 for arg in "$@"; do
   case "$arg" in
     --setup) subcommand="setup" ;;
@@ -84,9 +96,27 @@ for arg in "$@"; do
     --clean) subcommand="clean" ;;
     --skip-build) skip_build=1 ;;
     --build-only) build_only=1 ;;
+    --drive)
+      drive=1
+      args+=("$arg")
+      ;;
     *) args+=("$arg") ;;
   esac
 done
+
+# What a run against Google Drive needs in its environment. Only after the
+# builds, because the harness is built with no client. It reads the
+# sign-in from `.env` itself and hands it to the guest on a pipe, so it is
+# in no environment and on no command line.
+drive_environment() {
+  # shellcheck source=scripts/dotenv.sh
+  source "$ROOT_DIR/scripts/dotenv.sh"
+  vapor_load_build_env "$ROOT_DIR"
+  # The harness is a client of Google Drive here, and the provider crate
+  # logs under the runtime directory of its process. That is a directory
+  # of the harness, never the one of a real install.
+  export VAPOR_ENV="dev" VAPOR_DIR="$ROOT_DIR/.vapor/e2e/harness"
+}
 
 # shellcheck source=scripts/heavy.sh
 source "$ROOT_DIR/scripts/heavy.sh"
@@ -97,6 +127,9 @@ case "$subcommand" in
       # guest run waits for a build while it keeps the lane of the guests.
       # A manual guest stays up after its command ended.
       "$BASH" "${BASH_SOURCE[0]}" --build-only "$@"
+      if [[ "$drive" -eq 1 ]]; then
+        drive_environment
+      fi
       vapor_heavy_exec guest \
         "$VM_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"}
     fi
@@ -108,7 +141,10 @@ mkdir -p "$VM_ROOT"
 # A run can wait for the place of a manual guest. So the commands that
 # stop a guest use the harness that is there, and wait for no job.
 if [[ ("$subcommand" != "guest-stop" && "$subcommand" != "clean") || ! -x "$VM_BIN" ]]; then
+  # The harness links the provider crate, which takes the Google Drive
+  # OAuth client from the build environment. It is built with none.
   vapor_heavy build \
+    env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
     cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-vm
 fi
 # The harness reads the options before anything else is built, so an

@@ -50,6 +50,8 @@ const SIGN_IN_DAYS: i64 = 7;
 const SIGN_IN_NOTICE_FROM_DAY: i64 = 5;
 /// What the name of every run folder starts with.
 pub const RUN_FOLDER_PREFIX: &str = "VaporE2E-";
+/// The same for a run of Tier VM, whose app and daemon are in a guest.
+pub const GUEST_RUN_FOLDER_PREFIX: &str = "VaporVM-";
 /// The profile id of the harness's own providers. It names their
 /// tokens in the store that only the harness holds.
 const HARNESS_PROFILE: &str = "e2e-harness";
@@ -64,6 +66,9 @@ const KEPT_RECORDS: &str = "drive-runs";
 
 /// Where the harness sends its own requests to Google Drive.
 const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
+
+/// What a finding of the leak search calls the address of the account.
+pub const ADDRESS: &str = "the address of the test account";
 
 /// How long before its end the harness gets a new access token for a
 /// request of its own: more than a run of such requests lasts.
@@ -293,9 +298,10 @@ fn sign_in_notice(signed_in: Option<&str>, today: i64) -> Option<String> {
 pub fn load_sign_in(repo_root: &Path) -> Result<SignIn, Failure> {
     let document = setting(repo_root, SIGN_IN_VARIABLE).ok_or_else(|| {
         Failure::new(format!(
-            "Google Drive mode needs the sign-in of the dedicated test account. Make one with \
-             ./scripts/e2e.sh --drive-sign-in, which writes it into the .env of this checkout \
-             as {SIGN_IN_VARIABLE}. See docs/development/e2e-verification.md"
+            "Google Drive mode needs the sign-in of the dedicated test account, which ends after \
+             {SIGN_IN_DAYS} days. Make one with ./scripts/e2e.sh --drive-sign-in, which writes it \
+             into the .env of this checkout as {SIGN_IN_VARIABLE}. See \
+             docs/development/e2e-verification.md"
         ))
     })?;
     SignIn::parse(&document)
@@ -349,7 +355,9 @@ fn kept_records(repo_root: &Path) -> PathBuf {
 /// and a kept run's sandbox is gone.
 fn run_has_ended(record_path: &Path, record: &RunRecord, alive: impl Fn(u32) -> bool) -> bool {
     let named_as_a_run_names_it = match &record.sandbox {
-        None => record.folder.starts_with(RUN_FOLDER_PREFIX),
+        None => [RUN_FOLDER_PREFIX, GUEST_RUN_FOLDER_PREFIX]
+            .iter()
+            .any(|prefix| record.folder.starts_with(prefix)),
         // A kept run names its record after its run id, and its folder
         // ends with that id.
         Some(_) => record_path
@@ -539,6 +547,23 @@ impl DriveRun {
         )
     }
 
+    /// [`Self::start`] for a run of Tier VM. Its evidence is not under
+    /// `.vapor/e2e/`, so the record of its folder goes under
+    /// `.vapor/drive-runs/`, and the first Google Drive run after a run
+    /// that was killed moves the folder to the trash.
+    pub fn start_for_a_guest(repo_root: &Path, run_id: &str) -> Result<Arc<Self>, Failure> {
+        Self::open(
+            repo_root,
+            Place {
+                folder: format!("{GUEST_RUN_FOLDER_PREFIX}{run_id}"),
+                record: kept_records(repo_root).join(format!("vm-{run_id}.json")),
+                sandbox: None,
+                device_id: format!("vm-{run_id}"),
+            },
+            None,
+        )
+    }
+
     /// [`Self::start`] with a sign-in in hand, when the caller has one
     /// that is newer than what the environment holds.
     fn start_with(
@@ -673,6 +698,24 @@ impl DriveRun {
 
     pub fn folder(&self) -> &str {
         &self.folder
+    }
+
+    /// The OAuth client of the run, for a guest whose build has none.
+    pub fn client(&self) -> &oauth::ClientCredentials {
+        &self.client
+    }
+
+    /// The address of the test account, as Google gives it. It is
+    /// private: the leak search looks for it from now on, so a caller
+    /// compares it and never writes it down.
+    pub fn account_address(&self) -> Result<String, Failure> {
+        let address = self
+            .provider()
+            .account_email()
+            .map_err(|error| sign_in_refused(&error))?
+            .ok_or_else(|| Failure::new("Google gives no address for the test account"))?;
+        self.guard.watch(ADDRESS, &address);
+        Ok(address)
     }
 
     /// The cloud folder of one scenario, as the `cloudRoot` of its
@@ -1942,7 +1985,9 @@ fn harness_is_alive(pid: u32) -> bool {
         {
             Ok(output) => {
                 let name = String::from_utf8_lossy(&output.stdout);
-                name.contains("vapor-e2e") || name.contains("vapor-soak")
+                ["vapor-e2e", "vapor-soak", "vapor-vm"]
+                    .iter()
+                    .any(|harness| name.contains(harness))
             }
             // A host where `ps` does not run cannot tell, and then
             // nothing is removed.
@@ -1981,6 +2026,10 @@ mod tests {
             !run_has_ended(e2e_record, &e2e("Photos"), dead),
             "a folder that no run names stays"
         );
+        let guest_record = Path::new("/checkout/.vapor/drive-runs/vm-1-2.json");
+        let guest_run = e2e(&format!("{GUEST_RUN_FOLDER_PREFIX}1-2"));
+        assert!(run_has_ended(guest_record, &guest_run, dead));
+        assert!(!run_has_ended(guest_record, &guest_run, |_| true));
         assert!(
             !run_has_ended(
                 e2e_record,

@@ -76,9 +76,8 @@ the checkmark of an item as its `mark`.
    itself offers on that network is reachable from the guest. The
    default is not a ban (`AGENTS.md` §9.9). A run that tests what
    needs the Internet, such as sync with Google Drive, starts its
-   guest with it, as a manual guest (`--guest --internet`) or as a run
-   of the harness. No scenario of the suite asks for the Internet yet
-   (`docs/tasks/macos.md`).
+   guest with it, as a manual guest (`--guest --internet`) or with
+   `--drive` (see "Google Drive"). A run of the suite never does.
 5. **A run never downloads.** With no image in Tart's store it stops
    and names `./scripts/vm.sh --setup`, the one command that uses the
    network.
@@ -135,7 +134,8 @@ has nothing to do with Tart.
 - Before it reports as done a change under `apps/macos`, or a change
   to how the app is packaged or installed. This comes after Tier 1,
   and after Tier E2E when the change needs that tier too.
-- As a leg of `./scripts/release.sh`, before a release.
+- As two legs of `./scripts/release.sh`, before a release: the suite,
+  and `--drive`.
 
 It is not a check of a pull request: a GitHub-hosted macOS runner is a
 virtual machine, and a macOS guest cannot run inside one.
@@ -161,6 +161,7 @@ sees what changed.
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143, V153, and V154
+./scripts/vm.sh --drive            # the scenarios against Google Drive, and no other
 ./scripts/vm.sh --e2e              # the scenarios of Tier E2E that attach a disk image
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
 ./scripts/vm.sh --list             # the catalog
@@ -328,6 +329,10 @@ app during that start can write a WARNING line.
   about the notifications of Vapor. macOS keeps the answer, and the
   question would otherwise come in the middle of a scenario, over the
   app. Its evidence is in `shared-notifications/`.
+- **The guest of `--drive`** is a shared guest with no profile that has
+  a route to the Internet and a client of Google Drive. The scenarios
+  against Google Drive run in it one after the other, and before each
+  of them the harness removes the sign-in of the earlier one too.
 - **Two guests at a time.** Apple permits two macOS guests on one
   host. The shared guest and the fresh guests run side by side. Each
   has a prepared guest of its own, because two clones of one saved
@@ -515,6 +520,71 @@ says what the load was:
   shows no fault, run the suite again when the Mac has less to do, and
   report both runs.
 
+## Google Drive
+
+`./scripts/vm.sh --drive` runs the installed app against the real
+Google Drive, with the dedicated test account (`AGENTS.md` §9.8). It
+runs `V160` to `V163` and no other scenario, in one guest with a route
+to the Internet. A run with no `--drive` never uses the account, and
+`--only V160` without it stops with a sentence that says so. They prove
+what needs Google. The other scenarios of the setup, the sign-in, and
+Settings run with no Internet and a stand-in for the page of Google.
+
+It needs what Google Drive mode of Tier E2E needs, exported or in the
+gitignored `.env` of the checkout: the OAuth client and the sign-in of
+the account (`e2e-verification.md`, "Google Drive mode"). Google ends
+that sign-in after 7 days. The harness asks Google for the account
+before it asks for a place. With a sign-in that is missing or over the
+run stops there, starts no guest, and names the command that renews it
+(`./scripts/e2e.sh --drive-sign-in`).
+
+**The folder.** A run works in `/VaporVM-<run id>`, and each scenario in
+a folder of its own in it. At the end the folder goes to the trash of
+the account, whatever the verdict, also after a SIGINT, a SIGTERM, or a
+terminal that was closed.
+
+**After a hard stop** (a `kill -9`, or a second signal) two things are
+left. The folder has a record under `.vapor/drive-runs/`, and the next
+Google Drive run of the checkout, of any harness, removes it. **The guest
+stays, with the sign-in in its keychain, and no run removes it.** Delete
+it at once with `./scripts/vm.sh --guest-stop`. Nobody searched the
+evidence of that run, so delete its directory under `.vapor/vm/` too.
+
+**The other device** is the provider crate in the harness on the host,
+as in Tier E2E. A scenario writes and reads a file in Google Drive
+through it.
+
+**Where the sign-in goes.** The harness reads it, keeps it in memory,
+and writes it to the standard input of `tart exec -i`, into `vapor auth
+login --token -` or `vapor init --token -`. From there it is in the
+login keychain of the guest, and the run deletes the guest. No argument,
+no file on the host, and no shared directory has it. The OAuth client
+goes in on the same way, because the installer of a CI build has none. A
+shell in the guest reads it and gives it to `launchctl setenv` there,
+for the app and the daemon. For the moment of that command the client is
+an argument inside the guest. `--keep` is refused with `--drive`: a kept
+guest would keep the sign-in.
+
+**The search for a leak.** After each scenario, and before the harness
+prints its result, it searches the evidence for the sign-in, for the
+secret of the OAuth client, for anything with the shape of a Google token,
+and for the address of the account. A text loses what is found, a file that holds it
+is removed, and the scenario is red. One case is no fault: the list of
+controls and the reason of a failure can name the account that Settings
+shows, and they lose the address in silence. The whole run directory is
+searched again at the end. A run that is stopped takes the same way.
+
+**A picture or a video cannot be searched.** The pictures of `V162` show
+the address of the test account in Settings. The picture of a failure of
+`V160` at its last step, and a video (`--video`), can show it too. They
+stay in `.vapor/vm/`, and none with the address goes into a pull request.
+
+**What it costs.** A run takes about 6 minutes. On 2026-12-23 it used
+about 10 000 quota units of Google Drive, where the account has 325 000
+for each minute.
+
+A sign-in in the browser stays a check by hand.
+
 ## Manual guest
 
 For a look at a change while it is built:
@@ -674,6 +744,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V62 `profile-that-needs-you` | shared | The window opens on the profile that needs the user and not on the last selected one, and the switcher marks it with its state, which goes from the open menu too when the profile needs nobody any more. |
 | V63 `pause-one-profile` | shared | The pause of a profile on the Overview holds that profile alone, and its Resume starts it again. |
 | V64 `no-profile` | shared | With no profile the switcher is there and says so, and the Overview says so too. |
+| V160 `drive-setup` | drive | With a sign-in to Google Drive for no profile yet, Set Up Vapor… goes on at the folders. The cloud step lists the folders of the account one level at a time, with no file, also one that is below what the list shows. Use This Folder takes the open one, and Start gives a profile that brings the file of that folder to this Mac. |
+| V161 `drive-both-ways` | drive | A file of this Mac reaches Google Drive, and a file that another device puts there reaches this Mac, each with its bytes. The Activity pane names both, each with its direction. |
+| V162 `drive-sign-out` | drive | Settings names the account that Google gives, and Cancel of Sign Out… keeps it. Sign Out holds the profile, the menu says Needs you, a new file waits, and no file goes on either side. The same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google. |
+| V163 `drive-sign-in-refused` | drive | A sign-in that Google refuses comes as a banner and shows as Needs you in the menu and as the Sign In button in the window, with no file gone on either side. A good sign-in ends all of that with no restart, and sends the file that waited. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |
 | V90 `uninstall-in-a-terminal` | fresh | `vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the login item of the app, the sign-in, the settings, the preferences, the record of the installer, the command, and the app. The synced folders and the trash stay as they were, and after a restart nothing of Vapor runs. A copy of the CLI, another `HOME`, and `sudo`, also with the `HOME` of root, are refused before that, with nothing changed. |
@@ -1100,12 +1174,12 @@ pace that the daemon reports.
 - **The look.** A scenario proves that a control exists and what it
   says. Whether the screen looks right is the owner's judgement, from
   the screenshots.
-- **The consent page of Google.** No scenario of the suite asks for
-  the Internet yet, so none signs in to Google. `V68`, `V118` to
-  `V120`, and `V146` use a stand-in for its pages, and `V146` one for
-  the account of Google Drive too. The owner tests the real page by
-  hand, one time, with the test account, when almost all tasks of the
-  Mac app are done (`docs/tasks/macos.md`).
+- **The consent page of Google.** No scenario signs in to Google in a
+  browser. `V68`, `V118` to `V120`, and `V146` use a stand-in for its
+  pages, and `V146` one for the account of Google Drive too. The
+  scenarios of `--drive` get their sign-in from the CLI. The owner tests
+  the real page by hand, one time, with the test account, when almost all
+  tasks of the Mac app are done (`docs/tasks/macos.md`).
 - **Gatekeeper and notarization.** The image has Gatekeeper and System
   Integrity Protection off, and a local build is signed ad hoc.
 - **What macOS asks about a folder.** With System Integrity Protection

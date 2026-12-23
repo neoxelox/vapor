@@ -100,7 +100,6 @@ decides the order; this is the order by what a user loses.
   Windows host).
 - Left by the review of the profile change with no restart
   (2026-11-29): `core.md` C6-14 (`vapor run` on Windows).
-- Real providers in a guest: `macos.md` MT-6.
 
 ### Wave 10: macOS distribution hardening
 

@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::{self, JoinHandle};
@@ -46,6 +46,15 @@ pub trait Host: Clock {
         &self,
         arguments: &[&str],
         printed: Printed,
+        limit: Duration,
+    ) -> io::Result<Option<Output>>;
+
+    /// [`Host::tart`] with `input` on its standard input. For a secret:
+    /// every program of the Mac can read the arguments of another one.
+    fn tart_with_input(
+        &self,
+        arguments: &[&str],
+        input: &str,
         limit: Duration,
     ) -> io::Result<Option<Output>>;
 
@@ -115,6 +124,22 @@ impl Host for ThisMac {
         limit: Duration,
     ) -> io::Result<Option<Output>> {
         output_within(Command::new("tart").args(arguments), printed, limit, self)
+    }
+
+    fn tart_with_input(
+        &self,
+        arguments: &[&str],
+        input: &str,
+        limit: Duration,
+    ) -> io::Result<Option<Output>> {
+        let mut command = Command::new("tart");
+        output_with_input(
+            command.args(arguments),
+            Some(input),
+            Printed::Kept,
+            limit,
+            self,
+        )
     }
 
     fn tart_run(
@@ -263,6 +288,18 @@ pub fn output_within(
     limit: Duration,
     clock: &dyn Clock,
 ) -> io::Result<Option<Output>> {
+    output_with_input(command, None, printed, limit, clock)
+}
+
+/// [`output_within`] for a command that reads `input` from its standard
+/// input. With none, the input of the command is empty.
+fn output_with_input(
+    command: &mut Command,
+    input: Option<&str>,
+    printed: Printed,
+    limit: Duration,
+    clock: &dyn Clock,
+) -> io::Result<Option<Output>> {
     if printed == Printed::Kept {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         // Tart starts programs of its own, such as `diskutil`, and one
@@ -272,7 +309,20 @@ pub fn output_within(
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(command, 0);
     }
-    let mut child = command.stdin(Stdio::null()).spawn()?;
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = command.stdin(stdin).spawn()?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        // A command that reads nothing must not hold the caller. One that
+        // ended before it read its input says so with its exit status.
+        let input = input.as_bytes().to_vec();
+        thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
     // The pipes are read while the command runs, so a command with a
     // lot of output cannot block on a full pipe.
     let stdout = read_to_end(child.stdout.take());
@@ -422,6 +472,42 @@ mod tests {
         assert_eq!(output.status.code(), Some(3));
         assert!(output.stdout.ends_with(b"out-19999\n"));
         assert!(output.stderr.ends_with(b"err-19999\n"));
+    }
+
+    #[test]
+    fn a_program_reads_its_input_to_the_end_and_no_argument_has_it() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        // More than a pipe holds.
+        let input = "fixture-secret\n".repeat(20_000);
+        let script = "ps -o args= -p $$ >&2; cat";
+        let output = output_with_input(
+            &mut sh(script, directory.path()),
+            Some(&input),
+            Printed::Kept,
+            DAY,
+            &ThisMac,
+        )
+        .expect("the shell starts")
+        .expect("the script ends");
+        assert_eq!(output.stdout, input.as_bytes());
+        let arguments = String::from_utf8_lossy(&output.stderr);
+        assert!(arguments.contains("cat"), "{arguments}");
+        assert!(!arguments.contains("fixture-secret"), "{arguments}");
+    }
+
+    #[test]
+    fn a_program_that_reads_no_input_does_not_hold_the_caller() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let output = output_with_input(
+            &mut sh("exit 4", directory.path()),
+            Some(&"x".repeat(1 << 20)),
+            Printed::Kept,
+            DAY,
+            &ThisMac,
+        )
+        .expect("the shell starts")
+        .expect("the script ends");
+        assert_eq!(output.status.code(), Some(4));
     }
 
     /// Whether the program `pid` runs. One that was killed and that its

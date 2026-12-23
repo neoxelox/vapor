@@ -1,0 +1,521 @@
+//! The installed app against the real Google Drive, with the dedicated
+//! test account. Only a run with `--drive` has these scenarios. They
+//! prove what needs Google: the other scenarios of the setup, the
+//! sign-in, and Settings run with no Internet. The sign-in comes from
+//! the CLI in the guest, and the page of Google in a browser is for a
+//! person.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use vapor_e2e::cloud::CloudSide;
+use vapor_e2e::drive_quota;
+use vapor_e2e::wait::{hold_for, wait_until};
+use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::timeline::{ACTION_ADDED, DIRECTION_DOWN, DIRECTION_UP};
+use vapor_shared::constants::{auth, provider};
+
+use super::activity::{fresh_timeline, message, open_activity, wait_file_within, wait_list};
+use super::menu::{expect_item, expect_status};
+use super::settings::{ACCOUNT, CANCEL, CONFIRM, DEFAULT, QUESTION, open_settings, sign_in_state};
+use super::setup::{
+    ADVANCED, CLOUD_PATH, CLOUD_RESULT, LOCAL_PATH, LOCAL_RESULT, expect_go_on, go_on, home,
+    is_new, open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
+};
+use super::window::wait_profile_state;
+use crate::account::TestAccount;
+use crate::scenario::{
+    CLI_PATH, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_STATE_ACTION, NOTICE_SIGN_IN_BUTTON,
+    READ_TIMEOUT, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsTab,
+};
+use crate::ui::Node;
+
+const FOLDERS_PATH: &str = "id=folders.path";
+const USE_THIS_FOLDER: &str = "id=folders.use-this-folder";
+const SIGN_OUT: &str = "id=settings.profile.sign-out";
+
+/// The name of Google Drive in the app.
+const GOOGLE_DRIVE: &str = "Google Drive";
+
+/// How long a file takes at most from one side to the other, and the
+/// daemon to hear from Google that a sign-in is refused.
+const DRIVE_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            id: "V160",
+            name: "drive-setup",
+            proves: "with a sign-in to Google Drive for no profile yet, Set Up Vapor… goes on at the folders; the cloud step lists the folders of the account one level at a time with no file, also one that is below what the list shows, Use This Folder takes the open one, and Start gives a profile that brings the file of that folder to this Mac",
+            guest: GuestKind::Drive,
+            run: setup,
+        },
+        Scenario {
+            id: "V161",
+            name: "drive-both-ways",
+            proves: "a file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, and the Activity pane names both, each with its direction",
+            guest: GuestKind::Drive,
+            run: both_ways,
+        },
+        Scenario {
+            id: "V162",
+            name: "drive-sign-out",
+            proves: "Settings names the account that Google gives, and Cancel of Sign Out… keeps it; Sign Out holds the profile, the menu says Needs you, a new file waits, and no file goes on either side; the same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google",
+            guest: GuestKind::Drive,
+            run: sign_out,
+        },
+        Scenario {
+            id: "V163",
+            name: "drive-sign-in-refused",
+            proves: "a sign-in that Google refuses comes as a banner and shows as Needs you in the menu and as the Sign In button in the window, with no file gone on either side; a good sign-in ends all of that with no restart, and sends the file that waited",
+            guest: GuestKind::Drive,
+            run: sign_in_refused,
+        },
+    ]
+}
+
+// -- The account ------------------------------------------------------
+
+fn account<'a>(ctx: &Ctx<'a>) -> Result<&'a TestAccount, Failure> {
+    ctx.account
+        .ok_or_else(|| Failure::new("this scenario needs a run with --drive"))
+}
+
+/// The command that stores the sign-in on its standard input.
+fn store_sign_in() -> String {
+    format!(
+        "'{CLI_PATH}' auth login --profile {DEFAULT} --provider {} --token -",
+        provider::GDRIVE
+    )
+}
+
+/// Gives the guest the one profile of a scenario, between the local
+/// folder of every scenario and a new folder of the run in Google Drive,
+/// and gives the other device for that folder. The daemon runs at the
+/// pace of an idle Mac, which looks at the changes of Google Drive every
+/// few seconds.
+fn drive_profile(ctx: &Ctx, scenario: &str) -> Result<CloudSide, Failure> {
+    let account = account(ctx)?;
+    let root = account.cloud_root(scenario);
+    let cloud = other_device(ctx, &root)?;
+    account.sign_in(
+        ctx.guest,
+        &format!(
+            "'{CLI_PATH}' init --provider {} --local \"$HOME/{LOCAL_ROOT}\" --cloud '{root}' \
+             --token - --auto-launch on --json",
+            provider::GDRIVE
+        ),
+    )?;
+    // An app that started with no profile registers the daemon when it
+    // sees the first one. That would take the inputs below away again.
+    ctx.restart_app()?;
+    fresh_timeline(ctx)?;
+    Ok(cloud)
+}
+
+fn other_device(ctx: &Ctx, root: &str) -> Result<CloudSide, Failure> {
+    account(ctx)?.other_device(root, &ctx.dir().join("other-device"))
+}
+
+/// Writes `file` in the local folder and waits until Google Drive has
+/// it. The timeline of the daemon says when, so the account is asked one
+/// time.
+fn reaches_drive(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<Value, Failure> {
+    write_here(ctx, file)?;
+    is_in_drive(ctx, cloud, file)
+}
+
+fn write_here(ctx: &Ctx, file: &str) -> Result<(), Failure> {
+    ctx.guest
+        .sh_ok(&format!("printf %s '{file}' > ~/{LOCAL_ROOT}/{file}"))
+        .map(drop)
+}
+
+/// Waits for the row of the upload of `file`, and reads the file in
+/// Google Drive. Each file of a scenario holds its own name.
+fn is_in_drive(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<Value, Failure> {
+    let row = wait_file_within(ctx, DRIVE_TIMEOUT, DEFAULT, file, ACTION_ADDED)?;
+    ensure!(
+        row["direction"] == DIRECTION_UP,
+        "the row of {file} has the direction {}",
+        row["direction"]
+    );
+    ensure!(
+        cloud.read(file)?.as_deref() == Some(file.as_bytes()),
+        "Google Drive has other bytes for {file} than this Mac"
+    );
+    Ok(row)
+}
+
+/// Waits until `file`, which another device put in Google Drive, is in
+/// the local folder.
+fn reaches_this_mac(ctx: &Ctx, file: &str) -> Result<(), Failure> {
+    wait_until(
+        DRIVE_TIMEOUT,
+        &format!("{file} to come from Google Drive"),
+        || {
+            ctx.guest.succeeds(&format!(
+                "test \"$(cat ~/{LOCAL_ROOT}/{file} 2>/dev/null)\" = '{file}'"
+            ))
+        },
+    )
+}
+
+/// Fails unless `file` is on both sides.
+fn is_on_both_sides(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<(), Failure> {
+    ensure!(
+        ctx.guest
+            .succeeds(&format!("test -f ~/{LOCAL_ROOT}/{file}")),
+        "{file} is gone on this Mac"
+    );
+    ensure!(
+        cloud.entry(file)?.is_some(),
+        "{file} is gone in Google Drive"
+    );
+    Ok(())
+}
+
+fn asks_for_a_sign_in(ctx: &Ctx) -> bool {
+    ctx.status()
+        .is_some_and(|status| status["profiles"][0]["signInRequired"] == true)
+}
+
+/// Stores the sign-in of the account and waits until the daemon, which
+/// runs on, takes it. The daemon has to get a new access token first, so
+/// Google still takes the refresh token.
+fn signs_in_again(ctx: &Ctx) -> Result<(), Failure> {
+    account(ctx)?.sign_in_that_needs_a_refresh(ctx.guest, &store_sign_in())?;
+    wait_until(DRIVE_TIMEOUT, "the daemon to take the new sign-in", || {
+        ctx.status()
+            .is_some_and(|status| status["profiles"][0]["signInRequired"] == false)
+    })
+}
+
+/// Writes a file while the profile has no sign-in, and proves that it
+/// waits: Google Drive does not have it.
+fn waits_here(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<(), Failure> {
+    write_here(ctx, file)?;
+    hold_for(
+        Duration::from_secs(10),
+        "the profile to wait for a sign-in",
+        || asks_for_a_sign_in(ctx),
+    )?;
+    ensure!(
+        cloud.entry(file)?.is_none(),
+        "{file} reached Google Drive with no sign-in"
+    );
+    Ok(())
+}
+
+/// Notes what the daemon asked of Google Drive since its last start.
+fn note_requests(ctx: &mut Ctx) {
+    let Some(status) = ctx.status() else {
+        return;
+    };
+    let (mut sent, mut units) = (0, 0);
+    for count in status["profiles"][0]["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let requests = count["sent"].as_u64().unwrap_or_default();
+        sent += requests;
+        units += count["kind"]
+            .as_str()
+            .and_then(drive_quota::kind_named)
+            .map_or(0, |kind| requests * drive_quota::cost(kind));
+    }
+    ctx.note(format!(
+        "the daemon sent {sent} requests to Google Drive since its last start, {units} quota units"
+    ));
+}
+
+// -- The scenarios ----------------------------------------------------
+
+/// How the identifier of a row in the list of the cloud step starts. The
+/// name of the folder follows.
+const FOLDER_ROW: &str = "folders.folder.";
+
+/// Brings the row of a folder into the list, which shows about seven of
+/// them, and gives its selector. macOS gives no row that is far below, so
+/// the wheel turns on the last one in sight until the row is there.
+fn reveal_folder(ctx: &Ctx, name: &str) -> Result<String, Failure> {
+    let wanted = format!("{FOLDER_ROW}{name}");
+    let in_sight = || -> Option<Vec<String>> {
+        // The first control below the list.
+        let [_, end, _, _] = ctx.app().find(ADVANCED, Some(SETUP_WINDOW)).ok()??.frame?;
+        Some(
+            ctx.app()
+                .tree()
+                .ok()?
+                .into_iter()
+                .filter(|node| {
+                    node.frame
+                        .is_some_and(|[_, y, _, height]| height > 0 && y + height <= end)
+                })
+                .filter_map(|node| node.id)
+                .filter(|id| id.starts_with(FOLDER_ROW))
+                .collect(),
+        )
+    };
+    wait_until(
+        DRIVE_TIMEOUT,
+        &format!("the list to have the folder {name}"),
+        || {
+            let rows = in_sight().unwrap_or_default();
+            if rows.contains(&wanted) {
+                return true;
+            }
+            if let Some(last) = rows.last() {
+                let last = format!("id={last}");
+                let _ = ctx.app().scroll(&last, Some(SETUP_WINDOW), 2, false);
+            }
+            false
+        },
+    )?;
+    Ok(format!("id={wanted}"))
+}
+
+/// Opens a folder of the list and waits until the list shows `path`.
+fn open_folder(ctx: &Ctx, name: &str, path: &str) -> Result<(), Failure> {
+    let row = reveal_folder(ctx, name)?;
+    ctx.app().click(&row, Some(SETUP_WINDOW))?;
+    ctx.app()
+        .wait(
+            FOLDERS_PATH,
+            Some(SETUP_WINDOW),
+            DRIVE_TIMEOUT,
+            &format!("the list to show {path}"),
+            |node| node.text() == path,
+        )
+        .map(drop)
+}
+
+fn setup(ctx: &mut Ctx) -> Result<(), Failure> {
+    const ID: &str = "V160";
+    const CHOSEN: &str = "Chosen";
+    /// With these before it, the chosen folder is below what the list
+    /// shows.
+    const OTHERS: u32 = 9;
+    const FILE: &str = "from-the-cloud.txt";
+    let account = account(ctx)?;
+    let root = account.cloud_root(ID);
+    let cloud = other_device(ctx, &root)?;
+    cloud.write(&format!("{CHOSEN}/{FILE}"), FILE.as_bytes())?;
+    cloud.write("a-file.txt", b"a file")?;
+    for number in 1..=OTHERS {
+        account.make_folder(&format!("{root}/Another {number}"))?;
+    }
+    account.sign_in(ctx.guest, &store_sign_in())?;
+
+    open_from_the_menu(ctx)?;
+    wait_step(ctx, "setup_local_title", &[])?;
+    ctx.shot("goes-on-at-the-folders")?;
+    let local = format!("{}/{LOCAL_ROOT}", home(ctx)?);
+    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &is_new(ctx, &local)?)?;
+    go_on(ctx)?;
+
+    wait_step(ctx, "setup_cloud_title", &[])?;
+    open_folder(ctx, account.folder(), &format!("/{}", account.folder()))?;
+    open_folder(ctx, ID, &root)?;
+    // A file named so would be the first row.
+    reveal_folder(ctx, "Another 1")?;
+    ensure!(
+        ctx.app()
+            .lacks(&format!("id={FOLDER_ROW}a-file.txt"), Some(SETUP_WINDOW)),
+        "the list of the folders has a file"
+    );
+    ctx.shot("the-folders-in-google-drive")?;
+    let chosen = format!("{root}/{CHOSEN}");
+    open_folder(ctx, CHOSEN, &chosen)?;
+    // It is off while the list reads the level.
+    ctx.app().wait(
+        USE_THIS_FOLDER,
+        Some(SETUP_WINDOW),
+        DRIVE_TIMEOUT,
+        "the open folder to be one that can be used",
+        Node::is_enabled,
+    )?;
+    ctx.app().click(USE_THIS_FOLDER, Some(SETUP_WINDOW))?;
+    wait_shows(ctx, CLOUD_PATH, &chosen)?;
+    ctx.app().wait(
+        CLOUD_RESULT,
+        Some(SETUP_WINDOW),
+        DRIVE_TIMEOUT,
+        "the step to say that the folder exists",
+        |node| {
+            text(ctx, "setup_folder_exists_format", &[&chosen])
+                .is_ok_and(|exists| node.text() == exists)
+        },
+    )?;
+    expect_go_on(ctx, true)?;
+    ctx.shot("the-chosen-folder")?;
+    go_on(ctx)?;
+
+    wait_step(ctx, "setup_start_title", &[])?;
+    start(ctx)?;
+    let written = profiles(ctx)?;
+    ensure!(
+        written.len() == 1
+            && written[0]["provider"] == provider::GDRIVE
+            && written[0]["cloudRoot"] == chosen,
+        "Start wrote these profiles: {written:?}"
+    );
+    reaches_this_mac(ctx, FILE)?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    note_requests(ctx);
+    ctx.shot("after-start")
+}
+
+fn both_ways(ctx: &mut Ctx) -> Result<(), Failure> {
+    const UP: &str = "from-this-mac.txt";
+    const DOWN: &str = "from-the-cloud.txt";
+    let cloud = drive_profile(ctx, "V161")?;
+    let up = reaches_drive(ctx, &cloud, UP)?;
+    cloud.write(DOWN, DOWN.as_bytes())?;
+    reaches_this_mac(ctx, DOWN)?;
+    let down = wait_file_within(ctx, DRIVE_TIMEOUT, DEFAULT, DOWN, ACTION_ADDED)?;
+    ensure!(
+        down["direction"] == DIRECTION_DOWN,
+        "the row of {DOWN} has the direction {}",
+        down["direction"]
+    );
+
+    open_activity(ctx)?;
+    let shown = wait_list(ctx, DEFAULT)?;
+    for row in [&up, &down] {
+        ensure!(
+            shown.iter().any(|line| line == message(row)),
+            "the pane does not show \"{}\": {shown:?}",
+            message(row)
+        );
+    }
+    ensure!(
+        message(&up).replace(UP, "") != message(&down).replace(DOWN, ""),
+        "the pane says the same for both directions: \"{}\"",
+        message(&up)
+    );
+    note_requests(ctx);
+    ctx.shot("both-files-in-the-activity")
+}
+
+/// Waits until the Profiles tab shows `expected` as the account. `what`
+/// has no address. The last text that the harness read can have one, and
+/// loses it before the failure prints.
+fn wait_account(ctx: &Ctx, expected: &str, what: &str) -> Result<(), Failure> {
+    ctx.app()
+        .wait(ACCOUNT, None, DRIVE_TIMEOUT, what, |node| {
+            node.text() == expected
+        })
+        .map(drop)
+}
+
+fn sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
+    const SYNCED: &str = "synced.txt";
+    const WAITS: &str = "waits.txt";
+    let account = account(ctx)?;
+    let cloud = drive_profile(ctx, "V162")?;
+    reaches_drive(ctx, &cloud, SYNCED)?;
+
+    open_settings(ctx, SettingsTab::Profiles)?;
+    let signed_in = text(
+        ctx,
+        "profiles_settings_signed_in_format",
+        &[account.address()],
+    )?;
+    wait_account(
+        ctx,
+        &signed_in,
+        "the tab to name the account that Google gives",
+    )?;
+    ctx.shot("the-account")?;
+    ctx.app().click(SIGN_OUT, None)?;
+    ctx.app().wait_for(QUESTION, None)?;
+    ctx.shot("the-question")?;
+    ctx.app().click(CANCEL, Some(QUESTION))?;
+    ctx.app().wait_gone(QUESTION, None)?;
+    ensure!(
+        sign_in_state(ctx, DEFAULT)? == auth::STATE_SIGNED_IN,
+        "Cancel signed the profile out"
+    );
+
+    ctx.app().click(SIGN_OUT, None)?;
+    ctx.app().wait_for(QUESTION, None)?;
+    ctx.app().click(CONFIRM, Some(QUESTION))?;
+    let signed_out = text(ctx, "profiles_settings_signed_out_format", &[GOOGLE_DRIVE])?;
+    wait_account(ctx, &signed_out, "the tab to say that nobody is signed in")?;
+    wait_until(
+        DRIVE_TIMEOUT,
+        "the daemon to hold the profile for a sign-in",
+        || asks_for_a_sign_in(ctx),
+    )?;
+    ctx.shot("signed-out")?;
+    expect_status(ctx, "sync_state_needs_you_label", "", "needs-you")?;
+    ctx.close_menu()?;
+    waits_here(ctx, &cloud, WAITS)?;
+    is_on_both_sides(ctx, &cloud, SYNCED)?;
+
+    signs_in_again(ctx)?;
+    is_in_drive(ctx, &cloud, WAITS)?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    note_requests(ctx);
+    Ok(())
+}
+
+fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
+    const SYNCED: &str = "synced.txt";
+    const WAITS: &str = "waits.txt";
+    let account = account(ctx)?;
+    let cloud = drive_profile(ctx, "V163")?;
+    reaches_drive(ctx, &cloud, SYNCED)?;
+
+    account.sign_in_that_google_refuses(ctx.guest, &store_sign_in())?;
+    wait_until(
+        DRIVE_TIMEOUT,
+        "the daemon to hear that Google refuses the sign-in",
+        || asks_for_a_sign_in(ctx),
+    )?;
+    // The daemon asks for a sign-in for other reasons too, such as a
+    // client that Google does not know.
+    ensure!(
+        ctx.guest
+            .succeeds("grep -q 'error_code=invalid_grant' ~/.vapor/logs/vapord.log"),
+        "the daemon log does not say that Google refused the refresh token"
+    );
+    let daemon = ctx.guest.sh_ok("pgrep -x vapord")?;
+    let banner = text(ctx, "notification_sign_in_title_format", &[GOOGLE_DRIVE])?;
+    ctx.wait_banner(&banner)?;
+    ctx.shot_with_notifications("the-banner")?;
+    expect_status(ctx, "sync_state_needs_you_label", "", "needs-you")?;
+    let item = text(ctx, "menubar_sign_in_format", &[GOOGLE_DRIVE])?;
+    expect_item(ctx, MENU_STATE_ACTION, &item)?;
+    ctx.click_menu_item(MENU_STATE_ACTION)?;
+    ctx.app().wait(
+        NOTICE_SIGN_IN_BUTTON,
+        Some(MAIN_WINDOW),
+        STATUS_TIMEOUT,
+        "the window to offer Sign In",
+        |node| node.is_on_screen() && node.is_enabled(),
+    )?;
+    ctx.shot("the-window-asks")?;
+    waits_here(ctx, &cloud, WAITS)?;
+    is_on_both_sides(ctx, &cloud, SYNCED)?;
+
+    signs_in_again(ctx)?;
+    is_in_drive(ctx, &cloud, WAITS)?;
+    wait_until(
+        STATUS_TIMEOUT + READ_TIMEOUT,
+        "the window to ask for no sign-in",
+        || ctx.app().lacks(NOTICE_SIGN_IN_BUTTON, Some(MAIN_WINDOW)),
+    )?;
+    note_requests(ctx);
+    ctx.shot("after-a-good-sign-in")?;
+    expect_status(ctx, "sync_state_idle_label", "", "the-menu-is-idle")?;
+    ctx.close_menu()?;
+    ensure!(
+        ctx.guest.sh_ok("pgrep -x vapord")? == daemon,
+        "the daemon is another process than before the good sign-in"
+    );
+    Ok(())
+}
