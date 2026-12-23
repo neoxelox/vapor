@@ -1658,3 +1658,44 @@ fn a_synced_file_that_a_rule_hides_now_stays_when_the_cloud_removes_its_folder()
         vec![".gitignore", "report.txt"]
     );
 }
+
+/// A file that synced, and that the rules hide from now on, is no removal
+/// in any mode. It stays on both sides as it is, also in a mirror, after a
+/// scan of everything and after an edit.
+#[test]
+fn a_synced_file_that_a_rule_hides_from_now_on_stays_on_both_sides_in_each_mode() {
+    for sync_mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
+        let mut device = Device::synced(sync_mode, PROJECT);
+        device.start();
+        device.converge();
+        device
+            .runtime()
+            .path_filter
+            .as_ref()
+            .expect("filter")
+            .replace_options(EventPathFilterOptions {
+                post_user_rules: vec!["config.env".to_string(), "src/".to_string()],
+                ..EventPathFilterOptions::default()
+            });
+        device.converge();
+        device.write("work/project/config.env", SECRET);
+        device.scan();
+        device.converge();
+
+        let mut all: Vec<_> = PROJECT.iter().map(|(name, _)| name.to_string()).collect();
+        all.sort();
+        assert_eq!(files_under(&device.watch_root), all, "{sync_mode:?}");
+        assert_eq!(files_under(&device.cloud.root), all, "{sync_mode:?}");
+        assert_eq!(
+            device.cloud_file("work/project/config.env").as_deref(),
+            Some(&b"synced before the rule"[..]),
+            "{sync_mode:?}"
+        );
+        assert_eq!(
+            std::fs::read(device.local("work/project/config.env")).expect("read"),
+            SECRET,
+            "{sync_mode:?}"
+        );
+        assert!(device.trash_is_empty(), "{sync_mode:?}");
+    }
+}

@@ -148,6 +148,7 @@ in its pull request and in the documents under `docs/`.
 - An idle Google Drive profile no longer asks Drive about its cloud folder every 15 seconds. The changes feed reports a cloud folder that moved, got another name, or went to the trash, and Vapor checks the folder then, and every 10 minutes.
 - A file that left both folders while Vapor was not running, and that you put back later, is no longer moved to the trash.
 - A folder moved in with a `.gitignore` of its own no longer uploads the files that those rules hide.
+- With a rule such as `!build/`, the ignore files in `build` count, so a `.env` that one hides no longer goes to the cloud. Rules now read as in git: a `!` rule shows only what it names (`!**/build/**` shows all in it), and `{` is a plain character, so `*.{jpg,png}` is one name: write two rules.
 - Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept after a restart during a slow upload, after one more save, and for a file that moved since. Its copy goes next to the file where the file is now.
 - A file saved again after Vapor stopped during its upload no longer becomes a conflict copy of your own edit, and a file deleted after such a stop no longer comes back. A `push-only` mirror sends only what the cloud lacks, and a file renamed there is one move. A cloud edit that kept Vapor's tag is no longer deleted unseen.
 - An edit that another device puts in the cloud with the same content, while this device still sends it, no longer makes a conflict copy.

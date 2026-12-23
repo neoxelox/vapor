@@ -558,9 +558,7 @@ impl SharedEventPathFilter {
             Some(parent) if folder != self.watch_root => {
                 let above = self.folder_answer(parent);
                 let read = above.read
-                    && !crate::path_filter::is_heavy_ignore_discovery_skip_dir(
-                        folder.file_name().and_then(|name| name.to_str()),
-                    )
+                    && !crate::path_filter::is_git_folder(folder)
                     && !self.should_ignore_kind(folder, true)
                     && !fs::symlink_metadata(folder)
                         .is_ok_and(|metadata| metadata.file_type().is_symlink());
@@ -1577,18 +1575,70 @@ mod tests {
         assert!(path_filter.holds_the_rules_above(&watch_root.join("fresh/deep/file.txt")));
         assert!(path_filter.should_ignore(&watch_root.join("fresh/deep/file.log")));
 
-        // After that read: a folder that the rules hide, and one that the
-        // read of ignore files skips and that no rule hides. No rebuild
-        // reads their ignore files, so nothing waits for them.
-        for folder in ["hidden", ".yarn/pkg"] {
+        // After that read: a folder that the rules hide, and one in the
+        // folder of a repository, which no rule hides. No rebuild reads
+        // their ignore files, so nothing waits for them.
+        for folder in ["hidden", ".git/pkg"] {
             fs::create_dir_all(watch_root.join(folder)).expect("create folder");
             fs::write(watch_root.join(folder).join(".gitignore"), "*.txt\n")
                 .expect("write .gitignore");
         }
-        assert!(!path_filter.should_ignore_kind(&watch_root.join(".yarn"), true));
+        assert!(!path_filter.should_ignore_kind(&watch_root.join(".git"), true));
         assert!(path_filter.holds_the_rules_above(&watch_root.join("hidden/file.txt")));
-        assert!(path_filter.holds_the_rules_above(&watch_root.join(".yarn/pkg/file.txt")));
+        assert!(path_filter.holds_the_rules_above(&watch_root.join(".git/pkg/file.txt")));
         assert!(!path_filter.rebuild_pending());
+    }
+
+    /// A rule that shows a folder which is hidden by default brings the
+    /// rules of the ignore file in it into force, and they go with it.
+    #[test]
+    fn the_rules_in_a_folder_come_and_go_with_the_rule_that_shows_it() {
+        for shown_by_a_file in [true, false] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let watch_root = temp_dir.path().join("watch");
+            let folder = watch_root.join("build");
+            fs::create_dir_all(&folder).expect("create folder");
+            fs::write(folder.join(".gitignore"), "secret.env\n").expect("write .gitignore");
+            let path_filter = SharedEventPathFilter::with_ignore_files_read(
+                &watch_root,
+                EventPathFilterOptions::default(),
+            );
+            let show = |shown: bool| {
+                let rules = if shown { "!build/" } else { "" };
+                if shown_by_a_file {
+                    let file = watch_root.join(".vaporignore");
+                    fs::write(&file, rules).expect("write .vaporignore");
+                    path_filter.note_observed_path(&file);
+                } else {
+                    path_filter.replace_options(EventPathFilterOptions {
+                        post_user_rules: vec![rules.to_string()],
+                        ..EventPathFilterOptions::default()
+                    });
+                }
+                assert!(path_filter.rebuild_if_requested());
+            };
+            let hides = |name: &str| path_filter.should_ignore(&folder.join(name));
+            let state = || ignore_file_state(&folder.join(".gitignore")).expect("a state");
+            assert!(hides("app.js") && hides("secret.env"));
+            assert!(!path_filter.covers(&folder.join(".gitignore"), state()));
+
+            show(true);
+            assert!(!hides("app.js") && hides("secret.env"));
+            assert!(path_filter.holds_the_rules_above(&folder.join("app.js")));
+
+            // The file is waited for like each other one when it changes.
+            fs::write(folder.join(".gitignore"), "app.js\n").expect("write .gitignore");
+            path_filter.forget_folder_answers();
+            assert!(!path_filter.holds_the_rules_above(&folder.join("app.js")));
+            assert!(path_filter.rebuild_if_requested());
+            assert!(hides("app.js") && !hides("secret.env"));
+
+            show(false);
+            assert!(hides("app.js") && hides("secret.env"));
+            assert!(!path_filter.covers(&folder.join(".gitignore"), state()));
+            assert!(path_filter.holds_the_rules_above(&folder.join("app.js")));
+            assert!(!path_filter.rebuild_pending());
+        }
     }
 
     /// An ignore file whose folder leaves the tree, and comes back after

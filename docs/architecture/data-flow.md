@@ -912,8 +912,8 @@ this device whose path they hide completes with nothing done, as the
 walk leaves a hidden name alone on both sides; that also covers a queue
 that an earlier run left, and a rule added while a transfer waited. A
 removal that this device made while the path synced still reaches the
-cloud. A folder that the rules hide, a link, or a folder that the read
-of the ignore files skips holds no ignore file that is read, so nothing
+cloud. A folder that the rules hide, a link, and `.git` with its folders
+hold no ignore file that is read, so nothing
 waits for one there, and nothing behind a link is looked at. The answer
 for each folder is kept until the end of the tick, or until a reload is
 asked for, so a storm in one folder looks at its chain of folders one
@@ -922,7 +922,12 @@ there: Vapor deletes nothing in the cloud on the word of a rule.
 
 The rules are read off the tick thread, the first time included. A
 profile starts with the rules `vapor.json` gives, and the walk of the
-tree for its ignore files runs on a worker. Until those first rules
+tree for its ignore files runs on a worker. It goes from the top down
+and lists each folder one time. A folder is entered only when it syncs,
+by the rules of `vapor.json` and those of the ignore files above it. No
+other rule can name it, so the walk judges it as the finished rules do,
+and it lists nothing under a hidden folder, however large that is. The
+one folder that syncs and is not entered is `.git`. Until those first rules
 are in, nothing is polled, walked, or leased for the profile. While
 any later reload is asked for or runs, no watcher event becomes an
 intent, no walk compares a folder, and no queued work is planned: the
@@ -2764,10 +2769,9 @@ everything below it, until the rules are known. A folder on this device
 that cannot be listed waits the same way: it can hold an ignore file
 that nobody sees. A kind of ignore file that is turned off
 (`useGitignore`, `useVaporignore`) is never read and holds nothing.
-Vapor looks for no ignore file in `.git` and in the folders that hold
-built files or packages (`build`, `node_modules`), so no rule there is
-unknown. Such a folder that cannot be listed gives its reason in the same
-way, and a mirror can still move it to the trash with the folder above it.
+Vapor looks for no ignore file in `.git`, so no rule there is unknown. A
+folder in `.git` that cannot be listed gives its reason in the same way,
+and a mirror can still move it to the trash with the folder above it.
 
 While a folder waits:
 

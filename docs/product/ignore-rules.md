@@ -52,15 +52,18 @@ source can override an earlier one.
 - `.vaporignore` is for rules that are about sync and have no place in
   a repository's `.gitignore`. It sits after `.gitignore`, so it can
   bring back a file that a `.gitignore` hides.
-- A `!rule` in `postIgnoreRules` wins over everything else.
-- An ignore file inside a folder that the rules so far already hide is
-  not read: a vendored package cannot bring its own files back.
-- Vapor reads no ignore file inside a folder that a machine fills:
-  `.git`, `.npm`, `.parcel-cache`, `.pnpm-store`, `.turbo`, `.vite`,
-  `.yarn`, `build`, `coverage`, `dist`, `node_modules`, `out`,
-  `storybook-static`, and `target`. It reads none there even when your
-  rules let such a folder sync. The rules for what is in it come from
-  the ignore files above it.
+- A `!rule` in `postIgnoreRules` wins over every other rule for the
+  path that it names.
+- An ignore file inside a folder that the rules hide is not read: a
+  vendored package cannot bring its own files back, and a hidden
+  `node_modules/` costs no look into it. The rules of all four sources
+  decide that. When one of them shows the folder again, as `!build/`
+  does, the ignore files in it count like the ones of every other
+  folder.
+- Vapor reads no rules that git keeps in another place:
+  `.git/info/exclude`, and the ignore file for all your repositories
+  (`core.excludesFile`). Put such rules in a `.vaporignore`. Inside
+  `.git`, which syncs, Vapor looks for no ignore file.
 
 ## How a rule is read
 
@@ -77,6 +80,18 @@ build/           # a folder named build, and not a file of that name
 - A file under a hidden folder cannot be shown again. `logs/` followed
   by `!logs/keep.txt` still hides `keep.txt`. Hide the contents
   instead: `logs/*` followed by `!logs/keep.txt`.
+- A `!` rule shows what it names and nothing else. `!build/` shows the
+  folder `build`, and a file in it that another rule hides stays
+  hidden: `secret.env` when `build/.gitignore` names it, and `app.log`
+  because of the built-in `*.log`. To show everything in it, add
+  `!**/build/**`. With no `**/` before it, a rule with a `/` inside names
+  only the folder next to its ignore file.
+- `*`, `?`, `**`, and classes such as `[a-c]`, `[!a]`, and
+  `[[:space:]]` work as in git. `{`, `}`, and `,` are plain characters:
+  `{{name}}/.env` names the folder `{{name}}`, and for two kinds of file
+  you write two rules, `*.jpg` and `*.png`.
+- `?` and a class stand for one byte, as in git, and a letter such as `é`
+  has more than one. `caf?` does not name `café`, and `caf*` does.
 - `\` in a rule makes the next character plain, as in git: `\*.txt`
   names a file called `*.txt`. In the path of a file, `\` separates
   names on Windows only. On macOS and Linux it is a character of a
@@ -91,6 +106,18 @@ build/           # a folder named build, and not a file of that name
   file and the count of such lines, at INFO.
 - A byte-order mark at the start of an ignore file, which some editors
   write, is not a part of the first rule.
+- White space around a rule is not a part of it. A space at the end
+  counts when a `\` stands before it.
+
+Vapor and git differ on purpose in two small things. git keeps a space
+before a rule and a tab after it as a part of the name. Vapor does not,
+so a rule that you indent still hides its file. And `//logs` and `logs//`
+name nothing in git, where Vapor reads them as `/logs` and `logs/`. This
+holds for a rule that hides. A `!` rule in such a form shows nothing, as
+in git: a `!keep.txt` that you indent has no effect.
+
+Capitals count in a rule, also on a disk that ignores them: `*.LOG` does
+not hide `app.log`. git on a Mac hides it by default.
 
 ## The built-in list
 
@@ -111,7 +138,8 @@ files sync like any other content.
 
 A value of your own replaces the whole list. To add to it, put the
 extra rules in `postIgnoreRules` or in a `.vaporignore`. To bring back
-one path that the list hides, add a `!rule` for it in the same places.
+one path that the list hides, add a `!rule` for it in the same places:
+`!build/` lets each folder named `build` sync.
 The full list is `DEFAULT_PRE_IGNORE_RULES` in
 `core/shared/src/constants.rs`.
 
