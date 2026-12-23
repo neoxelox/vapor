@@ -102,6 +102,7 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
             &mut db,
             SyncMode::PushOnly,
             scope.local_root.as_deref().expect("local root"),
+            "filesystem",
             &scope.cloud_root,
             SystemTime::now(),
         )
@@ -170,6 +171,7 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
             db,
             SyncMode::PushOnly,
             scope.local_root.as_deref().expect("local root"),
+            "filesystem",
             &scope.cloud_root,
         )
         .expect("read")

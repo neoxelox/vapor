@@ -1985,6 +1985,7 @@ mod tests {
             &vapor_shared::paths::canonicalize_ahead(
                 profile.scope.local_root.as_deref().expect("local root"),
             ),
+            &profile.provider_kind,
             &profile.scope.cloud_root,
             SystemTime::UNIX_EPOCH,
         )

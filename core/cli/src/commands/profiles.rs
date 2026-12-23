@@ -790,6 +790,7 @@ impl PlannedProfile {
             &self.id,
             self.mode,
             &self.local_resolved,
+            &self.provider,
             &self.cloud_resolved,
         )
     }
@@ -3516,6 +3517,7 @@ mod tests {
                 &state_db,
                 SyncMode::PullOnly,
                 &vapor_shared::paths::canonicalize(&local).expect("canonical"),
+                constants::provider::FILESYSTEM,
                 outcome.profile.cloud_root.as_deref().expect("cloud"),
             )
             .expect("read")

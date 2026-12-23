@@ -23,6 +23,7 @@ pub struct Mirror {
     pub profile_id: String,
     pub mode: SyncMode,
     local_root: PathBuf,
+    provider: String,
     cloud_root: String,
 }
 
@@ -34,12 +35,14 @@ impl Mirror {
         profile_id: &str,
         mode: SyncMode,
         local_root: &Path,
+        provider: &str,
         cloud_root: &str,
     ) -> Option<Self> {
         (mode != SyncMode::TwoWay).then(|| Self {
             profile_id: profile_id.to_string(),
             mode,
             local_root: vapor_shared::paths::canonicalize_ahead(local_root),
+            provider: provider.trim().to_string(),
             cloud_root: cloud_root.to_string(),
         })
     }
@@ -49,6 +52,7 @@ impl Mirror {
             &profile.id,
             profile.scope.sync_mode,
             profile.scope.local_root.as_deref()?,
+            &profile.provider_kind,
             &profile.scope.cloud_root,
         )
     }
@@ -68,7 +72,13 @@ impl Mirror {
         DurableStateDb::open_read_only(self.database(storage))
             .and_then(|state_db| {
                 state_db.map_or(Ok(false), |state_db| {
-                    one_way::confirmed(&state_db, self.mode, &self.local_root, &self.cloud_root)
+                    one_way::confirmed(
+                        &state_db,
+                        self.mode,
+                        &self.local_root,
+                        &self.provider,
+                        &self.cloud_root,
+                    )
                 })
             })
             .is_ok_and(|confirmed| !confirmed)
@@ -85,6 +95,7 @@ impl Mirror {
             &mut DurableStateDb::open(self.database(storage))?,
             self.mode,
             &self.local_root,
+            &self.provider,
             &self.cloud_root,
             now,
         )
@@ -111,8 +122,15 @@ impl Mirror {
         load: &VaporConfigLoadResult,
         now: SystemTime,
     ) -> Result<Option<DecisionJson>, Refusal> {
-        let asked = one_way::ask(state_db, self.mode, &self.local_root, &self.cloud_root, now)
-            .map_err(decisions::refused)?;
+        let asked = one_way::ask(
+            state_db,
+            self.mode,
+            &self.local_root,
+            &self.provider,
+            &self.cloud_root,
+            now,
+        )
+        .map_err(decisions::refused)?;
         Ok(asked.filter(|asked| asked.question.is_open()).map(|asked| {
             let trashes = Trashes::of_profile(load, &self.profile_id);
             decisions::to_json(&self.profile_id, trashes, asked.question)

@@ -261,8 +261,18 @@ and does not empty the trash of a cloud folder. The rules:
   profiles of the moment, also for a profile that runs, so the folder
   is made when the mirror goes. The setup gives `folder-missing` for
   such a folder and names the mirror. A cloud folder that two
-  profiles of one device share has no such check yet
-  (`docs/tasks/core.md`).
+  profiles of one device share has no such check: the next rule covers
+  it.
+- **An empty source asks one more time.** When a mirror adopts the
+  folder that it copies from at its first contact, and that folder holds
+  no file of the user, a confirmation from before ends in the write that
+  records the adoption. The question says that the folder was empty and
+  that the mirror removes every file on the other side while it is. The marker of
+  Vapor, its `.vapor` folder, and the files that a system writes by
+  itself (`OS_FOLDER_FILES`) are no files of the user. It does not matter
+  who made the folder or when the yes came. A folder that another profile
+  already began to fill is not empty, and neither is another folder with
+  files that took the place while the daemon was stopped.
 - **The other side is made.** In `two-way` and `push-only`, a cloud
   folder path that names no folder is made and filled from the device,
   and in `two-way` and `pull-only` so is the device folder, which the

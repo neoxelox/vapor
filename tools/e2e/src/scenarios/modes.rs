@@ -328,6 +328,29 @@ pub fn scenarios() -> Vec<Scenario> {
             run: profile_removal_asked_for_again,
         },
         Scenario {
+            id: "S263",
+            name: "push-only-empty-local-folder-asks-again",
+            proves: "in push-only, a local folder that is empty at the first contact ends a confirmation that the user gave before: the daemon asks one more time and says that the folder is empty and that the mirror removes every file in the cloud folder, which keeps its files, also after a restart; a yes to that question runs the mirror",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: |ctx| {
+                let home = ctx.primary.clone();
+                a_mirror_asks_about_its_empty_source(ctx, "push-only", &home.local, &home.cloud)
+            },
+        },
+        Scenario {
+            id: "S264",
+            name: "pull-only-empty-cloud-folder-asks-again",
+            proves: "in pull-only, a cloud folder that is empty at the first contact, but for a file that the system writes, ends the confirmation the same way, and the device keeps its files until the user says yes to the question about the empty folder",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: |ctx| {
+                let home = ctx.primary.clone();
+                write_file(&home.cloud.join(".DS_Store"), "of the system\n")?;
+                a_mirror_asks_about_its_empty_source(ctx, "pull-only", &home.cloud, &home.local)
+            },
+        },
+        Scenario {
             id: "S214",
             name: "removed-profile-comes-back-as-a-new-one",
             proves: "the last profile is removed while the daemon runs, and the install has no profile then; a profile with the same id on the same folders starts with no sync index: what left one side meanwhile comes back from the other, and nothing is deleted or put in the trash",
@@ -1733,6 +1756,90 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     ])?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// S263 and S264. `source` is the folder that the mirror copies from, and
+/// `target` the one that it makes equal to it.
+fn a_mirror_asks_about_its_empty_source(
+    ctx: &mut Ctx,
+    mode: &str,
+    source: &Path,
+    target: &Path,
+) -> Result<(), Failure> {
+    use vapor_shared::constants::decision::{KIND_ONE_WAY_MODE, OPTION_ENABLE};
+    let home = ctx.primary.clone();
+    fs::create_dir_all(source)?;
+    let files = ["one.txt", "album/two.txt"];
+    for name in files {
+        write_file(&target.join(name), "kept\n")?;
+    }
+    ctx.configure_scope(&home)?;
+    let cli = ctx.cli();
+    let yes = |question: &serde_json::Value| -> Result<(), Failure> {
+        cli.ok(&[
+            "decisions",
+            "resolve",
+            &question["id"].to_string(),
+            "--choose",
+            OPTION_ENABLE,
+        ])
+        .map(drop)
+    };
+    // The user says yes to the mirror before the daemon saw a folder.
+    let set = cli.json(&[
+        "profiles",
+        "set",
+        DEFAULT_PROFILE_ID,
+        "--mode",
+        mode,
+        "--json",
+    ])?;
+    yes(&set["question"])?;
+
+    let kind = ctx.paths.daemon_kind;
+    let daemon = ctx.start_daemon_in(&home, kind, false)?;
+    let every_file = || files.iter().all(|name| target.join(name).is_file());
+    let mut asked = None;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "a question about the empty folder, or a file that is gone",
+        || {
+            asked = open_decisions(&cli)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|decision| decision["kind"] == KIND_ONE_WAY_MODE);
+            asked.is_some() || !every_file()
+        },
+    )?;
+    ensure!(
+        every_file(),
+        "{mode} removed the files of the other side for an empty folder"
+    );
+    let asked = asked.unwrap_or_default();
+    let words = asked["question"].as_str().unwrap_or_default();
+    ensure!(
+        words.contains("is empty") && words.contains("removes every file"),
+        "the question does not say what the empty folder does: {words}"
+    );
+
+    ctx.stop_daemon(daemon)?;
+    ctx.start_daemon_in(&home, kind, false)?;
+    // Longer than the first check of both roots.
+    std::thread::sleep(Duration::from_secs(8));
+    let again = open_decisions(&cli)?;
+    ensure!(
+        every_file() && again.len() == 1 && again[0]["id"] == asked["id"],
+        "a restart changed the question: {again:?}"
+    );
+
+    yes(&asked)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the mirror to run", || {
+        files.iter().all(|name| !target.join(name).exists())
+    })?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
     Ok(())
 }
 

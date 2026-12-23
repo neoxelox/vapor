@@ -174,11 +174,15 @@ pub mod state {
     /// How long a look waits for the disks of the folders that the
     /// profile left.
     pub const LEFT_CLOUD_FOLDER_WAIT_SECONDS: u64 = 5;
-    /// The one-way mode and the pair of roots the user acknowledged.
+    /// The one-way mode, the pair of roots, and the provider that the user
+    /// acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
     /// The mirror, as an acknowledgement names it, whose first contact
     /// found no folder at the path that it copies from.
     pub const ONE_WAY_SOURCE_MISSING_KEY: &str = "one_way.source_missing";
+    /// The mirror, as an acknowledgement names it, that adopted an empty
+    /// folder as the one that it copies from, until the user confirms it.
+    pub const ONE_WAY_SOURCE_EMPTY_KEY: &str = "one_way.source_empty";
     /// Set by an answer about a sync root (`reattach`, `recreate`) and
     /// by the first contact with a new cloud folder: the next
     /// whole-scope reconcile merges the two roots without propagating

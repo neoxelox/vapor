@@ -689,6 +689,24 @@ impl DurableStateDb {
         }
     }
 
+    /// Makes the commit of the next batch that writes the state `key` fail,
+    /// as [`Self::fail_the_commit_of_the_open_batch`] does.
+    #[cfg(test)]
+    pub(crate) fn fail_the_commit_that_writes(&mut self, key: &str) {
+        self.connection
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE commit_fault_parent (id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE commit_fault_child (
+                     parent INTEGER REFERENCES commit_fault_parent(id)
+                         DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TEMP TRIGGER commit_fault AFTER INSERT ON main.state_entries
+                 WHEN NEW.key = '{key}'
+                 BEGIN INSERT INTO commit_fault_child (parent) VALUES (1); END;"
+            ))
+            .expect("a trigger that fails the commit");
+    }
+
     /// Makes the commit of the batch that is open fail, as a full drive
     /// does: a row that breaks a rule which is checked at the commit.
     #[cfg(test)]
