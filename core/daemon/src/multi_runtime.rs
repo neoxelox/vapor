@@ -5120,6 +5120,59 @@ mod tests {
         assert!(local_root.join("kept.txt").is_file(), "the sides merge");
     }
 
+    /// The path of a held `pull-only` profile is set to another folder and
+    /// back, and another disk is at the first path by then. The
+    /// confirmation was for the disk before, so the mirror asks again.
+    #[test]
+    fn a_path_that_is_set_back_after_the_hold_ended_asks_for_the_mirror_again() {
+        use vapor_shared::constants::state;
+        let (temp, clock, local_root) = synced_profile_in(SyncMode::PullOnly);
+        let first = vapor_shared::paths::canonicalize(&local_root).expect("canonical");
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let cloud_root = temp.path().join("cloud").to_string_lossy().into_owned();
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let now = clock.now_system();
+        db.set_state(state::LOCAL_ROOT_IDENTITY_KEY, "", now)
+            .expect("the hold");
+        db.delete_state(state::LOCAL_ROOT_MARKER_KEY)
+            .expect("no marker");
+        assert!(
+            crate::one_way::acknowledged(&db, SyncMode::PullOnly, &first, &cloud_root)
+                .expect("read"),
+            "confirmed for the first disk"
+        );
+        // The profile is composed on the other folder, and the daemon
+        // stops before it looks at it.
+        let other = temp.path().join("home/other");
+        std::fs::create_dir_all(&other).expect("another folder");
+        crate::root_identity::leave_an_unknown_local_root(
+            &mut db,
+            SyncMode::PullOnly,
+            &other,
+            &cloud_root,
+            now,
+        )
+        .expect("another path");
+        drop(db);
+        std::fs::remove_dir_all(&local_root).expect("the first disk leaves");
+        std::fs::create_dir_all(&local_root).expect("another disk");
+        std::fs::write(local_root.join("theirs.txt"), b"theirs").expect("its file");
+
+        let mut multi = start_one_profile(&temp, &clock, SyncMode::PullOnly);
+        for _ in 0..12 {
+            clock.advance(Duration::from_secs(6));
+            clock.advance_system(Duration::from_secs(6));
+            multi.tick_all(clock.now_system());
+        }
+        assert!(
+            local_root.join("theirs.txt").is_file(),
+            "the mirror ran over another disk"
+        );
+        let runtime = multi.runtime_for("default").expect("composed");
+        let reason = runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("needs your confirmation"), "{reason:?}");
+    }
+
     /// The local path is a link to a disk that the profile holds for, and
     /// the daemon starts while the disk is away. The path leads nowhere
     /// then, which is no other path: another disk that comes there is

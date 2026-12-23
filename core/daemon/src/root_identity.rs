@@ -2704,13 +2704,137 @@ mod tests {
         assert!(one_way::acknowledged(&state_db, mode, &chosen, "/cloud").expect("read"));
 
         // Nor does a confirmation for a path that starts as the new one
-        // does, with a line break in its name.
-        let before = parent.join("chosen\nbefore");
-        record_identity(&mut state_db, RootSide::Local, "", at(4)).expect("record");
-        one_way::acknowledge(&mut state_db, mode, &before, "/cloud", at(4)).expect("confirm");
-        leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(5))
-            .expect("another path");
-        assert!(!one_way::acknowledged(&state_db, mode, &before, "/cloud").expect("read"));
+        // does, with a line break or a tab in its name.
+        for name in ["chosen\nbefore", "chosen\tbefore"] {
+            let before = parent.join(name);
+            record_identity(&mut state_db, RootSide::Local, "", at(4)).expect("record");
+            one_way::acknowledge(&mut state_db, mode, &before, "/cloud", at(4)).expect("confirm");
+            leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(5))
+                .expect("another path");
+            assert!(
+                !one_way::acknowledged(&state_db, mode, &before, "/cloud").expect("read"),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// The mode of the profile changes with its path, in one edit of the
+    /// configuration. What the user confirmed or answered counts for the
+    /// mirror of the new mode and the new path only.
+    #[test]
+    fn a_change_of_the_mode_keeps_the_confirmation_of_the_new_mirror_only() {
+        use crate::one_way;
+        use vapor_shared::SyncMode::{PullOnly, PushOnly, TwoWay};
+        let temp = TempDir::new().expect("temp");
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+        for folder in [&held, &chosen] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        for (asked, now_set, stays) in [
+            (PushOnly, PushOnly, true),
+            (PushOnly, PullOnly, false),
+            (PushOnly, TwoWay, false),
+        ] {
+            for answered in [false, true] {
+                let row = format!("{asked:?} to {now_set:?}, answered: {answered}");
+                let mut state_db = DurableStateDb::open(
+                    temp.path()
+                        .join(format!("{asked:?}{now_set:?}{answered}.sqlite")),
+                )
+                .expect("db");
+                record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+                settle_local_path(&mut state_db, &held, at(1)).expect("place");
+                let question = one_way::ask(&mut state_db, asked, &chosen, "/cloud", at(1))
+                    .expect("ask")
+                    .expect("a question")
+                    .question
+                    .id;
+                if answered {
+                    state_db
+                        .resolve_decision(question, one_way::OPTION_ENABLE, at(1))
+                        .expect("answer");
+                } else {
+                    one_way::acknowledge(&mut state_db, asked, &chosen, "/cloud", at(1))
+                        .expect("confirm");
+                }
+
+                // The path is the same: a new mode ends no hold.
+                leave_an_unknown_local_root(&mut state_db, now_set, &held, "/cloud", at(2))
+                    .expect("the same path");
+                assert!(local_root_is_unknown(&state_db).expect("read"), "{row}");
+
+                leave_an_unknown_local_root(&mut state_db, now_set, &chosen, "/cloud", at(3))
+                    .expect("another path");
+                assert!(!local_root_is_unknown(&state_db).expect("read"), "{row}");
+                let counts = if answered {
+                    state_db
+                        .decision_waits_to_be_applied(question)
+                        .expect("read")
+                } else {
+                    one_way::acknowledged(&state_db, asked, &chosen, "/cloud").expect("read")
+                };
+                assert_eq!(counts, stays, "{row}");
+            }
+        }
+    }
+
+    /// The local path is a link that gets another target while the
+    /// profile holds: another path. A folder that the system does not let
+    /// Vapor resolve says nothing, and one that only cannot be listed is
+    /// another folder, which the first look then waits for.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_folder_ends_the_hold_and_a_path_that_cannot_be_resolved_does_not() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = TempDir::new().expect("temp");
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let mode = vapor_shared::SyncMode::PushOnly;
+        let (held, other) = (parent.join("card"), parent.join("other"));
+        std::fs::create_dir(&held).expect("card");
+        std::fs::create_dir(&other).expect("other");
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        let link = parent.join("link");
+        symlink(&held, &link).expect("a link");
+        let closed = parent.join("closed");
+        std::fs::create_dir_all(closed.join("inside")).expect("closed");
+        let unlisted = parent.join("unlisted");
+        std::fs::create_dir(&unlisted).expect("unlisted");
+
+        let ends_the_hold = |name: &str, path: &Path| {
+            let mut state_db =
+                DurableStateDb::open(temp.path().join(format!("{name}.sqlite"))).expect("db");
+            record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+            settle_local_path(&mut state_db, &held, at(1)).expect("place");
+            crate::one_way::acknowledge(&mut state_db, mode, &held, "/cloud", at(1))
+                .expect("confirm");
+            leave_an_unknown_local_root(&mut state_db, mode, path, "/cloud", at(2)).expect("look");
+            let holds = local_root_is_unknown(&state_db).expect("read");
+            assert_eq!(
+                crate::one_way::acknowledged(&state_db, mode, &held, "/cloud").expect("read"),
+                holds,
+                "{name}: the confirmation ends with the hold"
+            );
+            !holds
+        };
+        assert!(!ends_the_hold("the link", &link));
+        std::fs::remove_file(&link).expect("the link goes");
+        symlink(&other, &link).expect("another target");
+        assert!(ends_the_hold("another target", &link));
+
+        set_mode(&unlisted, 0o000);
+        let unlisted_ends_it = ends_the_hold("unlisted", &unlisted);
+        set_mode(&unlisted, 0o755);
+        assert!(unlisted_ends_it);
+
+        set_mode(&closed, 0o000);
+        let hidden = std::fs::metadata(closed.join("inside")).is_err();
+        let closed_ends_it = ends_the_hold("closed", &closed.join("inside"));
+        set_mode(&closed, 0o755);
+        // A user that no permission stops sees the folder.
+        assert_eq!(closed_ends_it, !hidden);
     }
 
     /// The user gives a profile that holds another folder: it adopted
