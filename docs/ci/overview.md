@@ -99,6 +99,10 @@ takes:
 | What the apps share: every other file under `assets/`, the locale catalogs among them | `full` in the jobs of each system that has an app under `apps/`, which is macOS today |
 | Documents only: Markdown outside `.github/` and outside those targets, `docs/`, `.agents/`, `.claude/`, `LICENSE` (a test of the Rust workspace reads every file under `.github/`) | `docs` in `lint (ubuntu-latest)`; `skip` in the other eight |
 
+The classes of the files are in `scripts/parts.sh`. The check of a commit
+uses it too, in finer parts (`docs/development/runbook.md`, "Pre-commit
+hook").
+
 - `full` runs every step. `docs` runs the text checks of lint
   (`./scripts/lint.sh docs`: the locale catalogs parse, the titles of
   the Mac app are in title case, and no tracked file holds an em dash).
@@ -139,14 +143,14 @@ takes:
   macOS folds case and Linux does not, so only the Linux job sees that
   the old name is gone.
 - A Markdown file that a build or a test starts to read is no longer
-  a document. Name it in `scripts/scope.sh` in the same change.
+  a document. Name it in `scripts/parts.sh` in the same change.
 - The app of one system is built by the jobs of that system only, and
   the core runs on every system. So the daemon, the CLI, the platform
   layer, and anything else that the systems share always run
   everything. That holds for the native files of one system inside
   the platform layer too: they are part of the shared runtime, and no
   file name inside `core/` gates a job.
-- A new top-level path is `core` until `scripts/scope.sh` names it.
+- A new top-level path is `core` until `scripts/parts.sh` names it.
   `scripts/tests/scope.sh` holds the cases, and Tier 1 runs it on macOS
   and Linux.
 - Tier 1 on Windows does not run the script tests of `scope.sh` and
@@ -162,6 +166,11 @@ takes:
   `release.sh` either. Their fake `gh` is a shell script, which the
   Python of `rollback.sh` cannot start there. The release workflow runs
   `rollback.sh` on Linux, and the release gate needs a Mac.
+- Tier 1 on Windows does not run the tests of `heavy.sh` and `parts.sh`.
+  The lock for heavy jobs does nothing there, because that bash has no
+  program that locks a file. The test of the commit check starts many
+  processes. `scope.sh` reads its classes from `parts.sh` for real in
+  each Windows job.
 - The other bash steps of a Windows job can meet the same fault: the
   step fails with an error, or in rare cases it ends early with status
   0. They start tens of processes, not thousands, so no guard is built

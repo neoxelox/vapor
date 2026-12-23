@@ -712,7 +712,11 @@ its log before you change the test. These differences come back:
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so
   a cold cache cannot fail the budget and a warm one cannot hide a slow
-  test.
+  test. A commit runs the part of Tier 1 that it changes
+  (`./scripts/test.sh --changed`): the tests of the changed crates, and
+  not of the crates that use them, which the lint compiles. Each test
+  that reads a file outside its own crate has a rule in
+  `scripts/parts.sh`, so a change of that file runs it.
 - **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each,
   one soak cell with the SLO checks, and the latency suite with the
   budgets of the runner's class (`scripts/perf.sh`), and, in a job of

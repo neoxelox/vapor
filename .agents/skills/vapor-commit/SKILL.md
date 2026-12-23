@@ -35,10 +35,12 @@ license: GPL-3.0-only
 
 ## Before the commit
 
-- Run the `vapor-validate` ladder; the optional pre-commit hook
-  (`./scripts/hooks.sh`) runs lint and test. Git starts it for `git
-  commit`, for `--amend`, and for the `--continue` of a cherry-pick, a
-  merge, and a revert. It does not start it for a cherry-pick, a merge,
+- Check what the commit changes: `./scripts/lint.sh --changed` and
+  `./scripts/test.sh --changed`. The optional pre-commit hook
+  (`./scripts/hooks.sh`) runs both. The full ladder of `vapor-validate`
+  runs one time before the pull request opens. Git starts the hook for
+  `git commit`, for `--amend`, and for the `--continue` of a cherry-pick,
+  a merge, and a revert. It does not start it for a cherry-pick, a merge,
   or a revert with no conflict, or for any step of a rebase, so after
   those nothing checked the tree.
 - Do the `vapor-docs` duties, the `CHANGELOG.md` `Unreleased` line

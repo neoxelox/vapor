@@ -48,10 +48,11 @@ cat >"$PRE_COMMIT_HOOK" <<'HOOK'
 #!/usr/bin/env bash
 # vapor-managed-hook: pre-commit
 #
-# Installed by scripts/hooks.sh. Runs lint, then the Tier 1 suite, before
-# every commit; a failure aborts the commit. The release build and the
-# e2e suite are not part of a commit: the contributor runs e2e when the
-# change needs it (AGENTS.md §8.4), and CI builds from a fresh checkout.
+# Installed by scripts/hooks.sh. Runs lint, then the tests, for what the
+# commit changes (scripts/parts.sh); a failure aborts the commit. CI runs
+# every check before a merge. The release build and the e2e suite are not
+# part of a commit: the contributor runs e2e when the change needs it
+# (AGENTS.md §8.4), and CI builds from a fresh checkout.
 #
 # The hook never runs clean.sh, which removes `.vapor` and with it a
 # preserved or running e2e sandbox.
@@ -72,11 +73,15 @@ fi
 
 cd "$REPO_ROOT"
 
+# A branch from before that file checks the whole repository.
+changed=()
+[[ ! -f "$REPO_ROOT/scripts/parts.sh" ]] || changed=(--changed)
+
 echo "Linting source files..."
-"$REPO_ROOT/scripts/lint.sh"
+"$REPO_ROOT/scripts/lint.sh" ${changed[@]+"${changed[@]}"}
 
 echo "Running test suite..."
-"$REPO_ROOT/scripts/test.sh"
+"$REPO_ROOT/scripts/test.sh" ${changed[@]+"${changed[@]}"}
 
 echo "All checks passed."
 HOOK

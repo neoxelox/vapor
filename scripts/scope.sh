@@ -47,14 +47,14 @@ set -euo pipefail
 #            the apps share. It counts for each system that has an app
 #            under `apps/`.
 #   core     everything else: the Rust workspace, the scripts, the
-#            workflows, and any path this file does not name.
+#            workflows, and any path that no rule names.
 #
 # The app of one system is built by the jobs of that system only, so
 # a change to it runs those jobs and no others. The core runs on every
 # system, so a change to it runs everything.
 #
-# A Markdown file that a build or a test starts to read is no longer
-# docs: name it here in the same change.
+# scripts/parts.sh has the rules. A Markdown file that a build or a test
+# starts to read is no longer docs: name it there in the same change.
 #
 # The answer is `full` whenever the changed files are not known: a
 # release, a checkout with no history, an event that is neither a pull
@@ -79,6 +79,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAB=$'\t'
+
+# shellcheck source=scripts/parts.sh
+source "$ROOT_DIR/scripts/parts.sh"
 
 usage() {
   echo "usage: $0 <lint|test|build> <macos|linux|windows> [<os>...]" >&2
@@ -121,39 +124,6 @@ case "$2" in
   windows | windows-*) OS=windows ;;
   *) usage ;;
 esac
-
-# The class of one changed file. `status` is the letter of
-# `git diff --name-status`: M for a change of the content, A and D for
-# a file that came or went. A file under another name is both.
-class_of() {
-  local file="$1" status="$2"
-  case "$file" in
-    # Two files of the Mac app that a test of the Rust workspace reads
-    # on every system (`tools/vm/src/scenario.rs`). The macOS jobs run
-    # that test, so they check a change of the content. They do not
-    # check a change of the name: macOS folds case and Linux does not,
-    # so a new spelling passes there and breaks here.
-    apps/macos/Sources/VaporCore/AccessibilityID.swift)
-      if [[ "$status" == M ]]; then echo macos; else echo core; fi
-      ;;
-    assets/locales/en.json)
-      if [[ "$status" == M ]]; then echo apps; else echo core; fi
-      ;;
-    apps/macos/Sources/* | apps/macos/Tests/* | tools/vm/driver/*) echo macos ;;
-    # The layout of these two apps is not known yet, so everything in
-    # them is the app, Markdown too.
-    apps/windows/*) echo windows ;;
-    apps/linux/*) echo linux ;;
-    # A test of the Rust workspace reads every file under `.github/`.
-    .github/*) echo core ;;
-    *.md | docs/* | .agents/* | .claude/* | LICENSE) echo docs ;;
-    apps/macos/* | assets/macos/*) echo macos ;;
-    assets/windows/*) echo windows ;;
-    assets/linux/*) echo linux ;;
-    assets/*) echo apps ;;
-    *) echo core ;;
-  esac
-}
 
 # Prints the changed files, one on a line, as `<status><tab><path>`.
 # Fails when they are not known. `--no-renames` lists both names of a
@@ -220,7 +190,7 @@ decide() {
       status=M
       file="$line"
     fi
-    case "$(class_of "$file" "$status")" in
+    case "$(vapor_class_of "$status" "$file")" in
       docs) docs=$((docs + 1)) ;;
       apps) shared=$((shared + 1)) ;;
       macos) need_macos=$((need_macos + 1)) ;;
@@ -294,7 +264,7 @@ code_of_change() {
     [[ -n "$line" ]] || continue
     meta="${line%%"$TAB"*}"
     file="${line#*"$TAB"}"
-    [[ "$(class_of "$file" "${meta##* }")" != docs ]] || continue
+    [[ "$(vapor_class_of "${meta##* }" "$file")" != docs ]] || continue
     code+="$line"$'\n'
   done <<<"$raw"
   if [[ -z "$code" ]]; then

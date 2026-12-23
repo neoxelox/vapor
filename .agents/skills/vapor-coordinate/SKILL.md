@@ -501,17 +501,19 @@ are shared, and the brief says so:
 
 - The Mac itself. The scripts and the pre-commit hook give each heavy job
   (a build, Tier 1, Tier E2E, a soak, a guest) its lane, for every
-  checkout: one build job runs next to one guest run, and a script that
-  takes both lanes (`e2e`, `soak`, `perf`, `release`) runs alone
-  (`AGENTS.md` §8.4; owner, 2026-12-23). So the workers need no queue
-  script. A job that waits names the one it waits for. That is "queued",
-  not "blocked". More workers do not build faster, so plan with that. A
-  worker has one heavy job at a time in the queue, and uses the scripts
-  and no raw `cargo` or `swift`. After a restart of the Mac or of the
-  session, no heavy job starts before your word. No worker and no
-  reviewer uses `pkill` or `killall`: each stops only a job of its own
-  session, by its process id. A reviewer skips a command that asks for an
-  approval.
+  checkout: one build job runs next to one guest run, or next to a second
+  build job while no guest run needs the lane, and a script that takes
+  both lanes (`e2e`, `soak`, `perf`, `release`) runs alone (`AGENTS.md`
+  §8.4; owner, 2026-12-23). So the workers need no queue script. A job
+  that waits names the one it waits for. That is "queued", not "blocked".
+  A commit checks only what it changes, and the full lint and tests run
+  one time before the pull request opens. More workers do not build
+  faster, so plan with that. A worker has one heavy job at a time in the
+  queue, and uses the scripts and no raw `cargo` or `swift`. After a
+  restart of the Mac or of the session, no heavy job starts before your
+  word. No worker and no reviewer uses `pkill` or `killall`: each stops
+  only a job of its own session, by its process id. A reviewer skips a
+  command that asks for an approval.
 - A Mac has two places for Tier VM guests, and every checkout shares
   them (`docs/development/vm-verification.md`, "Places and the
   queue"). A run that finds no place waits. That is "queued", not

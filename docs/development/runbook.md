@@ -19,10 +19,10 @@
   prints the sizes). Lint and the tests compile the other crates.
 - Build + package macOS app bundle: `./scripts/build.sh package`
 - Clean build and dist artifacts, the repo-local `.vapor/`, and the Tier VM guests of this checkout: `./scripts/clean.sh` (it keeps `.vapor/drive-runs/`, the records of the Google Drive folders that a soak kept, so the next Drive run moves those folders to the trash)
-- Lint both stacks: `./scripts/lint.sh`
+- Lint both stacks: `./scripts/lint.sh` (`--changed` for what the next commit changes only, `docs` for the text checks only)
 - Format both stacks: `./scripts/format.sh`
 - Format check both stacks: `./scripts/format.sh check`
-- Test both stacks: `./scripts/test.sh`
+- Test both stacks: `./scripts/test.sh` (`--changed` for what the next commit changes only)
 - Sync `assets/` (locale catalogs, brand images) into every app surface: `./scripts/resources.sh`
 - Install git pre-commit hook: `./scripts/hooks.sh` (uninstall: `./scripts/hooks.sh uninstall`)
 - Version helper: `./scripts/version.sh`
@@ -39,7 +39,8 @@
 ## Heavy jobs take turns
 
 Heavy jobs run in two lanes. One build job runs next to one guest run,
-and a script that takes both lanes runs alone:
+and a script that takes both lanes runs alone. While no guest run needs
+its lane, a second build job of another checkout runs in it:
 
 | Lane | Scripts |
 |---|---|
@@ -51,7 +52,7 @@ The scripts hold the rule for every checkout of the user
 (`scripts/heavy.sh`). A job whose lane is taken waits:
 
 ```
-[heavy] waits for test.sh in vapor (pid 4711): one build job next to one guest run on this machine
+[heavy] waits for test.sh in vapor (pid 4711): two jobs at a time on this machine, and one of them at most in a guest
 [heavy] starts after 74 s
 ```
 
@@ -61,6 +62,11 @@ The scripts hold the rule for every checkout of the user
   needs both lanes keeps none while it waits: while an older job is
   before it in one lane, a younger one can use the other. When it is the
   oldest one, nothing passes it.
+- The oldest build job that waits can take the lane of the guests. It
+  does not while a guest run waits, or while a job for both lanes is
+  before it. A guest run that comes later waits for the end of that build.
+- Two build jobs of one checkout never run together, because they write
+  the same files.
 - A script that a heavy job starts belongs to that job and does not wait.
 - The lock is one of the kernel on two files in the user's temporary
   directory (`vapor-heavy-guest-<uid>.lock` and
@@ -121,20 +127,45 @@ consent screen, and what happens when a sign-in expires.
 
 `./scripts/hooks.sh` installs a git `pre-commit` hook into the local
 clone (worktrees included: the hooks directory is resolved through
-git, so `.git`-as-a-file layouts work). The hook runs two steps
-before a commit lands:
+git, so `.git`-as-a-file layouts work). The hook runs
+`./scripts/lint.sh --changed` and `./scripts/test.sh --changed` before a
+commit lands. They check what the commit changes:
 
-1. `./scripts/lint.sh`: Rust + Swift lint, the dependency check, the
-   format check, the locale catalogs, the titles of the Mac app, and
-   the em dash check. The check of the titles (`scripts/titles.sh`)
-   finds the texts of buttons, menu items, tabs, windows, sections, and
-   notifications in the Swift sources, and fails on one that is not in
-   title case. It does not see a label or a sentence in title case, the
-   title of a sheet, a control that is made in a new way, or a text that
-   the catalog does not hold.
-2. `./scripts/test.sh`: Tier 1 test suite for both stacks.
+| The commit changes | Lint | Tests |
+|---|---|---|
+| A crate | clippy for it and for every crate that uses it, the Rust format | its tests |
+| The Mac app, an asset that it can use, or the driver of Tier VM | the Swift lint | the Swift tests |
+| A script | none of its own | the script tests that read it |
+| A `Cargo.toml` or `deny.toml` | the dependency check too | as for its crate |
+| Documents only | none of its own | none |
+| The workspace `Cargo.toml`, `Cargo.lock`, `VERSION`, a toolchain file, the scripts of these checks, or a file that no rule names | everything | everything |
 
-The hook is one build job, so a commit waits for the build job that runs
+The text checks always run: the locale catalogs parse, the titles of the
+Mac app are in title case, and no tracked file holds an em dash. The
+check of the titles (`scripts/titles.sh`) finds the texts of buttons,
+menu items, tabs, windows, sections, and notifications in the Swift
+sources. It does not see a label or a sentence in title case, the title
+of a sheet, a control that is made in a new way, or a text that the
+catalog does not hold.
+
+A test that reads a file of another part runs for that file too.
+`scripts/parts.sh` has the rules, and `cargo metadata` the crates. One
+line of each script says what runs:
+
+```
+[test] the next commit changes crate vapor-daemon. This runs the tests of vapor-daemon. CI runs every check before a merge.
+```
+
+Cargo always compiles the whole workspace, which means the changed
+crates and the crates that use them. A build of selected crates (`-p`)
+would compile the dependencies again with other features, into a second
+copy. `scripts/rust/only.sh` then runs the tests of the changed crates.
+
+With nothing staged, `--changed` takes every change of the checkout, so
+you can ask before `git add`. The full `./scripts/lint.sh` and
+`./scripts/test.sh` run one time before a pull request opens.
+
+The hook is one build job, so a commit can wait for the jobs that run
 (see "Heavy jobs take turns"). Any failure aborts the commit. The hook does
 no release build and no
 e2e run: e2e is the contributor's step when the change needs it
@@ -165,6 +196,7 @@ Operational notes:
 - An installed hook is a copy. Run `./scripts/hooks.sh` again after
   `scripts/hooks.sh` changes. A hook from before the rule for heavy jobs
   takes no lock for itself: lint and Tier 1 take it one after the other.
+  One from before `--changed` runs every check at each commit.
 
 ## Notes
 
@@ -195,6 +227,12 @@ Fast facts for local dev:
   script tests under `scripts/tests/`). It builds first and times only
   the run: under 2 minutes on a contemporary M-series dev machine;
   under 5 minutes on CI, where `VAPOR_TEST_MAX_SECONDS` enforces it.
+- **Side by side:** with 8 cores or more, `lint.sh` and `test.sh` run
+  Rust, Swift, and the texts or the script tests at the same time
+  (`scripts/chains.sh`). Each part writes to
+  `.vapor/logs/<step>-<part>.log`, and the log of a part that fails is
+  in the output. With fewer cores, as on the runners of CI, they run one
+  after the other.
 - **Stack-specific:** `./scripts/rust/test.sh` or
   `./scripts/swift/test.sh` if you want to run just one side.
 - **No network, no `~/.vapor`.** Tests use `tempfile::TempDir` for

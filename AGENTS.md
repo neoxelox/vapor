@@ -487,9 +487,24 @@ check (`cargo deny`), which needs that tool installed and a network
 connection. Which tier a change needs and
 how to read a red run: the `vapor-validate` skill.
 
+A commit checks what it changes (owner, 2026-12-23). The pre-commit hook
+runs `lint` and `test` with `--changed`: the text checks, clippy for the
+changed crates and for every crate that uses them, and the tests of the
+changed crates, of the app, or of the scripts. `scripts/parts.sh` says
+what a file belongs to, and a file that it cannot place runs everything.
+The full `./scripts/lint.sh` and `./scripts/test.sh` run one time before
+a pull request opens, and again after a rebase that brings other code
+under the change. CI runs every check before a merge. A test that starts
+to read a file outside its own crate gets a rule in `scripts/parts.sh` in
+the same change.
+
 Heavy jobs take turns on a contributor's machine, in two lanes: one
 build job runs next to one guest run, and a script that takes both lanes
-runs alone (owner, 2026-12-23). A build job compiles or tests on the
+runs alone (owner, 2026-12-23). While no guest run waits or runs, and no
+job for both lanes is before it, one more build job takes the lane of the
+guests. A guest run that comes later waits for the end of that build
+(owner, 2026-12-23). Two build jobs of one checkout never run together,
+because they write the same files. A build job compiles or tests on the
 machine: `lint`, `test`, `build`, `fuzz`, the packaging, and the
 pre-commit hook. A guest run is a run of `vm`, which builds first, as a
 build job, and then takes the lane of the guests. `e2e`, `soak`, `perf`,
@@ -825,7 +840,9 @@ If a test's failure mode is "I typo'd a default value", skip it.
 - **Tier 1**: `./scripts/test.sh` via `test.yml` (and `workflow_call`
   in a release). Runs on every PR that changes what it covers;
   required check on `main` (`docs/ci/required-checks.md`). Budget:
-  under 5 minutes per OS on CI.
+  under 5 minutes per OS on CI. A commit runs the part of it that the
+  commit changes, `./scripts/test.sh --changed` (§8.4; owner,
+  2026-12-23).
 - **Tier 2**: `scripts/perf.sh` via `perf.yml`, a release gate and on
   demand.
   The property tests at 4 000 cases each, then one bounded soak cell
