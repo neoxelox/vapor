@@ -62,11 +62,17 @@ struct QuestionRow: View {
 
   private func answerButton(_ option: OpenQuestion.Option) -> some View {
     VStack(alignment: .leading, spacing: 2) {
-      Button(
-        option.loss == .permanent
-          ? viewModel.localized("decisions_confirm_option_format", option.label) : option.label
-      ) {
+      Button {
         viewModel.answer(question, with: option)
+      } label: {
+        // A button cuts its text at the end of one line, and an answer
+        // can say at its end what it removes.
+        Text(
+          option.loss == .permanent
+            ? viewModel.localized("decisions_confirm_option_format", option.label) : option.label
+        )
+        .lineLimit(nil)
+        .multilineTextAlignment(.leading)
       }
       .disabled(isAnswering)
       .accessibilityIdentifier(AccessibilityID.Decisions.option(option.key, of: question.number))
