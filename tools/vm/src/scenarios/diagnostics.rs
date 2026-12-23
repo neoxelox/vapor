@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH,
@@ -34,7 +35,7 @@ const IGNORED_COUNT: &str = "id=diagnostics.ignored-count";
 const EDIT_RULES: &str = "id=diagnostics.edit-rules";
 
 /// The profile of a guest that starts with one.
-const PROFILE: &str = "default";
+const PROFILE: &str = DEFAULT_PROFILE_ID;
 
 /// How long a file that cannot be read gets to count as one that
 /// cannot sync: the daemon tries it several times first.

@@ -70,6 +70,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Changed
 
+- The first profile is named `main`, not `default`. With Google Drive, sign in again after the update. A profile that is `"id": "default"` in the `profiles` list keeps that id and gets a new database: change the id to `main` by hand to keep its state. The old `state/vapor.sqlite` stays. If you remove that profile and add the same folders again, the new `main` opens the old database, with its index and its one-way confirmation, and asks nothing. Run `vapor profiles remove main` before you add them.
 - Small files move through Google Drive with fewer requests each, and in more lanes at once while the account gets no rate-limit answer (half as many after one). `vapor status --json` shows the lanes of each profile.
 - A fresh install syncs nothing and creates no folder until you set the two folders. `localRoot` and `cloudRoot` have no default; `vapor status` says `unconfigured` and names the command to run.
 - Sync no longer stops on battery, while you use the device, or in Low Power Mode. Those slow it down. Only a device that is critically hot pauses it.

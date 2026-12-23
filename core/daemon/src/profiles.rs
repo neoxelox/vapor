@@ -5,7 +5,7 @@
 //! two roots: a configuration that names none composes no profile, the
 //! daemon syncs nothing and creates no folder, and status says so.
 //! Without a `profiles` array the two top-level roots, once both are
-//! set, give one implicit profile (`default`).
+//! set, give one implicit profile (`main`).
 //!
 //! Override semantics are **categorical** for the fields resolved here
 //! (provider, directories, syncMode): a profile's value replaces the
@@ -428,10 +428,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_profiles_resolve_to_the_implicit_default() {
+    fn empty_profiles_resolve_to_the_implicit_profile() {
         let profiles = resolve_profiles(&base_config());
         assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].id, "default");
+        let first = constants::profile::DEFAULT_PROFILE_ID;
+        assert_eq!(profiles[0].id, first);
+        assert_eq!(profiles[0].name, first, "with no name it shows its id");
         assert!(profiles[0].enabled);
         assert_eq!(profiles[0].provider_kind, "filesystem");
         assert_eq!(profiles[0].scope.sync_mode, SyncMode::TwoWay);

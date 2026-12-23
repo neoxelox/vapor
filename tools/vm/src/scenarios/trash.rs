@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
@@ -50,8 +51,8 @@ struct Folders {
 
 /// The one profile of a guest that starts with one.
 const DEFAULT: Folders = Folders {
-    id: "default",
-    name: "default",
+    id: DEFAULT_PROFILE_ID,
+    name: DEFAULT_PROFILE_ID,
     local: LOCAL_ROOT,
     cloud: CLOUD_ROOT,
 };

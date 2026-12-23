@@ -10,7 +10,9 @@ use std::time::Duration;
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
 use vapor_platform::secrets::LOCKED_LOGIN_KEYCHAIN;
-use vapor_shared::constants::{self, auth, env, service::DAEMON_LABEL};
+use vapor_shared::constants::{
+    self, auth, env, profile::DEFAULT_PROFILE_ID, service::DAEMON_LABEL,
+};
 
 use crate::scenario::{
     APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, MENU_STATE_ACTION, NOTICE_ACTION_FAILURE,
@@ -66,8 +68,10 @@ const DIALOG_OWNERS: [&str; 2] = ["SecurityAgent", "coreautha"];
 /// Where V40 puts another copy of the app.
 const COPY_DIR: &str = "/tmp/vapor-vm-copy";
 
-/// The keychain item of the sign-in of the profile `default`.
-const ITEM: &str = "auth.default.gdrive.token";
+/// The keychain item of the sign-in of the first profile.
+fn item() -> String {
+    format!("auth.{DEFAULT_PROFILE_ID}.gdrive.token")
+}
 
 /// The login keychain of the user of the guest, and the password of
 /// that user in the guest image.
@@ -136,7 +140,8 @@ fn sign_in_with_no_keychain(ctx: &mut Ctx) -> Result<(), Failure> {
              {CLI_PATH} auth login --token - < {BARE_HOME}/stdin"
         ),
     )?;
-    let refused = format!("the sign-in of profile 'default' cannot be stored now: {reason}");
+    let refused =
+        format!("the sign-in of profile '{DEFAULT_PROFILE_ID}' cannot be stored now: {reason}");
     ensure!(
         status == "1" && output.contains(&refused),
         "`vapor auth login` ended with {status}, not 1, or without \"{refused}\": {output}"
@@ -255,6 +260,7 @@ fn keychain_sign_in(ctx: &mut Ctx) -> Result<(), Failure> {
 
 /// Leaves the shared guest as the sign-ins found it.
 pub(super) fn restore_keychain(ctx: &Ctx) -> Result<(), Failure> {
+    let item = item();
     // The guest is shared: no sign-in waits and no dialog stays, the
     // keychain is unlocked again, the sign-in is removed from it, the
     // copy from its disk, and the client from the environment of the
@@ -265,7 +271,7 @@ pub(super) fn restore_keychain(ctx: &Ctx) -> Result<(), Failure> {
     ));
     let _ = ctx.vapor("auth logout");
     let _ = ctx.guest.sh(&format!(
-        "security delete-generic-password -s {} -a {ITEM} >/dev/null 2>&1; \
+        "security delete-generic-password -s {} -a {item} >/dev/null 2>&1; \
          rm -rf {COPY_DIR}; launchctl unsetenv {}; launchctl unsetenv {}",
         constants::secrets::STORE_NAMESPACE,
         env::VAPOR_GDRIVE_CLIENT_ID,
@@ -324,7 +330,7 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
     let expected = ctx.copy.get("action_failed_sign_in_format")?.replace(
         "%@",
         &format!(
-            "the sign-in of profile 'default' cannot be stored now: {LOCKED_LOGIN_KEYCHAIN}, then sign in again"
+            "the sign-in of profile '{DEFAULT_PROFILE_ID}' cannot be stored now: {LOCKED_LOGIN_KEYCHAIN}, then sign in again"
         ),
     );
     let shown = ctx.app().wait(
@@ -395,6 +401,7 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
 }
 
 fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
+    let item = item();
     add_drive_profile(ctx)?;
     let (code, output) = sign_in(ctx, CLI_PATH)?;
     shot_with_no_dialog(ctx, "signed-in")?;
@@ -460,13 +467,13 @@ fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.vapor_ok("auth logout")?;
     let service = constants::secrets::STORE_NAMESPACE;
     ctx.guest.sh_ok(&format!(
-        "security add-generic-password -s {service} -a {ITEM} -l 'Vapor {ITEM}' -w ya29.other"
+        "security add-generic-password -s {service} -a {item} -l 'Vapor {item}' -w ya29.other"
     ))?;
     let (code, output) = sign_in(ctx, CLI_PATH)?;
     shot_with_no_dialog(ctx, "an-item-of-another-program")?;
     let refused = format!(
-        "the sign-in of profile 'default' cannot be stored: macOS does not let Vapor replace \
-         the keychain item 'Vapor {ITEM}'; remove the item in Keychain Access, then sign in again"
+        "the sign-in of profile '{DEFAULT_PROFILE_ID}' cannot be stored: macOS does not let Vapor replace \
+         the keychain item 'Vapor {item}'; remove the item in Keychain Access, then sign in again"
     );
     ensure!(
         code == Some(1) && output.contains(&refused) && !output.contains("Signed"),
@@ -475,12 +482,12 @@ fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.note(format!("an item of another program: {}", output.trim()));
     ensure!(
         ctx.guest.succeeds(&format!(
-            "security find-generic-password -s {service} -a {ITEM} >/dev/null"
+            "security find-generic-password -s {service} -a {item} >/dev/null"
         )),
         "the refused sign-in removed the item of the other program"
     );
     ctx.guest.sh_ok(&format!(
-        "security delete-generic-password -s {service} -a {ITEM} >/dev/null"
+        "security delete-generic-password -s {service} -a {item} >/dev/null"
     ))?;
     let (code, output) = sign_in(ctx, CLI_PATH)?;
     ensure!(
@@ -492,8 +499,9 @@ fn sign_in_restart_sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     // reads a token or opens the browser, and removes nothing.
     ctx.guest
         .sh_ok(&format!("security lock-keychain {LOGIN_KEYCHAIN}"))?;
-    let refused =
-        format!("the sign-in of profile 'default' cannot be stored now: {LOCKED_LOGIN_KEYCHAIN}");
+    let refused = format!(
+        "the sign-in of profile '{DEFAULT_PROFILE_ID}' cannot be stored now: {LOCKED_LOGIN_KEYCHAIN}"
+    );
     let (code, output) = sign_in(ctx, CLI_PATH)?;
     shot_with_no_dialog(ctx, "sign-in-on-a-locked-keychain")?;
     ensure!(
@@ -615,16 +623,17 @@ fn sign_in(ctx: &Ctx, cli: &str) -> Result<(Option<i32>, String), Failure> {
 /// The programs on the access list that reads the sign-in, from the
 /// attributes of the item: no secret is read.
 fn access_list(ctx: &Ctx) -> Result<Vec<String>, Failure> {
+    let item = item();
     let dump = ctx
         .guest
         .sh_ok(&format!("security dump-keychain -a {LOGIN_KEYCHAIN}"))?;
-    let label = format!("=\"Vapor {ITEM}\"");
+    let label = format!("=\"Vapor {item}\"");
     let Some(record) = dump
         .split("keychain: ")
         .find(|record| record.contains(&label))
     else {
         return Err(Failure::new(format!(
-            "no keychain item has the label \"Vapor {ITEM}\""
+            "no keychain item has the label \"Vapor {item}\""
         )));
     };
     let mut readers = Vec::new();

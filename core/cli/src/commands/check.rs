@@ -335,6 +335,9 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    /// The id of the first profile.
+    const FIRST: &str = constants::profile::DEFAULT_PROFILE_ID;
+
     /// A cloud in which each look ends in `answer`.
     fn cloud(
         answer: Result<FolderState, &'static str>,
@@ -474,7 +477,7 @@ mod tests {
             (problems, report.local.expect("local").shared_with)
         };
         let none: Vec<String> = Vec::new();
-        let default = vec!["default".to_string()];
+        let default = vec![FIRST.to_string()];
         for (id, local, folder, mode, problems, shared_with) in [
             (None, &free, None, "two-way", vec![], &none),
             // One local folder with two clouds is no problem.
@@ -514,7 +517,7 @@ mod tests {
             ),
             // The profile that has the folders is no neighbour of
             // itself.
-            (Some("default"), &inside, None, "two-way", vec![], &none),
+            (Some(FIRST), &inside, None, "two-way", vec![], &none),
         ] {
             assert_eq!(
                 judged(id, local, folder.map(String::as_str), mode),

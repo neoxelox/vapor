@@ -6,7 +6,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use vapor_shared::constants;
+use vapor_shared::constants::{self, profile::DEFAULT_PROFILE_ID};
 
 use crate::daemon::DaemonKind;
 use crate::diskimage::{DiskImage, ImageFs};
@@ -345,7 +345,7 @@ fn report_hides_names(ctx: &mut Ctx) -> Result<(), Failure> {
         );
     }
     ensure!(
-        text.contains("<local-root:default>") && text.contains("p-"),
+        text.contains(&format!("<local-root:{DEFAULT_PROFILE_ID}>")) && text.contains("p-"),
         "the report must show where a path stood"
     );
     ensure!(
@@ -1024,7 +1024,7 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
     let set = cli.json(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--resource-limits-cpu-percent",
         "7",
         "--idle-boost-enabled",
@@ -1065,7 +1065,7 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
     let refused = cli.run(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--resource-limits-cpu-percent",
         "500",
     ])?;
@@ -1091,7 +1091,7 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
     let said = cli.ok(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--resource-limits-cpu-percent",
         "null",
         "--idle-boost-enabled",
@@ -1162,7 +1162,7 @@ fn config_set_refuses_a_limit_outside_its_range(ctx: &mut Ctx) -> Result<(), Fai
     let refused = cli.run(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--resource-limits-cpu-percent",
         "200",
     ])?;
@@ -1256,7 +1256,7 @@ fn first_profile_moves_with_its_provider_and_mode(ctx: &mut Ctx) -> Result<(), F
     let events_before = profile_events()?;
 
     // The move: a name needs an entry of the list.
-    cli.ok(&["profiles", "rename", "default", "Home"])?;
+    cli.ok(&["profiles", "rename", DEFAULT_PROFILE_ID, "Home"])?;
     let moved: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.config_path())?)?;
     for key in SCOPE_KEYS {
         ensure!(
@@ -2172,7 +2172,7 @@ fn trash_list_names_a_disk_that_is_away(ctx: &mut Ctx) -> Result<(), Failure> {
             "empty",
             "--yes",
             "--profile",
-            vapor_shared::constants::profile::DEFAULT_PROFILE_ID,
+            DEFAULT_PROFILE_ID,
             "--location",
             location,
             "--mark",

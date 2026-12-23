@@ -321,8 +321,8 @@ fn row(profile: &ResolvedProfile, config: &VaporConfig) -> ProfileRow {
     }
 }
 
-/// The entry of a profile in the `profiles` list. The implicit
-/// `default` profile has none.
+/// The entry of a profile in the `profiles` list. The implicit profile
+/// has none.
 fn written_entry<'a>(config: &'a VaporConfig, profile_id: &str) -> Option<&'a ProfileConfig> {
     config
         .profiles
@@ -1143,11 +1143,11 @@ fn profile_entry(profile: &PlannedProfile) -> Value {
 }
 
 /// Writes the planned profile into the document. The first profile of
-/// an install goes into the top-level keys (the implicit `default`
-/// profile), unless it has a name: those keys hold none, so it goes
-/// into the `profiles` list. A profile next to others goes into the
-/// list too, and an implicit profile moves into the list with it, so it
-/// stays a profile.
+/// an install goes into the top-level keys (the implicit profile),
+/// unless it has a name: those keys hold none, so it goes into the
+/// `profiles` list. A profile next to others goes into the list too,
+/// and an implicit profile moves into the list with it, so it stays a
+/// profile.
 fn write_profile(
     document: &mut Map<String, Value>,
     config: &VaporConfig,
@@ -1177,12 +1177,12 @@ fn write_profile(
 }
 
 /// The `profiles` list of the document, taken out of it. A file with
-/// no list whose top-level roots name the implicit `default` profile
-/// gives a list with that profile in it: only an entry of the list can
-/// stand next to another profile, or carry a name or an `enabled` of
-/// its own. The entry takes the roots, the provider, and the mode of
-/// that profile, and they leave the top level in the same write, so the
-/// entry is the one place that holds them.
+/// no list whose top-level roots name the implicit profile gives a list
+/// with that profile in it: only an entry of the list can stand next to
+/// another profile, or carry a name or an `enabled` of its own. The
+/// entry takes the roots, the provider, and the mode of that profile,
+/// and they leave the top level in the same write, so the entry is the
+/// one place that holds them.
 fn take_profile_list(document: &mut Map<String, Value>, config: &VaporConfig) -> Vec<Value> {
     use constants::config as keys;
     let mut list = match document.remove(keys::KEY_PROFILES) {
@@ -2400,6 +2400,9 @@ mod tests {
     use tempfile::TempDir;
     use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest};
 
+    /// The id of the first profile.
+    const FIRST: &str = constants::profile::DEFAULT_PROFILE_ID;
+
     fn config_path(temp: &TempDir) -> PathBuf {
         temp.path().join("vapor.json")
     }
@@ -2590,7 +2593,7 @@ mod tests {
         let path = config_path(&temp);
         let outcome =
             add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("add");
-        assert_eq!(outcome.profile.id, "default");
+        assert_eq!(outcome.profile.id, FIRST);
         assert_eq!(outcome.sign_in, None);
         assert_eq!(outcome.one_way, None);
 
@@ -2624,7 +2627,7 @@ mod tests {
             ..request(&temp, "home")
         };
         let outcome = add(&path, &storage(&temp), &first, None, now()).expect("add");
-        assert_eq!(outcome.profile.id, "default");
+        assert_eq!(outcome.profile.id, FIRST);
         assert_eq!(outcome.profile.name, "Work files");
 
         let listed = list(&path);
@@ -2671,7 +2674,7 @@ mod tests {
 
         let listed = list(&path);
         let ids: Vec<&str> = listed.profiles.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["default", "work"], "the first profile stays");
+        assert_eq!(ids, vec![FIRST, "work"], "the first profile stays");
         assert!(
             listed.profiles.iter().all(|p| p.problem.is_none()),
             "{listed:?}"
@@ -2702,17 +2705,17 @@ mod tests {
     fn the_move_into_the_list_takes_the_provider_and_the_mode_out_of_the_top_level() {
         let moves: [fn(&Path, &TempDir); 4] = [
             |path, _| {
-                change(path, "default", &Change::Disable).expect("disable");
+                change(path, FIRST, &Change::Disable).expect("disable");
             },
             |path, _| {
-                change(path, "default", &Change::Rename("Home".to_string())).expect("rename");
+                change(path, FIRST, &Change::Rename("Home".to_string())).expect("rename");
             },
             |path, _| {
                 let limits = Settings {
                     limits: vec![(LimitField::CpuPercent, "5".to_string())],
                     ..Settings::default()
                 };
-                change(path, "default", &Change::Set(limits)).expect("set");
+                change(path, FIRST, &Change::Set(limits)).expect("set");
             },
             |path, temp| {
                 let second = AddRequest {
@@ -2989,7 +2992,7 @@ mod tests {
         assert_eq!(outcome.profile.cloud_root.as_deref(), Some("/Vapor"));
         assert_eq!(
             outcome.sign_in.as_deref(),
-            Some("vapor auth login --profile default")
+            Some(format!("vapor auth login --profile {FIRST}").as_str())
         );
     }
 
@@ -3177,7 +3180,7 @@ mod tests {
             given.clone(),
             Spelling::Exact,
             &none,
-            &["default".to_string()],
+            &[FIRST.to_string()],
             &mut prompter,
             &mut ask,
         )
@@ -3189,7 +3192,7 @@ mod tests {
         // Next to a profile that exists, the new one needs an id, and
         // the folder's name is the suggestion. It is asked before the
         // cloud folder, because the sign-in goes by it.
-        let taken = ["default".to_string()];
+        let taken = [FIRST.to_string()];
         let existing = VaporConfig {
             local_root: Some(temp.path().join("first").display().to_string()),
             cloud_root: Some(temp.path().join("first-cloud").display().to_string()),
@@ -3208,13 +3211,13 @@ mod tests {
         assert_eq!(filled.id.as_deref(), Some("work-files"));
         assert!(prompter.asked[0].contains("Id of the new profile"));
         assert_eq!(prompter.asked.len(), 3, "the folder was given");
-        assert_eq!(suggested_id("/tmp/default", &taken), "profile-2");
+        assert_eq!(suggested_id(&format!("/tmp/{FIRST}"), &taken), "profile-2");
         assert_eq!(suggested_id("/", &taken), "profile-2");
         assert_eq!(suggested_id("/tmp/daemon", &taken), "profile-2");
 
         // An id that no profile can have, or that one has, is asked
         // again before the cloud folder.
-        let mut prompter = Scripted::new(&["Not An Id", "default", "", "", ""]);
+        let mut prompter = Scripted::new(&["Not An Id", FIRST, "", "", ""]);
         let filled = ask_for_missing(
             given.clone(),
             Spelling::Exact,
@@ -3260,7 +3263,7 @@ mod tests {
         .expect("answers");
         assert_eq!(filled.id.as_deref(), Some("work"));
         assert_eq!(prompter.asked.len(), 2);
-        assert_eq!(asked_as.first().map(String::as_str), Some("default"));
+        assert_eq!(asked_as.first().map(String::as_str), Some(FIRST));
         assert!(asked_as.contains(&"work-files".to_string()));
         assert_eq!(asked_as.last().map(String::as_str), Some("work"));
     }
@@ -3382,7 +3385,7 @@ mod tests {
         assert_eq!(outcome.one_way, Some("asks"));
         assert!(outcome.render_text().contains("vapor decisions list"));
         let question = outcome.question.as_ref().expect("the question");
-        assert_eq!(question.profile_id, "default");
+        assert_eq!(question.profile_id, FIRST);
         assert_eq!(question.kind, constants::decision::KIND_ONE_WAY_MODE);
         assert_eq!(question.options[0].key, "enable");
         // The daemon finds the same question open, and asks no other.
@@ -3409,7 +3412,7 @@ mod tests {
         let outcome = add(&path, &storage(&temp), &one_way, Some(&mut yes), now()).expect("add");
         assert_eq!(outcome.one_way, Some("confirmed"));
         let state_db = vapor_daemon::state_db::DurableStateDb::open(
-            vapor_shared::runtime_paths::profile_database_path_in(&storage(&temp).state, "default"),
+            vapor_shared::runtime_paths::profile_database_path_in(&storage(&temp).state, FIRST),
         )
         .expect("state");
         // The daemon asks with the canonical form of the folder, which
@@ -3450,7 +3453,7 @@ mod tests {
         std::fs::create_dir_all(&work_local).expect("folder");
         std::fs::write(work_local.join("keep.txt"), b"mine").expect("file");
 
-        for profile in ["work", "default"] {
+        for profile in ["work", FIRST] {
             install.sign_in(profile);
         }
         let work_state = install.write_state("work");
@@ -3462,7 +3465,10 @@ mod tests {
             .expect("in the trash");
 
         let unknown = install.remove("play").expect_err("unknown");
-        assert!(unknown.to_string().contains("default, work"), "{unknown}");
+        assert!(
+            unknown.to_string().contains(&format!("{FIRST}, work")),
+            "{unknown}"
+        );
         install.answer.set(false);
         assert!(matches!(
             install.remove("work"),
@@ -3480,9 +3486,7 @@ mod tests {
         assert!(!work_state.exists(), "the sync state goes");
         assert_eq!(
             install.signed_in(),
-            [vapor_daemon::profiles::secret_key(
-                "default", "gdrive", "token"
-            )],
+            [vapor_daemon::profiles::secret_key(FIRST, "gdrive", "token")],
             "the profile's sign-in goes; another profile's stays"
         );
         assert_eq!(
@@ -3497,11 +3501,11 @@ mod tests {
         let text = outcome.render_text(&storage(temp).trash);
         assert!(text.contains("retention time ends"), "{text}");
         let ids: Vec<String> = list(&path).profiles.into_iter().map(|p| p.id).collect();
-        assert_eq!(ids, vec!["default"]);
+        assert_eq!(ids, vec![FIRST]);
 
-        // The default profile syncs with a plain folder now. A sign-in
+        // The first profile syncs with a plain folder now. A sign-in
         // from a provider that it had before goes with it.
-        let outcome = install.remove("default").expect("remove the last one");
+        let outcome = install.remove(FIRST).expect("remove the last one");
         assert_eq!(outcome.trash, []);
         assert!(install.signed_in().is_empty());
         let report = list(&path);
@@ -3955,7 +3959,7 @@ mod tests {
         let unknown = change(&path, "nope", &Change::Disable).expect_err("unknown");
         assert_eq!(
             unknown.to_string(),
-            "no profile 'nope' (profiles: default, work)"
+            format!("no profile 'nope' (profiles: {FIRST}, work)")
         );
     }
 
@@ -4168,7 +4172,7 @@ mod tests {
                 ..Settings::default()
             },
             constants::folders::PROBLEM_OVERLAP,
-            "overlaps the one of profile `default`",
+            &format!("overlaps the one of profile `{FIRST}`"),
         );
 
         // A file that was written by hand is checked too: a local
@@ -4247,7 +4251,7 @@ mod tests {
         add(&path, &storage(&temp), &kept, None, now()).expect("add writes it");
         let moved = change(
             &path,
-            "default",
+            FIRST,
             &Change::Set(Settings {
                 local: Some(second.display().to_string()),
                 ..Settings::default()
@@ -4280,7 +4284,7 @@ mod tests {
 
         let outcome = change(
             &path,
-            "default",
+            FIRST,
             &Change::Set(Settings {
                 cloud: Some("relative/cloud".to_string()),
                 ..Settings::default()
@@ -4304,10 +4308,10 @@ mod tests {
         assert_eq!(list(&path).profiles.len(), 1, "still one profile");
 
         // A disabled profile takes the change when it is enabled.
-        change(&path, "default", &Change::Disable).expect("disable");
+        change(&path, FIRST, &Change::Disable).expect("disable");
         let disabled = change(
             &path,
-            "default",
+            FIRST,
             &Change::Set(Settings {
                 mode: Some("two-way".to_string()),
                 provider: Some("gdrive".to_string()),
@@ -4319,7 +4323,10 @@ mod tests {
         assert_eq!(disabled.profile.provider, "gdrive");
         assert_eq!(disabled.profile.cloud_root.as_deref(), Some("/Vapor"));
         let text = disabled.render_text();
-        assert!(text.contains("vapor profiles enable default"), "{text}");
+        assert!(
+            text.contains(&format!("vapor profiles enable {FIRST}")),
+            "{text}"
+        );
         assert!(!text.contains("within a few seconds"), "{text}");
     }
 
@@ -4544,7 +4551,7 @@ mod tests {
         let path = config_path(&temp);
         add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
         let before = list(&path).profiles[0].clone();
-        let set = |settings: Settings| change(&path, "default", &Change::Set(settings));
+        let set = |settings: Settings| change(&path, FIRST, &Change::Set(settings));
 
         let nothing = set(limits(&[(LimitField::CpuPercent, "null")])).expect("not there");
         assert!(!nothing.changed);
@@ -4572,12 +4579,12 @@ mod tests {
 
         // The daemon merges the limits of enabled profiles only, and
         // the command says so.
-        change(&path, "default", &Change::Disable).expect("disable");
+        change(&path, FIRST, &Change::Disable).expect("disable");
         let disabled = set(limits(&[(LimitField::CpuPercent, "3")])).expect("set");
         let text = disabled.render_text();
         assert!(
             text.contains("is disabled, so its limits do not count")
-                && text.contains("vapor profiles enable default"),
+                && text.contains(&format!("vapor profiles enable {FIRST}")),
             "{text}"
         );
         assert_eq!(
@@ -4644,8 +4651,8 @@ mod tests {
         assert!(document(&path).get("profiles").is_none());
         let before = list(&path).profiles[0].clone();
 
-        let disabled = change(&path, "default", &Change::Disable).expect("disable");
-        assert_eq!(disabled.profile.id, "default");
+        let disabled = change(&path, FIRST, &Change::Disable).expect("disable");
+        assert_eq!(disabled.profile.id, FIRST);
         assert!(!disabled.profile.enabled);
         let written = document(&path);
         assert!(
@@ -4662,8 +4669,8 @@ mod tests {
             "the profile is the same one, with the same folders"
         );
 
-        change(&path, "default", &Change::Rename("Home".to_string())).expect("rename");
-        change(&path, "default", &Change::Enable).expect("enable");
+        change(&path, FIRST, &Change::Rename("Home".to_string())).expect("rename");
+        change(&path, FIRST, &Change::Enable).expect("enable");
         let listed = list(&path);
         assert_eq!(listed.profiles.len(), 1);
         assert_eq!(listed.profiles[0].name, "Home");
@@ -4752,7 +4759,7 @@ mod tests {
             !list(&path).render_text().contains("Limits in effect"),
             "with no limit of a profile the global values need no lines"
         );
-        change(&path, "default", &Change::Set(limits(&[(CpuPercent, "5")]))).expect("home");
+        change(&path, FIRST, &Change::Set(limits(&[(CpuPercent, "5")]))).expect("home");
 
         // A ceiling above the one in effect, and a boost ceiling under
         // its base, do not hold as written; a lower transfer ceiling
@@ -4769,31 +4776,31 @@ mod tests {
         .expect("work");
         let text = outcome.render_text();
         assert!(
-            text.contains(
+            text.contains(&format!(
                 "The daemon does not use these limits as written: resourceLimits.cpuPercent 50 \
-                 (it uses 5, profile default), idleBoost.cpuPercent 3 (it uses 5, profile \
-                 default). See every limit in effect with: vapor profiles list\n"
-            ),
+                 (it uses 5, profile {FIRST}), idleBoost.cpuPercent 3 (it uses 5, profile \
+                 {FIRST}). See every limit in effect with: vapor profiles list\n"
+            )),
             "{text}"
         );
         let report = list(&path);
         let text = report.render_text();
         assert!(
-            text.contains(
+            text.contains(&format!(
                 "Limits in effect, the most cautious of the global values and those of the \
-                 enabled profiles:\n    resourceLimits: cpuPercent 5 (profile default), \
+                 enabled profiles:\n    resourceLimits: cpuPercent 5 (profile {FIRST}), \
                  memoryPercent 10 (global), bandwidthPercent 25 (global), \
                  concurrentTransfers 4 (profile work)\n    idleBoost: enabled true (global), \
-                 minIdleSeconds 300 (global), cpuPercent 5 (profile default), memoryPercent"
-            ),
+                 minIdleSeconds 300 (global), cpuPercent 5 (profile {FIRST}), memoryPercent"
+            )),
             "{text}"
         );
         assert_eq!(
             serde_json::to_value(&report.in_effect).expect("json"),
             in_effect(&[
-                ("resourceLimits.cpuPercent", json!(5), Some("default")),
+                ("resourceLimits.cpuPercent", json!(5), Some(FIRST)),
                 ("resourceLimits.concurrentTransfers", json!(4), Some("work")),
-                ("idleBoost.cpuPercent", json!(5), Some("default")),
+                ("idleBoost.cpuPercent", json!(5), Some(FIRST)),
             ])
         );
 
@@ -4812,12 +4819,8 @@ mod tests {
 
         // A profile that relaxes its own limit moves the value in
         // effect, to a value that is not the one written.
-        let relaxed = change(
-            &path,
-            "default",
-            &Change::Set(limits(&[(CpuPercent, "40")])),
-        )
-        .expect("relax");
+        let relaxed =
+            change(&path, FIRST, &Change::Set(limits(&[(CpuPercent, "40")]))).expect("relax");
         assert!(
             relaxed.render_text().contains(
                 "The daemon does not use these limits as written: resourceLimits.cpuPercent 40 \
@@ -4829,7 +4832,7 @@ mod tests {
 
         // A disabled profile counts for nothing: the boost ceiling of
         // work is under the global base, which holds.
-        change(&path, "default", &Change::Disable).expect("disable");
+        change(&path, FIRST, &Change::Disable).expect("disable");
         assert_eq!(
             serde_json::to_value(&list(&path).in_effect).expect("json"),
             in_effect(&[
@@ -4868,20 +4871,20 @@ mod tests {
             .and_then(|added| added.remove("question"))
             .expect("the question");
         assert_eq!(question["kind"], constants::decision::KIND_ONE_WAY_MODE);
-        assert_eq!(question["profileId"], "default");
+        assert_eq!(question["profileId"], FIRST);
         assert_eq!(
             added,
             json!({
                 "profile": {
-                    "id": "default",
-                    "name": "default",
+                    "id": FIRST,
+                    "name": FIRST,
                     "provider": "gdrive",
                     "localRoot": local,
                     "cloudRoot": "/Shape",
                     "syncMode": "push-only",
                     "enabled": true
                 },
-                "signIn": "vapor auth login --profile default",
+                "signIn": format!("vapor auth login --profile {FIRST}"),
                 "oneWay": "asks"
             })
         );
@@ -4889,8 +4892,8 @@ mod tests {
             serde_json::to_value(list(&path)).expect("json"),
             json!({
                 "profiles": [{
-                    "id": "default",
-                    "name": "default",
+                    "id": FIRST,
+                    "name": FIRST,
                     "provider": "gdrive",
                     "localRoot": local,
                     "cloudRoot": "/Shape",
@@ -4904,12 +4907,12 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(
-                change(&path, "default", &Change::Rename("Shape".to_string())).expect("rename")
+                change(&path, FIRST, &Change::Rename("Shape".to_string())).expect("rename")
             )
             .expect("json"),
             json!({
                 "profile": {
-                    "id": "default",
+                    "id": FIRST,
                     "name": "Shape",
                     "provider": "gdrive",
                     "localRoot": local,
@@ -4923,7 +4926,7 @@ mod tests {
         // The limits that a profile sets itself, and no key for a
         // group with none.
         let with_limits = json!({
-            "id": "default",
+            "id": FIRST,
             "name": "Shape",
             "provider": "gdrive",
             "localRoot": local,
@@ -4937,7 +4940,7 @@ mod tests {
             serde_json::to_value(
                 change(
                     &path,
-                    "default",
+                    FIRST,
                     &Change::Set(limits(&[
                         (LimitField::CpuPercent, "5"),
                         (LimitField::ConcurrentTransfers, "2"),
@@ -4957,10 +4960,10 @@ mod tests {
                 "problems": [],
                 "removals": [],
                 "inEffect": in_effect(&[
-                    ("resourceLimits.cpuPercent", json!(5), Some("default")),
-                    ("resourceLimits.concurrentTransfers", json!(2), Some("default")),
-                    ("idleBoost.enabled", json!(false), Some("default")),
-                    ("idleBoost.rampUpSeconds", json!(45), Some("default")),
+                    ("resourceLimits.cpuPercent", json!(5), Some(FIRST)),
+                    ("resourceLimits.concurrentTransfers", json!(2), Some(FIRST)),
+                    ("idleBoost.enabled", json!(false), Some(FIRST)),
+                    ("idleBoost.rampUpSeconds", json!(45), Some(FIRST)),
                 ])
             })
         );
@@ -4971,7 +4974,7 @@ mod tests {
             let outcome = remove(
                 &path,
                 &storage(&temp),
-                "default",
+                FIRST,
                 RemovalHost {
                     confirm: &mut |_| Ok(true),
                     keep_the_daemon_out: &|| SingletonLock::acquire(&lock),
@@ -4992,7 +4995,7 @@ mod tests {
         assert_eq!(
             remove(),
             json!({
-                "removed": "default",
+                "removed": FIRST,
                 "localRoot": local,
                 "cloudRoot": "/Shape",
                 "ending": true,
@@ -5007,7 +5010,7 @@ mod tests {
             json!({
                 "profiles": [],
                 "problems": [],
-                "removals": [{ "id": "default", "waitsFor": waits_for }],
+                "removals": [{ "id": FIRST, "waitsFor": waits_for }],
                 "inEffect": in_effect(&[])
             })
         );
@@ -5016,7 +5019,7 @@ mod tests {
         assert_eq!(
             remove(),
             json!({
-                "removed": "default",
+                "removed": FIRST,
                 "localRoot": null,
                 "cloudRoot": "/Shape",
                 "ending": false,
@@ -5044,7 +5047,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(UnreadPlaceJson {
-                profile_id: "default".to_string(),
+                profile_id: FIRST.to_string(),
                 location: Location::Cloud,
                 path: "/cloud".into(),
                 code: super::super::trash::UnreadCode::Away,
@@ -5052,7 +5055,7 @@ mod tests {
             })
             .expect("json"),
             json!({
-                "profileId": "default",
+                "profileId": FIRST,
                 "location": "cloud",
                 "path": "/cloud",
                 "code": "away",

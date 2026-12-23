@@ -171,7 +171,7 @@ app opens the setup again. In a terminal, `vapor init` asks the same
 steps in the same order:
 
 1. Which cloud (`filesystem`, `gdrive`). `--name <name>` names the
-   profile; with none it is `default`.
+   profile; with none it is `main`.
 2. The sign-in, when the cloud has an account: Google Drive opens the
    browser.
 3. The folder on this device (suggestion: `~/Vapor`).

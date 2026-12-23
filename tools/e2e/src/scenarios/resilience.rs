@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use vapor_shared::constants;
+use vapor_shared::constants::{self, profile::DEFAULT_PROFILE_ID};
 
 use crate::daemon::DaemonKind;
 use crate::diskimage::{DiskImage, ImageFs};
@@ -2134,7 +2134,9 @@ fn question_with_no_answer(ctx: &Ctx, side: &str) -> Result<String, Failure> {
     };
     ensure!(
         listed.contains("Vapor waits for the folder")
-            && listed.contains(&format!("vapor profiles set default {flag} <PATH>"))
+            && listed.contains(&format!(
+                "vapor profiles set {DEFAULT_PROFILE_ID} {flag} <PATH>"
+            ))
             && listed.contains("--mode two-way")
             && !listed.contains("--choose"),
         "vapor decisions list does not say what to do: {listed}"

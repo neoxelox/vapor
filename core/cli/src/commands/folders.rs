@@ -182,6 +182,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The id of the first profile.
+    const FIRST: &str = constants::profile::DEFAULT_PROFILE_ID;
+
     fn account(provider: &str) -> Account {
         Account {
             profile_id: "default".to_string(),
@@ -306,12 +309,12 @@ mod tests {
                 .map_err(|refusal| refusal.code)
         };
         let of = |id: &str, provider: &str| Ok((id.to_string(), provider.to_string()));
-        assert_eq!(found(&first, None, None), of("default", "gdrive"));
+        assert_eq!(found(&first, None, None), of(FIRST, "gdrive"));
         assert_eq!(
             found(&first, None, Some("filesystem")),
-            of("default", "filesystem")
+            of(FIRST, "filesystem")
         );
-        assert_eq!(found(&none, None, Some("gdrive")), of("default", "gdrive"));
+        assert_eq!(found(&none, None, Some("gdrive")), of(FIRST, "gdrive"));
         assert_eq!(
             found(&first, Some("work"), Some("gdrive")),
             of("work", "gdrive")

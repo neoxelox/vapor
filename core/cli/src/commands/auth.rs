@@ -1086,6 +1086,9 @@ fn percent_decode(input: &str) -> String {
 pub(super) mod tests {
     use super::*;
 
+    /// The id of the first profile.
+    const FIRST: &str = constants::profile::DEFAULT_PROFILE_ID;
+
     pub fn account(profile_id: &str, provider: &str) -> Account {
         Account {
             profile_id: profile_id.to_string(),
@@ -1339,7 +1342,7 @@ pub(super) mod tests {
     fn the_only_profile_is_selected_without_a_flag() {
         let config = configured_default();
         let profile = select_profile(&config, None).expect("single profile");
-        assert_eq!(profile.id, constants::profile::DEFAULT_PROFILE_ID);
+        assert_eq!(profile.id, FIRST);
     }
 
     #[test]
@@ -1363,7 +1366,7 @@ pub(super) mod tests {
         let none = VaporConfig::default();
         assert_eq!(
             target(&none, None, Some("gdrive")),
-            Ok(account("default", "gdrive"))
+            Ok(account(FIRST, "gdrive"))
         );
         assert_eq!(
             target(&none, Some("photos"), Some("gdrive")),
@@ -1396,14 +1399,16 @@ pub(super) mod tests {
     #[test]
     fn a_sign_in_before_its_profile_shows_until_the_profile_exists() {
         let store = InMemorySecretStore::new();
-        signed_in_as(&store, &account("default", "gdrive"), "ya29.test");
+        signed_in_as(&store, &account(FIRST, "gdrive"), "ya29.test");
         store.set("device", "not a sign-in").expect("set");
 
         let none = VaporConfig::default();
         let report = status_from(&store, &none, &[], None).expect("status");
         assert_eq!(
             serde_json::to_string(&report).expect("json"),
-            r#"{"profiles":[],"pending":[{"profileId":"default","provider":"gdrive"}]}"#
+            format!(
+                r#"{{"profiles":[],"pending":[{{"profileId":"{FIRST}","provider":"gdrive"}}]}}"#
+            )
         );
         assert!(
             render_status(&report).contains("does not exist yet"),
@@ -1411,7 +1416,7 @@ pub(super) mod tests {
             render_status(&report)
         );
         assert_eq!(
-            pending_provider(&store, &none, "default").expect("store"),
+            pending_provider(&store, &none, FIRST).expect("store"),
             Some("gdrive".to_string())
         );
         assert_eq!(
@@ -1419,21 +1424,21 @@ pub(super) mod tests {
             None
         );
         // One id alone can be asked for, with a profile or with none.
-        let one = status_from(&store, &none, &[], Some("default")).expect("status");
+        let one = status_from(&store, &none, &[], Some(FIRST)).expect("status");
         assert_eq!(one.pending, report.pending);
         assert!(status_from(&store, &none, &[], Some("photos")).is_err());
 
         // The removal of a profile with this id is not over: the sign-in
         // is the one of that profile, and nothing goes on from it.
         let leaving = [RemovalOrder {
-            profile_id: "default".to_string(),
+            profile_id: FIRST.to_string(),
             ..RemovalOrder::default()
         }];
         let report = status_from(&store, &none, &leaving, None).expect("status");
         assert!(report.pending.is_empty(), "{report:?}");
-        assert!(status_from(&store, &none, &leaving, Some("default")).is_err());
+        assert!(status_from(&store, &none, &leaving, Some(FIRST)).is_err());
 
-        let written = config_with(&[("default", "gdrive")]);
+        let written = config_with(&[(FIRST, "gdrive")]);
         let report = status_from(&store, &written, &[], None).expect("status");
         assert!(report.pending.is_empty(), "{report:?}");
         assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_IN);
@@ -1442,11 +1447,11 @@ pub(super) mod tests {
     #[test]
     fn a_sign_out_removes_a_sign_in_that_is_for_no_profile_yet() {
         let store = InMemorySecretStore::new();
-        let (first, photos) = (account("default", "gdrive"), account("photos", "gdrive"));
+        let (first, photos) = (account(FIRST, "gdrive"), account("photos", "gdrive"));
         let none = VaporConfig::default();
         assert_eq!(
             logout_target(&store, &none, None).expect("nothing is signed in"),
-            constants::profile::DEFAULT_PROFILE_ID
+            FIRST
         );
         signed_in_as(&store, &photos, "ya29.test");
         let target = logout_target(&store, &none, None).expect("the only one");
@@ -1475,13 +1480,13 @@ pub(super) mod tests {
     fn a_profile_keeps_only_the_sign_in_of_its_provider() {
         let store = InMemorySecretStore::new();
         for provider in constants::provider::ALL {
-            signed_in_as(&store, &account("default", provider), "ya29.test");
+            signed_in_as(&store, &account(FIRST, provider), "ya29.test");
         }
         assert_eq!(
-            forget_other_providers(&store, "default", constants::provider::GDRIVE),
+            forget_other_providers(&store, FIRST, constants::provider::GDRIVE),
             None
         );
-        let kept = |provider| signed_in(&store, &account("default", provider)).expect("store");
+        let kept = |provider| signed_in(&store, &account(FIRST, provider)).expect("store");
         assert!(kept(constants::provider::GDRIVE));
         assert!(!kept(constants::provider::FILESYSTEM));
     }
@@ -1766,7 +1771,7 @@ pub(super) mod tests {
     #[test]
     fn the_account_is_of_the_profile_or_of_the_sign_in_that_waits_for_it() {
         let store = InMemorySecretStore::new();
-        signed_in_as(&store, &account("default", "gdrive"), "ya29.test");
+        signed_in_as(&store, &account(FIRST, "gdrive"), "ya29.test");
         let none = VaporConfig::default();
         let home = config_with(&[("home", "filesystem")]);
 
@@ -1775,18 +1780,18 @@ pub(super) mod tests {
         };
         assert_eq!(
             found(&none, &[], None).expect("waits"),
-            account("default", "gdrive")
+            account(FIRST, "gdrive")
         );
         assert_eq!(
             found(&home, &[], None).expect("exists"),
             account("home", "filesystem")
         );
         assert_eq!(
-            found(&home, &[], Some("default")).expect("waits"),
-            account("default", "gdrive")
+            found(&home, &[], Some(FIRST)).expect("waits"),
+            account(FIRST, "gdrive")
         );
         let leaving = [RemovalOrder {
-            profile_id: "default".to_string(),
+            profile_id: FIRST.to_string(),
             ..RemovalOrder::default()
         }];
         let refused = found(&none, &leaving, None).expect_err("removed");

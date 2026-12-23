@@ -13,7 +13,7 @@
     `vapord.stderr.log` redirects; each rotates at 8 MiB keeping three
     generations
   - durable state: `<vapor_dir>/state/vapor.sqlite` for the implicit
-    `default` profile, `<vapor_dir>/state/profiles/<id>/vapor.sqlite`
+    `main` profile, `<vapor_dir>/state/profiles/<id>/vapor.sqlite`
     per configured profile, `<vapor_dir>/state/removals/<id>.json` for
     a removal of a profile that is not over, and
     `<vapor_dir>/state/lifecycle.json` for crash-loop bookkeeping;
@@ -54,7 +54,7 @@ the logs.
 - The report is read twice. The first pass learns the names: every
   component of every path it finds. The second pass replaces the sync
   roots, the home directory, and the device id by a tag
-  (`<local-root:default>`), the whole value of each field that holds a
+  (`<local-root:main>`), the whole value of each field that holds a
   path or a name, each word with a path separator in it, each learned
   name where it stands alone in a sentence (a question that names a
   file), and each ignore rule that is not one Vapor ships with.

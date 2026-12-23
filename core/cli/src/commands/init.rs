@@ -942,7 +942,11 @@ mod tests {
     use vapor_platform::InMemorySecretStore;
     use vapor_providers::folders::FolderState;
 
+    /// The id of the first profile.
+    const FIRST: &str = constants::profile::DEFAULT_PROFILE_ID;
+
     /// A host that answers from a script and records what it was asked.
+    /// The first profile is `first` in a call.
     struct Scripted {
         /// `None` when the run has no way to sign in.
         sign_in: Option<Result<String, String>>,
@@ -1012,8 +1016,12 @@ mod tests {
                     )
                 }
             };
+            let profile = match request.profile_id.as_str() {
+                FIRST => "first",
+                other => other,
+            };
             self.calls
-                .push(format!("{at} {} {}", request.provider, request.profile_id));
+                .push(format!("{at} {} {profile}", request.provider));
             if self.stale {
                 let code = constants::folders::REFUSAL_SIGN_IN_REQUIRED;
                 return CloudAnswer::Refused(CloudRefusal::new(code, "expired"));
@@ -1117,15 +1125,11 @@ mod tests {
 
         /// The sign-in of a run that stopped before the profile.
         fn sign_in_before(&self) {
-            signed_in_as(
-                self.store.as_ref(),
-                &account("default", "gdrive"),
-                "ya29.test",
-            );
+            signed_in_as(self.store.as_ref(), &account(FIRST, "gdrive"), "ya29.test");
         }
 
         fn holds_a_sign_in(&self) -> bool {
-            auth::signed_in(self.store.as_ref(), &account("default", "gdrive")).expect("store")
+            auth::signed_in(self.store.as_ref(), &account(FIRST, "gdrive")).expect("store")
         }
 
         fn flags(&self) -> InitRequest {
@@ -1146,10 +1150,8 @@ mod tests {
         }
 
         fn state_of_the_first_profile(&self) -> vapor_daemon::state_db::DurableStateDb {
-            let path = vapor_shared::runtime_paths::profile_database_path_in(
-                &self.storage().state,
-                "default",
-            );
+            let path =
+                vapor_shared::runtime_paths::profile_database_path_in(&self.storage().state, FIRST);
             vapor_daemon::state_db::DurableStateDb::open(path).expect("state database")
         }
 
@@ -1208,12 +1210,12 @@ mod tests {
             ]
         );
         assert_eq!(report.profiles.len(), 1);
-        assert_eq!(report.profiles[0].id, "default");
+        assert_eq!(report.profiles[0].id, FIRST);
         // No terminal: start at login is taken as yes, and the service
         // step decides about lingering.
         assert_eq!(
             host.calls,
-            ["folder filesystem default", "service", "install None"]
+            ["folder filesystem first", "service", "install None"]
         );
         assert_eq!(
             profiles::list(&install.config(), &install.storage())
@@ -1260,8 +1262,7 @@ mod tests {
         install
             .run(&install.flags(), None, &mut host)
             .expect("first run");
-        profiles::change(&install.config(), "default", &profiles::Change::Disable)
-            .expect("disable");
+        profiles::change(&install.config(), FIRST, &profiles::Change::Disable).expect("disable");
 
         let report = install
             .run(&InitRequest::default(), None, &mut host)
@@ -1273,7 +1274,7 @@ mod tests {
         assert!(
             report
                 .render_text()
-                .contains("vapor profiles enable default"),
+                .contains(&format!("vapor profiles enable {FIRST}")),
             "{}",
             report.render_text()
         );
@@ -1328,8 +1329,8 @@ mod tests {
             host.calls,
             [
                 "sign-in gdrive",
-                "level gdrive default",
-                "folder gdrive default",
+                "level gdrive first",
+                "folder gdrive first",
                 "service",
                 "install None",
             ]
@@ -1431,7 +1432,7 @@ mod tests {
 
     #[test]
     fn the_browser_hears_whether_the_sign_in_was_stored() {
-        let accounts = [account("default", "gdrive")];
+        let accounts = [account(FIRST, "gdrive")];
         let sign_in = |store: &dyn SecretStore| {
             let (browser, page) = sign_in_of_a_browser("ya29.test");
             let mut host = Scripted {
@@ -1526,7 +1527,10 @@ mod tests {
         assert_eq!(
             report.steps[0].detail.as_deref(),
             Some(
-                "gdrive: the sign-in of profile 'default' cannot be stored now: the login keychain is locked"
+                format!(
+                    "gdrive: the sign-in of profile '{FIRST}' cannot be stored now: the login keychain is locked"
+                )
+                .as_str()
             ),
             "the words of `vapor auth login`"
         );
@@ -1592,8 +1596,8 @@ mod tests {
         assert_eq!(
             host.calls,
             [
-                "account gdrive default",
-                "folder gdrive default",
+                "account gdrive first",
+                "folder gdrive first",
                 "service",
                 "install None"
             ]
@@ -1630,9 +1634,9 @@ mod tests {
         assert_eq!(
             host.calls[..3],
             [
-                "account gdrive default",
+                "account gdrive first",
                 "sign-in gdrive",
-                "folder gdrive default"
+                "folder gdrive first"
             ]
         );
         assert!(host.notes[0].contains("takes the sign-in no more"));
@@ -1640,7 +1644,7 @@ mod tests {
         let (_, host, report) = run(None);
         assert_eq!(states(&report)[1], ("sign-in", "waits"), "{report:?}");
         assert!(
-            !host.calls.contains(&"folder gdrive default".to_string()),
+            !host.calls.contains(&"folder gdrive first".to_string()),
             "a look that cannot succeed: {:?}",
             host.calls
         );
@@ -1849,7 +1853,7 @@ mod tests {
         // The question comes with the report, as `vapor decisions list`
         // gives it, so a surface can show it and answer it.
         let question = report.question.as_ref().expect("the question");
-        assert_eq!(question.profile_id, "default");
+        assert_eq!(question.profile_id, FIRST);
         assert_eq!(question.kind, constants::decision::KIND_ONE_WAY_MODE);
         assert_eq!(question.options[0].key, "enable");
         let (id, mark) = (question.id, question.mark.clone());
@@ -1945,7 +1949,7 @@ mod tests {
         let report = install.run(&request, None, &mut host).expect("init");
         assert!(report.initialized, "off is an answer: {report:?}");
         assert_eq!(report.steps[2].state, "off");
-        assert_eq!(host.calls, ["folder filesystem default", "decline"]);
+        assert_eq!(host.calls, ["folder filesystem first", "decline"]);
 
         // A later run on a terminal does not ask again, and the service
         // follows the key.
@@ -1983,7 +1987,7 @@ mod tests {
         assert_eq!(report.steps[2].state, "off");
         assert_eq!(
             host.calls,
-            ["folder filesystem default", "service", "decline"]
+            ["folder filesystem first", "service", "decline"]
         );
     }
 

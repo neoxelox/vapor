@@ -30,7 +30,7 @@ are provider-neutral unless a section says otherwise.
 - An onboarding signs in before the profile exists, so its folder step
   can look into the account: `vapor init` does, and `vapor auth login
   --provider gdrive` is the same step for an app. The token is stored
-  under the id that the first profile gets (`default`) and the
+  under the id that the first profile gets (`main`) and the
   provider. It stays when the user stops before the folders: the next
   run goes on at the folders, `vapor auth status` lists it as waiting
   for its profile, and `vapor auth logout` removes it. When `vapor init`
@@ -115,7 +115,7 @@ that decision gates general availability of the Drive provider
 
 A secret belongs to the runtime directory that stored it. The default
 directory (`~/.vapor`) uses the plain name
-(`auth.default.gdrive.token`). Any other directory (`VAPOR_DIR`, a dev
+(`auth.main.gdrive.token`). Any other directory (`VAPOR_DIR`, a dev
 checkout's `./.vapor`, an e2e sandbox) puts `dir-<hash of the
 directory>.` before the name, and its commands list, read, and remove
 only names with that prefix. A sandbox therefore cannot use or remove
@@ -126,8 +126,8 @@ is not visible in another: sign in again there.
 
 - Each secret is one generic-password item in the user's login
   keychain. The service attribute is `sh.arn.vapor` and the account
-  attribute is the secret name (`auth.default.gdrive.token` for the
-  default profile), so Keychain Access lists every Vapor entry under
+  attribute is the secret name (`auth.main.gdrive.token` for the
+  first profile), so Keychain Access lists every Vapor entry under
   one search term and a user can remove them by hand.
 - The daemon binary creates the item. `vapor auth login` and the
   app's sign-in do not write to the keychain themselves: they run the

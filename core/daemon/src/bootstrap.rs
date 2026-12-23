@@ -163,7 +163,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
 
     // One runtime per enabled profile over a shared workgate and
     // deduplicated watchers. A configuration with roots at the top
-    // level and no `profiles` array runs one profile, `default`.
+    // level and no `profiles` array runs one profile, `main`.
     let crate::profiles::ProfileSet {
         profiles,
         problems: config_problems,

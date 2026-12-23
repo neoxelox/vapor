@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID as FIRST;
 
 /// The secrets program of every test that sets none of its own:
 /// `false` finds no secret and keeps none, so no test reaches the
@@ -196,8 +197,8 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["nope"], 2),
         (&["status", "--nope"], 2),
         (&["profiles", "rename", "only-an-id"], 2),
-        (&["profiles", "set", "default", "two-way"], 2),
-        (&["profiles", "set", "default", "--idle-boost-enabled"], 2),
+        (&["profiles", "set", FIRST, "two-way"], 2),
+        (&["profiles", "set", FIRST, "--idle-boost-enabled"], 2),
         (&["config", "set", "provider"], 2),
         (&["init", "--stdin", "--token", "-"], 2),
     ];
@@ -285,7 +286,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     );
     assert!(added.status.success(), "{}", stderr(&added));
     let text = stdout(&added);
-    assert!(text.contains("Added profile default"), "{text}");
+    assert!(text.contains(&format!("Added profile {FIRST}")), "{text}");
     assert!(
         text.contains("vapor decisions list"),
         "with no terminal a one-way mode is left for the daemon to ask: {text}"
@@ -295,27 +296,27 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     // One edit of one profile: the result on stdout. A refusal has exit
     // code 1, as `{code, message}` on stdout with `--json`, and on
     // stderr without.
-    let disabled = vapor(home.path(), &["profiles", "disable", "default", "--json"]);
+    let disabled = vapor(home.path(), &["profiles", "disable", FIRST, "--json"]);
     assert!(disabled.status.success(), "{}", stderr(&disabled));
     assert_eq!(json(&disabled)["profile"]["enabled"], false);
     assert_eq!(json(&disabled)["changed"], true);
-    let renamed = vapor(home.path(), &["profiles", "rename", "default", "Home"]);
+    let renamed = vapor(home.path(), &["profiles", "rename", FIRST, "Home"]);
     assert!(renamed.status.success(), "{}", stderr(&renamed));
     assert!(
         stdout(&renamed).contains("\"Home\""),
         "{}",
         stdout(&renamed)
     );
-    let enabled = vapor(home.path(), &["profiles", "enable", "default"]);
+    let enabled = vapor(home.path(), &["profiles", "enable", FIRST]);
     assert!(enabled.status.success(), "{}", stderr(&enabled));
     let set = vapor(
         home.path(),
-        &["profiles", "set", "default", "--mode", "two-way", "--json"],
+        &["profiles", "set", FIRST, "--mode", "two-way", "--json"],
     );
     assert!(set.status.success(), "{}", stderr(&set));
     assert_eq!(json(&set)["profile"]["syncMode"], "two-way");
     assert_eq!(json(&set)["changed"], true);
-    let nothing = vapor(home.path(), &["profiles", "set", "default"]);
+    let nothing = vapor(home.path(), &["profiles", "set", FIRST]);
     assert_eq!(nothing.status.code(), Some(1));
     assert!(stderr(&nothing).contains("nothing to change"));
 
@@ -326,7 +327,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         &[
             "profiles",
             "set",
-            "default",
+            FIRST,
             "--resource-limits-cpu-percent",
             "5",
             "--idle-boost-enabled",
@@ -349,7 +350,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         &[
             "profiles",
             "set",
-            "default",
+            FIRST,
             "--resource-limits-cpu-percent",
             "500",
             "--json",
@@ -372,7 +373,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         &[
             "profiles",
             "set",
-            "default",
+            FIRST,
             "--idle-boost-min-idle-seconds",
             "-1",
         ],
@@ -394,7 +395,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         &[
             "profiles",
             "set",
-            "default",
+            FIRST,
             "--resource-limits-cpu-percent",
             "null",
             "--idle-boost-enabled",
@@ -437,10 +438,10 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     assert!(stderr(&unknown).contains("no profile 'nope'"));
 
     // No terminal and no --yes: remove does not guess a confirmation.
-    let unconfirmed = vapor(home.path(), &["profiles", "remove", "default"]);
+    let unconfirmed = vapor(home.path(), &["profiles", "remove", FIRST]);
     assert_eq!(unconfirmed.status.code(), Some(1));
     assert!(stderr(&unconfirmed).contains("--yes"));
-    let removed = vapor(home.path(), &["profiles", "remove", "default", "--yes"]);
+    let removed = vapor(home.path(), &["profiles", "remove", FIRST, "--yes"]);
     assert!(removed.status.success(), "{}", stderr(&removed));
     let listed = vapor(home.path(), &["profiles", "list"]);
     assert!(stdout(&listed).contains("vapor init"));
@@ -484,7 +485,7 @@ fn a_folder_that_overlaps_the_runtime_files_is_refused_in_a_command_and_in_the_f
         serde_json::from_str(&std::fs::read_to_string(&file).expect("vapor.json")).expect("JSON");
     config["localRoot"] = local.into();
     std::fs::write(&file, config.to_string()).expect("an edit by hand");
-    let edited = vapor(&home, &["profiles", "set", "default", "--mode", "two-way"]);
+    let edited = vapor(&home, &["profiles", "set", FIRST, "--mode", "two-way"]);
     assert_eq!(edited.status.code(), Some(1), "{}", stdout(&edited));
     assert!(
         stderr(&edited).contains("holds files that Vapor itself works with"),
@@ -643,8 +644,8 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
         values!({ "local": at("local"), "cloud": at("cloud") }),
     );
     assert!(added.status.success(), "{}", stderr(&added));
-    let rename = ["profiles", "rename", "default", "--stdin", "--json"];
-    let set = ["profiles", "set", "default", "--stdin", "--json"];
+    let rename = ["profiles", "rename", FIRST, "--stdin", "--json"];
+    let set = ["profiles", "set", FIRST, "--stdin", "--json"];
 
     // What stdin gives keeps its letters: a name, and a cloud folder
     // that is made later.
@@ -657,7 +658,7 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
     for (args, values) in [
         (&rename[..], values!({})),
         (
-            &["profiles", "rename", "default", "Home", "--stdin", "--json"],
+            &["profiles", "rename", FIRST, "Home", "--stdin", "--json"],
             values!({ "name": "Other" }),
         ),
         (&set, values!({ "folder": at("local") })),
@@ -674,7 +675,7 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
     assert!(mirror.status.success(), "{}", stderr(&mirror));
     let question = json(&mirror)["question"].clone();
     assert_eq!(question["kind"], "one-way-mode", "{question}");
-    assert_eq!(question["profileId"], "default", "{question}");
+    assert_eq!(question["profileId"], FIRST, "{question}");
     assert_eq!(question["options"][0]["key"], "enable", "{question}");
     let again = json(&given(&set, values!({ "mode": "pull-only" })));
     assert_eq!(again["changed"], false, "{again}");
@@ -690,7 +691,7 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
     assert!(other.status.success(), "{}", stderr(&other));
     let checked = json(&given(
         &["profiles", "check", "--stdin", "--json"],
-        values!({ "id": "default", "local": at("shared") }),
+        values!({ "id": FIRST, "local": at("shared") }),
     ));
     assert_eq!(checked["problems"][0]["code"], "folder-shared", "{checked}");
     // `set` refuses it with the same code.
@@ -706,7 +707,7 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
     let among_its_files = home.join("state").join("mine").display().to_string();
     let checked = json(&given(
         &["profiles", "check", "--stdin", "--json"],
-        values!({ "id": "default", "local": among_its_files }),
+        values!({ "id": FIRST, "local": among_its_files }),
     ));
     assert_eq!(
         checked["problems"][0]["code"], "folder-overlap",
@@ -729,7 +730,7 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
             "resolve",
             &question["id"].to_string(),
             "--profile",
-            "default",
+            FIRST,
             "--choose",
             "enable",
             "--mark",
@@ -738,16 +739,16 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
         ],
     );
     assert!(answered.status.success(), "{}", stdout(&answered));
-    let enabled = json(&vapor(&home, &["profiles", "enable", "default", "--json"]));
+    let enabled = json(&vapor(&home, &["profiles", "enable", FIRST, "--json"]));
     assert!(enabled.get("question").is_none(), "{enabled}");
 
     // A disabled profile asks nothing until it starts, and two-way asks
     // nothing.
-    let disabled = vapor(&home, &["profiles", "disable", "default", "--json"]);
+    let disabled = vapor(&home, &["profiles", "disable", FIRST, "--json"]);
     assert!(disabled.status.success(), "{}", stderr(&disabled));
     let quiet = json(&given(&set, values!({ "mode": "push-only" })));
     assert!(quiet.get("question").is_none(), "{quiet}");
-    let started = json(&vapor(&home, &["profiles", "enable", "default", "--json"]));
+    let started = json(&vapor(&home, &["profiles", "enable", FIRST, "--json"]));
     assert_eq!(started["question"]["kind"], "one-way-mode", "{started}");
     let two_way = json(&given(&set, values!({ "mode": "two-way" })));
     assert!(two_way.get("question").is_none(), "{two_way}");
@@ -824,7 +825,7 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
             "{report}"
         );
     }
-    assert_eq!(report["profiles"][0]["id"], "default");
+    assert_eq!(report["profiles"][0]["id"], FIRST);
     assert!(report.get("daemon").is_none(), "no daemon runs: {report}");
     assert!(!local.exists(), "init creates no folder");
 
@@ -1060,7 +1061,7 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert_eq!(
         json(&early),
         serde_json::json!({
-            "profileId": "default", "provider": "gdrive", "state": "signed-in"
+            "profileId": FIRST, "provider": "gdrive", "state": "signed-in"
         })
     );
     assert!(!home.path().join("vapor.json").exists());
@@ -1068,7 +1069,7 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert_eq!(
         status,
         serde_json::json!({
-            "profiles": [], "pending": [{ "profileId": "default", "provider": "gdrive" }]
+            "profiles": [], "pending": [{ "profileId": FIRST, "provider": "gdrive" }]
         })
     );
     let logout = run(&["auth", "logout"], None);
@@ -1097,12 +1098,15 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert!(login.status.success(), "{}", stderr(&login));
     let said = format!("{}{}", stdout(&login), stderr(&login));
     assert!(
-        said.contains("Signed profile default in to gdrive."),
+        said.contains(&format!("Signed profile {FIRST} in to gdrive.")),
         "{said}"
     );
     let files = kept_files();
     assert_eq!(files.len(), 1, "{files:?}");
-    assert!(files[0].ends_with("auth.default.gdrive.token"), "{files:?}");
+    assert!(
+        files[0].ends_with(&format!("auth.{FIRST}.gdrive.token")),
+        "{files:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(kept.join(&files[0])).expect("the kept secret"),
         token
@@ -1115,7 +1119,7 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert!(logout.status.success(), "{}", stderr(&logout));
     assert_eq!(
         json(&logout),
-        serde_json::json!({ "profileId": "default", "removed": true })
+        serde_json::json!({ "profileId": FIRST, "removed": true })
     );
     assert!(kept_files().is_empty());
     let status = json(&run(&["auth", "status", "--json"], None));
@@ -1125,7 +1129,7 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert!(again.status.success(), "{}", stderr(&again));
     assert_eq!(
         json(&again),
-        serde_json::json!({ "profileId": "default", "removed": false })
+        serde_json::json!({ "profileId": FIRST, "removed": false })
     );
 
     // A sign-in made before its profile goes when the profile is then
@@ -1270,7 +1274,7 @@ fn a_refused_trash_command_gives_a_code_on_stdout_with_json() {
         "empty",
         "--yes",
         "--profile",
-        "default",
+        FIRST,
         "--location",
         "device",
         "--mark",
@@ -1281,9 +1285,11 @@ fn a_refused_trash_command_gives_a_code_on_stdout_with_json() {
         (
             empty,
             "trash-changed",
-            "the trash of profile default on this device holds other items than the list with \
-             this mark, or it cannot be read; nothing was removed. List it again with `vapor \
-             trash list`",
+            &format!(
+                "the trash of profile {FIRST} on this device holds other items than the list \
+                 with this mark, or it cannot be read; nothing was removed. List it again with \
+                 `vapor trash list`"
+            ),
         ),
     ] {
         let text = vapor(home.path(), args);
@@ -1324,7 +1330,7 @@ fn a_refused_removal_and_an_id_that_is_not_free_yet_give_a_code_with_json() {
     // Two removals that the daemon has not ended.
     let removals = home.path().join("state").join("removals");
     std::fs::create_dir_all(&removals).expect("folder");
-    for id in ["default", "work"] {
+    for id in [FIRST, "work"] {
         std::fs::write(
             removals.join(format!("{id}.json")),
             r#"{"committed": true}"#,
@@ -1398,11 +1404,7 @@ fn a_refused_removal_and_an_id_that_is_not_free_yet_give_a_code_with_json() {
 #[test]
 fn a_mark_needs_yes_and_the_profile_and_the_place() {
     let home = TempDir::new().expect("home");
-    let partners: [&[&str]; 3] = [
-        &["--yes"],
-        &["--profile", "default"],
-        &["--location", "cloud"],
-    ];
+    let partners: [&[&str]; 3] = [&["--yes"], &["--profile", FIRST], &["--location", "cloud"]];
     for missing in 0..partners.len() {
         let mut args = vec!["trash", "empty", "--mark", "0123456789abcdef", "--json"];
         for (index, partner) in partners.iter().enumerate() {

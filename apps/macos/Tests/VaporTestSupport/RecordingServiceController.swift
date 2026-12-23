@@ -39,7 +39,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var listing: @Sendable (String?) -> CloudFolderListing = {
       CloudFolderListing(path: $0 ?? "/", parent: nil, folders: [])
     }
-    var initReport = InitReport(initialized: true, steps: [], profileId: "default")
+    var initReport = InitReport(
+      initialized: true, steps: [], profileId: VaporConstants.Defaults.profileId)
     var addQuestion: OpenQuestion?
     var checks: [ProfileCheckRequest] = []
     var starts: [NewProfile] = []
@@ -452,12 +453,12 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     try waitForBrowser(of: profile, "sign-in(\(profile))", cancellation)
   }
 
-  /// The same, for a profile that does not exist yet. The first one is
-  /// `default` to `finishSignIn`.
+  /// The same, for a profile that does not exist yet. With no id it is
+  /// the first one.
   public func signIn(
     provider: String, profile: String?, cancellation: VaporCLICancellation
   ) throws {
-    let profile = profile ?? "default"
+    let profile = profile ?? VaporConstants.Defaults.profileId
     try waitForBrowser(of: profile, "sign-in-new(\(provider) \(profile))", cancellation)
   }
 
@@ -496,8 +497,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 
   public func account(profile: String?) throws -> String? {
     try record("account(\(profile ?? "first"))")
-    // With no profile the CLI answers for the first one, `default`.
-    guard let account = accounts[profile ?? "default"] else {
+    // With no profile the CLI answers for the first one.
+    guard let account = accounts[profile ?? VaporConstants.Defaults.profileId] else {
       throw VaporCLIServiceError.refused(
         arguments: [], code: VaporConstants.Profile.accountSignInRequired,
         reason: "nobody is signed in")

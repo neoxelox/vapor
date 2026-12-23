@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS};
 
 use crate::scenario::{
@@ -353,7 +354,7 @@ fn provider_after_the_move(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.vapor_ok(&format!(
         "profiles add --provider gdrive --local \"$HOME/{LOCAL_ROOT}\" --cloud /VaporTest"
     ))?;
-    ctx.vapor_ok("profiles rename default Work")?;
+    ctx.vapor_ok(&format!("profiles rename {DEFAULT_PROFILE_ID} Work"))?;
     let written: serde_json::Value =
         serde_json::from_str(&ctx.guest.sh_ok("cat ~/.vapor/vapor.json")?)?;
     ensure!(

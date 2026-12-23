@@ -10,6 +10,7 @@ use serde_json::Value;
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::env;
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
 use super::keychain::{FAKE_CLIENT_ID, FAKE_CLIENT_SECRET};
@@ -713,7 +714,7 @@ fn one_way_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().lacks(SETUP_WINDOW, None)
     })?;
     ctx.app().wait_for(MAIN_WINDOW, None)?;
-    wait_profile_state(ctx, "default", "running")?;
+    wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
     let written = profiles(ctx)?;
     ensure!(
         written.len() == 1 && written[0]["syncMode"] == "two-way",
@@ -743,7 +744,7 @@ fn one_way_enable(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().lacks(SETUP_WINDOW, None)
     })?;
     ctx.app().wait_for(MAIN_WINDOW, None)?;
-    wait_profile_state(ctx, "default", "running")?;
+    wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
     let written = profiles(ctx)?;
     ensure!(
         written.len() == 1 && written[0]["syncMode"] == PULL_ONLY,
@@ -781,7 +782,7 @@ fn add_profile_named(ctx: &mut Ctx, name: &str) -> Result<(), Failure> {
 }
 
 fn add_profile(ctx: &mut Ctx) -> Result<(), Failure> {
-    wait_profile_state(ctx, "default", "running")?;
+    wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
     let daemon = ctx.guest.sh_ok("pgrep -x vapord")?;
     let home = home(ctx)?;
     let first = profiles(ctx)?;
@@ -820,7 +821,7 @@ fn add_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         .ok_or_else(|| Failure::new(format!("Add profile wrote no profile Photos: {written:?}")))?
         .to_string();
     wait_profile_state(ctx, &added, "running")?;
-    wait_profile_state(ctx, "default", "running")?;
+    wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
     wait_switcher(ctx, "Photos")?;
     ensure!(
         ctx.guest.sh_ok("pgrep -x vapord")? == daemon,
@@ -841,7 +842,7 @@ fn add_profile_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().wait_gone(SETUP_WINDOW, None)?;
     let written = profiles(ctx)?;
     ensure!(
-        written.len() == 1 && written[0]["id"] == "default",
+        written.len() == 1 && written[0]["id"] == DEFAULT_PROFILE_ID,
         "Cancel left these profiles: {written:?}"
     );
     ensure!(

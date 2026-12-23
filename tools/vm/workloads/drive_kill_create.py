@@ -7,7 +7,7 @@ its own object is the later one of two, and put it in the trash.
 
   <command that prints the sign-in> | drive_kill_create.py <cloud folder> [count]
 
-The device is the folder of profile `default` (~/VaporDrive). The
+The device is the folder of profile `main` (~/VaporDrive). The
 daemon reports the create of a new file inside the upload, before the
 request goes out, and the tick that follows stores that report. A tick
 comes four times a second and Drive takes longer to make the object,
@@ -147,7 +147,7 @@ def main():
     if vt.daemon_pid() is None:
         sys.exit("drive_kill_create: no vapord runs")
     if not os.path.exists(DB_DEFAULT):
-        sys.exit(f"drive_kill_create: no state database of the profile default at {DB_DEFAULT}")
+        sys.exit(f"drive_kill_create: no state database of the profile main at {DB_DEFAULT}")
 
     sub = f"t-killcreate-{int(time.time())}"
     start_ms = int(time.time() * 1000)

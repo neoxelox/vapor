@@ -4,7 +4,7 @@
 use std::fs;
 use std::time::Duration;
 
-use vapor_shared::constants;
+use vapor_shared::constants::{self, profile::DEFAULT_PROFILE_ID};
 
 use crate::daemon::DaemonKind;
 use crate::host::Need;
@@ -328,8 +328,8 @@ fn init_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
         "an off from a sandbox reaches no service manager, and says so: {first}"
     );
     ensure!(
-        first["profiles"][0]["id"] == "default",
-        "the first profile is the default one: {first}"
+        first["profiles"][0]["id"] == DEFAULT_PROFILE_ID,
+        "the first profile has the id of a first profile: {first}"
     );
     // The daemon was up before the profile existed. The run waits for
     // it to read the configuration again, so its last line is not "no
@@ -420,7 +420,7 @@ fn an_onboarding_signs_in_before_the_profile(ctx: &mut Ctx) -> Result<(), Failur
         signed_in
             && said
                 == serde_json::json!({
-                    "profileId": "default", "provider": "gdrive", "state": "signed-in"
+                    "profileId": DEFAULT_PROFILE_ID, "provider": "gdrive", "state": "signed-in"
                 }),
         "a login with no profile must store the sign-in for the first one: {said}"
     );
@@ -451,9 +451,9 @@ fn an_onboarding_signs_in_before_the_profile(ctx: &mut Ctx) -> Result<(), Failur
         );
         Ok(())
     };
-    pending(&["default", "photos"])?;
+    pending(&[DEFAULT_PROFILE_ID, "photos"])?;
     cli.ok(&["auth", "logout", "--profile", "photos"])?;
-    pending(&["default"])?;
+    pending(&[DEFAULT_PROFILE_ID])?;
     let refused = cli.run(&["auth", "login", "--provider", "dropbox", "--json"])?;
     ensure!(
         !refused.success()
@@ -489,7 +489,7 @@ fn an_onboarding_signs_in_before_the_profile(ctx: &mut Ctx) -> Result<(), Failur
         status["profiles"][0]["state"] == "signed-in" && status["pending"] == serde_json::json!([]),
         "the sign-in belongs to the profile now: {status}"
     );
-    cli.ok(&["profiles", "remove", "default", "--yes"])?;
+    cli.ok(&["profiles", "remove", DEFAULT_PROFILE_ID, "--yes"])?;
     pending(&[])?;
 
     // A one-way mode syncs nothing until its question has an answer.
@@ -591,8 +591,8 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
         "--json",
     ])?;
     ensure!(
-        added["profile"]["id"] == "default",
-        "the first profile is the default one: {added}"
+        added["profile"]["id"] == DEFAULT_PROFILE_ID,
+        "the first profile has the id of a first profile: {added}"
     );
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     let status = cli
@@ -605,7 +605,7 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     let row = cli.json(&["status", "--json"])?["profiles"][0].clone();
     ensure!(
-        row["id"] == "default" && row["name"] == "Work files",
+        row["id"] == DEFAULT_PROFILE_ID && row["name"] == "Work files",
         "the running daemon shows the name that add was given: {row}"
     );
     let mark = ctx.mark();
@@ -661,9 +661,9 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     ])?;
     ensure!(
         !nested.success()
-            && nested
-                .stderr
-                .contains("overlaps the one of profile `default`"),
+            && nested.stderr.contains(&format!(
+                "overlaps the one of profile `{DEFAULT_PROFILE_ID}`"
+            )),
         "a local folder inside the one of another profile must be refused with the reason: {}",
         nested.combined()
     );
@@ -705,9 +705,9 @@ fn profiles_command_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // With no daemon the command deletes the state itself.
     ctx.stop_daemon(daemon)?;
-    let removed = cli.json(&["profiles", "remove", "default", "--yes", "--json"])?;
+    let removed = cli.json(&["profiles", "remove", DEFAULT_PROFILE_ID, "--yes", "--json"])?;
     ensure!(
-        removed["removed"] == "default"
+        removed["removed"] == DEFAULT_PROFILE_ID
             && removed["localRoot"] == local.as_str()
             && removed["ending"] == false,
         "remove reports the profile and its folders: {removed}"

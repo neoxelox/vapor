@@ -16,7 +16,7 @@ create).
 
 The run with two devices, one command after the other:
 
-1. `seed` writes a tree into the folder of profile `default` and waits
+1. `seed` writes a tree into the folder of profile `main` and waits
    until the folder of profile `second` holds it.
 2. `drive_probe.py cloud trash <cloud folder>` puts the cloud root in
    the trash of the account. Both profiles then ask `root-missing`.
@@ -40,7 +40,7 @@ upload the same new files and folders at the same moment. `watch`
 follows it as after `recreate`.
 
 `twin` makes the later one of two on purpose, with the real API: the
-device of profile `default` uploads a new file, and the moment its
+device of profile `main` uploads a new file, and the moment its
 object is in Drive, the script pauses Vapor, makes an object with the
 same content and the tag of an upload under that name, dated one
 second earlier, as a second device would, and resumes. That device must put its own object in the
@@ -79,7 +79,7 @@ from drive_tests import A, B, r, tree, w, wait_equal  # noqa: E402
 
 API, UPLOAD, FOLDER = probe.API, probe.UPLOAD, probe.FOLDER
 FIELDS = "id,name,mimeType,size,md5Checksum,appProperties,parents,trashed,modifiedTime,createdTime"
-PROFILES = ("default", "second")
+PROFILES = ("main", "second")
 SUB = "t-twins"
 
 
@@ -304,15 +304,15 @@ def before(path):
     sys.exit(0 if flipped is not None and len(in_drive) == 2 else 1)
 
 
-# The records of the checks that the device of profile `default` owes.
+# The records of the checks that the device of profile `main` owes.
 OWED = "SELECT value FROM state_entries WHERE key >= 'provider.follow_up.' AND key < 'provider.follow_up/'"
-# The profile `default` that `vapor init` makes keeps its records in
+# The profile `main` that `vapor init` makes keeps its records in
 # the database of the runtime directory, not under `profiles/`.
 DB_DEFAULT = vt.VDIR + "/state/vapor.sqlite"
 
 
 def owed(folder_id, name):
-    """Whether the device of profile `default` still owes the check of
+    """Whether the device of profile `main` still owes the check of
     its create of `name` in `folder_id`. Each tick saves the records,
     also while the profile is paused."""
     tags = (f'"parentId":"{folder_id}"', f'"name":"{name}"')
@@ -323,7 +323,7 @@ def twin(path, count):
     # A database that cannot be read would count every pair as checked
     # first, and the run would make no twin.
     if not os.path.exists(DB_DEFAULT):
-        sys.exit(f"twin: no state database of the profile default at {DB_DEFAULT}")
+        sys.exit(f"twin: no state database of the profile main at {DB_DEFAULT}")
     sub = f"t-twin-{int(time.time())}"
     root = probe.find(path)
     folder_id, made, missed, checked_first = None, {}, [], []

@@ -57,8 +57,8 @@ pub struct VaporConfig {
     /// an explicit, enum-validated set, see
     /// `docs/architecture/sync-modes.md`.
     pub sync_mode: String,
-    /// Sync profiles. Empty means one implicit profile
-    /// (`default`) assembled from the top-level fields above. Each
+    /// Sync profiles. Empty means one implicit profile (`main`)
+    /// assembled from the top-level fields above. Each
     /// entry overrides the profile-capable fields outright; unset
     /// fields inherit the top-level values.
     pub profiles: Vec<ProfileConfig>,

@@ -389,10 +389,10 @@ fn log_cloud_folder_left(order: &RemovalOrder, reason: &str) {
     );
 }
 
-/// Deletes the sync state of the profile. A named profile owns the
-/// directory `state/profiles/<id>/`. The database of the `default`
-/// profile is in `state/` itself, next to files that belong to no
-/// profile, so only the files named after it go.
+/// Deletes the sync state of the profile. The database of the first
+/// profile (`DEFAULT_PROFILE_ID`) is in `state/` itself, next to files
+/// that belong to no profile, so only the files named after it go.
+/// Every other profile owns the directory `state/profiles/<id>/`.
 ///
 /// The database file goes first. Its index is what deletions are
 /// decided from, and one without the last writes of its log would be an
@@ -593,7 +593,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let state = temp.path();
         let store = Arc::new(InMemorySecretStore::new());
-        for profile in ["work", "home", "default"] {
+        for profile in ["work", "home", constants::profile::DEFAULT_PROFILE_ID] {
             seed(state, &store, profile);
         }
         std::fs::write(state.join("lifecycle.json"), b"{}").expect("seed");
@@ -604,7 +604,10 @@ mod tests {
 
         // A filesystem profile can have a sign-in of an earlier
         // provider.
-        for (profile, provider) in [("work", "filesystem"), ("default", "gdrive")] {
+        for (profile, provider) in [
+            ("work", "filesystem"),
+            (constants::profile::DEFAULT_PROFILE_ID, "gdrive"),
+        ] {
             let order = order(profile, Some(provider));
             write_order(state, &order).expect("order");
             carry_out(state, &order, &open).expect("removed");
@@ -613,7 +616,7 @@ mod tests {
             assert!(has_state("home") && signed_in("home"));
         }
         assert!(!state.join("profiles").join("work").exists());
-        // The default profile's database sits next to files that belong
+        // The first profile's database sits next to files that belong
         // to no profile: only what is named after the database goes.
         let mut left: Vec<String> = std::fs::read_dir(state)
             .expect("read")
@@ -667,7 +670,7 @@ mod tests {
     fn an_order_stands_by_its_name_and_is_open_once_the_file_does_not_name_the_profile() {
         let temp = TempDir::new().expect("temp");
         let state = temp.path();
-        for profile in ["work", "default", "home"] {
+        for profile in ["work", constants::profile::DEFAULT_PROFILE_ID, "home"] {
             write_order(state, &order(profile, Some("gdrive"))).expect("order");
         }
         let directory = state.join(constants::runtime::REMOVALS_DIRECTORY_NAME);
@@ -681,11 +684,15 @@ mod tests {
                 .collect()
         };
         let gdrive = Some("gdrive".to_string());
+        // In the order of the ids.
         assert_eq!(
             open(&VaporConfigLoadResult::default()),
             [
-                ("default".to_string(), gdrive.clone()),
                 ("home".to_string(), None),
+                (
+                    constants::profile::DEFAULT_PROFILE_ID.to_string(),
+                    gdrive.clone()
+                ),
                 ("work".to_string(), gdrive.clone()),
             ]
         );
@@ -695,7 +702,11 @@ mod tests {
             local_root: Some("/tmp/local".to_string()),
             ..VaporConfig::default()
         };
-        assert!(!is_open(state, &load_of(&implicit), "default"));
+        assert!(!is_open(
+            state,
+            &load_of(&implicit),
+            constants::profile::DEFAULT_PROFILE_ID
+        ));
         assert!(is_open(state, &load_of(&implicit), "work"));
         let listed = VaporConfig {
             profiles: vec![vapor_shared::config::ProfileConfig {
@@ -705,7 +716,11 @@ mod tests {
             ..implicit
         };
         let listed = load_of(&listed);
-        assert!(is_open(state, &listed, "default"));
+        assert!(is_open(
+            state,
+            &listed,
+            constants::profile::DEFAULT_PROFILE_ID
+        ));
         assert!(!is_open(state, &listed, "work"));
 
         // A file that does not tell which profiles there are decides

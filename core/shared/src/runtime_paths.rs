@@ -325,9 +325,9 @@ pub fn sqlite_database_path() -> PathBuf {
     state_directory().join(constants::runtime::SQLITE_DATABASE_FILE_NAME)
 }
 
-/// Durable state DB for a profile. The `default` profile's database
-/// sits in `state/` itself; every other profile gets an isolated
-/// database under `state/profiles/<id>/`.
+/// Durable state DB for a profile. The database of the first profile
+/// (`DEFAULT_PROFILE_ID`) sits in `state/` itself; every other profile
+/// gets an isolated database under `state/profiles/<id>/`.
 pub fn profile_database_path(profile_id: &str) -> PathBuf {
     profile_database_path_in(&state_directory(), profile_id)
 }
@@ -598,6 +598,22 @@ mod tests {
             Some("65834ef5ed3534b1")
         );
         assert_eq!(volume_trash_scope("  "), None);
+    }
+
+    /// The state of the first profile sits in `state/` itself. An entry
+    /// with the id that an earlier version gave to it, `default`, is a
+    /// profile like any other: it never opens the state of `main`.
+    #[test]
+    fn only_the_first_profile_keeps_its_state_in_the_state_directory_itself() {
+        let state = Path::new("/v/state");
+        assert_eq!(
+            profile_database_path_in(state, constants::profile::DEFAULT_PROFILE_ID),
+            state.join("vapor.sqlite")
+        );
+        assert_eq!(
+            profile_database_path_in(state, "default"),
+            state.join("profiles").join("default").join("vapor.sqlite")
+        );
     }
 
     #[test]

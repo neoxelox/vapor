@@ -41,7 +41,7 @@ folder panel of the system can choose it).
 `default` is the `id` to select at the start.
 `auth login --provider <provider> --json` signs in before any profile
 exists. The sign-in is stored under the id that the first profile gets
-(`default`, or the `--profile` that is given) and stays until `auth
+(`main`, or the `--profile` that is given) and stays until `auth
 logout`. It takes `--browser` or `--token -` as before, and answers
 `{"profileId", "provider", "state": "signed-in"}` once the sign-in is
 stored. A sign-in in the browser writes the address to open and how

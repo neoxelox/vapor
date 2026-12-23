@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, NOTICE_DECISIONS,
@@ -29,7 +30,7 @@ const CONFIRM_ANSWER: &str = "id=decisions.confirm-answer";
 const CANCEL_ANSWER: &str = "id=decisions.cancel-answer";
 
 /// The one profile of a guest that starts with one.
-pub(super) const DEFAULT: &str = "default";
+pub(super) const DEFAULT: &str = DEFAULT_PROFILE_ID;
 
 const CONFLICT: &str = "conflict";
 pub(super) const ONE_WAY_MODE: &str = "one-way-mode";

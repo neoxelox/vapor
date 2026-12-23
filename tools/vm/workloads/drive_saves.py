@@ -8,7 +8,7 @@ the next.
   <command that prints the sign-in> | drive_saves.py versions <cloud folder> <ledger>
   <command that prints the sign-in> | drive_saves.py session <cloud folder>
 
-`run` writes one file in the folder of profile `default` (~/VaporDrive)
+`run` writes one file in the folder of profile `main` (~/VaporDrive)
 and saves it N times with a pause of up to --gap seconds. A save writes
 the whole file again, block by block, with the same size, and takes
 --save-seconds: an upload that reads the file meanwhile gets blocks of
@@ -58,7 +58,7 @@ from drive_tests import A, B, r, wait_equal, wait_settled  # noqa: E402
 BLOCK = 64 * 1024
 NAME = "ledger.bin"
 HEAD = re.compile(rb"^save (\d{6}) block (\d{6})\n")
-# The profile `default` that `vapor init` makes keeps its state in the
+# The profile `main` that `vapor init` makes keeps its state in the
 # database of the runtime directory, not under `profiles/`.
 DB_DEFAULT = vt.VDIR + "/state/vapor.sqlite"
 # How the queue names an upload that waits for its file.

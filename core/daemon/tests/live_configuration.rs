@@ -94,7 +94,7 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
         let mut db = DurableStateDb::open(
             state_root(&temp)
                 .join(constants::runtime::PROFILES_DIRECTORY_NAME)
-                .join("default")
+                .join(constants::profile::DEFAULT_PROFILE_ID)
                 .join(constants::runtime::SQLITE_DATABASE_FILE_NAME),
         )
         .expect("open profile db");
@@ -130,7 +130,7 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
         &config_path,
         &serde_json::json!({
             "profiles": [{
-                "id": "default",
+                "id": constants::profile::DEFAULT_PROFILE_ID,
                 "name": "Home",
                 "provider": "filesystem",
                 "localRoot": local,
@@ -156,7 +156,10 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
         .count();
     assert_eq!(recomposed, 0, "the profile is not started again");
     assert!(multi.restart_required().is_empty());
-    let db = multi.runtime_for("default").expect("runtime").state_db();
+    let db = multi
+        .runtime_for(constants::profile::DEFAULT_PROFILE_ID)
+        .expect("runtime")
+        .state_db();
     assert_eq!(
         db.decisions_tally().expect("decisions").open,
         0,
@@ -217,7 +220,7 @@ fn a_user_activity_change_reaches_every_profile_with_no_restart() {
     let (home_local, home_cloud) = (folder("home"), folder("home-cloud"));
     let (work_local, work_cloud) = (folder("work"), folder("work-cloud"));
     let home = serde_json::json!({
-        "id": "default", "localRoot": home_local, "cloudRoot": home_cloud,
+        "id": constants::profile::DEFAULT_PROFILE_ID, "localRoot": home_local, "cloudRoot": home_cloud,
     });
     let config_path = temp.path().join("vapor.json");
     std::fs::write(
@@ -233,7 +236,7 @@ fn a_user_activity_change_reaches_every_profile_with_no_restart() {
     multi.share_user_activity(shared.clone(), Arc::new(NoInputSignal(shared.clone())));
     tick_seconds(&mut multi, &clock, 3);
     let user_at_the_device = "user idle for 0s";
-    let (_, reason) = boost_of(&mut multi, "default");
+    let (_, reason) = boost_of(&mut multi, constants::profile::DEFAULT_PROFILE_ID);
     assert!(reason.contains(user_at_the_device), "{reason}");
 
     // A second profile joins: it is composed with the shared source.
@@ -247,7 +250,7 @@ fn a_user_activity_change_reaches_every_profile_with_no_restart() {
         1,
     );
     tick_seconds(&mut multi, &clock, 3);
-    for profile in ["default", "work"] {
+    for profile in [constants::profile::DEFAULT_PROFILE_ID, "work"] {
         let (_, reason) = boost_of(&mut multi, profile);
         assert!(reason.contains(user_at_the_device), "{profile}: {reason}");
     }
@@ -263,7 +266,7 @@ fn a_user_activity_change_reaches_every_profile_with_no_restart() {
     tick_seconds(&mut multi, &clock, 3);
     assert_eq!(shared.get(), UserActivitySetting::Never);
     assert!(multi.restart_required().is_empty());
-    for profile in ["default", "work"] {
+    for profile in [constants::profile::DEFAULT_PROFILE_ID, "work"] {
         let (state, reason) = boost_of(&mut multi, profile);
         assert_ne!(
             state,

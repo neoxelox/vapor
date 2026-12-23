@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """drive_tests: two local folders that sync through one Google Drive
-folder, as two devices do. Folder A belongs to profile `default`, folder
+folder, as two devices do. Folder A belongs to profile `main`, folder
 B to profile `second`. A case writes in one folder and waits until the
 other folder holds the same bytes.
 
@@ -110,7 +110,7 @@ def queued(profile):
     no write: kind, state, path under the home folder, tries, waits,
     the last error, how long ago it was queued, and in how many seconds
     it may run. None when the database cannot be read."""
-    name = "vapor.sqlite" if profile == "default" else f"profiles/{profile}/vapor.sqlite"
+    name = "vapor.sqlite" if profile == "main" else f"profiles/{profile}/vapor.sqlite"
     try:
         con = sqlite3.connect(f"file:{vt.VDIR}/state/{name}?mode=ro", uri=True, timeout=5)
         try:
@@ -286,7 +286,7 @@ def d_conflict(ctx):
     ctx.info(f"files after a conflict: {sorted(ta)}; {round(time.time() - t0)} s with the wait for quiet")
 
 
-def wait_burst(sub, sender="default", receiver="second", timeout=1800):
+def wait_burst(sub, sender="main", receiver="second", timeout=1800):
     """Waits until both folders hold the same files under `sub`, and
     marks the way there in seconds from the call: `uploaded`, when the
     queue of the sender was last seen to go empty; `seen`, when the

@@ -10,6 +10,7 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::config::{
     KEY_IDLE_BOOST, KEY_PROFILES, KEY_RESOURCE_LIMITS, KEY_TRASH,
 };
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::{auth, decision, env, idle_boost, resource_limits, sync_mode, trash};
 
 use super::keychain::{FAKE_CLIENT_ID, FAKE_CLIENT_SECRET};
@@ -57,7 +58,7 @@ const PANEL_OPEN: &str = "title=Open";
 
 /// The profile of a guest that starts with one: it has no name, and
 /// the app shows its id.
-const DEFAULT: &str = "default";
+const DEFAULT: &str = DEFAULT_PROFILE_ID;
 /// The second profile, which a scenario adds with the CLI.
 const WORK: (&str, &str) = ("work", "Work");
 const WORK_LOCAL: &str = "VaporTest/work";

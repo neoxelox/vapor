@@ -4,8 +4,8 @@
 //!
 //! - **Per-profile isolation**: each profile owns its `DaemonRuntime`
 //!   (debounce, scheduler, executor, echo caches) and its own durable
-//!   state DB (`state/profiles/<id>/vapor.sqlite`; the `default`
-//!   profile's sits in `state/` itself).
+//!   state DB (`state/profiles/<id>/vapor.sqlite`; the one of the
+//!   first profile, `main`, sits in `state/` itself).
 //! - **Deduplicated watches**: one fs watcher per distinct
 //!   canonical local root; the raw callback fans events out into each
 //!   matching profile's bounded ingest recorder, tagged implicitly by
@@ -7779,7 +7779,7 @@ mod tests {
             let mut db = DurableStateDb::open(
                 state_root
                     .join("profiles")
-                    .join("default")
+                    .join(constants::profile::DEFAULT_PROFILE_ID)
                     .join(constants::runtime::SQLITE_DATABASE_FILE_NAME),
             )
             .expect("open profile db");
@@ -7792,8 +7792,8 @@ mod tests {
         }
 
         let profiles = vec![ResolvedProfile {
-            id: "default".to_string(),
-            name: "default".to_string(),
+            id: constants::profile::DEFAULT_PROFILE_ID.to_string(),
+            name: constants::profile::DEFAULT_PROFILE_ID.to_string(),
             provider_kind: "filesystem".to_string(),
             scope: SyncScope {
                 local_root: Some(local.clone()),
@@ -7878,7 +7878,10 @@ mod tests {
                 break;
             }
         }
-        let db = multi.runtime_for("default").expect("runtime").state_db();
+        let db = multi
+            .runtime_for(constants::profile::DEFAULT_PROFILE_ID)
+            .expect("runtime")
+            .state_db();
         assert_eq!(db.failed_depth().expect("failed"), 0);
         assert!(
             cloud.join("keep.txt").exists() || db.queue_depth().expect("depth") >= 1,

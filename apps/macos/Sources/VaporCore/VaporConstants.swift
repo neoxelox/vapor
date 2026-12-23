@@ -42,7 +42,7 @@ public enum VaporConstants {
     public static let filesystemCloudRoot = "~/cloud/Vapor"
     /// The id of the first profile, which `vapor init` writes. Mirrors
     /// `constants.rs::profile::DEFAULT_PROFILE_ID`.
-    public static let profileId = "default"
+    public static let profileId = "main"
     public static let postIgnoreRules: [String] = []
     public static let language = VaporConstants.Localization.defaultLanguageCode
     public static let timelineLimit = 1000
