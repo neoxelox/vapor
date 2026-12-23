@@ -1022,8 +1022,8 @@ pub fn auto_launch_agrees(auto_launch: bool, daemon: &JobOwner, supervisor: &Job
 
 /// `autoLaunch` for a report, and why it could not be read. A report
 /// changes nothing, so it answers also with a broken `vapor.json`: a key
-/// that cannot be read is not off, as for the supervisor. A command that
-/// registers a job refuses such a file.
+/// that cannot be read is not off, as for the supervisor. `bootstrap`
+/// follows the key, so it refuses one that it cannot read.
 fn reported_auto_launch(manager: &DaemonLifecycleManager) -> (bool, Option<String>) {
     match manager.auto_launch_enabled() {
         Ok(auto_launch) => (auto_launch, None),
@@ -1276,9 +1276,10 @@ pub fn ensure_supervisor(
 ///
 /// An install whose `vapor.json` names no profile and has no problem is
 /// not set up: the bootstrap registers nothing, because the first job
-/// comes with the first profile (`vapor init`). A file that cannot be
-/// read, an empty one included, is not that: the daemon starts, syncs
-/// nothing, and says what is wrong with it.
+/// comes with the first profile (`vapor init`). An empty file is not
+/// that: the daemon starts, syncs nothing, and says what is wrong with
+/// it. A file that does not parse, or an `autoLaunch` of the wrong type,
+/// ends the bootstrap with the reason.
 pub fn bootstrap_with_supervisor(
     manager: &DaemonLifecycleManager,
     installer: &dyn ServiceInstaller,

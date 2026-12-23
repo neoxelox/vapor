@@ -175,7 +175,7 @@ pub fn run() -> DoctorReport {
             .as_deref(),
     ));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    checks.push(check_auto_launch(config.config.auto_launch, &service));
+    checks.push(check_auto_launch(known_auto_launch(&config), &service));
     #[cfg(target_os = "macos")]
     checks.push(check_macos_launch_agent_plist(&reached));
     #[cfg(target_os = "linux")]
@@ -525,11 +525,19 @@ fn installed_daemon_environment(
         .filter(|environment| !environment.is_empty())
 }
 
+/// The key `autoLaunch`, `None` when the file or the key cannot be read:
+/// its default says nothing about what the user chose.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn known_auto_launch(load: &vapor_shared::config::VaporConfigLoadResult) -> Option<bool> {
+    let key = constants::config::KEY_AUTO_LAUNCH;
+    (!load.unreadable && !load.invalid_keys.contains(&key)).then_some(load.config.auto_launch)
+}
+
 /// Whether `autoLaunch` and the jobs of this install agree, from the
 /// service of this install.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn check_auto_launch(
-    auto_launch: bool,
+    auto_launch: Option<bool>,
     service: &Result<super::service::Service, String>,
 ) -> DoctorCheck {
     let jobs = match service.as_ref().map(|service| &service.jobs) {
@@ -557,7 +565,7 @@ fn check_auto_launch(
 /// the key says.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn auto_launch_row(
-    auto_launch: bool,
+    auto_launch: Option<bool>,
     daemon: &vapor_lifecycle::JobOwner,
     supervisor: &vapor_lifecycle::JobOwner,
 ) -> DoctorCheck {
@@ -572,6 +580,15 @@ fn auto_launch_row(
             detail: reason,
         };
     }
+    let Some(auto_launch) = auto_launch else {
+        return DoctorCheck {
+            name,
+            status: DoctorCheckStatus::Warning,
+            detail: "vapor.json does not say whether Vapor starts at login: \
+                     `autoLaunch` cannot be read"
+                .to_string(),
+        };
+    };
     if !super::service::auto_launch_agrees(auto_launch, daemon, supervisor) {
         return DoctorCheck {
             name,
@@ -1392,7 +1409,7 @@ mod tests {
         use vapor_lifecycle::JobOwner;
         let (this, nobody) = (JobOwner::ThisInstall, JobOwner::Nobody);
         let row = |key, daemon: &JobOwner, supervisor: &JobOwner| {
-            let row = auto_launch_row(key, daemon, supervisor);
+            let row = auto_launch_row(Some(key), daemon, supervisor);
             assert_eq!(row.name, "auto-launch");
             (row.status, row.detail)
         };
@@ -1415,5 +1432,31 @@ mod tests {
             detail.contains("the install at /home/ada/.vapor"),
             "{detail}"
         );
+    }
+
+    /// The default of a key that nobody can read is no reason to tell the
+    /// user to install the jobs.
+    #[test]
+    fn the_auto_launch_row_guesses_nothing_about_a_key_it_cannot_read() {
+        use vapor_lifecycle::JobOwner;
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        for (text, known) in [
+            ("{ \"autoLaunch\": fal", None),
+            ("{ \"autoLaunch\": \"no\" }", None),
+            (
+                "{ \"autoLaunch\": false, \"useGitignore\": \"no\" }",
+                Some(false),
+            ),
+            ("{}", Some(true)),
+        ] {
+            std::fs::write(&path, text).expect("write");
+            let load = vapor_shared::config::load_from(&path);
+            assert_eq!(known_auto_launch(&load), known, "{text}");
+        }
+        let row = auto_launch_row(None, &JobOwner::Nobody, &JobOwner::Nobody);
+        assert_eq!(row.status, DoctorCheckStatus::Warning);
+        assert!(row.detail.contains("cannot be read"), "{}", row.detail);
+        assert!(!row.detail.contains("vapor service install"));
     }
 }

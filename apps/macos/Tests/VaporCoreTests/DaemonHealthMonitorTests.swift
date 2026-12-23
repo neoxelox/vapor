@@ -28,17 +28,21 @@ func aReadSaysThatMacOSBlocksTheLoginItemOnlyWithTheSettingOn() throws {
 
   // Each change is one that the app did not make: in System Settings,
   // and in a terminal.
-  for (outcome, setting, isBlocked) in [
-    (LoginItemRegistrationOutcome.requiresApproval, true, true),
+  let changes: [(LoginItemRegistrationOutcome, Bool?, Bool)] = [
+    (.requiresApproval, true, true),
     (.registered, true, false),
     (.requiresApproval, true, true),
     (.requiresApproval, false, false),
-  ] {
+    (.requiresApproval, nil, false),
+  ]
+  for (outcome, setting, isBlocked) in changes {
     reads.loginItem.registrationOutcome = outcome
     reads.controller.autoLaunchEnabled = setting
     reads.monitor.readNow()
     reads.drain()
-    #expect(reads.readings.last?.loginItemIsBlocked == isBlocked, "\(outcome), \(setting)")
+    #expect(
+      reads.readings.last?.loginItemIsBlocked == isBlocked,
+      "\(outcome), \(String(describing: setting))")
   }
 }
 
@@ -272,6 +276,8 @@ func theQuestionsAreListedOnlyWhenTheStatusOfThemChanges() {
   #expect(operations([.sample(id: "home", decisions: 1)]).last == "questions")
   #expect(reads.readings.last?.questions == nil)
   #expect(operations([.sample(id: "home", decisions: 1)]) == twoProcesses)
+  reads.monitor.forgetQuestions()
+  #expect(operations([.sample(id: "home", decisions: 1)]).last == "questions")
 }
 
 @Test

@@ -162,7 +162,7 @@ struct InstallState: Equatable {
       ? (SyncSurfaceState.notSetUp, nil)
       : (
         SyncSurfaceState.stopped,
-        reading.service.autoLaunchEnabled
+        reading.service.autoLaunchEnabled != false
           ? nil : copy.text("sync_state_stopped_start_at_login_off_detail")
       )
     switch reading.service.health {

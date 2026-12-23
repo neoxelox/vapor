@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import VaporTestSupport
 
 @testable import VaporCore
 @testable import VaporShell
@@ -333,9 +334,8 @@ func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndTheAppFollowsTheDaemon() asy
   #expect(!app.viewModel.state.hasConfigurationIssue)
   app.viewModel.uninstallFlow = .idle
 
-  // The CLI reports a key that nobody can read as on. The user pauses
-  // sync in a terminal.
-  app.controller.autoLaunchEnabled = true
+  // The user pauses sync in a terminal.
+  app.controller.autoLaunchEnabled = nil
   app.controller.statuses = [
     .sample(runState: "paused", profiles: [.sample(id: "home", runState: "paused")])
   ]
@@ -357,6 +357,53 @@ func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndTheAppFollowsTheDaemon() asy
   #expect(app.viewModel.state.syncDetail == nil, "the reason was the one of the issue")
   await app.settle()
   #expect(app.viewModel.state.syncState == .paused)
+}
+
+/// A key of the wrong type is no new value of it, for the daemon either.
+@MainActor
+@Test
+func aStartAtLoginOfTheWrongTypeLeavesTheSwitchAsItWas() throws {
+  let app = try AppFixture(vaporJSON: #"{"autoLaunch": false}"#)
+  try app.writeConfiguration(#"{"autoLaunch": "no"}"#)
+  app.viewModel.settingsWindowOpened()
+  #expect(app.viewModel.state.configurationIssueReason?.contains("`autoLaunch`") == true)
+  #expect(!app.viewModel.state.autoLaunchEnabled)
+}
+
+@MainActor
+@Test
+func twoRefusedTogglesLeaveTheSwitchAtTheSetting() async throws {
+  let app = try AppFixture()
+  for operation in ["install", "uninstall"] {
+    app.controller.failures[operation] = RecordingServiceController.Failure()
+  }
+  app.controller.autoLaunchEnabled = nil
+  app.viewModel.toggleAutoLaunch()
+  app.viewModel.toggleAutoLaunch()
+  await app.settle()
+  #expect(app.controller.operations.prefix(2) == ["uninstall", "install"])
+  #expect(app.viewModel.state.autoLaunchEnabled)
+}
+
+/// The CLI refuses the list of the questions while the file is broken, and
+/// a list that failed is not tried again at each read.
+@MainActor
+@Test
+func theRepairAsksForTheQuestionsAgain() async throws {
+  let app = try AppFixture(vaporJSON: "{")
+  app.controller.statuses = [.sample(profiles: [.sample(decisions: 1)])]
+  app.controller.failures["questions"] = RecordingServiceController.Failure()
+  app.viewModel.refresh()
+  await app.settle()
+  #expect(app.controller.operations.contains("questions"))
+
+  app.controller.failures = [:]
+  app.controller.operations = []
+  try app.writeConfiguration("{}")
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  await app.settle()
+  #expect(app.controller.operations.contains("questions"))
 }
 
 /// The user edits the ignore rules in an editor while the app runs, and
@@ -512,7 +559,8 @@ func theRepairDoesTheStartThatTheBrokenFileRefused() async throws {
   // A daemon ran at the start of the app. It has stopped since then, and
   // only the user stops one.
   let other = try AppFixture(vaporJSON: "{")
-  other.controller.failures = ["bootstrap": refused]
+  // With no answer of the CLI either, no read tells that one runs.
+  other.controller.failures = ["bootstrap": refused, "service-status": refused]
   other.viewModel.bootstrapDaemonLifecycleIfNeeded()
   await other.settle()
   await other.settle()

@@ -131,17 +131,16 @@ extension AppShellViewModel {
     }
     let status = reading.status
     state.crashLoopPaused = reading.service.health == .crashLoopPaused
-    // A toggle that runs shows what the user asked for; a read that
-    // started before it would put the old value back. With a file that
-    // cannot be read, the CLI reports the setting as on: the app keeps
-    // what it read last.
-    if autoLaunchChangesInProgress == 0, !state.hasConfigurationIssue,
-      state.autoLaunchEnabled != reading.service.autoLaunchEnabled
-    {
-      state.autoLaunchEnabled = reading.service.autoLaunchEnabled
-      clearFailure(of: .startAtLogin)
+    // A setting that the CLI cannot read stays as the app knows it.
+    if let autoLaunchEnabled = reading.service.autoLaunchEnabled {
+      // A toggle that runs shows what the user asked for; a read that
+      // started before it would put the old value back.
+      if autoLaunchChangesInProgress == 0, state.autoLaunchEnabled != autoLaunchEnabled {
+        state.autoLaunchEnabled = autoLaunchEnabled
+        clearFailure(of: .startAtLogin)
+      }
+      state.loginItemRequiresApproval = reading.loginItemIsBlocked
     }
-    state.loginItemRequiresApproval = reading.loginItemIsBlocked
     state.serviceIsStopped = [.stoppedExpected, .notInstalled].contains(reading.service.health)
     state.showStates(of: reading, copy: localization)
     state.scanIsWaiting = status?.scanIsWaiting ?? false

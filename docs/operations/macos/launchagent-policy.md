@@ -294,9 +294,11 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   the jobs when the key is on and removes nothing when it is off. On an
   install whose `vapor.json` names no profile it registers nothing and
   answers `not-set-up`: a first start of the app makes no job, and
-  `vapor init` registers them with the first profile. A file that
-  cannot be read is not such an install: the daemon starts and says
-  what is wrong with it. A
+  `vapor init` registers them with the first profile. An empty file is
+  not such an install: the daemon starts and says what is wrong with
+  it. With a file that does not parse, or an `autoLaunch` of the wrong
+  type, it registers nothing and gives the reason: the user can have
+  switched the key off before. A
   hand edit of `vapor.json` changes no job; `vapor service status` and
   the `auto-launch` row of `vapor doctor` say when the key and the jobs
   disagree.
@@ -304,8 +306,10 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   or a key of the wrong type, because it only reports and the Mac app
   follows the daemon by it. The key then counts as `true`,
   `autoLaunchAgrees` is `null`, and `note` says why the key cannot be
-  read. `bootstrap` and each command that registers a job refuse such a
-  file: the user can have switched the key off before it broke.
+  read. The app then keeps the setting that it read last, and the
+  `auto-launch` row of `vapor doctor` says that the key cannot be read.
+  `vapor service install` writes the key itself, so it refuses only a
+  file that does not parse.
 - With the key off and the jobs still there, the supervisor restarts no
   daemon that crashed, also not after the acknowledgement of a pause.
   It counts no crash then, and `vapor service status` gives the health

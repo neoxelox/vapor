@@ -36,8 +36,8 @@ extension AppShellViewModel {
           ]
         )
       case .failure where self.autoLaunchChangesInProgress == 0:
-        // A refused change leaves the setting as it was.
-        self.state.autoLaunchEnabled = !enabled
+        // Of several clicks, none can have changed the setting.
+        self.state.autoLaunchEnabled = self.configuration.autoLaunch
       case .failure:
         break
       }

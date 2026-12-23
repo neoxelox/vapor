@@ -218,7 +218,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let response: StatusResponse = try decode(data: data, arguments: arguments)
     return ServiceStatusSnapshot(
       health: try health(of: response, arguments: arguments),
-      autoLaunchEnabled: response.autoLaunch
+      // With no word on whether the jobs agree, `autoLaunch` can be what
+      // the CLI assumes for a key that it cannot read.
+      autoLaunchEnabled: response.autoLaunchAgrees == nil ? nil : response.autoLaunch
     )
   }
 
@@ -845,6 +847,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let health: String
     let remainingSeconds: Double?
     let autoLaunch: Bool
+    let autoLaunchAgrees: Bool?
     let crashLoop: CrashLoop
   }
 

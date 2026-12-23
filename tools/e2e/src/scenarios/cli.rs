@@ -2569,7 +2569,12 @@ fn service_status_with_a_broken_file(ctx: &mut Ctx) -> Result<(), Failure> {
         "the file is good: {before}"
     );
 
-    for broken in ["{ \"autoLaunch\": fal", "{ \"autoLaunch\": \"no\" }"] {
+    // The rest of the file stays: a daemon that reads it in between has to
+    // keep its profile.
+    let mut wrong_type: serde_json::Value = serde_json::from_slice(&whole)?;
+    wrong_type["autoLaunch"] = "no".into();
+    let wrong_type = wrong_type.to_string();
+    for broken in ["{ \"autoLaunch\": fal", wrong_type.as_str()] {
         fs::write(&config, broken)?;
         let answer = status()?;
         ensure!(

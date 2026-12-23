@@ -278,6 +278,14 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     }
   }
 
+  /// The next read lists the questions again. A list that failed is not
+  /// tried again by itself, and the reason can be over.
+  public func forgetQuestions() {
+    queue.async { [weak self] in
+      self?.listed = nil
+    }
+  }
+
   /// Reads the daemon and the lists again, for somebody who looks now.
   /// One read is enough while others follow.
   public func refresh() {
@@ -325,7 +333,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
         service: service, status: try? answer?.get(), profiles: readProfiles(),
         // A terminal can turn the setting off, and the item of the app
         // stays until its next start.
-        loginItemIsBlocked: service.autoLaunchEnabled && manager.loginItemIsBlocked())
+        loginItemIsBlocked: service.autoLaunchEnabled == true && manager.loginItemIsBlocked())
       if let status = reading.status {
         reading.questions = questions(for: status)
       }
