@@ -197,7 +197,10 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    cloud object of such a row by a move. When one side put a folder in the
    place of the file, or the other way round, the user is asked. A removal
    that comes under the rule marks the row itself, so it does not matter
-   whether a scan came before the end of the rule. A rule can hide one kind
+   whether a scan came before the end of the rule. The ids of a hidden
+   folder and of the folders in it go with the mark. The feed reports a
+   removal of such a folder while nobody listens, and with the old id a file
+   in it would wait for that report when the rule goes. A rule can hide one kind
    only: `build/` hides a folder, here or in the cloud, and the row of the
    file `build` stays evidence. Google Drive can hold both under one name,
    and its listing shows one of them. The other one did not leave the cloud
