@@ -4,12 +4,14 @@
 //! cloud.
 //!
 //! It makes nothing. A new folder is a path, and the daemon makes the
-//! folder when the profile starts.
+//! folder when the profile starts. One that a mirror copies from has to
+//! exist: the daemon does not make it.
 
 use std::io;
 use std::path::Path;
 
 use vapor_daemon::cloud_look::{CloudRefusal, Spelling};
+use vapor_daemon::root_identity::{RootSide, source_of_the_mirror};
 use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderLevel};
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::{self, filtering, folders as names, provider as kinds};
@@ -80,6 +82,42 @@ pub fn cloud_folder(
         filtering::default_cloud_root(provider),
         &mut places,
     )
+}
+
+/// Asks once more for the folder that the mode of `profile` copies from,
+/// when nothing is at its path. A setup asks for the mode after the
+/// folders, and only the mode says that this folder has to exist. Gives
+/// the side of the folder with what was chosen in its place.
+pub fn source_folder_again(
+    prompter: &mut dyn Prompter,
+    config: &VaporConfig,
+    profile: &CheckRequest,
+    ask: &mut Ask<'_>,
+) -> Result<Option<(RootSide, Chosen)>, ProfilesError> {
+    let mode = profile.mode.as_deref().unwrap_or_default();
+    let mode =
+        vapor_daemon::sync_directories::parse_sync_mode(mode).map_err(ProfilesError::Invalid)?;
+    let Some(side) = source_of_the_mirror(mode) else {
+        return Ok(None);
+    };
+    let mut alone = profile.clone();
+    match side {
+        RootSide::Local => alone.cloud = None,
+        RootSide::Cloud => alone.local = None,
+    }
+    let Some(problem) = check::check(config, &alone, ask)?
+        .problems
+        .into_iter()
+        .find(|problem| problem.code == names::PROBLEM_MISSING)
+    else {
+        return Ok(None);
+    };
+    prompter.show(&problem.message);
+    let chosen = match side {
+        RootSide::Local => local_folder(prompter, config, profile, ask)?,
+        RootSide::Cloud => cloud_folder(prompter, config, profile, ask)?,
+    };
+    Ok(Some((side, chosen)))
 }
 
 /// The folders to choose from, on this device or in the cloud.

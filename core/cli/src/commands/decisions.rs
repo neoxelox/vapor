@@ -523,7 +523,7 @@ fn no_answer_lines(decision: &DecisionJson) -> Vec<String> {
     let profile = &decision.profile_id;
     vec![
         "No answer to choose: Vapor waits for the folder.".to_string(),
-        "Put the folder back, and the profile goes on.".to_string(),
+        "Put the folder there, and the question closes by itself.".to_string(),
         format!("Or give the profile another folder: vapor profiles set {profile} {flag} <PATH>"),
         format!("Or another mode: vapor profiles set {profile} --mode two-way"),
     ]

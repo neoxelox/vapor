@@ -2670,8 +2670,8 @@ running.
 
 | Condition | Effect | Way out |
 |---|---|---|
-| A sync root is missing (a volume unplugged, a folder deleted or moved). A cloud folder path that the user set for the profile and that names no folder is not this: it is made, except in `pull-only` | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), another folder or another mode for the profile, or `recreate` (not for the cloud root of a `pull-only` profile or the local root of a `push-only` one) |
-| The system refuses to make the local folder of a first contact (no write permission above it, a disk that is not connected) | profile holds with no question; the status reason names the folder and the cause, and one log line marks the start of the hold | the folder can be made, or is there: each root check (15 seconds) tries again, and the profile starts with no restart (a `push-only` one then asks for its confirmation again) |
+| A sync root is missing (a volume unplugged, a folder deleted or moved), or the first contact of a mirror finds no folder to copy from. Any other root of a first contact is made, and so is a cloud folder path that the user set and that names no folder, except in `pull-only` | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), another folder or another mode for the profile, or `recreate` (not for the cloud root of a `pull-only` profile or the local root of a `push-only` one) |
+| The system refuses to make the local folder of a first contact (no write permission above it, a disk that is not connected) | profile holds with no question; the status reason names the folder and the cause, and one log line marks the start of the hold | the folder can be made, or is there: each root check (15 seconds) tries again, and the profile starts with no restart. A `push-only` profile never tries: it waits as in the first row |
 | The system does not show the local folder that the profile adopted (no permission on a folder above it, a privacy rule of macOS, an I/O error). It can be there, so it is not missing | profile holds with no question; nothing is created or deleted anywhere; the run state is `error`, and its reason names the folder and the cause (`cannot read …: permission denied; …`) | the folder can be read: each root check (15 seconds) looks again, and the profile syncs with no restart: its watcher starts again, and a whole-scope scan finds what changed in the meantime; a folder that turns out to be gone is the first row |
 | A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back (the hold lifts on its own), or `reattach` (merge, no deletions) |
 | Vapor cannot read an ignore file at the top of the local folder, or cannot list the local folder for one (§A folder whose ignore rules are not known) | profile holds with no question; nothing is created, sent, or removed on either side, and the run state is `error` with the name of the file and the cause; an answer to a question waits too | the file can be read, or is gone: a look each minute, the watcher, or `vapor reconcile` finds that, and a scan of the whole tree follows |
@@ -3032,7 +3032,8 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   empty, and nothing is deleted on either side.
 - **Adoption.** On a profile's first contact with a root (nothing
   recorded in `state_entries` under `root_identity.local` /
-  `root_identity.cloud`), the root is created when missing, the marker
+  `root_identity.cloud`), the root is created when missing, unless a
+  mirror copies from it (below, "No empty source of truth"), the marker
   is read or written (`Provider::adopt_root` on the cloud side), and
   the identity is recorded. Vapor creates a sync root on its own only
   on a first contact: this one, and a cloud folder path that the user
@@ -3185,7 +3186,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
 - **Checks.** At every start and every 15 seconds afterwards
   (`ROOT_CHECK_INTERVAL_SECONDS`), each root through a worker: the
   tick thread reads no marker and makes no folder, except the local
-  one of a first contact when the profile starts. A provider whose
+  one of a first contact when the profile starts. The check of the
+  local root resolves the configured path first, also at the first
+  look: a link that got another target since the start leads the
+  profile to that folder. A provider whose
   changes feed reports each change that can move the cloud root
   (`changes_feed_reports_the_root`, Google Drive) has its root checked
   by the feed instead. A page with such a change starts a check in
@@ -3322,9 +3326,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   contact. In `push-only` the mirror then makes the folder made first
   an exact copy of the device: what only that folder holds goes to the
   trash of Drive, and a file that differs is overwritten. A
-  `pull-only` profile sends nothing, so its later folder is empty, and
-  the mirror then makes the device folder a copy of the folder made
-  first.
+  `pull-only` profile makes no cloud root and sends nothing. It can
+  have adopted the later folder while Drive did not show the first one
+  yet, and the mirror then makes the device folder a copy of the folder
+  made first.
   The default of `root_merge` answers `None`: on a backend whose
   folder holds one object under a name, another folder at the path is
   never a twin.
@@ -3536,25 +3541,36 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   write it again. The confirmation names the two paths and not the
   provider, so a cloud folder of another provider, adopted at a first
   contact, ends it in the same way.
-- **No empty source of truth.** A folder that `recreate` makes is
+- **No empty source of truth.** A folder that Vapor makes is
   empty. In a one-way mode the side that the mirror copies from is the
   source of truth, and an empty one would have the mirror remove every
-  file on the other side. So the `root-missing` question offers
-  `recreate` by side and mode:
+  file on the other side. One table (`offers_recreate`) says by side
+  and mode whether Vapor makes a folder. It holds for the first contact
+  and for the `recreate` option of the `root-missing` question:
 
   | Mode | Local root | Cloud root |
   |---|---|---|
-  | `two-way` | `recreate` | `recreate` |
-  | `pull-only` | `recreate` (the cloud fills it) | no option |
-  | `push-only` | no option | `recreate` (the device fills it) |
+  | `two-way` | made | made |
+  | `pull-only` | made (the cloud fills it) | never made, no option |
+  | `push-only` | never made, no option | made (the device fills it) |
 
-  The local folder of a first contact that the system refused is the
-  same case: Vapor makes it later, and empty. So the refusal ends the
-  confirmation of a `push-only` profile, and the mirror asks again
-  once the folder is there.
+  A first contact that finds no folder where none is made opens the
+  same question and ends the confirmation of the mirror
+  (`one_way.source_missing` in `state_entries`, which names the
+  mirror). The one-way question stays closed while the folder is
+  missing. It opens when the profile adopted the folder that came, and
+  the mirror runs after the answer. The setup finds the missing folder
+  first: `vapor profiles check`, `profiles add`, `profiles set`,
+  `init`, and the app give the problem `folder-missing`
+  (`sync-modes.md` §Safety).
+
+  At its first contact a profile also makes no local folder that an
+  enabled `push-only` profile on the same folder copies from. It waits
+  behind a `root-missing` question with no option that names the
+  mirror, and it is composed again when that mirror goes.
 
   With no option the profile waits for the folder, and the question
-  says what the user can do: put the folder back, or give the profile
+  says what the user can do: put the folder there, or give the profile
   another folder or another mode. The question is in the words and
   with the options of the mode: a profile composed again after a
   change of mode or of path withdraws an open question of the mode or

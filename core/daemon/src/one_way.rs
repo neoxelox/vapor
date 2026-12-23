@@ -209,6 +209,51 @@ pub fn end_acknowledgement_of_another_mirror(
         .map(|_| ())
 }
 
+/// Records that the first contact of this mirror found no folder at the
+/// path that it copies from, and ends the acknowledgement: the user gave
+/// it for a folder that was not there, and a folder that comes there
+/// later can be another disk, or an empty one. Returns how many
+/// questions went.
+pub fn note_missing_source(
+    state_db: &mut DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    cloud_root: &str,
+    now: SystemTime,
+) -> Result<usize, StateDbError> {
+    let mirror = fingerprint(mode, local_root, cloud_root);
+    state_db.in_one_write(|state_db| {
+        state_db.set_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY, &mirror, now)?;
+        end_acknowledgement(state_db, now)
+    })
+}
+
+/// Whether this mirror waits for the folder that it copies from since
+/// its first contact ([`note_missing_source`]).
+pub fn source_was_missing(
+    state_db: &DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    cloud_root: &str,
+) -> Result<bool, StateDbError> {
+    let mirror = fingerprint(mode, local_root, cloud_root);
+    Ok(state_db
+        .state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)?
+        .is_some_and(|entry| entry.value == mirror))
+}
+
+/// The folder that this mirror waited for is there. An acknowledgement
+/// that came while it was missing ends too.
+pub fn note_found_source(
+    state_db: &mut DurableStateDb,
+    now: SystemTime,
+) -> Result<usize, StateDbError> {
+    state_db.in_one_write(|state_db| {
+        state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)?;
+        end_acknowledgement(state_db, now)
+    })
+}
+
 /// The question, in the words every surface shows. It says which side
 /// is made to match which, what is overwritten, what is removed, and
 /// what has no undo.

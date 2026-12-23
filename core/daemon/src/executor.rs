@@ -13340,6 +13340,7 @@ mod tests {
                 crate::root_identity::check_local_root(
                     &mut self.state_db,
                     &self.local_root,
+                    vapor_shared::SyncMode::TwoWay,
                     self.device_id,
                     timestamp_ms(0),
                 )

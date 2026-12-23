@@ -486,10 +486,9 @@ func theLastScreenOfAChangeOfTheProviderSaysWhatHappensToTheFolders() throws {
       ]
     ),
     (
-      "pull-only", .new,
+      "push-only", .new,
       [
-        "profiles_settings_change_pull_only_makes_none", "profiles_settings_change_waits_format",
-        "profiles_settings_change_mirror_waits_format",
+        "profiles_settings_change_makes_format", "profiles_settings_change_mirror_waits_format",
         "profiles_settings_change_old_stays_format",
       ]
     ),

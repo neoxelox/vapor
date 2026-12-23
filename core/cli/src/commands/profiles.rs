@@ -28,7 +28,9 @@ use vapor_daemon::profiles::{
     ProfileSet, ResolvedProfile, is_valid_profile_id, profile_id_problem, resolve_entry,
 };
 use vapor_daemon::resource_budget::LimitsInEffect;
+use vapor_daemon::root_identity::{RootSide, source_of_the_mirror};
 use vapor_daemon::singleton::{SingletonLock, SingletonLockError};
+use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderState};
 use vapor_shared::config::{
     IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig, VaporConfigLoadResult,
 };
@@ -685,17 +687,22 @@ pub fn ask_for_missing(
         Some(cloud) => cloud,
         None => browse::cloud_folder(prompter, config, &profile, ask)?.path,
     };
-    let mode = match request.mode {
-        Some(mode) => mode,
-        None => ask_mode(prompter)?,
-    };
+    profile.cloud = Some(cloud);
+    if profile.mode.is_none() {
+        profile.mode = Some(ask_mode(prompter)?);
+        match browse::source_folder_again(prompter, config, &profile, ask)? {
+            Some((RootSide::Local, chosen)) => profile.local = Some(chosen.path),
+            Some((RootSide::Cloud, chosen)) => profile.cloud = Some(chosen.path),
+            None => {}
+        }
+    }
     Ok(AddRequest {
         id: profile.id,
         name: request.name,
         provider: Some(provider),
-        local: Some(local),
-        cloud: Some(cloud),
-        mode: Some(mode),
+        local: profile.local,
+        cloud: profile.cloud,
+        mode: profile.mode,
     })
 }
 
@@ -1830,6 +1837,9 @@ pub fn change(
             if !scope_changed && !limits_changed {
                 return Ok(outcome(current, &load.config, false));
             }
+            if let Some(problem) = missing_source_of(changed, current) {
+                return Err(ProfilesError::Folder(problem));
+            }
         }
         vapor_shared::runtime_paths::write_config_document(config_path, &Value::Object(document))?;
         let not_as_written = match &settings {
@@ -1935,6 +1945,32 @@ fn check_as_add_does(
         ));
     }
     known_provider(&changed.provider_kind).map(drop)
+}
+
+/// The problem of a change that makes a folder the source of the mirror
+/// of `changed`, when nothing is there. A cloud that is no folder on this
+/// device is not asked: the daemon waits for its folder.
+fn missing_source_of(
+    changed: &ResolvedProfile,
+    current: &ResolvedProfile,
+) -> Option<FolderProblem> {
+    let mode = changed.scope.sync_mode;
+    let side = source_of_the_mirror(mode)?;
+    let provider = changed.provider_kind.trim();
+    let path = match side {
+        RootSide::Local => changed.scope.local_root.as_ref()?.display().to_string(),
+        RootSide::Cloud if provider == constants::provider::FILESYSTEM => {
+            changed.scope.cloud_root.clone()
+        }
+        RootSide::Cloud => return None,
+    };
+    if check::copies_already_from(current, mode, provider, &path) {
+        return None;
+    }
+    match DiskFolders.look_at(&path) {
+        Ok(FolderState::New) => check::missing_source(mode, &path),
+        _ => None,
+    }
 }
 
 /// The two folders of profile `id` as `config` holds them, with the
@@ -3177,6 +3213,7 @@ mod tests {
         };
         let temp = TempDir::new().expect("temp");
         let local: &'static str = temp.path().join("Work Files").display().to_string().leak();
+        std::fs::create_dir(local).expect("the folder that push-only copies from");
         let none = VaporConfig::default();
         let mut prompter = Scripted::new(&["", local, "", "push-only"]);
         let filled = ask_for_missing(
@@ -4113,6 +4150,7 @@ mod tests {
         let work_before = list(&path).profiles[1].clone();
 
         let moved = temp.path().join("work-moved").display().to_string();
+        std::fs::create_dir(&moved).expect("the folder that push-only copies from");
         let set = |settings: Settings| change(&path, "work", &Change::Set(settings));
         let outcome = set(Settings {
             local: Some(moved.clone()),
@@ -4483,6 +4521,54 @@ mod tests {
         )
     }
 
+    /// A change that makes a missing folder the source of a mirror is
+    /// refused. A folder that is the source already can be on a disk that
+    /// is away, and the rest of the profile changes meanwhile.
+    #[test]
+    fn set_gives_no_mirror_a_folder_to_copy_from_that_is_not_there() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        let AddRequest { local, cloud, .. } = request(&temp, "home");
+        let (local, cloud) = (local.expect("local"), cloud.expect("cloud"));
+        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("add");
+        let set = |settings: Settings| change(&path, FIRST, &Change::Set(settings));
+        let mode = |mode: &str| Settings {
+            mode: Some(mode.to_string()),
+            ..Settings::default()
+        };
+        let refused = |settings: Settings, folder: &str| {
+            let before = std::fs::read_to_string(&path).expect("read");
+            let refusal = Refusal::from(set(settings).expect_err("refused"));
+            assert_eq!(refusal.code, constants::folders::PROBLEM_MISSING);
+            let named = format!("{folder} does not exist");
+            assert!(refusal.message.contains(&named), "{}", refusal.message);
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        };
+
+        refused(mode("push-only"), &local);
+        refused(mode("pull-only"), &cloud);
+        std::fs::create_dir_all(&local).expect("local folder");
+        std::fs::create_dir_all(&cloud).expect("cloud folder");
+        assert!(set(mode("push-only")).expect("the folder is there").changed);
+        let elsewhere = Settings {
+            local: Some(temp.path().join("elsewhere").display().to_string()),
+            ..Settings::default()
+        };
+        refused(elsewhere, "elsewhere");
+
+        std::fs::remove_dir_all(&local).expect("the disk is away");
+        assert!(
+            set(limits(&[(LimitField::CpuPercent, "5")]))
+                .expect("a limit")
+                .changed
+        );
+        let other_cloud = Settings {
+            cloud: Some(temp.path().join("other-cloud").display().to_string()),
+            ..Settings::default()
+        };
+        assert!(set(other_cloud).expect("the side that Vapor makes").changed);
+    }
+
     #[test]
     fn set_changes_the_limits_of_one_profile_and_takes_them_away_again() {
         use LimitField::*;
@@ -4497,6 +4583,8 @@ mod tests {
         let home_entry = document(&path)["profiles"][0].clone();
         let set = |settings: Settings| change(&path, "work", &Change::Set(settings));
         let work_entry = || document(&path)["profiles"][1].clone();
+        std::fs::create_dir_all(work.local.as_deref().expect("local"))
+            .expect("the folder that push-only copies from");
 
         // Limits of both groups and the mode, in one call and one write.
         let outcome = set(Settings {

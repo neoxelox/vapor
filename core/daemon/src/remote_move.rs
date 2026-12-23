@@ -1878,8 +1878,14 @@ mod tests {
         let mut fixture = Fixture::new();
         let synced = fixture.synced("Photos/a.jpg", b"aaa");
         let root = fixture.root.clone();
-        crate::root_identity::check_local_root(&mut fixture.state_db, &root, "testdev", now())
-            .expect("adopt");
+        crate::root_identity::check_local_root(
+            &mut fixture.state_db,
+            &root,
+            vapor_shared::SyncMode::TwoWay,
+            "testdev",
+            now(),
+        )
+        .expect("adopt");
         // The disk of the root leaves, and another disk comes at its
         // path with an older copy of the folder: the same file with the
         // same time, and no marker of the root.

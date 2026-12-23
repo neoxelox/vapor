@@ -345,6 +345,24 @@ the conflicts and the failures.
 | D59 | Each file that synced gets a row. The daemon keeps the last uploads, downloads, and removals in a list of their own, apart from the other events of the timeline, with the same limit (`timelineLimit`). So a large sync never pushes a conflict or a failure out of the timeline. `vapor timeline` shows these rows under a kind of their own. The Activity pane of the Mac app shows both lists as one, by time, and a run of many files as one group that opens (owner, 2026-12-11). |
 | D60 | The `cloud-delete` and `mirror` events go, and the scan of one folder gives no event. Each of them grew with the size of a sync, so a large sync could push a conflict out of the list of events. A removal has its row with the cause, and `vapor status` still counts the mirror reverts and the mirror removals (coordinator, 2026-12-11). |
 
+### Round 17, 2026-12-23
+
+A run on `main` showed that a mirror could empty the other side at its
+first contact. The user has `Photos`, types `Photo` as the local folder
+of a `push-only` profile, and confirms the mode. Vapor made the folder
+`Photo`, empty, and two seconds later the cloud folder was empty too. A
+disk that is not connected gave the same. The owner decided: "it must
+behave similar as the pull-only sync on the 'cloud folder does not
+exist' case, where vapor does not make it and waits and asks" (owner,
+2026-12-23). The build then found that `pull-only` kept D9 for a cloud
+path that changes later, and not at a first contact: there it made the
+cloud folder, and the mirror moved every file of the device to the
+trash.
+
+| # | Decision |
+|---|---|
+| D63 | Vapor never makes the folder that a mirror copies from: the device folder of a `push-only` profile, the cloud folder of a `pull-only` one. D63 completes D9, D17, and D19: it holds for both mirrors, and for the first contact too. The profile waits and asks `root-missing`, with no `recreate`, and nothing is removed on the other side. A first contact that finds no folder ends the confirmation of the mirror, and the profile asks for it again when a folder is there, because nobody can tell that folder from another disk or from an empty one. The setup names the missing folder before Start, in the app and in the CLI. No profile makes a local folder that the enabled `push-only` profile of the same device copies from (owner, 2026-12-23; the confirmation and the shared folder: coordinator, 2026-12-23). D63 narrows D62: a new folder is made at the start, but not that one. |
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -887,6 +905,31 @@ Built 2026-12-13.
 - A `vapor` with no `vapord` next to it looks in its own process. A
   `vapord` that is only on the `PATH` is never asked, because it can be
   of another build.
+
+D63 is built 2026-12-23.
+
+- One table (`offers_recreate`) says by side and mode whether Vapor
+  makes a folder. The start, the first look, the tries after a refusal,
+  the probe of the cloud root, and the answer `recreate` read it.
+- The state database keeps the mirror whose first contact found no
+  folder (`one_way.source_missing`), by the mode and the two paths. So
+  a restart, and a yes that another surface records while the folder is
+  missing, end the confirmation too.
+- A `pull-only` profile makes no cloud root any more, which replaces a
+  sentence above. It can still have adopted the later one of two
+  folders, when Google Drive did not show the first one yet.
+- The first look at a local root resolves the configured path, as each
+  later look does. A link that got another target between the start and
+  that look left the profile on the old folder until a restart.
+- `vapor profiles set` refuses a missing folder only when it changes
+  that folder or the mode. A disk that is away blocks no other setting.
+  `vapor profiles check` judges a profile that exists the same way, so
+  the Settings of the app refuse such a change too, and so does a
+  change of the provider.
+- Two profiles can share a cloud folder too. There the check would need
+  the folders of the other profiles in each of three ways, and two
+  paths that are equal as text can be two accounts. It is left as an
+  idea in the backlog of `docs/tasks/core.md`.
 
 ## Verification
 

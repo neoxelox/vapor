@@ -209,14 +209,22 @@ struct SetupView: View {
     case .signIn:
       return viewModel.localized("setup_sign_in_message_format", providerName)
     case .localFolder:
-      return viewModel.localized("setup_local_message")
+      return viewModel.localized(
+        SetupFolder.local.isSource(of: flow.mode)
+          ? "setup_local_source_message" : "setup_local_message")
     case .cloudFolder:
-      let isChange = flow.before != nil
-      return flow.provider?.cloudOnDevice == true
+      let onDevice = flow.provider?.cloudOnDevice == true
+      if flow.before != nil {
+        return onDevice
+          ? viewModel.localized("setup_change_cloud_on_device_message")
+          : viewModel.localized("setup_change_cloud_message_format", providerName)
+      }
+      let isSource = SetupFolder.cloud.isSource(of: flow.mode)
+      return onDevice
         ? viewModel.localized(
-          isChange ? "setup_change_cloud_on_device_message" : "setup_cloud_on_device_message")
+          isSource ? "setup_cloud_on_device_source_message" : "setup_cloud_on_device_message")
         : viewModel.localized(
-          isChange ? "setup_change_cloud_message_format" : "setup_cloud_message_format",
+          isSource ? "setup_cloud_source_message_format" : "setup_cloud_message_format",
           providerName)
     case .start:
       if let oneWay = flow.oneWay, oneWay.declined {

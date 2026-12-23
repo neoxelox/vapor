@@ -138,7 +138,9 @@ profile exists only when the user set its two roots, and until then
 Vapor syncs nothing and creates no folder. On a terminal, `vapor
 profiles add` asks for the folder and suggests `~/Vapor`; with no
 terminal it needs `--local` and `--cloud`. Vapor creates the folder on
-first contact. The
+first contact, but not in `push-only`: that mode copies from this
+folder, and an empty one would empty the cloud folder. The setup then
+refuses a path with no folder, and the daemon waits for the folder. The
 path is absolute or starts with `~`; a relative path is a profile
 problem, and `vapor profiles add` writes the full path for a relative
 one. `vapor config get localRoot` prints an empty line while it is
@@ -159,7 +161,8 @@ time.
 
 The folder on the provider side. It has no default either; the setup
 suggests `/Vapor` at the account root for a cloud provider and
-`~/cloud/Vapor` for `filesystem`. Vapor creates it on first contact.
+`~/cloud/Vapor` for `filesystem`. Vapor creates it on first contact,
+but not in `pull-only`, which copies from it.
 With `filesystem` this is a local path with the rules of `localRoot`,
 and it must not overlap `localRoot`: one inside the other, or the same
 folder under two spellings on a volume that folds case, refuses to

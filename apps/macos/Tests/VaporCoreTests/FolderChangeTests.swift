@@ -21,13 +21,10 @@ private let pushOnly = VaporConstants.SyncModes.pushOnly
   (.local, .new, twoWay, ["asks_to_make", "keeps_both", "old_stays", "back"]),
   // The device folder of a pull-only mirror is made, as its copy.
   (.local, .new, pullOnly, ["asks_to_make", "mirror_waits", "old_stays", "back"]),
-  // The source of a mirror is never made.
-  (.local, .new, pushOnly, ["push_only_makes_none", "waits", "mirror_waits", "old_stays"]),
   (.cloud, .exists, twoWay, ["asks", "keeps_both", "old_stays"]),
   (.cloud, .exists, pullOnly, ["asks", "mirror_waits", "old_stays"]),
   (.cloud, .exists, pushOnly, ["asks", "mirror_waits", "old_stays"]),
   (.cloud, .new, twoWay, ["makes", "deletes_nothing", "old_stays"]),
-  (.cloud, .new, pullOnly, ["pull_only_makes_none", "waits", "mirror_waits", "old_stays"]),
   (.cloud, .new, pushOnly, ["makes", "mirror_waits", "old_stays"]),
   // The words of the setup: macOS asks when sync starts.
   (.local, .refused, twoWay, ["setup_folder_refused", "deletes_nothing", "old_stays"]),
@@ -55,13 +52,21 @@ func aFolderChangeSaysWhatTheDaemonDoesWithTheNewPath(
   #expect(sentences.first { $0.key.hasSuffix("old_stays_format") }?.values == ["/Users/ana/Old"])
 }
 
-/// A path that is no folder, or one that nobody could look at, is no
-/// change that an alert can describe.
-@Test(arguments: [CheckedFolder.State.notAFolder, .unchecked])
-func aPathThatIsNoFolderAndNoFreeNameIsNoChange(state: CheckedFolder.State) {
+/// A path that is no folder, one that nobody could look at, and a
+/// missing folder that the mirror would copy from are no change that an
+/// alert can describe.
+@Test(arguments: [
+  (SetupFolder.cloud, CheckedFolder.State.notAFolder, twoWay),
+  (.cloud, .unchecked, twoWay),
+  (.cloud, .new, pullOnly),
+  (.local, .new, pushOnly),
+])
+func aPathThatTheProfileCannotUseIsNoChange(
+  folder: SetupFolder, state: CheckedFolder.State, mode: String
+) {
   #expect(
     FolderChange(
-      .cloud, to: CheckedFolder(path: "/Users/ana/New", state: state), mode: twoWay,
+      folder, to: CheckedFolder(path: "/Users/ana/New", state: state), mode: mode,
       profileName: "Home", oldPath: "/Users/ana/Old") == nil)
 }
 

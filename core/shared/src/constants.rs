@@ -162,6 +162,9 @@ pub mod state {
     pub const CLOUD_ROOT_ANCESTRY_KEY: &str = "root_identity.cloud_ancestry";
     /// The one-way mode and the pair of roots the user acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
+    /// The mirror, as an acknowledgement names it, whose first contact
+    /// found no folder at the path that it copies from.
+    pub const ONE_WAY_SOURCE_MISSING_KEY: &str = "one_way.source_missing";
     /// Set by an answer about a sync root (`reattach`, `recreate`) and
     /// by the first contact with a new cloud folder: the next
     /// whole-scope reconcile merges the two roots without propagating
@@ -1059,7 +1062,8 @@ pub mod folders {
 
     /// What is at the path of a folder (`vapor profiles check`).
     pub const STATE_EXISTS: &str = "exists";
-    /// Nothing is there, and the daemon makes the folder.
+    /// Nothing is there. The daemon makes the folder, but not one that a
+    /// mirror copies from ([`PROBLEM_MISSING`]).
     pub const STATE_NEW: &str = "new";
     pub const STATE_NOT_A_FOLDER: &str = "not-a-folder";
     /// The system does not let Vapor in.
@@ -1081,6 +1085,11 @@ pub mod folders {
     pub const PROBLEM_OVERLAP: &str = "folder-overlap";
     /// Another profile has the folder, and the two cannot share it.
     pub const PROBLEM_SHARED: &str = "folder-shared";
+
+    /// Nothing is at the path that the one-way mode copies from. Vapor
+    /// does not make that folder: an empty one would empty the other
+    /// side.
+    pub const PROBLEM_MISSING: &str = "folder-missing";
 
     /// Why a look into a cloud has no answer, as the `code` of its JSON
     /// names it, next to the codes of [`super::auth`] about the sign-in

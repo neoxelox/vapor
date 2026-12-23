@@ -580,6 +580,7 @@ impl MultiProfileRuntime {
             filters_by_root: BTreeMap::new(),
             earlier_polls: BTreeMap::new(),
             providers: Vec::new(),
+            mirror_sources: mirror_sources_of(&profiles),
         };
         let mut slots = Vec::new();
         let mut profile_order = Vec::new();
@@ -1157,6 +1158,10 @@ impl MultiProfileRuntime {
             .collect();
         self.local_roots = local_roots_of(&set.profiles);
         self.cloud_folders = cloud_folders_to_purge(&set.profiles);
+        let sources_before = std::mem::replace(
+            &mut self.composer.mirror_sources,
+            mirror_sources_of(&set.profiles),
+        );
         self.timeline
             .keep_files_of(|id| set.profiles.iter().any(|profile| profile.id == id));
         let wanted: Vec<ResolvedProfile> = set
@@ -1178,6 +1183,17 @@ impl MultiProfileRuntime {
                 // neighbour is composed and judged again: the
                 // neighbour may be the one that changed.
                 Some(_) if slot.neighbour_hold.is_some() => {
+                    drop(slot);
+                    changed = true;
+                }
+                // Whether Vapor makes the folder that this profile waits
+                // for can depend on the mirror of a neighbour.
+                Some(_)
+                    if slot.missing_root.as_deref().is_some_and(|root| {
+                        mirror_that_copies_from(&sources_before, root)
+                            != mirror_that_copies_from(&self.composer.mirror_sources, root)
+                    }) =>
+                {
                     drop(slot);
                     changed = true;
                 }
@@ -3061,6 +3077,31 @@ struct SlotComposer {
     /// outlives its runtime holds its provider, and can write a token
     /// that it refreshed.
     providers: Vec<(String, ProviderInUse)>,
+    /// The local folders that a mirror copies from, each with the
+    /// profile of the mirror ([`mirror_sources_of`]).
+    mirror_sources: Vec<(String, PathBuf)>,
+}
+
+/// The local folder of each profile that copies from it in a one-way
+/// mode. Another profile on such a folder does not make it either.
+fn mirror_sources_of(profiles: &[ResolvedProfile]) -> Vec<(String, PathBuf)> {
+    profiles
+        .iter()
+        .filter(|profile| profile.enabled && profile.invalid.is_none())
+        .filter(|profile| {
+            crate::root_identity::source_of_the_mirror(profile.scope.sync_mode)
+                == Some(crate::root_identity::RootSide::Local)
+        })
+        .filter_map(|profile| Some((profile.id.clone(), profile.scope.local_root.clone()?)))
+        .collect()
+}
+
+/// The profile of the mirror that copies from the local folder `root`.
+fn mirror_that_copies_from<'a>(sources: &'a [(String, PathBuf)], root: &Path) -> Option<&'a str> {
+    sources
+        .iter()
+        .find(|(_, source)| crate::sync_directories::local_roots_are_one(source, root))
+        .map(|(profile_id, _)| profile_id.as_str())
 }
 
 /// Alive while something holds the provider.
@@ -3328,32 +3369,52 @@ fn compose_slot(
         return retried_placeholder(composer, profile, reason);
     }
     // The folder of a first contact is made here, where a refusal of
-    // the system can hold the profile with its cause. An adopted root
-    // that is gone is left to the runtime: nothing makes it again on
-    // its own.
-    if let Some(local_root) = profile.scope.local_root.clone()
-        && crate::root_identity::recorded_identity(&state_db, crate::root_identity::RootSide::Local)
-            .is_ok_and(|identity| identity.is_none())
-        && let Err(cause) = crate::root_identity::make_local_root(&local_root)
-    {
-        RootHold::Make.log(&profile.id, &local_root, &cause);
-        // Vapor makes the folder later, and empty. Where this device is
-        // the source of the mirror, that would remove every file in the
-        // cloud, long after the user confirmed the mode for a folder
-        // that nobody could see: the mirror asks again.
-        if !crate::root_identity::offers_recreate(
-            crate::root_identity::RootSide::Local,
-            profile.scope.sync_mode,
-        ) && let Err(error) = crate::one_way::end_acknowledgement(&mut state_db, now)
+    // the system can hold the profile with its cause. A folder that
+    // Vapor makes is empty, so it makes none that a mirror copies from:
+    // the one of this profile, which the runtime waits for, or the one
+    // of a neighbour on the same folder. An adopted root that is gone is
+    // left to the runtime too: nothing makes it again on its own.
+    let first_contact =
+        crate::root_identity::recorded_identity(&state_db, crate::root_identity::RootSide::Local)
+            .is_ok_and(|identity| identity.is_none());
+    if first_contact && let Some(local_root) = profile.scope.local_root.clone() {
+        use crate::root_identity::{LocalRootFolder, RootSide, local_root_folder, offers_recreate};
+        if !offers_recreate(RootSide::Local, profile.scope.sync_mode) {
+            if local_root_folder(&local_root) != LocalRootFolder::There
+                && let Err(error) = crate::one_way::note_missing_source(
+                    &mut state_db,
+                    profile.scope.sync_mode,
+                    &vapor_shared::paths::canonicalize_ahead(&local_root),
+                    &profile.scope.cloud_root,
+                    now,
+                )
+            {
+                let reason = format!("the state database cannot be written: {error}");
+                return retried_placeholder(composer, profile, reason);
+            }
+        } else if let Some(mirror) =
+            mirror_that_copies_from(&composer.mirror_sources, &local_root).map(str::to_string)
         {
-            let reason = format!("the state database cannot be written: {error}");
-            return retried_placeholder(composer, profile, reason);
+            match local_root_folder(&local_root) {
+                LocalRootFolder::There => {}
+                LocalRootFolder::Gone => {
+                    drop(state_db);
+                    let wait = MissingRoot::SourceOf(mirror);
+                    return missing_root_placeholder(composer, profile, local_root, wait, now);
+                }
+                LocalRootFolder::Refused(reason) => {
+                    RootHold::Read.log(&profile.id, &local_root, &reason);
+                    return waiting_slot(composer, profile, local_root, RootWait::Read, reason);
+                }
+            }
+        } else if let Err(cause) = crate::root_identity::make_local_root(&local_root) {
+            RootHold::Make.log(&profile.id, &local_root, &cause);
+            let reason = RootHold::Make.reason(&local_root, &cause);
+            let mut slot = suspended_placeholder(composer, profile, reason);
+            slot.missing_root = Some(local_root);
+            slot.root_wait = RootWait::Make;
+            return slot;
         }
-        let reason = RootHold::Make.reason(&local_root, &cause);
-        let mut slot = suspended_placeholder(composer, profile, reason);
-        slot.missing_root = Some(local_root);
-        slot.root_wait = RootWait::Make;
-        return slot;
     }
     let app = DaemonApp::new_with_shared_workgate(
         provider,
@@ -3374,10 +3435,11 @@ fn compose_slot(
     ) {
         Ok(runtime) => runtime,
         Err(DaemonRuntimeError::LocalRootMissing(root)) => {
-            // Never re-created once adopted: the profile waits for
-            // the folder (a volume being plugged back in) and is
-            // composed again when it returns or when the user asks
-            // for it to be re-created.
+            // Never re-created once adopted, and never made where a
+            // mirror copies from it: the profile waits for the folder
+            // (a volume being plugged back in) and is composed again
+            // when it returns or when the user asks for it to be
+            // re-created.
             logging::warning(
                 "Local root is missing; holding the profile until it returns",
                 &[
@@ -3385,7 +3447,16 @@ fn compose_slot(
                     ("path", root.display().to_string()),
                 ],
             );
-            return missing_root_placeholder(composer, profile, root, now);
+            let wait = if first_contact
+                && !crate::root_identity::offers_recreate(
+                    crate::root_identity::RootSide::Local,
+                    profile.scope.sync_mode,
+                ) {
+                MissingRoot::Source
+            } else {
+                MissingRoot::Adopted
+            };
+            return missing_root_placeholder(composer, profile, root, wait, now);
         }
         Err(DaemonRuntimeError::LocalRootRefused { root, reason }) => {
             RootHold::Read.log(&profile.id, &root, &reason);
@@ -3629,30 +3700,60 @@ struct ParkedRecreate {
     call: crate::provider_jobs::ProviderCall<crate::root_identity::LocalRootLook>,
 }
 
-/// A slot for a profile whose adopted local root is not there: an
-/// inert runtime on the stub provider that never ticks, a `root-missing`
-/// decision in the profile's state DB so the user can ask for the
-/// folder to be re-created, and the path the multi runtime watches for.
+/// Which local root is not there when a profile is composed.
+enum MissingRoot {
+    /// The one that the profile adopted.
+    Adopted,
+    /// The one of a first contact, which the mirror of the profile
+    /// copies from.
+    Source,
+    /// The one of a first contact, which the mirror of this other
+    /// profile copies from.
+    SourceOf(String),
+}
+
+/// A slot for a profile whose local root is not there, and that Vapor
+/// does not make on its own: an inert runtime on the stub provider that
+/// never ticks, a `root-missing` decision in the profile's state DB so
+/// the user can ask for the folder to be re-created where the mode
+/// offers it, and the path the multi runtime watches for.
 fn missing_root_placeholder(
     composer: &mut SlotComposer,
     profile: ResolvedProfile,
     root: PathBuf,
+    wait: MissingRoot,
     now: SystemTime,
 ) -> ProfileSlot {
-    use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
+    use crate::root_identity::{
+        MISSING_DECISION_KIND, RootSide, missing_options, missing_question, shared_source_question,
+        shared_source_reason, waits_for_the_source_reason,
+    };
     let mode = profile.scope.sync_mode;
-    let reason = format!(
-        "local root {} is missing; Vapor waits for it and never re-creates a folder it synced before ({})",
-        root.display(),
-        if crate::root_identity::offers_recreate(RootSide::Local, mode) {
-            "answer the root-missing decision to re-create it"
-        } else {
-            "put it back, or change the folder or the mode of the profile"
-        }
-    );
-    let question =
-        crate::root_identity::missing_question(RootSide::Local, &root.display().to_string(), mode);
-    let options = crate::root_identity::missing_options(RootSide::Local, mode);
+    let shown = root.display().to_string();
+    let (reason, question, options) = match &wait {
+        MissingRoot::Adopted => (
+            format!(
+                "local root {shown} is missing; Vapor waits for it and never re-creates a folder it synced before ({})",
+                if crate::root_identity::offers_recreate(RootSide::Local, mode) {
+                    "answer the root-missing decision to re-create it"
+                } else {
+                    "put it back, or change the folder or the mode of the profile"
+                }
+            ),
+            missing_question(RootSide::Local, &shown, mode, false),
+            missing_options(RootSide::Local, mode),
+        ),
+        MissingRoot::Source => (
+            waits_for_the_source_reason(RootSide::Local, &shown, mode),
+            missing_question(RootSide::Local, &shown, mode, true),
+            missing_options(RootSide::Local, mode),
+        ),
+        MissingRoot::SourceOf(mirror) => (
+            shared_source_reason(&shown, mirror),
+            shared_source_question(&shown, mirror),
+            Vec::new(),
+        ),
+    };
     let database_path = composer.database_path(&profile.id);
     if let Ok(mut state_db) = DurableStateDb::open(&database_path) {
         // A question in the words of another mode, or about another
@@ -4503,7 +4604,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_first_folder_that_the_system_refuses_holds_with_its_cause_until_it_can_be_made() {
-        for sync_mode in [SyncMode::TwoWay, SyncMode::PushOnly, SyncMode::PullOnly] {
+        for sync_mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
             let temp = TempDir::new().expect("temp dir");
             let clock = Arc::new(ManualClock::at_now());
             let cloud_root = temp.path().join("cloud");
@@ -4585,22 +4686,15 @@ mod tests {
             assert!(local_root.is_dir(), "{sync_mode:?}: the folder is made");
             assert_eq!(multi.failed_profile_count(), 0, "{sync_mode:?}");
 
-            // The folder that Vapor made is empty. The cloud fills it,
-            // and where this device is the source of the mirror nothing
-            // is removed before the user confirms the mode again.
+            // The folder that Vapor made is empty. The cloud fills it.
             for _ in 0..30 {
                 clock.advance(Duration::from_secs(6));
                 clock.advance_system(Duration::from_secs(6));
                 multi.tick_all(clock.now_system());
             }
             assert!(cloud_root.join("kept.txt").exists(), "{sync_mode:?}");
-            let asked: Vec<_> = questions().into_iter().map(|asked| asked.kind).collect();
-            if sync_mode == SyncMode::PushOnly {
-                assert_eq!(asked, vec![crate::one_way::DECISION_KIND.to_string()]);
-            } else {
-                assert_eq!(asked, Vec::<String>::new(), "{sync_mode:?}");
-                assert!(local_root.join("kept.txt").exists(), "{sync_mode:?}");
-            }
+            assert_eq!(questions(), vec![], "{sync_mode:?}");
+            assert!(local_root.join("kept.txt").exists(), "{sync_mode:?}");
         }
     }
 
@@ -9012,6 +9106,28 @@ mod tests {
         );
     }
 
+    /// Records that the user confirmed the one-way mode of the first
+    /// profile, as a setup command does before the daemon looks.
+    fn confirm_the_mirror(temp: &TempDir, config_path: &Path, clock: &ManualClock) {
+        use crate::clock::Clock as _;
+        let load = vapor_shared::config::load_from(config_path);
+        let profile = crate::profiles::resolve_profile_set(&load)
+            .profiles
+            .remove(0);
+        let database = temp.path().join("state/profiles/home/vapor.sqlite");
+        std::fs::create_dir_all(database.parent().expect("parent")).expect("state");
+        crate::one_way::acknowledge(
+            &mut DurableStateDb::open(&database).expect("open"),
+            profile.scope.sync_mode,
+            &vapor_shared::paths::canonicalize_ahead(
+                profile.scope.local_root.as_deref().expect("local"),
+            ),
+            &profile.scope.cloud_root,
+            clock.now_system(),
+        )
+        .expect("confirmed");
+    }
+
     /// A daemon with one profile, `home`, whose folders the test
     /// changes in `vapor.json` while the daemon runs, as an editor or
     /// `vapor profiles set` does.
@@ -9068,6 +9184,45 @@ mod tests {
                 "the first file syncs"
             );
             profile
+        }
+
+        /// The profile on the folders `local` and `cloud` in `mode`,
+        /// composed and not ticked yet. The user confirmed the mode. Of
+        /// the two folders only those in `there` exist, each with the
+        /// file `<folder>.txt`.
+        fn at_its_first_contact(local: &str, cloud: &str, mode: &str, there: &[&str]) -> Self {
+            let temp = TempDir::new().expect("temp dir");
+            for folder in there {
+                std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+                std::fs::write(
+                    temp.path().join(folder).join(format!("{folder}.txt")),
+                    b"kept",
+                )
+                .expect("its file");
+            }
+            let config = Self::config(temp.path(), local, cloud, mode);
+            Self::composed(temp, &config, true)
+        }
+
+        fn composed(temp: TempDir, config: &str, confirmed: bool) -> Self {
+            let clock = Arc::new(ManualClock::at_now());
+            let config_path = temp.path().join("vapor.json");
+            std::fs::write(&config_path, config).expect("seed config");
+            if confirmed {
+                confirm_the_mirror(&temp, &config_path, &clock);
+            }
+            let multi = daemon_from_config(&temp, &config_path, clock.clone());
+            Self {
+                temp,
+                clock,
+                config_path,
+                multi,
+                edits: 0,
+            }
+        }
+
+        fn restart(&mut self) {
+            self.multi = daemon_from_config(&self.temp, &self.config_path, self.clock.clone());
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -9170,6 +9325,12 @@ mod tests {
 
         fn runs(&self) -> bool {
             self.multi.profile_summaries()[0].run_state == RunState::Running
+        }
+
+        /// What the status says of the profile.
+        fn reason(&mut self) -> String {
+            let runtime = self.multi.runtime_for("home").expect("the profile");
+            runtime.app().snapshot().reason.clone()
         }
 
         /// A file in `folder` with an upload of it in the queue, as a
@@ -9322,6 +9483,224 @@ mod tests {
             assert!(profile.path("home/first.txt").is_file(), "{mode}");
             assert!(profile.path("cloud-a/first.txt").is_file(), "{mode}");
         }
+    }
+
+    /// Ticks for a minute and asserts that `profile` waits for the folder
+    /// `source` of `side`: nobody made it, `kept` is where it was, and
+    /// the one question has no answer. Gives the id of the question.
+    fn waits_for_the_source(
+        profile: &mut ChangingProfile,
+        side: &str,
+        source: &str,
+        kept: &str,
+    ) -> i64 {
+        for _ in 0..10 {
+            profile.tick();
+        }
+        assert!(!profile.path(source).exists(), "Vapor made {source}");
+        assert!(profile.path(kept).is_file(), "{kept} is gone");
+        assert!(
+            profile.asks(&format!("root-missing ({side})")),
+            "{:?}",
+            profile.open_questions()
+        );
+        let question = profile
+            .database()
+            .decisions(false)
+            .expect("decisions")
+            .remove(0);
+        assert_eq!(question.options, vec![], "the question offers an answer");
+        assert!(!profile.runs());
+        question.id
+    }
+
+    const ASKS_FOR_THE_MIRROR: &str = "one-way-mode (?)";
+
+    /// An empty folder at the path that a mirror copies from would empty
+    /// the other side, so Vapor makes none, also where the user confirmed
+    /// the mirror before anybody saw that the folder is not there.
+    #[test]
+    fn a_mirror_waits_at_its_first_contact_for_the_folder_that_it_copies_from() {
+        for (mode, side, source, target) in [
+            ("push-only", "local", "home", "cloud"),
+            ("pull-only", "cloud", "cloud", "home"),
+        ] {
+            let mut profile =
+                ChangingProfile::at_its_first_contact("home", "cloud", mode, &[target]);
+            let kept = format!("{target}/{target}.txt");
+            let asked = waits_for_the_source(&mut profile, side, source, &kept);
+            let reason = profile.reason();
+            assert!(
+                reason.contains("confirm the mirror again"),
+                "{mode}: the status says what comes next: {reason:?}"
+            );
+
+            profile.restart();
+            assert_eq!(
+                waits_for_the_source(&mut profile, side, source, &kept),
+                asked,
+                "{mode}: a restart asks no second question"
+            );
+
+            // A yes that another surface records while the folder is not
+            // there is for no folder that the user could see. It ends
+            // when the folder comes, also with a restart in between.
+            confirm_the_mirror(&profile.temp, &profile.config_path, &profile.clock);
+            profile.restart();
+            std::fs::create_dir_all(profile.path(source)).expect("the folder comes");
+            std::fs::write(profile.path(source).join("theirs.txt"), b"theirs").expect("its file");
+            assert!(
+                profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+                "{mode}: {:?}",
+                profile.open_questions()
+            );
+            for _ in 0..10 {
+                profile.tick();
+            }
+            assert!(
+                profile.path(&kept).is_file(),
+                "{mode}: before the user confirmed it, the mirror ran"
+            );
+
+            profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+            assert!(
+                profile.tick_until(|profile| {
+                    profile.path(target).join("theirs.txt").is_file()
+                        && !profile.path(&kept).exists()
+                }),
+                "{mode}: the mirror runs: {:?}",
+                profile.open_questions()
+            );
+            assert!(profile.open_questions().is_empty(), "{mode}");
+        }
+    }
+
+    /// The disk of the folder leaves after the daemon composed the
+    /// profile on it, and before a worker looked at it.
+    #[test]
+    fn a_mirror_does_not_make_a_local_folder_that_left_before_the_first_look() {
+        let mut profile =
+            ChangingProfile::at_its_first_contact("home", "cloud", "push-only", &["home", "cloud"]);
+        std::fs::rename(profile.path("home"), profile.path("away")).expect("unplug");
+        waits_for_the_source(&mut profile, "local", "home", "cloud/cloud.txt");
+
+        std::fs::rename(profile.path("away"), profile.path("home")).expect("plug in");
+        assert!(
+            profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+            "{:?}",
+            profile.open_questions()
+        );
+        assert!(profile.path("cloud/cloud.txt").is_file());
+        profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+        assert!(profile.tick_until(|profile| profile.path("cloud/home.txt").is_file()));
+    }
+
+    #[test]
+    fn a_mirror_that_waits_for_its_local_folder_follows_a_change_of_the_profile() {
+        // The user corrects the path. The folder that is there is
+        // another mirror than the one confirmed.
+        let mut profile =
+            ChangingProfile::at_its_first_contact("hme", "cloud", "push-only", &["home", "cloud"]);
+        waits_for_the_source(&mut profile, "local", "hme", "cloud/cloud.txt");
+        profile.set("home", "cloud", "push-only");
+        assert!(
+            profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+            "{:?}",
+            profile.open_questions()
+        );
+        assert!(profile.path("cloud/cloud.txt").is_file());
+        assert!(!profile.path("hme").exists());
+
+        // In a mode where the cloud fills the folder, Vapor makes it.
+        for mode in ["two-way", "pull-only"] {
+            let mut profile =
+                ChangingProfile::at_its_first_contact("home", "cloud", "push-only", &["cloud"]);
+            waits_for_the_source(&mut profile, "local", "home", "cloud/cloud.txt");
+            profile.set("home", "cloud", mode);
+            if mode != "two-way" {
+                assert!(profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)));
+                profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+            }
+            assert!(
+                profile.tick_until(|profile| profile.path("home/cloud.txt").is_file()),
+                "{mode}: {:?}",
+                profile.open_questions()
+            );
+            assert!(profile.open_questions().is_empty(), "{mode}");
+        }
+    }
+
+    /// A `two-way` profile waits for a folder that the system does not
+    /// let Vapor make. The user changes the mode, and then the system
+    /// would let Vapor make it.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_to_push_only_ends_the_tries_to_make_the_local_folder() {
+        let temp = TempDir::new().expect("temp dir");
+        for folder in ["locked", "cloud"] {
+            std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+        }
+        std::fs::write(temp.path().join("cloud/cloud.txt"), b"kept").expect("cloud file");
+        if !refuse_new_folders_in(&temp.path().join("locked")) {
+            return;
+        }
+        let config = ChangingProfile::config(temp.path(), "locked/home", "cloud", "two-way");
+        let mut profile = ChangingProfile::composed(temp, &config, false);
+        for _ in 0..5 {
+            profile.tick();
+        }
+        let reason = profile.reason();
+        assert!(reason.contains("permission denied"), "{reason:?}");
+        profile.set("locked/home", "cloud", "push-only");
+        permit_new_folders_in(&profile.path("locked"));
+        waits_for_the_source(&mut profile, "local", "locked/home", "cloud/cloud.txt");
+    }
+
+    /// Two profiles on one local folder: a `two-way` one, and a mirror
+    /// that copies from it. The folder that the first one would make is
+    /// the empty source of the second one.
+    #[test]
+    fn a_profile_makes_no_local_folder_that_the_mirror_of_another_profile_copies_from() {
+        let config = |root: &Path, mirror_runs: bool| {
+            serde_json::json!({ "profiles": [
+                {
+                    "id": "home",
+                    "localRoot": root.join("home"),
+                    "cloudRoot": root.join("cloud"),
+                    "syncMode": "two-way",
+                },
+                {
+                    "id": "copy",
+                    "enabled": mirror_runs,
+                    "localRoot": root.join("home"),
+                    "cloudRoot": root.join("backup"),
+                    "syncMode": "push-only",
+                },
+            ] })
+            .to_string()
+        };
+        let temp = TempDir::new().expect("temp dir");
+        for folder in ["cloud", "backup"] {
+            std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+            std::fs::write(temp.path().join(folder).join("kept.txt"), b"kept").expect("file");
+        }
+        let start = config(temp.path(), true);
+        let mut profile = ChangingProfile::composed(temp, &start, false);
+        waits_for_the_source(&mut profile, "local", "home", "backup/kept.txt");
+        let reason = profile.reason();
+        assert!(reason.contains("`copy`"), "{reason:?}");
+
+        // The mirror is switched off: nothing copies from the folder,
+        // and the profile makes it.
+        let off = config(profile.temp.path(), false);
+        profile.write(&off);
+        assert!(
+            profile.tick_until(|profile| profile.path("home/kept.txt").is_file()),
+            "{:?}",
+            profile.open_questions()
+        );
+        assert!(profile.open_questions().is_empty());
+        assert!(profile.path("backup/kept.txt").is_file());
     }
 
     #[test]
@@ -10038,6 +10417,38 @@ mod tests {
             "the first file syncs"
         );
         profile
+    }
+
+    /// The link gets another target after the profile was composed, and
+    /// before a worker looked at its folder for the first time.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_gets_another_target_before_the_first_look_leads_to_the_folder_of_the_profile() {
+        let temp = TempDir::new().expect("temp dir");
+        for folder in ["first", "second"] {
+            std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+            std::fs::write(
+                temp.path().join(folder).join(format!("{folder}.txt")),
+                b"file",
+            )
+            .expect("file");
+        }
+        std::os::unix::fs::symlink(temp.path().join("first"), temp.path().join("home"))
+            .expect("link");
+        let config = ChangingProfile::config(temp.path(), "home", "cloud", "two-way");
+        let mut profile = ChangingProfile::composed(temp, &config, false);
+        relink(&profile, "second");
+        assert!(
+            profile.tick_until(|profile| profile.path("cloud/second.txt").is_file()),
+            "{:?}",
+            profile.open_questions()
+        );
+        assert!(profile.open_questions().is_empty());
+        assert!(!profile.path("cloud/first.txt").exists());
+        assert!(
+            !vapor_providers::root_marker::marker_path(&profile.path("first")).exists(),
+            "the profile adopted the folder that its path left"
+        );
     }
 
     #[cfg(unix)]

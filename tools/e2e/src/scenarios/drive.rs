@@ -28,6 +28,7 @@ use crate::host::Need;
 use crate::sandbox::Home;
 use crate::scenario::{Ctx, Expect, Scenario, conflict_copies, conflict_copy_exists, write_file};
 use crate::scenarios::modes::{RULES_NOT_KNOWN, make_unreadable, wait_for_the_held_folder};
+use crate::scenarios::resilience::wait_open_decision;
 use crate::scenarios::sync::timeline_of;
 use crate::wait;
 use crate::{Failure, ensure};
@@ -333,6 +334,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: NEEDS_UNIX,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(cloud_move_out_of_a_folder_with_unread_rules(ctx)),
+        },
+        Scenario {
+            id: "S251",
+            name: "drive-pull-only-mistyped-cloud-folder-waits",
+            proves: "with Google Drive, a pull-only profile whose cloud path leads to no folder at its first contact makes none and waits behind a root-missing question, and the device keeps its file; the folder that somebody makes there is adopted, and the mirror runs after its confirmation",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(pull_only_mistyped_cloud_folder_waits(ctx)),
         },
     ]
 }
@@ -2076,7 +2085,6 @@ fn requests_to_drive(log: &Path) -> Result<Vec<String>, Failure> {
 
 fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     use crate::scenarios::modes::open_decisions;
-    use crate::scenarios::resilience::wait_open_decision;
 
     let (home, cloud, _) = signed_in_device(ctx)?;
     let mark = ctx.mark();
@@ -3333,6 +3341,49 @@ fn a_profile_changes_its_provider(ctx: &mut Ctx) -> Result<(), Failure> {
         trash_entries(ctx, &home)? == 0,
         "a change of the provider put a file in the trash"
     );
+    Ok(())
+}
+
+/// S251.
+fn pull_only_mistyped_cloud_folder_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, _) = drive_profile(ctx)?;
+    let mistyped = format!("{}/fotos", home.cloud.display());
+    let kept = home.local.join("kept.txt");
+    write_file(&kept, document("kept"))?;
+    let cli = ctx.cli_for(&home);
+    cli.config_set("cloudRoot", &mistyped)?;
+    cli.config_set("syncMode", "pull-only")?;
+    let drive = ctx.drive()?;
+    let sign_in = drive.sign_in()?;
+    ctx.drive_sign_in(&home, &sign_in.document())?;
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+
+    let missing = constants::decision::KIND_ROOT_MISSING;
+    wait_open_decision(&cli, missing, FROM_THE_CLOUD)?;
+    // Longer than one check of the cloud root.
+    std::thread::sleep(Duration::from_secs(
+        constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 8,
+    ));
+    ensure!(
+        drive.folder_id(&mistyped)?.is_none() && kept.is_file(),
+        "a pull-only profile made its cloud folder, or removed a file of this device"
+    );
+
+    drive.make_folder(&mistyped)?;
+    let side = Arc::new(drive.cloud_side(&mistyped, &ctx.sandbox.root.join("fotos-side"))?);
+    ctx.replace_cloud_side(&home, side.clone());
+    side.write("theirs.txt", &document("theirs"))?;
+    let mirror = constants::decision::KIND_ONE_WAY_MODE;
+    wait_open_decision(&cli, mirror, FROM_THE_CLOUD)?;
+    ensure!(kept.is_file(), "the mirror ran before its confirmation");
+    ctx.confirm_one_way(&home)?;
+    ctx.wait_exists(&home.local.join("theirs.txt"), FROM_THE_CLOUD)?;
+    ctx.wait_until(FROM_THE_CLOUD, "the mirror to remove kept.txt here", || {
+        !kept.exists()
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ctx.allow_warning("cloud root");
+    ctx.allow_warning("Sync root is missing");
     Ok(())
 }
 

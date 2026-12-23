@@ -5,7 +5,9 @@
 use serde::Serialize;
 use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest, Spelling};
 use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
+use vapor_daemon::root_identity::{RootSide, source_of_the_mirror};
 use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderState};
+use vapor_shared::SyncMode;
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::{self, folders as names};
 
@@ -172,6 +174,19 @@ pub fn check(
         local
     });
     problems.extend(checked.problems);
+    let source = match source_of_the_mirror(mode) {
+        Some(RootSide::Local) => local.as_ref(),
+        Some(RootSide::Cloud) => cloud.as_ref(),
+        None => None,
+    };
+    if let Some(folder) = source.filter(|folder| {
+        folder.state == names::STATE_NEW
+            && !own
+                .as_ref()
+                .is_some_and(|own| copies_already_from(own, mode, &provider, &folder.path))
+    }) {
+        problems.extend(missing_source(mode, &folder.path));
+    }
     // One cause can break two rules. The first one is enough to choose
     // another folder.
     let mut seen = Vec::new();
@@ -187,6 +202,51 @@ pub fn check(
         cloud,
         problems,
     })
+}
+
+/// The problem of a mirror whose source, the folder at `path`, does not
+/// exist. `None` for `two-way`, which copies from neither side alone.
+pub fn missing_source(mode: SyncMode, path: &str) -> Option<FolderProblem> {
+    let (folder, other, choose) = match source_of_the_mirror(mode)? {
+        RootSide::Local => (names::LOCAL, "the cloud folder", "Choose the folder"),
+        RootSide::Cloud => (
+            names::CLOUD,
+            "the folder on this device",
+            "Choose the cloud folder",
+        ),
+    };
+    Some(FolderProblem {
+        code: names::PROBLEM_MISSING,
+        folder,
+        message: format!(
+            "{path} does not exist. {} makes {other} equal to it, so Vapor does not make it: an \
+             empty folder would empty {other}. {choose} that holds your files, or make this one \
+             first",
+            mode.as_config_value()
+        ),
+    })
+}
+
+/// Whether the mirror of `profile` copies from the folder at `path`
+/// already. Such a folder can be on a disk that is away, and it stops no
+/// change of the rest of the profile: the daemon waits for it.
+pub fn copies_already_from(
+    profile: &ResolvedProfile,
+    mode: SyncMode,
+    provider: &str,
+    path: &str,
+) -> bool {
+    let scope = &profile.scope;
+    scope.sync_mode == mode
+        && match source_of_the_mirror(mode) {
+            Some(RootSide::Local) => {
+                scope.local_root.as_deref() == Some(std::path::Path::new(path))
+            }
+            Some(RootSide::Cloud) => {
+                profile.provider_kind.trim() == provider && scope.cloud_root == path
+            }
+            None => false,
+        }
 }
 
 fn profiles_with(neighbours: &[ResolvedProfile], local: &std::path::Path) -> Vec<String> {
@@ -405,6 +465,76 @@ mod tests {
             shape(&request(Some(&local), None), Ok(FolderState::New)),
             json!({ "local": { "path": local, "state": "new" }, "problems": [] })
         );
+    }
+
+    /// Vapor makes a folder that is not there, but not the one that a
+    /// mirror copies from: that one would be empty.
+    #[test]
+    fn a_folder_that_a_mirror_copies_from_has_to_exist() {
+        let temp = TempDir::new().expect("temp");
+        let there = temp.path().display().to_string();
+        let new = temp.path().join("new").display().to_string();
+        let source = |folder| Some((names::PROBLEM_MISSING, folder));
+        for (mode, local, cloud_state, problem) in [
+            ("push-only", &new, FolderState::New, source(names::LOCAL)),
+            ("push-only", &there, FolderState::New, None),
+            ("pull-only", &new, FolderState::New, source(names::CLOUD)),
+            ("pull-only", &new, FolderState::Exists, None),
+            ("two-way", &new, FolderState::New, None),
+        ] {
+            let request = CheckRequest {
+                mode: Some(mode.to_string()),
+                ..request(Some(local), Some("/Vapor"))
+            };
+            let report = check(
+                &VaporConfig::default(),
+                &request,
+                &mut cloud(Ok(cloud_state)),
+            )
+            .expect("a report");
+            let found = report
+                .problems
+                .first()
+                .map(|problem| (problem.code, problem.folder));
+            assert_eq!(found, problem, "{mode} {local} {cloud_state:?}");
+        }
+    }
+
+    /// The disk with the source of a mirror can be away while the user
+    /// changes the other folder. The source at another path, or in
+    /// another cloud, is a new one.
+    #[test]
+    fn a_source_that_the_profile_has_already_can_be_away() {
+        let temp = TempDir::new().expect("temp");
+        let at = |name: &str| temp.path().join(name).display().to_string();
+        let (away, other) = (at("away"), at("other"));
+        for (mode, provider, local, cloud_folder, problem) in [
+            ("push-only", "filesystem", &away, &other, None),
+            ("push-only", "filesystem", &other, &away, Some(names::LOCAL)),
+            ("pull-only", "filesystem", &other, &away, None),
+            ("pull-only", "filesystem", &away, &other, Some(names::CLOUD)),
+            ("pull-only", "gdrive", &other, &away, Some(names::CLOUD)),
+        ] {
+            let mut config = VaporConfig {
+                local_root: Some(away.clone()),
+                cloud_root: Some(at("cloud")),
+                ..VaporConfig::default()
+            };
+            if mode == "pull-only" {
+                config.local_root = Some(at("here"));
+                config.cloud_root = Some(away.clone());
+            }
+            config.sync_mode = mode.to_string();
+            let request = CheckRequest {
+                id: Some(constants::profile::DEFAULT_PROFILE_ID.to_string()),
+                provider: Some(provider.to_string()),
+                ..request(Some(local), Some(cloud_folder))
+            };
+            let report =
+                check(&config, &request, &mut cloud(Ok(FolderState::New))).expect("a report");
+            let found = report.problems.first().map(|problem| problem.folder);
+            assert_eq!(found, problem, "{mode} {provider} {:?}", report.problems);
+        }
     }
 
     #[test]

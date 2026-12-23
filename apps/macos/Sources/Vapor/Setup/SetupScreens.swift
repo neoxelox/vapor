@@ -146,8 +146,11 @@ struct LocalFolderScreen: View {
         }
         .accessibilityIdentifier(AccessibilityID.Setup.chooseLocal)
       }
-      FolderResult(viewModel: viewModel, check: setup.flow.local)
-        .accessibilityIdentifier(AccessibilityID.Setup.localResult)
+      FolderResult(
+        viewModel: viewModel, check: setup.flow.local,
+        isSource: SetupFolder.local.isSource(of: setup.flow.mode)
+      )
+      .accessibilityIdentifier(AccessibilityID.Setup.localResult)
       if setup.flow.local.needsCheck {
         Button(viewModel.localized("folders_try_again")) { setup.checkLocalAgain() }
           .accessibilityIdentifier(AccessibilityID.Setup.checkLocalAgain)
@@ -374,6 +377,9 @@ private struct SummaryRow: View {
 struct FolderResult: View {
   @ObservedObject var viewModel: AppShellViewModel
   let check: SetupFlow.FolderCheck
+  /// The mode copies from this folder, so Start does not make it. The
+  /// local step looks at its folder without the mode.
+  var isSource = false
   /// The cloud folder of a profile that changes its provider: nothing
   /// happens to it before the last screen, which says what does.
   var isChange = false
@@ -411,7 +417,8 @@ struct FolderResult: View {
             folder.uncheckedBecause?.message ?? folder.path), true
         )
       case .new:
-        return (viewModel.localized("setup_folder_new_format", folder.path), false)
+        let key = isSource ? "setup_folder_source_missing_format" : "setup_folder_new_format"
+        return (viewModel.localized(key, folder.path), false)
       case .exists where !folder.sharedWith.isEmpty:
         let profiles = viewModel.profileSelection.profiles ?? []
         let names = folder.sharedWith.map { id in profiles.first { $0.id == id }?.name ?? id }
