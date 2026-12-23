@@ -42,6 +42,9 @@ for catalog in "$ROOT_DIR"/assets/locales/*.json; do
   fi
 done
 
+# The titles of the Mac app are in title case (AGENTS.md §8.7).
+"$ROOT_DIR/scripts/titles.sh"
+
 # No tracked text file holds an em dash (AGENTS.md §8.11). The
 # character is written as bytes here so this file passes its own check.
 em_dash=$'\xe2\x80\x94'

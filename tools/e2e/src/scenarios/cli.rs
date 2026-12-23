@@ -497,7 +497,7 @@ fn conflict_tooling(ctx: &mut Ctx) -> Result<(), Failure> {
             ))
         })?;
     ensure!(
-        third_option["label"] == "Keep the edit made on third-device",
+        third_option["label"] == "Keep the Edit Made on third-device",
         "the option does not name the device: {third_option}"
     );
     ensure!(
@@ -617,7 +617,7 @@ fn replaced_version_is_a_question(ctx: &mut Ctx) -> Result<(), Failure> {
         .cloned()
         .ok_or_else(|| Failure::new(format!("the replaced version is not offered: {decision}")))?;
     ensure!(
-        option["label"] == "Keep the version that another upload replaced",
+        option["label"] == "Keep the Version That Another Upload Replaced",
         "the option does not say what the copy is: {option}"
     );
 

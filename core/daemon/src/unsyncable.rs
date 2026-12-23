@@ -88,6 +88,6 @@ pub fn question(name: &UnsyncableName) -> String {
 pub fn options() -> [DecisionOption; 1] {
     [DecisionOption {
         key: OPTION_SKIP.to_string(),
-        label: "Skip this file; stop asking".to_string(),
+        label: "Skip This File; Stop Asking".to_string(),
     }]
 }

@@ -133,9 +133,9 @@ enabled profile. A conflict reads `kind: "conflict"`, `scope: "path"`,
 | `sizeBytes` | its size |
 | `modifiedAtMs` | its modification time |
 
-Option labels say whose edit each version is: "Keep the version already
-under the name", "Keep this device's edit", "Keep the edit made on
-mac-studio", "Keep the version that another upload replaced". Each
+Option labels say whose edit each version is: "Keep the Version Already
+Under the Name", "Keep This Device's Edit", "Keep the Edit Made on
+mac-studio", "Keep the Version That Another Upload Replaced". Each
 option also has a `loss`, which says whether the versions not kept go to
 the trash or are gone for good (`data-flow.md` §Decisions). The list
 reads the profile state databases directly, so it works with the daemon

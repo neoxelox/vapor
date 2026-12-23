@@ -83,8 +83,9 @@ reads the changed files and prints one mode for the job:
 | Documents only: Markdown outside `.github/` and outside those targets, `docs/`, `.agents/`, `.claude/`, `LICENSE` (a test of the Rust workspace reads every file under `.github/`) | `docs` in `lint (ubuntu-latest)`; `skip` in the other eight |
 
 - `full` runs every step. `docs` runs the text checks of lint
-  (`./scripts/lint.sh docs`: the locale catalogs parse, and no tracked
-  file holds an em dash). `skip` runs nothing. `passed` is for a push
+  (`./scripts/lint.sh docs`: the locale catalogs parse, the titles of
+  the Mac app are in title case, and no tracked file holds an em dash).
+  `skip` runs nothing. `passed` is for a push
   that keeps the code of an earlier green run ("A push with the same
   code", below).
 - A job always starts and always reports. The ruleset of `main`

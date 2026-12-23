@@ -485,22 +485,22 @@ pub fn after_rows_moved(
 }
 
 pub fn options(local_is_dir: bool) -> [DecisionOption; 3] {
-    let local = if local_is_dir { "folder" } else { "file" };
-    let cloud = if local_is_dir { "file" } else { "folder" };
+    let local = if local_is_dir { "Folder" } else { "File" };
+    let cloud = if local_is_dir { "File" } else { "Folder" };
     [
         DecisionOption {
             key: OPTION_KEEP_BOTH.to_string(),
             label: format!(
-                "Keep both: move this device's {local} to a conflict name, bring the cloud's {cloud} down"
+                "Keep Both: Move This Device's {local} to a Conflict Name, Bring the Cloud's {cloud} Down"
             ),
         },
         DecisionOption {
             key: OPTION_PREFER_LOCAL.to_string(),
-            label: format!("Keep this device's {local}; remove the cloud's {cloud}"),
+            label: format!("Keep This Device's {local}; Remove the Cloud's {cloud}"),
         },
         DecisionOption {
             key: OPTION_PREFER_CLOUD.to_string(),
-            label: format!("Keep the cloud's {cloud}; remove this device's {local}"),
+            label: format!("Keep the Cloud's {cloud}; Remove This Device's {local}"),
         },
     ]
 }
@@ -526,18 +526,18 @@ pub fn question_about_a_link(path: &Path, is_link: bool, cloud_is_folder: bool) 
 }
 
 pub fn options_about_a_link(is_link: bool, cloud_is_folder: bool) -> [DecisionOption; 2] {
-    let here = link_in_words(is_link);
-    let there = if cloud_is_folder { "folder" } else { "file" };
+    let here = if is_link { "Link" } else { "Special File" };
+    let there = if cloud_is_folder { "Folder" } else { "File" };
     [
         DecisionOption {
             key: OPTION_KEEP_BOTH.to_string(),
             label: format!(
-                "Keep both: move this device's {here} to a conflict name, bring the cloud's {there} down"
+                "Keep Both: Move This Device's {here} to a Conflict Name, Bring the Cloud's {there} Down"
             ),
         },
         DecisionOption {
             key: OPTION_PREFER_CLOUD.to_string(),
-            label: format!("Keep the cloud's {there}; remove this device's {here}"),
+            label: format!("Keep the Cloud's {there}; Remove This Device's {here}"),
         },
     ]
 }
@@ -673,26 +673,26 @@ mod tests {
             (
                 question(path, false, &[]),
                 options(false).to_vec(),
-                "folder",
-                "file",
+                "Folder",
+                "File",
             ),
             (
                 question(path, true, &[]),
                 options(true).to_vec(),
-                "file",
-                "folder",
+                "File",
+                "Folder",
             ),
             (
                 question_about_a_link(path, true, true),
                 options_about_a_link(true, true).to_vec(),
-                "folder",
-                "link",
+                "Folder",
+                "Link",
             ),
             (
                 question_about_a_link(path, false, false),
                 options_about_a_link(false, false).to_vec(),
-                "file",
-                "special file",
+                "File",
+                "Special File",
             ),
         ] {
             assert!(question.ends_with("is removed)?"), "{question}");
@@ -700,7 +700,7 @@ mod tests {
             assert_eq!(prefer_cloud.key, OPTION_PREFER_CLOUD);
             assert_eq!(
                 prefer_cloud.label,
-                format!("Keep the cloud's {kept}; remove this device's {removed}")
+                format!("Keep the Cloud's {kept}; Remove This Device's {removed}")
             );
             for text in options
                 .iter()

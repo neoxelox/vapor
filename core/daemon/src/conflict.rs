@@ -566,15 +566,15 @@ pub fn question(conflict: &Conflict, this_device: &str, trash_enabled: bool) -> 
         .map(|version| DecisionOption {
             key: file_name(version),
             label: match (&conflict.clash, device_of(version)) {
-                (Some(_), _) => format!("Keep only {}", file_name(version)),
-                (None, None) => "Keep the version already under the name".to_string(),
+                (Some(_), _) => format!("Keep Only {}", file_name(version)),
+                (None, None) => "Keep the Version Already Under the Name".to_string(),
                 (None, Some(device)) if device == this_device => {
-                    "Keep this device's edit".to_string()
+                    "Keep This Device's Edit".to_string()
                 }
                 (None, Some(device)) if device == constants::conflict::REPLACED_VERSION => {
-                    "Keep the version that another upload replaced".to_string()
+                    "Keep the Version That Another Upload Replaced".to_string()
                 }
-                (None, Some(device)) => format!("Keep the edit made on {device}"),
+                (None, Some(device)) => format!("Keep the Edit Made on {device}"),
             },
         })
         .collect();
@@ -729,9 +729,9 @@ mod tests {
         assert_eq!(
             options,
             vec![
-                ("report.md", "Keep the version already under the name"),
-                (MINE, "Keep this device's edit"),
-                (THEIRS, "Keep the edit made on other-mac"),
+                ("report.md", "Keep the Version Already Under the Name"),
+                (MINE, "Keep This Device's Edit"),
+                (THEIRS, "Keep the Edit Made on other-mac"),
             ]
         );
         let versions = asked.evidence["versions"].as_array().expect("versions");

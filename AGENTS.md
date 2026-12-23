@@ -489,7 +489,14 @@ how to read a red run: the `vapor-validate` skill.
   it: "Sync Now", "Sign In to Google Drive…", "Use Two-Way", "Vapor
   Needs You". The rule for each word is the entry "capitalization" of
   the Apple Style Guide. A label, a checkbox, a radio choice, and a
-  sentence stay in sentence case (owner, 2026-12-23).
+  sentence stay in sentence case (owner, 2026-12-23). The answers to a
+  question are buttons of the app too. The daemon words them, so they
+  follow the same rule there and in `vapor decisions`. A file name or a
+  device name in an answer stays as it is (owner, 2026-12-23).
+  `./scripts/lint.sh` checks the titles of the app, and a test of the
+  daemon checks the answers. Lint does not see a label or a sentence in
+  title case, the title of a sheet, or a control that is made in a new
+  way.
 - If a translation key is missing in a non-English catalog, fallback behavior must remain deterministic and resolve to English.
 
 ## 8.8) Brand assets policy
