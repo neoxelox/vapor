@@ -216,6 +216,10 @@ screen that does not move, and the screenshots say everything about
 it. Ask for a video when the change itself moves: a window that opens,
 a transition, a state that changes while you look.
 
+Do not ask for a video of a scenario that waits for a banner. macOS
+shows no banner while the screen is recorded, so `V49`, `V159`, and `V163`
+fail with `--video`, although the log of the app says that it told the user.
+
 A scenario whose recording ended before the scenario did is a `FAIL`,
 and the reason names the recorder, the file, the time, and the exit
 status. It is no fault of Vapor. macOS can end a recording by itself,
