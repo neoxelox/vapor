@@ -95,6 +95,23 @@ impl CommandSecretStore {
     }
 
     fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<Output, SecretStoreError> {
+        let mut child = self.start(args, stdin.is_some())?;
+        if let Some(limit) = self.limit {
+            return self.wait_within(child, stdin, limit, args);
+        }
+        let written = match (stdin, child.stdin.take()) {
+            (Some(text), Some(mut pipe)) => pipe.write_all(text.as_bytes()),
+            _ => Ok(()),
+        };
+        // The program is waited for in every case: one that stopped
+        // before it read the whole input says why on its exit status
+        // and its standard error.
+        let output = child.wait_with_output().map_err(backend)?;
+        with_the_input(output, written)
+    }
+
+    /// Starts the program with `args` after its own arguments.
+    fn start(&self, args: &[&str], takes_input: bool) -> Result<Child, SecretStoreError> {
         let mut parts = self.command.split_whitespace();
         let Some(executable) = parts.next() else {
             return Err(SecretStoreError::Unsupported(
@@ -105,31 +122,20 @@ impl CommandSecretStore {
         command
             .args(parts)
             .args(args)
-            .stdin(if stdin.is_some() {
+            .stdin(if takes_input {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let Some(limit) = self.limit else {
-            let mut child = command.spawn().map_err(backend)?;
-            let written = match (stdin, child.stdin.take()) {
-                (Some(text), Some(mut pipe)) => pipe.write_all(text.as_bytes()),
-                _ => Ok(()),
-            };
-            // The program is waited for in every case: one that stopped
-            // before it read the whole input says why on its exit status
-            // and its standard error.
-            let output = child.wait_with_output().map_err(backend)?;
-            return with_the_input(output, written);
-        };
         // A process group of its own, so that the end of the time ends
         // every process that the program started too.
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let child = command.spawn().map_err(backend)?;
-        self.wait_within(child, stdin, limit, args)
+        if self.limit.is_some() {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
+        command.spawn().map_err(backend)
     }
 
     /// Waits for `child` until `limit`. Each pipe has a thread of its
@@ -491,36 +497,39 @@ pub(super) mod tests {
         assert!(!error.contains("hvs.fixture"), "{error}");
     }
 
-    /// A program that does not answer in time is ended with the
-    /// process that it started, and the store could not be asked.
+    /// The program sleeps for longer than [`FLOOR`], so a call that
+    /// waited for it is over the floor.
     #[test]
-    fn a_program_that_does_not_answer_in_time_is_ended_with_what_it_started() {
+    fn a_program_that_does_not_answer_in_time_is_a_store_that_cannot_be_asked() {
         let temp = tempfile::TempDir::new().expect("temp");
-        let started = temp.path().join("started.pid");
         let store = CommandSecretStore::with_command(&shell_script(
             &temp.path().join("hangs.sh"),
-            &format!("sleep 30 &\necho $! > \"{}\"\nwait", started.display()),
+            "exec sleep 120",
         ))
-        .with_time_limit(Duration::from_secs(3));
+        .with_time_limit(Duration::from_secs(1));
         let begun = Instant::now();
         let error = store
             .get("auth.default.gdrive.token")
             .expect_err("no answer");
+        assert!(begun.elapsed() < FLOOR, "the call waited for the program");
         assert!(
             matches!(error, SecretStoreError::Unavailable(_)),
             "a program that does not answer is not a missing secret: {error}"
         );
         assert!(
-            error.to_string().contains("did not answer within 3 s"),
+            error.to_string().contains("did not answer within 1 s"),
             "{error}"
         );
-        assert!(
-            begun.elapsed() < Duration::from_secs(10),
-            "the call waited for the program"
-        );
+    }
 
+    #[test]
+    fn a_program_that_does_not_answer_in_time_is_ended_with_what_it_started() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let (store, child, started) = started_program(temp.path(), "wait");
+        let error = out_of_time(&store, child);
+        assert!(error.contains("did not answer within 1 s"), "{error}");
         assert!(
-            has_ended_within_seconds(&started, 5),
+            holds_within_the_floor(|| is_gone(started)),
             "the process that the program started still runs"
         );
     }
@@ -531,50 +540,83 @@ pub(super) mod tests {
     #[test]
     fn a_process_that_holds_the_answer_after_the_program_ended_is_ended() {
         let temp = tempfile::TempDir::new().expect("temp");
-        let started = temp.path().join("started.pid");
-        let store = CommandSecretStore::with_command(&shell_script(
-            &temp.path().join("leaves.sh"),
-            &format!(
-                "sleep 30 &\necho $! > \"{}\"\necho the-value",
-                started.display()
-            ),
-        ))
-        .with_time_limit(Duration::from_secs(3));
-        let error = store
-            .get("auth.default.gdrive.token")
-            .expect_err("the answer never ends");
-        assert!(matches!(error, SecretStoreError::Unavailable(_)), "{error}");
+        let (store, mut child, started) = started_program(temp.path(), "echo the-value");
         assert!(
-            has_ended_within_seconds(&started, 5),
+            holds_within_the_floor(|| has_ended(&mut child).expect("the state of the program")),
+            "the program did not end"
+        );
+        assert!(!is_gone(started), "nothing holds the answer");
+        let error = out_of_time(&store, child);
+        assert!(error.contains("did not answer within 1 s"), "{error}");
+        assert!(
+            holds_within_the_floor(|| is_gone(started)),
             "the process that held the answer still runs"
         );
     }
 
-    /// Whether the process whose pid is in the file `pid_file` ends
-    /// within `seconds`: a bounded wait, because the end of a killed
-    /// process is not instant.
-    fn has_ended_within_seconds(pid_file: &Path, seconds: u64) -> bool {
-        let pid = std::fs::read_to_string(pid_file).expect("the pid of the process");
-        let pid: u32 = pid
-            .trim()
-            .parse()
-            .expect("the program wrote the pid before the limit");
-        let pid = pid.to_string();
-        let gone = || {
-            Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid])
-                .output()
-                .map(|output| {
-                    let state = String::from_utf8_lossy(&output.stdout);
-                    state.trim().is_empty() || state.trim().starts_with('Z')
-                })
-                .unwrap_or(false)
-        };
-        let until = Instant::now() + Duration::from_secs(seconds);
-        while !gone() && Instant::now() < until {
+    /// How long a test waits for something that comes at once on an
+    /// idle machine. Only a test that fails waits this long.
+    const FLOOR: Duration = Duration::from_secs(60);
+
+    fn holds_within_the_floor(mut holds: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + FLOOR;
+        loop {
+            if holds() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        gone()
+    }
+
+    /// A store with a time limit, and its program, which has started a
+    /// process that sleeps and goes on with `then`. The third value is
+    /// the pid of that process. The limit counts from the wait and not
+    /// from the start, because macOS can take seconds to start a new
+    /// script on a busy machine.
+    fn started_program(dir: &Path, then: &str) -> (CommandSecretStore, Child, u32) {
+        let pid_file = dir.join("started.pid");
+        let store = CommandSecretStore::with_command(&shell_script(
+            &dir.join("starts.sh"),
+            &format!("sleep 120 &\necho $! > \"{}\"\n{then}", pid_file.display()),
+        ))
+        .with_time_limit(Duration::from_secs(1));
+        let child = store
+            .start(&[constants::secrets::COMMAND_VERB_GET], false)
+            .expect("the program starts");
+        let mut pid = String::new();
+        assert!(
+            holds_within_the_floor(|| {
+                pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+                pid.ends_with('\n')
+            }),
+            "the program did not write the pid"
+        );
+        (store, child, pid.trim().parse().expect("a pid"))
+    }
+
+    /// The error of a call that waits for `child` as long as the limit
+    /// of `store` is.
+    fn out_of_time(store: &CommandSecretStore, child: Child) -> String {
+        let limit = store.limit.expect("a limit");
+        store
+            .wait_within(child, None, limit, &[constants::secrets::COMMAND_VERB_GET])
+            .expect_err("the answer never ends")
+            .to_string()
+    }
+
+    /// Whether the process ended: it is not there, or it is a zombie.
+    fn is_gone(pid: u32) -> bool {
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map(|output| {
+                let state = String::from_utf8_lossy(&output.stdout);
+                state.trim().is_empty() || state.trim().starts_with('Z')
+            })
+            .unwrap_or(false)
     }
 
     #[test]
