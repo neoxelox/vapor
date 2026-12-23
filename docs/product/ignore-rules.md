@@ -165,6 +165,8 @@ side. The other folders sync.
 - A link that leads to no file holds its folder the same way.
 - A folder that Vapor cannot list waits too, because it can hold an
   ignore file that nobody sees.
+- When the ignore file is at the top of the sync folder, the whole
+  profile waits, and its state says why.
 - With `useGitignore` or `useVaporignore` off, Vapor does not look at the
   files of that name, and they hold nothing.
 

@@ -965,6 +965,9 @@ impl ReconcileWalker {
                 continue;
             }
             if is_dir {
+                if let Some(filter) = &self.path_filter {
+                    filter.note_own_rename(&local_path);
+                }
                 state_db.rekey_sync_index_under(&local_path, &cloud_spelled)?;
             } else {
                 state_db.rekey_sync_index(&local_path, &cloud_spelled)?;

@@ -15,7 +15,7 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions};
+use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions, UnknownRules};
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::volumes::VolumeBoundary;
 use vapor_ipc::StatusResponse;
@@ -75,6 +75,16 @@ pub struct UnreadRules {
     /// The ignore file, or the folder.
     pub path: PathBuf,
     pub reason: String,
+}
+
+impl UnreadRules {
+    fn new(profile_id: &str, unknown: &UnknownRules) -> Self {
+        Self {
+            profile_id: profile_id.to_string(),
+            path: unknown.path().to_path_buf(),
+            reason: unknown.reason(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -144,13 +154,11 @@ where
             continue;
         }
         let filter = EventPathFilter::for_watch_root(&root, &options);
-        report
-            .unread_rules
-            .extend(filter.unknown_rules().map(|unknown| UnreadRules {
-                profile_id: candidate.id.clone(),
-                path: unknown.path().to_path_buf(),
-                reason: unknown.reason(),
-            }));
+        report.unread_rules.extend(
+            filter
+                .unknown_rules()
+                .map(|unknown| UnreadRules::new(&candidate.id, unknown)),
+        );
         collect(
             &filter,
             &outside_of(&root),
@@ -218,8 +226,22 @@ fn collect(
 ) {
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            // It left while the walk ran.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                // The filter names it already when it looks for ignore
+                // files there.
+                let unread = UnreadRules::new(
+                    profile_id,
+                    &UnknownRules::refused_listing(&directory, &error),
+                );
+                if !report.unread_rules.contains(&unread) {
+                    report.unread_rules.push(unread);
+                }
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -278,7 +300,11 @@ pub fn render(report: &IgnoredReport) -> String {
             }
         })
         .collect();
-    if report.entries.is_empty() {
+    if report.entries.is_empty() && !report.unread_rules.is_empty() {
+        lines.push(
+            "No ignored file or folder was found, but Vapor does not know every rule:".to_string(),
+        );
+    } else if report.entries.is_empty() {
         lines.push("No file or folder on this device is ignored.".to_string());
     } else {
         lines.push(format!(
@@ -561,6 +587,52 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    /// A folder that cannot be listed is named also with both kinds of
+    /// ignore file turned off, and one time when a kind is on. A list
+    /// with no entry says that it is not the whole answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_named_whatever_is_turned_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        seed(&root, &["notes/plan.txt", "locked/page.txt"]);
+        let locked = root.join("locked");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set_mode(0o000);
+        let refused = std::fs::read_dir(&locked).is_err();
+        let reports = [true, false].map(|on| {
+            let config = VaporConfig {
+                use_gitignore: on,
+                use_vaporignore: on,
+                ..config(&root)
+            };
+            list_ignored(&config, None, LIST_LIMIT, None).expect("list")
+        });
+        set_mode(0o755);
+        if !refused {
+            // Permissions do not stop the user that runs the tests.
+            return;
+        }
+        for report in reports {
+            let named: Vec<&Path> = report
+                .unread_rules
+                .iter()
+                .map(|unread| unread.path.as_path())
+                .collect();
+            assert_eq!(named, [locked.as_path()]);
+            let text = render(&report);
+            assert!(
+                text.starts_with(
+                    "No ignored file or folder was found, but Vapor does not know every rule:\n[default] Vapor cannot list the folder "
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -1596,6 +1596,25 @@ impl StagedExecutor {
             stage,
             stage_started_inst,
         } = execution;
+        // This work was planned under known rules and changed nothing so
+        // far. The rules of its folder can be unknown by now. A transfer
+        // that runs goes to its end.
+        if let ActiveStage::WaitingForProbePlace { .. }
+        | ActiveStage::WaitingForHash { .. }
+        | ActiveStage::HashHeld { .. }
+        | ActiveStage::WaitingForUpload { .. }
+        | ActiveStage::WaitingForDownload { .. } = &stage
+            && let Some(unknown) = unknown_rules_that_hold(env, &intent)
+        {
+            if let ActiveStage::WaitingForProbePlace { lane: permit, .. }
+            | ActiveStage::HashHeld { permit, .. } = stage
+            {
+                app.release_work(permit);
+            }
+            wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+            report.retried += 1;
+            return Ok(None);
+        }
         match stage {
             ActiveStage::Planner { permit } => {
                 // A path on a disk that is mounted inside the root takes
@@ -1607,9 +1626,7 @@ impl StagedExecutor {
                 // A walk checks the folders that it lists itself.
                 if !outside
                     && intent.kind != PendingIntentKind::ReconcileSubtree
-                    && let Some(unknown) = env
-                        .path_filter
-                        .and_then(|filter| filter.unknown_rules_for(&intent.path, intent.kind))
+                    && let Some(unknown) = unknown_rules_that_hold(env, &intent)
                 {
                     app.release_work(permit);
                     wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
@@ -1654,6 +1671,23 @@ impl StagedExecutor {
                     && let Some((respelling, from, to)) =
                         respelling_to_carry(app, state_db, env, &intent, &path_here)
                 {
+                    // The move changes the folder that it takes the
+                    // object from and the one that it puts it in.
+                    if let Some(unknown) = env.path_filter.and_then(|filter| {
+                        [
+                            Some(&respelling.new),
+                            Some(&respelling.old),
+                            respelling.owed_from.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|place| filter.unknown_rules_above(place))
+                    }) {
+                        app.release_work(permit);
+                        wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                        report.retried += 1;
+                        return Ok(None);
+                    }
                     // The move gives the entry a new place, whose rules
                     // decide for it from then on.
                     if waits_for_the_ignore_rules(env, &respelling.new) {
@@ -2336,6 +2370,15 @@ impl StagedExecutor {
                 // surface root-unavailability before it is lost.
                 if probe_saw_cloud_root_unavailable(&probe) {
                     report.cloud_root_unavailable += 1;
+                }
+                // The rules became unknown while the cloud was asked.
+                if !is_on_another_volume(env, &intent.path)
+                    && let Some(unknown) = unknown_rules_that_hold(env, &intent)
+                {
+                    app.release_work(permit);
+                    wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                    report.retried += 1;
+                    return Ok(None);
                 }
                 let plan_outcome = match pending {
                     // A disk was mounted at the path while the probe
@@ -6236,6 +6279,15 @@ fn waits_for_the_ignore_rules(env: &ExecutionEnv<'_>, path: &Path) -> bool {
         // it needs.
         !filter.holds_the_rules_above(path) || filter.rebuild_pending()
     })
+}
+
+/// The folder with unknown ignore rules that holds `intent` back.
+fn unknown_rules_that_hold(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+) -> Option<crate::path_filter::UnknownRules> {
+    env.path_filter?
+        .unknown_rules_for(&intent.path, intent.kind)
 }
 
 /// Puts back work that waits for the ignore rules of a folder. The end of
@@ -26808,6 +26860,126 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
         assert!(!fixture.cloud_root.join("secret.env").exists());
+    }
+
+    /// Work of a folder was planned with known rules, and waits for the
+    /// answer of a probe, for a hash slot, or for a transfer slot. Then
+    /// the ignore file of the folder cannot be read any more. The work
+    /// goes back to the queue with the reason, and changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn planned_work_goes_back_when_the_rules_of_its_folder_become_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = tempfile::NamedTempFile::new().expect("file");
+        std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o000))
+            .expect("permissions");
+        if std::fs::read(probe.path()).is_ok() {
+            // Permissions do not stop the user that runs the tests.
+            return;
+        }
+        let cases = [
+            (PendingIntentKind::Upload, "new here"),
+            (PendingIntentKind::Download, "new there"),
+            (PendingIntentKind::ApplyRemoteDelete, "gone there"),
+            (PendingIntentKind::Delete, "gone here"),
+        ];
+        for (kind, case) in cases {
+            for while_the_cloud_is_asked in [true, false] {
+                type Lock = Box<dyn FnOnce() + Send>;
+                let lock: Arc<std::sync::Mutex<Option<Lock>>> = Arc::default();
+                let taken = lock.clone();
+                let mut fixture = Fixture::with_provider(|cloud_root| {
+                    Box::new(MeddlingProvider {
+                        inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                        at: MeddleAt::CloudAsked,
+                        meddle: Arc::new(move || {
+                            if let Some(lock) = taken.lock().expect("lock").take() {
+                                lock();
+                            }
+                        }),
+                        identity_refusal: Arc::default(),
+                    })
+                });
+                let project = fixture.local_root.join("project");
+                std::fs::create_dir_all(&project).expect("folder");
+                std::fs::create_dir_all(fixture.cloud_root.join("project")).expect("folder");
+                let rules = project.join(".gitignore");
+                std::fs::write(&rules, "*.env\n").expect("rules");
+                keep_vapor_files_out(&mut fixture);
+                let file = project.join("a.txt");
+                let object = fixture.cloud_root.join("project/a.txt");
+                std::fs::write(&file, b"synced").expect("file");
+                let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+                run_alone(&mut fixture, upload);
+                match kind {
+                    PendingIntentKind::Upload => std::fs::write(&file, b"changed here"),
+                    PendingIntentKind::Download => std::fs::write(&object, b"changed there"),
+                    PendingIntentKind::ApplyRemoteDelete => std::fs::remove_file(&object),
+                    _ => std::fs::remove_file(&file),
+                }
+                .expect(case);
+                let (here, there) = (std::fs::read(&file).ok(), std::fs::read(&object).ok());
+
+                let filter = fixture.path_filter.clone().expect("filter");
+                let the_rules_become_unknown = move || {
+                    std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o000))
+                        .expect("lock");
+                    filter.request_reload();
+                    assert!(filter.rebuild_if_requested());
+                };
+                let mut slots = Vec::new();
+                let intent = fixture.enqueue_and_lease(&file, kind);
+                if while_the_cloud_is_asked {
+                    *lock.lock().expect("lock") = Some(Box::new(the_rules_become_unknown));
+                    start(&mut fixture, intent.clone());
+                } else {
+                    // No slot is free, so the planned work waits for one.
+                    for class in [
+                        WorkClass::SmallHash,
+                        WorkClass::Hash,
+                        WorkClass::SmallUpload,
+                        WorkClass::Upload,
+                        WorkClass::SmallDownload,
+                        WorkClass::Download,
+                    ] {
+                        while let Ok(permit) = fixture.app.try_acquire_work(class) {
+                            slots.push(permit);
+                        }
+                    }
+                    start(&mut fixture, intent.clone());
+                    for _ in 0..3 {
+                        fixture.tick_at(fixture_now(), |_| {});
+                    }
+                    if fixture.executor.snapshot().active_total == 0 {
+                        // A removal on this device takes no slot.
+                        assert_eq!(kind, PendingIntentKind::ApplyRemoteDelete);
+                        continue;
+                    }
+                    the_rules_become_unknown();
+                }
+                for permit in slots {
+                    fixture.app.release_work(permit);
+                }
+                fixture.run_to_quiescence(16);
+
+                let case = format!("{case}, while the cloud is asked: {while_the_cloud_is_asked}");
+                assert_eq!(
+                    (std::fs::read(&file).ok(), std::fs::read(&object).ok()),
+                    (here, there),
+                    "{case}"
+                );
+                let queued = fixture.state_db.list_queue_intents(8).expect("queue");
+                assert!(
+                    queued.iter().any(|row| row.id == intent.id
+                        && row.tries() == intent.tries()
+                        && row.last_error.as_deref().is_some_and(|reason| {
+                            crate::state_db::is_unknown_rules_mark(reason)
+                        })),
+                    "{case}: {queued:?}"
+                );
+                assert_eq!(fixture.executor.snapshot().active_total, 0, "{case}");
+            }
+        }
     }
 
     #[test]

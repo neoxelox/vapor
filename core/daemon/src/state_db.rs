@@ -251,8 +251,18 @@ pub struct CannotSync {
     pub tries: u32,
     pub reason: String,
     /// When the next try of a blocked row is due, or when a failed row
-    /// failed.
+    /// failed. A row that [`Self::waits_for_a_repair`] has no next try
+    /// that a time says.
     pub at: SystemTime,
+}
+
+impl CannotSync {
+    /// Whether the row waits until Vapor can read the ignore rules of its
+    /// folder. It is no try that failed, and it goes on when the user
+    /// repaired what stops the read.
+    pub fn waits_for_a_repair(&self) -> bool {
+        is_unknown_rules_mark(&self.reason)
+    }
 }
 
 /// What [`DurableStateDb::files_that_cannot_sync`] read.
@@ -1347,9 +1357,10 @@ impl DurableStateDb {
         )?)
     }
 
-    /// Queued intents that keep failing: at least
-    /// `BLOCKED_AFTER_ATTEMPTS` tries, with the reason of the last one.
-    /// They are not work in progress, and the status counts them apart.
+    /// Queued intents that keep failing, with at least
+    /// `BLOCKED_AFTER_ATTEMPTS` tries, and those in a folder whose ignore
+    /// rules are not known, from the first moment. They are not work in
+    /// progress, and the status counts them apart.
     pub fn blocked_depth(&self) -> Result<usize, StateDbError> {
         let count: i64 = self.connection.query_row(
             &format!(
@@ -4103,14 +4114,14 @@ impl DurableStateDb {
         Ok(())
     }
 
-    /// Ends the wait of the work whose folder has known ignore rules
-    /// now: each row that waited for them, and that `still_waits` does
-    /// not hold, is due now with no reason left on it. Returns the path
-    /// and the kind of each.
+    /// Asks for each row that waits for the ignore rules of its folder
+    /// why it still waits. A row with an answer takes it as its reason.
+    /// One with none is due now, with no reason left on it. Returns the
+    /// path and the kind of each row whose wait is over.
     pub fn end_waits_for_unknown_rules(
         &mut self,
         now: SystemTime,
-        still_waits: impl Fn(&Path, PendingIntentKind) -> bool,
+        still_waits: impl Fn(&Path, PendingIntentKind) -> Option<String>,
     ) -> Result<Vec<(PathBuf, PendingIntentKind)>, StateDbError> {
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let waiting: Vec<(i64, String, String)> = transaction
@@ -4126,7 +4137,10 @@ impl DurableStateDb {
         for (id, path_text, kind) in waiting {
             let path = path_from_text(path_text);
             let kind = intent_kind_from_label(&kind)?;
-            if still_waits(&path, kind) {
+            if let Some(reason) = still_waits(&path, kind) {
+                transaction
+                    .prepare_cached("UPDATE queue_intents SET last_error = ?1 WHERE id = ?2")?
+                    .execute(params![sanitize_persisted_error(&reason), id])?;
                 continue;
             }
             transaction
@@ -6251,8 +6265,16 @@ fn millis_to_system_time(millis: i64) -> Result<SystemTime, StateDbError> {
 }
 
 fn sanitize_persisted_error(raw: &str) -> String {
-    let sanitized = sanitize_diagnostic_text(raw);
-    sanitized
+    // The start of the reason of a folder with unknown ignore rules is a
+    // mark that its wait is found by. The path after it can hold a text
+    // that is taken for a secret.
+    let mark = UNKNOWN_RULES_PREFIXES
+        .into_iter()
+        .find(|prefix| raw.starts_with(prefix))
+        .unwrap_or_default();
+    let sanitized = sanitize_diagnostic_text(&raw[mark.len()..]);
+    [mark, &sanitized]
+        .concat()
         .chars()
         .take(constants::state::MAX_DIAGNOSTIC_TEXT_LENGTH)
         .collect()
@@ -7714,8 +7736,15 @@ mod tests {
             3
         );
 
+        // What stops the other folder is another thing by now.
+        let still_unlisted = format!(
+            "{}/sync/other: Input/output error",
+            constants::engine::UNLISTED_FOLDER_PREFIX
+        );
         let mut over = database
-            .end_waits_for_unknown_rules(timestamp_ms(4_000), |path, _| path.starts_with(&other))
+            .end_waits_for_unknown_rules(timestamp_ms(4_000), |path, _| {
+                path.starts_with(&other).then(|| still_unlisted.clone())
+            })
             .expect("end");
         over.sort_by(|left, right| left.0.cmp(&right.0));
         assert_eq!(
@@ -7725,7 +7754,13 @@ mod tests {
                 (file, PendingIntentKind::Upload),
             ]
         );
-        assert_eq!(database.blocked_depth().expect("blocked"), 1);
+        let waiting: Vec<_> = database
+            .blocked_intents(10)
+            .expect("list")
+            .into_iter()
+            .map(|row| (row.path, row.last_error))
+            .collect();
+        assert_eq!(waiting, vec![(other, Some(still_unlisted))]);
     }
 
     #[test]

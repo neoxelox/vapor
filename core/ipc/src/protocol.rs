@@ -332,11 +332,12 @@ pub struct StatusResponse {
     #[serde(default)]
     pub failed: u64,
     /// Files that cannot be synced for now, across profiles: each one
-    /// failed several times in a row and is tried again minutes apart.
-    /// They are not part of `queued`.
+    /// failed several times in a row and is tried again minutes apart, or
+    /// it waits until Vapor can read the ignore rules of its folder. They
+    /// are not part of `queued`.
     #[serde(default)]
     pub blocked: u64,
-    /// The first blocked files, each with the reason of its last try.
+    /// The first blocked files, each with its reason.
     #[serde(default)]
     pub blocked_files: Vec<BlockedFile>,
     /// Open decisions across profiles (`vapor decisions list`),
@@ -371,14 +372,16 @@ pub struct BlockedFile {
     /// `constants::intent::ACTION_*`.
     #[serde(default)]
     pub action: String,
-    /// Why the last try failed.
+    /// Why the last try failed, or what the file waits for.
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
     pub attempts: u32,
     /// When the next try is due, in milliseconds since the Unix epoch.
-    #[serde(default)]
-    pub next_attempt_ms: u64,
+    /// Absent for a file that waits until Vapor can read the ignore rules
+    /// of its folder: it goes on when they can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_ms: Option<u64>,
 }
 
 /// One profile's row inside [`StatusResponse`].

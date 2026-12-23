@@ -2742,12 +2742,18 @@ impl MultiProfileRuntime {
                             path: intent.path.to_string_lossy().into_owned(),
                             action: intent.kind.wire_action().to_string(),
                             attempts: intent.tries(),
+                            next_attempt_ms: (!intent
+                                .last_error
+                                .as_deref()
+                                .is_some_and(crate::state_db::is_unknown_rules_mark))
+                            .then(|| {
+                                intent
+                                    .available_at
+                                    .duration_since(SystemTime::UNIX_EPOCH)
+                                    .map(|since| since.as_millis() as u64)
+                                    .unwrap_or(0)
+                            }),
                             reason: intent.last_error.unwrap_or_default(),
-                            next_attempt_ms: intent
-                                .available_at
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .map(|since| since.as_millis() as u64)
-                                .unwrap_or(0),
                         }
                     }));
             }

@@ -411,7 +411,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S243",
             name: "mirror-keeps-what-unread-rules-may-hide",
-            proves: "a pull-only mirror removes nothing in a folder whose ignore file it cannot read: a file on this device alone stays, also when the cloud removes the folder above, and the mirror goes on when the file can be read again",
+            proves: "a pull-only mirror removes nothing in a folder whose ignore file it cannot read: a file on this device alone stays, also when the cloud removes the folder above and the file next to the folder leaves this device, and when the ignore file can be read again the mirror removes the file that no rule hides and keeps the one that a rule hides",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: mirror_keeps_what_unread_rules_may_hide,
@@ -3880,6 +3880,8 @@ pub(crate) fn wait_for_the_held_folder(
                 let row = &status["blockedFiles"][0];
                 status["blocked"] == 1
                     && row["path"] == folder.as_str()
+                    && row["attempts"] == 0
+                    && row.get("nextAttemptMs").is_none()
                     && row["reason"].as_str().is_some_and(|reason| {
                         reason.starts_with(&format!("cannot read the ignore file {file}: "))
                     })
@@ -3905,9 +3907,14 @@ fn unread_ignore_file_holds_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     ctx.allow_warning(RULES_NOT_KNOWN);
     write_file(&project.join("new.txt"), "new\n")?;
+    let secret = project.join("secret.env");
+    let secret_is_untouched =
+        || read_string(&secret).is_ok_and(|text| text == "TOKEN=not-for-the-cloud\n");
     let stays_here = |what: &str| {
         wait::hold_for(Duration::from_secs(5), what, || {
-            !project_there.join("secret.env").exists() && !project_there.join("new.txt").exists()
+            secret_is_untouched()
+                && !project_there.join("secret.env").exists()
+                && !project_there.join("new.txt").exists()
         })
     };
     let elsewhere_syncs = |ctx: &Ctx, name: &str| {
@@ -3920,13 +3927,18 @@ fn unread_ignore_file_holds_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     let named = rules.display().to_string();
     let blocked = ctx.cli().ok(&["blocked"])?;
     ensure!(
-        blocked.contains(&named) && !blocked.contains("0 tries"),
+        blocked.contains(&named) && !blocked.contains("0 tries") && !blocked.contains("next try"),
         "vapor blocked does not name the ignore file: {blocked}"
     );
     let ignored = ctx.cli().json(&["ignored", "--json"])?;
     ensure!(
         ignored["unreadRules"][0]["path"] == named.as_str(),
         "vapor ignored does not name the ignore file: {ignored}"
+    );
+    let ignored = ctx.cli().ok(&["ignored"])?;
+    ensure!(
+        !ignored.contains("No file or folder on this device is ignored."),
+        "vapor ignored says that nothing is ignored, and it does not know the rules: {ignored}"
     );
 
     // The rules are read before anything syncs, so a start finds the
@@ -3941,8 +3953,13 @@ fn unread_ignore_file_holds_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_exists(&project_there.join("new.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(
-        !project_there.join("secret.env").exists(),
+        secret_is_untouched() && !project_there.join("secret.env").exists(),
         "the folder must sync by its rules when they can be read"
+    );
+    let ignored = ctx.cli().json(&["ignored", "--json"])?;
+    ensure!(
+        ignored.get("unreadRules").is_none(),
+        "vapor ignored must name no ignore file when each one can be read: {ignored}"
     );
     ensure!(
         ctx.cli().json(&["status", "--json"])?["blocked"] == 0,
@@ -3958,10 +3975,17 @@ fn mirror_keeps_what_unread_rules_may_hide(ctx: &mut Ctx) -> Result<(), Failure>
         home.cloud.join("top/project"),
     );
     let (rules, private) = (project.join(".vaporignore"), project.join("private.txt"));
+    // The mirror takes both from this device: one next to the folder
+    // while the folder waits, one in the folder when it does not.
+    let (sibling, extra) = (
+        home.local.join("top/sibling.txt"),
+        project.join("extra.txt"),
+    );
     let fill_the_cloud = |notes: &str| {
         write_file(&project_there.join(".vaporignore"), "private.txt\n")?;
         write_file(&project_there.join("notes.txt"), notes)
     };
+    write_file(&home.cloud.join("top/sibling.txt"), "sibling\n")?;
     fs::create_dir_all(&home.local)?;
     fill_the_cloud("notes\n")?;
     ctx.configure_scope(&home)?;
@@ -3969,6 +3993,7 @@ fn mirror_keeps_what_unread_rules_may_hide(ctx: &mut Ctx) -> Result<(), Failure>
     ctx.start_daemon_confirming_one_way()?;
     ctx.wait_exists(&project.join("notes.txt"), CONVERGE_TIMEOUT)?;
     ctx.wait_exists(&rules, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&sibling, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
     // The rules that came down keep one file on this device alone.
@@ -3984,14 +4009,23 @@ fn mirror_keeps_what_unread_rules_may_hide(ctx: &mut Ctx) -> Result<(), Failure>
     ctx.allow_warning(RULES_NOT_KNOWN);
     let stays_here = |what: &str| {
         wait::hold_for(Duration::from_secs(5), what, || {
-            private.exists() && rules.exists() && project.join("notes.txt").exists()
+            private.exists()
+                && extra.exists()
+                && rules.exists()
+                && project.join("notes.txt").exists()
         })
     };
+    write_file(&extra, "no rule hides it\n")?;
     ctx.cli().reconcile()?;
     stays_here("the mirror removes nothing in the folder")?;
     wait_for_the_held_folder(ctx, &project, &rules)?;
     fs::remove_dir_all(home.cloud.join("top"))?;
     ctx.cli().reconcile()?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the removal in the cloud reaches this device: the file next to the folder is gone",
+        || !sibling.exists(),
+    )?;
     stays_here("the mirror does not remove the folder above it")?;
 
     // The folder comes back in the cloud, with other content.
@@ -4006,6 +4040,10 @@ fn mirror_keeps_what_unread_rules_may_hide(ctx: &mut Ctx) -> Result<(), Failure>
     ensure!(
         read_string(&private)? == "on this device only\n",
         "a file that the rules hide stays as it was"
+    );
+    ensure!(
+        !extra.exists(),
+        "the mirror goes on when the rules are known: a file that no rule hides leaves this device"
     );
     Ok(())
 }

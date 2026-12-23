@@ -94,9 +94,17 @@ pub struct EventPathFilter {
     /// state, or one that is not here, holds rules that are not in
     /// force yet.
     ignore_files: std::collections::BTreeMap<PathBuf, IgnoreFileState>,
-    /// The folders whose rules are not known, by their path.
-    unknown_rules: std::collections::BTreeMap<PathBuf, Vec<UnknownRules>>,
+    unknown_rules: UnknownRulesByFolder,
 }
+
+/// The folders whose rules are not known, by their path with each name
+/// folded: work can name a folder by other capitals than the disk does.
+type UnknownRulesByFolder = std::collections::BTreeMap<PathBuf, Vec<UnknownRules>>;
+
+/// How the reason ends of a folder whose ignore file cannot be read.
+const UNREAD_IGNORE_FILE_END: &str = "; its folder syncs when Vapor can read it";
+/// How the reason ends of a folder that cannot be listed.
+const UNLISTED_FOLDER_END: &str = "; it syncs when Vapor can list it";
 
 /// Why the ignore rules of a folder are not known: the folder holds an
 /// ignore file that cannot be read, or it cannot be listed, so an ignore
@@ -114,6 +122,11 @@ pub struct UnknownRules {
 }
 
 impl UnknownRules {
+    /// `folder` cannot be listed for `error`.
+    pub fn refused_listing(folder: &Path, error: &std::io::Error) -> Self {
+        Self::unlisted_folder(folder, cause_of(error))
+    }
+
     pub(crate) fn unlisted_folder(folder: &Path, cause: String) -> Self {
         Self {
             folder: folder.to_path_buf(),
@@ -131,18 +144,39 @@ impl UnknownRules {
     pub fn reason(&self) -> String {
         match &self.ignore_file {
             Some(file) => format!(
-                "{}{}: {}; its folder syncs when Vapor can read it",
+                "{}{}: {}{UNREAD_IGNORE_FILE_END}",
                 constants::engine::UNREAD_IGNORE_FILE_PREFIX,
                 file.display(),
                 self.cause
             ),
             None => format!(
-                "{}{}: {}; it syncs when Vapor can list it",
+                "{}{}: {}{UNLISTED_FOLDER_END}",
                 constants::engine::UNLISTED_FOLDER_PREFIX,
                 self.folder.display(),
                 self.cause
             ),
         }
+    }
+
+    /// Where the path of a [`Self::reason`] in `text` starts and ends: a
+    /// path can hold spaces, so its words do not say it. `None` for a
+    /// text with no such reason.
+    pub fn path_in_reason(text: &str) -> Option<(usize, usize)> {
+        let start = [
+            constants::engine::UNREAD_IGNORE_FILE_PREFIX,
+            constants::engine::UNLISTED_FOLDER_PREFIX,
+        ]
+        .into_iter()
+        .find_map(|prefix| text.find(prefix).map(|at| at + prefix.len()))?;
+        let rest = &text[start..];
+        // The cause is between the path and the end, after a colon. A
+        // reason that was cut can end inside its path.
+        let path = [UNREAD_IGNORE_FILE_END, UNLISTED_FOLDER_END]
+            .into_iter()
+            .find_map(|end| rest.find(end))
+            .and_then(|end| rest[..end].rfind(": "))
+            .unwrap_or(rest.len());
+        Some((start, start + path))
     }
 
     /// Whether what stopped the read is over: the file can be read or is
@@ -511,9 +545,10 @@ impl EventPathFilter {
         // The read for the first kind of ignore file enters a folder
         // that a rule read after it hides. Nothing in such a folder
         // syncs, so its own rules decide nothing.
-        found
-            .unknown_rules
-            .retain(|folder, _| !filter.should_ignore_kind(folder, true));
+        found.unknown_rules.retain(|_, here| {
+            here.retain(|why| !filter.should_ignore_kind(&why.folder, true));
+            !here.is_empty()
+        });
         filter.unknown_rules = found.unknown_rules;
         filter
     }
@@ -527,45 +562,71 @@ impl EventPathFilter {
     /// The folders whose rules are not known. A folder in another one
     /// is left out: that one stands for it.
     pub(crate) fn folders_with_unknown_rules(&self) -> Vec<&UnknownRules> {
-        self.unknown_rules
-            .iter()
-            .filter(|(folder, _)| self.unknown_rules_above(folder).is_none())
-            .filter_map(|(_, why)| why.first())
-            .collect()
+        let mut folders = Vec::new();
+        for here in self.unknown_rules.values() {
+            for (index, why) in here.iter().enumerate() {
+                if here[..index].iter().all(|known| known.folder != why.folder)
+                    && self.unknown_rules_above(&why.folder).is_none()
+                {
+                    folders.push(why);
+                }
+            }
+        }
+        folders
     }
 
     /// The folder above `path` whose rules are not known: the one
     /// nearest to the root. A folder does not count for its own path,
     /// because the rules of the folder above it decide for its name.
     pub(crate) fn unknown_rules_above(&self, path: &Path) -> Option<&UnknownRules> {
-        self.outermost_unknown(path.ancestors().skip(1))
+        self.outermost_unknown(path, 1)
     }
 
     /// [`Self::unknown_rules_above`], with `folder` itself.
     pub(crate) fn unknown_rules_at_or_above(&self, folder: &Path) -> Option<&UnknownRules> {
-        self.outermost_unknown(folder.ancestors())
+        self.outermost_unknown(folder, 0)
     }
 
-    fn outermost_unknown<'a>(
-        &self,
-        folders: impl Iterator<Item = &'a Path>,
-    ) -> Option<&UnknownRules> {
+    /// `levels_up` says how many names at the end of `path` are left out.
+    fn outermost_unknown(&self, path: &Path, levels_up: usize) -> Option<&UnknownRules> {
         if self.unknown_rules.is_empty() {
             return None;
         }
-        folders
-            .filter_map(|folder| self.unknown_rules.get(folder))
-            .last()?
-            .first()
+        let folded = crate::name_collision::folded_path(path);
+        path.ancestors()
+            .zip(folded.ancestors())
+            .skip(levels_up)
+            .filter_map(|(spelled, folded)| {
+                self.unknown_rules
+                    .get(folded)?
+                    .iter()
+                    .find(|why| names_the_folder(spelled, &why.folder))
+            })
+            .last()
     }
 
-    /// The first folder at `path` or under it whose rules are not known.
-    pub(crate) fn unknown_rules_at_or_under(&self, path: &Path) -> Option<&UnknownRules> {
-        let (folder, why) = self
-            .unknown_rules
-            .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
-            .next()?;
-        folder.starts_with(path).then(|| why.first()).flatten()
+    /// The folders at `path` or under it whose rules are not known.
+    pub(crate) fn unknown_rules_at_or_under(&self, path: &Path) -> Vec<&UnknownRules> {
+        if self.unknown_rules.is_empty() {
+            return Vec::new();
+        }
+        let folded = crate::name_collision::folded_path(path);
+        self.unknown_rules
+            .range::<Path, _>((
+                std::ops::Bound::Included(folded.as_path()),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(folder, _)| folder.starts_with(&folded))
+            .flat_map(|(folder, here)| {
+                let below = folder.components().count() - folded.components().count();
+                here.iter().filter(move |why| {
+                    why.folder
+                        .ancestors()
+                        .nth(below)
+                        .is_some_and(|above| names_the_folder(path, above))
+                })
+            })
+            .collect()
     }
 
     /// Whether these rules were read from the ignore file at `path` in
@@ -691,6 +752,18 @@ impl EventPathFilter {
     }
 }
 
+/// Whether `spelled` is the path of `folder`, a folder of this device.
+/// The two are equal with each name folded. The disk is asked only when
+/// they are not equal as they are: a volume that keeps capitals apart
+/// can hold both.
+fn names_the_folder(spelled: &Path, folder: &Path) -> bool {
+    spelled == folder
+        || matches!(
+            crate::name_collision::local_spelling(spelled),
+            crate::name_collision::LocalSpelling::Other(stored) if stored == folder
+        )
+}
+
 /// Whether the file name marks a Vapor-internal artifact
 /// (`constants::filtering::INTERNAL_IGNORE_FILE_*`).
 fn is_internal_artifact(path: &Path) -> bool {
@@ -717,12 +790,15 @@ struct FoundIgnoreFiles {
     /// changes during the read then differs from what is recorded, and
     /// is read again.
     states: std::collections::BTreeMap<PathBuf, IgnoreFileState>,
-    unknown_rules: std::collections::BTreeMap<PathBuf, Vec<UnknownRules>>,
+    unknown_rules: UnknownRulesByFolder,
 }
 
 impl FoundIgnoreFiles {
     fn add_unknown(&mut self, why: UnknownRules) {
-        let known = self.unknown_rules.entry(why.folder.clone()).or_default();
+        let known = self
+            .unknown_rules
+            .entry(crate::name_collision::folded_path(&why.folder))
+            .or_default();
         // The read for each kind of ignore file lists every folder.
         if !known.contains(&why) {
             known.push(why);
@@ -753,10 +829,16 @@ fn append_rules_from_file_tree(
     };
     let ignore_files = collect_ignore_files(watch_root, file_name, &is_ignored_dir, found);
     for ignore_file in &ignore_files {
-        if let Some(state) = ignore_file_state(ignore_file) {
+        let state = ignore_file_state(ignore_file);
+        let read = read_ignore_file(ignore_file);
+        // No rule was read from a file that left before its read, and one
+        // that is put back can have the state that this one had.
+        if let Some(state) = state
+            && !matches!(read, IgnoreFileRead::Gone)
+        {
             found.states.insert(ignore_file.clone(), state);
         }
-        match read_ignore_file(ignore_file) {
+        match read {
             IgnoreFileRead::Read(bytes) => {
                 append_rules_from_bytes(rules, watch_root, ignore_file, &bytes);
             }
@@ -1224,6 +1306,7 @@ mod tests {
     #[test]
     fn unknown_rules_are_found_from_each_path_that_they_concern() {
         let (_guard, root) = create_test_directory();
+        let root = vapor_shared::paths::canonicalize(&root).expect("canonical");
         for folder in ["top/project/inner", "top/project-two", "hidden/project"] {
             fs::create_dir_all(root.join(folder)).expect("folder");
         }
@@ -1250,9 +1333,24 @@ mod tests {
         let at_or_above = |path: &str| folder(filter.unknown_rules_at_or_above(&root.join(path)));
         assert_eq!(at_or_above("top/project"), project);
         assert_eq!(at_or_above("top"), None);
-        let at_or_under = |path: &str| folder(filter.unknown_rules_at_or_under(&root.join(path)));
+        let at_or_under = |path: &str| {
+            let found = filter.unknown_rules_at_or_under(&root.join(path));
+            folder(found.first().copied())
+        };
         assert_eq!(at_or_under("top"), project);
         assert_eq!(at_or_under("top/project"), project);
+        assert_eq!(filter.unknown_rules_at_or_under(&root).len(), 2);
+        // A folder can be named by other capitals. It is the same folder
+        // only where the disk says so.
+        let same = |found: Option<String>| match crate::name_collision::folds_case_at(&root) {
+            true => found,
+            false => None,
+        };
+        assert_eq!(above("TOP/Project/x.txt"), same(project.clone()));
+        assert_eq!(at_or_above("top/PROJECT"), same(project.clone()));
+        assert_eq!(at_or_under("Top"), same(project.clone()));
+        assert_eq!(at_or_under("top/PROJECT"), same(project.clone()));
+        assert_eq!(at_or_under("top/PROJECT-two"), None);
         assert_eq!(at_or_under("top/project-two"), None);
         assert_eq!(at_or_under("hidden"), None);
         assert_eq!(filter.folders_with_unknown_rules().len(), 1);

@@ -2672,6 +2672,7 @@ running.
 | The system refuses to make the local folder of a first contact (no write permission above it, a disk that is not connected) | profile holds with no question; the status reason names the folder and the cause, and one log line marks the start of the hold | the folder can be made, or is there: each root check (15 seconds) tries again, and the profile starts with no restart (a `push-only` one then asks for its confirmation again) |
 | The system does not show the local folder that the profile adopted (no permission on a folder above it, a privacy rule of macOS, an I/O error). It can be there, so it is not missing | profile holds with no question; nothing is created or deleted anywhere; the run state is `error`, and its reason names the folder and the cause (`cannot read …: permission denied; …`) | the folder can be read: each root check (15 seconds) looks again, and the profile syncs with no restart: its watcher starts again, and a whole-scope scan finds what changed in the meantime; a folder that turns out to be gone is the first row |
 | A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back (the hold lifts on its own), or `reattach` (merge, no deletions) |
+| Vapor cannot read an ignore file at the top of the local folder, or cannot list the local folder for one (§A folder whose ignore rules are not known) | profile holds with no question; nothing is created, sent, or removed on either side, and the run state is `error` with the name of the file and the cause; an answer to a question waits too | the file can be read, or is gone: a look each minute, the watcher, or `vapor reconcile` finds that, and a scan of the whole tree follows |
 | The cloud is unreachable | profile waits and retries with backoff; intents keep accumulating durably | connectivity |
 | This device has no room for a download (§Room on this device) | that download waits with no try spent; uploads, deletions, and the downloads that fit go on; the status reason (`downloads wait: …`) and a `device-full` timeline entry say so, and the queue row records the wait, so a daemon that restarts still says it | free room on the volume of the local folder; a read each 15 seconds sees it and the downloads come down, and `vapor reconcile` (the app's Sync Now) tries them at once; a download whose write found no room (a quota) tries again on a wait that doubles up to 15 minutes, or at once on `vapor reconcile` |
 | The cloud storage is full (a cloud folder on a disk first takes room from the oldest days of its trash, §Room in a cloud folder on a disk) | uploads wait and are tried again each 15 minutes without spending an attempt; downloads and deletions continue; the status reason and a `cloud-full` timeline entry say so. The queue row of each upload records the wait, so a daemon that restarts still says it, and the state ends when no upload and no transfer that the provider still owes waits for room any more | free space in the cloud; the next try sends the uploads, and `vapor reconcile` (the app's Sync Now) tries them at once, after a restart too; a file that changes while its upload waits, as a smaller version, is tried at once, and so is one that changes while its upload runs |
@@ -2714,20 +2715,29 @@ everything below it, until the rules are known. A folder on this device
 that cannot be listed waits the same way: it can hold an ignore file
 that nobody sees. A kind of ignore file that is turned off
 (`useGitignore`, `useVaporignore`) is never read and holds nothing.
+Vapor looks for no ignore file in `.git`, so no rule there is unknown.
+A `.git` that cannot be listed gives its reason in the same way, and a
+mirror can still move it to the trash with the folder above it.
 
 While a folder waits:
 
-- Nothing at a path below it is uploaded, downloaded, moved, or removed,
-  on either side and in every sync mode, and no scan enters it.
+- Nothing at a path below it is uploaded, downloaded, or removed, on
+  either side and in every sync mode, and no scan enters it or asks the
+  cloud for it.
 - Work that is in the queue for such a path stays there. The planner
-  puts it back with the reason and spends no try.
+  puts it back with the reason and spends no try. So does work that was
+  planned before and did not start, also when the cloud was asked and
+  its answer comes now. A transfer that runs goes to its end.
+- An answer to a question about a path below the folder, at it, or above
+  it is carried out when the rules are known.
 - A watcher event or a change in the cloud below the folder becomes no
   work of its own. One walk of the folder is in the queue and stands for
   all of them. It is durable, so a restart loses nothing. A removal here
   of a file that the rules hide is no removal from sync, and only the
   walk can tell, when it has the rules.
 - The folder is not removed, and neither is a folder above it. Such a
-  removal waits as a whole.
+  removal waits as a whole. A path that names the folder by other
+  capitals is the folder, where the disk says so.
 - The name of the folder belongs to the folder above it, whose rules are
   known. A rename of the folder, or of one above it, goes to the other
   side as one move, sends no content, and takes the wait along. When too
@@ -2739,6 +2749,12 @@ While a folder waits:
   new place the edit would go to the cloud. The entry comes down as a
   new one, and the removal of the old one waits. For the same reason no
   upload takes its cloud copy from the folder.
+- An entry that the cloud moves into the folder is renamed on this
+  device, where the provider has an id for it. The rename sends nothing,
+  and a removal here with a download later would leave the only copy of
+  this device in the trash. A move that the cloud is owed waits when it
+  takes an object out of the folder or puts one in: `push-only` does not
+  take such an entry back before the rules are known.
 - A file that the user moves out on this device syncs at its new place.
   For one that the user moves in, the removal of the old place goes to
   the cloud, and the file goes up when the rules are known.
@@ -2747,8 +2763,12 @@ While a folder waits:
 `vapor status` and `vapor blocked` give the folder as an item with the
 action `reconcile` and a reason that names the ignore file, and each
 file that has work in the queue as one more. They count as blocked from
-the first moment, with no try. When the folder is the local root itself,
-the profile syncs nothing and its state is `error` with the reason. The
+the first moment, with no try and no time of a next one. When the folder
+has a second ignore file that cannot be read, a repair of the first one
+puts the name of the second one in each reason. When the folder is the
+local root itself, the whole profile holds (§What stops a whole
+profile): its state is `error` with the reason, no item counts as
+blocked, and a scan of the whole tree follows when the hold ends. The
 daemon log has one WARNING when a folder starts to wait and one INFO
 line when it ends.
 
@@ -2759,7 +2779,9 @@ read again each `IGNORE_RULES_RETRY_SECONDS` (60), and at once on
 `vapor reconcile`. It asks for the reload only when there is something
 to read, because a reload reads the whole tree and holds the work of the
 profile meanwhile. Then the walk and the queued work are due at once,
-and the planner judges each path by the rules.
+and the planner judges each path by the rules. The daemon asks for the
+reload too when it renames the folder, or one above it, as the cloud
+did.
 
 ### A cloud folder that cannot be listed
 

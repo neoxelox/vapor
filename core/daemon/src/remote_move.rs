@@ -447,6 +447,9 @@ impl DeviceRenames<'_> {
         if let Err(error) = renamed {
             return refused(&format!("the rename failed: {error}"));
         }
+        if is_folder && let Some(filter) = self.path_filter {
+            filter.note_own_rename(here);
+        }
         if !is_folder && let Some(tags) = self.tags {
             let _ = tags.relocate_side_file(here, to);
         }

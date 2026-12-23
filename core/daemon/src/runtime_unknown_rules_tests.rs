@@ -111,7 +111,16 @@ impl Device {
 /// `secret.env` of the project, wrote [`SECRET`] into both, and the
 /// rules of the project lost their permissions. `None` as root.
 fn device_with_unread_rules(sync_mode: SyncMode) -> Option<(Device, NoPermission)> {
-    let mut device = Device::synced(sync_mode, PROJECT);
+    device_with_unread_rules_on(sync_mode, false)
+}
+
+/// [`device_with_unread_rules`], on a cloud that has no id for its
+/// objects when `without_ids` says so.
+fn device_with_unread_rules_on(
+    sync_mode: SyncMode,
+    without_ids: bool,
+) -> Option<(Device, NoPermission)> {
+    let mut device = Device::synced_on(sync_mode, PROJECT, without_ids);
     device.write("work/project/.gitignore", b"*.env\n.gitignore\n");
     device.start();
     device.converge();
@@ -322,6 +331,11 @@ fn queued_work_of_the_folder_waits_with_no_try_spent() {
     );
     assert!(device.cloud_file("work/project/src/main.rs").is_some());
     assert!(device.local("work/project/notes.txt").is_file());
+    let work = device
+        .runtime()
+        .work_items("default", 8, timestamp_ms(device.now_ms));
+    assert_eq!(work.len(), 5);
+    assert!(work.iter().all(|item| item.reason == reason), "{work:?}");
 
     drop(lock);
     device.an_ignore_file_is_reported();
@@ -583,11 +597,21 @@ fn unread_rules_at_the_top_stop_the_profile_and_give_the_reason() {
     let Some(lock) = NoPermission::on(device.local(".vaporignore")) else {
         return;
     };
+    // A scan walks when the wait starts, and the user asks for one more.
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .enqueue_whole_scope_reconcile(now)
+        .expect("queue a scan");
+    device.tick(100);
     device.an_ignore_file_is_reported();
     device.write("secret.env", SECRET);
     device.write("other/new.txt", b"new");
-    device.some_minutes_pass();
-    let state = device.runtime().app().snapshot();
+    let now = timestamp_ms(device.now_ms);
+    device.cloud.remove_seen_at("work/plan.txt", now);
+    device.scan_that_does_not_end();
+    let state = device.runtime().app().snapshot().clone();
     assert_eq!(state.run_state, RunState::Error);
     assert!(
         state.reason.starts_with("cannot read the ignore file ")
@@ -597,6 +621,30 @@ fn unread_rules_at_the_top_stop_the_profile_and_give_the_reason() {
     );
     assert!(device.cloud_file("other/new.txt").is_none());
     assert!(device.cloud_file("secret.env").is_none());
+    assert_eq!(
+        device.cannot_sync(),
+        vec![],
+        "nothing else syncs, so no one file is the one that cannot"
+    );
+    assert!(device.local("work/plan.txt").is_file());
+    // Work of before the wait stays in the queue, and says why.
+    let (queued, now) = (device.local("other/new.txt"), timestamp_ms(device.now_ms));
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(
+            &[(queued, PendingIntentKind::Upload, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("queue");
+    device.some_minutes_pass();
+    let work = device
+        .runtime()
+        .work_items("default", 8, timestamp_ms(device.now_ms));
+    assert_eq!(work.len(), 1, "{work:?}");
+    assert_eq!((&work[0].reason, work[0].attempts), (&state.reason, 0));
+    assert!(device.cloud_file("other/new.txt").is_none());
 
     drop(lock);
     device.an_ignore_file_is_reported();
@@ -607,6 +655,7 @@ fn unread_rules_at_the_top_stop_the_profile_and_give_the_reason() {
     );
     assert!(device.cloud_file("other/new.txt").is_some());
     assert!(device.cloud_file("secret.env").is_none());
+    assert!(!device.local("work/plan.txt").exists());
 }
 
 /// A folder that cannot be listed can hold an ignore file that nobody
@@ -701,4 +750,457 @@ fn the_rules_of_a_linked_ignore_file_hold_and_a_broken_link_waits() {
     device.converge();
     assert!(device.cloud_file("work/project/new.txt").is_some());
     assert!(device.cloud_file("work/project/secret.env").is_none());
+}
+
+/// The cloud renames a folder above the project and removes it before the
+/// next look at the unread file. The rename on this device takes the wait
+/// along at once.
+#[test]
+fn a_removal_right_after_a_rename_in_the_cloud_waits() {
+    for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+        let Some((mut device, _lock)) = device_with_unread_rules(mode) else {
+            return;
+        };
+        device.cloud.rename("work", "office");
+        // The feed names the folder alone, and not what it held.
+        let gone = device.cloud.root.join("office");
+        std::fs::remove_dir_all(gone).expect("cloud folder");
+        let id = device.cloud.book().id_of("office");
+        device.cloud.book().forget("office");
+        device
+            .cloud
+            .announce_removal("office", Some(id), SystemTime::UNIX_EPOCH);
+        device.some_minutes_pass();
+        for (name, body) in [
+            ("config.env", SECRET),
+            ("secret.env", SECRET),
+            ("notes.txt", b"the notes"),
+        ] {
+            assert_eq!(
+                std::fs::read(device.local(&format!("office/project/{name}"))).ok(),
+                Some(body.to_vec()),
+                "{mode:?}: {name}"
+            );
+        }
+        // `plan.txt`, next to the project, can go.
+        let trashed = device.runtime().trash().expect("trash").list();
+        assert!(
+            trashed
+                .iter()
+                .all(|entry| entry.original_path == device.local("office/plan.txt")),
+            "{mode:?}"
+        );
+        let waiting = device.cannot_sync();
+        assert!(
+            waiting.contains(&device.waits_for_the_rules_of("office/project")[0]),
+            "{waiting:?}"
+        );
+    }
+}
+
+/// The cloud gives the project, or the folder above it, other capitals.
+/// The rename on this device takes the wait along: the folder has one
+/// row, under its new name, and nothing of it is removed.
+#[test]
+fn other_capitals_from_the_cloud_take_the_wait_along() {
+    for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+        for (from, to, folder) in [
+            ("work", "WORK", "WORK/project"),
+            ("work/project", "work/PROJECT", "work/PROJECT"),
+        ] {
+            let Some((mut device, _lock)) = device_with_unread_rules(mode) else {
+                return;
+            };
+            if !crate::name_collision::folds_case_at(&device.watch_root) {
+                return;
+            }
+            device.cloud.rename_with_no_feed_entry(from, to);
+            let now = timestamp_ms(device.now_ms);
+            device
+                .running()
+                .runtime
+                .enqueue_whole_scope_reconcile(now)
+                .expect("queue a scan");
+            // The steps of a daemon at work, then its minutes.
+            for _ in 0..3 {
+                device.tick(100);
+            }
+            device.some_minutes_pass();
+            let case = format!("{mode:?}: {to}");
+            nothing_hidden_left_the_device(&device);
+            assert!(crate::name_collision::exactly_present(
+                &device.local(folder)
+            ));
+            assert!(device.trash_is_empty(), "{case}");
+            assert_eq!(
+                device.cannot_sync(),
+                device.waits_for_the_rules_of(folder),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The cloud gives the project other capitals. A `push-only` mirror takes
+/// the other spelling out of the cloud, and on this volume that spelling
+/// is the project itself: its files are the only copies in the cloud
+/// while nothing in the project goes up.
+#[test]
+fn a_removal_under_other_capitals_of_the_folder_waits() {
+    // With no ids, the cloud is not asked for one move of the folder.
+    let Some((mut device, lock)) = device_with_unread_rules_on(SyncMode::PushOnly, true) else {
+        return;
+    };
+    if !crate::name_collision::folds_case_at(&device.watch_root) {
+        return;
+    }
+    device
+        .cloud
+        .rename_with_no_feed_entry("work/project", "work/PROJECT");
+    let deletes = device.cloud.traffic().2;
+    device.scan_that_does_not_end();
+    assert_eq!(device.cloud.traffic().2, deletes);
+    for name in ["notes.txt", "src/main.rs"] {
+        assert!(
+            device.cloud_file(&format!("work/PROJECT/{name}")).is_some(),
+            "{name}"
+        );
+    }
+
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+    nothing_hidden_left_the_device(&device);
+    assert_eq!(
+        names_in(&device.cloud.root.join("work")),
+        vec!["plan.txt", "project"]
+    );
+    assert!(device.cloud_file("work/project/notes.txt").is_some());
+}
+
+/// Two folders with names that differ in capitals only are two folders
+/// on a volume that keeps them apart. The wait of one is no wait of the
+/// other.
+#[test]
+fn the_wait_of_a_folder_is_not_the_wait_of_its_twin_in_other_capitals() {
+    let Some((mut device, _lock)) = device_with_unread_rules(SyncMode::TwoWay) else {
+        return;
+    };
+    if crate::name_collision::folds_case_at(&device.watch_root) {
+        return;
+    }
+    device.write("work/PROJECT/notes.txt", b"of the twin");
+    device.some_minutes_pass();
+    assert!(device.cloud_file("work/PROJECT/notes.txt").is_some());
+}
+
+/// The user answered a question about a name in the project, or above
+/// it. The answer would move or remove what the rules may hide, so it is
+/// carried out when they are known.
+#[test]
+fn an_answer_about_a_name_of_the_folder_waits() {
+    for clash in ["work/project/src", "work"] {
+        let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+        device.write("work/project/.gitignore", b"*.env\n");
+        device.write("work/project/secret.env", SECRET);
+        device.start();
+        device.converge();
+        // Another device puts a file where this one has a folder.
+        std::fs::remove_dir_all(device.cloud.root.join(clash)).expect("cloud folder");
+        device.cloud.book().forget(clash);
+        device.write(&format!("{clash}/new-here.txt"), b"new here");
+        device.cloud.create(clash, b"a file there");
+        device.scan_that_does_not_end();
+        let question = open_questions(&device).pop().expect("the question");
+        assert_eq!(question.path, Some(device.local(clash)));
+
+        let Some(lock) = NoPermission::on(device.local("work/project/.gitignore")) else {
+            return;
+        };
+        device.an_ignore_file_is_reported();
+        device.some_minutes_pass();
+        let now = timestamp_ms(device.now_ms);
+        device
+            .running()
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, crate::type_mismatch::OPTION_PREFER_CLOUD, now)
+            .expect("answer");
+        device.some_minutes_pass();
+        assert!(device.trash_is_empty(), "{clash}");
+        assert!(device.local(clash).is_dir(), "{clash}");
+        assert_eq!(
+            std::fs::read(device.local("work/project/secret.env")).expect("stays"),
+            SECRET,
+            "{clash}"
+        );
+
+        drop(lock);
+        device.an_ignore_file_is_reported();
+        device.converge();
+        assert_eq!(
+            std::fs::read(device.local(clash)).expect("the file of the cloud"),
+            b"a file there",
+            "{clash}: the answer is carried out"
+        );
+    }
+}
+
+/// The cloud moves a synced file into the project. On this device it is
+/// one rename, which sends nothing. A `push-only` mirror moves the cloud
+/// object back, and that takes it out of the project: it waits.
+#[test]
+fn a_cloud_move_into_the_folder_changes_nothing_in_the_cloud() {
+    for mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
+        let Some((mut device, lock)) = device_with_unread_rules(mode) else {
+            return;
+        };
+        let before = device.cloud.traffic();
+        device
+            .cloud
+            .rename("other/todo.txt", "work/project/todo.txt");
+        device.some_minutes_pass();
+        let after = device.cloud.traffic();
+        assert_eq!(
+            (after.0, after.2, &after.3),
+            (before.0, before.2, &before.3),
+            "{mode:?}"
+        );
+        assert!(device.cloud_file("work/project/todo.txt").is_some());
+        assert_eq!(
+            (
+                device.local("work/project/todo.txt").is_file(),
+                device.local("other/todo.txt").is_file()
+            ),
+            (mode != SyncMode::PushOnly, mode == SyncMode::PushOnly),
+            "{mode:?}"
+        );
+        assert!(device.trash_is_empty());
+
+        drop(lock);
+        device.an_ignore_file_is_reported();
+        device.converge();
+        nothing_hidden_left_the_device(&device);
+        let kept = if mode == SyncMode::PushOnly {
+            "other/todo.txt"
+        } else {
+            "work/project/todo.txt"
+        };
+        assert_eq!(
+            device.cloud_file(kept).as_deref(),
+            Some(&b"the list"[..]),
+            "{mode:?}"
+        );
+        assert!(device.local(kept).is_file(), "{mode:?}");
+    }
+}
+
+/// The state database refuses a write in the tick that takes in the read
+/// of the rules. The next tick takes it in again: the walk of the folder
+/// stands for each change that is dropped from now on.
+#[test]
+fn a_failed_write_at_the_start_of_the_wait_loses_no_change() {
+    let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+    device.write("work/project/.gitignore", b"# no rule yet\n");
+    device.start();
+    device.converge();
+    let Some(lock) = NoPermission::on(device.local("work/project/.gitignore")) else {
+        return;
+    };
+    device.an_ignore_file_is_reported();
+    let state_db = device.running().runtime.state_db_mut();
+    for event in ["INSERT", "UPDATE"] {
+        state_db.fail_writes(event, "queue_intents", "NEW.kind = 'reconcile_subtree'");
+    }
+    device.now_ms += 6_000;
+    let now = timestamp_ms(device.now_ms);
+    let running = device.running();
+    running.clock.advance(Duration::from_millis(6_000));
+    let failed = running
+        .runtime
+        .tick_with_inputs(now, ThrottleInputs::default());
+    assert!(failed.is_err(), "the write is refused");
+    device.running().runtime.state_db_mut().clear_write_faults();
+
+    device.write("work/project/notes.txt", b"the notes, edited");
+    device.some_minutes_pass();
+    assert_eq!(
+        device.cannot_sync(),
+        device.waits_for_the_rules_of("work/project")
+    );
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+    assert_eq!(
+        device.cloud_file("work/project/notes.txt").as_deref(),
+        Some(&b"the notes, edited"[..])
+    );
+}
+
+/// A folder that nobody can list is moved in, alone or in another
+/// folder. The status names it right away, not at the next scan.
+#[test]
+fn an_unreadable_folder_that_moves_in_is_named_right_away() {
+    for (moved, unlisted) in [("incoming", "incoming"), ("incoming", "incoming/sub")] {
+        let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+        device.start();
+        device.converge();
+        let outside = device.temp.path().join(moved);
+        std::fs::create_dir_all(outside.join("sub")).expect("folders");
+        std::fs::write(outside.join("page.txt"), b"a page").expect("file");
+        std::fs::rename(&outside, device.local(moved)).expect("move in");
+        let Some(_lock) = NoPermission::on(device.local(unlisted)) else {
+            return;
+        };
+        device.some_minutes_pass();
+        let reason =
+            UnknownRules::unlisted_folder(&device.local(unlisted), "permission denied".to_string())
+                .reason();
+        assert_eq!(
+            device.cannot_sync(),
+            vec![(unlisted.to_string(), "reconcile", 0, reason)]
+        );
+        assert_eq!(
+            device.cloud_file("incoming/page.txt").is_some(),
+            unlisted != moved
+        );
+    }
+}
+
+/// The cloud does not answer while the folder waits. The walk of the
+/// folder keeps its reason: it has nothing to ask the cloud.
+#[test]
+fn a_walk_that_waits_asks_the_cloud_for_nothing() {
+    let Some((mut device, lock)) = device_with_unread_rules(SyncMode::TwoWay) else {
+        return;
+    };
+    device.cloud.take_listings();
+    // Past the longest wait of the row.
+    device.tick(1_000_000);
+    device.some_minutes_pass();
+    assert_eq!(
+        device.cloud.take_listings().get("work/project"),
+        None,
+        "no listing of a folder that waits"
+    );
+    assert_eq!(
+        device.cannot_sync(),
+        device.waits_for_the_rules_of("work/project")
+    );
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+}
+
+/// The user removes one of two folders that wait. The other one still
+/// holds back a removal of the folder above them.
+#[test]
+fn a_folder_that_left_hides_no_other_that_waits() {
+    let Some((mut device, _lock)) = device_with_unread_rules(SyncMode::PullOnly) else {
+        return;
+    };
+    device.write("work/area/.gitignore", b"*.env\n");
+    device.write("work/area/more.txt", b"more");
+    let area = NoPermission::on(device.local("work/area/.gitignore")).expect("no permission");
+    device.an_ignore_file_is_reported();
+    device.some_minutes_pass();
+    assert_eq!(device.cannot_sync().len(), 2);
+
+    let filter = device.runtime().path_filter.clone().expect("filter");
+    std::fs::remove_dir_all(device.local("work/area")).expect("removed");
+    std::mem::forget(area);
+    let held = filter
+        .unknown_rules_at_or_under(&device.local("work"))
+        .expect("the project waits");
+    assert_eq!(held.folder, device.local("work/project"));
+    assert!(
+        filter.rebuild_pending(),
+        "the folder that left is read again"
+    );
+}
+
+/// A path can hold a text that the log takes for a secret. The reason
+/// stays one that the wait is found by.
+#[test]
+fn a_folder_with_the_name_of_a_secret_waits_like_any_other() {
+    let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+    device.write("work/session=1/.gitignore", b"*.env\n");
+    device.write("work/session=1/page.txt", b"a page");
+    device.start();
+    device.converge();
+    let Some(lock) = NoPermission::on(device.local("work/session=1/.gitignore")) else {
+        return;
+    };
+    device.an_ignore_file_is_reported();
+    device.write("work/session=1/page.txt", b"a page, edited");
+    device.some_minutes_pass();
+    let waiting = device.cannot_sync();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(
+        (waiting[0].0.as_str(), waiting[0].1),
+        ("work/session=1", "reconcile")
+    );
+    assert!(
+        waiting[0].3.starts_with("cannot read the ignore file "),
+        "{waiting:?}"
+    );
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+    assert_eq!(
+        device.cloud_file("work/session=1/page.txt").as_deref(),
+        Some(&b"a page, edited"[..])
+    );
+}
+
+/// A folder holds two ignore files that cannot be read. The user repairs
+/// the one that the status names. The status names the other one then, on
+/// the folder and on each file that waits in it.
+#[test]
+fn a_repair_of_one_of_two_files_names_the_other() {
+    let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+    device.write("work/project/.gitignore", b"*.env\n");
+    device.write("work/project/.vaporignore", b"*.tmp\n");
+    let Some(git) = NoPermission::on(device.local("work/project/.gitignore")) else {
+        return;
+    };
+    let vapor = NoPermission::on(device.local("work/project/.vaporignore")).expect("locked");
+    device.write("work/project/up.txt", b"new here");
+    device.start();
+    let (path, now) = (
+        device.local("work/project/up.txt"),
+        timestamp_ms(device.now_ms),
+    );
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(
+            &[(path, PendingIntentKind::Upload, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("queue");
+    device.some_minutes_pass();
+    let names = |device: &Device, file: &str| {
+        let waiting = device.cannot_sync();
+        assert_eq!(waiting.len(), 2, "{waiting:?}");
+        for (path, _, tries, reason) in waiting {
+            assert!(
+                reason.contains(&format!("{file}: permission denied")) && tries == 0,
+                "{path}: {reason}"
+            );
+        }
+    };
+    names(&device, ".gitignore");
+
+    drop(git);
+    device.an_ignore_file_is_reported();
+    device.tick(6_000);
+    device.tick(6_000);
+    names(&device, ".vaporignore");
+
+    drop(vapor);
+    device.an_ignore_file_is_reported();
+    device.converge();
+    assert!(device.cloud_file("work/project/up.txt").is_some());
 }

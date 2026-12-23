@@ -337,7 +337,8 @@ impl SharedEventPathFilter {
     }
 
     /// The folder above `path` whose ignore rules are not known. Nothing
-    /// at `path` syncs until they are. Reads no file and no folder.
+    /// at `path` syncs until they are. The disk is asked only for a path
+    /// that names such a folder by other capitals.
     pub(crate) fn unknown_rules_above(&self, path: &Path) -> Option<UnknownRules> {
         self.rules().unknown_rules_above(path).cloned()
     }
@@ -353,14 +354,30 @@ impl SharedEventPathFilter {
     /// folder that left and not what it held, so the reload is asked for
     /// here.
     pub(crate) fn unknown_rules_at_or_under(&self, path: &Path) -> Option<UnknownRules> {
-        let found = self.rules().unknown_rules_at_or_under(path).cloned()?;
-        if fs::symlink_metadata(&found.folder)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
+        let found: Vec<UnknownRules> = self
+            .rules()
+            .unknown_rules_at_or_under(path)
+            .into_iter()
+            .cloned()
+            .collect();
+        found.into_iter().find(|unknown| {
+            let gone = fs::symlink_metadata(&unknown.folder)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if gone {
+                self.request_reload();
+            }
+            !gone
+        })
+    }
+
+    /// The daemon gave the entry at `old_path` another path, and the
+    /// watcher reports that as an echo. A folder whose ignore rules are
+    /// not known went along: its path here is the old one until the
+    /// ignore files are read again, and work waits for that read.
+    pub(crate) fn note_own_rename(&self, old_path: &Path) {
+        if !self.rules().unknown_rules_at_or_under(old_path).is_empty() {
             self.request_reload();
-            return None;
         }
-        Some(found)
     }
 
     /// The folder with unknown ignore rules that holds work of `kind` at

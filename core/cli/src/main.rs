@@ -152,9 +152,10 @@ enum Command {
     },
     /// List the files and folders that do not sync: those that the
     /// ignore rules keep out, each with its rule, and the folders on
-    /// another disk inside a sync folder. Works with or without a
-    /// running daemon; a disk inside a cloud folder shows only while
-    /// the daemon runs.
+    /// another disk inside a sync folder. Names each ignore file and
+    /// folder that Vapor cannot read, where nothing syncs until it can.
+    /// Works with or without a running daemon; a disk inside a cloud
+    /// folder shows only while the daemon runs.
     Ignored {
         /// Only this profile (default: every profile).
         #[arg(long, value_name = "ID")]
@@ -163,11 +164,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the files that cannot sync, each with the reason of its
-    /// last try: those that Vapor tries again later, and those that
-    /// failed and that Vapor stopped trying. A change of the file, or
-    /// `vapor reconcile`, starts a new try. Works with or without a
-    /// running daemon.
+    /// List the files that cannot sync, each with the reason: those that
+    /// Vapor tries again later, those that wait until Vapor can read the
+    /// ignore rules of their folder, and those that failed and that Vapor
+    /// stopped trying. A change of the file, or `vapor reconcile`, starts
+    /// a new try. Works with or without a running daemon.
     Blocked {
         /// Only this profile (default: every enabled profile).
         #[arg(long, value_name = "ID")]
