@@ -1217,6 +1217,8 @@ pub mod service {
     pub const RESULT_CRASH_LOOP_PAUSED: &str = "crash-loop-paused";
     pub const RESULT_RELAUNCH_DEFERRED: &str = "relaunch-deferred";
     pub const RESULT_ACKNOWLEDGED: &str = "acknowledged";
+    /// `bootstrap` on an install with no profile: nothing was registered.
+    pub const RESULT_NOT_SET_UP: &str = "not-set-up";
 
     /// `health` of `vapor service check`.
     pub const HEALTH_RUNNING: &str = "running";

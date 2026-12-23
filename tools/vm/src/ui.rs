@@ -369,6 +369,28 @@ impl<'a> Ui<'a> {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Puts `text` in place of the text of a field, as a user does: a
+    /// click into the field, ⌘A, and the typing.
+    pub fn set_text(
+        &self,
+        selector: &str,
+        within: Option<&str>,
+        text: &str,
+    ) -> Result<(), Failure> {
+        self.click(selector, within)?;
+        press_key(self.guest, "a", &["--command"])?;
+        write_text(self.guest, text)?;
+        let expected = text.to_string();
+        self.wait(
+            selector,
+            within,
+            APPEAR_TIMEOUT,
+            &format!("`{selector}` to hold \"{text}\""),
+            |node| node.text() == expected,
+        )
+        .map(drop)
+    }
+
     /// Presses a control through accessibility, with no pointer. For a
     /// control the pointer cannot reach, such as a dialog of macOS.
     pub fn press(&self, selector: &str, within: Option<&str>) -> Result<Node, Failure> {
@@ -425,17 +447,37 @@ pub fn type_text(guest: &Guest, text: &str) -> Result<(), Failure> {
 
 /// Presses the Escape key for the control that has the focus.
 pub fn press_escape(guest: &Guest) -> Result<(), Failure> {
+    press_key(guest, "escape", &[])
+}
+
+/// Presses a key of the driver, `escape`, `return`, `a`, or `g`, with
+/// the modifiers `--command` and `--shift`, for the control that has
+/// the focus.
+pub fn press_key(guest: &Guest, key: &str, modifiers: &[&str]) -> Result<(), Failure> {
+    let mut command = format!("'{}/{DRIVER}' key {key}", guest_stage());
+    for modifier in modifiers {
+        command.push(' ');
+        command.push_str(modifier);
+    }
+    guest.sh_ok(&command).map(drop)
+}
+
+/// Writes any text, such as a path, into the control that has the
+/// focus, as typing does.
+pub fn write_text(guest: &Guest, text: &str) -> Result<(), Failure> {
     guest
-        .sh_ok(&format!("'{}/{DRIVER}' key escape", guest_stage()))
+        .sh_ok(&format!(
+            "'{}/{DRIVER}' write {}",
+            guest_stage(),
+            quote(text)
+        ))
         .map(drop)
 }
 
 /// Presses the Return key for the control that has the focus: in an
 /// alert, its default button.
 pub fn press_return(guest: &Guest) -> Result<(), Failure> {
-    guest
-        .sh_ok(&format!("'{}/{DRIVER}' key return", guest_stage()))
-        .map(drop)
+    press_key(guest, "return", &[])
 }
 
 /// The notifications of macOS that are on the screen of the guest.

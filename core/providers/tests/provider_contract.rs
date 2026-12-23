@@ -1673,6 +1673,7 @@ impl Provider for MockObjectStoreProvider {
             small_transfers_share_a_commit: false,
             paced_small_lanes: false,
             changes_feed_reports_the_root: false,
+            cloud_on_device: false,
         }
     }
 
@@ -2048,6 +2049,7 @@ impl Provider for MockIdStoreProvider {
             small_transfers_share_a_commit: false,
             paced_small_lanes: false,
             changes_feed_reports_the_root: false,
+            cloud_on_device: false,
         }
     }
 

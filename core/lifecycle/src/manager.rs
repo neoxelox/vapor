@@ -276,16 +276,12 @@ impl DaemonLifecycleManager {
         Ok(())
     }
 
-    /// Reads the persisted autolaunch preference, defaulting to `true`
-    /// the first time it is observed; the default is written back so
-    /// that later reads are deterministic.
+    /// Reads the autolaunch preference. A missing key is on, and the
+    /// read writes nothing: only an answer of the user writes the key,
+    /// so a default that a later build changes reaches every install
+    /// where nobody chose.
     pub fn auto_launch_enabled(&self) -> Result<bool, DaemonLifecycleError> {
-        if let Some(persisted) = self.settings.read()? {
-            return Ok(persisted);
-        }
-        // Persist the default so subsequent reads are deterministic.
-        self.settings.write(true)?;
-        Ok(true)
+        Ok(self.settings.read()?.unwrap_or(true))
     }
 
     /// Whether the settings say that auto-launch is off. A key that is
@@ -854,7 +850,7 @@ mod tests {
             .bootstrap_if_needed(Instant::now())
             .expect("bootstrap");
         assert_eq!(result, DaemonLifecycleActionResult::Started);
-        assert_eq!(settings.read().expect("read"), Some(true));
+        assert_eq!(settings.read().expect("read"), None);
         assert_eq!(installer.operations(), vec!["install", "start"]);
     }
 
@@ -1027,13 +1023,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_launch_enabled_persists_default_true_on_first_read() {
+    fn a_missing_auto_launch_key_reads_as_on_and_stays_missing() {
         let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::new());
         let manager = manager_with(installer, settings.clone());
 
         assert!(manager.auto_launch_enabled().expect("read"));
-        assert_eq!(settings.read().expect("read"), Some(true));
+        assert_eq!(settings.read().expect("read"), None);
     }
 
     #[test]

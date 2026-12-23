@@ -15,6 +15,8 @@ struct ProfilesSection: View {
           Text(viewModel.localized("overview_no_profile"))
             .foregroundStyle(.secondary)
             .accessibilityIdentifier(AccessibilityID.Overview.noProfile)
+          Button(viewModel.localized("setup_open")) { viewModel.openSetup() }
+            .accessibilityIdentifier(AccessibilityID.Overview.setUp)
         }
         ForEach(profiles) { profile in
           ProfileRow(viewModel: viewModel, profile: profile)

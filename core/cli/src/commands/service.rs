@@ -168,6 +168,9 @@ pub enum ServiceCommandOutcome {
     Status(ServiceStatusReport),
     /// `acknowledge`: pause cleared.
     Acknowledged,
+    /// `bootstrap` on an install that names no profile: nothing is
+    /// registered and nothing starts until `vapor init`.
+    NotSetUp,
 }
 
 /// How long `start` and `restart` wait for the daemon to answer on its
@@ -413,6 +416,9 @@ pub fn render_json(outcome: &ServiceCommandOutcome) -> serde_json::Value {
         ServiceCommandOutcome::Acknowledged => {
             serde_json::json!({"result": names::RESULT_ACKNOWLEDGED})
         }
+        ServiceCommandOutcome::NotSetUp => {
+            serde_json::json!({"result": names::RESULT_NOT_SET_UP})
+        }
     }
 }
 
@@ -540,6 +546,11 @@ pub fn render_text(outcome: &ServiceCommandOutcome) -> String {
             line
         }
         ServiceCommandOutcome::Acknowledged => "service: crash-loop pause acknowledged".to_string(),
+        ServiceCommandOutcome::NotSetUp => {
+            "service: no sync profile yet, so nothing was registered; `vapor init` sets Vapor \
+             up and starts the service"
+                .to_string()
+        }
     }
 }
 
@@ -1233,13 +1244,25 @@ pub fn ensure_supervisor(
 /// job, so no install is left without the one process that restarts a
 /// crashed daemon. It removes nothing: a key set to false by hand
 /// leaves the jobs, and `service status` reports that they disagree.
+///
+/// An install whose `vapor.json` names no profile and has no problem is
+/// not set up: the bootstrap registers nothing, because the first job
+/// comes with the first profile (`vapor init`). A file that cannot be
+/// read, an empty one included, is not that: the daemon starts, syncs
+/// nothing, and says what is wrong with it.
 pub fn bootstrap_with_supervisor(
     manager: &DaemonLifecycleManager,
     installer: &dyn ServiceInstaller,
     supervisor: &dyn ServiceInstaller,
+    configuration: &vapor_shared::config::VaporConfigLoadResult,
     running_build: Option<&str>,
     now: Instant,
 ) -> Result<ServiceCommandOutcome, ServiceCommandError> {
+    if super::refusal::configuration_problems(configuration).is_empty()
+        && vapor_daemon::profiles::resolve_profile_set(configuration).is_unconfigured()
+    {
+        return Ok(ServiceCommandOutcome::NotSetUp);
+    }
     let outcome = dispatch(ServiceCommand::Bootstrap, manager, installer, now)?;
     // The supervisor first: if the replacement below reports an error
     // (a daemon slow to exit), the supervisor is there to finish it.
@@ -2746,6 +2769,7 @@ mod tests {
             &manager,
             installer.as_ref(),
             supervisor.as_ref(),
+            &configuration(r#"{"localRoot":"/tmp/a","cloudRoot":"/tmp/b"}"#).1,
             None,
             Instant::now(),
         )
@@ -2762,6 +2786,71 @@ mod tests {
         assert_eq!(installer.status().expect("status"), ServiceStatus::Stopped);
         assert_eq!(supervisor.operations(), vec!["install", "start"]);
         assert_eq!(supervisor.status().expect("status"), ServiceStatus::Running);
+    }
+
+    /// `vapor.json` with `text` in it (none for `None`), as a load reads
+    /// it. The directory holds the file for as long as the caller keeps it.
+    fn configuration(
+        text: impl Into<Option<&'static str>>,
+    ) -> (
+        tempfile::TempDir,
+        vapor_shared::config::VaporConfigLoadResult,
+    ) {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        if let Some(text) = text.into() {
+            std::fs::write(&path, text).expect("write");
+        }
+        let load = vapor_shared::config::load_from(&path);
+        (temp, load)
+    }
+
+    /// The first job comes with the first profile. A bootstrap on an
+    /// install that names none registers nothing and says so; a file
+    /// that cannot be read (an empty one too), or one whose every
+    /// profile is off, is not such an install.
+    #[test]
+    fn a_bootstrap_registers_nothing_on_an_install_with_no_profile() {
+        let bootstrap = |text: Option<&'static str>| {
+            let installer = fake_installer();
+            let supervisor = fake_installer();
+            let manager = DaemonLifecycleManager::new(
+                installer.clone(),
+                Arc::new(InMemoryAutoLaunchSettingStore::new()),
+            );
+            let outcome = bootstrap_with_supervisor(
+                &manager,
+                installer.as_ref(),
+                supervisor.as_ref(),
+                &configuration(text).1,
+                None,
+                Instant::now(),
+            )
+            .expect("bootstrap");
+            (outcome, installer.operations(), supervisor.operations())
+        };
+        for text in [None, Some("{}"), Some(r#"{"profiles":[]}"#)] {
+            assert_eq!(
+                bootstrap(text),
+                (ServiceCommandOutcome::NotSetUp, vec![], vec![]),
+                "{text:?}"
+            );
+        }
+        for text in [
+            r#"{"localRoot":"/tmp/a","cloudRoot":"/tmp/b"}"#,
+            r#"{"profiles":[{"id":"work","localRoot":"/tmp/a","cloudRoot":"/tmp/b","enabled":false}]}"#,
+            "{ not json",
+            "",
+        ] {
+            let (outcome, daemon, supervisor) = bootstrap(Some(text));
+            assert_eq!(
+                outcome,
+                ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Started),
+                "{text}"
+            );
+            assert_eq!(daemon, vec!["install", "start"], "{text}");
+            assert_eq!(supervisor, vec!["install", "start"], "{text}");
+        }
     }
 
     #[test]
@@ -3392,6 +3481,10 @@ mod tests {
         assert_eq!(
             json_string(&ServiceCommandOutcome::Acknowledged),
             r#"{"result":"acknowledged"}"#
+        );
+        assert_eq!(
+            json_string(&ServiceCommandOutcome::NotSetUp),
+            r#"{"result":"not-set-up"}"#
         );
     }
 

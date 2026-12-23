@@ -18,9 +18,11 @@ enum VaporMain {
 
 struct VaporApp: App {
   private static let mainWindowID = AccessibilityID.mainWindow
+  private static let setupWindowID = AccessibilityID.setupWindow
 
   @NSApplicationDelegateAdaptor private var appDelegate: VaporAppDelegate
   @Environment(\.openWindow) private var openWindow
+  @Environment(\.dismissWindow) private var dismissWindow
   @Environment(\.openSettings) private var openSettings
   @StateObject private var viewModel: AppShellViewModel
   private let logger = StructuredLogger(component: "app-lifecycle")
@@ -49,6 +51,7 @@ struct VaporApp: App {
 
   var body: some Scene {
     let _ = connectMainWindow()
+    let _ = connectSetup()
     let _ = connectSettings()
     Window(viewModel.localized("app_title"), id: Self.mainWindowID) {
       ContentView(viewModel: viewModel)
@@ -71,6 +74,16 @@ struct VaporApp: App {
     // Tall enough for the Overview of two profiles.
     .defaultSize(width: 900, height: 640)
 
+    // The setup of a profile. It opens by itself only at the first start
+    // of an install with no profile; else the menu, the Overview, and
+    // the profile switcher open it.
+    Window(viewModel.localized("setup_window_title"), id: Self.setupWindowID) {
+      SetupWindowContent(viewModel: viewModel)
+    }
+    .defaultLaunchBehavior(.suppressed)
+    .restorationBehavior(.disabled)
+    .windowResizability(.contentSize)
+
     Settings {
       SettingsView(viewModel: viewModel)
     }
@@ -80,6 +93,13 @@ struct VaporApp: App {
   /// `openWindow` out only while it makes the scenes.
   private func connectMainWindow() {
     viewModel.presentMainWindow = { openWindow(id: Self.mainWindowID) }
+  }
+
+  /// The same for the setup window, which also closes from the view
+  /// model when the setup ends.
+  private func connectSetup() {
+    viewModel.presentSetup = { openWindow(id: Self.setupWindowID) }
+    viewModel.dismissSetup = { dismissWindow(id: Self.setupWindowID) }
   }
 
   /// The same for Settings. With no window open the app is in the

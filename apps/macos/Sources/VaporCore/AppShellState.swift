@@ -116,6 +116,8 @@ public enum StateAction: Equatable, Sendable {
   /// Nothing starts sync while the setting is off, so what starts it is
   /// the setting.
   case turnOnStartAtLogin
+  /// No profile exists: the setup makes the first one.
+  case setUp
 }
 
 /// What waits for the user while sync goes on, so the state does not
@@ -336,8 +338,10 @@ public struct AppShellState: Equatable, Codable, Sendable {
         return nil
       }
       return autoLaunchEnabled ? .start : .turnOnStartAtLogin
+    case .notSetUp:
+      return .setUp
     case .error, .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle,
-      .notSetUp, .turnedOff:
+      .turnedOff:
       return nil
     }
   }

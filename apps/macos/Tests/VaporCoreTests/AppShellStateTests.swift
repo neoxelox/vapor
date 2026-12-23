@@ -142,8 +142,11 @@ func eachStateHasTheOneActionThatItNeeds() {
       $0.autoLaunchEnabled = false
     } == .turnOnStartAtLogin)
 
+  // With no profile, the setup is what syncs a folder.
+  #expect(action(.notSetUp) == .setUp)
+
   for syncState in SyncSurfaceState.allCases
-  where ![.folderNotFound, .needsYou, .stopped].contains(syncState) {
+  where ![.folderNotFound, .needsYou, .stopped, .notSetUp].contains(syncState) {
     #expect(action(syncState) { $0.serviceIsStopped = true } == nil)
   }
 }

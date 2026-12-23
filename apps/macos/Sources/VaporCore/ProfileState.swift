@@ -155,11 +155,16 @@ struct InstallState: Equatable {
   private static func state(
     of reading: DaemonReading, profiles: [ProfileState], copy: VaporLocalizedCatalog
   ) -> (SyncSurfaceState, String?) {
-    let stopped = (
-      SyncSurfaceState.stopped,
-      reading.service.autoLaunchEnabled
-        ? nil : copy.text("sync_state_stopped_start_at_login_off_detail")
-    )
+    // With no profile there is nothing that a daemon would sync: the
+    // setup starts it.
+    let stopped =
+      reading.profiles?.isEmpty == true
+      ? (SyncSurfaceState.notSetUp, nil)
+      : (
+        SyncSurfaceState.stopped,
+        reading.service.autoLaunchEnabled
+          ? nil : copy.text("sync_state_stopped_start_at_login_off_detail")
+      )
     switch reading.service.health {
     case .crashLoopPaused:
       return (.needsYou, copy.text("crash_loop_paused_detail"))

@@ -141,7 +141,7 @@ func anInstallWhoseProfilesCannotBeReadSaysSoUntilTheyCan() async throws {
     app.controller.failures["profiles"] =
       damaged == nil
       ? VaporCLIServiceError.timedOut(arguments: [], seconds: 30)
-      : VaporCLIServiceError.refused(arguments: [], reason: "damaged")
+      : VaporCLIServiceError.refused(arguments: [], code: nil, reason: "damaged")
     app.viewModel.setDecisionsOnScreen(true)
     #expect((app.viewModel.decisionsContent == .reading) == (damaged == nil))
     app.viewModel.healthMonitor.readNow()
@@ -188,7 +188,7 @@ func aListThatCannotBeReadSaysWhyInPlaceOfTheOldOne() async throws {
   // The app keeps the profiles that it knows when the file breaks.
   let reason = "vapor.json cannot be read: it is cut off"
   app.controller.failures["questions"] = VaporCLIServiceError.refused(
-    arguments: [], reason: reason)
+    arguments: [], code: nil, reason: reason)
   app.viewModel.readOpenQuestions()
   await app.settleDecisions()
   #expect(app.viewModel.decisionsContent == .unreadable(reason: reason))
@@ -216,7 +216,7 @@ func tryAgainAlsoRepairsTheStateOfTheProfile() async throws {
     .sample(profiles: [.sample(id: "home", runState: "error", decisions: 1)])
   ]
   app.controller.failures["questions"] = VaporCLIServiceError.refused(
-    arguments: [], reason: "vapor.json cannot be read")
+    arguments: [], code: nil, reason: "vapor.json cannot be read")
   app.viewModel.setDecisionsOnScreen(true)
   app.viewModel.healthMonitor.readNow()
   await app.settleDecisions()
@@ -351,7 +351,7 @@ func anAnswerThatFindsABrokenConfigurationWasNotTaken() async throws {
   app.controller.failures = [
     "answer(home 7 keep-local)": AnswerRefused(
       code: "configuration-unreadable", message: reason),
-    "questions": VaporCLIServiceError.refused(arguments: [], reason: reason),
+    "questions": VaporCLIServiceError.refused(arguments: [], code: nil, reason: reason),
   ]
   app.viewModel.answer(asked, with: asked.options[0])
   await app.settleDecisions()

@@ -41,6 +41,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: a_profile_is_checked_before_it_is_written,
         },
+        Scenario {
+            id: "S227",
+            name: "a-new-profile-gets-its-id-from-its-name",
+            proves: "vapor profiles check --stdin --json with a name and no id gives the id that the new profile gets: the name in the letters of an id, or a numbered one when a profile has that id; vapor profiles add takes that id with the name; the check writes nothing",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: a_new_profile_gets_its_id_from_its_name,
+        },
     ]
 }
 
@@ -219,6 +227,56 @@ fn folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(), Failu
     ensure!(
         contents_of(&home.dir)? == before,
         "a look at folders wrote into the runtime directory"
+    );
+    Ok(())
+}
+
+/// "Add profile" asks for a name first; the sign-in and the folder
+/// list of the next steps go by the id that the profile gets.
+fn a_new_profile_gets_its_id_from_its_name(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.skip_oracle("no daemon runs, and no file is in the folders");
+    let home = ctx.primary.clone();
+    let cli = ctx.cli_for(&home);
+    crate::secret_agent::ensure_in_use(&cli)?;
+    let disk = ctx.sandbox.root.join("disk");
+    let at = |name: &str| disk.join(name).display().to_string();
+    cli.ok(&[
+        "profiles",
+        "add",
+        "--local",
+        &at("First"),
+        "--cloud",
+        &at("Cloud/First"),
+    ])?;
+    let before = contents_of(&home.dir)?;
+
+    let id_of = |name: &str| -> Result<Value, Failure> {
+        let report = cli.json_given(
+            &["profiles", "check", "--stdin", "--json"],
+            &json!({ "name": name }),
+        )?;
+        Ok(report["id"].clone())
+    };
+    let id = id_of("Work Files")?;
+    ensure!(
+        id == json!("work-files"),
+        "the id of a new profile comes from its name: {id}"
+    );
+    ensure!(contents_of(&home.dir)? == before, "a check writes nothing");
+    let added = cli.json_given(
+        &["profiles", "add", "--stdin", "--json"],
+        &json!({
+            "id": id, "name": "Work Files", "local": at("Work"), "cloud": at("Cloud/Work"),
+        }),
+    )?;
+    ensure!(
+        added["profile"]["id"] == "work-files" && added["profile"]["name"] == "Work Files",
+        "profiles add takes the id with the name: {added}"
+    );
+    let next = id_of("Work Files")?;
+    ensure!(
+        next == json!("profile-3"),
+        "a name whose id a profile has gives a numbered id: {next}"
     );
     Ok(())
 }

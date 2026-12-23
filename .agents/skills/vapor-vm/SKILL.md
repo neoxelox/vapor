@@ -19,7 +19,8 @@ the driver, and forwards arguments. Three modes:
 2. **One scenario** (`./scripts/vm.sh --only V11`): the loop while
    building or fixing something.
 3. **Manual guest** (`./scripts/vm.sh --guest`): a guest with the
-   build installed and the app started, to look at a change.
+   build installed and the app started in its setup window, to look at
+   a change.
 
 Full process doc: `docs/development/vm-verification.md`. Policy:
 `AGENTS.md §9.9`. Catalog: `./scripts/vm.sh --list`.

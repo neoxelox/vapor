@@ -17,9 +17,14 @@ final class AppFixture {
   let viewModel: AppShellViewModel
 
   /// `vaporJSON` is the configuration file the app finds at its start.
-  init(vaporJSON: String? = nil) throws {
+  /// An app that is not at its `firstStart` opened its setup once
+  /// already, so it does not open it by itself.
+  init(vaporJSON: String? = nil, firstStart: Bool = false) throws {
     store = VaporConfigurationStore(environment: ["VAPOR_DIR": rootURL.path])
     try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+    if !firstStart {
+      AppMemoryStore(vaporDirectoryURL: rootURL).save(AppMemory(setupOffered: true))
+    }
     if let vaporJSON {
       try Data(vaporJSON.utf8).write(
         to: VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL))

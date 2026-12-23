@@ -16,13 +16,15 @@ public struct VaporCLIResult: Equatable, Sendable {
 /// Seam for spawning the bundled `vapor` CLI. Tests substitute a fake
 /// that returns canned JSON; production uses `ProcessVaporCLIRunner`.
 public protocol VaporCLIRunning {
+  /// Blocks its thread until the command ends, so a caller runs it on a
+  /// dispatch queue and never in a task of Swift concurrency.
   func run(arguments: [String]) throws -> VaporCLIResult
-  /// The same, for a command that needs a longer bound than a lifecycle
-  /// round trip: a change of the trash or an answer, which can copy a
-  /// large file, and the browser sign-in, which waits on a person who can
-  /// end it.
+  /// The same, with `input` on the standard input of the command, for a
+  /// command that reads its request there (`--stdin`), and with a bound
+  /// of its own: a change of the trash or an answer can copy a large
+  /// file, and the browser sign-in waits on a person who can end it.
   func run(
-    arguments: [String], timeoutSeconds: Int, cancellation: VaporCLICancellation
+    arguments: [String], input: Data?, timeoutSeconds: Int, cancellation: VaporCLICancellation
   ) throws -> VaporCLIResult
 }
 
@@ -30,8 +32,10 @@ public enum VaporCLIServiceError: Error, Equatable {
   case cliExecutableMissing(path: String)
   case commandFailed(arguments: [String], exitCode: Int32, standardError: String)
   case malformedResponse(arguments: [String], detail: String)
-  /// The command ran and said no, with its reason.
-  case refused(arguments: [String], reason: String)
+  /// The command ran and said no, with its reason. `code` is the code
+  /// of a refusal of the CLI; an answer of the daemon and a file that
+  /// cannot be read have none.
+  case refused(arguments: [String], code: String?, reason: String)
   case timedOut(arguments: [String], seconds: Int)
 }
 
@@ -56,12 +60,12 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
 
   public func run(arguments: [String]) throws -> VaporCLIResult {
     try run(
-      arguments: arguments, timeoutSeconds: Self.timeoutSeconds,
+      arguments: arguments, input: nil, timeoutSeconds: Self.timeoutSeconds,
       cancellation: VaporCLICancellation())
   }
 
   public func run(
-    arguments: [String], timeoutSeconds: Int, cancellation: VaporCLICancellation
+    arguments: [String], input: Data?, timeoutSeconds: Int, cancellation: VaporCLICancellation
   ) throws -> VaporCLIResult {
     guard fileManager.isExecutableFile(atPath: cliExecutableURL.path) else {
       throw VaporCLIServiceError.cliExecutableMissing(path: cliExecutableURL.path)
@@ -75,6 +79,10 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
     let errorPipe = Pipe()
     process.standardOutput = outputPipe
     process.standardError = errorPipe
+    let inputPipe = input.map { _ in Pipe() }
+    if let inputPipe {
+      process.standardInput = inputPipe
+    }
 
     // Drain both pipes concurrently, BEFORE waiting: a child that writes
     // more than the ~64KB pipe buffer (a Rust panic backtrace, verbose
@@ -84,11 +92,17 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
     let outputBox = DataBox()
     let errorBox = DataBox()
     let drains = DispatchGroup()
-    let drainQueue = DispatchQueue(label: "sh.arn.vapor.cli-drain", attributes: .concurrent)
+    // A serial queue for each stream: it gets a thread of its own also
+    // while every thread of the Swift pool is blocked. A concurrent queue
+    // gets none then, and commands that run on that pool would wait
+    // for each other without end.
+    func onItsOwnThread(_ stream: String, _ work: @escaping @Sendable () -> Void) {
+      DispatchQueue(label: "sh.arn.vapor.cli-\(stream)").async(group: drains, execute: work)
+    }
     let outputHandle = outputPipe.fileHandleForReading
     let errorHandle = errorPipe.fileHandleForReading
-    drainQueue.async(group: drains) { outputBox.data = outputHandle.readDataToEndOfFile() }
-    drainQueue.async(group: drains) { errorBox.data = errorHandle.readDataToEndOfFile() }
+    onItsOwnThread("output") { outputBox.data = outputHandle.readDataToEndOfFile() }
+    onItsOwnThread("error") { errorBox.data = errorHandle.readDataToEndOfFile() }
 
     let exited = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in exited.signal() }
@@ -103,6 +117,20 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
       drains.wait()
       throw error
     }
+    if let input, let inputPipe {
+      // Written on a worker, as the outputs are read: a child that
+      // reads its input slowly, or not at all, cannot block this thread
+      // past the bound. A child that ends before it reads all of it
+      // closes the pipe, and the write then fails instead of raising
+      // SIGPIPE in the app; the exit code of the child says what
+      // happened.
+      let inputHandle = inputPipe.fileHandleForWriting
+      _ = fcntl(inputHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
+      onItsOwnThread("input") {
+        try? inputHandle.write(contentsOf: input)
+        try? inputHandle.close()
+      }
+    }
     cancellation.onCancel { process.terminate() }
 
     // Bounded wait; kill a wedged CLI so a hung invocation cannot hang the
@@ -113,7 +141,8 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
       exited.wait()
     }
     // The drains complete once the child exits (or is terminated) and its
-    // pipe write ends close.
+    // pipe write ends close; the write of the input ends with the read
+    // end of the child.
     drains.wait()
 
     if timedOut {
@@ -147,8 +176,8 @@ private final class DataBox: @unchecked Sendable {
 /// interaction, autolaunch persistence, and crash-loop policy; this
 /// class only translates outcomes into Swift values.
 public final class VaporCLIServiceController: LaunchAgentControlling {
-  private let runner: any VaporCLIRunning
-  private let logger: StructuredLogger
+  let runner: any VaporCLIRunning
+  let logger: StructuredLogger
 
   public init(
     runner: any VaporCLIRunning,
@@ -257,7 +286,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     // it cannot be read, which is not an install with no profile.
     guard !response.profiles.isEmpty || response.problems.isEmpty else {
       throw VaporCLIServiceError.refused(
-        arguments: arguments, reason: response.problems.joined(separator: "; "))
+        arguments: arguments, code: nil, reason: response.problems.joined(separator: "; "))
     }
     return response.profiles.map {
       SyncProfile(
@@ -279,7 +308,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     logRun(arguments)
     _ = try output(
       of: runner.run(
-        arguments: arguments,
+        arguments: arguments, input: nil,
         timeoutSeconds: VaporConstants.Provider.browserSignInTimeoutSeconds
           + Self.signInMarginSeconds,
         cancellation: cancellation
@@ -292,18 +321,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let arguments = ["decisions", "list", "--json"]
     let data = try runExpectingSuccess(arguments: arguments)
     let response: DecisionsResponse = try decode(data: data, arguments: arguments)
-    let questions = response.decisions.map {
-      OpenQuestion(
-        profileId: $0.profileId, number: $0.id, kind: $0.kind, scope: $0.scope, path: $0.path,
-        text: $0.question,
-        options: $0.options.map {
-          OpenQuestion.Option(
-            key: $0.key, label: $0.label,
-            loss: $0.loss.flatMap(AnswerLoss.init(rawValue:)) ?? .permanent)
-        },
-        evidence: $0.evidence, mark: $0.mark, createdAtMs: $0.createdAtMs)
-    }
-    return OpenQuestionList(questions: questions, skippedProfiles: response.skippedProfiles)
+    return OpenQuestionList(
+      questions: response.decisions.map(\.openQuestion), skippedProfiles: response.skippedProfiles)
   }
 
   public func timeline() throws -> TimelineEventList {
@@ -358,7 +377,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let arguments = ["ignored", "--profile", profile, "--json"]
     logRun(arguments)
     let result = try runner.run(
-      arguments: arguments, timeoutSeconds: VaporConstants.NotSyncing.ignoredTimeoutSeconds,
+      arguments: arguments, input: nil,
+      timeoutSeconds: VaporConstants.NotSyncing.ignoredTimeoutSeconds,
       cancellation: cancellation)
     let data = try output(of: result, arguments: arguments)
     let response: IgnoredResponse = try decode(data: data, arguments: arguments)
@@ -382,7 +402,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       "--mark=\(question.mark)", "--profile", question.profileId, "--json",
     ]
     let result = try runner.run(
-      arguments: arguments, timeoutSeconds: VaporConstants.Decision.answerTimeoutSeconds,
+      arguments: arguments, input: nil,
+      timeoutSeconds: VaporConstants.Decision.answerTimeoutSeconds,
       cancellation: VaporCLICancellation())
     if let refusal = refusal(in: result) {
       throw AnswerRefused(code: refusal.code, message: refusal.message)
@@ -453,7 +474,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       arguments.append("--empty-trash")
     }
     let result = try runner.run(
-      arguments: arguments, timeoutSeconds: VaporConstants.Uninstall.commandTimeoutSeconds,
+      arguments: arguments, input: nil,
+      timeoutSeconds: VaporConstants.Uninstall.commandTimeoutSeconds,
       cancellation: VaporCLICancellation())
     return try uninstallReport(of: result, arguments: arguments)
   }
@@ -475,7 +497,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   private func changeTrash<Response: Decodable>(_ arguments: [String]) throws -> Response {
     logRun(arguments)
     let result = try runner.run(
-      arguments: arguments, timeoutSeconds: VaporConstants.Trash.commandTimeoutSeconds,
+      arguments: arguments, input: nil, timeoutSeconds: VaporConstants.Trash.commandTimeoutSeconds,
       cancellation: VaporCLICancellation())
     if let refusal = refusal(in: result) {
       if refusal.code == VaporConstants.Trash.refusedChanged {
@@ -518,7 +540,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
     let response: AckResponse = try decode(data: data, arguments: arguments)
     guard response.accepted else {
-      throw VaporCLIServiceError.refused(arguments: arguments, reason: response.note ?? "")
+      throw VaporCLIServiceError.refused(
+        arguments: arguments, code: nil, reason: response.note ?? "")
     }
   }
 
@@ -550,13 +573,13 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   }
 
   /// Mirrors `core/cli/src/commands/refusal.rs::Refusal`.
-  private struct RefusalResponse: Decodable {
+  struct RefusalResponse: Decodable {
     let code: String
     let message: String
   }
 
   /// Mirrors `core/cli/src/commands/decisions.rs::DecisionListReport`.
-  private struct DecisionsResponse: Decodable {
+  struct DecisionsResponse: Decodable {
     struct Option: Decodable {
       let key: String
       let label: String
@@ -574,6 +597,17 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let evidence: JSONValue
       let mark: String
       let createdAtMs: UInt64
+
+      var openQuestion: OpenQuestion {
+        OpenQuestion(
+          profileId: profileId, number: id, kind: kind, scope: scope, path: path, text: question,
+          options: options.map {
+            OpenQuestion.Option(
+              key: $0.key, label: $0.label,
+              loss: $0.loss.flatMap(AnswerLoss.init(rawValue:)) ?? .permanent)
+          },
+          evidence: evidence, mark: mark, createdAtMs: createdAtMs)
+      }
     }
 
     let decisions: [Decision]
@@ -923,6 +957,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       return .relaunchDeferred(.infinity)
     case VaporConstants.ServiceResult.notInstalled:
       return .notInstalled
+    case VaporConstants.ServiceResult.notSetUp:
+      return .notSetUp
     default:
       throw VaporCLIServiceError.malformedResponse(
         arguments: arguments,
@@ -931,7 +967,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
   }
 
-  private func decode<Response: Decodable>(data: Data, arguments: [String]) throws -> Response {
+  func decode<Response: Decodable>(data: Data, arguments: [String]) throws -> Response {
     do {
       return try JSONDecoder().decode(Response.self, from: data)
     } catch {
@@ -942,12 +978,12 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
   }
 
-  private func runExpectingSuccess(arguments: [String]) throws -> Data {
+  func runExpectingSuccess(arguments: [String]) throws -> Data {
     logRun(arguments)
     return try output(of: runner.run(arguments: arguments), arguments: arguments)
   }
 
-  private func logRun(_ arguments: [String]) {
+  func logRun(_ arguments: [String]) {
     logger.debug(
       "Running vapor CLI command",
       metadata: ["arguments": arguments.joined(separator: " ")]
@@ -955,12 +991,13 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   }
 
   /// What a command that ended well wrote to its standard output.
-  private func output(of result: VaporCLIResult, arguments: [String]) throws -> Data {
+  func output(of result: VaporCLIResult, arguments: [String]) throws -> Data {
     // Not logged here: the error holds all of it, and each caller logs
     // it with what it means there.
     guard result.exitCode == 0 else {
       if let refusal = refusal(in: result) {
-        throw VaporCLIServiceError.refused(arguments: arguments, reason: refusal.message)
+        throw VaporCLIServiceError.refused(
+          arguments: arguments, code: refusal.code, reason: refusal.message)
       }
       throw VaporCLIServiceError.commandFailed(
         arguments: arguments,
@@ -973,7 +1010,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
   /// What a command says when it refuses. With `--json` that is an answer
   /// on its standard output, and its standard error is empty.
-  private func refusal(in result: VaporCLIResult) -> RefusalResponse? {
+  func refusal(in result: VaporCLIResult) -> RefusalResponse? {
     guard result.exitCode != 0 else {
       return nil
     }

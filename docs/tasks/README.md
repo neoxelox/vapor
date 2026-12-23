@@ -94,7 +94,6 @@ Status: open. The installed product was used hard in a Mac guest for
 one session, and what it did wrong is in the task files. The owner
 decides the order; this is the order by what a user loses.
 
-- The rest: `macos.md` O-5.
 - Left by the cloud side of the volume boundary of a sync root
   (2026-11-29): `core.md` E-75 (on Linux the look for a disk still
   walks the folder, for a btrfs subvolume), C6-15 (the mounts of a
@@ -108,28 +107,12 @@ decides the order; this is the order by what a user loses.
 Status: pending and unblocked.
 
 - `macos.md` M3-10: the `trash` settings.
-- `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
-  disable, and delete flows; profile-scoped settings (including the
-  per-profile `syncMode` selector and its one-way question); safe
-  disconnect; multi-provider fan-out. The commands underneath are in
-  place: `vapor profiles list|add|enable|disable|rename|set|remove`.
-
-### Wave 9.5: First run and onboarding
-
-Status: pending. The runtime and the CLI side landed: an unconfigured
-install creates nothing, and `vapor init` takes it to a running sync
-from a terminal, with the steps and the order that the app onboarding
-takes.
-
-- `macos.md` O-1 … O-4: the first-run flow: provider for the first
-  profile, sign-in, roots, sync mode, start at login; the gate that
-  opens it while the install is unconfigured; re-entry from Settings
-  for a second profile; copy, logic tests, Tier VM scenarios, and
-  the list of what the owner judges.
-
-The project owner's decision behind it: most real installs will use
-Google Drive, so a pair of filesystem folders created before anyone
-chose is the wrong first impression.
+- `macos.md` M4-1 … M4-5: profiles UX: rename, select, enable,
+  disable, and delete flows, and the create flow from Settings;
+  profile-scoped settings (including the per-profile `syncMode`
+  selector and its one-way question); safe disconnect. The commands
+  underneath are in place:
+  `vapor profiles list|add|enable|disable|rename|set|remove`.
 
 ### Wave 10: macOS distribution hardening
 

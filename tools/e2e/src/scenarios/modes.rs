@@ -71,6 +71,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: one_way_mode_asks_first,
         },
         Scenario {
+            id: "S237",
+            name: "profile-add-gives-the-one-way-question",
+            proves: "vapor profiles add --json of a pull-only profile with no terminal opens the question of the mode and gives it: vapor decisions list has that question, with the same id and mark, and no other; the daemon holds the profile on it and asks no second one; the answer enable with that mark lets the mirror run",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: profile_add_gives_the_one_way_question,
+        },
+        Scenario {
             id: "S67",
             name: "push-only-keeps-its-spelling",
             proves: "in push-only, a file whose name the cloud respells so that only the case changes gets this device's spelling back in the cloud, with no restart and no reconcile request",
@@ -267,7 +275,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S213",
             name: "profile-removal-survives-a-stop",
-            proves: "a removal that the daemon does not end in time answers, shows in vapor profiles list with what it waits for, and keeps its id taken; the next start of the daemon ends it after a SIGKILL, also when vapor.json names the id again, and the new profile starts with no sync index of the old one; when the daemon dies while the command waits, the command ends the removal itself",
+            proves: "a removal that the daemon does not end in time answers, shows in vapor profiles list with what it waits for, and keeps its id taken, also from the id that vapor profiles check gives for a name; the next start of the daemon ends it after a SIGKILL, also when vapor.json names the id again, and the new profile starts with no sync index of the old one; when the daemon dies while the command waits, the command ends the removal itself",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: profile_removal_survives_a_stop,
@@ -565,6 +573,97 @@ fn one_way_mode_asks_first(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     ctx.confirm_one_way(&home)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.local.join("only-here.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_same_content(
+        &home.cloud.join("from-cloud.txt"),
+        &home.local.join("from-cloud.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn profile_add_gives_the_one_way_question(ctx: &mut Ctx) -> Result<(), Failure> {
+    use vapor_shared::constants::decision;
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.local)?;
+    fs::create_dir_all(&home.cloud)?;
+    write_file(&home.local.join("only-here.txt"), "a mirror removes me\n")?;
+    write_file(&home.cloud.join("from-cloud.txt"), "cloud canonical\n")?;
+    let cli = ctx.cli();
+    // The harness gives the command no terminal, so nobody can answer
+    // the question here.
+    let added = cli.json(&[
+        "profiles",
+        "add",
+        "--provider",
+        "filesystem",
+        "--local",
+        &home.local.to_string_lossy(),
+        "--cloud",
+        &home.cloud.to_string_lossy(),
+        "--mode",
+        "pull-only",
+        "--json",
+    ])?;
+    let question = added["question"].clone();
+    ensure!(
+        added["oneWay"] == "asks"
+            && question["kind"] == decision::KIND_ONE_WAY_MODE
+            && question["profileId"] == added["profile"]["id"]
+            && question["choice"].is_null(),
+        "profiles add gives the open question of the mode: {added}"
+    );
+    let the_one_question = |when: &str| -> Result<(), Failure> {
+        let listed = cli.json(&["decisions", "list", "--json"])?;
+        let decisions = listed["decisions"].as_array().cloned().unwrap_or_default();
+        ensure!(
+            decisions.len() == 1
+                && decisions[0]["id"] == question["id"]
+                && decisions[0]["mark"] == question["mark"],
+            "{when}, vapor decisions list has the question of profiles add and no other: {listed}"
+        );
+        Ok(())
+    };
+    the_one_question("before the daemon starts")?;
+
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, false)?;
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "status to say that the mode needs a confirmation",
+        || {
+            cli.status().is_some_and(|status| {
+                status.run.state == "error"
+                    && status
+                        .run
+                        .reason
+                        .contains("pull-only needs your confirmation")
+            })
+        },
+    )?;
+    the_one_question("with the daemon")?;
+    ensure!(
+        home.local.join("only-here.txt").exists(),
+        "an unconfirmed mirror removed a local-only file"
+    );
+
+    let id = question["id"].to_string();
+    let mark = question["mark"].as_str().unwrap_or_default();
+    let profile = added["profile"]["id"].as_str().unwrap_or_default();
+    cli.ok(&[
+        "decisions",
+        "resolve",
+        &id,
+        "--choose",
+        decision::OPTION_ENABLE,
+        "--profile",
+        profile,
+        "--mark",
+        mark,
+    ])?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.wait_absent(&home.local.join("only-here.txt"), CONVERGE_TIMEOUT)?;
     ctx.wait_same_content(
@@ -2218,6 +2317,11 @@ fn profile_removal_survives_a_stop(ctx: &mut Ctx) -> Result<(), Failure> {
         taken.code == Some(1) && taken.stdout.contains("\"removal-open\""),
         "the id is not free before the removal is over: {}",
         taken.combined()
+    );
+    let checked = cli.json(&["profiles", "check", "--name", "Alpha", "--json"])?;
+    ensure!(
+        checked["id"].as_str().is_some_and(|id| id != "alpha"),
+        "a check gives no id whose removal is not over: {checked}"
     );
     ctx.kill_daemon(second)?;
     ensure!(has_state("alpha"), "nothing ran that could end the removal");

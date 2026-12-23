@@ -65,7 +65,7 @@ type Profile = (&'static str, &'static str);
 const HOME: Profile = ("home", "Home");
 const WORK: Profile = ("work", "Work");
 
-const GOOGLE: &str = include_str!("google.py");
+pub(super) const GOOGLE: &str = include_str!("google.py");
 
 /// Runs `body` with the main window open on `profiles`, which all need
 /// a sign-in, and leaves the shared guest as it was.
@@ -337,7 +337,7 @@ fn sign_in_brings_the_app_back(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 /// Runs a step of the stand-in for Google in the guest.
-fn google(ctx: &Ctx, step: &str) -> Result<(), Failure> {
+pub(super) fn google(ctx: &Ctx, step: &str) -> Result<(), Failure> {
     ctx.guest
         .sh_ok(&format!(
             "python3 '{}/{}/google.py' {step}",
@@ -373,11 +373,11 @@ fn accept_and_come_back(ctx: &mut Ctx, profile: &str, shot: &str) -> Result<(), 
     Ok(())
 }
 
-const SAFARI: &str = "com.apple.Safari";
+pub(super) const SAFARI: &str = "com.apple.Safari";
 /// The text of the page that `vapor auth login` answers the browser with.
 const AUTHORIZED_PAGE: &str = "value=Vapor is authorized. You can close this tab.";
 
-fn wait_for_the_front(ctx: &Ctx, app: &str) -> Result<(), Failure> {
+pub(super) fn wait_for_the_front(ctx: &Ctx, app: &str) -> Result<(), Failure> {
     let mut last = None;
     wait_until(
         PROCESS_TIMEOUT,

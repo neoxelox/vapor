@@ -21,6 +21,8 @@ public final class AppShellViewModel: ObservableObject {
   @Published var diagnostics = DiagnosticsPane()
   /// What ends the walk of the ignored paths that runs.
   var ignoredWalk: VaporCLICancellation?
+  /// The setup window, while it is open.
+  @Published public internal(set) var setup: SetupModel?
   let daemonLifecycleManager: DaemonLifecycleManager
   let configurationStore: VaporConfigurationStore
   let localizationStore: VaporLocalizationStore
@@ -60,6 +62,9 @@ public final class AppShellViewModel: ObservableObject {
   public var presentMainWindow: () -> Void = {}
   /// The same for the Settings window.
   public var presentSettings: () -> Void = {}
+  /// The same for the setup window, and the way to close it.
+  public var presentSetup: () -> Void = {}
+  public var dismissSetup: () -> Void = {}
   /// The sidebar items of this build, by their accessibility
   /// identifiers. The app sets them, because the panes are its views.
   public var panes: [String] = []
@@ -70,6 +75,12 @@ public final class AppShellViewModel: ObservableObject {
   /// The user opened the main window in Vapor, and it does not show yet.
   var userOpensMainWindow = false
   var hasScheduledBootstrap = false
+  /// The first read of this start looked whether the setup opens by
+  /// itself.
+  var hasLookedForFirstStart = false
+  /// The start of the app registered nothing because no profile existed.
+  /// The read that finds the first one starts the daemon.
+  var bootstrapFoundNoProfile = false
   /// Changes of the start-at-login setting that have not ended.
   var autoLaunchChangesInProgress = 0
   /// The main queue keeps the readings in their order, so an older one

@@ -52,7 +52,7 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "V58",
             name: "second-start",
             proves: "a first start of Vapor shows no window, and a start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only Settings open",
-            guest: GuestKind::Shared(Start::Unconfigured),
+            guest: GuestKind::Shared(Start::Profile),
             run: second_start,
         },
         Scenario {
@@ -197,7 +197,7 @@ fn second_start(ctx: &mut Ctx) -> Result<(), Failure> {
     hold_for(
         Duration::from_secs(5),
         "a first start shows no window",
-        || ctx.main_window_absent(),
+        || ctx.no_window_open(),
     )?;
     for step in ["second-start", "after-a-close", "with-settings-open"] {
         if step == "with-settings-open" {

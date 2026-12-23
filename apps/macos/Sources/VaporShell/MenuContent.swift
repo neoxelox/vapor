@@ -156,6 +156,8 @@ extension AppShellViewModel {
       startSync()
     case .turnOnStartAtLogin:
       toggleAutoLaunch()
+    case .setUp:
+      openSetup()
     }
   }
 
@@ -181,13 +183,15 @@ extension AppShellViewModel {
       return localized("menubar_start_sync")
     case .turnOnStartAtLogin:
       return localized("menubar_turn_on_start_at_login")
+    case .setUp:
+      return localized("setup_open")
     }
   }
 
   /// Why the last click on the action of the state did not work.
   private func failure(of action: StateAction) -> String? {
     switch action {
-    case .showQuestion, .signIn:
+    case .showQuestion, .signIn, .setUp:
       return nil
     case .acknowledgeCrashLoop:
       return failureSentence(of: [.acknowledgeCrashLoop])

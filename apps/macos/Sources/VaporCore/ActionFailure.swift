@@ -103,7 +103,7 @@ extension VaporLocalizedCatalog {
       return (error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription
     }
     switch error {
-    case .refused(_, let reason) where !reason.isEmpty:
+    case .refused(_, _, let reason) where !reason.isEmpty:
       return reason
     case .commandFailed(_, let exitCode, let standardError):
       return VaporCLIServiceError.message(in: standardError)

@@ -38,7 +38,8 @@ func aFailureWithNoWordsOfTheCLIGetsTheAppsOwn() {
   let catalog = shippedCatalog()
 
   #expect(
-    catalog.reason(for: VaporCLIServiceError.refused(arguments: [], reason: "profile is paused"))
+    catalog.reason(
+      for: VaporCLIServiceError.refused(arguments: [], code: nil, reason: "profile is paused"))
       == "profile is paused")
   #expect(
     catalog.reason(for: VaporCLIServiceError.timedOut(arguments: [], seconds: 30))
@@ -51,7 +52,8 @@ func aFailureWithNoWordsOfTheCLIGetsTheAppsOwn() {
     catalog.reason(for: VaporCLIServiceError.malformedResponse(arguments: [], detail: "x"))
       == unreadable)
   #expect(
-    catalog.reason(for: VaporCLIServiceError.refused(arguments: [], reason: "")) == unreadable)
+    catalog.reason(for: VaporCLIServiceError.refused(arguments: [], code: nil, reason: ""))
+      == unreadable)
   #expect(
     catalog.reason(for: VaporConfigurationStoreError.unreadableFile("/tmp/vapor.json"))
       .contains("/tmp/vapor.json"))
