@@ -138,8 +138,7 @@ fn paths_to_ask(asked: Option<&str>, rules: &[String]) -> Vec<PathBuf> {
 /// A folder under the root whose name ends with the first name of the
 /// first path asked about, when this OS keeps that name as it is
 /// (Windows drops a dot or a space at the end). The prefix keeps it off
-/// the names that the walk for ignore files skips (`.git`, `build`,
-/// `node_modules`).
+/// `.git`, where the walk looks for no ignore file.
 fn nested_folder(root: &Path, first: Option<&PathBuf>) -> PathBuf {
     if let Some(name) = first.and_then(|path| path.iter().next()) {
         let mut named = std::ffi::OsString::from(NESTED);

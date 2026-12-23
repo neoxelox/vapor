@@ -98,7 +98,10 @@ Target modules with heavy coverage expected in `core/daemon`:
   file and folder, and leaves out a file that syncs under another
   name.
 - `path_filter.rs`: gitignore/vaporignore precedence; nested discovery;
-  heavy-dir skip.
+  an ignore file is read exactly where its folder syncs, and a hidden
+  folder is never listed.
+- `rule_glob.rs`: each sign of a rule means what it means in git; the
+  table of the test holds the answers of `git check-ignore`.
 - `event_intents.rs`: compaction; deferred markers; bounded caps.
 - `fs_events.rs`: bridge discipline (platform watch events →
   normalize → filter → recorder); rejection of a path behind a link; path

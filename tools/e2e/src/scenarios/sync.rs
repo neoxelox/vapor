@@ -17,7 +17,9 @@ use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string,
     tree_contains_content, write_file,
 };
+use crate::scenarios::modes::{RULES_NOT_KNOWN, make_unreadable, wait_for_the_held_folder};
 use crate::scenarios::structure::inode_of;
+use crate::wait;
 use crate::{Failure, ensure};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -77,6 +79,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: ignore_rules_decide_one_way,
+        },
+        Scenario {
+            id: "S262",
+            name: "ignore-file-in-a-folder-that-a-rule-shows",
+            proves: "with the rule `!build/`, a folder build syncs by the ignore file in it: a file that it hides stays on this device, at the start and for a live write, and so do a log that a built-in rule hides and a file under a folder whose name has braces, which a rule names; while the ignore file cannot be read the folder waits; when the rule goes, both copies stay as they are, and when it is back an edit made meanwhile goes up",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: ignore_file_in_a_folder_that_a_rule_shows,
         },
         Scenario {
             id: "S144",
@@ -881,6 +891,94 @@ fn ignore_rules_decide_one_way(ctx: &mut Ctx) -> Result<(), Failure> {
         &home.cloud.join("keepers/keep.txt"),
         CONVERGE_TIMEOUT,
     )?;
+    Ok(())
+}
+
+fn ignore_file_in_a_folder_that_a_rule_shows(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (build, build_there) = (home.local.join("build"), home.cloud.join("build"));
+    let shows = home.local.join(".vaporignore");
+    let hides = build.join(".gitignore");
+    write_file(&shows, "!build/\n")?;
+    write_file(&hides, "secret.env\n")?;
+    write_file(&build.join("secret.env"), "TOKEN=not-for-the-cloud\n")?;
+    write_file(&build.join("today.log"), "a log\n")?;
+    write_file(&build.join("app.js"), "one\n")?;
+    // Braces are plain characters in a rule: the folder of a template.
+    let template = "{{cookiecutter.name}}";
+    write_file(&home.local.join(".gitignore"), format!("{template}/.env\n"))?;
+    write_file(&home.local.join(template).join(".env"), "KEY=test\n")?;
+    write_file(&home.local.join(template).join("app.py"), "print(1)\n")?;
+    ctx.oracle_ignore(".env");
+    ctx.start_daemon()?;
+    let arrives = |ctx: &Ctx, name: &str| {
+        ctx.wait_same_content(&build.join(name), &build_there.join(name), CONVERGE_TIMEOUT)
+    };
+    arrives(ctx, "app.js")?;
+    ctx.wait_exists(&home.cloud.join(template).join("app.py"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let in_the_cloud: Vec<PathBuf> = [
+        build_there.join("secret.env"),
+        build_there.join("today.log"),
+        home.cloud.join(template).join(".env"),
+    ]
+    .into_iter()
+    .filter(|path| path.exists())
+    .collect();
+    ensure!(
+        in_the_cloud.is_empty(),
+        "a rule hides these files, and they went to the cloud: {in_the_cloud:?}"
+    );
+
+    // A rule and the file that it hides, written in the same moment.
+    write_file(&hides, "secret.env\n*.key\n")?;
+    write_file(&build.join("id.key"), "not a real key\n")?;
+    write_file(&build.join("lib.js"), "a library\n")?;
+    arrives(ctx, "lib.js")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !build_there.join("id.key").exists(),
+        "a live write that the ignore file in build names went to the cloud"
+    );
+
+    if make_unreadable(ctx, &hides)? {
+        ctx.allow_warning(RULES_NOT_KNOWN);
+        write_file(&build.join("new.js"), "new\n")?;
+        wait_for_the_held_folder(ctx, &build, &hides)?;
+        wait::hold_for(
+            Duration::from_secs(5),
+            "nothing of build goes to the cloud while its ignore file cannot be read",
+            || !build_there.join("new.js").exists() && !build_there.join("id.key").exists(),
+        )?;
+        set_mode(&hides, 0o644)?;
+        arrives(ctx, "new.js")?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+    }
+
+    // Hidden again by the built-in rule: nothing is removed on either
+    // side, and nothing goes up.
+    write_file(&shows, "")?;
+    write_file(&home.local.join("control.txt"), "control\n")?;
+    ctx.wait_exists(&home.cloud.join("control.txt"), CONVERGE_TIMEOUT)?;
+    write_file(&build.join("app.js"), "two, while a rule hides it\n")?;
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&build_there.join("app.js"))? == "one\n"
+            && build_there.join("lib.js").exists()
+            && build.join("lib.js").exists(),
+        "a folder that a rule hides again must stay as it is on both sides"
+    );
+    write_file(&shows, "!build/\n")?;
+    arrives(ctx, "app.js")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for hidden in ["secret.env", "today.log", "id.key"] {
+        ensure!(
+            build.join(hidden).exists() && !build_there.join(hidden).exists(),
+            "build/{hidden} must be on this device only"
+        );
+    }
     Ok(())
 }
 

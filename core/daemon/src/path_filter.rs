@@ -41,7 +41,7 @@ impl EventPathFilterOptions {
 fn parse_rule_lines(rules: &[String]) -> Vec<String> {
     rules
         .iter()
-        .map(|rule| rule.trim())
+        .map(|rule| trim_rule(rule))
         .filter(|rule| !rule.is_empty())
         .map(ToOwned::to_owned)
         .collect()
@@ -65,20 +65,32 @@ struct CompiledRule {
     origin: Option<(PathBuf, usize)>,
 }
 
-/// One glob of a rule. A rule that ends in `/` names folders: its
-/// `folder_only` glob matches the folder itself and applies to a folder
-/// only, so `build/` does not hide a file named `build`. The glob for
-/// what lies under the folder (`build/**`) applies to every path.
+/// One glob of a rule.
 #[derive(Debug)]
 struct RuleGlob {
     glob: Glob,
-    folder_only: bool,
+    reach: GlobReach,
+}
+
+/// What a glob says about a path that it matches.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum GlobReach {
+    /// The rule names the path.
+    Path,
+    /// The rule names the path when it is a folder: a rule that ends in
+    /// `/`, so `build/` does not hide a file named `build`.
+    Folder,
+    /// The rule names a folder above the path. A hidden folder hides what
+    /// is under it. A `!` rule shows what it names and nothing else: with
+    /// `!build/`, a file in `build` that another rule hides stays hidden.
+    Below,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct GlobOwner {
     rule: usize,
-    folder_only: bool,
+    action: RuleAction,
+    reach: GlobReach,
 }
 
 #[derive(Debug)]
@@ -325,6 +337,19 @@ struct RuleMatcher {
     sets: Vec<(GlobSet, Vec<GlobOwner>)>,
 }
 
+/// The last rules that match one path.
+#[derive(Clone, Copy, Debug, Default)]
+struct LastMatches {
+    /// The last rule that names the path when it is a file.
+    as_file: Option<usize>,
+    /// The last rule that names the path when it is a folder.
+    as_folder: Option<usize>,
+    /// The last ignore rule that names a folder above the path.
+    hides_above: Option<usize>,
+    /// The last `!` rule that names a folder above the path.
+    shows_above: Option<usize>,
+}
+
 impl RuleMatcher {
     /// The sets for `rules`, at most `globs_per_set` globs each, and the
     /// rules left out: those with a glob that does not build even in a
@@ -348,7 +373,8 @@ impl RuleMatcher {
                     compiled.globs.iter().map(move |rule_glob| {
                         let owner = GlobOwner {
                             rule,
-                            folder_only: rule_glob.folder_only,
+                            action: compiled.action,
+                            reach: rule_glob.reach,
                         };
                         (&rule_glob.glob, owner)
                     })
@@ -364,6 +390,29 @@ impl RuleMatcher {
             }
             left_out.extend(failed);
         }
+    }
+
+    fn last_matches(&self, normalized: &str) -> LastMatches {
+        let mut last = LastMatches::default();
+        let candidate = Candidate::new(normalized);
+        for (set, owners) in &self.sets {
+            for glob_index in set.matches_candidate(&candidate) {
+                let owner = owners[glob_index];
+                let rule = Some(owner.rule);
+                match owner.reach {
+                    GlobReach::Path => {
+                        last.as_file = last.as_file.max(rule);
+                        last.as_folder = last.as_folder.max(rule);
+                    }
+                    GlobReach::Folder => last.as_folder = last.as_folder.max(rule),
+                    GlobReach::Below => match owner.action {
+                        RuleAction::Ignore => last.hides_above = last.hides_above.max(rule),
+                        RuleAction::Allow => last.shows_above = last.shows_above.max(rule),
+                    },
+                }
+            }
+        }
+        last
     }
 }
 
@@ -398,62 +447,45 @@ fn build_sets(
     }
 }
 
-/// The last rule that matches one path: read as a file, and read as a
-/// folder. `None` when no rule matches. The two differ only where a
-/// folder rule names the path itself.
-fn winning_rules(matcher: &RuleMatcher, normalized: &str) -> (Option<usize>, Option<usize>) {
-    let mut as_file: Option<usize> = None;
-    let mut as_folder: Option<usize> = None;
-    let candidate = Candidate::new(normalized);
-    for (set, owners) in &matcher.sets {
-        for glob_index in set.matches_candidate(&candidate) {
-            let owner = owners[glob_index];
-            as_folder = as_folder.max(Some(owner.rule));
-            if !owner.folder_only {
-                as_file = as_file.max(Some(owner.rule));
-            }
-        }
-    }
-    (as_file, as_folder)
-}
-
 /// The rule that takes the path `normalized` (relative to the watch
 /// root) out of scope, or `None` when the path is in scope. `is_folder`
-/// is asked only when a folder rule names the path itself.
+/// is asked only when the kind of the path decides.
 ///
-/// A negation follows git's rule: a path under an excluded folder
-/// cannot be included again. The watcher and the reconcile walk both
-/// decide here, so a file is in scope for both or for neither.
+/// The rules mean what they mean in git. The last rule that names a path
+/// decides it, and a path under a hidden folder is hidden, whatever
+/// names it. The watcher and the reconcile walk both decide here, so a
+/// file is in scope for both or for neither.
 fn ignoring_rule(
     rules: &[CompiledRule],
     matcher: &RuleMatcher,
     normalized: &str,
     is_folder: &dyn Fn() -> bool,
 ) -> Option<usize> {
-    let is_ignore =
-        |winner: Option<usize>| winner.filter(|index| rules[*index].action == RuleAction::Ignore);
-    let own = match winning_rules(matcher, normalized) {
-        (as_file, as_folder) if as_file == as_folder => as_file,
-        (as_file, as_folder) => {
-            if is_folder() {
-                as_folder
-            } else {
-                as_file
-            }
+    let hides = |rule: &usize| rules[*rule].action == RuleAction::Ignore;
+    let own = matcher.last_matches(normalized);
+    if own.hides_above.is_some() {
+        // One look at the whole path is enough, unless a later `!` rule
+        // names a folder above it too. Then it can be the same folder, and
+        // the folders are asked one by one.
+        if own.hides_above > own.shows_above {
+            return own.hides_above;
         }
-    };
-    // Every ignore rule also matches what lies under the path it names.
-    // A path that no rule matches is under no ignored folder.
-    let winner = own?;
-    if rules[winner].action == RuleAction::Ignore {
-        return Some(winner);
+        let hidden_above = normalized.match_indices('/').find_map(|(end, _)| {
+            matcher
+                .last_matches(&normalized[..end])
+                .as_folder
+                .filter(hides)
+        });
+        if hidden_above.is_some() {
+            return hidden_above;
+        }
     }
-    // A negation matched. It includes the path again unless a folder
-    // above it is excluded.
-    normalized.match_indices('/').find_map(|(end, _)| {
-        let (_, as_folder) = winning_rules(matcher, &normalized[..end]);
-        is_ignore(as_folder)
-    })
+    let named_by = if own.as_file != own.as_folder && is_folder() {
+        own.as_folder
+    } else {
+        own.as_file
+    };
+    named_by.filter(hides)
 }
 
 impl EventPathFilter {
@@ -481,35 +513,18 @@ impl EventPathFilter {
         read_ignore_files: bool,
         globs_per_set: usize,
     ) -> Self {
-        let mut rules = Vec::new();
-
-        append_user_rules(&mut rules, &options.pre_user_rules);
-
-        let mut gitignore_file_count = 0usize;
-        let mut vaporignore_file_count = 0usize;
-        let mut found = FoundIgnoreFiles::default();
-
-        if read_ignore_files && options.use_gitignore {
-            gitignore_file_count = append_rules_from_file_tree(
-                &mut rules,
-                watch_root,
-                constants::filtering::GIT_IGNORE_FILE_NAME,
-                &mut found,
-                globs_per_set,
-            );
-        }
-
-        if read_ignore_files && options.use_vaporignore {
-            vaporignore_file_count = append_rules_from_file_tree(
-                &mut rules,
-                watch_root,
-                constants::filtering::VAPOR_IGNORE_FILE_NAME,
-                &mut found,
-                globs_per_set,
-            );
-        }
-
-        append_user_rules(&mut rules, &options.post_user_rules);
+        let first = RuleSet::of_user_rules(&options.pre_user_rules, globs_per_set);
+        let last = RuleSet::of_user_rules(&options.post_user_rules, globs_per_set);
+        let mut found = if read_ignore_files {
+            FoundIgnoreFiles::under(watch_root, options, &first, &last, globs_per_set)
+        } else {
+            FoundIgnoreFiles::default()
+        };
+        let rules = found.take_rules(first, last);
+        let files_named = |file_name: &str| {
+            let is_one = |path: &&PathBuf| path.file_name().is_some_and(|name| name == file_name);
+            found.states.keys().filter(is_one).count().to_string()
+        };
 
         logging::info(
             "Initialized filesystem path filter",
@@ -527,8 +542,15 @@ impl EventPathFilter {
                     "post_user_rule_count",
                     options.post_user_rules.len().to_string(),
                 ),
-                ("gitignore_file_count", gitignore_file_count.to_string()),
-                ("vaporignore_file_count", vaporignore_file_count.to_string()),
+                (
+                    "gitignore_file_count",
+                    files_named(constants::filtering::GIT_IGNORE_FILE_NAME),
+                ),
+                (
+                    "vaporignore_file_count",
+                    files_named(constants::filtering::VAPOR_IGNORE_FILE_NAME),
+                ),
+                ("folders_listed", found.folders_listed.to_string()),
             ],
         );
 
@@ -557,23 +579,14 @@ impl EventPathFilter {
             );
         }
         let folded = folded_ignore_matcher(&rules, &left_out, globs_per_set, build_glob_set);
-        let mut filter = Self {
+        Self {
             watch_root: watch_root.to_path_buf(),
             rules,
             matcher,
             folded,
             ignore_files: found.states,
-            unknown_rules: Default::default(),
-        };
-        // The read for the first kind of ignore file enters a folder
-        // that a rule read after it hides. Nothing in such a folder
-        // syncs, so its own rules decide nothing.
-        found.unknown_rules.retain(|_, here| {
-            here.retain(|why| !filter.should_ignore_kind(&why.folder, true));
-            !here.is_empty()
-        });
-        filter.unknown_rules = found.unknown_rules;
-        filter
+            unknown_rules: found.unknown_rules,
+        }
     }
 
     /// Whether the rules of some folder are not known.
@@ -818,7 +831,11 @@ impl EventPathFilter {
                             RuleAction::Ignore => '-',
                             RuleAction::Allow => '+',
                         },
-                        if rule_glob.folder_only { "d:" } else { ":" },
+                        match rule_glob.reach {
+                            GlobReach::Path => ":",
+                            GlobReach::Folder => "d:",
+                            GlobReach::Below => "b:",
+                        },
                         rule_glob.glob.glob()
                     )
                 })
@@ -877,149 +894,230 @@ fn is_internal_name(name: &str) -> bool {
         || constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES.contains(&name)
 }
 
+/// Rules that stand together: those of one ignore file, or one list of
+/// `vapor.json`.
+struct RuleSet {
+    rules: Vec<CompiledRule>,
+    globs_per_set: usize,
+    /// Built at the first question: most ignore files are in a folder
+    /// with no folder to ask about.
+    matcher: std::cell::OnceCell<RuleMatcher>,
+}
+
+impl RuleSet {
+    fn new(rules: Vec<CompiledRule>, globs_per_set: usize) -> Self {
+        Self {
+            rules,
+            globs_per_set,
+            matcher: Default::default(),
+        }
+    }
+
+    fn of_user_rules(user_rules: &[String], globs_per_set: usize) -> Self {
+        let mut rules = Vec::new();
+        append_user_rules(&mut rules, user_rules);
+        Self::new(rules, globs_per_set)
+    }
+
+    /// What the last of these rules that names the folder `normalized`
+    /// does with it; `None` when none names it.
+    fn decides_folder(&self, normalized: &str) -> Option<RuleAction> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        // A rule left out here is left out of the filter too, which says
+        // so.
+        let matcher = self
+            .matcher
+            .get_or_init(|| RuleMatcher::build(&self.rules, self.globs_per_set).0);
+        let named_by = matcher.last_matches(normalized).as_folder?;
+        Some(self.rules[named_by].action)
+    }
+}
+
+/// The rules that the ignore files of one folder give.
+struct FolderRules {
+    folder: PathBuf,
+    /// The nearest folder above that gives rules, as its place in
+    /// [`FoundIgnoreFiles::folders`].
+    above: Option<usize>,
+    gitignore: RuleSet,
+    vaporignore: RuleSet,
+}
+
 /// What a read of the ignore files of a tree found.
 #[derive(Default)]
 struct FoundIgnoreFiles {
+    /// The folders that give rules.
+    folders: Vec<FolderRules>,
     /// Each ignore file with the state it had before its read: one that
     /// changes during the read then differs from what is recorded, and
     /// is read again.
     states: std::collections::BTreeMap<PathBuf, IgnoreFileState>,
     unknown_rules: UnknownRulesByFolder,
+    folders_listed: usize,
 }
 
 impl FoundIgnoreFiles {
-    fn add_unknown(&mut self, why: UnknownRules) {
-        let known = self
-            .unknown_rules
-            .entry(lookup_key(&why.folder))
-            .or_default();
-        // The read for each kind of ignore file lists every folder.
-        if !known.contains(&why) {
-            known.push(why);
+    /// Reads the ignore files under `watch_root` from the top down, and
+    /// enters only the folders that sync. The rules that can name a
+    /// folder are the ones of `vapor.json` (`first` and `last`) and those
+    /// of the ignore files above it, so all of them are known when the
+    /// folder is judged. A hidden folder costs nothing, however large it
+    /// is, and a package in it cannot bring its own files back.
+    fn under(
+        watch_root: &Path,
+        options: &EventPathFilterOptions,
+        first: &RuleSet,
+        last: &RuleSet,
+        globs_per_set: usize,
+    ) -> Self {
+        let mut found = Self::default();
+        let mut pending = vec![(watch_root.to_path_buf(), None)];
+        while let Some((folder, above)) = pending.pop() {
+            found.folders_listed += 1;
+            let entries = match list_folder(&folder) {
+                Listed::Entries(entries) => entries,
+                Listed::Gone => continue,
+                Listed::Refused(cause) => {
+                    found.add_unknown(UnknownRules::unlisted_folder(&folder, cause));
+                    continue;
+                }
+            };
+            let mut rules_of = |used: bool, file_name: &str| {
+                let is_there = used
+                    && entries.iter().any(|(path, file_type)| {
+                        path.file_name().is_some_and(|name| name == file_name)
+                            && (file_type.is_file() || file_type.is_symlink())
+                    });
+                match is_there {
+                    true => found.read(watch_root, &folder, folder.join(file_name)),
+                    false => Vec::new(),
+                }
+            };
+            let gitignore = rules_of(
+                options.use_gitignore,
+                constants::filtering::GIT_IGNORE_FILE_NAME,
+            );
+            let vaporignore = rules_of(
+                options.use_vaporignore,
+                constants::filtering::VAPOR_IGNORE_FILE_NAME,
+            );
+            let nearest = if gitignore.is_empty() && vaporignore.is_empty() {
+                above
+            } else {
+                found.folders.push(FolderRules {
+                    folder,
+                    above,
+                    gitignore: RuleSet::new(gitignore, globs_per_set),
+                    vaporignore: RuleSet::new(vaporignore, globs_per_set),
+                });
+                Some(found.folders.len() - 1)
+            };
+            for (path, file_type) in entries {
+                if file_type.is_dir()
+                    && !is_git_folder(&path)
+                    && !is_internal_artifact(&path)
+                    && found.let_sync(watch_root, &path, nearest, first, last)
+                {
+                    pending.push((path, nearest));
+                }
+            }
         }
+        found
     }
-}
 
-fn append_rules_from_file_tree(
-    rules: &mut Vec<CompiledRule>,
-    watch_root: &Path,
-    file_name: &str,
-    found: &mut FoundIgnoreFiles,
-    globs_per_set: usize,
-) -> usize {
-    // Mirror git: never read an ignore file inside a directory that the
-    // rules compiled so far already exclude. Otherwise a third-party
-    // ignore file (e.g. a vendored `.gitignore` with a `!keep` negation)
-    // inside a user-excluded `vendor/` could re-include content the user
-    // opted out of, and the walk would descend huge excluded trees.
-    // A rule left out here is left out of the filter too, which says so.
-    let (matcher, _) = RuleMatcher::build(rules, globs_per_set);
-    let is_ignored_dir = |dir: &Path| {
-        let Ok(relative_path) = dir.strip_prefix(watch_root) else {
-            return false;
-        };
-        let normalized = normalize_relative_path(relative_path);
-        !normalized.is_empty() && ignoring_rule(rules, &matcher, &normalized, &|| true).is_some()
-    };
-    let ignore_files = collect_ignore_files(watch_root, file_name, &is_ignored_dir, found);
-    for ignore_file in &ignore_files {
-        let state = ignore_file_state(ignore_file);
-        let read = read_ignore_file(ignore_file);
+    /// The rules of the ignore file at `path` in `folder`.
+    fn read(&mut self, watch_root: &Path, folder: &Path, path: PathBuf) -> Vec<CompiledRule> {
+        let mut rules = Vec::new();
+        let state = ignore_file_state(&path);
+        let read = read_ignore_file(&path);
         // No rule was read from a file that left before its read, and one
         // that is put back can have the state that this one had.
         if let Some(state) = state
             && !matches!(read, IgnoreFileRead::Gone)
         {
-            found.states.insert(ignore_file.clone(), state);
+            self.states.insert(path.clone(), state);
         }
         match read {
             IgnoreFileRead::Read(bytes) => {
-                append_rules_from_bytes(rules, watch_root, ignore_file, &bytes);
+                append_rules_from_bytes(&mut rules, watch_root, &path, &bytes);
             }
             IgnoreFileRead::Gone => {}
-            IgnoreFileRead::Refused(cause) => {
-                found.add_unknown(UnknownRules {
-                    folder: ignore_file.parent().unwrap_or(watch_root).to_path_buf(),
-                    ignore_file: Some(ignore_file.clone()),
-                    cause,
-                });
-            }
+            IgnoreFileRead::Refused(cause) => self.add_unknown(UnknownRules {
+                folder: folder.to_path_buf(),
+                ignore_file: Some(path),
+                cause,
+            }),
         }
+        rules
     }
 
-    ignore_files.len()
-}
-
-fn collect_ignore_files(
-    watch_root: &Path,
-    file_name: &str,
-    is_ignored_dir: &dyn Fn(&Path) -> bool,
-    found: &mut FoundIgnoreFiles,
-) -> Vec<PathBuf> {
-    let mut discovered = Vec::new();
-    let mut pending = vec![watch_root.to_path_buf()];
-
-    while let Some(directory) = pending.pop() {
-        let entries = match list_folder(&directory) {
-            Listed::Entries(entries) => entries,
-            Listed::Gone => continue,
-            Listed::Refused(cause) => {
-                found.add_unknown(UnknownRules::unlisted_folder(&directory, cause));
-                continue;
-            }
+    /// Whether the rules let the folder at `path` sync, in a folder that
+    /// syncs itself. `nearest` is the place in [`Self::folders`] of the
+    /// nearest folder above it that gives rules. The rules are asked from
+    /// the last one to the first, in the order in which
+    /// [`Self::take_rules`] puts them.
+    fn let_sync(
+        &self,
+        watch_root: &Path,
+        path: &Path,
+        nearest: Option<usize>,
+        first: &RuleSet,
+        last: &RuleSet,
+    ) -> bool {
+        let Ok(relative_path) = path.strip_prefix(watch_root) else {
+            return true;
         };
-        for (path, file_type) in entries {
-            let name = path.file_name().and_then(|name| name.to_str());
-            if file_type.is_dir() {
-                // Never descend into (or read ignore files under) a
-                // directory the rules already exclude.
-                if !is_heavy_ignore_discovery_skip_dir(name) && !is_ignored_dir(&path) {
-                    pending.push(path);
-                }
-            } else if name == Some(file_name) && (file_type.is_file() || file_type.is_symlink()) {
-                discovered.push(path);
-            }
-        }
+        let normalized = normalize_relative_path(relative_path);
+        let folders_above = || {
+            std::iter::successors(nearest, |place| self.folders[*place].above)
+                .map(|place| &self.folders[place])
+        };
+        let decision = std::iter::once(last)
+            .chain(folders_above().map(|folder| &folder.vaporignore))
+            .chain(folders_above().map(|folder| &folder.gitignore))
+            .chain(std::iter::once(first))
+            .find_map(|rules| rules.decides_folder(&normalized));
+        decision != Some(RuleAction::Ignore)
     }
 
-    discovered.sort_by(|left, right| {
-        let left_depth = left.components().count();
-        let right_depth = right.components().count();
-        left_depth
-            .cmp(&right_depth)
-            .then_with(|| left.as_os_str().cmp(right.as_os_str()))
-    });
-    discovered
+    /// All rules in the order in which they apply: `first`, each
+    /// `.gitignore`, each `.vaporignore`, `last`. The file of a folder
+    /// comes before those of the folders in it.
+    fn take_rules(&mut self, first: RuleSet, last: RuleSet) -> Vec<CompiledRule> {
+        let mut folders = std::mem::take(&mut self.folders);
+        folders.sort_by_cached_key(|rules| {
+            (
+                rules.folder.components().count(),
+                rules.folder.as_os_str().to_os_string(),
+            )
+        });
+        let (gitignore, vaporignore): (Vec<_>, Vec<_>) = folders
+            .into_iter()
+            .map(|folder| (folder.gitignore.rules, folder.vaporignore.rules))
+            .unzip();
+        std::iter::once(first.rules)
+            .chain(gitignore)
+            .chain(vaporignore)
+            .chain(std::iter::once(last.rules))
+            .flatten()
+            .collect()
+    }
+
+    fn add_unknown(&mut self, why: UnknownRules) {
+        self.unknown_rules
+            .entry(lookup_key(&why.folder))
+            .or_default()
+            .push(why);
+    }
 }
 
-/// Directory-name matcher used to skip heavy subtrees during startup ignore-file
-/// discovery. This is intentionally narrow and mirrors the most impactful
-/// entries from `DEFAULT_PRE_IGNORE_RULES`; matched subtrees are still covered
-/// by the default ignore rules, so skipping them here only avoids a multi-minute
-/// directory walk on massive dependency folders, not correctness. `.git`
-/// is the one exception: it syncs by default (not rule-ignored) but never
-/// carries user ignore files, so discovery still skips walking it.
-pub(crate) fn is_heavy_ignore_discovery_skip_dir(name: Option<&str>) -> bool {
-    const SKIP_DIRS: &[&str] = &[
-        ".git",
-        ".npm",
-        ".parcel-cache",
-        ".pnpm-store",
-        ".turbo",
-        ".vite",
-        ".yarn",
-        "build",
-        "coverage",
-        "dist",
-        "node_modules",
-        "out",
-        "storybook-static",
-        "target",
-    ];
-    let Some(name) = name else {
-        return false;
-    };
-    SKIP_DIRS.contains(&name)
+/// Whether `path` names the folder of a git repository. It syncs, and it
+/// has many folders and no ignore file of the user, so none is looked
+/// for in it.
+pub(crate) fn is_git_folder(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".git")
 }
 
 fn append_rules_from_bytes(
@@ -1043,6 +1141,8 @@ fn append_rules_from_bytes(
     // hides `etude.txt`, as in git.
     let mut lines_not_text = 0usize;
     for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
+        // The end of a line that Windows writes.
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         let mut rule = String::with_capacity(line.len());
         for chunk in line.utf8_chunks() {
             rule.push_str(chunk.valid());
@@ -1117,8 +1217,37 @@ fn append_rule_line(
     }
 }
 
+/// `line` without the white space around its rule. As in git, a space at
+/// the end is a part of the rule when a `\` stands before it. So is a
+/// carriage return, which ends the name of the file with the icon of a
+/// folder on a Mac.
+///
+/// Empty for a `!` rule in a form in which git reads another name: with
+/// other white space around it, or with `//` at an end. An ignore rule in
+/// such a form still hides what it seems to name, so in doubt a file
+/// stays hidden.
+fn trim_rule(line: &str) -> &str {
+    let from_the_rule = line.trim_start();
+    let end = from_the_rule.trim_end_matches(|sign: char| sign.is_whitespace() && sign != '\r');
+    let escapes = end.len() - end.trim_end_matches('\\').len();
+    let after = &from_the_rule[end.len()..];
+    let rule = match after.chars().next() {
+        Some(space) if escapes % 2 == 1 => &from_the_rule[..end.len() + space.len_utf8()],
+        _ => end,
+    };
+    let Some(shown) = rule.strip_prefix('!') else {
+        return rule;
+    };
+    let names_another_path_in_git = from_the_rule.len() < line.len()
+        || after.chars().any(|sign| sign != ' ')
+        || shown.starts_with(char::is_whitespace)
+        || shown.starts_with("//")
+        || shown.ends_with("//");
+    if names_another_path_in_git { "" } else { rule }
+}
+
 fn parse_rule_line(raw_line: &str) -> Option<(RuleAction, String)> {
-    let trimmed = raw_line.trim();
+    let trimmed = trim_rule(raw_line);
     if trimmed.is_empty() {
         return None;
     }
@@ -1136,7 +1265,6 @@ fn parse_rule_line(raw_line: &str) -> Option<(RuleAction, String)> {
     }
 
     if let Some(unignore_pattern) = trimmed.strip_prefix('!') {
-        let unignore_pattern = unignore_pattern.trim();
         if unignore_pattern.is_empty() {
             return None;
         }
@@ -1173,7 +1301,7 @@ fn folded_ignore_matcher(
                 .ok()?;
             globs.push(RuleGlob {
                 glob,
-                folder_only: rule_glob.folder_only,
+                reach: rule_glob.reach,
             });
         }
         folded.push(CompiledRule {
@@ -1192,23 +1320,16 @@ fn compile_rule(
     raw_pattern: &str,
     base_directory: Option<&Path>,
 ) -> Result<CompiledRule, String> {
-    // Git semantics: a non-negated bare pattern (`target`, `/build`) also
-    // excludes the directory's whole subtree, not just an entry named
-    // `target`. Emit the descendant glob for ignore rules so
-    // `target/debug/app.o` is filtered even without a trailing slash. A
-    // negation (allow) rule only re-includes the named path, so it does
-    // not get the blanket descendant expansion.
-    let emit_descendants = matches!(action, RuleAction::Ignore);
-    let patterns = expand_glob_patterns(raw_pattern, base_directory, emit_descendants)?;
+    let patterns = expand_glob_patterns(raw_pattern, base_directory)?;
     let mut globs = Vec::with_capacity(patterns.len());
 
-    for (pattern, folder_only) in patterns {
+    for (pattern, reach) in patterns {
         let glob = GlobBuilder::new(&pattern)
             .literal_separator(true)
             .backslash_escape(true)
             .build()
             .map_err(|error| error.to_string())?;
-        globs.push(RuleGlob { glob, folder_only });
+        globs.push(RuleGlob { glob, reach });
     }
 
     Ok(CompiledRule {
@@ -1222,14 +1343,12 @@ fn compile_rule(
     })
 }
 
-/// The glob patterns of one rule, each with whether it applies to a
-/// folder only: the pattern for the path itself when the rule ends in
-/// `/`.
+/// The glob patterns of one rule, each with its reach. A rule with no `/`
+/// at its end can name a folder too (`target`, `/build`).
 fn expand_glob_patterns(
     raw_pattern: &str,
     base_directory: Option<&Path>,
-    emit_descendants: bool,
-) -> Result<Vec<(String, bool)>, String> {
+) -> Result<Vec<(String, GlobReach)>, String> {
     let anchored = raw_pattern.starts_with('/');
     let directory_only = raw_pattern.ends_with('/');
 
@@ -1246,11 +1365,12 @@ fn expand_glob_patterns(
     }
 
     let has_separator = body.contains('/');
+    let body = crate::rule_glob::glob_of(body)?;
 
     let mut stems = if anchored || has_separator {
-        vec![body.to_string()]
+        vec![body]
     } else {
-        vec![body.to_string(), format!("**/{body}")]
+        vec![format!("**/{body}"), body]
     };
     stems.sort();
     stems.dedup();
@@ -1267,15 +1387,28 @@ fn expand_glob_patterns(
             }
         }
 
-        patterns.push((resolved.clone(), directory_only));
-        if directory_only || emit_descendants {
-            patterns.push((format!("{resolved}/**"), false));
-        }
+        patterns.push((below(&resolved), GlobReach::Below));
+        let reach = if directory_only {
+            GlobReach::Folder
+        } else {
+            GlobReach::Path
+        };
+        patterns.push((resolved, reach));
     }
 
     patterns.sort();
     patterns.dedup();
     Ok(patterns)
+}
+
+/// The glob for what is under each path that `glob` names.
+fn below(glob: &str) -> String {
+    match glob.strip_suffix("**") {
+        // `logs/**` names each path under `logs` itself. With one more
+        // `/**` it would still match those.
+        Some(start) if start.is_empty() || start.ends_with('/') => format!("{start}*/**"),
+        _ => format!("{glob}/**"),
+    }
 }
 
 /// `path` with `/` between its names, the separator of the rules. A
@@ -1303,6 +1436,7 @@ fn escape_glob(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use tempfile::TempDir;
 
     #[test]
@@ -1809,32 +1943,316 @@ mod tests {
         assert!(filter.should_ignore(&watch_root.join("coverage/keep.txt")));
     }
 
+    /// Writes each file, with the folders above it.
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("create folders");
+            fs::write(path, text).expect("write a file");
+        }
+    }
+
+    fn rules(rules: &[&str]) -> Vec<String> {
+        rules.iter().map(|rule| rule.to_string()).collect()
+    }
+
+    /// A rule that lets a folder with a hidden name sync can stand in each
+    /// place that holds rules, also in one that is read after the ignore
+    /// file of that folder would have its turn.
     #[test]
-    fn ignore_file_discovery_skips_heavy_dependency_directories() {
-        let (_watch_root_guard, watch_root) = create_test_directory();
-        fs::create_dir_all(watch_root.join("node_modules/pkg/deep"))
-            .expect("failed to create node_modules tree");
-        fs::write(
-            watch_root.join("node_modules/pkg/deep/.gitignore"),
-            "leaked-rule/\n",
-        )
-        .expect("failed to write .gitignore inside node_modules");
-        fs::create_dir_all(watch_root.join("src")).expect("failed to create src dir");
-        fs::write(watch_root.join("src/.gitignore"), "real-rule/\n")
-            .expect("failed to write src .gitignore");
+    fn an_ignore_file_counts_in_each_folder_that_the_rules_let_sync() {
+        for folder in ["build", "node_modules", "vendor", "app/target"] {
+            let name = folder.rsplit('/').next().expect("a name");
+            let show = format!("!{name}/\n");
+            for place in [".gitignore", ".vaporignore", "vapor.json"] {
+                let (_guard, root) = create_test_directory();
+                write_files(
+                    &root,
+                    &[
+                        (&format!("{folder}/.gitignore"), "secret.env\n"),
+                        (&format!("{folder}/pkg/.vaporignore"), "*.key\n"),
+                    ],
+                );
+                let mut options = EventPathFilterOptions::default();
+                if place == "vapor.json" {
+                    options.post_user_rules = vec![show.trim().to_string()];
+                } else {
+                    write_files(&root, &[(place, &show)]);
+                }
+                let hides = |options: &EventPathFilterOptions, path: &str| {
+                    EventPathFilter::for_watch_root(&root, options)
+                        .should_ignore_kind(&root.join(folder).join(path), false)
+                };
+                let told = format!("{folder}, shown by {place}");
+                assert!(!hides(&options, "app.js"), "{told}");
+                assert!(hides(&options, "secret.env"), "{told}");
+                assert!(hides(&options, "pkg/secret.env"), "{told}");
+                assert!(hides(&options, "pkg/id.key"), "{told}");
+                assert!(!hides(&options, "id.key"), "{told}");
 
-        let filter = EventPathFilter::for_watch_root(
-            &watch_root,
-            &EventPathFilterOptions {
-                use_vaporignore: false,
-                pre_user_rules: Vec::new(),
-                post_user_rules: Vec::new(),
-                ..EventPathFilterOptions::default()
-            },
+                // An ignore file of a kind that is turned off gives nothing.
+                options.use_vaporignore = false;
+                if place != ".vaporignore" {
+                    assert!(hides(&options, "secret.env"), "{told}");
+                    assert!(!hides(&options, "pkg/id.key"), "{told}");
+                }
+            }
+        }
+    }
+
+    /// An ignore file that cannot be read holds its folder when the folder
+    /// syncs, whatever its name, and holds nothing when it is hidden.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_that_cannot_be_read_counts_only_where_its_folder_syncs() {
+        let (_guard, root) = create_test_directory();
+        for folder in ["build", "dist", ".git"] {
+            fs::create_dir(root.join(folder)).expect("create a folder");
+            std::os::unix::fs::symlink("nowhere", root.join(folder).join(".gitignore"))
+                .expect("a link to nothing");
+        }
+        let options = EventPathFilterOptions {
+            post_user_rules: rules(&["!build/"]),
+            ..EventPathFilterOptions::default()
+        };
+        let held = |options| {
+            let filter = EventPathFilter::for_watch_root(&root, options);
+            unknown_in(&filter, &root)
+                .into_iter()
+                .map(|(folder, _)| folder)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(held(&options), ["build"]);
+        assert_eq!(held(&EventPathFilterOptions::default()), [""; 0]);
+    }
+
+    /// The look for ignore files lists no folder under a hidden one,
+    /// whichever rule hides it, and none in the folder of a repository.
+    #[test]
+    fn a_hidden_folder_costs_the_look_for_ignore_files_nothing() {
+        let (_guard, root) = create_test_directory();
+        write_files(
+            &root,
+            &[
+                (".gitignore", "by-git/\n"),
+                (".vaporignore", "by-vapor/\n"),
+                (".git/objects/aa/.gitignore", "*\n"),
+                (".vapor/trash/day/.gitignore", "*\n"),
+            ],
         );
+        for project in 0..20 {
+            for hidden in [
+                "node_modules/pkg/lib",
+                "build/obj",
+                "by-git/a",
+                "by-vapor/a",
+                "by-config/a",
+            ] {
+                write_files(
+                    &root,
+                    &[(&format!("project-{project}/{hidden}/.gitignore"), "*\n")],
+                );
+            }
+        }
+        let options = EventPathFilterOptions {
+            post_user_rules: rules(&["by-config/"]),
+            ..EventPathFilterOptions::default()
+        };
+        let first = RuleSet::of_user_rules(&options.pre_user_rules, GLOBS_PER_SET);
+        let last = RuleSet::of_user_rules(&options.post_user_rules, GLOBS_PER_SET);
+        let listed = |last: &RuleSet| {
+            FoundIgnoreFiles::under(&root, &options, &first, last, GLOBS_PER_SET).folders_listed
+        };
 
-        assert!(filter.should_ignore(&watch_root.join("src/real-rule/something.txt")));
-        assert!(!filter.should_ignore(&watch_root.join("other/leaked-rule/something.txt")));
+        assert_eq!(listed(&last), 1 + 20, "the root and each project");
+        // A rule that shows one of those folders costs that folder only.
+        let one = rules(&["by-config/", "!/project-7/node_modules/"]);
+        assert_eq!(
+            listed(&RuleSet::of_user_rules(&one, GLOBS_PER_SET)),
+            1 + 20 + 3,
+            "and node_modules, pkg, and lib of one project"
+        );
+    }
+
+    /// A `!` rule names a folder, not what is in it: a file there that
+    /// another rule hides stays hidden, also when the `!` rule comes last.
+    #[test]
+    fn a_rule_that_shows_a_folder_shows_no_file_that_another_rule_hides() {
+        let (_guard, root) = create_test_directory();
+        for show in ["!build/", "!build"] {
+            let filter = filter_with_rules(&root, &["build/", "*.log", "app/build/a.txt", show]);
+            let hides = |path: &str| filter.should_ignore_kind(&root.join(path), false);
+            assert!(
+                !filter.should_ignore_kind(&root.join("app/build"), true),
+                "{show}"
+            );
+            assert!(!hides("build/b.txt"), "{show}");
+            assert!(!hides("app/build/deep/b.txt"), "{show}");
+            assert!(hides("build/today.log"), "{show}");
+            assert!(hides("app/build/a.txt"), "{show}");
+        }
+        // The way to show all of it, but not the folder that a rule hides.
+        let all = filter_with_rules(&root, &["build/", "*.log", "!build/", "!build/**"]);
+        assert!(!all.should_ignore_kind(&root.join("build/deep/today.log"), false));
+        let hidden = filter_with_rules(&root, &["build/", "!build/**"]);
+        assert!(hidden.should_ignore_kind(&root.join("build/b.txt"), false));
+    }
+
+    /// A rule that ends in `**/` names folders only, at each depth.
+    #[test]
+    fn a_rule_for_all_folders_in_a_folder_names_no_file_of_it() {
+        let (_guard, root) = create_test_directory();
+        for rules in [&["logs/**/"][..], &["logs/**/", "!other"]] {
+            let filter = filter_with_rules(&root, rules);
+            assert!(!filter.should_ignore_kind(&root.join("logs"), true));
+            assert!(!filter.should_ignore_kind(&root.join("logs/a.txt"), false));
+            assert!(filter.should_ignore_kind(&root.join("logs/old"), true));
+            assert!(filter.should_ignore_kind(&root.join("logs/old/a.txt"), false));
+        }
+    }
+
+    /// White space at the ends of a line, read as git reads it.
+    #[test]
+    fn the_end_of_a_line_is_a_part_of_the_rule_only_where_it_is_in_git() {
+        let (_guard, root) = create_test_directory();
+        fs::write(
+            root.join(".gitignore"),
+            "one.txt  \r\ntwo\\ \nIcon\r\r\n!  \n\r\n!kept\\ \n",
+        )
+        .expect("write .gitignore");
+        let mut options = files_only();
+        options.post_user_rules = vec!["three\\  ".to_string(), "  ".to_string()];
+        let filter = EventPathFilter::for_watch_root(&root, &options);
+        let hides = |name: &str| filter.should_ignore_kind(&root.join(name), false);
+        for hidden in ["one.txt", "two ", "Icon\r", "three "] {
+            assert!(hides(hidden), "{hidden:?}");
+        }
+        for synced in ["one.txt  ", "two", "Icon", "three", "\r", "notes.txt"] {
+            assert!(!hides(synced), "{synced:?}");
+        }
+    }
+
+    /// In git each of these `!` rules names another path or none, so none
+    /// of them shows the file. The ignore rules of the same forms hide.
+    #[test]
+    fn a_rule_that_shows_needs_the_form_of_git() {
+        let (_guard, root) = create_test_directory();
+        for form in [
+            " !logs",
+            "\t!logs",
+            "! logs",
+            "!logs\t",
+            "!logs \t ",
+            "!logs//",
+            "!//logs",
+        ] {
+            let filter = filter_with_rules(&root, &["logs", form]);
+            assert!(
+                filter.should_ignore_kind(&root.join("logs"), true),
+                "{form:?}"
+            );
+            // The same rule from `vapor.json`, which is read one time more.
+            let config = vapor_shared::config::VaporConfig {
+                pre_ignore_rules: vec!["logs".into()],
+                post_ignore_rules: vec![form.into()],
+                ..vapor_shared::config::VaporConfig::default()
+            };
+            let options = EventPathFilterOptions::from_config(&config);
+            let filter = EventPathFilter::for_watch_root(&root, &options);
+            assert!(
+                filter.should_ignore_kind(&root.join("logs"), true),
+                "{form:?}"
+            );
+        }
+        for form in ["!logs", "!logs  ", "!logs/", "!/logs"] {
+            let filter = filter_with_rules(&root, &["logs", form]);
+            assert!(
+                !filter.should_ignore_kind(&root.join("logs"), true),
+                "{form:?}"
+            );
+        }
+        for form in [" logs", "logs\t", "logs//", "//logs"] {
+            let filter = filter_with_rules(&root, &[form]);
+            assert!(
+                filter.should_ignore_kind(&root.join("logs"), true),
+                "{form:?}"
+            );
+        }
+    }
+
+    /// Braces are plain characters in every place that holds rules.
+    #[test]
+    fn a_rule_with_braces_names_what_is_written() {
+        let (_guard, root) = create_test_directory();
+        write_files(&root, &[(".gitignore", "{{cookiecutter.name}}/.env\n")]);
+        write_files(&root, &[(".vaporignore", "*.{jpg,png}\n")]);
+        let options = EventPathFilterOptions {
+            pre_user_rules: rules(&["{a}/"]),
+            post_user_rules: rules(&["!b.{jpg,png}", "x}"]),
+            ..files_only()
+        };
+        let filter = EventPathFilter::for_watch_root(&root, &options);
+        let hides = |name: &str| filter.should_ignore_kind(&root.join(name), false);
+        for hidden in ["{{cookiecutter.name}}/.env", "a.{jpg,png}", "{a}/x", "x}"] {
+            assert!(hides(hidden), "{hidden}");
+        }
+        for synced in ["cookiecutter.name/.env", "a.jpg", "a/x", "b.{jpg,png}", "x"] {
+            assert!(!hides(synced), "{synced}");
+        }
+    }
+
+    /// The rule of [`an_ignore_file_is_read_exactly_where_its_folder_syncs`]:
+    /// few names, so that rules often name one folder.
+    fn overlapping_rules() -> impl Strategy<Value = Vec<String>> {
+        let rule = proptest::sample::select(vec![
+            "a/", "!a/", "a", "!a", "b/", "!b/", "/a/b/", "!/a/b/", "*/", "!*/", "b/*", "!b/*",
+            "!b/a/", "c/**", "!c/**", "!c",
+        ]);
+        proptest::collection::vec(rule.prop_map(str::to_string), 0..4)
+    }
+
+    proptest! {
+        /// The look for ignore files judges a folder before it read the
+        /// whole tree, and comes to what the finished rules say.
+        #[test]
+        fn an_ignore_file_is_read_exactly_where_its_folder_syncs(
+            pre_user_rules in overlapping_rules(),
+            post_user_rules in overlapping_rules(),
+            files in proptest::collection::btree_map(
+                (
+                    proptest::collection::vec(proptest::sample::select(vec!["a", "b", "c"]), 0..4),
+                    any::<bool>(),
+                ),
+                overlapping_rules(),
+                1..7,
+            ),
+        ) {
+            let (_guard, root) = create_test_directory();
+            let mut written = Vec::new();
+            for ((folder, is_gitignore), rules) in &files {
+                let name = if *is_gitignore { ".gitignore" } else { ".vaporignore" };
+                let folder = folder.iter().fold(root.clone(), |path, name| path.join(name));
+                fs::create_dir_all(&folder).expect("create folders");
+                fs::write(folder.join(name), rules.join("\n")).expect("write rules");
+                written.push(folder.join(name));
+            }
+            let filter = EventPathFilter::for_watch_root(
+                &root,
+                &EventPathFilterOptions {
+                    pre_user_rules,
+                    post_user_rules,
+                    ..EventPathFilterOptions::default()
+                },
+            );
+            for file in &written {
+                let folder = file.parent().expect("a folder");
+                prop_assert_eq!(
+                    filter.ignore_files.contains_key(file),
+                    folder == root || !filter.should_ignore_kind(folder, true),
+                    "{}", file.display()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1943,7 +2361,7 @@ mod tests {
         fs::write(
             watch_root.join(".gitignore"),
             b"# caf\xe9 menu, saved as Latin-1\n.env\n*.k\0ey\n*.key\nnotes\xff.txt\n\
-              [e\xe9]tude.txt\n{draft,brouillon-\xe9t\xe9}.md\n",
+              [e\xe9]tude.txt\n",
         )
         .expect("rules");
 
@@ -1955,8 +2373,6 @@ mod tests {
         assert!(!filter.should_ignore(&watch_root.join("notes\u{fffd}.txt")));
         // The rest of a line with such a byte still holds.
         assert!(filter.should_ignore(&watch_root.join("etude.txt")));
-        assert!(filter.should_ignore(&watch_root.join("draft.md")));
-        assert!(!filter.should_ignore(&watch_root.join("brouillon-t.md")));
     }
 
     #[test]

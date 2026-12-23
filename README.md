@@ -156,7 +156,7 @@ The Applies column says when a change takes effect: **live** within a few second
 | `useGitignore` | `true` | live | Honour `.gitignore` files under the local root. [Ignore rules](docs/product/ignore-rules.md). |
 | `useVaporignore` | `true` | live | Honour `.vaporignore` files under the local root. [Ignore rules](docs/product/ignore-rules.md). |
 | `preIgnoreRules` | a built-in list | live | Rules applied before the ignore files, one `.gitignore` rule per entry. [Ignore rules](docs/product/ignore-rules.md). |
-| `postIgnoreRules` | `[]` | live | Rules applied after the ignore files; `!rule` here wins over everything. [Ignore rules](docs/product/ignore-rules.md). |
+| `postIgnoreRules` | `[]` | live | Rules applied after the ignore files; `!rule` here wins over every other rule for the path it names. [Ignore rules](docs/product/ignore-rules.md). |
 | `timelineLimit` | `1000` | live | How many events `vapor timeline` keeps, and how many synced files for each profile, from `64` to `10000`. |
 | `language` | `"en"` | app | The app's language. |
 | `deviceId` | the host name plus four random characters | restart | This device's name in conflict copies, and what its trash folder on another disk is named after. Written once on the first run. |
