@@ -1516,6 +1516,7 @@ pub struct DaemonRuntime {
     last_cloud_trash_purge_inst: Option<Instant>,
     /// The trash purge in flight, if any.
     trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
+    left_cloud_folders: crate::left_cloud_folders::LeftCloudFolders,
     /// Staging folders that a walk found stale (a restore from a trash
     /// on another volume that stopped part way), and their removal in
     /// flight: the removal of a folder walks it, so it runs on a worker.
@@ -1862,6 +1863,13 @@ impl DaemonRuntime {
         self.reload_path_filter_if_requested(now)?;
         self.sweep_stale_leases_if_due(now)?;
         self.purge_trash_if_due(now);
+        self.left_cloud_folders.tick(
+            &mut self.state_db,
+            &self.profile_id,
+            &self.app.provider_arc(),
+            &self.provider_call_mode,
+            (now, self.clock.now()),
+        )?;
         self.reap_stale_temp_folders(now);
         self.retry_cloud_root_if_needed(now)?;
         self.clear_cloud_full_if_over(now)?;
@@ -3767,6 +3775,7 @@ impl DaemonRuntime {
             last_trash_purge_inst: None,
             last_cloud_trash_purge_inst: None,
             trash_purge: None,
+            left_cloud_folders: Default::default(),
             stale_temp_folders: Vec::new(),
             stale_temp_reap: None,
             last_conflict_sync_inst: None,
@@ -4887,6 +4896,7 @@ impl DaemonRuntime {
                 self.withdraw_root_questions(crate::root_identity::RootSide::Cloud, now)?;
                 self.ask_when_the_source_came(crate::root_identity::RootSide::Cloud, now)?;
                 if another_folder {
+                    self.left_cloud_folders.look_soon();
                     // The adoption withdrew the questions about paths.
                     self.stop_cloud_only_removals(|_| false);
                     self.decision_changes += 1;
@@ -10220,6 +10230,7 @@ impl DaemonRuntime {
         if side == RootSide::Cloud {
             self.cloud_answer_taken = None;
             self.cloud_root_ready = true;
+            self.left_cloud_folders.look_soon();
         }
         self.local_root_changed |= side == RootSide::Local;
         self.ask_for_the_mirror_again(side, now);

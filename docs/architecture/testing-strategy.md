@@ -174,6 +174,13 @@ Priority scenarios:
   writes its file in a cloud folder on a disk waits, and starts with
   the report of the changes feed, not at the end of its retry delay
   (`core/daemon/tests/slow_writer.rs`, through the public runtime).
+- A cloud folder on a disk that a profile left gets the file of a
+  stopped deletion back, after a change to another folder and to
+  another provider, with the disk away, with another disk at its path,
+  and at the removal of the profile. The comparing area is named after
+  the device id of the process, which the first caller sets, so these
+  tests have a process of their own
+  (`core/daemon/tests/left_cloud_folders.rs`).
 - The events of the daemon's own writes. The runtime fixture has a
   stand-in watcher (`watching_the_local_tree()`) that reports what a
   real watcher reports after a download, a rename, or a move to the

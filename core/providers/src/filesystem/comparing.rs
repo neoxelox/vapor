@@ -205,6 +205,21 @@ impl ComparingArea {
         self.install().stored && !self.swept.swap(true, Ordering::SeqCst)
     }
 
+    /// Whether no entry of this install and profile waits in `root`. An
+    /// install whose device id `vapor.json` does not hold cannot tell.
+    pub(super) fn holds_no_entry(&self, root: &Path) -> io::Result<bool> {
+        if !self.install().stored {
+            return Ok(false);
+        }
+        match fs::read_dir(self.folder(root)) {
+            Ok(entries) => Ok(!entries
+                .flatten()
+                .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The entries in the folder of this install and profile in `root`
     /// that earlier runs made: an entry of a provider that lives in this
     /// process, this one too, is never one.

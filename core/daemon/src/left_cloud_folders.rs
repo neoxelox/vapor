@@ -1,0 +1,409 @@
+//! The cloud folders on a disk that a profile left.
+//!
+//! A compared deletion in a cloud folder on a disk takes its file into
+//! the hidden comparing area first, and a stop can leave the file
+//! there. The next run of the profile puts it back, in the folder that
+//! the profile syncs. A profile that gets another cloud folder, or
+//! another provider, has no such run in the folder before. So the write
+//! that adopts the new folder notes the one before, and a worker looks
+//! there: soon after the change, at each start, and at a slow pace
+//! while the folder is away. The note goes when nothing of the profile
+//! waits there any more, when the profile adopts that folder again, and
+//! with the first look that finds the folder away
+//! `LEFT_CLOUD_FOLDER_RETENTION_MILLIS` after the change.
+//!
+//! A look acts only in a folder that carries the marker of the note, so
+//! another disk at the same path gets nothing. It makes no folder there
+//! and no marker.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
+
+use sha2::{Digest, Sha256};
+use vapor_providers::{Provider, ProviderError};
+use vapor_shared::{ProviderErrorKind, constants};
+
+use crate::logging;
+use crate::provider_jobs::{ProviderCall, ProviderCallMode};
+use crate::state_db::{DurableStateDb, StateDbError, StateEntry};
+
+/// A cloud folder on a disk that the profile adopted: its path as the
+/// configuration gave it, and the identity in its marker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DiskFolder {
+    pub cloud_root: String,
+    pub identity: String,
+}
+
+/// Notes the cloud folder that the profile has, when it is on a disk
+/// and `cloud_root` of `provider` is another place. The write that
+/// adopts that place, a folder with `identity`, calls it before it
+/// records the new folder. A note about the adopted folder goes: the
+/// profile looks there itself again. A folder that another one replaced
+/// at the same path has no place that a look could go to.
+pub(crate) fn note_the_one_before(
+    state_db: &mut DurableStateDb,
+    provider: &str,
+    cloud_root: &str,
+    identity: &str,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    state_db.delete_state(&note_key(identity))?;
+    let Some(before) = crate::root_identity::adopted_disk_folder(state_db)? else {
+        return Ok(());
+    };
+    let is_the_same_place = provider == constants::provider::FILESYSTEM
+        && Path::new(&before.cloud_root) == Path::new(cloud_root);
+    let note = format!("{}\n{}", before.identity, before.cloud_root);
+    if is_the_same_place
+        || before.identity == identity
+        || note.len() > constants::state::MAX_STATE_VALUE_LENGTH
+    {
+        return Ok(());
+    }
+    state_db.set_state(&note_key(&before.identity), &note, now)?;
+    Ok(())
+}
+
+fn note_key(identity: &str) -> String {
+    let digest = Sha256::digest(identity.as_bytes());
+    let mut key = constants::state::LEFT_CLOUD_FOLDER_KEY_PREFIX.to_string();
+    for byte in &digest[..16] {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}
+
+fn notes(state_db: &DurableStateDb) -> Result<Vec<(StateEntry, DiskFolder)>, StateDbError> {
+    let entries = state_db.states_with_prefix(constants::state::LEFT_CLOUD_FOLDER_KEY_PREFIX)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            let (identity, cloud_root) = entry.value.split_once('\n')?;
+            let folder = DiskFolder {
+                cloud_root: cloud_root.to_string(),
+                identity: identity.to_string(),
+            };
+            Some((entry, folder))
+        })
+        .collect())
+}
+
+/// The folders on a disk where something of the profile can wait: the
+/// one that it has, and each one that it left.
+pub(crate) fn every_disk_folder(
+    state_db: &DurableStateDb,
+) -> Result<Vec<DiskFolder>, StateDbError> {
+    let left = notes(state_db)?.into_iter().map(|(_, folder)| folder);
+    Ok(crate::root_identity::adopted_disk_folder(state_db)?
+        .into_iter()
+        .chain(left)
+        .collect())
+}
+
+/// What a look into one folder came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Look {
+    /// Nothing of the profile waits there.
+    Over,
+    /// The folder is away, or something there is not over: a later look
+    /// can end it.
+    Later(String),
+    /// The disk does not answer, or it refuses to give the file back.
+    /// The next look comes with the next start of the profile.
+    NextStart(String),
+}
+
+/// Puts back what stopped deletions of the profile took out in each of
+/// `folders`, one after the other on a thread of its own, and waits for
+/// it for `wait` at the most. A disk that hangs keeps that thread, and
+/// the folders after it get no look.
+pub(crate) fn look_into(profile_id: &str, folders: &[DiskFolder], wait: Duration) -> Vec<Look> {
+    let profile_id = profile_id.to_string();
+    look_with(folders, wait, move |folder| {
+        vapor_providers::filesystem::put_back_in_a_left_folder(
+            &profile_id,
+            &folder.cloud_root,
+            &folder.identity,
+        )
+    })
+}
+
+fn look_with(
+    folders: &[DiskFolder],
+    wait: Duration,
+    put_back: impl Fn(&DiskFolder) -> Result<bool, ProviderError> + Send + 'static,
+) -> Vec<Look> {
+    let (done, looks) = mpsc::channel();
+    let of_the_thread = folders.to_vec();
+    let spawned = std::thread::Builder::new()
+        .name("vapor-left-folders".to_string())
+        .spawn(move || {
+            for folder in &of_the_thread {
+                let look = match put_back(folder) {
+                    Ok(true) => Look::Over,
+                    Ok(false) => Look::Later("a deletion there is not over".to_string()),
+                    Err(error) if error.kind == ProviderErrorKind::Permanent => {
+                        Look::NextStart(error.message)
+                    }
+                    Err(error) => Look::Later(error.message),
+                };
+                if done.send(look).is_err() {
+                    return;
+                }
+            }
+        });
+    let deadline = Instant::now() + wait;
+    let mut stopped = spawned
+        .err()
+        .map(|error| format!("cannot start the look: {error}"));
+    folders
+        .iter()
+        .map(|_| {
+            if let Some(why) = &stopped {
+                return Look::Later(why.clone());
+            }
+            match looks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(look) => look,
+                Err(ended) => {
+                    stopped = Some("the look at another folder did not end".to_string());
+                    let why = match ended {
+                        mpsc::RecvTimeoutError::Timeout => "the disk does not answer",
+                        mpsc::RecvTimeoutError::Disconnected => "the look failed",
+                    };
+                    Look::NextStart(why.to_string())
+                }
+            }
+        })
+        .collect()
+}
+
+type Looks = Vec<(StateEntry, DiskFolder, Look)>;
+
+/// The looks of a running profile into the folders that it left.
+#[derive(Default)]
+pub(crate) struct LeftCloudFolders {
+    last_look: Option<Instant>,
+    look: Option<ProviderCall<Looks>>,
+    /// The notes that this run looked at in vain and said so.
+    said: BTreeSet<String>,
+    /// The notes that wait for the next start.
+    not_in_this_run: BTreeSet<String>,
+}
+
+impl LeftCloudFolders {
+    /// The profile left a folder: the next tick looks there.
+    pub(crate) fn look_soon(&mut self) {
+        self.last_look = None;
+    }
+
+    /// Takes the end of a look, and starts the next one when it is due.
+    /// The worker holds `provider`, so the profile is in use until it
+    /// ends, and a removal of the profile looks after it.
+    pub(crate) fn tick(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        profile_id: &str,
+        provider: &Arc<dyn Provider>,
+        mode: &ProviderCallMode,
+        (now, now_inst): (SystemTime, Instant),
+    ) -> Result<(), StateDbError> {
+        if let Some(looks) = self.look.as_mut().and_then(|look| look.take()) {
+            self.look = None;
+            match looks {
+                Ok(looks) => self.settle(state_db, profile_id, looks, now)?,
+                Err(panic) => logging::warning(
+                    "The look into the cloud folders that a profile left failed; it runs again at the next interval",
+                    &[("profile_id", profile_id.to_string()), ("error", panic)],
+                ),
+            }
+        }
+        let interval =
+            Duration::from_secs(constants::state::LEFT_CLOUD_FOLDER_LOOK_INTERVAL_SECONDS);
+        if self.look.is_some()
+            || self
+                .last_look
+                .is_some_and(|last| now_inst.saturating_duration_since(last) < interval)
+        {
+            return Ok(());
+        }
+        self.last_look = Some(now_inst);
+        let due: Vec<(StateEntry, DiskFolder)> = notes(state_db)?
+            .into_iter()
+            .filter(|(entry, _)| !self.not_in_this_run.contains(&entry.key))
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        let provider = provider.clone();
+        let profile_id = profile_id.to_string();
+        self.look = Some(ProviderCall::start(mode, "left-folders", move || {
+            let _in_use = provider;
+            let folders: Vec<DiskFolder> = due.iter().map(|(_, folder)| folder.clone()).collect();
+            let wait = Duration::from_secs(constants::state::LEFT_CLOUD_FOLDER_WAIT_SECONDS);
+            let looks = look_into(&profile_id, &folders, wait);
+            due.into_iter()
+                .zip(looks)
+                .map(|((entry, folder), look)| (entry, folder, look))
+                .collect()
+        }));
+        Ok(())
+    }
+
+    fn settle(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        profile_id: &str,
+        looks: Looks,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        for (entry, folder, look) in looks {
+            // The profile can have had the folder again meanwhile, and
+            // left it again.
+            if state_db.state(&entry.key)?.as_ref() != Some(&entry) {
+                self.look_soon();
+                continue;
+            }
+            let fields = |reason: String| {
+                [
+                    ("profile_id", profile_id.to_string()),
+                    ("cloud_root", folder.cloud_root.clone()),
+                    ("reason", reason),
+                ]
+            };
+            let reason = match look {
+                Look::Over => {
+                    state_db.delete_state(&entry.key)?;
+                    continue;
+                }
+                Look::Later(reason) => reason,
+                Look::NextStart(reason) => {
+                    self.not_in_this_run.insert(entry.key.clone());
+                    reason
+                }
+            };
+            let kept = Duration::from_millis(constants::state::LEFT_CLOUD_FOLDER_RETENTION_MILLIS);
+            if now
+                .duration_since(entry.updated_at)
+                .is_ok_and(|since| since >= kept)
+            {
+                state_db.delete_state(&entry.key)?;
+                logging::info(
+                    "Stopped looking into a cloud folder that the profile left long ago; a file that a stopped deletion took out there to compare stays in .vapor/cloud-trash/comparing of that folder",
+                    &fields(reason),
+                );
+            } else if self.said.insert(entry.key) {
+                logging::info(
+                    "Could not end a look into a cloud folder that the profile left; a file that a stopped deletion took out there to compare waits for a later look",
+                    &fields(reason),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::root_identity::adopt_cloud;
+
+    const DISK: &str = constants::provider::FILESYSTEM;
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds)
+    }
+
+    fn folder(cloud_root: &str, identity: &str) -> DiskFolder {
+        DiskFolder {
+            cloud_root: cloud_root.to_string(),
+            identity: identity.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_folder_on_a_disk_is_noted_when_the_profile_leaves_it() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("db");
+        let mut adopt = |provider: &str, cloud_root: &str, identity: &str, seconds| {
+            adopt_cloud(&mut state_db, provider, cloud_root, identity, at(seconds)).expect("adopt");
+            let left: Vec<DiskFolder> = notes(&state_db)
+                .expect("notes")
+                .into_iter()
+                .map(|(_, folder)| folder)
+                .collect();
+            (left, every_disk_folder(&state_db).expect("folders"))
+        };
+        let (a, b) = (folder("/disk/a", "id-a"), folder("/disk/b", "id-b"));
+
+        assert_eq!(adopt(DISK, "/disk/a", "id-a", 0), (vec![], vec![a.clone()]));
+        // Another folder on a disk, then another provider.
+        assert_eq!(
+            adopt(DISK, "/disk/b", "id-b", 1),
+            (vec![a.clone()], vec![b.clone(), a.clone()])
+        );
+        assert_eq!(
+            adopt("gdrive", "/disk/b", "id-drive", 2),
+            (vec![a.clone(), b.clone()], vec![a.clone(), b.clone()])
+        );
+        // A folder that the profile has again is its own to look into,
+        // and one of Google Drive needs no look.
+        assert_eq!(
+            adopt(DISK, "/disk/a", "id-a", 3),
+            (vec![b.clone()], vec![a, b.clone()])
+        );
+        // Another folder took the path: the one before has no place.
+        assert_eq!(
+            adopt(DISK, "/disk/a/", "id-new", 4),
+            (vec![b.clone()], vec![folder("/disk/a/", "id-new"), b])
+        );
+    }
+
+    #[test]
+    fn a_folder_with_no_identity_is_not_noted() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("db");
+        adopt_cloud(&mut state_db, DISK, "/disk/a", "", at(0)).expect("adopt");
+        adopt_cloud(&mut state_db, DISK, "/disk/b", "id-b", at(1)).expect("adopt");
+        assert_eq!(
+            every_disk_folder(&state_db).expect("folders"),
+            [folder("/disk/b", "id-b")]
+        );
+    }
+
+    #[test]
+    fn a_disk_that_hangs_holds_up_the_look_for_its_wait_only() {
+        let (hang, hangs) = mpsc::channel::<()>();
+        let folders = ["over", "busy", "away", "refuses", "hangs", "after"]
+            .map(|name| folder(&format!("/{name}"), name));
+        let looks = look_with(
+            &folders,
+            Duration::from_millis(200),
+            move |folder| match folder.identity.as_str() {
+                "over" => Ok(true),
+                "busy" => Ok(false),
+                "away" => Err(ProviderError::not_found("away")),
+                "refuses" => Err(ProviderError::permanent("refused")),
+                _ => {
+                    let _ = hangs.recv();
+                    Ok(true)
+                }
+            },
+        );
+        let later = |why: &str| Look::Later(why.to_string());
+        let next_start = |why: &str| Look::NextStart(why.to_string());
+        assert_eq!(
+            looks,
+            [
+                Look::Over,
+                later("a deletion there is not over"),
+                later("away"),
+                next_start("refused"),
+                next_start("the disk does not answer"),
+                later("the look at another folder did not end"),
+            ]
+        );
+        drop(hang);
+    }
+}

@@ -452,12 +452,7 @@ impl FilesystemProvider {
             }
         };
         if !self.is_of_the_root(record, root) {
-            // The file is outside the cloud folder that the profile
-            // syncs now, and Vapor writes nothing there.
-            deletion_checks::log_left_in_the_trash(
-                &taken_out.path,
-                "the profile syncs another cloud folder now",
-            );
+            log_in_a_left_folder(&taken_out.path, taken_out.root_id.as_deref());
             return Ok(());
         }
         let Some(place) = &taken_out.place else {
@@ -513,10 +508,7 @@ impl FilesystemProvider {
         root: &Path,
     ) -> Result<(), ProviderError> {
         if !self.is_of_the_root(record, root) {
-            deletion_checks::log_left_in_the_trash(
-                &taken.path,
-                "the profile syncs another cloud folder now",
-            );
+            log_in_a_left_folder(&taken.path, taken.root_id.as_deref());
             return Ok(());
         }
         let Some(place) = &taken.place else {
@@ -572,39 +564,58 @@ impl FilesystemProvider {
     }
 }
 
-/// Puts back what a deletion of the profile `profile_id`, which is
-/// gone for good, took out of the cloud folder `cloud_root` to compare,
-/// as [`FilesystemProvider::sweep_comparing`] does at a start: no run of
-/// the profile comes after this one. It acts only in the folder whose
-/// marker holds `adopted_identity`, and not while a provider of the
-/// profile still lives in this process. The error says why something
-/// that waits there stays there.
-pub fn end_comparisons_of_removed(
+/// Puts back what a stopped deletion of the profile `profile_id` took
+/// out of the cloud folder `cloud_root` to compare, as
+/// [`FilesystemProvider::sweep_comparing`] does at a start: for a folder
+/// that no run of the profile syncs any more. It acts only in the folder
+/// whose marker holds `identity`, and it makes no folder at that path
+/// and no marker. Returns whether nothing of the profile waits there any
+/// more: an entry of a provider that still lives in this process stays.
+/// The error says why something that waits there stays there.
+pub fn put_back_in_a_left_folder(
     profile_id: &str,
     cloud_root: &str,
-    adopted_identity: &str,
-) -> Result<(), ProviderError> {
+    identity: &str,
+) -> Result<bool, ProviderError> {
     put_back_what_was_taken(
         &FilesystemProvider::for_profile(profile_id),
         cloud_root,
-        adopted_identity,
+        identity,
     )
 }
 
 fn put_back_what_was_taken(
     provider: &FilesystemProvider,
     cloud_root: &str,
-    adopted_identity: &str,
-) -> Result<(), ProviderError> {
-    let found = crate::Provider::take_cloud_root(provider, cloud_root, Some(adopted_identity))?;
-    if found.as_deref() != Some(adopted_identity) {
+    identity: &str,
+) -> Result<bool, ProviderError> {
+    let found = crate::Provider::take_cloud_root(provider, cloud_root, Some(identity))?;
+    if found.as_deref() != Some(identity) {
         return Err(ProviderError::cloud_root_unavailable(format!(
             "the folder at {cloud_root} is not the cloud folder that the profile synced"
         )));
     }
+    let root = provider.canonical_root()?;
     provider
-        .sweep_comparing(&provider.canonical_root()?)
+        .sweep_comparing(&root)
+        .and_then(|()| provider.comparing.holds_no_entry(&root))
         .map_err(|error| ProviderError::permanent(error.to_string()))
+}
+
+/// The one line for a record of a deletion in another cloud folder than
+/// the one that the profile syncs now. The engine noted the folder when
+/// the profile left it, by the identity of its marker, and looks there
+/// for what the deletion took out. A folder with no marker is not found
+/// again.
+fn log_in_a_left_folder(path: &str, root_id: Option<&str>) {
+    if root_id.is_none_or(str::is_empty) {
+        deletion_checks::log_left_in_the_trash(path, "the profile syncs another cloud folder now");
+        return;
+    }
+    crate::logging::info(
+        "Ended the comparison of a deletion in a cloud folder that the profile left; an object that still waits there goes back to its path",
+        &[("path", path.to_string())],
+    );
 }
 
 /// The one line for a record that did not note where its object went:
@@ -1664,34 +1675,58 @@ mod tests {
         assert!(in_the_comparing_area(&cloud).is_empty());
     }
 
-    /// A removed profile has no next run. Its removal puts the object
-    /// back, in the cloud folder that the profile adopted and in no
-    /// other one.
+    /// A folder that the profile left, or the one of a removed profile,
+    /// has no next run. A look there puts the object back, in the folder
+    /// that carries the identity and in no other one.
     #[test]
-    fn the_removal_of_a_profile_puts_back_what_a_stopped_deletion_took_out() {
+    fn a_look_into_a_left_folder_puts_back_what_a_stopped_deletion_took_out() {
         let cloud = cloud(true);
         write(&cloud, "a.txt", b"a", 1_000);
         let ending = run_of(&cloud, "device-a", true);
         take_out_by(&ending, &cloud, "a.txt", &seen(&cloud, "a.txt"), false);
-        drop(ending);
-        let provider = || provider_on(&cloud.root).of_install("device-a", true, "default");
-        let remove = |identity: &str| {
-            put_back_what_was_taken(&provider(), &cloud.root.to_string_lossy(), identity)
+        let provider = |device_id_is_stored| {
+            provider_on(&cloud.root).of_install("device-a", device_id_is_stored, "default")
         };
+        let look_with = |provider: &FilesystemProvider, identity: &str| {
+            put_back_what_was_taken(provider, &cloud.root.to_string_lossy(), identity)
+        };
+        let look = |identity: &str| look_with(&provider(true), identity);
 
-        remove("another-folder").expect_err("not the folder of the profile");
+        assert!(
+            !look(&cloud.identity).expect("a look"),
+            "the deletion can still run"
+        );
+        drop(ending);
+        assert!(
+            !look_with(&provider(false), &cloud.identity).expect("a look"),
+            "an id of one run finds no entry of an earlier one"
+        );
+        let marker = cloud
+            .root
+            .join(vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME);
+        let marked = fs::read(&marker).expect("marker");
+        look("another-folder").expect_err("not the folder of the profile");
+        assert_eq!(fs::read(&marker).expect("marker"), marked);
         assert_eq!(in_the_comparing_area(&cloud), vec![b"a".to_vec()]);
 
         // Its folder there cannot be read: the caller hears of it.
-        let folder = provider().comparing.folder(&cloud.root);
+        let folder = provider(true).comparing.folder(&cloud.root);
         let aside = cloud.root.join(".vapor").join("aside");
         fs::rename(&folder, &aside).expect("aside");
         fs::write(&folder, b"no folder").expect("a file in its place");
-        remove(&cloud.identity).expect_err("the entry stays there");
+        look(&cloud.identity).expect_err("the entry stays there");
         fs::remove_file(&folder).expect("the file");
         fs::rename(&aside, &folder).expect("back");
 
-        remove(&cloud.identity).expect("put back");
+        // The disk is away: the look makes no folder at its path.
+        let before_it_left = provider(true);
+        let away = cloud.root.with_extension("away");
+        fs::rename(&cloud.root, &away).expect("away");
+        look_with(&before_it_left, &cloud.identity).expect_err("no folder there");
+        assert!(!cloud.root.exists());
+        fs::rename(&away, &cloud.root).expect("back");
+
+        assert!(look(&cloud.identity).expect("a look"));
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
         assert!(in_the_comparing_area(&cloud).is_empty());
     }

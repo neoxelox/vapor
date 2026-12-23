@@ -342,7 +342,11 @@ keeps the login keychain and a Linux desktop the Secret Service.
     policy). A busy token endpoint is not a lost sign-in.
   - Any other error code → `Authentication`.
   - The daemon logs a rejected token request as a WARNING with the
-    code under `error_code`, never the body.
+    code under `error_code`. The message of the error names the code
+    too. Neither holds more of the answer: the `error_description` is
+    left out, and a code that does not look like one (lowercase letters
+    and `_`, 40 at most) reads as `unknown error`. The `error` in the
+    redirect of `vapor auth login` follows the same rule.
 - One refresh runs at a time for a profile: two calls that find the
   token expired share one request, and so do the calls that Drive
   answered with `401` for the same token. A dead token endpoint is

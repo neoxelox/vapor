@@ -1091,7 +1091,8 @@ fn wait_for_redirect(
         }
         if let Some(error) = query_param(query, "error") {
             let _ = write_redirect_response(&stream, "Authorization was denied.");
-            return Err(RedirectError::Denied(error));
+            let code = vapor_providers::gdrive::oauth::shown_error_code(&error);
+            return Err(RedirectError::Denied(code.to_string()));
         }
         // Google authorization codes contain '/' ("4/0A..."), which arrives
         // percent-encoded; decode before exchange (re-encoding a still-
@@ -1444,6 +1445,19 @@ pub(super) mod tests {
             denied,
             Err(RedirectError::Denied("access_denied".to_string()))
         );
+        browser.join().expect("browser");
+
+        // Any program of this device can send a request to the address.
+        let browser = std::thread::spawn(move || {
+            request(address, "GET /?error=%1B%5B2JCall+us&state=ours HTTP/1.1")
+        });
+        let odd = wait_for_redirect(
+            &listener,
+            "ours",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .map(|(code, _)| code);
+        assert_eq!(odd, Err(RedirectError::Denied("unknown error".to_string())));
         browser.join().expect("browser");
 
         let timed_out =

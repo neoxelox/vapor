@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use vapor_providers::root_marker;
 use vapor_shared::constants;
 
+use crate::left_cloud_folders::DiskFolder;
 use crate::state_db::{DurableStateDb, StateDbError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +153,16 @@ pub fn recorded_identity(
 /// with no adopted root. The error says why the database cannot be
 /// read. The database is not made, not written, and not set aside.
 pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>, String> {
+    read_stored(database, |state_db| recorded_identity(state_db, side)).map(Option::flatten)
+}
+
+/// What `read` finds in the state database at `database`, for a caller
+/// that does not run the profile, as [`stored_identity`]. `None` with
+/// no database.
+pub(crate) fn read_stored<T>(
+    database: &Path,
+    read: impl FnOnce(&DurableStateDb) -> Result<T, StateDbError>,
+) -> Result<Option<T>, String> {
     let cannot_read = |error: &dyn std::fmt::Display| {
         format!(
             "cannot read the state database {}: {error}",
@@ -165,9 +176,7 @@ pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>
         Err(error) => return Err(cannot_read(&error)),
     }
     DurableStateDb::open_read_only(database)
-        .and_then(|state_db| {
-            state_db.map_or(Ok(None), |state_db| recorded_identity(&state_db, side))
-        })
+        .and_then(|state_db| state_db.as_ref().map(read).transpose())
         .map_err(|error| cannot_read(&error))
 }
 
@@ -203,6 +212,24 @@ pub fn adopted_cloud_provider(state_db: &DurableStateDb) -> Result<Option<String
                 .map(|(provider, _)| provider.to_string())
         }),
     )
+}
+
+/// The adopted cloud root, when it is a folder on a disk that a marker
+/// tells from another one at its path.
+pub(crate) fn adopted_disk_folder(
+    state_db: &DurableStateDb,
+) -> Result<Option<DiskFolder>, StateDbError> {
+    let place = recorded_place(state_db, RootSide::Cloud)?;
+    let identity = recorded_identity(state_db, RootSide::Cloud)?;
+    Ok(place
+        .as_deref()
+        .and_then(|place| place.split_once('\n'))
+        .filter(|(provider, _)| *provider == constants::provider::FILESYSTEM)
+        .zip(identity.filter(|identity| !identity.is_empty()))
+        .map(|((_, cloud_root), identity)| DiskFolder {
+            cloud_root: cloud_root.to_string(),
+            identity,
+        }))
 }
 
 /// Records where the adopted local root is: `root`, with its links
@@ -906,7 +933,10 @@ pub fn forget_local_creation_of(
 /// acknowledgement of a one-way mode (it names the two paths and not the
 /// provider, and another provider is another pair of roots), the
 /// slowdown that the provider before asked for, and the work that it
-/// still owed. Returns whether the profile had another folder before.
+/// still owed. A folder before on a disk is noted: what a stopped
+/// deletion took out there still goes back
+/// ([`crate::left_cloud_folders`]). Returns whether the profile had
+/// another folder before.
 pub fn adopt_cloud(
     state_db: &mut DurableStateDb,
     provider: &str,
@@ -934,6 +964,9 @@ pub fn adopt_cloud(
             state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
             dropped = Some((rows, state_db.withdraw_path_questions(now)?));
         }
+        crate::left_cloud_folders::note_the_one_before(
+            state_db, provider, cloud_root, identity, now,
+        )?;
         record_identity(state_db, RootSide::Cloud, identity, now)?;
         state_db.set_state(
             RootSide::Cloud.place_key(),
