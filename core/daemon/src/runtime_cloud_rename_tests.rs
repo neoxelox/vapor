@@ -4603,6 +4603,25 @@ fn tick_until_it_holds_what_is_left(
     });
 }
 
+/// Ticks until the queue holds work for no file but `names`, and no report
+/// of the watcher is still on its way to it. The looks at the files next to
+/// a new file are over then, and no worker has one of them open. Windows
+/// renames no folder that holds an open file, so a test that renames a
+/// folder of this device during a download waits for this first.
+fn tick_until_only_these_have_work(device: &mut Device, waker: &TickWaker, names: &[&str]) {
+    let paths: Vec<PathBuf> = names.iter().map(|name| device.local(name)).collect();
+    tick_with_workers_until(device, waker, |device| {
+        let runtime = device.runtime();
+        let reports_on_the_way = runtime.scheduler.pending_count() > 0
+            || runtime
+                .recorder
+                .as_ref()
+                .is_some_and(|recorder| recorder.with_state(|maps| maps.pending_event_count() > 0));
+        let rows = runtime.state_db().list_queue_intents(64).expect("queue");
+        !reports_on_the_way && rows.iter().all(|row| paths.contains(&row.path))
+    });
+}
+
 #[test]
 fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename() {
     work_under_a_folder_whose_capitals_wait(false);
@@ -4885,6 +4904,7 @@ fn a_folder_renamed_while_a_file_in_it_downloads_moves_as_one_and_the_file_lands
     let payload: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
     device.cloud.create("docs/big.bin", &payload);
     tick_with_workers_until(&mut device, &waker, |_| downloaded.passes() > 0);
+    tick_until_only_these_have_work(&mut device, &waker, &["docs/big.bin"]);
     std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
     for _ in 0..5 {
         device.tick(1_000);
@@ -4982,6 +5002,7 @@ fn a_staged_file_that_left_with_its_folder(restarted: bool) {
     for _ in 0..5 {
         device.tick(1_000);
     }
+    tick_until_only_these_have_work(&mut device, &waker, &["docs/big.bin"]);
     let seen = device.running().watched.clone();
     std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
     let staged = staged_files_in(&device.local("papers"));
@@ -5089,6 +5110,8 @@ fn downloads_that_wait_for_a_place_when_their_folder_is_renamed_do_not_make_it_a
                 },
             )
     });
+    let all = ["docs/large-1.bin", "docs/large-2.bin", "docs/large-3.bin"];
+    tick_until_only_these_have_work(&mut device, &waker, &all);
     std::fs::rename(device.local("docs"), device.local("papers")).expect("local rename");
     downloaded.release();
 

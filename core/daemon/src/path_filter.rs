@@ -114,20 +114,14 @@ pub struct EventPathFilter {
 type UnknownRulesByFolder = std::collections::BTreeMap<PathBuf, Vec<UnknownRules>>;
 
 /// `path` under a key that it shares with each other spelling that a
-/// volume can take for it: work can name a folder in another way than the
-/// disk does.
-///
-/// Each name is composed (NFC) and in lower case, then in upper case, then
-/// composed and in lower case again. The way through upper case gives the
-/// full case folding of Unicode, which one step to lower case does not:
-/// `straße` and `STRASSE` share a key, and so do the two small sigmas. A
-/// volume can keep such names apart, so a shared key decides nothing: the
-/// disk says which spellings are one folder ([`names_the_folder`]).
+/// volume can take for it ([`vapor_shared::paths::fold_name_fully`]): work
+/// can name a folder in another way than the disk does. A volume can keep
+/// two such names apart, so a shared key decides nothing: the disk says
+/// which spellings are one folder ([`names_the_folder`]).
 fn lookup_key(path: &Path) -> PathBuf {
-    crate::name_collision::folded_path(path)
-        .components()
+    path.components()
         .map(|component| match component.as_os_str().to_str() {
-            Some(name) => crate::name_collision::fold(&name.to_uppercase()).into(),
+            Some(name) => vapor_shared::paths::fold_name_fully(name).into(),
             None => component.as_os_str().to_os_string(),
         })
         .collect()

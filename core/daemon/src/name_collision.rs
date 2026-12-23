@@ -86,6 +86,15 @@ pub fn folds_case_at(directory: &Path) -> bool {
         == CaseSensitivity::Insensitive
 }
 
+/// Whether the volume that holds `directory` can take two spellings of a
+/// name for one: other capitals, or the other Unicode form. A volume that
+/// keeps capitals apart can still fold the forms.
+pub fn folds_names_at(directory: &Path) -> bool {
+    use vapor_platform::fs_caps::{FilesystemCapabilities, NativeFilesystemCapabilities};
+    NativeFilesystemCapabilities::for_current_host().folds_unicode_forms_at(directory)
+        || folds_case_at(directory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -150,6 +150,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: held_local_root_ejected,
         },
+        Scenario {
+            id: "S253",
+            name: "hidden-folder-in-the-other-unicode-form",
+            proves: "on a volume that keeps capitals apart and takes the two Unicode forms of a name for one name, a file that the cloud holds under the other form of a folder that a rule hides does not land in that folder, and stays in the cloud; a folder with other capitals is another folder there, and syncs",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: hidden_folder_in_the_other_unicode_form,
+        },
     ]
 }
 
@@ -1470,4 +1478,72 @@ pub(crate) fn staged_file_in(directory: &Path) -> bool {
                 .to_string_lossy()
                 .starts_with(constants::provider::TEMP_FILE_PREFIX)
         })
+}
+
+fn hidden_folder_in_the_other_unicode_form(ctx: &mut Ctx) -> Result<(), Failure> {
+    const COMPOSED: &str = "caf\u{e9}";
+    const DECOMPOSED: &str = "cafe\u{301}";
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(
+        &ctx.sandbox.root,
+        "cs-device",
+        64,
+        ImageFs::ApfsCaseSensitive,
+    )?;
+    home.local = image.mount_point.join("Vapor");
+    ctx.register_home(home.clone());
+    let hidden = home.local.join(COMPOSED);
+    write_file(
+        &home.local.join(".vaporignore"),
+        format!("{COMPOSED}/\ndocs/\n"),
+    )?;
+    write_file(&hidden.join("private.txt"), "of this device\n")?;
+    write_file(&home.local.join("docs/private.txt"), "of this device\n")?;
+    ensure!(
+        home.local.join(DECOMPOSED).exists() && !home.local.join("DOCS").exists(),
+        "the volume has to fold the Unicode forms and keep capitals apart"
+    );
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+
+    write_file(
+        &home.cloud.join(DECOMPOSED).join("from-the-cloud.txt"),
+        "of the cloud\n",
+    )?;
+    write_file(&home.cloud.join("Docs/a.txt"), "another folder\n")?;
+    ctx.wait_same_content(
+        &home.cloud.join("Docs/a.txt"),
+        &home.local.join("Docs/a.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.cli().ok(&["reconcile"])?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+
+    let names = |folder: &std::path::Path| -> Result<Vec<String>, Failure> {
+        let mut names: Vec<String> = fs::read_dir(folder)?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        Ok(names)
+    };
+    ensure!(
+        names(&hidden)? == ["private.txt"],
+        "something landed in the hidden folder: {:?}",
+        names(&hidden)?
+    );
+    ensure!(
+        names(&home.cloud.join(DECOMPOSED))? == ["from-the-cloud.txt"],
+        "the cloud folder does not hold its one file: {:?}",
+        names(&home.cloud.join(DECOMPOSED))?
+    );
+    ensure!(
+        names(&home.cloud.join("Docs"))? == ["a.txt"],
+        "a file of the hidden folder reached the cloud: {:?}",
+        names(&home.cloud.join("Docs"))?
+    );
+    ctx.skip_oracle("a rule hides a folder here that the cloud holds in the other Unicode form");
+    ctx.keep_alive(Box::new(image));
+    Ok(())
 }

@@ -326,18 +326,22 @@ daemon started with no session (`vapor run` over SSH).
 
 Metadata tagging + case-sensitivity discovery.
 
-| OS | Metadata store | Case-sensitivity default |
-|---|---|---|
-| macOS | xattr | case-insensitive (APFS/HFS+ default) |
-| Linux | xattr (ext4/xfs/btrfs); side-file fallback elsewhere | case-sensitive |
-| Windows | NTFS ADS (`CreateFileW` with `filename:streamname`); side-file on ReFS/FAT | case-insensitive by default (per-dir case-sensitivity possible on Win10+) |
+| OS | Metadata store | Case-sensitivity default | Unicode forms of a name |
+|---|---|---|---|
+| macOS | xattr | case-insensitive (APFS/HFS+ default) | one name (each APFS and HFS+ volume, a case-sensitive one too) |
+| Linux | xattr (ext4/xfs/btrfs); side-file fallback elsewhere | case-sensitive | kept apart |
+| Windows | NTFS ADS (`CreateFileW` with `filename:streamname`); side-file on ReFS/FAT | case-insensitive by default (per-dir case-sensitivity possible on Win10+) | kept apart (NTFS) |
 
 Loop-prevention and conflict-path derivation consult this trait so
 comparisons respect local filesystem semantics. The table gives the
 default of each OS; the engine asks about the volume a root is on
 (`case_sensitivity_at(path)`, `pathconf(_PC_CASE_SENSITIVE)` on macOS),
 because a case-sensitive APFS volume and an exFAT drive on one Mac give
-two different answers.
+two different answers. Whether a volume takes the composed and the
+decomposed form of a name for one name is a question of its own
+(`folds_unicode_forms_at(path)`): a case-sensitive APFS volume keeps
+capitals apart and folds the forms. No call of macOS says it, so macOS
+answers yes for each volume, and the disk then says it for each name.
 
 Tag API: `read_tag` / `write_tag` / `remove_tag` carry the
 engine's op-id (`sh.arn.vapor.op-id`) on files. The Unix native impl
