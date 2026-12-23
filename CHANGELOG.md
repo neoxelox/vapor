@@ -199,6 +199,7 @@ in its pull request and in the documents under `docs/`.
 - Commands that only read the sync state, such as `vapor blocked` and `vapor decisions list`, no longer wait for the daemon's writes or hold them up.
 - A rename to a name that an ignore rule hides no longer moves the file or the folder to that name in the cloud, also when only the capitals change or the rule came after the rename. The old name is a removal and the file stays here; a file that leaves a hidden name is a new file. When only the capitals change, a cloud file that the removal does not take no longer lands in the hidden folder: it stays in the cloud.
 - When the removal of a profile cannot end at once, a later `vapor profiles remove` and the Mac app still name the profile and both of its folders. The record of an open removal (`state/removals/<id>.json`) now holds the name and the local folder. One that an earlier build wrote names only the cloud folder, and its removal still ends.
+- A `.gitignore` or `.vaporignore` that Vapor cannot read no longer lets the files that it hides reach the cloud, or a mirror remove them. Its folder waits until Vapor can read the file, `vapor status` and Diagnostics name the file, and the other folders sync. An ignore file that is a link counts now. A folder on this device that Vapor cannot list gives its reason too. A new rule also stops the uploads that wait at that moment, and in `two-way` a file that it hides stays on this device when the cloud removes its folder.
 
 ### Docs
 

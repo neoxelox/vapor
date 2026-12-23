@@ -1,8 +1,10 @@
 //! `vapor blocked`: the files that cannot sync, and why. A file is
 //! blocked while its tries keep failing: Vapor tries it again, minutes
-//! apart. A file failed for good when an error said that no try can
-//! work, and Vapor stopped trying. A change of the file, or `vapor
-//! reconcile`, starts a new try of either.
+//! apart. A folder, and each file with work in it, is blocked while
+//! Vapor cannot read its ignore rules, with no try. A file failed for
+//! good when an error said that no try can work, and Vapor stopped
+//! trying. A change of the file, or `vapor reconcile`, starts a new try
+//! of either.
 //!
 //! The list comes from the state database of each profile, as `vapor
 //! decisions` reads it, so it works with or without a running daemon.
@@ -18,7 +20,8 @@ use vapor_shared::config::VaporConfig;
 /// The most entries one answer lists.
 pub const LIST_LIMIT: usize = 1_000;
 
-/// A file whose tries keep failing, and that Vapor tries again.
+/// A file whose tries keep failing, and that Vapor tries again, or one
+/// that waits until Vapor can read the ignore rules of its folder.
 pub const KIND_BLOCKED: &str = "blocked";
 /// A file that failed for good: Vapor stopped trying.
 pub const KIND_FAILED: &str = "failed";
@@ -34,11 +37,12 @@ pub struct CannotSyncEntry {
     /// What Vapor tries to do with the file: one of
     /// `constants::intent::ACTION_*`.
     pub action: &'static str,
-    /// Why the last try failed.
+    /// Why the last try failed, or what the file waits for.
     pub reason: String,
     pub attempts: u32,
     /// When the next try of a blocked file is due, in milliseconds
-    /// since the Unix epoch.
+    /// since the Unix epoch. Absent for a file that waits until Vapor
+    /// can read the ignore rules of its folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_attempt_ms: Option<u64>,
     /// When a file failed for good, in milliseconds since the Unix
@@ -132,6 +136,7 @@ fn list_in(
 
 fn entry(profile_id: &str, file: CannotSync) -> CannotSyncEntry {
     let at_ms = millis(file.at);
+    let is_tried_again = !file.failed && !file.waits_for_a_repair();
     CannotSyncEntry {
         id: file.id,
         profile_id: profile_id.to_string(),
@@ -144,7 +149,7 @@ fn entry(profile_id: &str, file: CannotSync) -> CannotSyncEntry {
         action: file.kind.wire_action(),
         reason: file.reason,
         attempts: file.tries,
-        next_attempt_ms: (!file.failed).then_some(at_ms),
+        next_attempt_ms: is_tried_again.then_some(at_ms),
         failed_at_ms: file.failed.then_some(at_ms),
     }
 }
@@ -161,26 +166,42 @@ pub fn render(report: &BlockedReport) -> String {
         .entries
         .iter()
         .any(|entry| entry.profile_id != report.entries[0].profile_id);
-    let line = |entry: &CannotSyncEntry, when: String| {
+    let line = |entry: &CannotSyncEntry, when: Option<String>| {
         let profile = if several_profiles {
             format!("[{}] ", entry.profile_id)
         } else {
             String::new()
         };
+        // The reason of work that waits for a repair says when it goes
+        // on, whatever was tried before.
+        let tried = when.map_or_else(String::new, |when| match entry.attempts {
+            0 => format!("; {when}"),
+            1 => format!("; 1 try, {when}"),
+            tries => format!("; {tries} tries, {when}"),
+        });
         format!(
-            "  {profile}{} ({}): {}; {} {}, {when}",
+            "  {profile}{} ({}): {}{tried}",
             entry.path.display(),
             entry.action,
             entry.reason,
-            entry.attempts,
-            if entry.attempts == 1 { "try" } else { "tries" },
         )
     };
     let mut lines = Vec::new();
     if report.blocked > 0 {
+        // The reason of one that waits for a repair says what ends the
+        // wait: no later try does.
+        let all_tried_again = report
+            .entries
+            .iter()
+            .all(|entry| entry.kind != KIND_BLOCKED || entry.next_attempt_ms.is_some());
         lines.push(format!(
-            "{} file(s) cannot sync for now. Vapor tries each one again later:",
-            report.blocked
+            "{} file(s) cannot sync for now{}:",
+            report.blocked,
+            if all_tried_again {
+                ". Vapor tries each one again later"
+            } else {
+                ""
+            }
         ));
         lines.extend(
             report
@@ -188,11 +209,10 @@ pub fn render(report: &BlockedReport) -> String {
                 .iter()
                 .filter(|entry| entry.kind == KIND_BLOCKED)
                 .map(|entry| {
-                    let next = entry.next_attempt_ms.unwrap_or(now_ms);
-                    line(
-                        entry,
-                        format!("next try {}", super::when::until(next, now_ms)),
-                    )
+                    let next = entry
+                        .next_attempt_ms
+                        .map(|next| format!("next try {}", super::when::until(next, now_ms)));
+                    line(entry, next)
                 }),
         );
     }
@@ -208,7 +228,7 @@ pub fn render(report: &BlockedReport) -> String {
                 .filter(|entry| entry.kind == KIND_FAILED)
                 .map(|entry| {
                     let at = entry.failed_at_ms.unwrap_or(0);
-                    line(entry, format!("failed {}", super::when::clock(at)))
+                    line(entry, Some(format!("failed {}", super::when::clock(at))))
                 }),
         );
     }
@@ -336,6 +356,41 @@ mod tests {
         assert_eq!(report.unread[0].profile_id, "home");
         assert!(render(&report).contains("Profile home could not be read"));
         assert_eq!(std::fs::read(&path).expect("read"), b"not a database");
+    }
+
+    /// A folder whose ignore file Vapor cannot read waits for the user.
+    /// The row in the queue has a time, and it is no time of a try.
+    #[test]
+    fn work_that_waits_for_a_repair_has_no_time_of_a_next_try() {
+        let temp = TempDir::new().expect("temp dir");
+        let config = config_with(serde_json::json!([
+            { "id": "home", "localRoot": "/h", "cloudRoot": "/c1" },
+        ]));
+        let reason = "cannot read the ignore file /h/top/.gitignore: permission denied; \
+                      its folder syncs when Vapor can read it";
+        let mut db = DurableStateDb::open(database_under(temp.path(), "home")).expect("open");
+        db.queue_walk_that_waits(Path::new("/h/top"), reason, at(900_000))
+            .expect("queue");
+        drop(db);
+
+        let report = list_in(&config, None, LIST_LIMIT, |id| {
+            database_under(temp.path(), id)
+        })
+        .expect("list");
+        assert_eq!((report.blocked, report.entries.len()), (1, 1));
+        // The database writes a path with the separators of the OS.
+        assert_eq!(report.entries[0].path, Path::new("/h/top"));
+        assert_eq!(report.entries[0].next_attempt_ms, None);
+        let json = serde_json::to_value(&report.entries[0]).expect("json");
+        assert!(json.get("nextAttemptMs").is_none(), "{json}");
+        let text = render(&report);
+        assert!(
+            text.ends_with(&format!(
+                "1 file(s) cannot sync for now:\n  {} (reconcile): {reason}",
+                report.entries[0].path.display()
+            )),
+            "{text}"
+        );
     }
 
     #[test]

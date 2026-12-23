@@ -15,6 +15,8 @@
 //! - the whole value of a field that holds a path or a name, spaces
 //!   included, component by component, by `p-<code>` and the extension,
 //!   and the same path in the other texts of a JSON record;
+//! - the whole path in the reason of a folder whose ignore rules Vapor
+//!   cannot read, which says where its path ends, the same way;
 //! - each word with a path separator in it, the same way;
 //! - each learned name where it stands alone in a sentence (a question
 //!   that names a file, an error that names it without its folder);
@@ -29,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
+use vapor_daemon::path_filter::UnknownRules;
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants;
 
@@ -55,6 +58,8 @@ const STRUCTURAL_NAMES: &[&str] = &[
     constants::ipc::SOCKET_FILE_NAME,
     constants::runtime::LIFECYCLE_STATE_FILE_NAME,
     constants::runtime::TRASH_ENTRY_META_FILE_NAME,
+    constants::filtering::GIT_IGNORE_FILE_NAME,
+    constants::filtering::VAPOR_IGNORE_FILE_NAME,
 ];
 
 /// Marker of a keep-both conflict copy; kept so a redacted name still
@@ -181,6 +186,9 @@ impl Redactor {
 
     /// Remembers the names of the paths that a sentence holds.
     fn learn_sentence(&mut self, text: &str) {
+        if let Some((start, end)) = UnknownRules::path_in_reason(text) {
+            self.learn_path(&text[start..end]);
+        }
         for word in text.split(' ') {
             let core = word
                 .trim_start_matches(WRAPPERS)
@@ -281,9 +289,23 @@ impl Redactor {
         }
     }
 
-    /// Redacts a sentence: each word that is a path, and each learned
-    /// name that stands alone. The rest stays as it is.
+    /// Redacts a sentence: the path of a reason that says where its path
+    /// ends, and the words around it.
     fn sentence(&self, text: &str) -> String {
+        match UnknownRules::path_in_reason(text) {
+            Some((start, end)) => [
+                self.words(&text[..start]),
+                redact_path(&text[start..end]),
+                self.words(&text[end..]),
+            ]
+            .concat(),
+            None => self.words(text),
+        }
+    }
+
+    /// Redacts each word that is a path, and each learned name that
+    /// stands alone. The rest stays as it is.
+    fn words(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         while !rest.is_empty() {
@@ -722,6 +744,52 @@ mod tests {
             !elsewhere.contains("Backup") && !elsewhere.contains("photos"),
             "{elsewhere}"
         );
+    }
+
+    /// The reason of a folder that waits for its ignore rules holds its
+    /// path next to other words. A name with spaces goes whole, in a
+    /// record of the status, in the text of a state, and in the log.
+    #[cfg(unix)]
+    #[test]
+    fn the_path_in_the_reason_of_unknown_ignore_rules_is_redacted_whole() {
+        let folder = Path::new("/Users/sam/My Documents/Vapor/my secret plans: june/a b");
+        for ignore_file in [Some(folder.join(".gitignore")), None] {
+            let unknown = UnknownRules {
+                folder: folder.to_path_buf(),
+                ignore_file,
+                cause: "permission denied".to_string(),
+            };
+            let reason = unknown.reason();
+            let line = format!(
+                "4 [WARNING] (vapord): The ignore rules of a folder are not known. reason={reason}"
+            );
+            // A reason that the state database cut in its path.
+            let cut = &reason[..reason.find("june").expect("in the path") + 2];
+            let mut document = serde_json::json!({
+                "run": { "state": "error", "reason": format!("Error: {reason}") },
+                "blockedFiles": [{ "path": folder, "reason": reason }],
+                "cut": cut,
+            });
+            let mut redactor = redactor();
+            redactor.learn_log_line(&line);
+            redactor.json(&mut document);
+            for redacted in [redactor.log_line(&line), document.to_string()] {
+                for name in ["secret", "plans", "june", "ju", "a b", "my "] {
+                    assert!(!redacted.contains(name), "{name} is in: {redacted}");
+                }
+                assert!(
+                    redacted.contains(&format!("<local-root:{FIRST}>/p-")),
+                    "{redacted}"
+                );
+                assert!(redacted.contains(": permission denied; it"), "{redacted}");
+            }
+            let kept = document["blockedFiles"][0]["reason"].to_string();
+            assert_eq!(
+                kept.contains("/.gitignore: "),
+                unknown.ignore_file.is_some(),
+                "{kept}"
+            );
+        }
     }
 
     #[test]

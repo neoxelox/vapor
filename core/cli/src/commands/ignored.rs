@@ -15,7 +15,7 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions};
+use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions, UnknownRules};
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::volumes::VolumeBoundary;
 use vapor_ipc::StatusResponse;
@@ -60,6 +60,31 @@ pub struct IgnoredReport {
     /// one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_volume_not_listed: Vec<NotListed>,
+    /// Each ignore file that could not be read, and each folder that
+    /// could not be listed for its ignore files. What their rules hide
+    /// is not in the list, and nothing in the folder syncs until they
+    /// can be read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread_rules: Vec<UnreadRules>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadRules {
+    pub profile_id: String,
+    /// The ignore file, or the folder.
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+impl UnreadRules {
+    fn new(profile_id: &str, unknown: &UnknownRules) -> Self {
+        Self {
+            profile_id: profile_id.to_string(),
+            path: unknown.path().to_path_buf(),
+            reason: unknown.reason(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -109,6 +134,7 @@ where
         truncated: false,
         daemon_answered: daemon.is_some(),
         other_volume_not_listed: Vec::new(),
+        unread_rules: Vec::new(),
     };
     for candidate in profiles
         .iter()
@@ -128,6 +154,11 @@ where
             continue;
         }
         let filter = EventPathFilter::for_watch_root(&root, &options);
+        report.unread_rules.extend(
+            filter
+                .unknown_rules()
+                .map(|unknown| UnreadRules::new(&candidate.id, unknown)),
+        );
         collect(
             &filter,
             &outside_of(&root),
@@ -195,8 +226,22 @@ fn collect(
 ) {
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            // It left while the walk ran.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                // The filter names it already when it looks for ignore
+                // files there.
+                let unread = UnreadRules::new(
+                    profile_id,
+                    &UnknownRules::refused_listing(&directory, &error),
+                );
+                if !report.unread_rules.contains(&unread) {
+                    report.unread_rules.push(unread);
+                }
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -255,7 +300,11 @@ pub fn render(report: &IgnoredReport) -> String {
             }
         })
         .collect();
-    if report.entries.is_empty() {
+    if report.entries.is_empty() && !report.unread_rules.is_empty() {
+        lines.push(
+            "No ignored file or folder was found, but Vapor does not know every rule:".to_string(),
+        );
+    } else if report.entries.is_empty() {
         lines.push("No file or folder on this device is ignored.".to_string());
     } else {
         lines.push(format!(
@@ -285,6 +334,12 @@ pub fn render(report: &IgnoredReport) -> String {
             gap.profile_id, gap.counted, gap.listed
         ));
     }
+    lines.extend(
+        report
+            .unread_rules
+            .iter()
+            .map(|unread| format!("[{}] Vapor {}", unread.profile_id, unread.reason)),
+    );
     if !report.daemon_answered {
         lines.push(WITH_NO_DAEMON.to_string());
     }
@@ -510,6 +565,76 @@ mod tests {
         );
     }
 
+    /// The list says which rules it does not know, so it does not read
+    /// as complete.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_that_cannot_be_read_is_named() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        seed(&root, &["app/secret.env", "build/out.o"]);
+        let rules = root.join("app/.gitignore");
+        std::os::unix::fs::symlink("gone", &rules).expect("a link to nothing");
+        let report = list_ignored(&config(&root), None, LIST_LIMIT, None).expect("list");
+        assert_eq!(listed(&report, &root).len(), 1, "{report:?}");
+        assert_eq!(report.unread_rules.len(), 1);
+        assert_eq!(report.unread_rules[0].path, rules);
+        let text = render(&report);
+        assert!(
+            text.contains(&format!(
+                "[{FIRST}] Vapor cannot read the ignore file {}: it is a link to nothing;",
+                rules.display()
+            )),
+            "{text}"
+        );
+    }
+
+    /// A folder that cannot be listed is named also with both kinds of
+    /// ignore file turned off, and one time when a kind is on. A list
+    /// with no entry says that it is not the whole answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_named_whatever_is_turned_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        seed(&root, &["notes/plan.txt", "locked/page.txt"]);
+        let locked = root.join("locked");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set_mode(0o000);
+        let refused = std::fs::read_dir(&locked).is_err();
+        let reports = [true, false].map(|on| {
+            let config = VaporConfig {
+                use_gitignore: on,
+                use_vaporignore: on,
+                ..config(&root)
+            };
+            list_ignored(&config, None, LIST_LIMIT, None).expect("list")
+        });
+        set_mode(0o755);
+        if !refused {
+            // Permissions do not stop the user that runs the tests.
+            return;
+        }
+        for report in reports {
+            let named: Vec<&Path> = report
+                .unread_rules
+                .iter()
+                .map(|unread| unread.path.as_path())
+                .collect();
+            assert_eq!(named, [locked.as_path()]);
+            let text = render(&report);
+            assert!(
+                text.starts_with(&format!(
+                    "No ignored file or folder was found, but Vapor does not know every rule:\n[{FIRST}] Vapor cannot list the folder "
+                )),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn the_json_shape_is_stable() {
         let report = IgnoredReport {
@@ -536,6 +661,11 @@ mod tests {
                 counted: 12,
                 listed: 10,
             }],
+            unread_rules: vec![UnreadRules {
+                profile_id: "default".to_string(),
+                path: PathBuf::from("/r/app/.gitignore"),
+                reason: "cannot read it".to_string(),
+            }],
         };
         assert_eq!(
             serde_json::to_string(&report).expect("serialize"),
@@ -543,7 +673,8 @@ mod tests {
                 r#"{"entries":[{"profileId":"default","path":"/r/build","kind":"folder","cause":"rule","rule":"build/"},"#,
                 r#"{"profileId":"default","path":"/r/disk","kind":"folder","cause":"other-volume"}],"#,
                 r#""truncated":false,"daemonAnswered":true,"#,
-                r#""otherVolumeNotListed":[{"profileId":"default","counted":12,"listed":10}]}"#
+                r#""otherVolumeNotListed":[{"profileId":"default","counted":12,"listed":10}],"#,
+                r#""unreadRules":[{"profileId":"default","path":"/r/app/.gitignore","reason":"cannot read it"}]}"#
             )
         );
     }

@@ -44,6 +44,7 @@ use vapor_shared::{ProviderErrorKind, SyncMode};
 use crate::event_intents::PendingIntentKind;
 use crate::fs_events::SharedEventPathFilter;
 use crate::local_hash::{SetAsideFile, SetAsideVerdict};
+use crate::path_filter::{UnknownRules, ignore_file_state};
 use crate::provider_jobs::{ProviderCall, ProviderCallMode};
 use crate::state_db::{DurableStateDb, StateDbError};
 use crate::volumes::DiskSide;
@@ -226,6 +227,9 @@ pub struct ReconcileWalker {
     /// new ones hide would upload. A reload was asked for, and the
     /// runtime walks them again when it lands.
     dirs_waiting_for_rules: Vec<PathBuf>,
+    /// Folders whose ignore rules are not known. The walk did not enter
+    /// them; the runtime keeps a walk of each in the queue.
+    dirs_with_unknown_rules: Vec<UnknownRules>,
     /// Entries that this walk met and did not compare: a rename to the
     /// cloud's spelling, or of a folder to its path in the cloud, that
     /// waits for work under the name, a move that is still owed, and a
@@ -351,6 +355,7 @@ impl ReconcileWalker {
             stop: None,
             compared_since_stop: false,
             dirs_waiting_for_rules: Vec::new(),
+            dirs_with_unknown_rules: Vec::new(),
             entries_left_out: Vec::new(),
             spelling_waits_here: Vec::new(),
             spelling_verdicts: Vec::new(),
@@ -626,6 +631,10 @@ impl ReconcileWalker {
         std::mem::take(&mut self.dirs_waiting_for_rules)
     }
 
+    pub fn take_dirs_with_unknown_rules(&mut self) -> Vec<UnknownRules> {
+        std::mem::take(&mut self.dirs_with_unknown_rules)
+    }
+
     pub fn take_entries_left_out(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.entries_left_out)
     }
@@ -691,6 +700,16 @@ impl ReconcileWalker {
             return Ok(());
         }
         let aside = verdict.file.aside.as_path();
+        // The rules of its folder can have become unknown since the walk
+        // met it. It stays aside, and the walk after that wait meets it
+        // again.
+        if self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.may_touch(aside, PendingIntentKind::Upload))
+        {
+            return Ok(());
+        }
         let Ok(metadata) = crate::executor::entry_here(Some(&self.scope_root), aside) else {
             return Ok(());
         };
@@ -956,6 +975,9 @@ impl ReconcileWalker {
                 continue;
             }
             if is_dir {
+                if let Some(filter) = &self.path_filter {
+                    filter.note_own_rename(&local_path, &cloud_spelled);
+                }
                 state_db.rekey_sync_index_under(&local_path, &cloud_spelled)?;
             } else {
                 state_db.rekey_sync_index(&local_path, &cloud_spelled)?;
@@ -1137,6 +1159,12 @@ impl ReconcileWalker {
                         && known_as_folder == is_folder
                         && known_at.starts_with(&self.scope_root)
                         && !self.ignores(&known_at, is_folder)
+                        // It can hold an edit that a rule hides, and at
+                        // its new place the edit would go to the cloud.
+                        && !self
+                            .path_filter
+                            .as_ref()
+                            .is_some_and(|filter| filter.unknown_rules_above(&known_at).is_some())
                     {
                         moved.push((name.clone(), known_at, is_folder, id.to_string()));
                     }
@@ -1453,6 +1481,15 @@ impl ReconcileWalker {
     ) -> Result<bool, WalkError> {
         self.waits_for_a_listing = false;
         for _ in 0..max_directories {
+            if self.pending_set_aside.is_some()
+                && self
+                    .path_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.rebuild_pending())
+            {
+                // A file goes back by rules that are read again now.
+                return Ok(false);
+            }
             if let Some(call) = self.pending_set_aside.as_mut() {
                 let Some(result) = call.take() else {
                     // Still comparing on its thread.
@@ -1847,6 +1884,17 @@ impl ReconcileWalker {
             );
             return Ok(());
         }
+        // Nothing in a folder whose ignore rules are not known is
+        // compared: what a rule may hide would go to the cloud, and a
+        // mirror would remove it.
+        if let Some(unknown) = self
+            .path_filter
+            .as_ref()
+            .and_then(|filter| filter.unknown_rules_at_or_above(directory))
+        {
+            self.dirs_with_unknown_rules.push(unknown);
+            return Ok(());
+        }
         // The folders above this one: where the walk starts it listed
         // none of them, and a walk that spans ticks listed them at an
         // earlier one. An ignore file there that the rules in force were
@@ -1985,12 +2033,8 @@ impl ReconcileWalker {
                     // they are.
                     if let Some(filter) = &self.path_filter
                         && filter.is_ignore_file(&entry.path())
-                        && let Ok(metadata) = entry.metadata()
-                        && metadata.is_file()
-                        && !filter.covers_or_requests(
-                            &entry.path(),
-                            (metadata.modified().ok(), metadata.len()),
-                        )
+                        && let Some(state) = ignore_file_state(&entry.path())
+                        && !filter.covers_or_requests(&entry.path(), state)
                     {
                         crate::logging::info(
                             "A folder holds an ignore file whose rules are not loaded; comparing it after the reload",
@@ -2361,6 +2405,24 @@ impl ReconcileWalker {
                 continue;
             }
             let local_path = directory.join(&name);
+            // A folder here that has unknown ignore rules, or holds a
+            // folder that does, is entered and nothing else: a removal
+            // or a file at its name would take along what a rule may
+            // hide.
+            let enters = match &pair.remote {
+                Some(remote) => remote.kind == RemoteEntryKind::Directory,
+                None => sync_mode != SyncMode::PullOnly,
+            };
+            if !enters
+                && pair.local.as_ref().is_some_and(|local| local.is_dir)
+                && let Some(unknown) = self
+                    .path_filter
+                    .as_ref()
+                    .and_then(|filter| filter.unknown_rules_at_or_under(&local_path))
+            {
+                self.dirs_with_unknown_rules.push(unknown);
+                continue;
+            }
             match (pair.local, pair.remote) {
                 (Some(local), Some(remote)) => match (local.is_dir, remote.kind) {
                     (true, RemoteEntryKind::Directory) => {
@@ -4078,6 +4140,60 @@ mod tests {
             reads_before,
             "the walk's thread read no file"
         );
+    }
+
+    /// A worker compares two files that were set aside, and the ignore
+    /// rules of their folder become unknown meanwhile. Both stay aside: no
+    /// file of the folder is removed or gets another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_set_aside_file_stays_when_the_rules_of_its_folder_became_unknown() {
+        let mut fixture = Fixture::new();
+        let project = fixture.local_root.join("project");
+        std::fs::create_dir_all(&project).expect("folder");
+        for (name, body, aside) in [
+            ("same.md", &b"identical"[..], &b"identical"[..]),
+            ("plan.md", b"what the download put here", b"an edit"),
+        ] {
+            let original = project.join(name);
+            std::fs::write(&original, body).expect("seed");
+            std::fs::write(crate::conflict::aside_path(&original, "dev-1-2"), aside).expect("seed");
+        }
+        let filter = Arc::new(SharedEventPathFilter::with_ignore_files_read(
+            &fixture.local_root,
+            crate::path_filter::EventPathFilterOptions::default(),
+        ));
+        let before = names_in(&project);
+        let mode = ProviderCallMode::Threaded { waker: None };
+        let mut walker = ReconcileWalker::new(
+            &fixture.local_root,
+            &fixture.local_root,
+            Some(filter.clone()),
+        );
+        let mut step = |walker: &mut ReconcileWalker| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &mode,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    1,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        };
+        crate::test_wait::until("the comparison", || {
+            step(&mut walker);
+            walker.pending_set_aside.is_some()
+        });
+        std::os::unix::fs::symlink("gone", project.join(".gitignore")).expect("a link to nothing");
+        filter.request_reload();
+        assert!(filter.rebuild_if_requested());
+        crate::test_wait::until("the end of the walk", || step(&mut walker));
+
+        std::fs::remove_file(project.join(".gitignore")).expect("the link");
+        assert_eq!(names_in(&project), before);
     }
 
     /// The folder of two files that were set aside becomes a link while

@@ -100,6 +100,17 @@ impl PendingIntentKind {
     pub fn is_remote_sourced(self) -> bool {
         matches!(self, Self::Download | Self::ApplyRemoteDelete)
     }
+
+    /// Whether this work ends when an ignore rule hides its path: the
+    /// path syncs in no direction then. A removal that this device made
+    /// while the path synced still reaches the cloud, and a walk leaves
+    /// hidden names out itself.
+    pub fn ends_at_a_hidden_path(self) -> bool {
+        matches!(
+            self,
+            Self::Upload | Self::Rename | Self::Download | Self::ApplyRemoteDelete
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

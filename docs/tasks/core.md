@@ -93,6 +93,25 @@ are never reused.
         profile adopted its new cloud folder, by a worker and with no
         replace; a test shows it for another provider and for another
         folder on a disk.
+- [ ] P-98 Read the ignore files inside a folder such as `build` or
+      `dist` when the user's rules let that folder sync. Today Vapor
+      reads none there, so a file that a `.gitignore` in it hides goes to
+      the cloud.
+      - Seen: in the third review of the wait for an ignore file that
+        cannot be read, by a read of the code
+        (`is_heavy_ignore_discovery_skip_dir`). The folders are the ones
+        that `docs/product/ignore-rules.md` names. Vapor leaves them out
+        of its look for ignore files to save a walk of large folders, and
+        the rules that it ships with hide all of them but `.git`.
+      - To see it again: the rule `!build/` in `.vaporignore`, and a
+        folder `build` with a `.gitignore` that holds `secret.env`, and
+        that file. The file goes to the cloud.
+      - Done when: an ignore file in such a folder counts as in any other
+        folder when the rules let the folder sync, one that cannot be
+        read holds it, a hidden `node_modules` is still not walked, and
+        the sentence in `ignore-rules.md` says so. `.git` stays left out:
+        it holds no ignore file of the user.
+
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 

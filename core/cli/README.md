@@ -220,12 +220,20 @@ that is empty, `decisions`, `ignored`, `blocked`, `auth`, `init`, `folders list`
 and `profiles check` fail with `configuration-unreadable`, and `trash list` and `profiles list` give
 the reason in `problems`.
 
+`ignored` lists what does not sync on this device. `unreadRules` is
+there when Vapor could not read an ignore file or list a folder: each
+entry has `profileId`, `path`, and `reason`, and the list then leaves out
+what those rules hide.
+
 `blocked` lists each file that cannot sync, from the state database of
 each enabled profile, or of the one that `--profile` names, disabled or
 not; it needs no daemon. An entry has `id`, `profileId`, `kind`,
 `path`, `action`, `reason`, and `attempts`. The list goes profile by
 profile. In a profile, the kind `blocked`, a file that Vapor tries
-again, with `nextAttemptMs`, comes first, the oldest first. The kind
+again, with `nextAttemptMs`, comes first, the oldest first. An entry of
+that kind with no `nextAttemptMs` waits until Vapor can read the ignore
+rules of its folder, and `reason` names what the user has to repair. The
+kind
 `failed`, a file that Vapor stopped trying, with `failedAtMs`, comes
 after, the newest first. The answer has
 the counts `blocked` and `failed`, whatever the list holds,

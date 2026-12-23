@@ -1740,7 +1740,9 @@ pub mod engine {
     /// A read of the ignore files that failed is tried again after
     /// this long. Until it works, no local change and no transfer is
     /// released: a name that an ignore file hides must not sync on the
-    /// word of rules that are out of date.
+    /// word of rules that are out of date. While one ignore file cannot
+    /// be read, only its folder waits, and a worker tries that file
+    /// again each time this long passed.
     pub const IGNORE_RULES_RETRY_SECONDS: u64 = 60;
     /// The stored reason of work whose ignore rules are not in force: a
     /// folder above its path holds an ignore file that the rules were
@@ -1750,6 +1752,13 @@ pub mod engine {
     pub const IGNORE_RULES_WAIT_REASON: &str = "waits for the ignore rules to load";
     /// How long such work waits before the planner looks again.
     pub const IGNORE_RULES_WAIT_MILLIS: u64 = 1_000;
+    /// How the stored reason starts of work in a folder that holds an
+    /// ignore file that cannot be read. The work waits until the rules
+    /// of the folder are known, counts no try, and shows as blocked at
+    /// once: the user can repair the file.
+    pub const UNREAD_IGNORE_FILE_PREFIX: &str = "cannot read the ignore file ";
+    /// The same for a folder on this device that cannot be listed.
+    pub const UNLISTED_FOLDER_PREFIX: &str = "cannot list the folder ";
     /// How often a running daemon re-checks both sync roots (present,
     /// and carrying the identity the profile adopted).
     pub const ROOT_CHECK_INTERVAL_SECONDS: u64 = 15;

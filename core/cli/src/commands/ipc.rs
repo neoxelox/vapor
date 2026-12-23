@@ -191,17 +191,33 @@ pub fn render_status(status: &StatusResponse) -> String {
         status.failed,
     );
     if status.blocked > 0 {
+        let all_tried_again = status
+            .blocked_files
+            .iter()
+            .all(|file| file.next_attempt_ms.is_some());
         rendered.push_str(&format!(
-            "\nBlocked: {} file(s) cannot sync for now; each one is tried again later",
-            status.blocked
+            "\nBlocked: {} file(s) cannot sync for now{}",
+            status.blocked,
+            if all_tried_again {
+                "; each one is tried again later"
+            } else {
+                ""
+            }
         ));
         let now_ms = super::when::now_ms();
         for file in &status.blocked_files {
+            // Two profiles can have one local folder.
+            let profile = if status.profiles.len() > 1 {
+                format!("[{}] ", file.profile_id)
+            } else {
+                String::new()
+            };
+            let next = file.next_attempt_ms.map_or_else(String::new, |next| {
+                format!(" (next try {})", super::when::until(next, now_ms))
+            });
             rendered.push_str(&format!(
-                "\n  {}: {} (next try {})",
-                file.path,
-                file.reason,
-                super::when::until(file.next_attempt_ms, now_ms)
+                "\n  {profile}{}: {}{next}",
+                file.path, file.reason
             ));
         }
         if status.blocked as usize > status.blocked_files.len() {
@@ -844,7 +860,7 @@ mod tests {
             action: "upload".to_string(),
             reason: "cannot stat local file: Permission denied".to_string(),
             attempts: 7,
-            next_attempt_ms: 1_750_000_000_000,
+            next_attempt_ms: Some(1_750_000_000_000),
         };
         assert_eq!(
             serde_json::to_value(&file).expect("json"),
@@ -857,11 +873,18 @@ mod tests {
                 "nextAttemptMs": 1_750_000_000_000_u64,
             })
         );
+        // A file that waits for a repair has no time of a next try.
+        let waits = vapor_ipc::BlockedFile {
+            next_attempt_ms: None,
+            ..file
+        };
+        let json = serde_json::to_value(&waits).expect("json");
+        assert!(json.get("nextAttemptMs").is_none(), "{json}");
     }
 
     #[test]
     fn status_names_the_files_that_cannot_sync_with_their_reason() {
-        let status = StatusResponse {
+        let mut status = StatusResponse {
             schema_version: 5,
             queued: 3,
             blocked: 2,
@@ -872,7 +895,7 @@ mod tests {
                 reason: "cannot stat local file: Permission denied".to_string(),
                 attempts: 7,
                 // Long past: the next try is due.
-                next_attempt_ms: 1,
+                next_attempt_ms: Some(1),
             }],
             ..StatusResponse::default()
         };
@@ -881,6 +904,18 @@ mod tests {
         assert!(
             rendered.contains(
                 "Blocked: 2 file(s) cannot sync for now; each one is tried again later\n  /Users/sam/Sync/locked.txt: cannot stat local file: Permission denied (next try now)\n  (vapor diagnostics lists the rest)"
+            ),
+            "{rendered}"
+        );
+
+        // With two profiles each line says whose file it is, and a file
+        // that waits for a repair has no time.
+        status.profiles = vec![vapor_ipc::ProfileStatus::default(); 2];
+        status.blocked_files[0].next_attempt_ms = None;
+        let rendered = render_status(&status);
+        assert!(
+            rendered.contains(
+                "\n  [default] /Users/sam/Sync/locked.txt: cannot stat local file: Permission denied\n"
             ),
             "{rendered}"
         );

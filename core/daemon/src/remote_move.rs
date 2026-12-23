@@ -369,6 +369,21 @@ impl DeviceRenames<'_> {
         if !is_at(here, is_folder) {
             return refused("the old path is not on this device");
         }
+        // It can hold an edit that a rule hides, and at its new place the
+        // edit would go to the cloud. The last step asks, whatever paired
+        // the two: a report of an ignore file can come in the middle of a
+        // page of the feed.
+        if let Some(filter) = self.path_filter
+            && !filter.may_touch(here, PendingIntentKind::Upload)
+        {
+            // File by file, a mirror would remove the old folder with the
+            // files that a rule hides. A read is over soon, so a folder
+            // waits for it, as for work that runs under it.
+            if is_folder && filter.unknown_rules_above(here).is_none() {
+                return Ok(Err(NotRenamed::WorkRuns));
+            }
+            return refused("the ignore rules of its old folder are not known now");
+        }
         // A change of capitals only, on a volume that folds them: the
         // new path resolves to the entry itself.
         let same_entry = crate::name_collision::colliding_local_path(to).as_deref() == Some(here);
@@ -446,6 +461,9 @@ impl DeviceRenames<'_> {
         };
         if let Err(error) = renamed {
             return refused(&format!("the rename failed: {error}"));
+        }
+        if is_folder && let Some(filter) = self.path_filter {
+            filter.note_own_rename(here, to);
         }
         if !is_folder && let Some(tags) = self.tags {
             let _ = tags.relocate_side_file(here, to);
@@ -2098,6 +2116,40 @@ mod tests {
                 carry(root.join("a.jpg"), "a.jpg"),
             ]
         );
+    }
+
+    /// A report of an ignore file comes between the start of a walk, or of
+    /// a page of the feed, and the rename of a folder. File by file, a
+    /// mirror would take the hidden files of the folder to the trash. The
+    /// rename waits for the read, and is made after it.
+    #[test]
+    fn a_folder_that_the_cloud_renamed_waits_for_a_read_of_the_rules() {
+        for sync_mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+            let mut fixture = Fixture::new();
+            let root = fixture.root.clone();
+            let (photos, pics) = (root.join("Photos"), root.join("Pics"));
+            fs::create_dir(&photos).expect("folder");
+            fs::write(photos.join("secret.env"), b"hidden").expect("file");
+            let filter = crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            );
+            let mut rename = || {
+                DeviceRenames {
+                    path_filter: Some(&filter),
+                    ..fixture.renames(sync_mode)
+                }
+                .rename(&photos, &pics, &photos, true)
+                .expect("no database error")
+            };
+            filter.request_reload();
+            assert!(matches!(rename(), Err(NotRenamed::WorkRuns)));
+            assert!(photos.join("secret.env").exists());
+
+            assert!(filter.rebuild_if_requested());
+            assert!(rename().is_ok(), "{sync_mode:?}");
+            assert!(pics.join("secret.env").exists());
+        }
     }
 
     #[test]

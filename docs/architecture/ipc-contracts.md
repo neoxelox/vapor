@@ -229,7 +229,12 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   locked, a cloud that does not answer), or that was put back that many
   times to wait for other work (a folder whose entries have to leave
   first). Failed tries and waits count together here and in `attempts`. They are not part of `queued`,
-  so a surface does not show "syncing" for them. A deletion that waits
+  so a surface does not show "syncing" for them. Work in a folder whose
+  ignore rules are not known counts at once, with no try, and the folder
+  itself is one item (`data-flow.md` §A folder whose ignore rules are
+  not known). Such an item has no `nextAttemptMs`: it goes on when Vapor
+  can read the rules, and `reason` says what stops that. A deletion that
+  waits
   for the cloud to stop removing spends no try and never counts
   (`data-flow.md` §Remote to local). Nor does a transfer that waits for
   room, in the cloud or on this device (`data-flow.md` §Room on this
