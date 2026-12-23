@@ -159,7 +159,7 @@ private struct ProfileList: View {
       }
       ForEach(viewModel.profilesPane.removals) { removal in
         VStack(alignment: .leading, spacing: 4) {
-          Text(removal.id)
+          Text(removal.name)
           Text(viewModel.localized("profiles_settings_removal_format", removal.waitsFor.message))
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -488,7 +488,6 @@ private struct RemovedProfileView: View {
   let removed: RemovedProfile
 
   var body: some View {
-    let unset = viewModel.localized("profiles_settings_folder_not_set")
     Form {
       Section {
         Text(viewModel.localized("profiles_settings_removed_format", removed.name))
@@ -497,12 +496,8 @@ private struct RemovedProfileView: View {
           Text(viewModel.localized("profiles_settings_removed_waits_format", waits.message))
             .fixedSize(horizontal: false, vertical: true)
         }
-        Text(
-          viewModel.localized(
-            "profiles_settings_removed_files_format", removed.localRoot ?? unset,
-            removed.cloudRoot ?? unset)
-        )
-        .fixedSize(horizontal: false, vertical: true)
+        Text(viewModel.whereFilesStay(after: removed))
+          .fixedSize(horizontal: false, vertical: true)
       }
       .accessibilityElement(children: .combine)
       .accessibilityIdentifier(AccessibilityID.Settings.removed)

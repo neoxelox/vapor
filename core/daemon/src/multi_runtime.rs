@@ -11510,7 +11510,7 @@ mod tests {
                     provider: Some(provider.to_string()),
                     cloud_root: Some(self.path(&format!("{id}-cloud")).display().to_string()),
                     committed,
-                    waits_for: None,
+                    ..crate::profile_removal::RemovalOrder::default()
                 },
             )
             .expect("order");

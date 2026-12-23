@@ -140,7 +140,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V140",
             name: "profile-removal-waits",
-            proves: "a removal that cannot delete the sync state stays in the list of profiles with what it waits for; once nothing is in its way, Try Again ends it",
+            proves: "a removal that cannot delete the sync state stays in the list of profiles with its name and what it waits for; once nothing is in its way, Try Again ends it, and the tab still names the profile and both folders whose files stay",
             guest: GuestKind::Shared(Start::Profile),
             run: profile_removal_waits,
         },
@@ -906,6 +906,8 @@ fn remove_while_locked(ctx: &mut Ctx, row: &str) -> Result<(), Failure> {
         "the row of the removal to say what it waits for",
         Node::is_on_screen,
     )?;
+    ctx.app()
+        .wait_for(&format!("value={}", WORK.1), Some(row))?;
     ensure!(
         listed(ctx, WORK.0)?.is_none(),
         "`vapor profiles list` lists a profile whose removal is under way"
@@ -938,6 +940,22 @@ fn profile_removal_waits(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.guest.succeeds(&format!("test ! -e {}", work_state())),
         "the sync state of the removed profile is still there"
     );
+    // `vapor.json` names neither any more.
+    let home = home(ctx)?;
+    for says in [
+        format(
+            ctx,
+            "profiles_settings_removed_files_format",
+            &[
+                &format!("{home}/{WORK_LOCAL}"),
+                &format!("{home}/{WORK_CLOUD}"),
+            ],
+        )?,
+        format(ctx, "profiles_settings_removed_format", &[WORK.1])?,
+    ] {
+        // Each line of the tab is a control, all with one identifier.
+        ctx.app().wait_for(&format!("value={says}"), None)?;
+    }
     ctx.shot("the-removal-is-over")
 }
 

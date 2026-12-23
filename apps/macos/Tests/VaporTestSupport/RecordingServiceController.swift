@@ -45,6 +45,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var checks: [ProfileCheckRequest] = []
     var starts: [NewProfile] = []
     var removals: [OpenRemoval] = []
+    /// The profiles whose removal was asked for, as the CLI keeps them.
+    var leaving: [String: SyncProfile] = [:]
     var removalWaits: [String: RemovalWait] = [:]
     var removedTrash: [RemovedTrashFolder] = []
     var accounts: [String: String] = [:]
@@ -630,20 +632,21 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return try lock.withLock {
       let waits = answers.removalWaits[profile]
       answers.removals.removeAll { $0.id == profile }
+      if let index = answers.profiles.firstIndex(where: { $0.id == profile }) {
+        answers.leaving[profile] = answers.profiles.remove(at: index)
+      }
+      guard let gone = answers.leaving[profile] else {
+        throw VaporCLIServiceError.refused(
+          arguments: [], code: VaporConstants.Profile.refusedUnknown,
+          reason: "no profile has the id \(profile)")
+      }
       if let waits {
-        answers.removals.append(OpenRemoval(id: profile, waitsFor: waits))
+        answers.removals.append(OpenRemoval(id: profile, name: gone.name, waitsFor: waits))
+      } else {
+        answers.leaving[profile] = nil
       }
-      guard let index = answers.profiles.firstIndex(where: { $0.id == profile }) else {
-        guard waits != nil else {
-          throw VaporCLIServiceError.refused(
-            arguments: [], code: VaporConstants.Profile.refusedUnknown,
-            reason: "no profile has the id \(profile)")
-        }
-        return RemovedProfile(id: profile, name: profile, waitsFor: waits)
-      }
-      let gone = answers.profiles.remove(at: index)
       return RemovedProfile(
-        id: profile, name: profile, localRoot: gone.localRoot, cloudRoot: gone.cloudRoot,
+        id: profile, name: gone.name, localRoot: gone.localRoot, cloudRoot: gone.cloudRoot,
         waitsFor: waits, trash: answers.removedTrash)
     }
   }

@@ -1293,7 +1293,7 @@ func aSignOutSaysWhetherThereWasASignIn() throws {
 func aRemovalNamesWhatStaysAndWhatItWaitsFor() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: """
-      {"removed": "work", "localRoot": "/Users/alice/Work", "cloudRoot": "Work", "ending": true,
+      {"removed": "work", "name": "Work", "localRoot": "/Users/alice/Work", "cloudRoot": "Work", "ending": true,
        "waitsFor": {"code": "state", "message": "a file of its sync state cannot be deleted"},
        "trash": [{"location": "device", "path": "/Users/alice/.vapor/trash/work"}],
        "unreadTrash": [{"profileId": "work", "location": "cloud", "path": "/Volumes/Disk/Work",
@@ -1307,7 +1307,7 @@ func aRemovalNamesWhatStaysAndWhatItWaitsFor() throws {
   #expect(
     removed
       == RemovedProfile(
-        id: "work", name: "work", localRoot: "/Users/alice/Work", cloudRoot: "Work",
+        id: "work", name: "Work", localRoot: "/Users/alice/Work", cloudRoot: "Work",
         waitsFor: RemovalWait(
           code: VaporConstants.Profile.removalWaitsForState,
           message: "a file of its sync state cannot be deleted"),
@@ -1324,14 +1324,15 @@ func theRemovalsThatAreNotOverComeWithTheListOfProfiles() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: """
       {"profiles": [], "problems": [],
-       "removals": [{"id": "work", "waitsFor": {"code": "work", "message": "its last upload"}}]}
+       "removals": [{"id": "work", "name": "Work",
+         "waitsFor": {"code": "work", "message": "its last upload"}}]}
       """)
   let controller = VaporCLIServiceController(runner: runner)
 
   #expect(
     try controller.profileRemovals() == [
       OpenRemoval(
-        id: "work",
+        id: "work", name: "Work",
         waitsFor: RemovalWait(
           code: VaporConstants.Profile.removalWaitsForWork, message: "its last upload"))
     ])

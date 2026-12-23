@@ -185,6 +185,7 @@ pub struct ProfilesListReport {
 #[serde(rename_all = "camelCase")]
 pub struct OpenRemoval {
     pub id: String,
+    pub name: String,
     pub waits_for: WaitsFor,
 }
 
@@ -400,6 +401,7 @@ pub fn list(config_path: &Path, storage: &ProfileStorage) -> ProfilesListReport 
         removals: removals
             .into_iter()
             .map(|order| OpenRemoval {
+                name: order.name.unwrap_or_else(|| order.profile_id.clone()),
                 id: order.profile_id,
                 waits_for: order.waits_for.unwrap_or_else(WaitsFor::work),
             })
@@ -2001,7 +2003,9 @@ fn checked_settings(settings: &Settings) -> Result<CheckedSettings, ProfilesErro
 #[serde(rename_all = "camelCase")]
 pub struct RemoveOutcome {
     pub removed: String,
-    /// The folders stay where they are; this names them.
+    pub name: String,
+    /// The folders stay where they are; this names the ones that are
+    /// known.
     pub local_root: Option<String>,
     pub cloud_root: Option<String>,
     /// Whether the sync state or the sign-in is still here. The daemon
@@ -2037,11 +2041,11 @@ impl RemoveOutcome {
                 waits_for.message
             ),
         };
-        out.push_str(&format!(
-            "The files stay: {} and {}.\n",
-            self.local_root.as_deref().unwrap_or("(no local folder)"),
-            self.cloud_root.as_deref().unwrap_or("(no cloud folder)"),
-        ));
+        out.push_str(&match (&self.local_root, &self.cloud_root) {
+            (Some(local), Some(cloud)) => format!("The files stay: {local} and {cloud}.\n"),
+            (Some(folder), None) | (None, Some(folder)) => format!("The files stay: {folder}.\n"),
+            (None, None) => "The files on both sides stay.\n".to_string(),
+        });
         for folder in &self.trash {
             out.push_str(&format!(
                 "Files that Vapor removed for this profile are still in {}. {}\n",
@@ -2140,7 +2144,9 @@ fn removable_profile(
         .or_else(|| {
             let order = profile_removal::read_order(&storage.state, profile_id)?;
             Some(ProfileRow {
+                name: order.name.unwrap_or_else(|| profile_id.to_string()),
                 provider: order.provider.unwrap_or_default(),
+                local_root: order.local_root,
                 cloud_root: order.cloud_root,
                 ..left_the_configuration(profile_id)
             })
@@ -2193,6 +2199,7 @@ pub fn remove(
     let waits_for = end_the_removal(storage, profile_id, host, began);
     Ok(RemoveOutcome {
         removed: profile.id,
+        name: profile.name,
         local_root: profile.local_root,
         cloud_root: profile.cloud_root,
         ending: waits_for.is_some(),
@@ -2250,6 +2257,8 @@ fn order_the_removal(
         let mut order = RemovalOrder {
             profile_id: profile.id.clone(),
             provider: Some(profile.provider.clone()).filter(|provider| !provider.is_empty()),
+            name: Some(profile.name.clone()),
+            local_root: profile.local_root.clone(),
             cloud_root: profile.cloud_root.clone(),
             committed: stands || !is_in_the_file,
             waits_for: None,
@@ -3721,6 +3730,56 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_that_is_asked_for_again_names_what_vapor_json_forgot() {
+        let install = one_to_remove();
+        let path = install.path();
+        change(&path, "work", &Change::Rename("Work".to_string())).expect("rename");
+        let before = list(&path).profiles[0].clone();
+        let folders = (before.local_root.clone(), before.cloud_root.clone());
+        assert!(folders.0.is_some() && folders.1.is_some(), "{before:?}");
+
+        let daemon = install.daemon_lock().expect("the lock");
+        let open = install.remove_while("work", &mut |_| {}).expect("remove");
+        assert!(open.ending);
+        assert_eq!(list(&path).removals[0].name, "Work");
+        drop(daemon);
+        let over = install.remove("work").expect("remove");
+        assert!(!over.ending);
+        for outcome in [&open, &over] {
+            assert_eq!(outcome.name, "Work");
+            assert_eq!(
+                (outcome.local_root.clone(), outcome.cloud_root.clone()),
+                folders
+            );
+        }
+
+        // An order that does not name everything: the text names the
+        // folder that is known, and no other.
+        let orders = install.state().join("removals");
+        let cloud = install.temp.path().join("work-cloud").display().to_string();
+        for (order, says) in [
+            (
+                json!({ "provider": "filesystem", "cloudRoot": cloud, "committed": true }),
+                format!("The files stay: {cloud}.\n"),
+            ),
+            (
+                json!({ "committed": true }),
+                "The files on both sides stay.\n".to_string(),
+            ),
+        ] {
+            std::fs::write(orders.join("work.json"), order.to_string()).expect("order");
+            assert_eq!(list(&path).removals[0].name, "work");
+            let outcome = install.remove("work").expect("remove");
+            assert_eq!(
+                (outcome.name.as_str(), outcome.local_root.as_ref()),
+                ("work", None)
+            );
+            let text = outcome.render_text(Path::new("/trash"));
+            assert!(text.contains(&says), "{text}");
+        }
+    }
+
+    #[test]
     fn a_profile_that_takes_the_id_of_an_open_removal_can_be_removed_too() {
         let install = one_to_remove();
         let path = install.path();
@@ -4996,6 +5055,7 @@ mod tests {
             remove(),
             json!({
                 "removed": FIRST,
+                "name": "Shape",
                 "localRoot": local,
                 "cloudRoot": "/Shape",
                 "ending": true,
@@ -5010,17 +5070,18 @@ mod tests {
             json!({
                 "profiles": [],
                 "problems": [],
-                "removals": [{ "id": FIRST, "waitsFor": waits_for }],
+                "removals": [{ "id": FIRST, "name": "Shape", "waitsFor": waits_for }],
                 "inEffect": in_effect(&[])
             })
         );
-        // Asked for again, it ends here. Only `vapor.json` named the
-        // local folder.
+        // Asked for again, it ends here, and the answer still names what
+        // `vapor.json` no longer does.
         assert_eq!(
             remove(),
             json!({
                 "removed": FIRST,
-                "localRoot": null,
+                "name": "Shape",
+                "localRoot": local,
                 "cloudRoot": "/Shape",
                 "ending": false,
                 "waitsFor": null,

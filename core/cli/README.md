@@ -231,9 +231,12 @@ on macOS cannot say which one it means. Two such items in the trash of
 a cloud folder cannot be restored by their ids: move the file out of
 `.vapor/cloud-trash` by hand.
 
-`profiles remove <id> --yes --json` gives `removed`, `localRoot`,
-`cloudRoot`, `ending`, `waitsFor`, `trash`, and `unreadTrash`. The exit
-code is 0 once the profile is out of `vapor.json`, for good. `ending` is
+`profiles remove <id> --yes --json` gives `removed`, `name`,
+`localRoot`, `cloudRoot`, `ending`, `waitsFor`, `trash`, and
+`unreadTrash`. The exit code is 0 once the profile is out of
+`vapor.json`, for good. The name and the folders are those that the
+profile had, also when the command runs again for a removal that is not
+over; a folder that Vapor does not know any more is `null`. `ending` is
 true while its sync state or its sign-in is still there, and `waitsFor`
 then has a `message` and a `code`: `work` (the daemon has not ended the
 last work of the profile), `state` (its state files cannot be deleted),
@@ -242,7 +245,7 @@ the `location` (`device` or `cloud`) and the `path` of each folder that
 still holds files of its trash, and `unreadTrash` has a row for each
 place that could not be read, with the fields of `unread` in `trash
 list`. `profiles list --json` has every removal that is not over in
-`removals`, with its `id` and `waitsFor`.
+`removals`, with its `id`, `name`, and `waitsFor`.
 `profiles enable|disable|rename|set --json` give `profile`, the row of
 `profiles list`, and `changed`, which is false when the profile was
 already so and nothing was written. `enable` and `set` add `question`,

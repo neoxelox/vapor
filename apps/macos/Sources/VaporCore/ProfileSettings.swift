@@ -34,10 +34,13 @@ public struct RemovalWait: Equatable, Sendable {
 /// only when the removal is over.
 public struct OpenRemoval: Equatable, Identifiable, Sendable {
   public var id: String
+  /// The name that the profile had, for the words of the tab.
+  public var name: String
   public var waitsFor: RemovalWait
 
-  public init(id: String, waitsFor: RemovalWait) {
+  public init(id: String, name: String, waitsFor: RemovalWait) {
     self.id = id
+    self.name = name
     self.waitsFor = waitsFor
   }
 }
@@ -72,6 +75,7 @@ public struct RemovedProfile: Equatable, Sendable {
   public var id: String
   /// The name that the profile had, for the words of the tab.
   public var name: String
+  /// `nil` for a folder that nobody knows any more.
   public var localRoot: String?
   public var cloudRoot: String?
   /// What the end of the removal waits for, `nil` when it is over.
