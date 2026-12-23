@@ -16,13 +16,17 @@ public final class AppShellViewModel: ObservableObject {
   /// The Trash pane.
   @Published public internal(set) var trash = TrashPane()
   /// "Uninstall Vapor…" in Settings.
-  @Published public internal(set) var uninstallFlow = UninstallFlow.idle
+  @Published public internal(set) var uninstallFlow = UninstallFlow.idle {
+    didSet { goOnWithUpdate() }
+  }
   /// The Diagnostics pane.
   @Published var diagnostics = DiagnosticsPane()
   /// What ends the walk of the ignored paths that runs.
   var ignoredWalk: VaporCLICancellation?
   /// The setup window, while it is open.
-  @Published public internal(set) var setup: SetupModel?
+  @Published public internal(set) var setup: SetupModel? {
+    didSet { goOnWithUpdate() }
+  }
   /// The Profiles tab of the Settings window.
   @Published public internal(set) var profilesPane = ProfilesPane()
   /// The `trash` group of `vapor.json`, for the Trash tab of the Settings
@@ -61,9 +65,24 @@ public final class AppShellViewModel: ObservableObject {
   let signInQueue = DispatchQueue(
     label: "sh.arn.vapor.sign-in", qos: .userInitiated, attributes: .concurrent)
   /// What ends the sign-in that waits, by the id of its profile.
-  var signInCancellations: [String: VaporCLICancellation] = [:]
+  var signInCancellations: [String: VaporCLICancellation] = [:] {
+    didSet { goOnWithUpdate() }
+  }
   var runtimeController: (any AppRuntimeControlling)?
   var lifecycleCoordinator: AppLifecycleCoordinator?
+  /// Starts the installed app after an update. The app sets it; with
+  /// none, the app never starts itself again.
+  var installedAppStarter: (any InstalledAppStarting)?
+  /// Whether the bundle of the app holds another build, whole.
+  var bundleIsReplaced: (@Sendable () -> Bool)?
+  /// An update is installed, and somebody uses this app.
+  var updateWaits = false
+  /// The installed build is on its way, and this process ends.
+  var startsInstalledApp = false
+  /// The user quits Vapor, so no update starts it again.
+  var isQuitting = false
+  /// Settings was asked for, and no window closed since.
+  var settingsWereOpened = false
   /// Puts the main window on the screen. The app sets it, because only
   /// SwiftUI opens the window of a scene.
   public var presentMainWindow: () -> Void = {}

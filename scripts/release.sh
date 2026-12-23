@@ -20,9 +20,9 @@
 # Usage: ./scripts/release.sh [--previous <installer>]
 #
 # `--previous` gives the installer of the last release to Tier VM, for
-# its scenario of an update and a rollback. Without it the gate stops
+# its scenarios of an update and a rollback. Without it the gate stops
 # when a published release holds an installer, and says how to get it.
-# While none does, that scenario is a skip, and the last line of the
+# While none does, those scenarios are a skip, and the last line of the
 # gate names the skip.
 # Process: docs/operations/release-process.md.
 set -euo pipefail
@@ -83,7 +83,7 @@ if [[ ${#previous[@]} -eq 0 ]]; then
     exit 1
   fi
   if [[ -n "$last" ]]; then
-    echo "[release] the gate has no installer of the last release, so it stops. The update test of Tier VM installs this build over that installer, and $last is published with one. Download it, and give it to the gate:"
+    echo "[release] the gate has no installer of the last release, so it stops. The update tests of Tier VM install this build over that installer, and $last is published with one. Download it, and give it to the gate:"
     # Not in dist/: the Tier VM leg builds the installer of this version
     # there, under the same name.
     echo "  gh release download $last --pattern $installer --dir .context/previous --clobber"
@@ -147,5 +147,5 @@ step "vm (Tier VM)"
 echo
 echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, and Tier VM"
 if [[ ${#previous[@]} -eq 0 ]]; then
-  echo "[release] Tier VM skipped its scenario of an update: no published release holds an installer yet"
+  echo "[release] Tier VM skipped its scenarios of an update: no published release holds an installer yet"
 fi

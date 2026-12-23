@@ -63,8 +63,12 @@ stop. If that is not a trade you want to make, build from source
 Install the newer file over the old one. That updates the app, the
 CLI, and the daemon together. Within a minute the supervisor notices
 the new build, restarts itself, and replaces a daemon of the old build
-with the new one. Quit and open the app again to get the new app
-window. Vapor has no update check yet: a new release is on the
+with the new one. An app that is open starts itself again as the new
+version within seconds, in the menu bar, with no window. While a
+window of Vapor is open it waits, and it starts again when you close
+the last one. Sync that you stopped stays stopped. An older version
+that does not know this yet keeps running until you quit it and open
+Vapor again. Vapor has no update check yet: a new release is on the
 [releases page](https://github.com/neoxelox/vapor/releases).
 
 ## Go back to an earlier version

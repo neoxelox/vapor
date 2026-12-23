@@ -138,6 +138,13 @@ extension AppShellViewModel {
     case .startAtLogin:
       toggleAutoLaunch()
     case .quit:
+      // For some tenths of a second the installed build is on its way.
+      // A Quit then would end this app and stop the daemon, and the new
+      // app would stay.
+      guard !startsInstalledApp else {
+        return
+      }
+      isQuitting = true
       Task { await handleQuitFromMenuBar() }
     }
   }

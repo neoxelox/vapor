@@ -151,7 +151,7 @@ sees what changed.
 ./scripts/vm.sh --keep             # leave the guest of a failed scenario running
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
-./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143
+./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143, V153, and V154
 ./scripts/vm.sh --e2e              # the scenarios of Tier E2E that attach a disk image
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
 ./scripts/vm.sh --list             # the catalog
@@ -297,9 +297,9 @@ app during that start can write a WARNING line.
   installer of an older build, which `--previous <installer>` gives.
   The harness checks that the file exists and that its name ends with
   `.pkg`, before the build, and copies it into the stage. It never
-  opens it on the host. A run without `--previous` skips the scenario
-  of an update, and its last line names the skip. With `--only` that
-  names the scenario, a run without the file fails.
+  opens it on the host. A run without `--previous` skips the scenarios
+  of an update, and its last line names them. With `--only` that names
+  one of them, a run without the file fails.
 - **The shared guest** has the build installed. The scenarios that
   test the screens and the states of the installed app run in it, one
   after the other. Before each of them the harness removes what the
@@ -667,7 +667,9 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V110 `uninstall-in-settings` | fresh | Uninstall in the alert of Settings, with the box for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app. The synced folders stay, and after a restart nothing of Vapor runs or is registered to start. |
 | V111 `uninstall-in-settings-refused` | fresh | When `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, an alert says why, and everything stays as it was, the login item of the app too. |
 | V142 `uninstall-in-settings-partly` | fresh | When a step of `vapor uninstall` fails after Uninstall and the password in Settings, an alert on Settings says that and why, also when the person closed Settings while the password dialog waited. Quit in it ends the app, and `vapor.json` and the synced folders stay. |
-| V143 `update-and-rollback` | update | An install of this build over an older one, and of the older one over this one, each leave the two jobs of Vapor from their two files and no other, running the installed build with the app still open, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing. After Quit and an open, one process of the app runs the installed build. |
+| V143 `update-and-rollback` | update | An install of this build over an older one, and of the older one over this one, each make the app that runs start itself again as the installed build, with no quit, no open, and no window, and leave the two jobs of Vapor from their two files and no other, running the installed build, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing. The same holds after Quit and an open. |
+| V153 `update-waits-for-window` | update | With the main window, Settings, or the setup of a profile open, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes. |
+| V154 `update-keeps-sync-stopped` | update | After `vapor service stop`, an install makes the app start itself again and starts no daemon, and Start Sync then runs the installed build. An app that is moved away and back stays the process that it was. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 | V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key and the Overview says why under it. |
 | V45 `first-start-writes-no-default` | fresh | After the first start with a profile from a terminal `vapor.json` holds that profile and the identity of the device and no default, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
@@ -799,14 +801,19 @@ wait for the Developer ID (`docs/tasks/macos.md`).
 folders of the guest, and syncs a file. Then it installs this build
 over it, and the older build over that one again, which is a rollback.
 Each install runs while the app and the daemon run, as a user installs.
-After each one the scenario waits until the daemon of the installed
+After each one the app starts itself again, with no click: the scenario
+waits for one process of the app that is not the one from before, with
+its menu bar item and no window, and notes how long the start took from
+the log of the app. Then it waits until the daemon of the installed
 build answers. The supervisor sees that the installer replaced its
 binary, ends itself, and the supervisor of the installed build
 replaces the daemon, all within two health intervals. The scenario
 then asserts:
 
 - the app on disk, `vapor --version`, and the daemon are the installed
-  build, and `vapor service status` says that the service runs;
+  build, and `vapor service status` says that the service runs and
+  counts no crash;
+- Diagnostics of the app names the installed build;
 - `~/Library/LaunchAgents` holds the two job files of Vapor, and no
   folder of launchd holds another one. Each file runs a program inside
   the app, and launchd has the two jobs, which run;
@@ -839,15 +846,15 @@ more is set aside, the one of the old version, with its line in the
 log of the daemon. When it did not change, and after each open of the
 app, nothing more is set aside.
 
-An install does not end the app that runs. The daemon and the CLI are
-the installed build within about a minute, but the open app keeps the
-code of the build before, until the user quits it or logs out. The
-scenario notes what Diagnostics of the open app shows, and asserts the
-installed build only after Quit and an open: then one process of the
-app runs, Diagnostics shows the installed build, the daemon of that
-build runs, and the jobs and the login item are still one set. Whether
-an install should end or start the app again is open
-(`docs/tasks/macos.md`).
+`V153` and `V154` have the cases in which the app does not start itself
+again at once, or in which something must not start with it: an open
+window, a daemon that the user stopped, and an app that a person moves
+to another folder. How the app decides is in
+`docs/operations/macos/launchagent-policy.md` ("The supervisor").
+
+The app that runs at the install is the older one, so the older build
+has to know how to start itself again. One from before that exists
+fails the three scenarios.
 
 No release has shipped an installer yet, so no older installer can be
 downloaded. A stand-in serves: this tree, packaged with a lower
@@ -862,7 +869,7 @@ CARGO_NET_OFFLINE=true ./scripts/version.sh sync
 ./scripts/build.sh package
 cp dist/Vapor-macos-arm64.pkg ~/vapor/.context/Vapor-older.pkg
 cd ~/vapor && git worktree remove --force /tmp/vapor-older
-./scripts/vm.sh --previous .context/Vapor-older.pkg --only V143
+./scripts/vm.sh --previous .context/Vapor-older.pkg --only V143,V153,V154
 ```
 
 The worktree path and the clone at `~/vapor` are examples. The stand-in

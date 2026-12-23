@@ -1,3 +1,4 @@
+import Foundation
 import VaporCore
 
 /// The start of the daemon with the app, and the reads of its state.
@@ -21,6 +22,32 @@ extension AppShellViewModel {
       self.healthMonitor.start()
       if case .success(let result) = outcome {
         self.show(result)
+      }
+    }
+  }
+
+  /// The start of the app after an update takes the daemon as it is. The
+  /// supervisor brings the daemon of the installed build, and one that
+  /// the user stopped stays stopped, which a bootstrap would start.
+  public func followDaemonAfterUpdate() {
+    guard !hasScheduledBootstrap else {
+      return
+    }
+
+    hasScheduledBootstrap = true
+    logger.info("Started after an update; the daemon goes on as it is")
+    let manager = daemonLifecycleManager
+    let monitor = healthMonitor
+    lifecycleQueue.async { [weak self] in
+      // A read says whether macOS blocks the login item.
+      manager.takeLoginItemAsItIs()
+      // With no profile yet, the first one still starts the daemon, as
+      // after a bootstrap that found none.
+      let hasNoProfile = (try? manager.profiles())?.isEmpty == true
+      DispatchQueue.main.async {
+        self?.bootstrapFoundNoProfile = hasNoProfile
+        monitor.start()
+        monitor.readNow()
       }
     }
   }

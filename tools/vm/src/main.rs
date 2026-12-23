@@ -50,9 +50,9 @@ enum Cmd {
         /// someone else. A wait behind a run has no limit.
         #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_WAIT.as_secs())]
         wait: u64,
-        /// The installer of an older build, for the scenario of an
-        /// update: it installs this one over it, and it again over this
-        /// one. Without it that scenario is a skip.
+        /// The installer of an older build, for the scenarios of an
+        /// update: they install this one over it, and it again over
+        /// this one. Without it those scenarios are a skip.
         #[arg(long, value_name = "INSTALLER", value_parser = runner::previous_installer)]
         previous: Option<PathBuf>,
     },

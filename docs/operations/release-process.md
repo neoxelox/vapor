@@ -342,13 +342,15 @@ tests is the tree that merges, and the tag step checks it.
      one of the disk images need Tart and the guest image on the
      maintainer's Mac (`docs/development/vm-verification.md`), and a
      missing leg fails the gate here too.
-     Its scenario of an update installs this release over the last
-     one and rolls back, so it needs the installer of the last release:
+     Its scenarios of an update install this release over the last
+     one and roll back, so they need the installer of the last release:
      `./scripts/release.sh --previous <that file>`. Keep that file out
      of `dist/`, where this leg builds the installer of this release
-     under the same name. While no published release holds an
-     installer, the scenario is a skip, and the last line of the gate
-     names it. No release has shipped an installer yet.
+     under the same name. The app of the last release has to start
+     itself again after an update, so a release from before the app
+     could do that fails them. While no published release holds an
+     installer, the scenarios are a skip, and the last line of the gate
+     names them. No release has shipped an installer yet.
    - If the gate finds a bug, stop the release. Switch to `main` and
      delete the release branch. Fix the bug in a pull request. When
      that pull request is merged, update `main` and start again at

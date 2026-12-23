@@ -43,7 +43,7 @@ const LOCAL_FOLDER: &str = "id=settings.profile.local-folder";
 const CHANGE_LOCAL: &str = "id=settings.profile.local-folder.change";
 const CLOUD_FOLDER: &str = "id=settings.profile.cloud-folder";
 const CHANGE_CLOUD: &str = "id=settings.profile.cloud-folder.change";
-const ADD_PROFILE: &str = "id=settings.profiles.add";
+pub(super) const ADD_PROFILE: &str = "id=settings.profiles.add";
 const REMOVE_PROFILE: &str = "id=settings.profile.remove";
 const REMOVED: &str = "id=settings.profile.removed";
 /// What the Profiles tab asks, which macOS puts over the window.

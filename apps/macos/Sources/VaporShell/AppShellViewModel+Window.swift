@@ -28,6 +28,7 @@ extension AppShellViewModel {
   public func handleMainWindowClosed() {
     isMainWindowOpen = false
     userOpensMainWindow = false
+    goOnWithUpdate()
     // The setup window keeps the app in the Dock.
     guard setup == nil else {
       return
@@ -70,6 +71,7 @@ extension AppShellViewModel {
   }
 
   public func openSettings() {
+    settingsWereOpened = true
     presentSettings()
   }
 

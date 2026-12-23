@@ -80,7 +80,7 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --json out.json    # the report somewhere else
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
-./scripts/vm.sh --previous <installer>  # an older installer, for the update scenario
+./scripts/vm.sh --previous <installer>  # an older installer, for the update scenarios
 ./scripts/vm.sh --e2e              # each scenario of Tier E2E with a disk image, in one guest
 ./scripts/vm.sh --e2e --only S95   # one of them; it builds no installer
 ```
@@ -89,9 +89,11 @@ Read the verdict line of each scenario: `PASS`, `FAIL` with the
 reason, or `SKIP` with the reason. The run is green only with zero
 `FAIL`, and it fails when it leaves a guest behind.
 
-The scenario of an update (`V143`) needs the installer of an older
-build. Without `--previous` it is a `SKIP`, and the last line of the
-run names it. With `--only V143` and no file the run fails. While no
+The scenarios of an update (`V143`, `V153`, `V154`) need the installer
+of an older build. Without `--previous` each is a `SKIP`, and the last
+line of the run names it. With `--only V143` and no file the run
+fails. The older build has to start itself again after an update, so
+one from before that exists fails them. While no
 release has an installer, build a stand-in as
 `docs/development/vm-verification.md` ("An update and its rollback")
 says, and never commit its `VERSION`.

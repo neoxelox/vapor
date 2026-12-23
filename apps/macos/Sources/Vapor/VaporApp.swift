@@ -6,11 +6,33 @@ import VaporShell
 /// The start of the app binary. `vapor uninstall` starts it with one
 /// argument to remove the login item and end, before SwiftUI starts: the
 /// app would write a log line and its preferences.
+///
+/// The build before starts it with another argument when an install
+/// replaced that build. It then waits for the end of that app before it
+/// reads or shows anything.
 @main
 enum VaporMain {
+  /// What runs, read before an install can change it. `nil` for a build
+  /// that is no app bundle, which `swift run` starts.
+  static let build =
+    Bundle.main.bundleURL.pathExtension == "app"
+    ? InstalledBuild(runningAt: Bundle.main.bundleURL) : nil
+  static let updateStart = UpdateStart(arguments: CommandLine.arguments)
+
   static func main() {
     if CommandLine.arguments.dropFirst().first == VaporConstants.Uninstall.removeLoginItemFlag {
       exit(LoginItemRemoval.run())
+    }
+    _ = build
+    if let updateStart {
+      // The old app ends when macOS tells it that this one started, and
+      // macOS says that once this process has registered as an app.
+      _ = NSApplication.shared
+      if !updateStart.waitForTheEndOfTheOldApp() {
+        StructuredLogger(component: "app-lifecycle").warning(
+          "The app before the update did not end; two may show in the menu bar",
+          metadata: ["old_process": String(updateStart.oldApp)])
+      }
     }
     VaporApp.main()
   }
@@ -40,7 +62,11 @@ struct VaporApp: App {
     }
     viewModel.configureAppRuntimeControllerIfNeeded(MacAppRuntimeController())
     viewModel.prepareMenubarOnlyStartupSurface()
-    viewModel.bootstrapDaemonLifecycleIfNeeded()
+    if VaporMain.updateStart == nil {
+      viewModel.bootstrapDaemonLifecycleIfNeeded()
+    } else {
+      viewModel.followDaemonAfterUpdate()
+    }
     // Each way to end the app posts this: the menu, the Dock, Command-Q.
     NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
