@@ -2441,6 +2441,15 @@ impl StagedExecutor {
                 if probe_saw_cloud_root_unavailable(&probe) {
                     report.cloud_root_unavailable += 1;
                 }
+                // The plan goes on with what is at the names on this
+                // device, and writes by it: it queues work, and forgets
+                // rows. The cloud was asked for a while, and another
+                // folder can be at the path of the root since then.
+                if local_root_is_in_doubt(env, state_db) {
+                    app.release_work(permit);
+                    self.hold_for_local_root(state_db, &intent, now, report)?;
+                    return Ok(None);
+                }
                 // The rules can be others since the cloud was asked.
                 if !is_on_another_volume(env, &intent.path) && !may_start(env, &intent) {
                     app.release_work(permit);
@@ -20983,14 +20992,16 @@ mod tests {
     #[test]
     fn a_deletion_asks_nothing_about_a_local_root_that_was_swapped_while_the_cloud_was_asked() {
         type Entry = fn(&Path);
-        let mut entries: Vec<(&str, Entry)> = vec![("a file", |path| {
-            std::fs::write(path, b"own").expect("a file");
-        })];
-        #[cfg(unix)]
-        entries.push(("a link", |path| {
-            std::os::unix::fs::symlink("elsewhere", path).expect("a link");
-        }));
-        for (case, make) in entries {
+        let entries: &[(&str, Entry)] = &[
+            ("a file", |path| {
+                std::fs::write(path, b"own").expect("a file");
+            }),
+            #[cfg(unix)]
+            ("a link", |path| {
+                std::os::unix::fs::symlink("elsewhere", path).expect("a link");
+            }),
+        ];
+        for &(case, make) in entries {
             for swapped in [false, true] {
                 let mut fixture =
                     fixture_with_a_change_of_its_local_root(MeddleAt::CloudAsked, move |root| {
@@ -21030,6 +21041,17 @@ mod tests {
                 let asks = report.files_against_folders.len() + report.links_in_the_way.len();
                 assert_eq!(asks, usize::from(!swapped), "{case}");
                 assert_eq!(report.local_root_suspect, swapped, "{case}");
+                if swapped {
+                    assert!(
+                        fixture.state_db.sync_index(&gone).expect("row").is_some(),
+                        "{case}: the row is the evidence for the next try"
+                    );
+                    assert_eq!(
+                        fixture.state_db.queued_kinds_at(&gone).expect("queue"),
+                        vec![PendingIntentKind::Delete],
+                        "{case}: the plan queued no work by the other folder"
+                    );
+                }
                 let waits = fixture
                     .state_db
                     .intent_record(deletion_id)
@@ -21042,6 +21064,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The plan of an upload asks about a name with no look at the cloud.
+    /// In another folder at the path of the root it waits too.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_cannot_sync_is_not_asked_about_in_a_local_root_that_was_swapped() {
+        let mut fixture = Fixture::new();
+        fixture.adopt_local_root();
+        let path = fixture.local_root.join("a\\b.txt");
+        std::fs::write(&path, b"x").expect("a name");
+        let upload = fixture.enqueue_and_lease(&path, PendingIntentKind::Upload);
+        swap_the_local_root(&fixture.local_root, &["a\\b.txt"]);
+        fixture
+            .executor
+            .try_start(&mut fixture.app, upload, timestamp_ms(0));
+
+        let report = fixture.run_to_quiescence(4);
+
+        assert_eq!(report.unsyncable_names, Vec::new());
+        assert_waits_for_the_local_root(&fixture, &report, "a name");
     }
 
     /// A name that cannot sync is a question about an entry of this

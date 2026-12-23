@@ -369,9 +369,10 @@ pub(crate) fn answer_conflict(
             "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
         )))
     };
-    // The root is looked at again after the folder was read: a disk that
-    // leaves in that time takes the versions with it, and none was
-    // settled.
+    let enabled = trash.settings().enabled;
+    // The versions, and the question about them. The root is looked at
+    // again after both were read: a disk that leaves in that time takes
+    // the versions with it, and none was settled or changed.
     let versions_now = || {
         in_the_adopted_root()?;
         let found = Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
@@ -380,10 +381,14 @@ pub(crate) fn answer_conflict(
                 original.display()
             ))
         })?;
+        let asked = found.map(|found| {
+            let question = conflict::question(&found, device_id, enabled);
+            (found, question)
+        });
         in_the_adopted_root()?;
-        Ok(found)
+        Ok(asked)
     };
-    let Some(found) = versions_now()? else {
+    let Some((_, fresh)) = versions_now()? else {
         db.withdraw_decision(id, now).map_err(refused)?;
         return Err(Refusal {
             code: codes::REFUSAL_QUESTION_CLOSED,
@@ -394,8 +399,6 @@ pub(crate) fn answer_conflict(
             ),
         });
     };
-    let enabled = trash.settings().enabled;
-    let asks_now = |found: &Conflict| conflict::question(found, device_id, enabled);
     let keys = |options: &[DecisionOption]| {
         options
             .iter()
@@ -413,7 +416,6 @@ pub(crate) fn answer_conflict(
             original.display()
         ),
     };
-    let fresh = asks_now(&found);
     if !is_current(&fresh) {
         db.update_open_decision(id, &fresh.question, &fresh.options, &fresh.evidence, now)
             .map_err(refused)?;
@@ -425,7 +427,7 @@ pub(crate) fn answer_conflict(
     // change in that wait. So the versions are read again, and the files
     // move right after.
     let outcome = match versions_now() {
-        Ok(Some(found)) if is_current(&asks_now(&found)) => {
+        Ok(Some((found, asked))) if is_current(&asked) => {
             conflict::keep(&found, choice, |path, recorded| {
                 trash
                     .discard_recorded_as(
@@ -448,8 +450,7 @@ pub(crate) fn answer_conflict(
     };
     if let Err(refusal) = outcome {
         db.reopen_decision(id, now).map_err(refused)?;
-        if let Ok(Some(found)) = versions_now() {
-            let asked = asks_now(&found);
+        if let Ok(Some((_, asked))) = versions_now() {
             db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence, now)
                 .map_err(refused)?;
         }
@@ -735,13 +736,24 @@ mod tests {
         }
 
         /// The disk leaves while the answer looks at its versions, or
-        /// after the answer was recorded. The other folder at the path
-        /// holds no version, or versions of its own.
+        /// after the answer was recorded: before a look at the root, or
+        /// right after one that passed, so that the folder is read next.
+        /// The other folder at the path holds no version, or versions of
+        /// its own.
         #[test]
         fn a_disk_that_leaves_during_an_answer_changes_no_question() {
-            for leaves_at in [2, 3, 4] {
+            for (leaves_at, seen) in [
+                (1, false),
+                (2, true),
+                (2, false),
+                (3, true),
+                (3, false),
+                (4, true),
+            ] {
                 for versions_of_its_own in [false, true] {
-                    let case = format!("look {leaves_at}, own versions: {versions_of_its_own}");
+                    let case = format!(
+                        "look {leaves_at} sees it: {seen}, own versions: {versions_of_its_own}"
+                    );
                     let mut setup = setup();
                     let current = record(&setup);
                     let original = setup.original.clone();
@@ -765,7 +777,7 @@ mod tests {
                                 .expect("own copy");
                             }
                         }
-                        looks.get() < leaves_at
+                        looks.get() < leaves_at || (looks.get() == leaves_at && !seen)
                     };
                     let error = answer_conflict(
                         &mut setup.db,

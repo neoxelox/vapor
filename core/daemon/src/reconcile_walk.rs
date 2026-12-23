@@ -53,8 +53,8 @@ use crate::volumes::DiskSide;
 pub enum WalkError {
     Provider(ProviderError),
     StateDb(StateDbError),
-    /// A root is not known to be the folder that the profile adopted, so
-    /// what the walk saw is no statement about the profile.
+    /// Another folder was at the path of the local root, so what the
+    /// walk saw is no statement about the profile.
     RootInDoubt,
 }
 
