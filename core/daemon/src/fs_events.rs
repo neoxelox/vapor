@@ -14,8 +14,11 @@ use vapor_platform::fs_watch::{
 };
 use vapor_shared::constants;
 
+use crate::event_intents::PendingIntentKind;
 use crate::logging;
-use crate::path_filter::{EventPathFilter, EventPathFilterOptions, IgnoreFileState};
+use crate::path_filter::{
+    EventPathFilter, EventPathFilterOptions, IgnoreFileState, UnknownRules, ignore_file_state,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsEventKind {
@@ -176,6 +179,8 @@ pub struct SharedEventPathFilter {
     /// The reason of the last rebuild that failed, until one lands: a
     /// failure with the same reason writes no new ERROR line.
     last_failure: std::sync::Mutex<Option<String>>,
+    /// The look at what stopped a read of the rules of a folder.
+    unknown_rules_look: std::sync::Mutex<UnknownRulesLook>,
     /// The answers of [`Self::holds_the_rules_above`] for folders, until
     /// [`Self::forget_folder_answers`], a reload that is asked for, or a
     /// rebuild that lands.
@@ -183,6 +188,18 @@ pub struct SharedEventPathFilter {
     /// Makes the next rebuild fail, to test what a failure does.
     #[cfg(test)]
     fail_next_rebuild: AtomicBool,
+}
+
+/// The tries, on a worker, to read what keeps the rules of a folder
+/// unknown. A repair of it gives an event in most cases, and the event
+/// asks for a reload; permissions of a folder above, or a disk that
+/// answers again, give none.
+#[derive(Default)]
+struct UnknownRulesLook {
+    /// The look in flight: whether something can be read now.
+    call: Option<crate::provider_jobs::ProviderCall<bool>>,
+    /// When the next one starts.
+    due: Option<std::time::Instant>,
 }
 
 /// The answers kept for folders, and how many times they were
@@ -236,6 +253,7 @@ impl SharedEventPathFilter {
             first_rules_landed: AtomicBool::new(false),
             retry_at: std::sync::Mutex::new(None),
             last_failure: std::sync::Mutex::new(None),
+            unknown_rules_look: std::sync::Mutex::new(UnknownRulesLook::default()),
             folder_answers: std::sync::Mutex::new(FolderAnswers::default()),
             #[cfg(test)]
             fail_next_rebuild: AtomicBool::new(false),
@@ -293,10 +311,10 @@ impl SharedEventPathFilter {
     /// that gets `false` waits with what the rules of that file decide:
     /// the files next to it, the folders under it. The wait ends when a
     /// rebuild that started after the request lands. If the rules still
-    /// do not hold the file then (a file the rebuild cannot read, a
-    /// folder it does not enter), the answer is `true`: the rules in
-    /// force are the rules there are, and a folder must not wait for
-    /// ever.
+    /// do not hold the file then (a folder that the rebuild does not
+    /// enter), the answer is `true`: the rules in force are the rules
+    /// there are. A folder whose file cannot be read, or that cannot be
+    /// listed, waits by another answer ([`Self::unknown_rules_above`]).
     pub(crate) fn covers_or_requests(&self, path: &Path, state: IgnoreFileState) -> bool {
         if self.covers(path, state) {
             return true;
@@ -316,6 +334,124 @@ impl SharedEventPathFilter {
         awaited.insert(path.to_path_buf(), (state, needed));
         self.request_reload();
         false
+    }
+
+    /// The folder above `path` whose ignore rules are not known. Nothing
+    /// at `path` syncs until they are. Reads no file and no folder.
+    pub(crate) fn unknown_rules_above(&self, path: &Path) -> Option<UnknownRules> {
+        self.rules().unknown_rules_above(path).cloned()
+    }
+
+    /// [`Self::unknown_rules_above`], with `folder` itself.
+    pub(crate) fn unknown_rules_at_or_above(&self, folder: &Path) -> Option<UnknownRules> {
+        self.rules().unknown_rules_at_or_above(folder).cloned()
+    }
+
+    /// The first folder at `path` or under it whose ignore rules are
+    /// not known. A removal of `path` would take it along. One that is
+    /// gone from this device holds nothing back: the watcher reports the
+    /// folder that left and not what it held, so the reload is asked for
+    /// here.
+    pub(crate) fn unknown_rules_at_or_under(&self, path: &Path) -> Option<UnknownRules> {
+        let found = self.rules().unknown_rules_at_or_under(path).cloned()?;
+        if fs::symlink_metadata(&found.folder)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            self.request_reload();
+            return None;
+        }
+        Some(found)
+    }
+
+    /// The folder with unknown ignore rules that holds work of `kind` at
+    /// `path` back: one above the path; for a walk, the folder at the
+    /// path too; and for work that removes or replaces what is at the
+    /// path, one under it too.
+    pub(crate) fn unknown_rules_for(
+        &self,
+        path: &Path,
+        kind: PendingIntentKind,
+    ) -> Option<UnknownRules> {
+        match kind {
+            PendingIntentKind::ReconcileSubtree => self.unknown_rules_at_or_above(path),
+            PendingIntentKind::Upload | PendingIntentKind::Rename => self.unknown_rules_above(path),
+            PendingIntentKind::Delete
+            | PendingIntentKind::Download
+            | PendingIntentKind::ApplyRemoteDelete => self
+                .unknown_rules_above(path)
+                .or_else(|| self.unknown_rules_at_or_under(path)),
+        }
+    }
+
+    /// The folders whose ignore rules are not known. One in another is
+    /// left out.
+    pub(crate) fn folders_with_unknown_rules(&self) -> Vec<UnknownRules> {
+        self.rules()
+            .folders_with_unknown_rules()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn rules(&self) -> std::sync::RwLockReadGuard<'_, EventPathFilter> {
+        self.filter
+            .read()
+            .expect("SharedEventPathFilter lock poisoned")
+    }
+
+    /// Tries again to read what keeps the rules of a folder unknown, on
+    /// a worker, one time each `IGNORE_RULES_RETRY_SECONDS`, and asks
+    /// for a reload when something of it can be read or is gone. The
+    /// reload reads the whole tree and holds the work of the profile
+    /// while it runs, so it is not the try itself. `now` is the clock of
+    /// the runtime.
+    pub(crate) fn look_at_unknown_rules(
+        &self,
+        mode: &crate::provider_jobs::ProviderCallMode,
+        now: std::time::Instant,
+    ) {
+        let mut look = self
+            .unknown_rules_look
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.rebuild_pending() {
+            return;
+        }
+        let wait = std::time::Duration::from_secs(constants::engine::IGNORE_RULES_RETRY_SECONDS);
+        if look.call.is_none() {
+            let unknown: Vec<UnknownRules> = self.rules().unknown_rules().cloned().collect();
+            if unknown.is_empty() {
+                look.due = None;
+                return;
+            }
+            if now < *look.due.get_or_insert(now + wait) {
+                return;
+            }
+            // Set at the start, so a request that comes while the look runs
+            // gets a look of its own.
+            look.due = Some(now + wait);
+            look.call = Some(crate::provider_jobs::ProviderCall::start(
+                mode,
+                "unknown-ignore-rules",
+                move || unknown.iter().any(UnknownRules::can_be_known_now),
+            ));
+        }
+        let Some(outcome) = look.call.as_mut().and_then(|call| call.take()) else {
+            return;
+        };
+        look.call = None;
+        if outcome.unwrap_or(false) {
+            self.request_reload();
+        }
+    }
+
+    /// Makes the next look due at once: the user asked for a sync, and
+    /// may have repaired what stopped the read.
+    pub(crate) fn look_at_unknown_rules_now(&self, now: std::time::Instant) {
+        self.unknown_rules_look
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .due = Some(now);
     }
 
     /// Whether the rules in force were read from each ignore file that
@@ -597,15 +733,15 @@ impl SharedEventPathFilter {
                 return;
             }
         };
-        let changed = {
+        let (changed, unknown_before) = {
             let mut filter = self
                 .filter
                 .write()
                 .expect("SharedEventPathFilter lock poisoned");
             let changed = filter.signature() != rebuilt.signature();
-            *filter = rebuilt;
-            changed
+            (changed, std::mem::replace(&mut *filter, rebuilt))
         };
+        self.log_the_change_of_unknown_rules(&unknown_before);
         {
             // An ignore file that these rules hold is waited for no
             // more. One that this rebuild did not find (it left the
@@ -655,6 +791,33 @@ impl SharedEventPathFilter {
         );
     }
 
+    /// Writes one line when the rules of a folder become unknown, and
+    /// one when they are known again. A read that finds the same says
+    /// nothing.
+    fn log_the_change_of_unknown_rules(&self, before: &EventPathFilter) {
+        let now = self.rules();
+        let had: Vec<&UnknownRules> = before.unknown_rules().collect();
+        let has: Vec<&UnknownRules> = now.unknown_rules().collect();
+        for why in has.iter().filter(|why| !had.contains(why)) {
+            logging::warning(
+                "The ignore rules of a folder are not known; nothing in it syncs until they are",
+                &[
+                    ("folder", why.folder.display().to_string()),
+                    ("reason", why.reason()),
+                ],
+            );
+        }
+        for why in had
+            .iter()
+            .filter(|why| !has.iter().any(|still| still.path() == why.path()))
+        {
+            logging::info(
+                "What kept the ignore rules of a folder unknown is over",
+                &[("path", why.path().display().to_string())],
+            );
+        }
+    }
+
     /// Rebuilds the filter in this call when a reload was requested;
     /// returns whether a rebuild put its rules in force.
     pub fn rebuild_if_requested(&self) -> bool {
@@ -693,14 +856,6 @@ impl SharedEventPathFilter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some()
     }
-}
-
-/// The state of the ignore file at `path`, when a file is there.
-fn ignore_file_state(path: &Path) -> Option<IgnoreFileState> {
-    fs::symlink_metadata(path)
-        .ok()
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| (metadata.modified().ok(), metadata.len()))
 }
 
 /// The daemon's local watch: the platform [`FsWatcher`] owns the OS
@@ -1501,6 +1656,71 @@ mod tests {
         assert!(!path_filter.rebuild_pending());
     }
 
+    /// While the rules of a folder are not known, one look at what
+    /// stopped the read runs each minute, and at once when it is asked
+    /// for. It asks for a reload only when there is something to read.
+    #[cfg(unix)]
+    #[test]
+    fn unknown_rules_are_looked_at_each_minute_and_reloaded_when_they_can_be_read() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(watch_root.join("project")).expect("create folders");
+        let target = temp_dir.path().join("rules");
+        symlink(&target, watch_root.join("project/.gitignore")).expect("a link to nothing");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        let secret = watch_root.join("project/secret.env");
+        assert!(path_filter.unknown_rules_above(&secret).is_some());
+        assert!(
+            path_filter.holds_the_rules_above(&secret),
+            "a read again would find the same"
+        );
+        let inline = crate::provider_jobs::ProviderCallMode::Inline;
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        path_filter.look_at_unknown_rules(&inline, at(0));
+        path_filter.look_at_unknown_rules(&inline, at(61));
+        assert!(!path_filter.rebuild_pending(), "nothing to read yet");
+
+        fs::write(&target, "secret.env\n").expect("rules");
+        path_filter.look_at_unknown_rules(&inline, at(100));
+        assert!(!path_filter.rebuild_pending(), "a minute has not passed");
+        path_filter.look_at_unknown_rules_now(at(100));
+        path_filter.look_at_unknown_rules(&inline, at(100));
+        assert!(path_filter.rebuild_if_requested());
+        assert!(path_filter.unknown_rules_above(&secret).is_none());
+        assert!(path_filter.should_ignore(&secret));
+    }
+
+    /// The watcher reports a folder that left, and not the ignore file
+    /// that it held: the first work that asks finds the folder gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_unknown_rules_that_left_holds_no_removal_back() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        let project = watch_root.join("project");
+        fs::create_dir_all(&project).expect("create folders");
+        symlink("gone", project.join(".gitignore")).expect("a link to nothing");
+        let path_filter = SharedEventPathFilter::with_ignore_files_read(
+            &watch_root,
+            EventPathFilterOptions::default(),
+        );
+        let held = |path: &Path, kind| path_filter.unknown_rules_for(path, kind).is_some();
+        assert!(held(&project, PendingIntentKind::Delete));
+        assert!(held(&project, PendingIntentKind::ReconcileSubtree));
+        assert!(held(&watch_root, PendingIntentKind::ApplyRemoteDelete));
+        assert!(!held(&project, PendingIntentKind::Upload));
+        assert!(!held(&watch_root, PendingIntentKind::ReconcileSubtree));
+        assert!(!path_filter.rebuild_pending());
+
+        fs::remove_dir_all(&project).expect("the folder leaves");
+        assert!(!held(&project, PendingIntentKind::Delete));
+        assert!(path_filter.rebuild_pending(), "the rules are read again");
+    }
+
     /// An ignore file that is waited for, and whose folder leaves the
     /// tree before a rebuild reads it: the rebuild did not leave the
     /// file out, it found none. When the folder comes back, the file is
@@ -1535,8 +1755,8 @@ mod tests {
     }
 
     /// An ignore file in a folder that a rebuild cannot list can be
-    /// looked at and not read. It is waited for one time, and not for
-    /// ever.
+    /// looked at and not found. It is waited for one time, and then the
+    /// folder waits as one with unknown rules.
     #[cfg(unix)]
     #[test]
     fn an_ignore_file_in_a_folder_that_a_rebuild_cannot_list_is_waited_for_one_time() {
@@ -1557,12 +1777,14 @@ mod tests {
         let outcome = (!listed).then(|| {
             let waited = !path_filter.holds_the_rules_above(&secret);
             let landed = path_filter.rebuild_if_requested();
-            (waited, landed, path_filter.holds_the_rules_above(&secret))
+            let unknown = path_filter.unknown_rules_above(&secret).is_some();
+            let ends = path_filter.holds_the_rules_above(&secret);
+            (waited, landed, ends, unknown)
         });
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
 
         if let Some(outcome) = outcome {
-            assert_eq!(outcome, (true, true, true), "waited, landed, the wait ends");
+            assert_eq!(outcome, (true, true, true, true));
             assert!(!path_filter.rebuild_pending());
         }
     }

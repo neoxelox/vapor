@@ -1607,6 +1607,17 @@ impl StagedExecutor {
                 // A walk checks the folders that it lists itself.
                 if !outside
                     && intent.kind != PendingIntentKind::ReconcileSubtree
+                    && let Some(unknown) = env
+                        .path_filter
+                        .and_then(|filter| filter.unknown_rules_for(&intent.path, intent.kind))
+                {
+                    app.release_work(permit);
+                    wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                    report.retried += 1;
+                    return Ok(None);
+                }
+                if !outside
+                    && intent.kind != PendingIntentKind::ReconcileSubtree
                     && waits_for_the_ignore_rules(env, &intent.path)
                 {
                     app.release_work(permit);
@@ -1629,6 +1640,15 @@ impl StagedExecutor {
                     // to its old one owes the cloud a move. It is found
                     // here, so this intent makes the move below.
                     self.pair_deleted_folder_with_its_new_name(app, state_db, env, &intent, now)?;
+                }
+                if !outside
+                    && let Some(unknown) = removal_that_may_be_a_rename(state_db, env, &intent)?
+                    && respelling_to_carry(app, state_db, env, &intent, &path_here).is_none()
+                {
+                    app.release_work(permit);
+                    wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                    report.retried += 1;
+                    return Ok(None);
                 }
                 if !outside
                     && let Some((respelling, from, to)) =
@@ -6218,6 +6238,75 @@ fn waits_for_the_ignore_rules(env: &ExecutionEnv<'_>, path: &Path) -> bool {
     })
 }
 
+/// Puts back work that waits for the ignore rules of a folder. The end of
+/// the wait makes it due, so the time is only a fallback. It is no try.
+fn wait_for_unknown_rules(
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    unknown: &crate::path_filter::UnknownRules,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    state_db.requeue_leased(
+        intent.id,
+        now + Duration::from_secs(constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS),
+        Some(&unknown.reason()),
+    )?;
+    Ok(())
+}
+
+/// The folder with unknown ignore rules that can be, or hold, the folder
+/// that the deletion `intent` is about, under another name: it is in a
+/// folder that is new to the index, next to the one that left. Nothing in
+/// it goes up while its rules are unknown, so the deletion would leave
+/// the cloud with no copy of what the user only gave another name.
+fn removal_that_may_be_a_rename(
+    state_db: &DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+) -> Result<Option<crate::path_filter::UnknownRules>, StateDbError> {
+    let (Some(filter), Some(root)) = (env.path_filter, env.local_root) else {
+        return Ok(None);
+    };
+    if intent.kind != PendingIntentKind::Delete || intent.approved {
+        return Ok(None);
+    }
+    let unknown = filter.folders_with_unknown_rules();
+    if unknown.is_empty() {
+        return Ok(None);
+    }
+    let Some(gone) = intent
+        .path
+        .ancestors()
+        .take_while(|folder| *folder != root && folder.starts_with(root))
+        .filter(|folder| fs::symlink_metadata(folder).is_err_and(|error| nothing_is_there(&error)))
+        .last()
+    else {
+        return Ok(None);
+    };
+    let Some(beside) = gone.parent() else {
+        return Ok(None);
+    };
+    if !state_db.sync_index_has_unhidden_rows_under(gone)? {
+        return Ok(None);
+    }
+    for unknown in unknown {
+        let Some(name) = unknown
+            .folder
+            .strip_prefix(beside)
+            .ok()
+            .and_then(|below| below.components().next())
+        else {
+            continue;
+        };
+        let new = beside.join(name);
+        if !state_db.sync_index_has_rows_under(&new)? && state_db.synced_folder_id(&new)?.is_none()
+        {
+            return Ok(Some(unknown));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether an ignore rule hides the folder `folder`, a disk that is
 /// mounted inside the local root holds it, or a link is on the way to
 /// it. Such a folder takes part in no move of a folder in the cloud.
@@ -9126,7 +9215,9 @@ fn a_scan_decides_the_removal(
 /// [`DurableStateDb::move_candidates`]: the check that follows asks the
 /// cloud about this one candidate only. A file under a name that an
 /// ignore rule hides is none: that name never syncs, so a cloud object
-/// with its content is a new file.
+/// with its content is a new file. Nor is a file whose rules are not
+/// known: it can hold an edit that a rule hides, and at its new place
+/// the edit would go to the cloud.
 fn local_move_candidate(
     state_db: &DurableStateDb,
     path_filter: Option<&crate::fs_events::SharedEventPathFilter>,
@@ -9145,7 +9236,10 @@ fn local_move_candidate(
         let entry = &candidate.entry;
         entry.path != target
             && crate::name_collision::exactly_present(&entry.path)
-            && !path_filter.is_some_and(|filter| filter.should_ignore_kind(&entry.path, false))
+            && !path_filter.is_some_and(|filter| {
+                filter.should_ignore_kind(&entry.path, false)
+                    || filter.unknown_rules_above(&entry.path).is_some()
+            })
             && fs::symlink_metadata(&entry.path).is_ok_and(|metadata| {
                 metadata.is_file() && entry.matches_local(metadata.len(), metadata.modified().ok())
             })
@@ -10703,10 +10797,12 @@ fn renamed_from(
                     .any(|carry| entry.path.starts_with(&carry.rows_at))
                 && !crate::name_collision::exactly_present(&entry.path)
                 // A file that leaves a name that a rule hides is a new
-                // entry: that name never syncs.
-                && !env
-                    .path_filter
-                    .is_some_and(|filter| filter.should_ignore_kind(&entry.path, false))
+                // entry: that name never syncs. One that may be hidden
+                // keeps its cloud copy until its rules are known.
+                && !env.path_filter.is_some_and(|filter| {
+                    filter.should_ignore_kind(&entry.path, false)
+                        || filter.unknown_rules_above(&entry.path).is_some()
+                })
                 // Behind a link nothing counts as gone from its name.
                 && env.local_root.is_none_or(|root| {
                     matches!(

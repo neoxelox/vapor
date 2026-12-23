@@ -400,6 +400,22 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: mirror_compares_before_it_downloads,
         },
+        Scenario {
+            id: "S242",
+            name: "unread-ignore-file-holds-its-folder",
+            proves: "an ignore file that loses its permissions while the daemon runs holds its folder: the file that it hides and a new file of the folder stay on this device, another folder syncs, status, vapor blocked, and vapor ignored name the ignore file, a restart changes nothing, and when the file can be read again the folder syncs by its rules",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: unread_ignore_file_holds_its_folder,
+        },
+        Scenario {
+            id: "S243",
+            name: "mirror-keeps-what-unread-rules-may-hide",
+            proves: "a pull-only mirror removes nothing in a folder whose ignore file it cannot read: a file on this device alone stays, also when the cloud removes the folder above, and the mirror goes on when the file can be read again",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: mirror_keeps_what_unread_rules_may_hide,
+        },
     ]
 }
 
@@ -3830,6 +3846,167 @@ fn case_collision(ctx: &mut Ctx) -> Result<(), Failure> {
     // Keep the image alive until the daemons are stopped by the
     // epilogue; then the drop detaches it.
     ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+/// The line that the daemon writes when it cannot read an ignore file.
+pub(crate) const RULES_NOT_KNOWN: &str = "The ignore rules of a folder are not known";
+
+/// Takes every permission off `file`. False, with the permissions back,
+/// when they do not stop this user.
+pub(crate) fn make_unreadable(ctx: &mut Ctx, file: &Path) -> Result<bool, Failure> {
+    crate::scenarios::sync::set_mode(file, 0o000)?;
+    if fs::read(file).is_err() {
+        return Ok(true);
+    }
+    ctx.note("permissions do not stop this user: the file can be read");
+    crate::scenarios::sync::set_mode(file, 0o644)?;
+    Ok(false)
+}
+
+/// Waits until `vapor status` gives `folder` as the one thing that
+/// cannot sync, with `file` in the reason.
+pub(crate) fn wait_for_the_held_folder(
+    ctx: &Ctx,
+    folder: &Path,
+    file: &Path,
+) -> Result<(), Failure> {
+    let (folder, file) = (folder.display().to_string(), file.display().to_string());
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status names the folder and its ignore file",
+        || {
+            ctx.cli().json(&["status", "--json"]).is_ok_and(|status| {
+                let row = &status["blockedFiles"][0];
+                status["blocked"] == 1
+                    && row["path"] == folder.as_str()
+                    && row["reason"].as_str().is_some_and(|reason| {
+                        reason.starts_with(&format!("cannot read the ignore file {file}: "))
+                    })
+            })
+        },
+    )
+}
+
+fn unread_ignore_file_holds_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let (project, project_there) = (home.local.join("project"), home.cloud.join("project"));
+    let rules = project.join(".gitignore");
+    write_file(&rules, "secret.env\n")?;
+    write_file(&project.join("secret.env"), "TOKEN=not-for-the-cloud\n")?;
+    write_file(&project.join("notes.txt"), "notes\n")?;
+    ctx.oracle_ignore("secret.env");
+    let daemon = start_primary(ctx)?;
+    ctx.wait_exists(&project_there.join("notes.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    if !make_unreadable(ctx, &rules)? {
+        return Ok(());
+    }
+    ctx.allow_warning(RULES_NOT_KNOWN);
+    write_file(&project.join("new.txt"), "new\n")?;
+    let stays_here = |what: &str| {
+        wait::hold_for(Duration::from_secs(5), what, || {
+            !project_there.join("secret.env").exists() && !project_there.join("new.txt").exists()
+        })
+    };
+    let elsewhere_syncs = |ctx: &Ctx, name: &str| {
+        write_file(&home.local.join("other").join(name), "list\n")?;
+        ctx.wait_exists(&home.cloud.join("other").join(name), CONVERGE_TIMEOUT)
+    };
+    elsewhere_syncs(ctx, "todo.txt")?;
+    stays_here("nothing of the folder goes to the cloud")?;
+    wait_for_the_held_folder(ctx, &project, &rules)?;
+    let named = rules.display().to_string();
+    let blocked = ctx.cli().ok(&["blocked"])?;
+    ensure!(
+        blocked.contains(&named) && !blocked.contains("0 tries"),
+        "vapor blocked does not name the ignore file: {blocked}"
+    );
+    let ignored = ctx.cli().json(&["ignored", "--json"])?;
+    ensure!(
+        ignored["unreadRules"][0]["path"] == named.as_str(),
+        "vapor ignored does not name the ignore file: {ignored}"
+    );
+
+    // The rules are read before anything syncs, so a start finds the
+    // folder in the same state.
+    ctx.stop_daemon(daemon)?;
+    ctx.start_daemon()?;
+    elsewhere_syncs(ctx, "after-the-restart.txt")?;
+    wait_for_the_held_folder(ctx, &project, &rules)?;
+    stays_here("nothing of the folder goes to the cloud after a restart")?;
+
+    crate::scenarios::sync::set_mode(&rules, 0o644)?;
+    ctx.wait_exists(&project_there.join("new.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !project_there.join("secret.env").exists(),
+        "the folder must sync by its rules when they can be read"
+    );
+    ensure!(
+        ctx.cli().json(&["status", "--json"])?["blocked"] == 0,
+        "nothing waits when the rules can be read"
+    );
+    Ok(())
+}
+
+fn mirror_keeps_what_unread_rules_may_hide(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let (project, project_there) = (
+        home.local.join("top/project"),
+        home.cloud.join("top/project"),
+    );
+    let (rules, private) = (project.join(".vaporignore"), project.join("private.txt"));
+    let fill_the_cloud = |notes: &str| {
+        write_file(&project_there.join(".vaporignore"), "private.txt\n")?;
+        write_file(&project_there.join("notes.txt"), notes)
+    };
+    fs::create_dir_all(&home.local)?;
+    fill_the_cloud("notes\n")?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "pull-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    ctx.wait_exists(&project.join("notes.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&rules, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The rules that came down keep one file on this device alone.
+    write_file(&private, "on this device only\n")?;
+    ctx.oracle_ignore("private.txt");
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(private.exists(), "the rules keep the file");
+
+    if !make_unreadable(ctx, &rules)? {
+        return Ok(());
+    }
+    ctx.allow_warning(RULES_NOT_KNOWN);
+    let stays_here = |what: &str| {
+        wait::hold_for(Duration::from_secs(5), what, || {
+            private.exists() && rules.exists() && project.join("notes.txt").exists()
+        })
+    };
+    ctx.cli().reconcile()?;
+    stays_here("the mirror removes nothing in the folder")?;
+    wait_for_the_held_folder(ctx, &project, &rules)?;
+    fs::remove_dir_all(home.cloud.join("top"))?;
+    ctx.cli().reconcile()?;
+    stays_here("the mirror does not remove the folder above it")?;
+
+    // The folder comes back in the cloud, with other content.
+    fill_the_cloud("notes, a new version\n")?;
+    crate::scenarios::sync::set_mode(&rules, 0o644)?;
+    ctx.wait_same_content(
+        &project_there.join("notes.txt"),
+        &project.join("notes.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&private)? == "on this device only\n",
+        "a file that the rules hide stays as it was"
+    );
     Ok(())
 }
 

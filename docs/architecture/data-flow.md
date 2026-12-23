@@ -857,11 +857,10 @@ reconcile walk waits the same way. The rules record each ignore file
 they were read from, with its modification time and size; a folder
 that holds an ignore file in another state, or one the rules do not
 know, is not compared until a reload that started after the request
-lands, and then it gets a walk of its own. If the rules still do not
-hold the file after that reload (it is in a folder that the read cannot
-list), the walk goes on with the rules there are. A file that the
-reload did not find, because it left or changed, is waited for again
-when it is there.
+lands, and then it gets a walk of its own. A file that the reload did
+not find, because it left or changed, is waited for again when it is
+there. One that the reload could not read holds its folder (§A folder
+whose ignore rules are not known).
 
 The same holds for the folders above a path, whatever reports the path
 first. The watcher can report a file of a folder that moved in, at its
@@ -905,9 +904,9 @@ checked against the rules in force then, since the watcher
 bridge let it through under the rules of its own moment. A file
 written next to a new `.gitignore` in the seconds before the reload
 lands is therefore never queued under the old rules. An ignore file
-that cannot be read fails no read: the read logs a warning with its
-path and lands without its rules, so it holds nothing. A read of the
-ignore files fails only on a fault of the code. It puts no rules in
+that cannot be read fails no read: it holds its own folder, and the
+rules of every other folder are in force. A read of the ignore files
+fails only on a fault of the code. It puts no rules in
 force, writes one ERROR line for each new reason, and is tried again
 each `IGNORE_RULES_RETRY_SECONDS` (60); until one works, the first
 rules are not in or the events, the walks, and the queued work keep
@@ -1162,8 +1161,12 @@ folder, so nothing at that path is read, written, renamed, or removed:
   invisible: no listing shows one, and a look, a hash, and a download
   find no object there. It refuses a path that a link takes out of the
   configured root.
-- An ignore file of the local root that is a link itself is still read
-  for its rules. The file does not sync.
+- An ignore file that is a link itself is still read for its rules,
+  wherever the link leads. The link does not sync. A change of the file
+  that it names applies when something in the folder changes or a scan
+  reads the folder, because no event names the link. git does not follow
+  a linked `.gitignore`, so Vapor can hide more than git there, and
+  never less.
 
 The check looks at each name from the root to the path, with no read of
 content. A user can move a folder out of the root and leave a link to it
@@ -2700,11 +2703,69 @@ path (the cause may be gone; an event within ten seconds of a failed
 try is taken for the trace of that try and is not counted), a
 `vapor reconcile`, and an answer of the user about the path.
 
+### A folder whose ignore rules are not known
+
+An ignore file that is there and cannot be read (no permission, a disk
+that gives an error, a link to nothing) says that the user hides
+something in its folder, and not what. An upload of a hidden file cannot
+be taken back, and in a one-way mode the mirror would remove the hidden
+file. A wait can end. So the folder of the ignore file waits, with
+everything below it, until the rules are known. A folder on this device
+that cannot be listed waits the same way: it can hold an ignore file
+that nobody sees. A kind of ignore file that is turned off
+(`useGitignore`, `useVaporignore`) is never read and holds nothing.
+
+While a folder waits:
+
+- Nothing at a path below it is uploaded, downloaded, moved, or removed,
+  on either side and in every sync mode, and no scan enters it.
+- Work that is in the queue for such a path stays there. The planner
+  puts it back with the reason and spends no try.
+- A watcher event or a change in the cloud below the folder becomes no
+  work of its own. One walk of the folder is in the queue and stands for
+  all of them. It is durable, so a restart loses nothing. A removal here
+  of a file that the rules hide is no removal from sync, and only the
+  walk can tell, when it has the rules.
+- The folder is not removed, and neither is a folder above it. Such a
+  removal waits as a whole.
+- The name of the folder belongs to the folder above it, whose rules are
+  known. A rename of the folder, or of one above it, goes to the other
+  side as one move, sends no content, and takes the wait along. When too
+  many files changed for the index to prove such a rename here, the
+  removal of the old name waits too: the new one is next to it, is new
+  to the index, and sends nothing yet.
+- An entry that the cloud moves out of the folder is not renamed on this
+  device. The file here can hold an edit that a rule hides, and at its
+  new place the edit would go to the cloud. The entry comes down as a
+  new one, and the removal of the old one waits. For the same reason no
+  upload takes its cloud copy from the folder.
+- A file that the user moves out on this device syncs at its new place.
+  For one that the user moves in, the removal of the old place goes to
+  the cloud, and the file goes up when the rules are known.
+- The other folders of the profile sync.
+
+`vapor status` and `vapor blocked` give the folder as an item with the
+action `reconcile` and a reason that names the ignore file, and each
+file that has work in the queue as one more. They count as blocked from
+the first moment, with no try. When the folder is the local root itself,
+the profile syncs nothing and its state is `error` with the reason. The
+daemon log has one WARNING when a folder starts to wait and one INFO
+line when it ends.
+
+The wait ends with a reload that can read the file, or finds none. The
+watcher reports a repair in most cases, and the report asks for the
+reload. Some repairs give no event, so a worker tries what could not be
+read again each `IGNORE_RULES_RETRY_SECONDS` (60), and at once on
+`vapor reconcile`. It asks for the reload only when there is something
+to read, because a reload reads the whole tree and holds the work of the
+profile meanwhile. Then the walk and the queued work are due at once,
+and the planner judges each path by the rules.
+
 ### A cloud folder that cannot be listed
 
 A listing of a cloud folder that fails is never read as an empty
 folder. The walk sets the folder aside and goes on with the others, as
-it does with a folder of this device that it cannot read. A folder that
+it does with a folder of this device that it cannot read (above). A folder that
 is set aside is in no comparison, on either side and in every sync
 mode: nothing under it is transferred or deleted, its index rows stay,
 and the open questions about names under it stay open.

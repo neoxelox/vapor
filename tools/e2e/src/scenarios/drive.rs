@@ -27,6 +27,7 @@ use crate::drive::SignIn;
 use crate::host::Need;
 use crate::sandbox::Home;
 use crate::scenario::{Ctx, Expect, Scenario, conflict_copies, conflict_copy_exists, write_file};
+use crate::scenarios::modes::{RULES_NOT_KNOWN, make_unreadable, wait_for_the_held_folder};
 use crate::scenarios::sync::timeline_of;
 use crate::wait;
 use crate::{Failure, ensure};
@@ -325,6 +326,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(a_profile_changes_its_provider(ctx)),
         },
+        Scenario {
+            id: "S246",
+            name: "drive-move-out-of-a-folder-with-unread-rules",
+            proves: "with Google Drive, a file that the cloud moves out of a folder whose ignore file this device cannot read comes down at its new place as a new file with the content of the cloud: the edit that the rules hide stays at the old place on this device and never reaches the cloud, also when the file can be read again",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_move_out_of_a_folder_with_unread_rules(ctx)),
+        },
     ]
 }
 
@@ -622,6 +631,76 @@ fn file_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
         "the cloud file is another object after the rename"
     );
     ensure_one_rename_on_this_device(&home)
+}
+
+fn cloud_move_out_of_a_folder_with_unread_rules(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let (rules, config) = (
+        home.local.join("project/.gitignore"),
+        home.local.join("project/config.txt"),
+    );
+    let (synced, hidden) = (document("synced"), document("not for the cloud"));
+    let mark = ctx.mark();
+    write_file(&config, &synced)?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "project/config.txt",
+        Some(&synced),
+        "a new file",
+    )?;
+    // The user hides the file, then writes into it what stays here.
+    write_file(&rules, "config.txt\n")?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the ignore file in the cloud", || {
+        Ok(cloud.read("project/.gitignore")?.is_some())
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    write_file(&config, &hidden)?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.oracle_ignore("project/config.txt");
+    if !make_unreadable(ctx, &rules)? {
+        return Ok(());
+    }
+    ctx.allow_warning(RULES_NOT_KNOWN);
+    wait_for_the_held_folder(ctx, &home.local.join("project"), &rules)?;
+
+    cloud.rename("project/config.txt", "config.txt")?;
+    let moved = home.local.join("config.txt");
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the file at its new place on this device",
+        || moved.exists(),
+    )?;
+    // The walk of the folder stays in the queue, so the queue does not
+    // drain. An edit that came along would upload in this time.
+    wait::hold_for(
+        Duration::from_secs(15),
+        "the new place holds what the cloud has, and the old place the hidden edit",
+        || file_holds(&moved, &synced) && file_holds(&config, &hidden),
+    )?;
+    let nothing_leaked = |when: &str| {
+        ensure!(
+            file_holds(&moved, &synced) && file_holds(&config, &hidden),
+            "{when}: the moved file must hold what the cloud has, and the old place the hidden edit"
+        );
+        ensure!(
+            cloud.read("config.txt")?.as_deref() == Some(synced.as_slice())
+                && cloud.read("project/config.txt")?.is_none(),
+            "{when}: the hidden edit must not reach the cloud"
+        );
+        Ok(())
+    };
+    nothing_leaked("while the rules cannot be read")?;
+
+    crate::scenarios::sync::set_mode(&rules, 0o644)?;
+    ctx.wait_until(FROM_THE_CLOUD, "nothing that cannot sync", || {
+        ctx.cli()
+            .json(&["status", "--json"])
+            .is_ok_and(|status| status["blocked"] == 0)
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    nothing_leaked("when the rules can be read again")
 }
 
 /// The daemon says one time that it renamed an entry of this device

@@ -174,6 +174,11 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - Code that removes, ends, or withdraws something acts on positive evidence ("this folder was listed with no error"), never on the absence of a reason against it ("this folder was not left out"), and an unknown value is no evidence. A tag on a cloud object alone does not prove who wrote it, because a rename, a restore, and a copied runtime directory carry the tag too. The proof is the object compared with a record that this device keeps.
 - On a volume that folds case, a change in only the spelling of a name is a rename, carried to the other side as a move (owner, 2026-11-14). When both sides changed the spelling, the priority rule for names decides: in `two-way` the spelling of this device stays (owner, 2026-11-25).
 - A file or a folder that gets another name or another place in the cloud becomes one rename of the same entry on this device, where the provider has an id for it. Where it cannot be paired, or the new name is taken on this device, the device works file by file, and nothing is ever replaced. When both sides gave one entry another name or place before either synced, no time is compared: in `two-way` the name and the place on this device stay and go to the cloud, in `pull-only` the cloud's stay, and in `push-only` this device's stay. The rule covers names and places only: content keeps both versions, a deletion follows the sync index, and a file against a folder asks (owner, 2026-11-25).
+- An ignore file that Vapor cannot read holds its folder. Nothing in the
+  folder syncs, in any direction or mode, until Vapor can read the file
+  or it is gone, and every surface names the file: an upload of a file
+  that the user hid cannot be undone, and a wait can (owner,
+  2026-12-23).
 - A file Vapor removes on this device goes to the trash (`core/daemon/src/trash.rs`, the `TrashBin` platform trait), never straight to an unlink, unless the user turned the trash off.
 - Remote poll/apply pipeline must obey throttle and retry constraints.
 - Each new wait or hold has an end that a test proves and a reason that the status shows, and it costs no attempt. It does nothing while its cause is absent, and it ends when the cause goes. The code asks it again at the last step before a change (an upload, a move, a deletion), not only when it plans the work.

@@ -46,6 +46,9 @@ source can override an earlier one.
 - A `.gitignore` or a `.vaporignore` applies to the folder it is in
   and to everything below it, as in git. Every such file under the
   local root is read, and the number of rules has no limit.
+- An ignore file can be a link. Vapor reads the rules of the file that
+  the link names. git does not follow a linked `.gitignore`, so Vapor
+  can hide more than git there, and never less.
 - `.vaporignore` is for rules that are about sync and have no place in
   a repository's `.gitignore`. It sits after `.gitignore`, so it can
   bring back a file that a `.gitignore` hides.
@@ -145,6 +148,25 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
   queue and the scans of folders also wait while Vapor reads the rules
   again after a change.
   A copy that went to the cloud before the rule existed stays there.
+
+## When Vapor cannot read an ignore file
+
+An ignore file that is there and cannot be read hides something, and
+Vapor cannot know what. So nothing in its folder syncs until Vapor can
+read the file: nothing goes up, comes down, or is removed on either
+side. The other folders sync.
+
+- `vapor status`, `vapor blocked`, and Diagnostics in the Mac app name
+  the ignore file and say why Vapor cannot read it. `vapor ignored` names
+  it too, because its list is not complete then.
+- To end the wait, let Vapor read the file, or remove the file. Vapor
+  finds it within a minute, and at once on `vapor reconcile` or Sync
+  now. What changed in the folder syncs then, by the rules.
+- A link that leads to no file holds its folder the same way.
+- A folder that Vapor cannot list waits too, because it can hold an
+  ignore file that nobody sees.
+- With `useGitignore` or `useVaporignore` off, Vapor does not look at the
+  files of that name, and they hold nothing.
 
 ## When a folder leaves the cloud and ignored files stay
 

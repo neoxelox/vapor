@@ -945,6 +945,7 @@ impl RemotePoller {
                                 let before = moved_folders.len();
                                 moved_folders.retain(|moved| {
                                     !filter.should_ignore_kind(&moved.folder, true)
+                                        && filter.unknown_rules_at_or_above(&moved.folder).is_none()
                                 });
                                 report.ignored_changes += before - moved_folders.len();
                             }
@@ -978,13 +979,16 @@ impl RemotePoller {
                         None => change.path.to_local(local_root),
                     };
                     // A folder that moved names a folder, also when this
-                    // device does not have it yet.
+                    // device does not have it yet. In a folder whose
+                    // ignore rules are not known, the walk that waits
+                    // for them finds the change.
                     let hidden = path_filter.is_some_and(|filter| {
-                        if change.kind == RemoteChangeKind::FolderMoved {
-                            filter.should_ignore_kind(&local_target, true)
-                        } else {
-                            filter.should_ignore(&local_target)
-                        }
+                        filter.unknown_rules_above(&local_target).is_some()
+                            || if change.kind == RemoteChangeKind::FolderMoved {
+                                filter.should_ignore_kind(&local_target, true)
+                            } else {
+                                filter.should_ignore(&local_target)
+                            }
                     });
                     if hidden {
                         // A name that does not sync leaves with a root
@@ -1595,6 +1599,18 @@ fn settle_entry(
         // it or from it is a removal or a new entry.
         return Ok(CloudMove::FileByFile(
             "an ignore rule hides one of the two paths".to_string(),
+        ));
+    }
+    if env
+        .path_filter
+        .is_some_and(|filter| filter.unknown_rules_above(from_local).is_some())
+    {
+        // The entry here can hold an edit that a rule hides, and at its
+        // new place the edit would go to the cloud. The cloud's entry
+        // comes down as a new one, and the old one stays until the rules
+        // are known.
+        return Ok(CloudMove::FileByFile(
+            "the ignore rules of its old folder are not known".to_string(),
         ));
     }
     if state_db.name_alias(from.as_str())?.is_some()

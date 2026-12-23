@@ -167,13 +167,17 @@ pub fn render(report: &BlockedReport) -> String {
         } else {
             String::new()
         };
+        // Work that waits for the user to repair something was not tried.
+        let tries = match entry.attempts {
+            0 => String::new(),
+            1 => "1 try, ".to_string(),
+            tries => format!("{tries} tries, "),
+        };
         format!(
-            "  {profile}{} ({}): {}; {} {}, {when}",
+            "  {profile}{} ({}): {}; {tries}{when}",
             entry.path.display(),
             entry.action,
             entry.reason,
-            entry.attempts,
-            if entry.attempts == 1 { "try" } else { "tries" },
         )
     };
     let mut lines = Vec::new();

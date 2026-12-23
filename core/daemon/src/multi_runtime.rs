@@ -5597,6 +5597,52 @@ mod tests {
         }
     }
 
+    /// Two profiles on one folder share the read of its ignore files. The
+    /// one whose tick puts a read in force is not the only one that takes
+    /// it in: each profile holds its own work, and lets it go.
+    #[cfg(unix)]
+    #[test]
+    fn two_profiles_on_one_folder_each_hold_a_folder_with_unknown_rules() {
+        const PROFILES: [&str; 2] = ["primary", "backup"];
+        let mut fixture = MultiFixture::new(&[
+            (PROFILES[0], SyncMode::TwoWay, true),
+            (PROFILES[1], SyncMode::TwoWay, true),
+        ]);
+        fixture.converge(8);
+        let project = fixture.local_roots[PROFILES[0]].join("project");
+        let rules = fixture._temp.path().join("shared-rules");
+        std::fs::create_dir_all(&project).expect("folder");
+        std::os::unix::fs::symlink(&rules, project.join(".gitignore")).expect("a link to nothing");
+        std::fs::write(project.join("secret.env"), b"TOKEN=not-for-the-cloud").expect("secret");
+        std::fs::write(project.join("notes.txt"), b"notes").expect("notes");
+        for id in PROFILES {
+            fixture.record_local_event(id, &project, WatchEventKind::Created);
+        }
+        for _ in 0..8 {
+            fixture.tick(6_000);
+        }
+        let blocked = |fixture: &mut MultiFixture| {
+            PROFILES.map(|id| {
+                let runtime = fixture.multi.runtime_for(id).expect("runtime");
+                runtime.state_db().blocked_depth().expect("blocked")
+            })
+        };
+        let in_the_clouds = |fixture: &MultiFixture, name: &str| {
+            PROFILES.map(|id| fixture.cloud_roots[id].join("project").join(name).exists())
+        };
+        assert_eq!(blocked(&mut fixture), [1, 1]);
+        assert_eq!(in_the_clouds(&fixture, "notes.txt"), [false, false]);
+
+        std::fs::write(&rules, "secret.env\n").expect("rules");
+        // A look at the file runs once a minute.
+        for _ in 0..30 {
+            fixture.tick(6_000);
+        }
+        assert_eq!(blocked(&mut fixture), [0, 0]);
+        assert_eq!(in_the_clouds(&fixture, "notes.txt"), [true, true]);
+        assert_eq!(in_the_clouds(&fixture, "secret.env"), [false, false]);
+    }
+
     #[test]
     fn mixed_sync_modes_stay_isolated_per_profile() {
         // A pull-only mirror beside a two-way profile on one

@@ -94,11 +94,163 @@ pub struct EventPathFilter {
     /// state, or one that is not here, holds rules that are not in
     /// force yet.
     ignore_files: std::collections::BTreeMap<PathBuf, IgnoreFileState>,
+    /// The folders whose rules are not known, by their path.
+    unknown_rules: std::collections::BTreeMap<PathBuf, Vec<UnknownRules>>,
+}
+
+/// Why the ignore rules of a folder are not known: the folder holds an
+/// ignore file that cannot be read, or it cannot be listed, so an ignore
+/// file in it stays unseen. Nothing in the folder syncs until they are
+/// known: a copy that went to the cloud against a rule cannot be taken
+/// back, and a wait can end.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnknownRules {
+    /// The folder.
+    pub folder: PathBuf,
+    /// The ignore file; `None` when the folder cannot be listed.
+    pub ignore_file: Option<PathBuf>,
+    /// What stopped the read.
+    pub cause: String,
+}
+
+impl UnknownRules {
+    pub(crate) fn unlisted_folder(folder: &Path, cause: String) -> Self {
+        Self {
+            folder: folder.to_path_buf(),
+            ignore_file: None,
+            cause,
+        }
+    }
+
+    /// The ignore file, or the folder when it cannot be listed.
+    pub fn path(&self) -> &Path {
+        self.ignore_file.as_deref().unwrap_or(&self.folder)
+    }
+
+    /// Why nothing in the folder syncs, for a user to act on.
+    pub fn reason(&self) -> String {
+        match &self.ignore_file {
+            Some(file) => format!(
+                "{}{}: {}; its folder syncs when Vapor can read it",
+                constants::engine::UNREAD_IGNORE_FILE_PREFIX,
+                file.display(),
+                self.cause
+            ),
+            None => format!(
+                "{}{}: {}; it syncs when Vapor can list it",
+                constants::engine::UNLISTED_FOLDER_PREFIX,
+                self.folder.display(),
+                self.cause
+            ),
+        }
+    }
+
+    /// Whether what stopped the read is over: the file can be read or is
+    /// gone, the folder can be listed or is gone. Reads the file, so it
+    /// runs on a worker.
+    pub(crate) fn can_be_known_now(&self) -> bool {
+        match &self.ignore_file {
+            Some(file) => !matches!(read_ignore_file(file), IgnoreFileRead::Refused(_)),
+            None => !matches!(list_folder(&self.folder), Listed::Refused(_)),
+        }
+    }
+}
+
+/// `error` in words for a user.
+fn cause_of(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        _ => error.to_string(),
+    }
 }
 
 /// What tells one version of an ignore file from the next: its
 /// modification time and its size.
 pub(crate) type IgnoreFileState = (Option<std::time::SystemTime>, u64);
+
+/// The state of the ignore file at `path`; `None` when none is there. A
+/// link counts by the file that it names, and one that names no file is
+/// an ignore file that cannot be read. A folder with the name is none.
+pub(crate) fn ignore_file_state(path: &Path) -> Option<IgnoreFileState> {
+    let entry = fs::symlink_metadata(path).ok()?;
+    let read = if entry.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(target) if target.is_file() => target,
+            _ => return Some((None, 0)),
+        }
+    } else {
+        entry
+    };
+    read.is_file().then(|| (read.modified().ok(), read.len()))
+}
+
+/// What a read of an ignore file gave.
+enum IgnoreFileRead {
+    Read(Vec<u8>),
+    /// No ignore file is there.
+    Gone,
+    Refused(String),
+}
+
+fn read_ignore_file(path: &Path) -> IgnoreFileRead {
+    let is_link = match fs::symlink_metadata(path) {
+        Ok(entry) if entry.file_type().is_symlink() => true,
+        Ok(entry) if entry.is_file() => false,
+        Ok(_) => return IgnoreFileRead::Gone,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return IgnoreFileRead::Gone,
+        Err(error) => return IgnoreFileRead::Refused(cause_of(&error)),
+    };
+    // Only a file is opened: a read of a pipe that a link leads to does
+    // not end.
+    let read = fs::metadata(path).and_then(|target| match target.is_file() {
+        true => fs::read(path).map(Some),
+        false => Ok(None),
+    });
+    match read {
+        Ok(Some(bytes)) => IgnoreFileRead::Read(bytes),
+        Ok(None) => {
+            IgnoreFileRead::Refused("it is a link to something that is no file".to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && is_link => {
+            IgnoreFileRead::Refused("it is a link to nothing".to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => IgnoreFileRead::Gone,
+        Err(error) => IgnoreFileRead::Refused(cause_of(&error)),
+    }
+}
+
+/// What a listing of a folder gave.
+enum Listed {
+    Entries(Vec<(PathBuf, fs::FileType)>),
+    Gone,
+    Refused(String),
+}
+
+/// The entries of `folder` with the kind of each. A listing that ends in
+/// the middle is refused as a whole: what it left out can be an ignore
+/// file.
+fn list_folder(folder: &Path) -> Listed {
+    let gone = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if gone(&error) => return Listed::Gone,
+        Err(error) => return Listed::Refused(cause_of(&error)),
+    };
+    let mut listed = Vec::new();
+    for entry in entries {
+        match entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
+            Ok(entry) => listed.push(entry),
+            Err(error) if gone(&error) => {}
+            Err(error) => return Listed::Refused(cause_of(&error)),
+        }
+    }
+    Listed::Entries(listed)
+}
 
 /// The most globs in one automaton. A set of globs compiles into one
 /// automaton, and past a size the regex engine refuses to build it, so
@@ -278,14 +430,14 @@ impl EventPathFilter {
 
         let mut gitignore_file_count = 0usize;
         let mut vaporignore_file_count = 0usize;
-        let mut ignore_files = std::collections::BTreeMap::new();
+        let mut found = FoundIgnoreFiles::default();
 
         if read_ignore_files && options.use_gitignore {
             gitignore_file_count = append_rules_from_file_tree(
                 &mut rules,
                 watch_root,
                 constants::filtering::GIT_IGNORE_FILE_NAME,
-                &mut ignore_files,
+                &mut found,
                 globs_per_set,
             );
         }
@@ -295,7 +447,7 @@ impl EventPathFilter {
                 &mut rules,
                 watch_root,
                 constants::filtering::VAPOR_IGNORE_FILE_NAME,
-                &mut ignore_files,
+                &mut found,
                 globs_per_set,
             );
         }
@@ -348,13 +500,72 @@ impl EventPathFilter {
             );
         }
         let folded = folded_ignore_matcher(&rules, &left_out, globs_per_set, build_glob_set);
-        Self {
+        let mut filter = Self {
             watch_root: watch_root.to_path_buf(),
             rules,
             matcher,
             folded,
-            ignore_files,
+            ignore_files: found.states,
+            unknown_rules: Default::default(),
+        };
+        // The read for the first kind of ignore file enters a folder
+        // that a rule read after it hides. Nothing in such a folder
+        // syncs, so its own rules decide nothing.
+        found
+            .unknown_rules
+            .retain(|folder, _| !filter.should_ignore_kind(folder, true));
+        filter.unknown_rules = found.unknown_rules;
+        filter
+    }
+
+    /// Each ignore file that could not be read, and each folder that
+    /// could not be listed for its ignore files.
+    pub fn unknown_rules(&self) -> impl Iterator<Item = &UnknownRules> {
+        self.unknown_rules.values().flatten()
+    }
+
+    /// The folders whose rules are not known. A folder in another one
+    /// is left out: that one stands for it.
+    pub(crate) fn folders_with_unknown_rules(&self) -> Vec<&UnknownRules> {
+        self.unknown_rules
+            .iter()
+            .filter(|(folder, _)| self.unknown_rules_above(folder).is_none())
+            .filter_map(|(_, why)| why.first())
+            .collect()
+    }
+
+    /// The folder above `path` whose rules are not known: the one
+    /// nearest to the root. A folder does not count for its own path,
+    /// because the rules of the folder above it decide for its name.
+    pub(crate) fn unknown_rules_above(&self, path: &Path) -> Option<&UnknownRules> {
+        self.outermost_unknown(path.ancestors().skip(1))
+    }
+
+    /// [`Self::unknown_rules_above`], with `folder` itself.
+    pub(crate) fn unknown_rules_at_or_above(&self, folder: &Path) -> Option<&UnknownRules> {
+        self.outermost_unknown(folder.ancestors())
+    }
+
+    fn outermost_unknown<'a>(
+        &self,
+        folders: impl Iterator<Item = &'a Path>,
+    ) -> Option<&UnknownRules> {
+        if self.unknown_rules.is_empty() {
+            return None;
         }
+        folders
+            .filter_map(|folder| self.unknown_rules.get(folder))
+            .last()?
+            .first()
+    }
+
+    /// The first folder at `path` or under it whose rules are not known.
+    pub(crate) fn unknown_rules_at_or_under(&self, path: &Path) -> Option<&UnknownRules> {
+        let (folder, why) = self
+            .unknown_rules
+            .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+            .next()?;
+        folder.starts_with(path).then(|| why.first()).flatten()
     }
 
     /// Whether these rules were read from the ignore file at `path` in
@@ -499,11 +710,31 @@ fn is_internal_name(name: &str) -> bool {
         || constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES.contains(&name)
 }
 
+/// What a read of the ignore files of a tree found.
+#[derive(Default)]
+struct FoundIgnoreFiles {
+    /// Each ignore file with the state it had before its read: one that
+    /// changes during the read then differs from what is recorded, and
+    /// is read again.
+    states: std::collections::BTreeMap<PathBuf, IgnoreFileState>,
+    unknown_rules: std::collections::BTreeMap<PathBuf, Vec<UnknownRules>>,
+}
+
+impl FoundIgnoreFiles {
+    fn add_unknown(&mut self, why: UnknownRules) {
+        let known = self.unknown_rules.entry(why.folder.clone()).or_default();
+        // The read for each kind of ignore file lists every folder.
+        if !known.contains(&why) {
+            known.push(why);
+        }
+    }
+}
+
 fn append_rules_from_file_tree(
     rules: &mut Vec<CompiledRule>,
     watch_root: &Path,
     file_name: &str,
-    loaded: &mut std::collections::BTreeMap<PathBuf, IgnoreFileState>,
+    found: &mut FoundIgnoreFiles,
     globs_per_set: usize,
 ) -> usize {
     // Mirror git: never read an ignore file inside a directory that the
@@ -520,18 +751,24 @@ fn append_rules_from_file_tree(
         let normalized = normalize_relative_path(relative_path);
         !normalized.is_empty() && ignoring_rule(rules, &matcher, &normalized, &|| true).is_some()
     };
-    let ignore_files = collect_ignore_files(watch_root, file_name, &is_ignored_dir);
+    let ignore_files = collect_ignore_files(watch_root, file_name, &is_ignored_dir, found);
     for ignore_file in &ignore_files {
-        // The state from before the read: a file that changes during
-        // the read then differs from what is recorded, and is read
-        // again.
-        if let Ok(metadata) = fs::symlink_metadata(ignore_file) {
-            loaded.insert(
-                ignore_file.clone(),
-                (metadata.modified().ok(), metadata.len()),
-            );
+        if let Some(state) = ignore_file_state(ignore_file) {
+            found.states.insert(ignore_file.clone(), state);
         }
-        append_rules_from_file(rules, watch_root, ignore_file.as_path());
+        match read_ignore_file(ignore_file) {
+            IgnoreFileRead::Read(bytes) => {
+                append_rules_from_bytes(rules, watch_root, ignore_file, &bytes);
+            }
+            IgnoreFileRead::Gone => {}
+            IgnoreFileRead::Refused(cause) => {
+                found.add_unknown(UnknownRules {
+                    folder: ignore_file.parent().unwrap_or(watch_root).to_path_buf(),
+                    ignore_file: Some(ignore_file.clone()),
+                    cause,
+                });
+            }
+        }
     }
 
     ignore_files.len()
@@ -541,68 +778,29 @@ fn collect_ignore_files(
     watch_root: &Path,
     file_name: &str,
     is_ignored_dir: &dyn Fn(&Path) -> bool,
+    found: &mut FoundIgnoreFiles,
 ) -> Vec<PathBuf> {
     let mut discovered = Vec::new();
     let mut pending = vec![watch_root.to_path_buf()];
 
     while let Some(directory) = pending.pop() {
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) => {
-                logging::warning(
-                    "Failed to enumerate directory while discovering ignore files; skipping",
-                    &[
-                        ("directory", directory.display().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
+        let entries = match list_folder(&directory) {
+            Listed::Entries(entries) => entries,
+            Listed::Gone => continue,
+            Listed::Refused(cause) => {
+                found.add_unknown(UnknownRules::unlisted_folder(&directory, cause));
                 continue;
             }
         };
-
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    logging::warning(
-                        "Failed to read directory entry while discovering ignore files; skipping",
-                        &[("error", error.to_string())],
-                    );
-                    continue;
-                }
-            };
-
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) => {
-                    logging::warning(
-                        "Failed to inspect directory entry type while discovering ignore files; skipping",
-                        &[
-                            ("path", path.display().to_string()),
-                            ("error", error.to_string()),
-                        ],
-                    );
-                    continue;
-                }
-            };
-
+        for (path, file_type) in entries {
+            let name = path.file_name().and_then(|name| name.to_str());
             if file_type.is_dir() {
-                if is_heavy_ignore_discovery_skip_dir(path.file_name().and_then(|n| n.to_str())) {
-                    continue;
-                }
                 // Never descend into (or read ignore files under) a
                 // directory the rules already exclude.
-                if is_ignored_dir(&path) {
-                    continue;
+                if !is_heavy_ignore_discovery_skip_dir(name) && !is_ignored_dir(&path) {
+                    pending.push(path);
                 }
-                pending.push(path);
-                continue;
-            }
-
-            if file_type.is_file()
-                && path.file_name().and_then(|name| name.to_str()) == Some(file_name)
-            {
+            } else if name == Some(file_name) && (file_type.is_file() || file_type.is_symlink()) {
                 discovered.push(path);
             }
         }
@@ -648,33 +846,20 @@ pub(crate) fn is_heavy_ignore_discovery_skip_dir(name: Option<&str>) -> bool {
     SKIP_DIRS.contains(&name)
 }
 
-fn append_rules_from_file(rules: &mut Vec<CompiledRule>, watch_root: &Path, path: &Path) {
-    if !path.exists() {
-        return;
-    }
-
+fn append_rules_from_bytes(
+    rules: &mut Vec<CompiledRule>,
+    watch_root: &Path,
+    path: &Path,
+    bytes: &[u8],
+) {
     let relative_parent = path
         .parent()
         .and_then(|parent| parent.strip_prefix(watch_root).ok())
         .unwrap_or_else(|| Path::new(""));
 
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            logging::warning(
-                "Failed to read ignore rules file; skipping",
-                &[
-                    ("path", path.display().to_string()),
-                    ("error", error.to_string()),
-                ],
-            );
-            return;
-        }
-    };
-
     // An editor's byte-order mark at the start of the file is not a part
     // of the first rule, as in git.
-    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
 
     // A byte that is not UTF-8 is no character of a name that Vapor
     // syncs. It becomes a NUL, which no name holds, so it matches
@@ -958,6 +1143,164 @@ mod tests {
         // Repositories and dotenv files sync whole by default.
         assert!(!filter.should_ignore(&watch_root.join(".git/config")));
         assert!(!filter.should_ignore(&watch_root.join(".env.local")));
+    }
+
+    /// The folder of each entry of [`EventPathFilter::unknown_rules`],
+    /// below `root`, with its reason.
+    fn unknown_in(filter: &EventPathFilter, root: &Path) -> Vec<(String, String)> {
+        filter
+            .unknown_rules()
+            .map(|unknown| {
+                let below = unknown.folder.strip_prefix(root).expect("below the root");
+                (below.display().to_string(), unknown.cause.clone())
+            })
+            .collect()
+    }
+
+    /// A folder with the name of an ignore file is no ignore file, as in
+    /// git. An empty ignore file was read, and has no rule.
+    #[test]
+    fn a_folder_and_an_empty_file_with_the_name_leave_no_rule_unknown() {
+        let (_guard, root) = create_test_directory();
+        fs::create_dir_all(root.join("a/.gitignore")).expect("folder");
+        fs::create_dir_all(root.join("b")).expect("folder");
+        fs::write(root.join("b/.gitignore"), "").expect("empty file");
+        let filter = EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default());
+        assert_eq!(unknown_in(&filter, &root), vec![]);
+        assert_eq!(ignore_file_state(&root.join("a/.gitignore")), None);
+        assert!(ignore_file_state(&root.join("b/.gitignore")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_ignore_file_gives_the_rules_of_its_target_or_none_that_are_known() {
+        use std::os::unix::fs::symlink;
+        let (_guard, root) = create_test_directory();
+        let shared = root.join("rules/shared");
+        fs::create_dir_all(root.join("rules")).expect("folder");
+        fs::write(&shared, "*.env\n").expect("rules");
+        for folder in ["good", "nothing", "loop", "folder", "device"] {
+            fs::create_dir_all(root.join(folder)).expect("folder");
+        }
+        let link = |target: &Path, folder: &str| {
+            symlink(target, root.join(folder).join(".gitignore")).expect("link");
+        };
+        link(&shared, "good");
+        link(&root.join("rules/gone"), "nothing");
+        link(&root.join("loop/.gitignore"), "loop");
+        link(&root.join("rules"), "folder");
+        // A read of it would never end.
+        link(Path::new("/dev/zero"), "device");
+
+        let filter = EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default());
+        assert!(filter.should_ignore(&root.join("good/app/.env")));
+        assert!(filter.should_ignore(&root.join("good/x.env")));
+        assert!(!filter.should_ignore(&root.join("rules/x.env")));
+        let unknown = unknown_in(&filter, &root);
+        let cause = |folder: &str| {
+            unknown
+                .iter()
+                .find(|(found, _)| found == folder)
+                .map(|(_, cause)| cause.as_str())
+        };
+        assert_eq!(cause("good"), None);
+        assert_eq!(cause("nothing"), Some("it is a link to nothing"));
+        assert!(cause("loop").is_some());
+        let no_file = Some("it is a link to something that is no file");
+        assert_eq!((cause("folder"), cause("device")), (no_file, no_file));
+        assert_eq!(unknown.len(), 4);
+
+        // The state of a link is the state of its target.
+        assert_eq!(
+            ignore_file_state(&root.join("good/.gitignore")),
+            ignore_file_state(&shared)
+        );
+        assert!(ignore_file_state(&root.join("nothing/.gitignore")).is_some());
+    }
+
+    /// The outermost folder stands for the ones in it. A folder with the
+    /// same start of its name is another folder.
+    #[cfg(unix)]
+    #[test]
+    fn unknown_rules_are_found_from_each_path_that_they_concern() {
+        let (_guard, root) = create_test_directory();
+        for folder in ["top/project/inner", "top/project-two", "hidden/project"] {
+            fs::create_dir_all(root.join(folder)).expect("folder");
+        }
+        for folder in ["top/project", "top/project/inner", "hidden/project"] {
+            std::os::unix::fs::symlink("gone", root.join(folder).join(".gitignore"))
+                .expect("a link to nothing");
+        }
+        // The rules of a folder that a later rule hides decide nothing.
+        fs::write(root.join(".vaporignore"), "hidden/\n").expect("rules");
+        let filter = EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default());
+        let folder = |found: Option<&UnknownRules>| {
+            found.map(|unknown| {
+                let below = unknown.folder.strip_prefix(&root).expect("below");
+                below.to_string_lossy().replace('\\', "/")
+            })
+        };
+        let project = Some("top/project".to_string());
+        let above = |path: &str| folder(filter.unknown_rules_above(&root.join(path)));
+        assert_eq!(above("top/project/inner/x.txt"), project);
+        assert_eq!(above("top/project/x.txt"), project);
+        assert_eq!(above("top/project"), None);
+        assert_eq!(above("top/project-two/x.txt"), None);
+        assert_eq!(above("hidden/project/x.txt"), None);
+        let at_or_above = |path: &str| folder(filter.unknown_rules_at_or_above(&root.join(path)));
+        assert_eq!(at_or_above("top/project"), project);
+        assert_eq!(at_or_above("top"), None);
+        let at_or_under = |path: &str| folder(filter.unknown_rules_at_or_under(&root.join(path)));
+        assert_eq!(at_or_under("top"), project);
+        assert_eq!(at_or_under("top/project"), project);
+        assert_eq!(at_or_under("top/project-two"), None);
+        assert_eq!(at_or_under("hidden"), None);
+        assert_eq!(filter.folders_with_unknown_rules().len(), 1);
+        assert_eq!(filter.unknown_rules().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_error_but_no_such_file_leaves_the_rules_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, root) = create_test_directory();
+        for folder in ["file", "folder"] {
+            fs::create_dir_all(root.join(folder)).expect("folder");
+        }
+        let rules = root.join("file/.vaporignore");
+        fs::write(&rules, "*.env\n").expect("rules");
+        let set_mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set_mode(&rules, 0o000);
+        set_mode(&root.join("folder"), 0o000);
+        // As root nothing is refused.
+        let refused = fs::read(&rules).is_err();
+        let read = |options: &EventPathFilterOptions| {
+            unknown_in(&EventPathFilter::for_watch_root(&root, options), &root)
+        };
+        let both = read(&EventPathFilterOptions::default());
+        let no_vaporignore = read(&EventPathFilterOptions {
+            use_vaporignore: false,
+            ..EventPathFilterOptions::default()
+        });
+        let filter = EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default());
+        let known_before = filter.unknown_rules().any(UnknownRules::can_be_known_now);
+        set_mode(&rules, 0o644);
+        let known_after = filter.unknown_rules().any(UnknownRules::can_be_known_now);
+        set_mode(&root.join("folder"), 0o755);
+        if !refused {
+            return;
+        }
+        let denied = |folder: &str| (folder.to_string(), "permission denied".to_string());
+        assert_eq!(both, vec![denied("file"), denied("folder")]);
+        assert_eq!(
+            no_vaporignore,
+            vec![denied("folder")],
+            "a kind that is turned off is not read"
+        );
+        assert_eq!((known_before, known_after), (false, true));
+        assert_eq!(read(&EventPathFilterOptions::default()), vec![]);
     }
 
     #[test]

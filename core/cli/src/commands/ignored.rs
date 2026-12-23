@@ -60,6 +60,21 @@ pub struct IgnoredReport {
     /// one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_volume_not_listed: Vec<NotListed>,
+    /// Each ignore file that could not be read, and each folder that
+    /// could not be listed for its ignore files. What their rules hide
+    /// is not in the list, and nothing in the folder syncs until they
+    /// can be read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread_rules: Vec<UnreadRules>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadRules {
+    pub profile_id: String,
+    /// The ignore file, or the folder.
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -109,6 +124,7 @@ where
         truncated: false,
         daemon_answered: daemon.is_some(),
         other_volume_not_listed: Vec::new(),
+        unread_rules: Vec::new(),
     };
     for candidate in profiles
         .iter()
@@ -128,6 +144,13 @@ where
             continue;
         }
         let filter = EventPathFilter::for_watch_root(&root, &options);
+        report
+            .unread_rules
+            .extend(filter.unknown_rules().map(|unknown| UnreadRules {
+                profile_id: candidate.id.clone(),
+                path: unknown.path().to_path_buf(),
+                reason: unknown.reason(),
+            }));
         collect(
             &filter,
             &outside_of(&root),
@@ -285,6 +308,12 @@ pub fn render(report: &IgnoredReport) -> String {
             gap.profile_id, gap.counted, gap.listed
         ));
     }
+    lines.extend(
+        report
+            .unread_rules
+            .iter()
+            .map(|unread| format!("[{}] Vapor {}", unread.profile_id, unread.reason)),
+    );
     if !report.daemon_answered {
         lines.push(WITH_NO_DAEMON.to_string());
     }
@@ -510,6 +539,30 @@ mod tests {
         );
     }
 
+    /// The list says which rules it does not know, so it does not read
+    /// as complete.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_that_cannot_be_read_is_named() {
+        let temp = TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        seed(&root, &["app/secret.env", "build/out.o"]);
+        let rules = root.join("app/.gitignore");
+        std::os::unix::fs::symlink("gone", &rules).expect("a link to nothing");
+        let report = list_ignored(&config(&root), None, LIST_LIMIT, None).expect("list");
+        assert_eq!(listed(&report, &root).len(), 1, "{report:?}");
+        assert_eq!(report.unread_rules.len(), 1);
+        assert_eq!(report.unread_rules[0].path, rules);
+        let text = render(&report);
+        assert!(
+            text.contains(&format!(
+                "[default] Vapor cannot read the ignore file {}: it is a link to nothing;",
+                rules.display()
+            )),
+            "{text}"
+        );
+    }
+
     #[test]
     fn the_json_shape_is_stable() {
         let report = IgnoredReport {
@@ -536,6 +589,11 @@ mod tests {
                 counted: 12,
                 listed: 10,
             }],
+            unread_rules: vec![UnreadRules {
+                profile_id: "default".to_string(),
+                path: PathBuf::from("/r/app/.gitignore"),
+                reason: "cannot read it".to_string(),
+            }],
         };
         assert_eq!(
             serde_json::to_string(&report).expect("serialize"),
@@ -543,7 +601,8 @@ mod tests {
                 r#"{"entries":[{"profileId":"default","path":"/r/build","kind":"folder","cause":"rule","rule":"build/"},"#,
                 r#"{"profileId":"default","path":"/r/disk","kind":"folder","cause":"other-volume"}],"#,
                 r#""truncated":false,"daemonAnswered":true,"#,
-                r#""otherVolumeNotListed":[{"profileId":"default","counted":12,"listed":10}]}"#
+                r#""otherVolumeNotListed":[{"profileId":"default","counted":12,"listed":10}],"#,
+                r#""unreadRules":[{"profileId":"default","path":"/r/app/.gitignore","reason":"cannot read it"}]}"#
             )
         );
     }

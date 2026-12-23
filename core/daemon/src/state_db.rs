@@ -4072,6 +4072,76 @@ impl DurableStateDb {
         )?)
     }
 
+    /// Queues a walk of `folder` that waits until `at`, with `reason` on
+    /// it from the start. The walk that is queued for the folder takes
+    /// both, so the folder has one row.
+    pub fn queue_walk_that_waits(
+        &mut self,
+        folder: &Path,
+        reason: &str,
+        at: SystemTime,
+    ) -> Result<(), StateDbError> {
+        self.enqueue_intents_coalesced(
+            &[(
+                folder.to_path_buf(),
+                PendingIntentKind::ReconcileSubtree,
+                at,
+            )],
+            crate::safeguards::IntentSource::ReconcileBacklog,
+        )?;
+        self.connection.execute(
+            "UPDATE queue_intents SET available_at_ms = ?1, last_error = ?2
+             WHERE path_text = ?3 AND kind = ?4 AND state = ?5",
+            params![
+                system_time_to_millis(at)?,
+                sanitize_persisted_error(reason),
+                path_to_text(folder)?,
+                intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                STATE_PENDING
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Ends the wait of the work whose folder has known ignore rules
+    /// now: each row that waited for them, and that `still_waits` does
+    /// not hold, is due now with no reason left on it. Returns the path
+    /// and the kind of each.
+    pub fn end_waits_for_unknown_rules(
+        &mut self,
+        now: SystemTime,
+        still_waits: impl Fn(&Path, PendingIntentKind) -> bool,
+    ) -> Result<Vec<(PathBuf, PendingIntentKind)>, StateDbError> {
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let waiting: Vec<(i64, String, String)> = transaction
+            .prepare_cached(&format!(
+                "SELECT id, path_text, kind FROM queue_intents
+                 WHERE state = '{STATE_PENDING}' AND {}",
+                waits_for_unknown_rules()
+            ))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let now_ms = system_time_to_millis(now)?;
+        let mut over = Vec::new();
+        for (id, path_text, kind) in waiting {
+            let path = path_from_text(path_text);
+            let kind = intent_kind_from_label(&kind)?;
+            if still_waits(&path, kind) {
+                continue;
+            }
+            transaction
+                .prepare_cached(
+                    "UPDATE queue_intents
+                     SET available_at_ms = MIN(available_at_ms, ?1), last_error = NULL
+                     WHERE id = ?2",
+                )?
+                .execute(params![now_ms, id])?;
+            over.push((path, kind));
+        }
+        transaction.commit()?;
+        Ok(over)
+    }
+
     /// Since when the oldest intent that is in work at `path` or under
     /// it was due. `None` when no intent is in work there: an intent
     /// that waits in the queue for its next try is not work that runs.
@@ -4278,9 +4348,41 @@ fn without_prefix(prefix: &str) -> String {
     )
 }
 
-/// Rows that are blocked, as SQL: pending, failed at least
-/// `BLOCKED_AFTER_ATTEMPTS` times, with a reason, and not a row that
-/// waits (`is_wait_mark`).
+/// How the stored reason starts of a row that waits in a folder whose
+/// ignore rules are not known.
+const UNKNOWN_RULES_PREFIXES: [&str; 2] = [
+    constants::engine::UNREAD_IGNORE_FILE_PREFIX,
+    constants::engine::UNLISTED_FOLDER_PREFIX,
+];
+
+/// Whether a stored error is the reason of such a row. A requeue that is
+/// no try keeps it, as it keeps a wait mark.
+pub(crate) fn is_unknown_rules_mark(last_error: &str) -> bool {
+    UNKNOWN_RULES_PREFIXES
+        .iter()
+        .any(|prefix| last_error.starts_with(prefix))
+}
+
+/// SQL that holds for a row that waits in a folder whose ignore rules
+/// are not known. It counts no try, and it is blocked from the start:
+/// the wait ends when the user repairs what stops the read.
+fn waits_for_unknown_rules() -> String {
+    format!(
+        "({})",
+        UNKNOWN_RULES_PREFIXES
+            .map(|prefix| format!(
+                "substr(last_error, 1, {}) = '{}'",
+                prefix.len(),
+                prefix.replace('\'', "''")
+            ))
+            .join(" OR ")
+    )
+}
+
+/// Rows that are blocked, as SQL: pending, with a reason, and either in
+/// a folder whose ignore rules are not known, or failed at least
+/// `BLOCKED_AFTER_ATTEMPTS` times and not a row that waits
+/// (`is_wait_mark`).
 fn blocked_predicate() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
@@ -4298,24 +4400,28 @@ fn blocked_predicate() -> String {
         )
         .collect();
     format!(
-        "state = '{STATE_PENDING}' AND attempt_count + wait_count >= {} AND last_error IS NOT NULL
-         AND {}",
+        "state = '{STATE_PENDING}' AND last_error IS NOT NULL
+         AND ({} OR (attempt_count + wait_count >= {} AND {}))",
+        waits_for_unknown_rules(),
         constants::state::BLOCKED_AFTER_ATTEMPTS,
         waits.join(" AND "),
     )
 }
 
 /// Rows that wait in a retry backoff, as SQL: pending, not due, failed
-/// before, and not a transfer that waits for room in the cloud or on
-/// this device (each of those waits has its own end).
+/// before or in a folder whose ignore rules are not known, and not a
+/// transfer that waits for room in the cloud or on this device (each of
+/// those waits has its own end).
 fn waiting_retry_predicate() -> String {
     let waits: Vec<String> = ROOM_WAIT_PREFIXES
         .iter()
         .map(|prefix| without_prefix(prefix))
         .collect();
     format!(
-        "state = '{STATE_PENDING}' AND attempt_count + wait_count > 0 AND available_at_ms > ?1
+        "state = '{STATE_PENDING}' AND available_at_ms > ?1
+         AND (attempt_count + wait_count > 0 OR {})
          AND (last_error IS NULL OR ({}))",
+        waits_for_unknown_rules(),
         waits.join(" AND ")
     )
 }
@@ -7535,6 +7641,91 @@ mod tests {
             blocked[0].last_error.as_deref(),
             Some("cannot stat local file: Permission denied")
         );
+    }
+
+    /// Work in a folder whose ignore rules are not known is blocked from
+    /// the start, with no try. It is due again when its folder has known
+    /// rules, and at once when the user asks for a sync.
+    #[test]
+    fn work_that_waits_for_unknown_rules_is_blocked_with_no_try() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let (project, other) = (PathBuf::from("/sync/project"), PathBuf::from("/sync/other"));
+        let file = project.join("it's.txt");
+        let walk = PendingIntentKind::ReconcileSubtree;
+        database
+            .enqueue_intent(&file, PendingIntentKind::Upload, timestamp_ms(0))
+            .expect("enqueue");
+        // A walk of the folder is due already: it takes the wait.
+        database
+            .enqueue_intent(&project, walk, timestamp_ms(0))
+            .expect("enqueue");
+        let unread = format!(
+            "{}/sync/project/.gitignore: permission denied",
+            constants::engine::UNREAD_IGNORE_FILE_PREFIX
+        );
+        let unlisted = format!(
+            "{}/sync/other: permission denied",
+            constants::engine::UNLISTED_FOLDER_PREFIX
+        );
+        let later = timestamp_ms(900_000);
+        database
+            .queue_walk_that_waits(&project, &unread, later)
+            .expect("the walk waits");
+        database
+            .queue_walk_that_waits(&other, &unlisted, later)
+            .expect("a walk that waits");
+        let leased = database
+            .lease_next_ready(timestamp_ms(1_000))
+            .expect("lease")
+            .expect("the upload is due");
+        assert_eq!(leased.path, file);
+        database
+            .requeue_leased(leased.id, later, Some(&unread))
+            .expect("the upload waits");
+
+        let list = database.files_that_cannot_sync(10).expect("list");
+        assert_eq!((list.blocked, list.failed), (3, 0));
+        let mut shown: Vec<_> = list
+            .files
+            .iter()
+            .map(|row| (row.path.clone(), row.tries, row.reason.clone(), row.at))
+            .collect();
+        shown.sort();
+        assert_eq!(
+            shown,
+            vec![
+                (other.clone(), 0, unlisted, later),
+                (project.clone(), 0, unread.clone(), later),
+                (file.clone(), 0, unread, later),
+            ]
+        );
+        assert!(
+            database
+                .lease_next_ready(timestamp_ms(2_000))
+                .expect("lease")
+                .is_none()
+        );
+        assert_eq!(
+            database
+                .wake_all_retries(timestamp_ms(3_000))
+                .expect("wake"),
+            3
+        );
+
+        let mut over = database
+            .end_waits_for_unknown_rules(timestamp_ms(4_000), |path, _| path.starts_with(&other))
+            .expect("end");
+        over.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            over,
+            vec![
+                (project, PendingIntentKind::ReconcileSubtree),
+                (file, PendingIntentKind::Upload),
+            ]
+        );
+        assert_eq!(database.blocked_depth().expect("blocked"), 1);
     }
 
     #[test]
