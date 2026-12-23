@@ -35,9 +35,14 @@ seconds (`scripts/scope.sh`; `overview.md`, "What a job runs for a
 change"). A push that keeps the code of an earlier green run of the
 same pull request, such as a rebase over a `main` that moved in other
 files, does not repeat `test` and `build` on a system where they
-passed (`overview.md`, "A push with the same code"). The gate is a condition on the steps of a job. A workflow
-with a `paths` filter, or a matrix job with an `if`, would leave a
-required check with no report, and that blocks every merge.
+passed (`overview.md`, "A push with the same code"). The gate is a
+condition on the steps of a job. A workflow with a `paths` filter, or a
+matrix job that a condition leaves out, would leave a required check
+with no report, and that blocks every merge.
+
+Each of the three workflows also reports a check named `scope`: the job
+that decides what the others run. It is not a required check. When it
+fails, the others run in full.
 
 When a matrix leg is renamed (for example a runner label change), update
 the ruleset in the same change set. A required check that no workflow

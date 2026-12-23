@@ -239,12 +239,14 @@ new_repo() {
 # The whole output of the script in a fixture. Nothing reaches the
 # network or the summary of a CI job: the records are read by a `gh`
 # that is not there unless a case names the fake one.
+# `os` can name several systems, with a space between two.
 run_in() {
   local repo="$1" workflow="$2" os="$3"
   shift 3
+  # shellcheck disable=SC2086
   (cd "$repo" && env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY -u GITHUB_REPOSITORY \
     -u VAPOR_SCOPE_HEAD_REF -u GITHUB_EVENT_NAME -u GITHUB_REF -u GITHUB_RUN_ATTEMPT \
-    VAPOR_SCOPE_GH="$fixture/no-gh" "$@" bash scripts/scope.sh "$workflow" "$os")
+    VAPOR_SCOPE_GH="$fixture/no-gh" "$@" bash scripts/scope.sh "$workflow" $os)
 }
 
 scope_in() {
@@ -621,7 +623,7 @@ with_runs() {
   local workflow="$1" runs="$2"
   shift 2
   : >"$FAKE_GH_LOG"
-  run_in "$repo" "$workflow" linux GITHUB_EVENT_NAME=pull_request GITHUB_REPOSITORY=example/vapor \
+  run_in "$repo" "$workflow" "${SYSTEMS:-linux}" GITHUB_EVENT_NAME=pull_request GITHUB_REPOSITORY=example/vapor \
     VAPOR_SCOPE_HEAD_REF=change VAPOR_SCOPE_GH="$fake_gh" FAKE_GH_RUNS="$runs" \
     FAKE_GH_RUN="pull_request:.github/workflows/$workflow.yml" "$@"
 }
@@ -737,6 +739,57 @@ case_a_shell_that_ends_early() {
   [[ "$out" == $'mode=full\nrecord=' ]] || fail "a code that ended early: want mode=full and no record, got $out"
 }
 
+# The first job of a workflow asks for every system in one call, and the
+# answer says which runner each job takes. A job waits for a macOS or
+# Windows runner only when it has work that needs one.
+answers_for() {
+  local workflow="$1" files="$2"
+  env -u GITHUB_EVENT_NAME -u GITHUB_REF -u GITHUB_STEP_SUMMARY VAPOR_SCOPE_FILES="$files" \
+    bash "$SCOPE" "$workflow" macos-latest ubuntu-latest windows-latest
+}
+
+# `$1` says what was asked, `$2` is the answer, and the rest is
+# `<mode>:<runner>` for macOS, Linux, and Windows.
+expect_runners() {
+  local what="$1" out="$2" name got
+  shift 2
+  for name in macos-latest ubuntu-latest windows-latest; do
+    got="$(output_of "$name-mode" "$out"):$(output_of "$name-runner" "$out")"
+    [[ "$got" == "$1" ]] || fail "$what, on $name: want $1, got $got"
+    shift
+  done
+}
+
+case_the_runner_of_each_job() {
+  local out
+  out="$(answers_for lint "README.md")"
+  expect_runners "lint of a document" "$out" skip:ubuntu-latest docs:ubuntu-latest skip:ubuntu-latest
+  [[ "$(grep -c . <<<"$out")" == 9 && "$(output_of macos-latest-record "$out")" == "" ]] ||
+    fail "want a mode, a record, and a runner for each system, got $out"
+  expect_runners "test of the Mac app" "$(answers_for test "$mac_only")" \
+    full:macos-latest skip:ubuntu-latest skip:ubuntu-latest
+  expect_runners "build of the Windows app" "$(answers_for build "$windows_only")" \
+    skip:ubuntu-latest skip:ubuntu-latest full:windows-latest
+  expect_runners "test of the core" "$(answers_for test Cargo.lock)" \
+    full:macos-latest full:ubuntu-latest full:windows-latest
+
+  # A pass of the same code. The macOS `test` job still compiles the
+  # Swift tests, so it alone needs its own system.
+  records_repo runners
+  export SYSTEMS="macos-latest ubuntu-latest windows-latest"
+  out="$(with_runs test "$pass")"
+  expect_runners "test of code that passed" "$out" \
+    passed:macos-latest passed:ubuntu-latest passed:ubuntu-latest
+  [[ "$(output_of windows-latest-record "$out")" == vapor-test-passed-windows-* ]] ||
+    fail "want the record of each system, got $out"
+  expect_runners "build of code that passed" "$(with_runs build "$pass")" \
+    passed:ubuntu-latest passed:ubuntu-latest passed:ubuntu-latest
+  expect_runners "a run again of code that passed" "$(with_runs test "$pass" GITHUB_RUN_ATTEMPT=2)" \
+    full:macos-latest full:ubuntu-latest full:windows-latest
+
+  if bash "$SCOPE" lint linux solaris; then fail "an unknown system after a known one was accepted"; fi
+}
+
 case_records_of_lint_and_a_push() {
   local out before ref
   records_repo records-lint-push
@@ -791,6 +844,7 @@ CASES=(
   case_records_that_do_not_count
   case_records_that_cannot_be_read
   case_a_shell_that_ends_early
+  case_the_runner_of_each_job
   case_records_of_a_checkout_with_no_code
   case_records_of_lint_and_a_push
   case_core_files_of_the_runtime

@@ -5,10 +5,16 @@ set -euo pipefail
 # lines in the form of `$GITHUB_OUTPUT`: `mode=<full|docs|skip|passed>`
 # and `record=<name>`.
 #
-#   usage: scope.sh <workflow> <os>
+#   usage: scope.sh <workflow> <os> [<os>...]
 #     workflow  lint | test | build
 #     os        macos | linux | windows, or the runner label of the
 #               matrix (macos-latest, ubuntu-latest, windows-latest)
+#
+# With more than one <os>, each one is a runner label. Each line starts
+# with it (`macos-latest-mode=skip`), and a third line for each says
+# which runner the job takes (`macos-latest-runner=ubuntu-latest`): a job
+# with nothing to do on its own system takes the runner that waits the
+# least.
 #
 #   full    run every step of the job
 #   docs    run the text checks only (`scripts/lint.sh docs`)
@@ -75,16 +81,40 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAB=$'\t'
 
 usage() {
-  echo "usage: $0 <lint|test|build> <macos|linux|windows>" >&2
+  echo "usage: $0 <lint|test|build> <macos|linux|windows> [<os>...]" >&2
   exit 2
 }
 
-[[ $# -eq 2 ]] || usage
+[[ $# -ge 2 ]] || usage
 WORKFLOW="$1"
 case "$WORKFLOW" in
   lint | test | build) ;;
   *) usage ;;
 esac
+
+# The runner of the job on the system `$1`, for its mode `$2`. With an
+# answer that is not known the job keeps the runner of its system.
+runner_for() {
+  case "$2:$WORKFLOW:$1" in
+    skip:*) echo ubuntu-latest ;;
+    # It compiles the Swift tests, which no other system can.
+    passed:test:macos-*) echo "$1" ;;
+    passed:*) echo ubuntu-latest ;;
+    *) echo "$1" ;;
+  esac
+}
+
+if [[ $# -gt 2 ]]; then
+  shift
+  for name in "$@"; do
+    answer="$("$BASH" "${BASH_SOURCE[0]}" "$WORKFLOW" "$name")"
+    mode="$(sed -n 's/^mode=//p' <<<"$answer")"
+    echo "$name-mode=$mode"
+    echo "$name-record=$(sed -n 's/^record=//p' <<<"$answer")"
+    echo "$name-runner=$(runner_for "$name" "$mode")"
+  done
+  exit 0
+fi
 case "$2" in
   macos | macos-*) OS=macos ;;
   linux | ubuntu-*) OS=linux ;;

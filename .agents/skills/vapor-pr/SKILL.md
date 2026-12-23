@@ -275,8 +275,9 @@ macOS, Ubuntu, and Windows. A job runs only what the change touches, so
 a check of a job with nothing to do is green in seconds
 (`scripts/scope.sh`). A push that keeps the code of a green run, such as
 a rebase over a `main` that moved in other files, gives `test` and
-`build` the mode `passed`: the summary of the job names the earlier run.
-Right after a push the list can be empty or partial; that is not green.
+`build` the mode `passed`: the summary of the job `scope` names the
+earlier run. Right after a push the list can be empty or partial; that is
+not green.
 A PR that conflicts with `main` gets no CI (`docs/ci/overview.md`), so
 the checks that show belong to an older head. Rebase first when a push
 has to be tested.

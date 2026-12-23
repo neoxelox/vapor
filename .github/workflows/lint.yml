@@ -24,9 +24,45 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  # What each job of the matrix runs for this change (scripts/scope.sh),
+  # and on which runner: a job with nothing to do on its own system waits
+  # for no macOS or Windows runner to say so.
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos-latest-mode: ${{ steps.scope.outputs.macos-latest-mode }}
+      macos-latest-runner: ${{ steps.scope.outputs.macos-latest-runner }}
+      ubuntu-latest-mode: ${{ steps.scope.outputs.ubuntu-latest-mode }}
+      ubuntu-latest-runner: ${{ steps.scope.outputs.ubuntu-latest-runner }}
+      windows-latest-mode: ${{ steps.scope.outputs.windows-latest-mode }}
+      windows-latest-runner: ${{ steps.scope.outputs.windows-latest-runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge of the pull request and its two parents:
+          # scripts/scope.sh reads the changed files from them.
+          fetch-depth: 2
+
+      - name: Decide what each job runs
+        id: scope
+        shell: bash
+        env:
+          VAPOR_SCOPE_BEFORE: ${{ github.event.before }}
+        run: ./scripts/scope.sh lint macos-latest ubuntu-latest windows-latest >> "$GITHUB_OUTPUT"
+
   lint:
     name: lint (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    needs: scope
+    # Also after a `scope` that failed: without this the matrix is left
+    # out, no check reports under its name, and nothing can merge. Each
+    # job then runs in full.
+    if: ${{ !cancelled() }}
+    # A run again takes the runner of its system, because the answer is
+    # the one of the first attempt.
+    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs[format('{0}-runner', matrix.os)] || matrix.os }}
     timeout-minutes: 30
 
     strategy:
@@ -46,20 +82,26 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The merge of the pull request and its two parents:
-          # scripts/scope.sh reads the changed files from them.
-          fetch-depth: 2
 
-      # A job runs only what the change touches (scripts/scope.sh). It
-      # always starts and reports, because the ruleset of main requires
-      # this check by name; with nothing to run it passes in seconds.
-      - name: Decide what this job runs
+      # The job always starts and reports, because the ruleset of main
+      # requires this check by name. With no answer it runs in full.
+      - name: Read what this job runs
         id: scope
         shell: bash
         env:
-          VAPOR_SCOPE_BEFORE: ${{ github.event.before }}
-        run: ./scripts/scope.sh lint "${{ matrix.os }}" >> "$GITHUB_OUTPUT"
+          MODE: ${{ needs.scope.outputs[format('{0}-mode', matrix.os)] }}
+        run: |
+          mode="${MODE:-full}"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      # A shell that ends early leaves no mode, and then each step below
+      # is left out. That is no pass.
+      - name: Stop with no mode
+        if: steps.scope.outputs.mode == ''
+        shell: bash
+        run: |
+          echo "The step before this one wrote no mode. Run the job again." >&2
+          exit 1
 
       - name: Select Xcode
         if: steps.scope.outputs.mode == 'full' && matrix.scope == 'full'
