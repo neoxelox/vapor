@@ -250,9 +250,10 @@ and does not empty the trash of a cloud folder. The rules:
   another surface records in the meantime ends too. The profile keeps
   this in its state DB (`one_way.source_missing`), so a restart
   changes nothing, and no yes lets the mirror run while the record is
-  there. A change to another mirror or to `two-way` removes it. A
-  folder that the system does not show is not one that is missing: the
-  profile waits with the cause, and the confirmation stays.
+  there. A change to another mirror or to `two-way` removes it, together
+  with a yes that came for the mirror before. A folder that the system
+  does not show is not one that is missing: the profile waits with the
+  cause, and the confirmation stays.
 - **Another profile does not make it either.** Two profiles can share
   a local folder. While an enabled `push-only` profile copies from it,
   no other profile makes it at its own first contact: that one waits

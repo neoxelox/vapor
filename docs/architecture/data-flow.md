@@ -3731,7 +3731,11 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   probe returns.
 - **Limits.** The marker is the identity, so a copy of the adopted
   folder with its marker (a backup put back, a copy that keeps the
-  times) is the adopted folder for every check. The check before
+  times) is the adopted folder for every check. So is a copy that the
+  user moves a link to, where the path of the cloud folder on a disk is
+  a link or goes through one. The daemon works in the folder before
+  until it starts again, and a file that the copy does not have is then
+  one that was deleted in the cloud. The check before
   destructive work compares the size and the time of the marker file,
   not its content. Another marker with the same size and the same time
   passes it: on a filesystem with times in whole seconds or two

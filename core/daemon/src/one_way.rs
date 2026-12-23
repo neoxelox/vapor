@@ -228,6 +228,28 @@ pub fn note_missing_source(
     })
 }
 
+/// Drops the record of a missing source that is for another mirror than
+/// this one, or for any while the mode is `two-way`. A yes for that
+/// mirror goes in the same write: with the record gone, a return to the
+/// mirror would run on it.
+pub fn leave_the_missing_source_of_another_mirror(
+    state_db: &mut DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    cloud_root: &str,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    state_db.in_one_write(|state_db| {
+        if !state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)? {
+            return Ok(());
+        }
+        if mode == SyncMode::TwoWay {
+            return end_acknowledgement(state_db, now).map(|_| ());
+        }
+        end_acknowledgement_of_another_mirror(state_db, mode, local_root, cloud_root, now)
+    })
+}
+
 /// Whether this mirror waits for the folder that it copies from since
 /// its first contact ([`note_missing_source`]).
 pub fn source_was_missing(

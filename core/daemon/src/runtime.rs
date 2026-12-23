@@ -242,6 +242,15 @@ fn take_the_root(
     Ok(Taken::Another(found))
 }
 
+/// The hold of a mirror at a first contact that found no folder to copy
+/// from.
+fn waits_for_the_source(mode: vapor_shared::SyncMode) -> String {
+    format!(
+        "{} waits for the folder that it copies from",
+        mode.as_config_value()
+    )
+}
+
 /// What a runtime does on its own while it is built.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Startup {
@@ -1281,6 +1290,10 @@ pub struct DaemonRuntime {
     /// Another profile that copies from this local folder in `push-only`.
     /// A folder that this profile made there would be its empty source.
     neighbour_mirror: Option<String>,
+    /// A look of this run found no folder that the mirror copies from,
+    /// and nobody ended the confirmation since. The state database keeps
+    /// the same once its write landed.
+    source_is_missing: bool,
     /// A worker that reads, makes, or adopts the local root, and what
     /// for. Every read and write of the marker's content runs there.
     local_root_call: Option<(
@@ -3621,6 +3634,7 @@ impl DaemonRuntime {
             configured_local_root,
             _sync_root: sync_root,
             local_root_elsewhere: None,
+            source_is_missing: false,
             neighbour_mirror: match startup {
                 Startup::DaemonProfile { neighbour_mirror } => neighbour_mirror,
                 Startup::Standalone { .. } => None,
@@ -5559,8 +5573,13 @@ impl DaemonRuntime {
         // it, the mark would end the confirmation that the user gives now.
         let source_was_missing = self.the_source_was_missing()?;
         if !source_was_missing {
-            self.state_db
-                .delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)?;
+            one_way::leave_the_missing_source_of_another_mirror(
+                &mut self.state_db,
+                mode,
+                &local_root,
+                &cloud_root,
+                now,
+            )?;
         }
         if mode == vapor_shared::SyncMode::TwoWay {
             // A confirmation is for the mirror that ran. A profile that
@@ -5580,13 +5599,11 @@ impl DaemonRuntime {
                 None => None,
             };
             if adopted.is_none() {
-                self.one_way_hold = Some(format!(
-                    "{} waits for the folder that it copies from",
-                    mode.as_config_value()
-                ));
+                self.one_way_hold = Some(waits_for_the_source(mode));
                 return Ok(());
             }
             self.decision_changes += one_way::note_found_source(&mut self.state_db, now)? as u64;
+            self.source_is_missing = false;
         }
         let Some(asked) = one_way::ask(&mut self.state_db, mode, &local_root, &cloud_root, now)?
         else {
@@ -5622,6 +5639,9 @@ impl DaemonRuntime {
     /// Whether the first contact of this mirror found no folder to copy
     /// from ([`crate::one_way::note_missing_source`]).
     fn the_source_was_missing(&self) -> Result<bool, StateDbError> {
+        if self.source_is_missing {
+            return Ok(true);
+        }
         self.configured_local_root
             .as_deref()
             .map_or(Ok(false), |local_root| {
@@ -5724,12 +5744,18 @@ impl DaemonRuntime {
             return Ok(());
         };
         let cloud_root = self.sync_scope.cloud_root.clone();
-        if !one_way::acknowledged(&self.state_db, mode, &local_root, &cloud_root)? {
+        // A yes from the time when the folder was not there ends when the
+        // folder comes. A write that failed then is tried again here, and
+        // until it lands the profile holds.
+        if self.the_source_was_missing()? {
+            if let Some(side) = crate::root_identity::source_of_the_mirror(mode)
+                && crate::root_identity::recorded_identity(&self.state_db, side)?.is_some()
+            {
+                self.ask_for_the_mirror_again(side, now);
+            }
             return Ok(());
         }
-        // A yes from the time when the folder was not there. It ends when
-        // the folder comes, and until that write lands the profile holds.
-        if self.the_source_was_missing()? {
+        if !one_way::acknowledged(&self.state_db, mode, &local_root, &cloud_root)? {
             return Ok(());
         }
         if let Some(open) = self
@@ -5768,6 +5794,15 @@ impl DaemonRuntime {
         {
             // The answer is about a mirror this profile no longer is.
             return Ok("ignored: the profile's mode or roots changed since the question".into());
+        }
+        if self
+            .the_source_was_missing()
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(format!(
+                "ignored: the folder that {} copies from is not there; Vapor asks again when it is",
+                mode.as_config_value()
+            ));
         }
         one_way::acknowledge(&mut self.state_db, mode, &local_root, &cloud_root, now)
             .map_err(|error| error.to_string())?;
@@ -6044,6 +6079,10 @@ impl DaemonRuntime {
             && !crate::root_identity::offers_recreate(side, mode)
             && let Some(local_root) = &self.configured_local_root
         {
+            // The profile holds from here on, also when a write below
+            // fails. The next look comes here again.
+            self.source_is_missing = true;
+            self.one_way_hold = Some(waits_for_the_source(mode));
             let withdrawn = crate::one_way::note_missing_source(
                 &mut self.state_db,
                 mode,

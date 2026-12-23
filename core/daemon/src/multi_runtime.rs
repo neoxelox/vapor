@@ -94,6 +94,9 @@ struct ProfileSlot {
     /// The local root this profile waits for. The slot is a placeholder
     /// composed again when the folder returns or is re-created.
     missing_root: Option<PathBuf>,
+    /// The profile whose mirror copied from the local folder of this one
+    /// when it was composed ([`neighbour_mirror`]).
+    neighbour: Option<String>,
     /// What keeps the profile from [`Self::missing_root`].
     root_wait: RootWait,
     /// The worker that makes the folder of a first contact. The system
@@ -581,6 +584,7 @@ impl MultiProfileRuntime {
             earlier_polls: BTreeMap::new(),
             providers: Vec::new(),
             mirror_sources: mirror_sources_of(&profiles),
+            sources_seen_missing: std::collections::BTreeSet::new(),
         };
         let mut slots = Vec::new();
         let mut profile_order = Vec::new();
@@ -685,6 +689,15 @@ impl MultiProfileRuntime {
             let Some(root) = self.slots[index].missing_root.clone() else {
                 continue;
             };
+            // Whether two paths are one folder can change with the disks
+            // and the links on the way to them.
+            let slot = &self.slots[index];
+            if slot.neighbour.as_deref()
+                != neighbour_mirror(&self.composer.mirror_sources, &slot.profile)
+            {
+                self.compose_parked_again(index, &root, false, now);
+                continue;
+            }
             if self.slots[index].root_wait == RootWait::Make {
                 if self.slots[index].root_maker.is_none() {
                     self.slots[index].root_maker = Some(crate::provider_jobs::ProviderCall::start(
@@ -1166,10 +1179,7 @@ impl MultiProfileRuntime {
             .collect();
         self.local_roots = local_roots_of(&set.profiles);
         self.cloud_folders = cloud_folders_to_purge(&set.profiles);
-        let sources_before = std::mem::replace(
-            &mut self.composer.mirror_sources,
-            mirror_sources_of(&set.profiles),
-        );
+        self.composer.mirror_sources = mirror_sources_of(&set.profiles);
         self.timeline
             .keep_files_of(|id| set.profiles.iter().any(|profile| profile.id == id));
         let wanted: Vec<ResolvedProfile> = set
@@ -1198,7 +1208,7 @@ impl MultiProfileRuntime {
                 // for can depend on the mirror of a neighbour.
                 Some(_)
                     if slot.missing_root.is_some()
-                        && neighbour_mirror(&sources_before, &slot.profile)
+                        && slot.neighbour.as_deref()
                             != neighbour_mirror(&self.composer.mirror_sources, &slot.profile) =>
                 {
                     drop(slot);
@@ -3091,6 +3101,10 @@ struct SlotComposer {
     /// The local folders that a mirror copies from, each with the
     /// profile of the mirror ([`mirror_sources_of`]).
     mirror_sources: Vec<(String, PathBuf)>,
+    /// The mirrors whose local folder was not there when they were
+    /// composed, until the state database has it: the folder can come
+    /// before the write of it is tried again.
+    sources_seen_missing: std::collections::BTreeSet<String>,
 }
 
 /// The local folder of each profile that copies from it in a one-way
@@ -3298,6 +3312,23 @@ fn compose_slot(
     profile: ResolvedProfile,
     now: SystemTime,
 ) -> ProfileSlot {
+    let neighbour = neighbour_mirror(&composer.mirror_sources, &profile).map(str::to_string);
+    let mut slot = compose_slot_next_to(composer, profile, neighbour.clone(), now);
+    slot.neighbour = neighbour;
+    slot
+}
+
+/// [`compose_slot`], where the mirror of the profile `neighbour` copies
+/// from the local folder.
+fn compose_slot_next_to(
+    composer: &mut SlotComposer,
+    profile: ResolvedProfile,
+    neighbour: Option<String>,
+    now: SystemTime,
+) -> ProfileSlot {
+    use crate::root_identity::{
+        LocalRootFolder, MissingRoot, RootSide, local_root_folder, source_of_the_mirror,
+    };
     // A profile that cannot run as it is written is still a profile:
     // it stands in status with its reason, and syncs nothing.
     if let Some(reason) = profile.invalid.clone() {
@@ -3355,6 +3386,14 @@ fn compose_slot(
             return suspended_placeholder(composer, profile, reason);
         }
     };
+    // Seen before the state database opens: when that fails, the folder
+    // can be there at the next try, and nobody would know.
+    if source_of_the_mirror(profile.scope.sync_mode) == Some(RootSide::Local)
+        && let Some(local_root) = &profile.scope.local_root
+        && local_root_folder(local_root) == LocalRootFolder::Gone
+    {
+        composer.sources_seen_missing.insert(profile.id.clone());
+    }
     let database_path = composer.database_path(&profile.id);
     // Per-profile startup failures suspend that profile, never the
     // whole daemon (which would stop every healthy profile and feed
@@ -3391,17 +3430,27 @@ fn compose_slot(
     // the one of this profile, which the runtime waits for, or the one
     // of a neighbour on the same folder. An adopted root that is gone is
     // left to the runtime too: nothing makes it again on its own.
-    use crate::root_identity::{LocalRootFolder, MissingRoot, RootSide, local_root_folder};
     let sync_mode = profile.scope.sync_mode;
-    let neighbour = neighbour_mirror(&composer.mirror_sources, &profile).map(str::to_string);
     // What the profile knows about its local root, for when it is not
     // there.
-    let missing = profile
+    let known = profile
         .scope
         .local_root
         .as_deref()
-        .and_then(|root| MissingRoot::local(&state_db, root, sync_mode, neighbour.as_deref()).ok())
-        .unwrap_or(MissingRoot::Adopted);
+        .map(|root| MissingRoot::local(&state_db, root, sync_mode, neighbour.as_deref()))
+        .transpose()
+        .and_then(|missing| {
+            let missing = missing.unwrap_or(MissingRoot::Adopted);
+            record_a_missing_source(composer, &mut state_db, &profile, &missing, now)?;
+            Ok(missing)
+        });
+    let missing = match known {
+        Ok(missing) => missing,
+        Err(error) => {
+            let reason = format!("the state database cannot be used: {error}");
+            return retried_placeholder(composer, profile, reason);
+        }
+    };
     if matches!(
         missing,
         MissingRoot::FirstContact | MissingRoot::SourceOf(_)
@@ -3555,6 +3604,7 @@ fn compose_slot(
         failed_at_composition: false,
         failed,
         missing_root: None,
+        neighbour: None,
         root_wait: RootWait::Return,
         root_maker: None,
         runtime_retry,
@@ -3610,6 +3660,7 @@ fn suspended_placeholder(
         failed_at_composition: true,
         failed: Some(reason),
         missing_root: None,
+        neighbour: None,
         root_wait: RootWait::Return,
         root_maker: None,
         runtime_retry: None,
@@ -3747,6 +3798,32 @@ fn withdraw_missing_root_questions(
     asked
 }
 
+/// Records that the mirror of `profile` found no folder to copy from
+/// (`missing`), when the composer saw that. It forgets it once the write
+/// landed.
+fn record_a_missing_source(
+    composer: &mut SlotComposer,
+    state_db: &mut DurableStateDb,
+    profile: &ResolvedProfile,
+    missing: &crate::root_identity::MissingRoot,
+    now: SystemTime,
+) -> Result<(), crate::state_db::StateDbError> {
+    if *missing == crate::root_identity::MissingRoot::FirstContact
+        && composer.sources_seen_missing.contains(&profile.id)
+        && let Some(local_root) = &profile.scope.local_root
+    {
+        crate::one_way::note_missing_source(
+            state_db,
+            profile.scope.sync_mode,
+            local_root,
+            &profile.scope.cloud_root,
+            now,
+        )?;
+    }
+    composer.sources_seen_missing.remove(&profile.id);
+    Ok(())
+}
+
 /// A slot for a profile whose local root is not there, and that Vapor
 /// does not make on its own: an inert runtime on the stub provider that
 /// never ticks, a `root-missing` decision in the profile's state DB so
@@ -3759,7 +3836,7 @@ fn missing_root_placeholder(
     missing: &crate::root_identity::MissingRoot,
     now: SystemTime,
 ) -> ProfileSlot {
-    use crate::root_identity::{MISSING_DECISION_KIND, MissingRoot, RootSide};
+    use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
     let mode = profile.scope.sync_mode;
     let shown = root.display().to_string();
     let options = missing.options(RootSide::Local, mode);
@@ -3774,21 +3851,21 @@ fn missing_root_placeholder(
         }
     );
     let database_path = composer.database_path(&profile.id);
-    if let Ok(mut state_db) = DurableStateDb::open(&database_path) {
-        if *missing == MissingRoot::FirstContact
-            && !crate::root_identity::offers_recreate(RootSide::Local, mode)
-            && let Some(configured) = &profile.scope.local_root
-            && let Err(error) = crate::one_way::note_missing_source(
-                &mut state_db,
-                mode,
-                configured,
-                &profile.scope.cloud_root,
-                now,
-            )
-        {
-            let reason = format!("the state database cannot be written: {error}");
+    let mut opened = DurableStateDb::open(&database_path);
+    // The folder can have left since the composition looked at it.
+    if !crate::root_identity::offers_recreate(RootSide::Local, mode) {
+        composer.sources_seen_missing.insert(profile.id.clone());
+        let recorded = match &mut opened {
+            Ok(state_db) => record_a_missing_source(composer, state_db, &profile, missing, now)
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = recorded {
+            let reason = format!("the state database cannot be used: {error}");
             return retried_placeholder(composer, profile, reason);
         }
+    }
+    if let Ok(mut state_db) = opened {
         // A question in the words of another mode, or about another
         // spelling or another path of the local root, goes, and the one
         // of this mode opens. An answer that waits to be applied is the
@@ -3892,6 +3969,7 @@ fn waiting_slot(
         failed_at_composition: true,
         failed: Some(reason),
         missing_root: Some(root),
+        neighbour: None,
         root_wait: wait,
         root_maker: None,
         runtime_retry: None,
@@ -9835,6 +9913,131 @@ mod tests {
             "{:?}",
             profile.open_questions()
         );
+    }
+
+    /// The record that the folder is missing cannot be written, neither by
+    /// the runtime that saw it nor by a composition with no state
+    /// database. An empty folder comes, and then the writes work again.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_source_that_nobody_could_record_ends_the_confirmation() {
+        use std::os::unix::fs::PermissionsExt;
+        for restarts in [false, true] {
+            let there: &[&str] = if restarts {
+                &["cloud"]
+            } else {
+                &["home", "cloud"]
+            };
+            let mut profile =
+                ChangingProfile::at_its_first_contact("home", "cloud", "push-only", there);
+            let state = profile.path("state/profiles/home");
+            let state_mode = |mode| {
+                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode))
+                    .expect("mode")
+            };
+            if restarts {
+                // The composition of the start before this one wrote the
+                // record: the user confirms again.
+                confirm_the_mirror(&profile.temp, &profile.config_path, &profile.clock);
+                profile
+                    .database()
+                    .delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)
+                    .expect("no record");
+                state_mode(0o000);
+                if std::fs::read_dir(&state).is_ok() {
+                    // Permissions do not stop this user.
+                    state_mode(0o755);
+                    continue;
+                }
+                profile.restart();
+            } else {
+                profile.multi.slots[0].runtime.state_db_mut().fail_writes(
+                    "INSERT",
+                    "state_entries",
+                    &format!(
+                        "NEW.key = '{}'",
+                        constants::state::ONE_WAY_SOURCE_MISSING_KEY
+                    ),
+                );
+                std::fs::rename(profile.path("home"), profile.path("away")).expect("unplug");
+            }
+            for _ in 0..3 {
+                profile.tick();
+            }
+            std::fs::create_dir_all(profile.path("home")).expect("an empty folder comes");
+            if restarts {
+                state_mode(0o755);
+            } else {
+                profile.multi.slots[0]
+                    .runtime
+                    .state_db_mut()
+                    .clear_write_faults();
+            }
+            assert!(
+                profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+                "{restarts}: {:?}",
+                profile.open_questions()
+            );
+            assert!(profile.path("cloud/cloud.txt").is_file(), "{restarts}");
+        }
+    }
+
+    /// The user leaves a mirror that waits for its source, after a yes for
+    /// it, and comes back. The other mirror made the folder in between.
+    #[test]
+    fn a_yes_for_a_missing_source_ends_when_the_profile_leaves_the_mirror() {
+        let mut profile =
+            ChangingProfile::at_its_first_contact("home", "cloud", "pull-only", &["home"]);
+        waits_for_the_source(&mut profile, "cloud", "cloud", "home/home.txt");
+        confirm_the_mirror(&profile.temp, &profile.config_path, &profile.clock);
+        profile.set("home", "cloud", "push-only");
+        assert!(profile.tick_until(|profile| profile.path("cloud").is_dir()));
+        profile.set("home", "cloud", "pull-only");
+        for _ in 0..10 {
+            profile.tick();
+        }
+        assert!(profile.path("home/home.txt").is_file());
+        assert!(
+            profile.asks(ASKS_FOR_THE_MIRROR),
+            "{:?}",
+            profile.open_questions()
+        );
+    }
+
+    /// Two paths can stop being one folder with no change of the
+    /// configuration: a link on the way to one of them leads elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_profile_makes_its_folder_when_the_neighbour_is_on_another_one() {
+        use std::os::unix::fs::symlink;
+        let temp = two_cloud_folders(&["one", "two/home"]);
+        symlink(temp.path().join("one"), temp.path().join("link")).expect("link");
+        let place = |root: &Path, name: &str| serde_json::json!(root.join(name));
+        let config = serde_json::json!({ "profiles": [
+            {
+                "id": "home",
+                "localRoot": place(temp.path(), "one/home"),
+                "cloudRoot": place(temp.path(), "cloud"),
+                "syncMode": "two-way",
+            },
+            {
+                "id": "copy",
+                "localRoot": place(temp.path(), "link/home"),
+                "cloudRoot": place(temp.path(), "backup"),
+                "syncMode": "push-only",
+            },
+        ] })
+        .to_string();
+        let mut profile = ChangingProfile::composed(temp, &config, false);
+        waits_for_the_source(&mut profile, "local", "one/home", "backup/kept.txt");
+        std::fs::remove_file(profile.path("link")).expect("the link goes");
+        symlink(profile.path("two"), profile.path("link")).expect("another target");
+        assert!(
+            profile.tick_until(|profile| profile.path("one/home/kept.txt").is_file()),
+            "{:?}",
+            profile.open_questions()
+        );
+        assert!(profile.path("backup/kept.txt").is_file());
     }
 
     /// The path of the source is a link. A command that looked while the
