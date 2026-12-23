@@ -167,6 +167,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: edit_under_an_ignore_rule,
         },
         Scenario {
+            id: "S260",
+            name: "cloud-removal-under-an-ignore-rule",
+            proves: "a synced file and a synced folder that another device removes from the cloud while an ignore rule hides them here stay on this device, and go up again when the rule goes: the row from before the rule is no evidence of a deletion",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_removal_under_an_ignore_rule,
+        },
+        Scenario {
             id: "S81",
             name: "burst-starts-in-seconds",
             proves: "a burst of new files that the watcher folds into one scan of their folder starts to reach the cloud a few seconds after the burst ends, not at the end of the 30 s that the scan may be put off for",
@@ -1540,6 +1548,58 @@ fn save_next_to_a_storm(ctx: &mut Ctx) -> Result<(), Failure> {
                 .is_ok_and(|held| fs::read(cloud_busy.join(&name)).is_ok_and(|up| up == held))
         })
     })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn cloud_removal_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let names = ["a.secret", "media/deep/b.txt"];
+    let sides = |name: &str| (home.local.join(name), home.cloud.join(name));
+    for name in names {
+        let (local, cloud) = sides(name);
+        write_file(&local, format!("{name}, synced\n"))?;
+        ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The rules arrive, and the scan that they ask for passes. Then
+    // another device removes the file and the folder.
+    let rules = home.local.join(".vaporignore");
+    write_file(&rules, "*.secret\nmedia/\n")?;
+    ctx.wait_same_content(&rules, &home.cloud.join(".vaporignore"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_file(home.cloud.join("a.secret"))?;
+    fs::remove_dir_all(home.cloud.join("media"))?;
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in names {
+        let (local, cloud) = sides(name);
+        ensure!(
+            local.exists() && !cloud.exists(),
+            "{name}: hidden, it stays on this device and out of the cloud"
+        );
+    }
+
+    write_file(&rules, "")?;
+    for name in names {
+        let (local, cloud) = sides(name);
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            "a file that a rule hid to go up again, or to leave this device",
+            || cloud.exists() || !local.exists(),
+        )?;
+        ensure!(
+            local.exists(),
+            "{name}: the end of the rule removed the file from this device"
+        );
+        ctx.wait_same_content(&local, &cloud, CONVERGE_TIMEOUT)?;
+        ensure!(
+            read_string(&local)? == format!("{name}, synced\n"),
+            "{name}: other content than before the rule"
+        );
+    }
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }

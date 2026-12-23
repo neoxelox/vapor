@@ -186,7 +186,32 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    The sync index row of a name that a rule hides stays while the rule
    holds: when the rule goes, the row says which side changed in the
    meantime, so an edit made under the rule uploads and is not a
-   conflict.
+   conflict. The row gets a mark, and with it the row is evidence for no
+   deletion, on either side: for the sync the file did not exist in that
+   time. A file that is gone from this device comes back from the cloud,
+   and one that is gone from the cloud stays here. The scan that follows
+   the end of the rule takes the mark off a file that both sides have. A
+   file that its listing of the cloud folder does not show loses the row,
+   and goes up as a new file. Until that scan, a removal that the feed
+   reports takes no file whose row has the mark, and no new file takes the
+   cloud object of such a row by a move. When one side put a folder in the
+   place of the file, or the other way round, the user is asked. A removal
+   that comes under the rule marks the row itself, so it does not matter
+   whether a scan came before the end of the rule. A rule can hide one kind
+   only: `build/` hides a folder, here or in the cloud, and the row of the
+   file `build` stays evidence. Google Drive can hold both under one name,
+   and its listing shows one of them. The other one did not leave the cloud
+   then: the walk removes nothing and sends nothing under a name that the
+   listing shows in part. The rows of files that a mounted disk covers get a
+   mark too, and the row says that a disk made it. That mark says one thing
+   only: a file that is gone from this device was not removed here. Nobody
+   chose to leave such a file out, so the row stays evidence for a removal
+   in the cloud: when the disk leaves, a removal or a rename that the cloud
+   made in that time is made here. Where a rule hides the file too, the rule
+   decides, also about one file in the folder under the disk. A limit:
+   Google Drive can hide an object that nobody removed. When that is so at
+   the end of the rule, the file goes up as a second object, and the first
+   one stays in the trash of Drive.
 3. Loop prevention filters self-originated writes.
 4. Apply pipeline writes local changes and records conflict outcomes. A
    deletion leaves no tombstone: the sync index row of the path is the
@@ -1278,9 +1303,10 @@ does not compare a folder that is itself on one. The planner ends an
 upload, a download, or a deletion for a path on another volume with no
 action; a path that is gone is judged by its nearest folder that is
 left. A disk that is mounted over a folder with synced files hides
-them: their index rows get the mark that the rows of an ignored name
-get, so they are no evidence for a deletion, and the files sync again
-when the disk is away. A folder under the mount point whose rows all
+them: their index rows get the mark of a disk, so they are no evidence
+for a deletion on this device, and the files sync again when the disk
+is away. What the cloud removed or renamed in that time is then made
+here. A folder under the mount point whose rows all
 have that mark is no folder that this device removed. The daemon log
 names each such folder one time.
 

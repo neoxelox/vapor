@@ -365,6 +365,42 @@ the conflicts and the failures.
 | D59 | Each file that synced gets a row. The daemon keeps the last uploads, downloads, and removals in a list of their own, apart from the other events of the timeline, with the same limit (`timelineLimit`). So a large sync never pushes a conflict or a failure out of the timeline. `vapor timeline` shows these rows under a kind of their own. The Activity pane of the Mac app shows both lists as one, by time, and a run of many files as one group that opens (owner, 2026-12-11). |
 | D60 | The `cloud-delete` and `mirror` events go, and the scan of one folder gives no event. Each of them grew with the size of a sync, so a large sync could push a conflict out of the list of events. A removal has its row with the cause, and `vapor status` still counts the mirror reverts and the mirror removals (coordinator, 2026-12-11). |
 
+### A file that a rule hides, 2026-12-23
+
+A file syncs, and later an ignore rule hides it on this device. Another
+device removes it from the cloud in that time. Then the rule goes. The
+scan read the row of before the rule, found the cloud file gone, and
+moved the file on this device to the trash. In the other direction the
+rule was no deletion already: a file that is removed here under a rule
+comes back from the cloud. The owner decided:
+
+> if i ignored that file with an ignore rule, then it just stays locally,
+> because it was already locally, and we dont sync it because it is
+> ignored no? we treat it as it didnt exist no?
+
+| # | Decision |
+|---|---|
+| D65 | For the sync, a file that a rule hides is as if it did not exist (owner, 2026-12-23). A removal in the cloud in that time removes nothing here. When the rule goes, the file goes up as a new file, alone or with its folder. The row from before the rule is evidence for no deletion, in neither direction. It still says which side changed a file that both sides have, so one edit is no conflict. The same holds for a file that a disk covered, mounted over a synced folder: both were out of sight, and in doubt a file stays (coordinator, 2026-12-23); replaced on the same day, below). A `pull-only` and a `push-only` mirror keep their rules (coordinator, 2026-12-23). |
+
+A disk is no ignore rule (coordinator, 2026-12-23). This replaces the
+part of D65 about a disk. The owner's words are about a file that the user
+chose to ignore, and nobody chose that with a disk. A disk hides what
+happened on this device, not what the cloud did. So the row of a file
+under a disk stays evidence for a removal in the cloud. When the disk
+leaves, a removal or a rename that another device made in that time is
+made here, and the copies go to the trash. That is what scenario S97
+records since the first build of the rule for disks.
+
+What follows from it (coordinator, 2026-12-23):
+
+- A file that another device removed on purpose comes back there when the
+  rule goes here.
+- A file that got another name in the cloud under the rule is two files
+  after it: the new name comes down, and the old one goes up. Vapor does
+  not compare them. Where the provider has an id for the object, and the
+  rule hid the new name too, it can be one rename.
+- A hidden folder that left the cloud goes up again with all its files.
+
 ## Design
 
 Each decision is built as one change with its own pull request.

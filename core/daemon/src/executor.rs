@@ -6450,6 +6450,27 @@ fn waits_for_the_ignore_rules(env: &ExecutionEnv<'_>, path: &Path) -> bool {
     })
 }
 
+/// Ends the work of `intent` at a path that a rule hides. When the cloud
+/// removed the name, its row gets the mark that a walk gives the row of a
+/// hidden name: it is no evidence of a removal from then on, also when the
+/// rule goes before the next walk.
+fn ends_at_the_hidden_path(
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+    why: &'static str,
+) -> PlanOutcome {
+    if intent.kind == PendingIntentKind::ApplyRemoteDelete
+        && let Err(error) = state_db.mark_sync_index_hidden(&intent.path, now)
+    {
+        return PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot mark the row of a hidden path: {error}"),
+        };
+    }
+    PlanOutcome::Noop(why)
+}
+
 /// The folder with unknown ignore rules that holds `intent` back.
 fn unknown_rules_that_hold(
     env: &ExecutionEnv<'_>,
@@ -6896,7 +6917,7 @@ fn plan_intent(
             .path_filter
             .is_some_and(|filter| filter.should_ignore(&intent.path))
     {
-        return PlanOutcome::Noop("an ignore rule hides the path");
+        return ends_at_the_hidden_path(state_db, intent, now, "an ignore rule hides the path");
     }
     if intent.kind.ends_at_a_hidden_path()
         && stored_under_a_hidden_spelling(
@@ -6912,19 +6933,10 @@ fn plan_intent(
             || path_here.spelling(),
         )
     {
-        // The cloud removed a name that this device holds out of sync.
-        // Its row gets the mark that a walk gives the row of a name that
-        // a rule hides as it is written: it is no evidence of what this
-        // device did to the file from then on.
-        if intent.kind == PendingIntentKind::ApplyRemoteDelete
-            && let Err(error) = state_db.mark_sync_index_hidden(&intent.path, now)
-        {
-            return PlanOutcome::Fail {
-                failure: RetryFailureKind::Transient,
-                message: format!("cannot mark the row of a hidden path: {error}"),
-            };
-        }
-        return PlanOutcome::Noop(
+        return ends_at_the_hidden_path(
+            state_db,
+            intent,
+            now,
             "this device stores the path under capitals that an ignore rule hides",
         );
     }
@@ -10563,7 +10575,7 @@ fn deletion_loses_to_local_state(
         _ => return Ok(None),
     };
     let Some(index) = state_db
-        .synced_row(&intent.path)
+        .row_behind_a_cloud_removal(&intent.path)
         .map_err(|error| format!("cannot read sync index: {error}"))?
     else {
         return Ok(Some(
@@ -11102,6 +11114,11 @@ fn renamed_from(
                     .iter()
                     .any(|carry| entry.path.starts_with(&carry.rows_at))
                 && !crate::name_collision::exactly_present(&entry.path)
+                // What left this device out of sight comes back from the
+                // cloud, so its cloud object stays at its name.
+                && !state_db
+                    .sync_index_was_hidden(&entry.path)
+                    .unwrap_or(true)
                 // A file that leaves a name that a rule hides is a new
                 // entry: that name never syncs. One that may be hidden
                 // keeps its cloud copy until its rules are known.
@@ -12181,6 +12198,9 @@ fn remove_dir_preserving_unsynced(
                 // direction. It is not sent: an upload of it would put
                 // the folder back in the cloud.
                 kept = true;
+                state_db
+                    .mark_sync_index_hidden(&child, now)
+                    .map_err(|error| format!("cannot mark the row of a hidden file: {error}"))?;
             } else if child_delete_is_safe(state_db, &child, &metadata, local_hashes)? {
                 match discard_local(env, &child, now) {
                     Ok(()) => {
@@ -12280,8 +12300,8 @@ fn queue_removal_on_a_worker(
 
 /// Whether a file under a remotely-deleted directory is safe to remove:
 /// only when the sync index proves it is exactly what was last synced.
-/// Unknown provenance or any divergence fails safe to `false`
-/// (preserve).
+/// Unknown provenance, a row from before an ignore rule hid the file, or
+/// any divergence fails safe to `false` (preserve).
 fn child_delete_is_safe(
     state_db: &mut DurableStateDb,
     path: &Path,
@@ -12289,7 +12309,7 @@ fn child_delete_is_safe(
     local_hashes: &LocalHashes,
 ) -> Result<bool, String> {
     let Some(index) = state_db
-        .synced_row(path)
+        .row_behind_a_cloud_removal(path)
         .map_err(|error| format!("cannot read sync index for {}: {error}", path.display()))?
     else {
         return Ok(false);
@@ -15148,6 +15168,94 @@ mod tests {
             std::fs::read(&local_file).expect("the file is back"),
             b"merged"
         );
+    }
+
+    /// The rule that hid the file is gone, and the feed reports that the
+    /// cloud lost the file, or its folder, before a scan took the mark off
+    /// the row. The file stays: its row is from before the rule.
+    #[test]
+    fn a_cloud_removal_takes_no_file_whose_row_has_the_mark_of_a_rule() {
+        for with_its_folder in [false, true] {
+            let mut fixture = Fixture::new();
+            let file = fixture.local_root.join("notes/first.txt");
+            std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+            std::fs::write(&file, b"hidden body").expect("file");
+            seed_synced_index(&mut fixture, &file, b"hidden body");
+            fixture
+                .state_db
+                .mark_sync_index_hidden(&file, timestamp_ms(0))
+                .expect("mark");
+            let removed = match with_its_folder {
+                true => fixture.local_root.join("notes"),
+                false => file.clone(),
+            };
+            let removal = fixture.enqueue_and_lease(&removed, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+            assert_eq!((report.completed, report.failed), (1, 0));
+            assert_eq!(
+                std::fs::read(&file).expect("the file stays"),
+                b"hidden body",
+                "with its folder: {with_its_folder}"
+            );
+        }
+    }
+
+    /// A removal in the cloud meets a rule that hides the file, alone or in
+    /// a folder that syncs. The file stays, and its row gets the mark at
+    /// once: the rule can go before the next scan.
+    #[test]
+    fn a_cloud_removal_under_a_rule_marks_the_row_of_the_file_that_stays() {
+        for with_its_folder in [false, true] {
+            let mut fixture = Fixture::new();
+            let file = fixture.local_root.join("notes/first.secret");
+            std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+            std::fs::write(&file, b"synced").expect("file");
+            seed_synced_index(&mut fixture, &file, b"synced");
+            hide(&mut fixture, &["*.secret"]);
+            let removed = match with_its_folder {
+                true => fixture.local_root.join("notes"),
+                false => file.clone(),
+            };
+            let removal = fixture.enqueue_and_lease(&removed, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            let report = fixture.run_to_quiescence(16);
+            assert_eq!((report.completed, report.failed), (1, 0));
+            assert!(file.is_file());
+            assert!(
+                fixture.state_db.sync_index_was_hidden(&file).expect("mark"),
+                "with its folder: {with_its_folder}"
+            );
+        }
+    }
+
+    /// A file left this device under a rule, so it comes back from the cloud
+    /// when the rule goes. A new file with the same content takes no cloud
+    /// object from it: it goes up as a file of its own.
+    #[test]
+    fn a_new_file_takes_no_cloud_object_of_a_file_that_was_out_of_sight() {
+        let mut fixture = Fixture::new();
+        let gone = fixture.local_root.join("archive.txt");
+        std::fs::write(&gone, b"the same bytes").expect("file");
+        let first = fixture.enqueue_and_lease(&gone, PendingIntentKind::Upload);
+        run_alone(&mut fixture, first);
+        fixture
+            .state_db
+            .mark_sync_index_hidden(&gone, timestamp_ms(0))
+            .expect("mark");
+        std::fs::remove_file(&gone).expect("removed under the rule");
+        let new = fixture.local_root.join("new.txt");
+        std::fs::write(&new, b"the same bytes").expect("file");
+
+        let upload = fixture.enqueue_and_lease(&new, PendingIntentKind::Upload);
+        run_alone(&mut fixture, upload);
+
+        for name in ["archive.txt", "new.txt"] {
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join(name)).expect(name),
+                b"the same bytes"
+            );
+        }
     }
 
     #[test]
