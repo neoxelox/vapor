@@ -263,6 +263,12 @@ meet in one file.
 | `Tests/VaporCoreTests/`, `Tests/VaporAppTests/` | the logic tests: of `VaporCore`, and of `VaporShell` and `Vapor` |
 | `Tests/VaporTestSupport/` | the fake of the CLI calls that both test targets use; in no product |
 
+A new pane sets a smallest size, as the others do (`.frame(minWidth:
+460, minHeight: 320)`). Without it a message that can wrap makes the
+window as tall as that message is at one letter for each line. The
+scenario of the pane compares the size of the window before and after a
+long message.
+
 ## App component model and lifecycle semantics
 
 - Main window and menubar are separate app surfaces with different lifecycle responsibilities.

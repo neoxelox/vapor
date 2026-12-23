@@ -120,6 +120,19 @@ run that stops on a busy account (four refusals after three waits of
 Write the finding up with the seed, the flags, the phase, the op
 sequence, and the daemon log window, so it can be replayed.
 
+A clean replay of the seed proves a fix only next to a control run: the
+same seed, load, flags, and build type, on the same tree without the
+fix, must freeze. The timing decides which file fails, so the control
+can name another path.
+
+## When the engine learns something new
+
+A change that adds a kind of operation, or a new behaviour of a
+provider, adds it to the workload in the same change, because the load
+that exists never meets it. The first folder renames in the workload
+found conflict copies within minutes, in code that had passed its tests
+and its reviews.
+
 ## After a clean run
 
 Quote the report's summary: phases, cycles, operations, faults,

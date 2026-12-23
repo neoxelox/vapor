@@ -91,7 +91,9 @@ outcome of a transfer (`TransferOutcome::remote_id`). The id is an
 opaque text. It stays with the object when the object gets another
 name or another place, and no other object under the root has it. The
 engine stores it in the sync index and compares two ids for equality;
-it never reads one.
+it never reads one. An alias in a request is no id: Google Drive takes
+`root` for the top of My Drive and answers with the real id, so never
+compare the two as text.
 
 - An id for every object, or for none. The engine pairs a renamed
   entry by its id, so ids on some entries only would pair some renames

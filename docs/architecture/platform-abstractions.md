@@ -314,6 +314,11 @@ real, and `OpIdTagStore` in `core/providers` layers the atomic
 `{path}.vapor-meta.json` side-file fallback (xattr wins on read when
 both exist; side-files are hidden from provider enumeration).
 
+The number of a file on its volume (`fs_ops::node_of_metadata`) does not
+name the file. A volume can give the number of a removed file to a new
+one, as ext4 does, and Windows gives none. Compare the size and the
+modification time with it.
+
 ### `ProcessSupervisor`
 
 Graceful shutdown handler registration.
@@ -414,7 +419,7 @@ in the long one is compared in the short one.
 
 | OS | Mechanism | Status |
 |---|---|---|
-| macOS | `getfsstat` with `MNT_NOWAIT`, which gives what the kernel holds in memory and asks no filesystem, so a network volume whose server is away cannot hold the call | Shipped. Covers every volume. The path of a mount point follows a rename of a folder above it (checked with a disk image). |
+| macOS | `getfsstat` with `MNT_NOWAIT`, which gives what the kernel holds in memory and asks no filesystem, so a network volume whose server is away cannot hold the call | Shipped. Covers every volume. The path of a mount point follows a rename of a folder above it (checked with a disk image). A folder that was opened before a disk was mounted over it still gives the folder and not the disk (`fs_ops/one_volume.rs`). |
 | Linux | `/proc/self/mountinfo`: the mounts of the mount namespace of the process, with the octal escapes of a path undone | Shipped. A bind mount is in the list. A btrfs subvolume that is not mounted on its own is not, so the list does not cover every volume and the look at each folder stays (`docs/tasks/core.md`). |
 | Windows | volume mount points (`FindFirstVolumeMountPointW`) | Planned. Reports no mount today. |
 

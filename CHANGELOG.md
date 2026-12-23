@@ -240,6 +240,7 @@ in its pull request and in the documents under `docs/`.
 - The release gate stops at its start when a published release holds an installer and `--previous` does not give it one, and prints the commands that download it. While no release has an installer, it skips the update test and says so.
 - Two tests of the secrets program no longer fail on a busy Mac. macOS can take over 3 s to start a new script, and the tests now count their time limit from the moment that the script runs.
 - The contributor rules name no personal or work provider instance of T3 Code. An agent uses the provider instances that the owner enabled.
+- The contributor rules and skills hold the lessons of the first coordinated project: what passes on a Mac and fails on Windows or Linux, how code that removes files is written and reviewed, in which order pull requests merge, and how the work pauses and goes on.
 - A test that never ends fails its CI job after 10 minutes, where it held the job for 45: the tests compile in a step of their own, and the step that runs them has the limit.
 
 ## [0.2.0-alpha.3] - 2026-03-10

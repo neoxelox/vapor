@@ -496,8 +496,10 @@ says what the load was:
   (`load_at_start` and `load_at_end`), also of one that passed.
 - The line of a `FAIL` ends with the load, as in `(host load 61 on 12
   cores)`. A scenario that did not run, because its guest did not come
-  up, has such a line too. The verdict stays `FAIL`. Run the suite
-  again when the Mac has less to do, and report both runs.
+  up, has such a line too. The verdict stays `FAIL`. A real fault of the
+  app fails at a high load too, so read the evidence first. When it
+  shows no fault, run the suite again when the Mac has less to do, and
+  report both runs.
 
 ## Manual guest
 
@@ -975,6 +977,22 @@ of a program.
 The message of a failure about the menu says how long the click was, or
 whether the app answered the accessibility press. An app does not
 answer the press that opens its menu.
+
+### How the controls of macOS act
+
+Seen in guests with macOS 27.2:
+
+- A press through accessibility on a disclosure row does not run the
+  action of a control in the label of the row. Click it, or use the
+  triangle of the row (`role=AXDisclosureTriangle`).
+- The element of a SwiftUI `DisclosureGroup` covers its content too. A
+  check of what is at a point then finds the group. A control that a
+  scenario clicks goes under the group and not in it.
+- The value of a native triangle is "0" or "1".
+- A button of an alert can have its text in the description and not in
+  the title. Find it by its identifier.
+- A button of an `NSAlert` holds one key. AppKit gives Escape to a
+  button with the title Cancel, which then has no Return.
 
 ### The pace of the daemon in a guest
 

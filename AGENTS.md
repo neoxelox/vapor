@@ -69,7 +69,11 @@ the owner: §10.1.
   through `vapor-debug`, which ends in a fix plan the owner approves.
 - An owner ruling written into this file or a skill carries who made it
   and when, as "(owner, 2026-11-14)", so a later session can tell a
-  ruling from an agent's inference.
+  ruling from an agent's inference. When the owner told a coordinator to
+  decide, a decision that it takes is marked in the spec with who took
+  it, as "(coordinator, 2026-12-11)", and the next report names it to
+  the owner. It never contradicts a recorded decision, and no other
+  agent decides for the owner.
 
 ## 2) System boundaries
 
@@ -106,7 +110,9 @@ the owner: §10.1.
   - Delegates autolaunch, crash-loop, daemon control, and live status to
     `core/lifecycle` and the daemon by invoking the bundled `vapor` CLI
     (`Contents/Helpers/vapor`) as a subprocess with `--json` output; no
-    lifecycle policy is implemented in Swift.
+    lifecycle policy is implemented in Swift. A text that a user typed
+    goes to the CLI on standard input (`--stdin`), never as an argument:
+    macOS changes the Unicode form of the accents in an argument.
   - Restarts nothing. The supervisor job that every install registers
     is the one thing that restarts a crashed daemon, with the app open
     or closed; a surface only reads the state (`vapor service status`)
@@ -162,10 +168,12 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - Handle local/remote races deterministically.
 - Default conflict policy: keep both (never silent overwrite).
 - A deletion propagates on the evidence of the sync index only: the index has a row for the path, and the surviving copy is exactly what that row last saw. With no row, or a changed survivor, keeping data wins over honouring a deletion, and Vapor never deletes a cloud object that it did not compare. A modification time never decides that a deletion wins (owner, 2026-11-14). The record that a device writes before an upload counts as that evidence too, when the outcome of the upload was never recorded and the cloud object is exactly what the record says (owner, 2026-12-05).
+- Code that removes, ends, or withdraws something acts on positive evidence ("this folder was listed with no error"), never on the absence of a reason against it ("this folder was not left out"), and an unknown value is no evidence. A tag on a cloud object alone does not prove who wrote it, because a rename, a restore, and a copied runtime directory carry the tag too. The proof is the object compared with a record that this device keeps.
 - On a volume that folds case, a change in only the spelling of a name is a rename, carried to the other side as a move (owner, 2026-11-14). When both sides changed the spelling, the priority rule for names decides: in `two-way` the spelling of this device stays (owner, 2026-11-25).
 - A file or a folder that gets another name or another place in the cloud becomes one rename of the same entry on this device, where the provider has an id for it. Where it cannot be paired, or the new name is taken on this device, the device works file by file, and nothing is ever replaced. When both sides gave one entry another name or place before either synced, no time is compared: in `two-way` the name and the place on this device stay and go to the cloud, in `pull-only` the cloud's stay, and in `push-only` this device's stay. The rule covers names and places only: content keeps both versions, a deletion follows the sync index, and a file against a folder asks (owner, 2026-11-25).
 - A file Vapor removes on this device goes to the trash (`core/daemon/src/trash.rs`, the `TrashBin` platform trait), never straight to an unlink, unless the user turned the trash off.
 - Remote poll/apply pipeline must obey throttle and retry constraints.
+- Each new wait or hold has an end that a test proves and a reason that the status shows, and it costs no attempt. It does nothing while its cause is absent, and it ends when the cause goes. The code asks it again at the last step before a change (an upload, a move, a deletion), not only when it plans the work.
 - Equality checks in the reconcile walk are the rsync quick check on both sides (size plus the local mtime and the remote mtime the sync index recorded), never a whole-tree hash; a pair the index has no row for is verified once, not assumed converged; the upload planner hashes and converges identical content silently, and a change on one side only while the other side still equals the last synced hash is a transfer in that direction, never a conflict copy.
 - Sync direction is selected by `syncMode` (`two-way` default; one-way
   `pull-only` / `push-only`), resolved per profile with the top-level value as
@@ -186,6 +194,9 @@ Do not move heavy compute into an app process or the fs-watch callback path.
   transfer that finds a volume full first takes the oldest days of
   Vapor's own trash on that volume, the fewest that make it fit, and
   never the trash of the OS (owner, 2026-11-29).
+  A surface offers no action that the mode forbids or that the mirror
+  undoes: a `pull-only` device has no rights over the content, so it
+  restores nothing (owner, 2026-12-11).
   Full design: `docs/architecture/sync-modes.md`.
 
 ## 5) Data durability and migrations
@@ -201,7 +212,8 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 
 - Secrets/tokens only via `core/platform/secrets::SecretStore`: the login keychain on macOS (one generic-password item per secret under the `sh.arn.vapor` service, created by `vapord`, so the daemon reads it with no dialog), Credential Manager on Windows, Secret Service on desktop Linux, never a plaintext file. On macOS and Linux, `VAPOR_SECRETS_COMMAND` names an external program that keeps the secrets in place of the store of the OS; the daemon log and `vapor doctor` name the store in use, and a program that fails is never replaced by the store of the OS (owner, 2026-11-29). Tests use the in-memory fake; the fake and the native store run the same contract test.
 - A runtime directory other than the default one has its own scope in the store, so a dev checkout or a test sandbox never reads or removes the secrets of the real install. The daemon reads secrets without a prompt and holds for a sign-in when it cannot. A token never goes on a command line.
-- Logs must redact secrets, tokens, auth headers, and sensitive identifiers.
+- Logs must redact secrets, tokens, auth headers, and sensitive identifiers. What a library or a server says about a failed request (the text of the error, the body of the answer) never goes into a message, a log, or the status: it can hold an address, a file id, or a header. Name the kind of the error, the method, and the status code.
+- One bad ignore rule never turns the others off. A rule that Vapor cannot parse or build costs that rule only, and a log line names it. With no rules at all, an ignored `.env` would go to the cloud.
 - Telemetry is local-only unless explicitly designed otherwise.
 - Any permissioned feature must degrade safely when denied.
 
@@ -209,7 +221,7 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 
 The repository is public on GitHub. Everything committed or pushed is
 public and stays public: files, history, commit messages, branch names,
-PR descriptions and comments.
+PR descriptions with their edit history, and comments.
 
 - Never commit personal information: private email addresses, phone
   numbers, home addresses, account or resource IDs, tokens, secrets,
@@ -379,6 +391,10 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     that the change cannot hold goes under `docs/tasks/` in that
     change set and into the report: a TODO task when it must be done,
     a BACKLOG entry when it is an idea (owner, 2026-12-05).
+  - A rare gap that a change leaves on purpose is a stated limit, not a
+    task: the owning document and the PR text say what a user can see
+    of it, and when. A gap that can lose a file, or send a hidden one to
+    the cloud, is a stated limit only when the owner accepts it.
 - Swift (macOS app only)
   - Prefer structured concurrency and explicit actor boundaries.
   - Keep UI/state surfaces deterministic and reason-first.
@@ -397,6 +413,17 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     Windows `std::fs::canonicalize` returns verbatim `\\?\` spellings;
     one helper keeps every component and every test on the same
     spelling, so path comparisons never fail on prefix alone.
+  - Code that moves, copies, or removes files of a user uses the
+    helpers of `core/platform/src/fs_ops.rs`. It never looks for a free
+    name and then renames (`atomic_noclobber_rename`). It never copies
+    into a folder that exists, and after a copy it removes only what is
+    still as the copy read it (`copy_on_volume`, `remove_as_copied`). It
+    never enters another volume (`remove_on_one_volume`). A purge of the
+    trash in a cloud folder acts only when that folder is the adopted
+    root.
+  - Unlock a file lock before its file is closed. A child process that
+    starts at that moment holds a copy of the open file, and the lock
+    with it.
   - Keep async/task lifetimes bounded and cancellation-aware.
   - Platform-sensitive code lives under `core/platform/<trait>/<os>.rs`
     behind a trait the engine consumes. Do not sprinkle `#[cfg(target_os)]`
@@ -420,6 +447,7 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
 - Contributors may add structured file logging when needed to diagnose reliability or lifecycle issues.
 - Logging favours actionable context (state, reason, identifiers) and never contains secrets or tokens.
 - Log levels mean something: routine transitions are INFO, WARNING is reserved for conditions a user may need to act on, ERROR for failures. A healthy run should not accumulate warnings.
+- A state that lasts writes one line when it begins and one INFO line when it ends, never one for each retry. A cause that passes by itself, such as a lost network, is never the run state `error`.
 - Temporary debug-heavy logging should be easy to dial down via log levels and should not violate low-impact goals.
 
 ## 8.2) Toolchain and platform version policy
@@ -820,6 +848,9 @@ that changed none of its files of code, does not repeat `test` and
 ### 9.6) Flaky-test policy
 
 - A test that fails intermittently on the same input is flaky.
+- A scenario that fails now and then is first a suspect for a race in
+  the product. Read its log and name the side that races. When that is
+  the product, the product is fixed and the scenario stays as it is.
 - Flaky tests block merges until fixed or removed. Retry decorators
   are banned.
 - A test flagged flaky twice in two weeks is either fixed or removed.
@@ -881,8 +912,11 @@ work once, end to end. Procedure: the `vapor-e2e` skill and
 - When a change adds e2e-observable behavior, add a scenario for it
   under `tools/e2e/src/scenarios/` in the same change set, and run it
   once against the base commit: it must fail before the change and
-  pass after. A green run of old scenarios proves non-regression, not
-  the new feature.
+  pass after. The red run counts only when it fails for the fault, and
+  not for another reason. No such run switches off a guard on a
+  contributor's machine: when the old code can reach the keychain,
+  launchd, or a volume, it runs in a guest (§9.9). A green run of old
+  scenarios proves non-regression, not the new feature.
 - A scenario that asserts behavior the product does not have yet is a
   known gap: it stays in the suite marked as such, with the gap named
   in words and a task in `docs/tasks/core.md`. Weakening an assertion
@@ -962,8 +996,9 @@ invariants:
   `./scripts/release.sh` (owner, 2026-11-21).
 - When a change adds behaviour that a user sees in the app or in the
   install, add a scenario under `tools/vm/src/scenarios/` in the same
-  change set: it must fail before the change and pass after. Weakening
-  an assertion to make a run green is never acceptable.
+  change set: it must fail for the fault before the change (§9.8) and
+  pass after. Weakening an assertion to make a run green is never
+  acceptable.
 - A scenario finds a control in a window by its accessibility
   identifier (`apps/macos/Sources/VaporCore/AccessibilityID.swift`),
   and compares a text with the English catalog. A new control gets its
@@ -1035,7 +1070,9 @@ The invariants behind them:
   later commits change it a lot: a new area, new behaviour, or a
   rewrite of what was reviewed. That review covers only what changed
   since the first one, and repeats none of it. A small fix gets none
-  (owner, 2026-11-26).
+  (owner, 2026-11-26), with one exception: a fix on code that deletes,
+  moves, or overwrites files gets one short review of only that fix
+  (owner, 2026-12-23).
 - No external AI reviewer runs on this repository, and none is to be
   added (owner, 2026-11-14). Such a reviewer sees the diff without the
   task or the decisions. A reviewer that the agent starts with a brief
@@ -1094,6 +1131,8 @@ for what is already granted nor acts on what is not.
   open a PR (the approval of a coordinator's plan asks for those of
   its stages, §10), cut or rehearse a release, use a cloud account
   other than the dedicated test account,
+  install a toolchain or a tool on the contributor's machine
+  (`cargo +<toolchain>` alone installs that toolchain),
   install or remove Tart (a removal with `HOMEBREW_NO_AUTOREMOVE=1`,
   so Homebrew removes nothing else), pull the guest image
   (`./scripts/vm.sh --setup`), change repository settings, release
@@ -1105,6 +1144,10 @@ for what is already granted nor acts on what is not.
   launch a packaged app on the host (inside
   a Tier VM guest is that tier's job),
   run `./scripts/e2e.sh --full` on a contributor machine,
+  run a `security` command or an experiment with the keychain outside a
+  guest (another `HOME` does not stop the dialogs of macOS),
+  run `vapor uninstall` outside a guest, except on a runtime directory
+  of its own,
   attach a disk image or change a volume on a contributor's Mac for a
   test, a reproduction, or a measurement (owner, 2026-12-23; a guest
   is the place for it, §9.8),

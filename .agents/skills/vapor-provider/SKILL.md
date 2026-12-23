@@ -25,7 +25,10 @@ Full checklist with acceptance criteria:
   each one.
 - **Op-id tags.** Writes carry the engine's op id; enumeration and
   changes echo it back so loop prevention can drop the daemon's own
-  writes. Without native metadata, use the side-file fallback.
+  writes. Without native metadata, use the side-file fallback. A tag
+  alone proves nothing about who wrote what the object holds now
+  (`AGENTS.md` §4): compare the object with the record that the engine
+  wrote before the upload.
 - **Changes feed.** `poll_changes(cursor)` returns a page and the next
   cursor, or `CursorExpired`; the engine persists the cursor only after
   the page's intents are durable and re-baselines on expiry. Never
@@ -195,17 +198,21 @@ Full checklist with acceptance criteria:
 - **Errors.** Map every failure to `ProviderErrorKind` (`Transient`,
   `RateLimited { retry_after }`, `Authentication`, `PreconditionFailed`,
   `NotFound`, `CloudRootUnavailable`, `StorageFull`, `DeviceFull`,
-  `SourceChanged`, `FolderGone`, `Permanent`). The retry policy never parses
-  messages. Authentication errors name the command the user must run.
-  `StorageFull` is "the cloud has no room": uploads wait and downloads
-  go on. `DeviceFull` is "this device has no room for a download": a
-  write of the payload maps through `ProviderError::download_write`,
-  the download waits, and uploads go on. `SourceChanged`
-  is "the file changed while it was read, or it is not the file that
-  the upload was planned for": the transfer waits with no attempt
-  spent until the file stays the same. `FolderGone` is "the folder that
-  the write names as `folder_known` is not there": the write makes
-  nothing, and its work waits for news of the folder.
+  `SourceChanged`, `StoreUnavailable`, `FolderGone`, `Permanent`). The
+  retry policy never parses messages. A message must hold no text of a
+  library and no body of an answer (`AGENTS.md` §6). Authentication
+  errors name the command the user must run. A change that adds a kind
+  lists in the pull request each `match` on the type that it checked,
+  the `_` arms first: the compiler names none of them. `StorageFull` is
+  "the cloud has no room": uploads wait and downloads go on.
+  `DeviceFull` is "this device has no room for a download": a write of
+  the payload maps through `ProviderError::download_write`, the download
+  waits, and uploads go on. `SourceChanged` is "the file changed while
+  it was read, or it is not the file that the upload was planned for":
+  the transfer waits with no attempt spent until the file stays the
+  same. `FolderGone` is "the folder that the write names as
+  `folder_known` is not there": the write makes nothing, and its work
+  waits for news of the folder.
 - **Secrets.** Tokens only through `vapor_platform::SecretStore`, opened
   with `open_store` so the runtime directory's scope applies, keyed
   `auth.<profile>.<provider>.token`; never in `vapor.json`, the state DB,

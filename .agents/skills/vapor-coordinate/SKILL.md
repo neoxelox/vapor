@@ -156,11 +156,12 @@ normal file tools. It holds:
 - the contracts list and the decisions so far;
 - the open owner items.
 
-Update it in the same turn as every change. Read it first after a
-context compaction. It is your memory, not something that you show the
-owner. The owner sees the table. The file is outside the repository on
-purpose: it holds the thread IDs and the paths of one machine, and
-none of it goes into a commit (`AGENTS.md` §6.1).
+Update it in the same turn as every change. Each time that you write,
+here, in a message, or in a brief, comes from `date` in that turn. Read
+the file first after a context compaction. It is your memory, not
+something that you show the owner. The owner sees the table. The file is
+outside the repository on purpose: it holds the thread IDs and the paths
+of one machine, and none of it goes into a commit (`AGENTS.md` §6.1).
 
 ## Stages
 
@@ -178,7 +179,11 @@ so one commit subject must be able to describe it (`vapor-commit`).
 - **After:** the stages whose code this stage needs. It builds on the
   checked head of their PR, and opens its own PR after their merge
   ("Start a worker").
-- **Owned files:** two open workers never own the same file.
+- **Owned files:** two open workers never own the same file, and the
+  plan avoids two open PRs in the same files. A shared table in a
+  document counts as a file. When two open stages must change one large
+  file, split it by function, write both parts into both briefs, and
+  name what the PR that merges second must do.
 - **Shared files:** some files get a line from almost every stage.
   Name them in each brief. A worker adds only its own lines there:
   `CHANGELOG.md` (`Unreleased`), `docs/tasks/*.md`,
@@ -195,8 +200,10 @@ so one commit subject must be able to describe it (`vapor-commit`).
   stage has, and the stage puts its line right after it.
 - **Numbers that two stages can both take:** a Tier E2E scenario id
   (`Sxx`), a Tier VM scenario id (`Vxx`), a task id in
-  `docs/tasks/*.md`, the state schema version, the IPC schema version.
-  Give each one out yourself, and keep it in the contracts list.
+  `docs/tasks/*.md`, a decision number (`Dn`) or a round of a spec, the
+  state schema version, the IPC schema version. Give each one out
+  yourself, and keep it in the contracts list. Read the open branches
+  first: `main` does not show the numbers that an open PR adds.
 
 You can add, rename, split, reorder, or drop stages at any time. When
 you rename a stage, rename its thread too.
@@ -211,32 +218,50 @@ What you do to keep a stage short. What the worker does is in
   thread. Its brief tells the worker to make the branch with
   `git fetch origin && git switch -c <branch> --no-track origin/main`.
   Name each added stage in the next owner message.
-- No stage waits for a merge before it builds ("Start a worker").
-- Check a PR when it opens, not at "ready". At "ready", read only what
-  changed since the head that you checked. After a rebase, compare the
-  patch before and after it (`git range-diff`). Do not read the whole
-  diff again.
-- After a merge, run `git fetch origin`, then test each open branch
-  against the new `main`: `git merge-tree --write-tree --name-only
-  origin/main origin/<branch>`. Read the exit code, not the output: 1
-  is a conflict, and the command prints a tree id then too. A PR with
-  no conflict needs nothing from its worker and no update on GitHub: a
-  PR merges with its nine checks green on its own head, and it does
-  not have to hold the newest `main` (owner, 2026-12-07). A worker
-  with a conflict rebases with its next push, and makes no push for
-  the conflict alone.
-- Before each merge, read the run of `main` for the merge before it.
-  A red `main` gets its fix before the next merge. That run can still
-  wait when the next PR is ready, because the runs of `main` go one
-  after the other: checks that ran on that `main`, or a local run on
-  it, test the same code. When `main` did not move after the push
-  that started the checks of a PR, its nine checks on its own head
-  are enough for the merge: CI tested the merge of that head with
-  that `main`. This is always so when `behindBy` is 0. For a branch
-  that is behind, compare the time of the newest commit of `main`
-  with the time that the checks were created; when in doubt, make the
-  local run. When `main` moved, its nine checks on its own head and
-  one green local run (below) are enough (owner, 2026-12-07).
+- No stage waits for a merge before it builds ("Start a worker"). A
+  worker that gets another stage has its brief before its current
+  stage ends.
+- No worker waits for your read or your word before a push, only for a
+  decision that it asked for. You decide when a PR is ready.
+- Check a PR when it opens, while CI and the reviewer work, and not at
+  "ready". At "ready", read only what changed since that head. After a
+  rebase, compare the patch before and after it (`git range-diff`).
+- GitHub gives the repository a small number of macOS runners at a
+  time (five on 2026-12-05), and each push takes three of them. In a
+  fleet, the macOS queue is the longest wait, so each worker puts
+  every fix of a round into one push.
+
+## The order and the test of a merge
+
+- **The order.** A PR that is green and reviewed merges before another
+  PR that would put it in conflict. Only a PR that other stages wait
+  for goes before it.
+- **Who gets a conflict.** Before each merge, test the head by machine
+  against every open PR: `git fetch origin`, then `git merge-tree
+  --write-tree --name-only <head> origin/<branch>`. Read the exit
+  code, not the output: 1 is a conflict, and the command prints a tree
+  id then too.
+- **What a conflict asks for.** A PR with no conflict needs nothing
+  from its worker and no update on GitHub: it merges with its nine
+  checks green on its own head, and it does not have to hold the
+  newest `main` (owner, 2026-12-07). A worker with a conflict rebases
+  with its next push, and makes no push for the conflict alone. Only a
+  PR that had no full round of CI yet rebases at once, because a PR in
+  conflict gets no CI.
+- **The run of `main`.** Before each merge, read the run for the merge
+  before it. A red `main` gets its fix before the next merge. A merge
+  does not wait for a run that did not end. GitHub cancels a waiting
+  run of `main` for a newer one. The run that is left looks only at what
+  its own merge changed, so when it changed less than the cancelled one
+  (documents after code), make the local run on `main` yourself. A red
+  `main` can come from a cancelled merge too: read the failing test, and
+  find the change that added it or broke it.
+- **Which checks are enough.** When `main` did not move after the push
+  that started the checks of a PR (`behindBy` is 0, or the newest
+  commit of `main` is older than the checks), its nine checks are
+  enough: CI tested that merge. When `main` moved, or when in doubt,
+  the nine checks and one green local run are enough (owner,
+  2026-12-07).
 - **The local run.** Make it in a worktree of your own, never in the
   main clone:
   1. Run `git fetch origin`, and note the SHA of `origin/main`.
@@ -248,22 +273,40 @@ What you do to keep a stage short. What the worker does is in
      status table), run `git merge --no-edit <head SHA>`. Note each
      head, and the tree of each merge (`git rev-parse 'HEAD^{tree}'`).
      A PR whose last checks still run can be in the run.
-  4. Run `./scripts/lint.sh` and `./scripts/test.sh` on the result.
+  4. Run `./scripts/lint.sh` and `./scripts/test.sh` on the result,
+     and by name each Tier E2E scenario that the merged PRs add or
+     change (`./scripts/e2e.sh --only Sxx`).
+  5. Search the result for each name, function, and literal that one of
+     the PRs renames or removes. A clean merge hides an old name in a
+     new test or document of another PR.
 
   A conflict between the PRs, or a red run, sends the workers back
   ("Conflict or red checks"). The run holds for the heads that it
   merged and for that `main`: a PR with another head, or a PR outside
-  the run that merged in between, needs a new run. A PR of the run
-  merges only at nine green checks. The PRs of one run merge one
-  after the other, with no new run between them ("Merge with the
-  owner's permission", step 4). After each merge, run `git fetch
-  origin` and compare `git rev-parse 'origin/main^{tree}'` with the
-  tree of the matching merge of step 3. When they differ, stop and
-  find out why before the next merge.
-- GitHub gives the repository a small number of macOS runners at a
-  time (five on 2026-12-05), and each push takes three of them. In a
-  fleet, the macOS queue is the longest wait, so each worker puts
-  every fix of a round into one push.
+  the run that merged in between, needs a new run. The PRs of one run
+  merge one after the other, each at nine green checks, with no new
+  run between them. After each merge, run `git fetch origin` and
+  compare `git rev-parse 'origin/main^{tree}'` with the tree of the
+  matching merge of step 3. When they differ, stop and find out why.
+- **One wave.** Several PRs that meet in the same files merge as one
+  wave, so that each one is rebased and pushed one time, and not after
+  every merge:
+  1. Make a local ref of the `main` that will be, `refs/<key>/<name>`:
+     `origin/main` plus the PRs that merge first. Never push it.
+  2. Say for each shared table between which rows the row of each PR
+     goes. Two rows in different places merge with no conflict.
+  3. Each worker that comes later moves its commit onto that ref
+     (`git rebase --onto`), sends you the id, and waits with its push.
+  4. Merge the whole chain by machine, and make the local run one time,
+     on its last tree.
+  5. After the real merges, compare the tree of `main` with the tree of
+     the ref. When they are equal, the last rebase of a worker is a
+     replay, nothing runs again, and it pushes.
+
+  Never say from memory that two stages share no file: test the two
+  heads. A branch from the real `main` that you test against the ref
+  needs `--merge-base <the commit it was made from>`, or it shows
+  conflicts that are not real.
 
 ## Design comes first
 
@@ -352,16 +395,34 @@ model. The result returns to your thread. Stop it with `task_cancel`.
 It gets no table row.
 
 **Send to a worker:** `t3_thread_send({threadId, environmentId,
-message, mode:"queue"})`. Use `mode:"steer"` only to correct a running
-worker now ("stop, B3 owns that file"). A send to a finished worker
-starts a new turn.
+message, mode})`.
+
+- `queue`: the worker reads it when its turn ends, and a turn can last
+  hours. Use it for what can wait.
+- `steer`: the worker reads it between two tool calls. Use it for each
+  decision, condition, or correction that changes the work in hand
+  ("stop, B3 owns that file"). Send no change of a commit while the
+  hook of that commit runs.
+- `restart`: it ends the run, a long command included, and starts a new
+  one.
+
+A send to a finished worker starts a new turn. A send that ends with a
+connection error did not arrive: send it again. Messages cross, and a
+report can be hours old: read the thread, GitHub, and `date` before you
+answer it or repeat an order. After an interruption, ask each worker
+which of your messages it has.
 
 **Read a worker:** `t3_thread_read({threadId, environmentId})`, newest
 first.
 
 **Check for silent workers:** `t3_thread_list` shows the status of
 each thread. If a worker is idle but did not report, read it and wake
-it with a send.
+it with a send. A worker that runs with no new item for minutes can wait
+for an approval: `pendingRequestCount` in `t3_thread_read` is then above
+0. No tool gives an approval, and `t3_pending_request` does not list
+one. Send one message with `restart`: skip that command, and every
+message that the worker missed. A reviewer can stand still the same
+way, or end with a usage limit: ask a silent worker about it.
 
 **Wait:** never. Do not poll, sleep, loop, or block on
 `t3_thread_wait`. End your turn. A worker message wakes you.
@@ -369,18 +430,26 @@ it with a send.
 **Stop a worker:** `t3_thread_interrupt({threadId, environmentId,
 stop:true, reason})`.
 
-**After a merge:** settle the worker thread with
-`t3_thread_organize({threadId, environmentId, action:"settle"})`.
+**A finished thread:** settle it at once when it gets no next stage, so
+the thread list shows only threads that still have work (owner,
+2026-12-23), with `t3_thread_organize({threadId, environmentId,
+action:"settle"})`.
+First copy what is worth keeping from its `.context/` (scripts,
+reports, pictures): nothing else holds it. A thread that still runs, or
+that has a queued message, stays active. Settle it when that ends.
 
 **PR facts:** read them from GitHub at the moment you report.
 `pull_request_read` gives the state, `mergeability`, the checks, and
 `behindBy`, the commits of `main` that the branch does not hold. A
-branch behind `main` can merge ("Keep a stage short"). `gh pr
-view <url> --json reviewDecision` gives `CHANGES_REQUESTED` when a
+branch behind `main` can merge ("The order and the test of a merge").
+`gh pr view <url> --json reviewDecision` gives `CHANGES_REQUESTED` when a
 person asked for changes. Never copy "ready" or "green" from a worker
 message without this check. `REVIEW_REQUIRED` and `mergeStateStatus:
 BLOCKED` are normal here: a merge goes through the admin bypass
-(`docs/ci/required-checks.md`).
+(`docs/ci/required-checks.md`). The checks of a PR in conflict are those
+of an older head (`docs/ci/overview.md`). All agents use
+one GitHub account and share its API limit, so watch a PR and do not
+poll it.
 
 ## The brief
 
@@ -397,7 +466,10 @@ Include:
    `vapor-pr`);
 3. "Done when": what passes, what is proved, and how. New behaviour
    needs a scenario that fails before the change and passes after it
-   (`AGENTS.md` §9.8, §9.9);
+   (`AGENTS.md` §9.8, §9.9). A change to how the engine removes,
+   renames, or lists files, or reads a feed, needs a run with the
+   Google Drive test account: name it here, also when the change is in
+   no provider;
 4. the invariants of `AGENTS.md` §3 to §6 that the stage touches, and
    the decisions and contracts that it depends on;
 5. its owned files, the files that other workers own, the shared
@@ -419,10 +491,20 @@ Include:
    head>`, then `vapor-pr`.";
 8. the Coordination block, filled in.
 
+A worker does not take your word for the owner's, and the permission
+check of its session does not either. So send each later ruling with
+its card and the owner's reply, word for word.
+
 **Local run isolation.** A worker's checkout has its own `.vapor/`, so
-Tier 1, Tier E2E, and a soak of two workers do not meet. Three things
+Tier 1, Tier E2E, and a soak of two workers do not meet. Four things
 are shared, and the brief says so:
 
+- The Mac itself. A heavy job (a build, Tier 1, Tier E2E, a soak, a
+  guest) runs only in the lane that you give it, and you say how many
+  lanes there are. After a restart of the Mac or of the session, no
+  heavy job starts before your word. No worker and no reviewer uses
+  `pkill` or `killall`: each stops only a job of its own session, by its
+  process id. A reviewer skips a command that asks for an approval.
 - A Mac has two places for Tier VM guests, and every checkout shares
   them (`docs/development/vm-verification.md`, "Places and the
   queue"). A run that finds no place waits. That is "queued", not
@@ -456,7 +538,13 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
 - With a question, continue with the parts that do not depend on the answer.
 - A design question is not yours to settle. If the spec and the brief do not answer
   it, and the answer changes what a user gets, report it as a question.
-- Before you touch a file outside your list, ask the coordinator.
+- Before you touch a file outside your list, ask the coordinator. You need no
+  question to correct a line under docs/ that your change makes false.
+- Do not wait for the coordinator before a push, unless it told you to hold one. Ask
+  only for a decision: sync semantics, a loss of data, or a text against an owner
+  ruling.
+- Write an owner mark, "(owner, <date>)", only for a ruling that the brief or a
+  later message quotes word for word.
 - A fault or an improvement that you find, as vapor-pr step 5 sorts it: inside the
   functions that your stage changes, fix it in your PR. Related, but outside them:
   tell the coordinator. It becomes a small PR of its own right after yours, with no
@@ -474,7 +562,8 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
   other provider instance.
 - After you open the PR, call watch_pull_request with until:"merged". On a
   conflict with main, repeat vapor-pr step 2 (the rebase) with your next push, and
-  make no push for the conflict alone.
+  make no push for the conflict alone. One exception: when your PR had no full round
+  of CI yet, rebase and push at once, because a PR in conflict gets no CI.
   When only the conflict is left, report "ready except the last rebase" and wait for
   the call. On red checks, fix them. Report "ready" when vapor-pr step 7 holds: no
   conflict, nine green checks, every long run green, every review finding fixed or
@@ -517,11 +606,10 @@ dependency is resolved when:
 A building place frees when a worker opens its PR or stops, and an
 open place frees at a merge. Fill a free place in the same turn.
 
-**No batches.** Never hold back a stage that can start so that it
-starts together with other stages. Each stage starts on its own, the
-moment it can. A wave in `docs/tasks/README.md` orders the work. It is
-not a reason to start stages together. The only valid reasons to keep
-a startable stage waiting are:
+**No batches.** Each stage starts on its own, the moment it can. A wave
+in `docs/tasks/README.md` orders the work, and is no reason to start
+stages together. The only valid reasons to keep a startable stage
+waiting are:
 
 - it would own a file that an open stage owns;
 - a limit is full;
@@ -532,9 +620,8 @@ a startable stage waiting are:
 The **Next** line gives the reason for every stage that is not
 running, for example "C1a (after B3)" or "F5 (limit full)". A stage
 with no reason must be running. If you find one, start it before you
-send the message. Ask the owner only when a stage needs a decision
-that only the owner can make. Report each start in the next owner
-message ("Started C1a: trash restore").
+send the message. Report each start in the next owner message
+("Started C1a: trash restore").
 
 ## Quality and consistency (the coordinator owns it)
 
@@ -567,6 +654,8 @@ worker's claim is not evidence. Check it.
     entry;
   - read the diff, the commit message, the branch name, and the PR
     text for personal information (`AGENTS.md` §6.1);
+  - compare each number that it adds (a task id, a scenario id, a
+    decision number) with `main` and with the other open branches;
   - look for conflicts with other open PRs: the same files, the same
     names, or behaviour that contradicts another stage.
 - **Check it again when it is ready.** Read only what changed since
@@ -579,10 +668,10 @@ worker's claim is not evidence. Check it.
   - check that the adversarial review ran on the reviewer that you
     gave the stage, or that the final report says why it could not,
     and that each finding has a verdict with evidence.
-- **The adversarial review is the worker's.** It runs when the PR
-  opens, sized to the change, and again only when later commits change
-  the PR a lot (`vapor-pr` step 5). You start none. Your check above
-  is not a review by subagents: you do it yourself.
+- **The adversarial review is the worker's.** It runs when the PR opens,
+  sized to the change, and again only in the two cases of `vapor-pr`
+  step 5. You start none. Your check above is not a review by subagents:
+  you do it yourself.
 - **Conflicts are yours to resolve.** When two stages disagree, or a
   stage disagrees with the spec, decide which way is right, tell both
   workers, and record it in the contracts list. Ask the owner only
@@ -590,13 +679,14 @@ worker's claim is not evidence. Check it.
   Then it becomes a Decide card.
 - **Spec changes.** When a decision changes what the spec says, send
   it to the stage that owns the spec ("Design comes first"), so that
-  later briefs and the spec agree.
+  later briefs and the spec agree. A decision that the owner left to you
+  gets your mark, "(coordinator, <date>)" (`AGENTS.md` §1.2).
 - **After a merge:**
   1. Check that `main` stays green for that commit (`gh run list
      --branch main --limit 5`). If the merge broke something, start a
      fix stage at once.
-  2. Test each open branch for a conflict with the new `main` ("Keep
-     a stage short"). Call a worker only when its PR has a conflict. A
+  2. Test each open branch against the new `main` ("Who gets a
+     conflict"). Call a worker only when its PR has a conflict. A
      worker with no PR yet rebases when it opens one.
   3. Start the stages that the merge unblocks. Tell each worker that
      builds on the merged PR that it merged, so that it rebases and
@@ -622,34 +712,29 @@ worker's claim is not evidence. Check it.
      checks are green on its head, the local run on the newest `main`
      is green when `main` moved after those checks, each long run that
      the stage needs is green, and no changes are requested. A branch
-     that is only behind `main` needs no update ("Keep a stage
-     short").
+     that is only behind `main` needs no update.
      Do not add an owner item for it. With the owner's permission to
      merge, merge it ("Merge with the owner's permission").
    - **Conflict or red checks:** send the worker back.
    - **Stopped on a usage limit:** see "No usage left".
-   - **Merged:** mark the stage done, and do the three steps of
-     "After a merge". If you merged it yourself, the three steps are
-     done. Settle the thread, unless a small stage follows in it.
+   - **Merged:** mark the stage done, and do the steps of "After a
+     merge" if you did not at the merge. Settle the thread ("A
+     finished thread"), unless a stage follows in it.
 3. Update the status file.
 4. End the turn with an owner message or an internal line (below).
 
 ## Merge with the owner's permission
 
 Only the coordinator can merge, and only with the owner's permission
-(`AGENTS.md` §10). It has the context of the whole project and manages
-the other agents, so the decision that a PR is ready is its own. A
-worker never merges.
-
-By default you do not merge: a ready PR shows as **Ready to merge**,
-and the owner merges it. You can ask the owner for the permission, in
-one Decide card for the permission, never in a card for each PR. A
-permission that the owner gives holds for the rest of the session, or
-until the owner tells you to stop (owner, 2026-12-05). The session is
-this coordinator thread, also after its context was summarized. A new
-thread asks again, a thread that takes the project over included.
-Write the owner's words, the date, and the ID of this thread in the
-status file.
+(`AGENTS.md` §10). By default you do not merge: a ready PR shows as
+**Ready to merge**, and the owner merges it. You can ask the owner for
+the permission, in one Decide card for the permission, never in a card
+for each PR. A permission that the owner gives holds for the rest of the
+session, or until the owner tells you to stop (owner, 2026-12-05). The
+session is this coordinator thread, also after its context was
+summarized. A new thread asks again, a thread that takes the project
+over included. Write the owner's words, the date, and the ID of this
+thread in the status file.
 
 With the permission:
 
@@ -658,26 +743,23 @@ With the permission:
    (`pull_request_read` with `include:["checks","threads","comments"]`):
    open, no conflict, nine green checks on the head, no open review
    thread, no human comment without an answer, and no changes
-   requested. Read the run of `main` for the merge before too. When
-   `main` moved after its checks, the local run ("Keep a stage short")
-   is green too, and it merged the head that you read.
+   requested. The rules of "The order and the test of a merge" hold
+   too. A local run counts only for the head that it merged.
 3. Merge as a squash, with the head that you read:
    `pull_request_merge({number, repository, method:"squash",
-   expectedHeadSha})`. Never pass `auto` or `stack`. Never merge with
-   a check that is red or still runs, or with a PR whose `main` moved
-   after its checks and whose local run is not green. The merge goes
-   through the admin bypass, so GitHub does not
-   stop a merge that the ruleset would refuse: your check is the only
-   gate.
-4. Merge one PR at a time. PRs that passed one local run together
-   merge one after the other, with no new run between them, when no
-   other PR merged in between. After a merge, test each other open PR
-   for a conflict with the new `main` ("Keep a stage short"). Call a
-   worker for its last rebase only when its PR has a conflict: a worker that is ready in every
-   other way says "ready except the last rebase" and waits for the
-   call. A rebase that changes no code of the PR does not repeat
-   `test` and `build` (`docs/ci/overview.md`), so its checks are green
-   in a few minutes.
+   expectedHeadSha})`. Never pass `auto` or `stack`. The merge goes
+   through the admin bypass, so GitHub does not stop a merge that the
+   ruleset would refuse: your check is the only gate. When the tool
+   fails with a server error (HTTP 5xx), read the PR again, then merge
+   with `gh api -X PUT repos/<owner>/<repo>/pulls/<number>/merge -f
+   merge_method=squash -f sha=<head SHA>`. This is for an outage, never
+   for a refusal.
+4. Merge one PR at a time. Call a worker for its last rebase only when
+   its PR has a conflict: a worker that is ready in every other way
+   says "ready except the last rebase" and waits for the call. A
+   rebase that changes no code of the PR does not repeat `test` and
+   `build` (`docs/ci/overview.md`), so its checks are green in a few
+   minutes.
 5. Do the three steps of "After a merge", and name each merge in the
    next owner message.
 
@@ -711,6 +793,11 @@ know about. Shape:
 in the same turn. The owner reads only the latest owner message, so it
 always repeats **every** open item in full, not only the new ones.
 
+The first lines also name each decision that you took in the owner's
+place since the last message, and say how many PRs merged and how many
+tasks closed. Name a cause only when a run or a log proved it, and say
+which part is an inference.
+
 ### Needs you
 
 One card for each open item. The owner may not remember the stage, so
@@ -721,9 +808,10 @@ each card gives the full context before the question:
 **Stage:** [B1 Menu bar states](<thread link>). It makes the menu bar icon show the
 state of the daemon.
 
-**What happened:** the spec gives an icon for a sync in progress, for a finished
-sync, and for a problem. It gives none for a pause that the user started. Today the
-icon stays on "finished".
+**What happened:** a user pauses sync in the menu and forgets it. The icon stays on
+"finished", so the user believes that new files reach the cloud, and they do not. The
+spec has an icon for a sync in progress, a finished sync, and a problem, and none
+for a pause.
 
 ![The menu bar of the guest during a pause](/abs/path/states-03-paused.png)
 
@@ -746,14 +834,18 @@ a fault.
   card about merges is the ask for the merge permission.
 - **Stage:** linked to the worker thread, with one line on what the
   stage does.
-- **What happened:** the facts that the owner needs, in plain words.
+- **What happened:** first how a user gets into the case and what the
+  user loses, in one or two plain sentences with no word of the design.
+  Then the other facts that the owner needs.
 - **Images:** embed them with Markdown image syntax and an absolute
   path. Never only link them. A picture of the app comes from a Tier
   VM guest.
 - **Options:** one numbered line each, with its effect. The
   recommended one in bold, then one line on why.
 - **Do items:** what the owner needs, then the steps. Link to a
-  document section instead of copying a long procedure.
+  document section instead of copying a long procedure. An action that
+  you can do yourself is no Do item: ask for the approval, do it, and
+  read the result back.
 - **Reply:** the exact text to send.
 - **IDs:** `<KEY>-<n>`, numbered upward. Never reuse an ID.
 - **Complete:** never write "the 13 decisions". Write a card for each,
@@ -772,11 +864,9 @@ worker thread, which ends with the final report. The owner reads it,
 then merges, or the coordinator merges it with the owner's permission.
 Its "Now" cell says in a few words what the PR does.
 
-When two or more PRs are ready, add one line under the table:
-`**Merge order:** #41, then #43`. After each merge, a PR with a
-conflict needs a rebase and a CI run before it is ready again. A PR
-with no conflict needs no update (owner, 2026-12-07). Put first the PR
-that unblocks the most stages.
+When two or more PRs are ready, add one line under the table, with the
+order of "The order and the test of a merge":
+`**Merge order:** #41, then #43`.
 
 ```
 | Stage | State | PR | Now |
@@ -826,8 +916,47 @@ and name the items. Then act, and in your owner message say which
 items you closed ("Closed MAC-4: a pause mark on the icon."). Remove
 closed items from the list.
 
+A question of the owner is no answer. The card stays open, and your
+reply first says in plain words how the thing works. When an answer also
+permits an action, such as a changed setting, the card names that
+action.
+
 When the owner asks "status", reply with the `## Needs you` and
 `## Status` sections.
+
+## Pause and resume
+
+The owner can stop the whole fleet at short notice. From that message
+until the owner says to go on, you start nothing, merge nothing, and
+answer no report that still arrives. Each "go" from before the pause is
+void.
+
+**Pause:**
+
+1. Send each worker one message, with `steer` when it runs: start
+   nothing, push nothing, and open no PR; let a run that goes on end
+   by itself; make no commit, because it starts the hook; write the
+   head, what is not committed, and the next step under `.context/`;
+   answer "paused" and wait. Only when the owner needs the Mac now, the
+   workers stop their runs and guests at once, and a worker in a long
+   command gets the message with `restart`.
+2. End your PR watches. CI on GitHub runs on.
+3. When each worker answered, look with `ps` for a build, a test, a
+   daemon, or a guest that is left. Then tell the owner.
+4. Write into the status file: `main`, the head and the state of each
+   PR, the runs and reviews to repeat, the open cards, the reports to
+   answer, and the first actions of the resume, numbered.
+
+**Resume,** only on the owner's word:
+
+1. Read again what can have moved: the clock, `main` and this skill on
+   it, each PR, the provider and the model of each thread, the sign-in
+   of the Google Drive test account, and the free disk space.
+2. Watch the PRs again. Nine green checks do not mean ready: ask for
+   the state of each review.
+3. Send each worker one message, the one whose PR is closest to its
+   merge first: read your state file, then your next steps, and every
+   ruling that it can have missed.
 
 ## Taking over a running project
 

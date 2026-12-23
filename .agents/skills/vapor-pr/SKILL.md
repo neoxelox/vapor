@@ -93,10 +93,19 @@ SHA.
 - Read every subject. Read the diff of each commit that touches the
   branch's crate, app, script, workflow, contract, or schema, and
   main's full diff of each file both sides touched (the `comm` output).
-- Look for overlap with no textual conflict: a renamed function,
-  constant, or config key; an IPC payload or `--json` shape both sides
-  extended; a schema version both bumped; an e2e scenario id both
-  took; two entries under `CHANGELOG.md` `Unreleased`.
+- Look for overlap with no textual conflict, in both directions: what
+  `main` changed and the branch uses, and what the branch changed or
+  removed and new code on `main` uses, tests included:
+  - a renamed or removed function, constant, variant, or config key;
+  - a changed signature, or a new trait method with no default, which
+    breaks each test provider of the other side;
+  - a new field of a struct that the other side builds as a literal,
+    test fixtures most of all;
+  - an enum variant that was added or split: a `_` arm and a
+    `matches!` still compile, and leave the new one out;
+  - an IPC payload or `--json` shape both sides extended; a schema
+    version both bumped; a scenario id, a task id, or a decision
+    number both took; two entries under `CHANGELOG.md` `Unreleased`.
 - If main already fixed the bug or removed the code, stop and report.
 
 ```sh
@@ -239,6 +248,11 @@ Then, one short section each:
   (`AGENTS.md` §9.9).
 - The generated-with line the harness requires.
 
+The text is public, and so is each version of it before an edit
+(`AGENTS.md` §6.1). Read the body file before it goes up. The text names
+the model that reviewed. It never names a usage limit, an account, a
+plan, or how the project is coordinated.
+
 ## 4. Review and CI, at the same time
 
 Start the adversarial review (step 5) in the background the moment the
@@ -257,19 +271,30 @@ git fetch origin main && git merge-base --is-ancestor origin/main HEAD; echo "up
 ```
 
 **CI.** Nine checks must pass: `lint`, `test`, and `build`, each on
-macOS, Ubuntu, and Windows. A job runs only what the change touches,
-so a check of a job with nothing to do is green in seconds
-(`scripts/scope.sh`). A push that keeps the code of a green run, such
-as a rebase over a `main` that moved in other files, gives `test` and
-`build` the mode `passed`: the summary of the job names the earlier
-run. Right after a push the list can be empty
-or partial; that is not green. On a failure, read the log first. It
-is readable when the run has finished, and so is the rerun
-(`gh run view <run-id> --log-failed | tail -200`):
+macOS, Ubuntu, and Windows. A job runs only what the change touches, so
+a check of a job with nothing to do is green in seconds
+(`scripts/scope.sh`). A push that keeps the code of a green run, such as
+a rebase over a `main` that moved in other files, gives `test` and
+`build` the mode `passed`: the summary of the job names the earlier run.
+Right after a push the list can be empty or partial; that is not green.
+A PR that conflicts with `main` gets no CI (`docs/ci/overview.md`), so
+the checks that show belong to an older head. Rebase first when a push
+has to be tested.
+On a failure, read the log first. It is readable when the run has
+finished, and so is the rerun (`gh run view <run-id> --log-failed | tail
+-200`):
 
 - A code failure: reproduce it locally with the same script and fix
   it. A failure on one OS only is a code failure until the log says
-  otherwise.
+  otherwise. CI tests the merge with the `main` of that moment, so a
+  check that is red there and green here runs here again on that merge
+  first.
+- `cancelled` can be a test that hangs: a job that reaches its time
+  limit ends that way. Its annotation says so (`gh api
+  repos/{owner}/{repo}/check-runs/<job id>/annotations`).
+- `startup_failure`, with no job in the run, is a fault of GitHub and
+  not of the branch. When runs start again, close and reopen the PR one
+  time: that starts the three workflows with no new commit.
 - An infrastructure failure with no code signal (runner lost, network
   error): run `gh run rerun <run-id> --failed` once. A second failure
   is real.
@@ -333,6 +358,11 @@ for each area, three at most.
 | Normal: one area, or a few files that go together | one | the diff, the code that it calls and that calls it, its tests, and the rules of that area |
 | Large or risky: several areas, or the deletion, conflict, schema, IPC, or secret paths of the engine | one for each area, three at most | all of the above, and the invariants of `AGENTS.md` §3 to §6 that the change can reach |
 
+- A change that adds a hold or a gate gets one reviewer who makes a
+  table from the code: every way to act on the thing that is held (an
+  upload, a move, a deletion, the trash), and where each way asks the
+  gate. The brief does not show a table of your own. A review of the
+  diff does not replace it.
 - Say in the brief what the reviewer does not read. A reviewer with
   no limit reads the whole repository for a change of one line.
 - Ask the questions that this change raises, not every row of the
@@ -359,7 +389,7 @@ for each area, three at most.
 
 | Area | Risks to hunt |
 |---|---|
-| Engine: `core/daemon`, `core/shared`, `core/ipc`, `core/lifecycle` | Work in the fs-watch callback. Provider I/O on the tick thread. Expensive work no throttle state gates. An intent lost or doubled across a crash. A silent overwrite in `two-way`. A deletion honoured on ambiguous evidence, or one that skips the trash. A self-write loop. A schema or IPC change with no version bump. |
+| Engine: `core/daemon`, `core/shared`, `core/ipc`, `core/lifecycle` | Work in the fs-watch callback. Provider I/O on the tick thread. Expensive work no throttle state gates. An intent lost or doubled across a crash. A silent overwrite in `two-way`. A deletion honoured on ambiguous evidence, or one that skips the trash. A self-write loop. A schema or IPC change with no version bump. A wait or a hold with no end. A look for a free name and then a rename. A copy into a folder that exists. A removal that takes what changed after the copy, or that enters another volume. A file known by its node alone. |
 | Providers and platform: `core/providers`, `core/platform` | A capability the provider claims but lacks. A `RemotePath` outside the sync root. A transient failure classed as permanent, or the reverse. A secret outside `SecretStore` or in a log. `unsafe` with no `SAFETY:` comment. A fake that drifts from the native implementation. An OS in the CI matrix that no longer compiles. |
 | CLI and app: `core/cli`, `apps/macos` | A `--json` shape or exit code changed with no shape test. Business logic or lifecycle policy in Swift. Window close tied to daemon stop. UI copy outside `assets/locales`. A literal key or default outside the constants modules. |
 | Scripts, CI, release: `scripts/`, `.github/`, `tools/` | A script that can touch `~/.vapor` or the network. An action that is not allowlisted and SHA-pinned. A secret that crosses platform environments. A required check renamed without the ruleset. |
@@ -372,6 +402,13 @@ claim with a test or an e2e scenario. Then classify and act:
 
 - Real defect or gap in the diff: fix it, with the test or scenario
   that would have caught it.
+- Real, a way to lose files, and too large to fix here: no PR merges
+  with a known way to lose files. Take the new behaviour out for that
+  case, so that the product acts as `main` does, name the cost in the
+  description, and build the rest in a PR of its own.
+- Real, rare, and beyond a reasonable fix: a stated limit (`AGENTS.md`
+  §8). When the gap can lose a file or send a hidden one to the cloud,
+  only the owner accepts it. Until then the case above holds.
 - Real, but older than the PR, and related to the change:
   - In a coordinated build, fix it here when it is inside the
     functions that the PR changes. A finding outside them does not go
@@ -393,16 +430,24 @@ claim with a test or an e2e scenario. Then classify and act:
 Two findings can share one cause. Find it before fixing either.
 
 **After the review.** Verify each fix yourself with `vapor-validate`.
-No reviewer checks a fix. Start another review only when later commits
-change the PR a lot: a new area, new behaviour, or a rewrite of what
-was reviewed (owner, 2026-11-26). Then:
+No reviewer checks a fix, with one exception: a fix on code that
+deletes, moves, or overwrites files gets one short review of only that
+fix (owner, 2026-12-23). One reviewer does it while CI runs. The brief
+gives the range of the fix, what the first review covered, and two or
+three named questions. A fix of what that review finds is again a fix on
+such code, so it gets its own short review, and no other part is read
+again.
+
+Start another review of the PR only when later commits change it a lot:
+a new area, new behaviour, or a rewrite of what was reviewed (owner,
+2026-11-26). Then:
 
 - review only what changed, `git diff <reviewed SHA>..HEAD`, sized as
   above;
 - say in the brief what the first review covered, and that the
   reviewer does not review it again;
-- give no review to a small fix, a rename, or a change that a finding
-  asked for.
+- give no review to any other small fix, a rename, or a change that a
+  finding asked for.
 
 **Other comments.** No external AI reviewer runs on this repository,
 and none is to be added (owner, 2026-11-14): it sees the diff without

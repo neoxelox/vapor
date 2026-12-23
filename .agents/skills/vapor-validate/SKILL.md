@@ -34,7 +34,7 @@ runs again after one.
 | Anything under `core/*` or `scripts/*` that a user could observe through the daemon or CLI, including startup, shutdown, IPC, schema, config and build changes to the shipping binaries | `format`, `lint`, `test`, `e2e` |
 | `apps/macos`, the packaging scripts, or the installer | `format`, `lint`, `test`, `vm`; hand the owner the screenshots of the run and a list of what to judge, since an agent verifies behaviour and never the look |
 | Performance-sensitive engine changes | the above plus `./scripts/perf.sh` (Tier 2, release gate; not a PR gate: the property tests at 4 000 cases each, one release-profile soak cell with the SLO checks, and the latency suite, which gates on a host only with `--budgets <class>`; `--only <groups>` runs a part of the suite for a second look) |
-| Changes to the executor, reconcile, deletion, or conflict paths | the above plus a soak (`vapor-soak` skill); quote its report |
+| Changes to the executor, reconcile, deletion, or conflict paths | the above plus a soak (`vapor-soak` skill); quote its report. When a kill of the daemon can cut the changed step, also the loop that kills it while a program saves (`tools/vm/workloads/drive_kills.py`, in a guest): it found faults that the soak and the reviews missed |
 
 The long runs (`vm`, a soak, `perf`, a check with the Google Drive test
 account) can start after the PR opens, next to CI and the review
@@ -49,6 +49,21 @@ account) can start after the PR opens, next to CI and the review
 - Deterministic: no `thread::sleep` for timing assertions (inject a
   clock), no retry decorators, every integration test on its own
   `TempDir`, no network, never `~/.vapor`.
+- A new test counts after you saw it fail: take the fix out one time.
+  For a change that adds guards (on a deletion, an overwrite, a link, a
+  hold), take out one guard at a time. A guard whose removal fails no
+  test has no test. The limit of `AGENTS.md` §9.8 holds: never take out
+  a guard that keeps a test away from the keychain, launchd, or a
+  volume.
+- What passes on a Mac and fails on Windows or Linux:
+  `docs/architecture/testing-strategy.md`, "Passes on the Mac, fails on
+  CI". Read it before the first push of a new test.
+- CI builds the Mac app with the newest stable Xcode of the runner
+  image, which can be older than yours: Swift 6.3.3 in December 2026,
+  against 6.4 on a contributor's Mac. That compiler crashed on a method
+  reference as the setter of a `Binding` and as an action of a view, so
+  write a closure literal there. `MD_APPLE_SDK_ROOT` in the log of a
+  macOS job names the Xcode.
 - A flaky test blocks merging until fixed or removed; removing one needs
   an issue naming the invariant it covered.
 - A script test under `scripts/tests/` that makes a git repository
@@ -127,7 +142,12 @@ account) can start after the PR opens, next to CI and the review
 
 - `format.sh check` diff: run `./scripts/format.sh` and re-run lint.
 - `cargo deny` in lint: a missing tool is fixed with `cargo install
-  cargo-deny --locked`. An advisory is fixed with a dependency update;
+  cargo-deny --locked`, when the owner asked for it (`AGENTS.md`
+  §10.1). `could not read Username for 'https://github.com'` is a
+  network fault and no problem of a sign-in: run it again. An advisory
+  turns every pull request and every commit hook red at once. It is
+  fixed with a dependency update, in a small pull request of its own
+  that merges first;
   an advisory that does not apply goes into `deny.toml` `ignore` with
   the reason, never silently. The check reads the advisory database
   from the network.
@@ -141,6 +161,11 @@ account) can start after the PR opens, next to CI and the review
 - A failing test: read the assertion message and the test body before
   the code; the tests are the specification. If the test is wrong, say
   so in the commit.
+- A run of Tier 1 that is red for its time budget only, with no failed
+  test: compare the time of each test program with a green run. When the
+  programs that the change does not touch are slower by the same factor,
+  the runner was slow: rerun once. When only the touched one is slower,
+  the change is the cause.
 - A failing `timing_guardrail_*` test on a busy host is a timing
   event: rerun once; if it holds, treat it as a real slowdown. Never
   loosen its budget in the same change as a logic fix.

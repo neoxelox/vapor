@@ -1,8 +1,8 @@
 # A coordinator and its worker threads
 
 Status: implemented 2026-11-26; round 6 implemented 2026-12-05; round
-7 implemented 2026-12-06; round 8 implemented 2026-12-22. The open
-points wait for the owner.
+7 implemented 2026-12-06; round 8 implemented 2026-12-22; round 9
+implemented 2026-12-23. The open points wait for the owner.
 
 ## Goal
 
@@ -91,7 +91,7 @@ the change did not need. Each decision is the owner's.
 |---|---|
 | D17 | The full adversarial review runs when the pull request opens, and not before. |
 | D18 | A review is as deep as the change needs. The agent sizes it from the diff: a change of one line gets a short review, and a large or risky change gets depth. A review can be extensive, and it must make sense for the change. Narrowed by D30. |
-| D19 | After the first review, a pull request gets another one only when later commits change it a lot. That review covers only what changed since the first one. Small fixes get none. D19 changes D8: the worker can run a second review. The coordinator still starts none. |
+| D19 | After the first review, a pull request gets another one only when later commits change it a lot. That review covers only what changed since the first one. Small fixes get none. D19 changes D8: the worker can run a second review. The coordinator still starts none. Changed by D35. |
 | D20 | A CI job runs only what a change touches. A change to documents runs the text checks, a change to the Mac app runs the macOS jobs, and any other change runs everything. |
 | D21 | A test that is broken or flaky is fixed, not recorded and left. |
 | D22 | D20 holds for the app of every system: a change to the Windows app or to the Linux app runs the jobs of that system only, as a change to the Mac app does. A change to the daemon, the runtime, the CLI, or anything that the systems share runs everything. |
@@ -148,6 +148,18 @@ of an instance no longer says whose account it is.
 |---|---|
 | D34 | An agent uses only a provider instance that the owner enabled in T3 Code. D34 replaces the check of the name `Personal`. In D14, "another personal instance" is now another enabled instance. D2 still holds. |
 
+### Round 9, 2026-12-23
+
+Reviews of a small fix on code that deletes, moves, or overwrites files
+found real faults again and again, some of them in the fix itself. The
+owner took the first option of this question: "A fix on code that
+deletes, moves, or overwrites files gets one short review of only that
+fix. Every other small fix gets none, as now."
+
+| # | Decision |
+|---|---|
+| D35 | A fix on code that deletes, moves, or overwrites files gets one short review of only that fix. Every other small fix gets none. D35 changes D19. |
+
 ## Design
 
 - The skill is `.agents/skills/vapor-coordinate/SKILL.md`. It keeps the
@@ -177,8 +189,8 @@ of an instance no longer says whose account it is.
   D25 at the opening (step 3), D26 for the long runs (steps 3 and 7),
   D28 after a rebase (step 2), and D30 and D31 in the review (step 5).
   `vapor-coordinate` holds what the coordinator does: D27 in "Start a
-  worker", D32 in the limits, and D27, D28, and D31 in "Keep a stage
-  short". `vapor-validate` holds D29 in its Tier VM rules, and points
+  worker", D32 in the limits, D27 and D31 in "Keep a stage short", and
+  D28 in "The order and the test of a merge". `vapor-validate` holds D29 in its Tier VM rules, and points
   at `vapor-pr` for the rebase and the long runs. `AGENTS.md` §8 holds
   D31.
 - D33 is in `AGENTS.md` §8.12, in step 5 of `vapor-pr`, and in "Which
@@ -186,6 +198,7 @@ of an instance no longer says whose account it is.
 - D34 is in `AGENTS.md` §8.12, in step 5 of `vapor-pr`, and in
   "Providers and models" and "Taking over a running project" of
   `vapor-coordinate`.
+- D35 is in `AGENTS.md` §10 and in step 5 of `vapor-pr`.
 
 ## Verification
 

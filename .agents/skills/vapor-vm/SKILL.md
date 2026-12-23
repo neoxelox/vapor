@@ -85,6 +85,11 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ./scripts/vm.sh --e2e --only S95   # one of them; it builds no installer
 ```
 
+Run each call of `./scripts/vm.sh` as a command of its own, with nothing
+chained to it. A `--guest-stop` at the end of a longer command never
+runs when a part before it fails or is refused, and the guest then keeps
+its place.
+
 Read the verdict line of each scenario: `PASS`, `FAIL` with the
 reason, or `SKIP` with the reason. The run is green only with zero
 `FAIL`, and it fails when it leaves a guest behind.
@@ -136,8 +141,10 @@ when it comes back.
 
 A `FAIL` line ends with the load of the host, as in `(host load 61 on
 12 cores)`. With more load than cores a guest gets little time on the
-processors, and a wait for the daemon can end too early. The verdict
-stays `FAIL`: run the suite again when the Mac has less to do, and
+processors, and a wait for the daemon can end too early. That is a claim
+to prove, because a real fault of the app fails at a high load too: read
+the evidence first (below). The verdict stays `FAIL`. When the evidence
+shows no fault, run the suite again when the Mac has less to do, and
 report both runs and their loads.
 
 The rules are in `docs/development/vm-verification.md`, "Places and
@@ -198,7 +205,9 @@ A screenshot lands in `.vapor/vm/manual-<id>/session/` on the host.
 After a change to the app, stop the guest and start a new one: the
 guest has the build that was staged when it started. The manual guest
 takes the place of the shared guest, so a suite run waits until it is
-gone. Finish with `./scripts/vm.sh --guest-stop`.
+gone. A guest takes its state with it when it goes, so a workload prints
+its evidence before it ends: each count with its kind, and the rows that
+are still in the queue. Finish with `./scripts/vm.sh --guest-stop`.
 
 With `--second` the guest takes the place of the fresh guests. Use it
 when the session is long or when another checkout works on the app:
@@ -223,8 +232,11 @@ the Internet yet, so today every run of the suite is offline.
 
 ## Reporting a UI change
 
-An agent verifies behaviour and never judges the look. The report of a
-change that a user sees gives the owner:
+An agent verifies behaviour and never judges the look. Before the
+report, open each picture of a window that the change touches, also of a
+scenario that passed. A control that exists and is off the screen, or
+that something covers, is a fault of the behaviour, and yours to find.
+The report of a change that a user sees gives the owner:
 
 - the scenarios that ran and their verdicts;
 - the screenshots that show the change, by path, embedded in the
