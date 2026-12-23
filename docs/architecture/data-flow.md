@@ -2970,9 +2970,11 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
     so another folder that the user gives it is a first contact, with
     no question. What the state database holds about the path before
     goes when the profile is composed, with a confirmation of a one-way
-    mode for that path. A path that leads nowhere is no other path,
-    because the disk can be away behind a link: the hold stands, and
-    the profile asks `root-missing`.
+    mode for that path and an answer that was not applied yet. Only a
+    path that leads to another folder is another path. One that leads
+    to no folder can have its disk away behind a link, so the hold
+    stands and the profile asks `root-missing`. The same folder under
+    another name (other capitals, a link above it) keeps the hold too.
 
   A root that an older build adopted with no marker and no record of
   its folder has the same state. When its folder has a creation time or

@@ -3687,6 +3687,27 @@ impl DurableStateDb {
         )
     }
 
+    /// [`Self::withdraw_questions_of_kind`] for the ones whose evidence
+    /// has another value than `value` at `key`, or none.
+    pub fn withdraw_questions_with_another(
+        &mut self,
+        kind: &str,
+        key: &str,
+        value: &str,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        self.write_decisions(
+            "UPDATE pending_decisions
+             SET applied_at_ms = ?1,
+                 choice = 'withdrawn',
+                 resolved_at_ms = COALESCE(resolved_at_ms, ?1)
+             WHERE kind = ?2 AND applied_at_ms IS NULL
+               AND json_extract(evidence_json, '$.' || ?3) IS NOT ?4",
+            params![system_time_to_millis(now)?, kind, key, value],
+            now,
+        )
+    }
+
     /// Every id that the index holds, as (synced path, id, is a
     /// folder): what a provider gets back at a start.
     pub fn remote_identities(&self) -> Result<Vec<(PathBuf, String, bool)>, StateDbError> {

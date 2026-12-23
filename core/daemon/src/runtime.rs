@@ -3128,9 +3128,9 @@ impl DaemonRuntime {
                         folder,
                     });
                 }
-                crate::root_identity::RootStatus::Unreachable(_) => {}
                 // The first look of the first tick holds the profile.
-                crate::root_identity::RootStatus::Unknown(_) => first_local_check_pending = true,
+                crate::root_identity::RootStatus::Unreachable(_)
+                | crate::root_identity::RootStatus::Unknown(_) => first_local_check_pending = true,
             }
         }
         let configured_local_root = sync_scope.local_root.clone();

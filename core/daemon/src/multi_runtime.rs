@@ -3308,8 +3308,13 @@ fn compose_slot(
         }
     };
     if let Some(local_root) = profile.scope.local_root.as_deref()
-        && let Err(error) =
-            crate::root_identity::leave_an_unknown_local_root(&mut state_db, local_root, now)
+        && let Err(error) = crate::root_identity::leave_an_unknown_local_root(
+            &mut state_db,
+            profile.scope.sync_mode,
+            local_root,
+            profile.scope.cloud_root.as_str(),
+            now,
+        )
     {
         let reason = format!("the state database cannot be written: {error}");
         return retried_placeholder(composer, profile, reason);

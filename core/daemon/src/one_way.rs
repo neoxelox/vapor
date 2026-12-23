@@ -165,22 +165,25 @@ pub fn end_acknowledgement(
     state_db.withdraw_questions_of_kind(DECISION_KIND, now)
 }
 
-/// Ends the acknowledgement ([`end_acknowledgement`]) when it is for
-/// another local root than `local_root`.
-pub fn end_acknowledgement_of_another_root(
+/// Ends the acknowledgement, each question, and each answer that was not
+/// applied yet, when it is for another mirror than this one: the profile
+/// left the folder that it was for, and can come back to that path while
+/// another folder is there. What the user confirmed for this mirror
+/// stays.
+pub fn end_acknowledgement_of_another_mirror(
     state_db: &mut DurableStateDb,
+    mode: SyncMode,
     local_root: &Path,
+    cloud_root: &str,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
-    let is_for_this_root = state_db
-        .state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?
-        .is_some_and(|entry| {
-            entry.value.split('\n').nth(1) == Some(local_root.display().to_string().as_str())
-        });
-    if !is_for_this_root {
-        end_acknowledgement(state_db, now)?;
+    if !acknowledged(state_db, mode, local_root, cloud_root)? {
+        state_db.delete_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?;
     }
-    Ok(())
+    let wanted = fingerprint(mode, local_root, cloud_root);
+    state_db
+        .withdraw_questions_with_another(DECISION_KIND, "fingerprint", &wanted, now)
+        .map(|_| ())
 }
 
 /// The question, in the words every surface shows. It says which side
