@@ -956,7 +956,10 @@ mod tests {
             return;
         }
         let check = &checks[0];
-        assert_eq!(check.name, "profile:default");
+        assert_eq!(
+            check.name,
+            format!("profile:{}", constants::profile::DEFAULT_PROFILE_ID)
+        );
         assert_eq!(check.status, DoctorCheckStatus::Failure);
         assert!(
             check.detail.contains("permission denied")

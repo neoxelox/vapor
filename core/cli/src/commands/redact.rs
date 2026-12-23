@@ -11,7 +11,7 @@
 //! component of every path it finds. The second pass replaces:
 //!
 //! - the sync roots, the home directory, and the device id, by a tag
-//!   that says what stood there (`<local-root:default>`);
+//!   that says what stood there (`<local-root:main>`);
 //! - the whole value of a field that holds a path or a name, spaces
 //!   included, component by component, by `p-<code>` and the extension,
 //!   and the same path in the other texts of a JSON record;
@@ -640,6 +640,9 @@ fn code(name: &str) -> u32 {
 mod tests {
     use super::*;
 
+    /// The id of the first profile.
+    const FIRST: &str = constants::profile::DEFAULT_PROFILE_ID;
+
     fn redactor() -> Redactor {
         let config = VaporConfig {
             local_root: Some("/Users/sam/My Documents/Vapor".to_string()),
@@ -664,7 +667,9 @@ mod tests {
                     remote_path=tax returns/2025 final.pdf cause=it was deleted on this device";
         let redacted = redactor.log_line(line);
         assert!(
-            redacted.starts_with("1794684141116 [INFO] (vapord): Removed from the cloud. path=<local-root:default>/p-"),
+            redacted.starts_with(&format!(
+                "1794684141116 [INFO] (vapord): Removed from the cloud. path=<local-root:{FIRST}>/p-"
+            )),
             "{redacted}"
         );
         assert!(
@@ -696,7 +701,7 @@ mod tests {
                     device=sams-mac-k3x9 attempts=3";
         let redacted = redactor.log_line(line);
         assert!(
-            redacted.contains("error=cannot rename <cloud-root:default>/p-"),
+            redacted.contains(&format!("error=cannot rename <cloud-root:{FIRST}>/p-")),
             "{redacted}"
         );
         assert!(redacted.contains(".md: Permission denied"), "{redacted}");
@@ -752,16 +757,16 @@ mod tests {
             "entries": [{ "message": "Decision 3 (conflict) for notes/plan.md" }]
         });
         redactor.json(&mut document);
-        assert_eq!(document["localRoot"], "<local-root:default>");
+        assert_eq!(document["localRoot"], format!("<local-root:{FIRST}>"));
         assert_eq!(document["deviceId"], "<device>");
         assert_eq!(document["syncMode"], "two-way");
         assert_eq!(
             document["profiles"][0]["run"]["reason"],
-            "watching <local-root:default>"
+            format!("watching <local-root:{FIRST}>")
         );
         let item = document["items"][0]["path"].as_str().expect("path");
         assert!(
-            item.starts_with("<local-root:default>/p-") && item.ends_with(".txt"),
+            item.starts_with(&format!("<local-root:{FIRST}>/p-")) && item.ends_with(".txt"),
             "{item}"
         );
         assert!(

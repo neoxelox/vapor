@@ -8,6 +8,7 @@ use serde_json::Value;
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::config::{DEFAULT_TIMELINE_LIMIT, KEY_TIMELINE_LIMIT};
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::timeline::{
     ACTION_ADDED, ACTION_MOVED, ACTION_REMOVED, INSTALL_PROFILE_ID, KIND_CONFIG, KIND_FILE,
     KIND_RECONCILE, MIN_ENTRIES,
@@ -40,7 +41,7 @@ const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
 const MINIMIZE_BUTTON: &str = "subrole=AXMinimizeButton";
 
 /// The one profile of a guest that starts with one.
-const DEFAULT: &str = "default";
+const DEFAULT: &str = DEFAULT_PROFILE_ID;
 /// The two profiles of the other scenarios: the id and the name.
 const WORK: (&str, &str) = ("work", "Work");
 const HOME: (&str, &str) = ("home", "Home");

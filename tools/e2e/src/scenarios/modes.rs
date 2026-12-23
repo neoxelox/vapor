@@ -6,6 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
+
 use crate::cli::Cli;
 use crate::daemon::Signal;
 use crate::diskimage::{DiskImage, ImageFs};
@@ -1591,7 +1593,7 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     let set = cli.json(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--mode",
         "push-only",
         "--json",
@@ -1629,7 +1631,7 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.ok(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--local",
         &moved.to_string_lossy(),
     ])?;
@@ -1639,7 +1641,7 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(CONVERGE_TIMEOUT, "the profile to hold", || {
         cli.status().is_some_and(|status| {
             status.profiles.iter().any(|profile| {
-                profile.id == "default"
+                profile.id == DEFAULT_PROFILE_ID
                     && profile.run.state == "error"
                     && profile.run.reason.contains("is missing")
             })
@@ -1660,7 +1662,7 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.ok(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--local",
         &home.local.to_string_lossy(),
     ])?;
@@ -1726,7 +1728,7 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.ok(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--cloud",
         &second.to_string_lossy(),
     ])?;
@@ -1768,7 +1770,7 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.ok(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--cloud",
         &taken.to_string_lossy(),
     ])?;
@@ -1789,7 +1791,7 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.ok(&[
         "profiles",
         "set",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--cloud",
         &third.to_string_lossy(),
     ])?;
@@ -1822,7 +1824,7 @@ fn a_mode_set_from_an_app_gives_its_question(ctx: &mut Ctx) -> Result<(), Failur
     ctx.wait_exists(&home.cloud.join("synced.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
-    let set = ["profiles", "set", "default", "--stdin", "--json"];
+    let set = ["profiles", "set", DEFAULT_PROFILE_ID, "--stdin", "--json"];
     let answer = cli.json_given(&set, &serde_json::json!({ "mode": "pull-only" }))?;
     let question = answer["question"].clone();
     ensure!(
@@ -1840,7 +1842,7 @@ fn a_mode_set_from_an_app_gives_its_question(ctx: &mut Ctx) -> Result<(), Failur
         || {
             cli.status().is_some_and(|status| {
                 status.profiles.iter().any(|profile| {
-                    profile.id == "default"
+                    profile.id == DEFAULT_PROFILE_ID
                         && profile.run.state == "error"
                         && profile
                             .run
@@ -1869,7 +1871,7 @@ fn a_mode_set_from_an_app_gives_its_question(ctx: &mut Ctx) -> Result<(), Failur
         "resolve",
         &question["id"].to_string(),
         "--profile",
-        "default",
+        DEFAULT_PROFILE_ID,
         "--choose",
         OPTION_ENABLE,
         "--mark",
@@ -1915,7 +1917,7 @@ fn a_new_cloud_folder_from_stdin_keeps_its_letters(ctx: &mut Ctx) -> Result<(), 
     let given = parent.join(ONE_LETTER);
     let given_text = given.to_string_lossy().into_owned();
     let answer = cli.json_given(
-        &["profiles", "set", "default", "--stdin", "--json"],
+        &["profiles", "set", DEFAULT_PROFILE_ID, "--stdin", "--json"],
         &serde_json::json!({ "cloud": given_text }),
     )?;
     ensure!(
@@ -2008,7 +2010,7 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         cli.ok(&[
             "profiles",
             "set",
-            "default",
+            DEFAULT_PROFILE_ID,
             "--local",
             &folder.to_string_lossy(),
         ])
@@ -2533,7 +2535,7 @@ fn removed_profile_comes_back_as_a_new_one(ctx: &mut Ctx) -> Result<(), Failure>
     ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
-    let removed = cli.json(&["profiles", "remove", "default", "--yes", "--json"])?;
+    let removed = cli.json(&["profiles", "remove", DEFAULT_PROFILE_ID, "--yes", "--json"])?;
     ensure!(
         removed["ending"] == false && removed["trash"] == serde_json::json!([]),
         "the removal of the last profile is over: {removed}"
@@ -2562,7 +2564,7 @@ fn removed_profile_comes_back_as_a_new_one(ctx: &mut Ctx) -> Result<(), Failure>
         "--json",
     ])?;
     ensure!(
-        added["profile"]["id"] == "default",
+        added["profile"]["id"] == DEFAULT_PROFILE_ID,
         "the id of a removed profile is free again: {added}"
     );
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
@@ -3278,7 +3280,7 @@ fn trash_keeps_cloud_deletions(ctx: &mut Ctx) -> Result<(), Failure> {
         entries[0]
     );
     ensure!(
-        home.dir.join("trash/default").is_dir(),
+        home.dir.join("trash").join(DEFAULT_PROFILE_ID).is_dir(),
         "the managed trash lives under the profile's vapor_dir"
     );
 
@@ -3336,7 +3338,7 @@ fn trash_on_the_sync_root_volume(ctx: &mut Ctx) -> Result<(), Failure> {
     let volume_trash = home
         .volume_trash(&image.mount_point)
         .ok_or_else(|| Failure::new("vapor.json holds no device id"))?
-        .join(vapor_shared::constants::profile::DEFAULT_PROFILE_ID);
+        .join(DEFAULT_PROFILE_ID);
     let payload = volume_trash.join(&id).join("keep.txt");
     ensure!(
         payload.is_file(),
@@ -3356,7 +3358,12 @@ fn trash_on_the_sync_root_volume(ctx: &mut Ctx) -> Result<(), Failure> {
         "the discard must be a rename on that volume, not a copy"
     );
     ensure!(
-        !home.dir.join("trash/default").join(&id).exists(),
+        !home
+            .dir
+            .join("trash")
+            .join(DEFAULT_PROFILE_ID)
+            .join(&id)
+            .exists(),
         "nothing may be copied onto the runtime directory's volume"
     );
     ensure!(
@@ -3436,7 +3443,7 @@ fn os_files_go_with_a_folder_by_a_copy(ctx: &mut Ctx) -> Result<(), Failure> {
     let copies = home
         .dir
         .join(vapor_shared::constants::runtime::TRASH_DIRECTORY_NAME)
-        .join(vapor_shared::constants::profile::DEFAULT_PROFILE_ID);
+        .join(DEFAULT_PROFILE_ID);
     for entry in &entries {
         let id = entry["id"].as_str().unwrap_or_default();
         ensure!(

@@ -589,7 +589,10 @@ mod tests {
             "the messages stay"
         );
         assert!(
-            text.contains("<local-root:default>") && text.contains(".jpg"),
+            text.contains(&format!(
+                "<local-root:{}>",
+                vapor_shared::constants::profile::DEFAULT_PROFILE_ID
+            )) && text.contains(".jpg"),
             "{text}"
         );
         let manifest = fs::read_to_string(redacted.path.join("manifest.json")).expect("manifest");

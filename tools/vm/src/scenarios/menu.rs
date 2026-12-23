@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::service::DAEMON_LABEL;
 
 use super::app::{CLOSE_BUTTON, finder_to_the_front};
@@ -260,7 +261,7 @@ fn folder_not_found(ctx: &mut Ctx) -> Result<(), Failure> {
     let title = ctx.copy.get("menubar_show_question")?.to_string();
     expect_item(ctx, MENU_STATE_ACTION, &title)?;
     ctx.click_menu_item(MENU_STATE_ACTION)?;
-    let asked = wait_question(ctx, "default", "root-missing")?;
+    let asked = wait_question(ctx, DEFAULT_PROFILE_ID, "root-missing")?;
     wait_row(ctx, &asked)?;
     ctx.shot("the-question-in-the-window")
 }
@@ -624,7 +625,7 @@ fn restart_from_diagnostics(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn turned_off(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
-    ctx.vapor_ok("profiles disable default")?;
+    ctx.vapor_ok(&format!("profiles disable {DEFAULT_PROFILE_ID}"))?;
     wait_run_state(ctx, "unconfigured")?;
     let reason = daemon_reason(ctx)?;
     expect_status(ctx, "sync_state_turned_off_label", &reason, "turned-off")?;

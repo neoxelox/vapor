@@ -244,7 +244,7 @@ value to another device.
 
 ### `profiles`
 
-Named sync profiles. Absent means one implicit profile named `default`
+Named sync profiles. Absent means one implicit profile named `main`
 built from the top-level keys, which exists once both roots are set.
 `vapor profiles list|add|enable|disable|rename|set|remove` manages them. A
 running daemon takes an `add`, an `enable`, a `disable`, and a

@@ -9,11 +9,11 @@ the trash of Drive, and leaves a record with the engine until the
 comparison ends. A lost answer, a way back that fails, or a stop in
 between leaves the record, and a changes poll of the next daemon ends
 it. Each case makes that state with the installed daemon: it syncs a
-file to both folders of the guest (profiles `default` and `second`),
-stops the daemon, deletes the file in the folder of `default`, puts
+file to both folders of the guest (profiles `main` and `second`),
+stops the daemon, deletes the file in the folder of `main`, puts
 the object in the trash of Drive as the request of the deletion does,
 and stores the record that the deletion leaves in the state database
-of `default`. Before the request, another device acted:
+of `main`. Before the request, another device acted:
 
 - `back`: it wrote the file. The version comes back under its name.
 - `copy`: it wrote the file, and made a new file under the name after
@@ -254,7 +254,7 @@ def run(path, only, timeout):
     if vt.daemon_pid() is None:
         sys.exit("drive_deletions: no vapord runs")
     if not os.path.exists(DB_DEFAULT):
-        sys.exit(f"drive_deletions: no state database of the profile default at {DB_DEFAULT}")
+        sys.exit(f"drive_deletions: no state database of the profile main at {DB_DEFAULT}")
     sub = f"t-deletions-{int(time.time())}"
     start_ms = int(time.time() * 1000)
     root = probe.find(path)

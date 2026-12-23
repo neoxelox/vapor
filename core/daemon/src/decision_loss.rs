@@ -394,7 +394,8 @@ mod tests {
             "cloudRoot": "/Photos",
             "trash": { "enabled": false },
         }));
-        let trashes = Trashes::of_profile(&load, "default");
+        let trashes =
+            Trashes::of_profile(&load, vapor_shared::constants::profile::DEFAULT_PROFILE_ID);
         assert!(trashes.cloud && !trashes.device, "{trashes:?}");
     }
 }

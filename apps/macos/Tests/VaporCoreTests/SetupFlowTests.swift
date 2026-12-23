@@ -279,7 +279,9 @@ func startWritesTheFoldersAsTheChecksGaveThem() {
 
 @Test
 func aSignInThatWaitsForTheFirstProfileGoesOnAtTheFolders() {
-  let flow = firstRun(pending: [PendingSignIn(profileId: "default", provider: drive.id)])
+  let flow = firstRun(pending: [
+    PendingSignIn(profileId: VaporConstants.Defaults.profileId, provider: drive.id)
+  ])
 
   #expect(flow.screen == .localFolder)
   #expect(flow.providerId == drive.id)
@@ -324,11 +326,11 @@ func nothingMovesWhileTheOneWayQuestionWaits() {
   var flow = atTheCloudFolder(of: filesystem)
   flow.goOn()
   let question = OpenQuestion(
-    profileId: "default", number: 1, kind: "one-way-mode", scope: "profile",
+    profileId: VaporConstants.Defaults.profileId, number: 1, kind: "one-way-mode", scope: "profile",
     path: nil, text: "Mirror?", options: [], evidence: .object([:]), mark: "m",
     createdAtMs: 0)
 
-  flow.asks(SetupFlow.OneWay(profileId: "default", question: question))
+  flow.asks(SetupFlow.OneWay(profileId: VaporConstants.Defaults.profileId, question: question))
   #expect(!flow.canContinue)
   #expect(!flow.canGoBack)
 

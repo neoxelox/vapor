@@ -5,7 +5,7 @@ after it.
 
   drive_kills.py [--files N] [--saves S] [--kills K] [--deletes D] [--gap SECONDS] [--quiet S]
 
-The device is the folder of profile `default` (~/VaporDrive). It saves
+The device is the folder of profile `main` (~/VaporDrive). It saves
 N files in turn, S saves in all, with a pause of up to --gap seconds
 between two saves, and kills `vapord` with SIGKILL K times at random
 saves. The supervisor starts a new daemon (after a pause of its

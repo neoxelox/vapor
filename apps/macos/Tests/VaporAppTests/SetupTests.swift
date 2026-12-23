@@ -26,7 +26,7 @@ private func appThatStarts(
   app.controller.profileList = profiles
   app.controller.providerChoices = [filesystem, drive]
   app.controller.pendingSignInList = pending
-  app.controller.accounts = account.map { ["default": $0] } ?? [:]
+  app.controller.accounts = account.map { [VaporConstants.Defaults.profileId: $0] } ?? [:]
   if profiles.isEmpty {
     app.controller.bootstrapResult = .notSetUp
     app.controller.healths = [.notInstalled]
@@ -302,7 +302,7 @@ func theSignInOfTheSetupEndsWhenTheAppQuits() async throws {
   app.viewModel.endSignIns()
   await settle(app, setup)
 
-  #expect(app.controller.operations.contains("sign-in-ended(default)"))
+  #expect(app.controller.operations.contains("sign-in-ended(\(VaporConstants.Defaults.profileId))"))
 }
 
 /// "Use another account" shows the folders of that account.
@@ -440,7 +440,8 @@ func startOfAFirstRunWritesTheProfileAndOpensTheMainWindowOnIt() async throws {
 @Test
 func aSignInThatWaitedNamesItsAccountAsAfterABrowserSignIn() async throws {
   let first = try await appThatStarts(
-    with: [], pending: [PendingSignIn(profileId: "default", provider: drive.id)],
+    with: [],
+    pending: [PendingSignIn(profileId: VaporConstants.Defaults.profileId, provider: drive.id)],
     account: "ana@example.com")
   let setup = try #require(first.viewModel.setup)
   // Twice: the read of the account comes after the read of the sign-ins.
@@ -474,12 +475,12 @@ func aOneWayModeAsksAfterStartAndTwoWayEndsTheSetup() async throws {
   let app = try await appThatStarts(with: [])
   app.controller.checkAnswer = everyFolderIsNew
   let question = OpenQuestion(
-    profileId: "default", number: 1, kind: "one-way-mode",
+    profileId: VaporConstants.Defaults.profileId, number: 1, kind: "one-way-mode",
     scope: "profile", text: "Mirror the cloud?", mark: "m1")
   app.controller.initReport = InitReport(
     initialized: false,
     steps: [.init(name: "profile", state: "waits"), .init(name: "service", state: "done")],
-    profileId: "default", question: question)
+    profileId: VaporConstants.Defaults.profileId, question: question)
   let setup = try #require(app.viewModel.setup)
   await settle(app, setup)
   setup.choose(provider: filesystem.id)
@@ -501,7 +502,7 @@ func aOneWayModeAsksAfterStartAndTwoWayEndsTheSetup() async throws {
   setup.useTwoWay()
   await settle(app, setup)
 
-  #expect(app.controller.operations.contains("mode(default two-way)"))
+  #expect(app.controller.operations.contains("mode(\(VaporConstants.Defaults.profileId) two-way)"))
   #expect(app.viewModel.setup == nil)
 }
 
@@ -577,7 +578,7 @@ func aSignInThatWaitsAfterTheProfileIsWrittenEndsTheSetup() async throws {
       .init(name: "sign-in", state: "waits", detail: "the cloud refused the sign-in"),
       .init(name: "service", state: "done"),
     ],
-    profileId: "default")
+    profileId: VaporConstants.Defaults.profileId)
   let setup = try #require(app.viewModel.setup)
   await settle(app, setup)
   setup.choose(provider: drive.id)
@@ -631,7 +632,7 @@ func aSignInThatEndsWhileVaporIsRemovedRunsNoCommand() async throws {
   try #require(app.viewModel.uninstallFlow == .asking(app.controller.removalPlan))
   app.viewModel.uninstall(emptyTrash: false)
   // The browser answers while the command runs.
-  app.controller.finishSignIn(of: "default")
+  app.controller.finishSignIn(of: VaporConstants.Defaults.profileId)
   // Twice: a read that the end of the sign-in starts comes after it.
   await settle(app, setup)
   await settle(app, setup)
@@ -743,12 +744,12 @@ func theQuestionOfAOneWayModeTakesNoAnswerDuringARemoval() async throws {
   defer { StructuredLogger.speak(in: app.rootURL) }
   app.controller.checkAnswer = everyFolderIsNew
   let question = OpenQuestion(
-    profileId: "default", number: 1, kind: "one-way-mode",
+    profileId: VaporConstants.Defaults.profileId, number: 1, kind: "one-way-mode",
     scope: "profile", text: "Mirror the cloud?", mark: "m1")
   app.controller.initReport = InitReport(
     initialized: false,
     steps: [.init(name: "profile", state: "waits"), .init(name: "service", state: "done")],
-    profileId: "default", question: question)
+    profileId: VaporConstants.Defaults.profileId, question: question)
   let setup = try #require(app.viewModel.setup)
   await settle(app, setup)
   setup.choose(provider: filesystem.id)

@@ -140,7 +140,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   "failed": 0,
   "blocked": 1,
   "blockedFiles": [
-    { "profileId": "default", "path": "/Users/sam/Vapor/locked.txt", "action": "upload",
+    { "profileId": "main", "path": "/Users/sam/Vapor/locked.txt", "action": "upload",
       "reason": "cannot stat local file: Permission denied", "attempts": 7, "nextAttemptMs": 1795364849500 }
   ],
   "decisions": 1,
@@ -155,7 +155,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   },
   "profiles": [
     {
-      "id": "default", "name": "default", "provider": "gdrive", "syncMode": "two-way",
+      "id": "main", "name": "main", "provider": "gdrive", "syncMode": "two-way",
       "run": { "state": "running", "reason": "watching ~/Vapor" },
       "throttle": { "state": "light", "reason": "on battery" },
       "reconcile": { "state": "idle", "detail": "" },

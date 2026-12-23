@@ -23,7 +23,7 @@ each fact:
   content is another version.
 
 `run` makes six cases, `--rounds` times each. The device is the
-folder of profile `default` (~/VaporDrive), and the folder of profile
+folder of profile `main` (~/VaporDrive), and the folder of profile
 `second` (~/VaporDrive2) on the same Drive folder only reads. In each
 round the device saves a file over a version that is in Drive. The
 script reads the state database until the record of the check holds
@@ -618,7 +618,7 @@ def run(path, rounds, only, timeout):
     if vt.daemon_pid() is None:
         sys.exit("drive_versions: no vapord runs")
     if not os.path.exists(DB_DEFAULT):
-        sys.exit(f"drive_versions: no state database of the profile default at {DB_DEFAULT}")
+        sys.exit(f"drive_versions: no state database of the profile main at {DB_DEFAULT}")
     sub = f"t-versions-{int(time.time())}"
     start_ms = int(time.time() * 1000)
     root = probe.find(path)

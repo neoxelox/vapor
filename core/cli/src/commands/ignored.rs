@@ -296,6 +296,9 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// The id of the first profile.
+    const FIRST: &str = vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
+
     fn config(root: &Path) -> VaporConfig {
         VaporConfig {
             local_root: Some(root.display().to_string()),
@@ -409,7 +412,7 @@ mod tests {
         );
         let text = render(&alone);
         assert!(
-            text.contains(&format!("{}/ [default] on another disk", disk.display())),
+            text.contains(&format!("{}/ [{}] on another disk", disk.display(), FIRST)),
             "{text}"
         );
         assert!(text.contains(WITH_NO_DAEMON), "{text}");
@@ -421,7 +424,7 @@ mod tests {
         let cloud_disk = "/tmp/vapor-test-cloud/archive".to_string();
         let status = StatusResponse {
             profiles: vec![vapor_ipc::ProfileStatus {
-                id: "default".to_string(),
+                id: FIRST.to_string(),
                 other_volume_folder_count: Some(4),
                 other_volume_folders: vec![
                     cloud_disk.clone(),
@@ -450,7 +453,7 @@ mod tests {
         assert_eq!(
             report.other_volume_not_listed,
             vec![NotListed {
-                profile_id: "default".to_string(),
+                profile_id: FIRST.to_string(),
                 counted: 4,
                 listed: 2,
             }]
@@ -458,9 +461,9 @@ mod tests {
         let text = render(&report);
         assert!(!text.contains(WITH_NO_DAEMON), "{text}");
         assert!(
-            text.contains(
-                "[default] Vapor counts 4 folder(s) on another disk and this list names 2"
-            ),
+            text.contains(&format!(
+                "[{FIRST}] Vapor counts 4 folder(s) on another disk and this list names 2"
+            )),
             "{text}"
         );
     }

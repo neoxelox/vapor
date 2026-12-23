@@ -1464,7 +1464,7 @@ pub struct DaemonRuntime {
     device_id: String,
     /// The resolved profile id this runtime serves. Used to attribute
     /// activity on the shared multi-profile timeline; defaults to the
-    /// implicit `default` profile.
+    /// implicit profile.
     profile_id: String,
     /// Where a file Vapor removes on this device goes. `None` until
     /// the profile runtime attaches one; the bare fixtures unlink.
@@ -14016,7 +14016,7 @@ mod tests {
         assert!(
             snapshot
                 .reason
-                .contains("vapor auth login --profile default"),
+                .contains(&format!("vapor auth login --profile {DEFAULT_PROFILE_ID}")),
             "the reason names the command that ends the hold: {}",
             snapshot.reason
         );

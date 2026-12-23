@@ -55,8 +55,9 @@ What was true when the design started (`main` at `9e9d533`, version
   (`core/cli/src/main.rs`, `auth_cmd::select_profile`), and so does
   `vapor auth logout`. The secret store holds a token under the id of
   the profile and the provider (`core/cli/src/commands/auth.rs`). The
-  first profile gets the id `default`. With no terminal the sign-in
-  reads a token on stdin. A token never goes on a command line
+  first profile gets the id `default`. [Since 2026-12-23 it gets the
+  id `main`: D84 of `2026-11-29-mac-app-ux.md`.] With no terminal the
+  sign-in reads a token on stdin. A token never goes on a command line
   (`AGENTS.md` §6).
 - Vapor asks Google for the full Drive scope, so it can list the
   folders that exist in the account

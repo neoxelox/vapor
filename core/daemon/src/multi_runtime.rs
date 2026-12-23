@@ -4,8 +4,8 @@
 //!
 //! - **Per-profile isolation**: each profile owns its `DaemonRuntime`
 //!   (debounce, scheduler, executor, echo caches) and its own durable
-//!   state DB (`state/profiles/<id>/vapor.sqlite`; the `default`
-//!   profile's sits in `state/` itself).
+//!   state DB (`state/profiles/<id>/vapor.sqlite`; the one of the
+//!   first profile, `main`, sits in `state/` itself).
 //! - **Deduplicated watches**: one fs watcher per distinct
 //!   canonical local root; the raw callback fans events out into each
 //!   matching profile's bounded ingest recorder, tagged implicitly by
