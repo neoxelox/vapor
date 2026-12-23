@@ -1246,6 +1246,9 @@ pub struct DaemonRuntime {
     /// Whether that call may move files between two cloud folders of
     /// the root's name ([`ProbeLeave::merge_may_act`]).
     cloud_root_call_may_merge: bool,
+    /// The sign-in changed while [`Self::cloud_root_call`] runs: its end is
+    /// waited for, and what it found is not taken.
+    cloud_root_call_is_stale: bool,
     /// The answered decision that the probe in flight carries out.
     cloud_answer_call: Option<i64>,
     /// The last probe of the cloud root that carried no answer found
@@ -3684,6 +3687,7 @@ impl DaemonRuntime {
             provider_call_mode: crate::provider_jobs::ProviderCallMode::Inline,
             cloud_root_call: None,
             cloud_root_call_may_merge: false,
+            cloud_root_call_is_stale: false,
             cloud_answer_call: None,
             cloud_away_at_the_last_plain_probe: false,
             cloud_answer_requested: None,
@@ -5145,9 +5149,13 @@ impl DaemonRuntime {
                 Ok(outcome) => outcome,
                 Err(panic) => CloudRootOutcome::Unreachable(panic),
             };
-            self.note_what_the_provider_holds(&outcome);
-            self.note_when_the_root_was_found(&outcome);
-            return Some(outcome);
+            if !std::mem::take(&mut self.cloud_root_call_is_stale) {
+                self.note_what_the_provider_holds(&outcome);
+                self.note_when_the_root_was_found(&outcome);
+                return Some(outcome);
+            }
+            // The folder that it made is still one of this profile.
+            self.note_the_made_cloud_folder(outcome, None, now);
         }
         let due = self
             .last_cloud_root_attempt_inst
@@ -5194,6 +5202,7 @@ impl DaemonRuntime {
             merge_may_act: self.the_merge_may_act(now_inst, now),
         };
         self.cloud_root_call_may_merge = leave.merge_may_act;
+        self.cloud_root_call_is_stale = false;
         let mut call = crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "probe-cloud-root",
@@ -6986,9 +6995,15 @@ impl DaemonRuntime {
         );
         self.app.provider().sign_in_changed();
         // A probe on its way can have read the root with the sign-in
-        // before. One that carries an answer goes on.
+        // before, so what it found is not taken. One that carries an answer
+        // goes on. While the root is not ready the probe may make the cloud
+        // folder: the next one waits for its end, or there could be two.
         if self.cloud_answer_call.is_none() {
-            self.cloud_root_call = None;
+            if self.cloud_root_ready {
+                self.cloud_root_call = None;
+            } else {
+                self.cloud_root_call_is_stale = self.cloud_root_call.is_some();
+            }
         }
         self.last_cloud_root_attempt_inst = None;
         self.last_root_check_inst = None;
@@ -13449,6 +13464,8 @@ mod tests {
         ensures: std::sync::atomic::AtomicUsize,
         takes: std::sync::atomic::AtomicUsize,
         root_listings: std::sync::atomic::AtomicUsize,
+        /// How often the engine said that the sign-in changed.
+        sign_in_changes: std::sync::atomic::AtomicUsize,
         /// A folder to remove once, right after a read of the identity
         /// of the root, once this many other reads went by: a user who
         /// deletes it at that moment.
@@ -13745,6 +13762,11 @@ mod tests {
         }
         fn content_hash_algorithm(&self) -> vapor_providers::HashAlgorithm {
             self.inner.content_hash_algorithm()
+        }
+        fn sign_in_changed(&self) {
+            self.root_calls
+                .sign_in_changes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.root_calls.store_answers()?;
@@ -14771,6 +14793,47 @@ mod tests {
         assert_eq!(
             fixture.runtime.app().snapshot().run_state,
             RunState::Running
+        );
+    }
+
+    #[test]
+    fn a_changed_sign_in_starts_no_second_try_to_make_the_cloud_folder() {
+        let (mut fixture, calls, _) =
+            BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        fixture.tick(6_000);
+        fixture.on_workers(&calls);
+        calls.hold();
+        fixture
+            .runtime
+            .mark_cloud_root_unavailable("a transfer found no root", timestamp_ms(fixture.now_ms));
+        assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.cloud_root_call.is_some()));
+        assert!(!fixture.runtime.cloud_root_ready);
+        let started = fixture.runtime.cloud_probe_started_inst;
+
+        control.note_sign_in_change();
+        for _ in 0..4 {
+            fixture.tick(250);
+        }
+        assert_eq!(
+            RootCalls::count(&calls.sign_in_changes),
+            1,
+            "the provider drops the sign-in that it has in memory"
+        );
+        assert!(fixture.runtime.cloud_root_call.is_some());
+        assert_eq!(
+            fixture.runtime.cloud_probe_started_inst, started,
+            "a second try started next to the one on its way"
+        );
+
+        // What it found is of the sign-in before, and is not taken: the
+        // next one starts when it ends, and finds the root.
+        calls.release();
+        assert!(fixture.tick_until(1, |fixture| fixture.runtime.cloud_root_ready));
+        assert!(
+            fixture.runtime.cloud_root_found > started,
+            "the root was taken as the probe of the sign-in before found it"
         );
     }
 

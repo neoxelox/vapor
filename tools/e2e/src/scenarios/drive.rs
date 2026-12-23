@@ -150,7 +150,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S106",
             name: "drive-expired-access-token-is-refreshed",
-            proves: "a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user",
+            proves: "a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user and no write into the secret store",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(expired_access_token_is_refreshed(ctx)),
@@ -158,7 +158,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S107",
             name: "drive-refused-access-token-is-refreshed",
-            proves: "a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user",
+            proves: "a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user and no write into the secret store",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(refused_access_token_is_refreshed(ctx)),
@@ -1162,9 +1162,6 @@ fn refused_sign_in_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn sign_out_stops_the_profile_at_once(ctx: &mut Ctx) -> Result<(), Failure> {
-    /// Less than the time after which a daemon that nobody told looks
-    /// for a new sign-in by itself.
-    const SIGN_IN_AT_ONCE: Duration = Duration::from_secs(8);
     let (home, cloud, _) = signed_in_device(ctx)?;
     ctx.settle(TO_THE_CLOUD)?;
     let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
@@ -1207,7 +1204,7 @@ fn sign_out_stops_the_profile_at_once(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     let db = ctx.db_for(&home);
     wait::hold_for(
-        Duration::from_secs(8),
+        Duration::from_secs(5),
         "the upload waits in the queue and nothing fails",
         || {
             db.failed_intents() == Some(0)
@@ -1224,8 +1221,19 @@ fn sign_out_stops_the_profile_at_once(ctx: &mut Ctx) -> Result<(), Failure> {
     let sign_in = ctx.drive()?.sign_in()?;
     let started = Instant::now();
     ctx.drive_sign_in(&home, &sign_in.document())?;
-    cli.wait_run_state(constants::run_state::RUNNING, SIGN_IN_AT_ONCE)?;
+    cli.wait_run_state(constants::run_state::RUNNING, SIGN_IN_TAKES_EFFECT)?;
     measured(ctx, "a new sign-in to running", started);
+    // A daemon that nobody told finds the sign-in by itself some seconds
+    // later, and Drive can be slow: the log says what ended the hold.
+    let told = std::fs::read_to_string(home.daemon_log())
+        .unwrap_or_default()
+        .matches("The sign-in of the profile changed; asking the cloud again now")
+        .count();
+    ensure!(
+        told == 2,
+        "the daemon was told of {told} changes of the sign-in: the sign-out and the new sign-in \
+         are two"
+    );
     let expected = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
     wait_for_the_cloud(LARGE_UPLOAD, "the whole file in the cloud", || {
         Ok(cloud
@@ -2083,15 +2091,10 @@ fn syncs_after_a_refresh(ctx: &mut Ctx, stored: &str, what: &str) -> Result<(), 
             .all(|profile| !profile.sign_in_required),
         "the profile asks the user for a sign-in, and a refresh was enough"
     );
-    // The daemon wrote what the refresh gave into the store: the same
-    // refresh token, and an access token that is no longer the made-up
-    // one.
-    let now = ctx
-        .stored_sign_in(&home)
-        .ok_or_else(|| Failure::new("the store of the sandbox lost the sign-in"))?;
+    // A write of the refresh could undo a sign-out of that moment.
     ensure!(
-        now != stored && SignIn::parse(&now)?.is_a_refresh_of(&SignIn::parse(stored)?),
-        "the store of the sandbox does not hold a refreshed sign-in"
+        ctx.stored_sign_in(&home).as_deref() == Some(stored),
+        "the refresh wrote into the store of the sandbox"
     );
     Ok(())
 }

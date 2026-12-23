@@ -950,10 +950,11 @@ pub trait Provider: Send + Sync {
     }
 
     /// The user signed out, or in again: the secret store holds another
-    /// sign-in than the one in memory, or none. No request that begins
-    /// after this call uses the one in memory. The engine calls it on the
-    /// tick thread, so it reads no store and waits for no request. The
-    /// default is for a backend with no sign-in.
+    /// sign-in than the one in memory, or none. A request that asks for the
+    /// sign-in after this call gets the one of the store, whatever ran at
+    /// the moment of the call. The engine calls it on the tick thread, so
+    /// it reads no store and waits for no request. The default is for a
+    /// backend with no sign-in.
     fn sign_in_changed(&self) {}
 
     /// Metadata for a single remote path; `Ok(None)` when absent.

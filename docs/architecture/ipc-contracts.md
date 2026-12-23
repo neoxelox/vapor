@@ -374,11 +374,14 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   `Resume` for a profile that does not run now (it is suspended) is
   accepted and holds when the profile runs again; a `Reconcile` or a
   `SignInChanged` for it is not accepted, and the `note` gives the reason
-  the profile does not run. A profile with `enabled: false` is not a profile the daemon
-  has.
+  the profile does not run. The daemon still drops the sign-in that it
+  has in memory for the looks of a profile that is held for the cloud
+  folder of another one. A profile with `enabled: false` is not a profile
+  the daemon has.
 - `SignInChanged` says that the secret store holds another sign-in of
-  the profile, or none. `vapor auth login` and `vapor auth logout` send
-  it after their write. The daemon uses the sign-in that it has in memory
+  the profile, or none. `vapor auth login`, `vapor auth logout`, and a
+  `vapor init` that signs in a profile of an install send it after their
+  write. The daemon uses the sign-in that it has in memory
   for no request that begins after that, so an upload on its way stops at
   its next part, and it asks the cloud for the root of the profile at
   once: a sign-out puts the profile on hold, and a sign-in ends the hold.

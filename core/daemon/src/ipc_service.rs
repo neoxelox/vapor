@@ -184,9 +184,13 @@ impl DaemonIpcService {
             return Self::ack(false, format!("no profile '{profile}'; {listed}"));
         };
         if status.suspended {
-            // The profile does not run, so nothing scans now, and no
-            // sign-in is in memory. A pause or a resume is kept for the
-            // time it runs again.
+            // The profile does not run, so nothing scans now. A pause or a
+            // resume is kept for the time it runs again. The news of the
+            // sign-in is handed on: a profile that is held for the cloud
+            // folder of a neighbour looks there with the one in memory.
+            if request == ControlRequest::SignInChanged {
+                self.control.request_for_profile(profile, request);
+            }
             let later = match request {
                 ControlRequest::Reconcile => Some("it scans when it runs again"),
                 ControlRequest::SignInChanged => Some("it reads the sign-in when it runs again"),
@@ -562,10 +566,14 @@ mod tests {
         assert!(ack.note.contains("overlaps"), "{}", ack.note);
         assert!(control.take_profile_requests().is_empty());
 
-        // It holds no sign-in in memory.
+        // Its sign-in changes nothing that a user sees, and what looks
+        // into the cloud for it drops the one in memory.
         let ack = service.sign_in_changed(Some("work"));
         assert!(!ack.accepted);
-        assert!(control.take_profile_requests().is_empty());
+        assert_eq!(
+            control.take_profile_requests(),
+            vec![("work".to_string(), ControlRequest::SignInChanged)]
+        );
 
         // A pause is kept for the time the profile runs again.
         let ack = service.pause(Some("work"));

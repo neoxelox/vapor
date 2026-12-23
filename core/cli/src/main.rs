@@ -1124,6 +1124,10 @@ impl init_cmd::InitHost for NativeInitHost {
         }
     }
 
+    fn sign_in_changed(&mut self, profile: &str) {
+        ipc_cmd::sign_in_changed(profile);
+    }
+
     fn look(&mut self, request: &CloudRequest) -> CloudAnswer {
         cloud_cmd::ask(request)
     }

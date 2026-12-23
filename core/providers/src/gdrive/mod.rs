@@ -325,18 +325,33 @@ struct StoreLook {
     confirm: Duration,
 }
 
+/// Tokens of a sign-in, with the count of sign-in changes from before the
+/// read of the store that they come from. They stand only while the count
+/// is the same, so it does not matter how late a worker writes them into
+/// memory.
+#[derive(Clone)]
+struct HeldTokens {
+    tokens: StoredTokens,
+    changes: u64,
+}
+
+impl HeldTokens {
+    /// Whether the access token is not over, and not near its end.
+    fn is_fresh(&self) -> bool {
+        self.tokens.expires_at_ms > TokenManager::now_ms() + TOKEN_REFRESH_MARGIN_MS
+    }
+}
+
 struct TokenManager {
     config: GdriveConfig,
     secrets: Arc<dyn SecretStore>,
     transport: Arc<dyn HttpTransport>,
-    cached: Mutex<Option<StoredTokens>>,
+    cached: Mutex<Option<HeldTokens>>,
     look: Mutex<StoreLook>,
-    /// How often the engine said that the user signed out or in again,
-    /// and the count that the tokens in memory are of. With two numbers
-    /// the engine takes no lock: a worker can hold one for as long as
-    /// the store takes to answer.
+    /// How often the engine said that the user signed out or in again. A
+    /// number, so the engine takes no lock: a worker can hold one for as
+    /// long as the store takes to answer.
     sign_in_changes: AtomicU64,
-    followed_changes: AtomicU64,
     /// The refresh token Google last refused. While the secret store
     /// still holds it, a call fails without another token request; a
     /// new sign-in stores a different one and the next call uses it.
@@ -380,18 +395,8 @@ impl TokenManager {
     /// them. The store is the record of the sign-in: tokens that left
     /// it are not used again, and tokens of another sign-in take the
     /// place of the ones in memory.
-    fn cached_and_still_stored(&self) -> Result<Option<StoredTokens>, ProviderError> {
-        let changes = self.sign_in_changes.load(Ordering::SeqCst);
-        if self.followed_changes.swap(changes, Ordering::SeqCst) != changes {
-            self.forget_the_sign_in();
-            return Ok(None);
-        }
-        let Some(tokens) = self
-            .cached
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        else {
+    fn cached_and_still_stored(&self) -> Result<Option<HeldTokens>, ProviderError> {
+        let Some(held) = self.held() else {
             return Ok(None);
         };
         let now = std::time::Instant::now();
@@ -400,7 +405,7 @@ impl TokenManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if look.due.is_some_and(|due| now < due) {
-            return Ok(Some(tokens));
+            return Ok(Some(held));
         }
         let answer = self.secrets.get(&self.config.token_secret_name());
         // The next look counts from the answer. A store that took its
@@ -417,12 +422,12 @@ impl TokenManager {
                 }
                 Some(since) => {
                     look.due = Some(since + look.confirm);
-                    Ok(Some(tokens))
+                    Ok(Some(held))
                 }
                 None => {
                     look.missing_since = Some(now);
                     look.due = Some(now + look.confirm);
-                    Ok(Some(tokens))
+                    Ok(Some(held))
                 }
             },
             Ok(raw) => {
@@ -430,38 +435,75 @@ impl TokenManager {
                 look.missing_since = None;
                 match serde_json::from_str::<StoredTokens>(&raw) {
                     // Another sign-in: the next read takes it.
-                    Ok(stored) if stored.refresh_token != tokens.refresh_token => {
+                    Ok(stored) if stored.refresh_token != held.tokens.refresh_token => {
                         drop(look);
                         self.forget_the_sign_in();
                         Ok(None)
                     }
-                    _ => Ok(Some(tokens)),
+                    _ => Ok(Some(held)),
                 }
             }
             // The store did not answer (a locked keychain). It did not
             // say that the sign-in is gone.
             Err(_) => {
                 look.due = Some(answered + look.check);
-                Ok(Some(tokens))
+                Ok(Some(held))
             }
         }
     }
 
-    fn load(&self) -> Result<StoredTokens, ProviderError> {
-        if let Some(tokens) = self.cached_and_still_stored()? {
-            return Ok(tokens);
+    /// The tokens in memory, unless the user signed out or in again since
+    /// they were read: then they go.
+    fn held(&self) -> Option<HeldTokens> {
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cached.as_ref().is_some_and(|held| !self.stands(held)) {
+            // Under the lock: nobody has read the new sign-in yet.
+            *cached = None;
+            self.account.leave();
         }
-        self.read_store()
+        cached.clone()
     }
 
-    /// Reads the tokens from the secret store and keeps them in memory.
-    fn read_store(&self) -> Result<StoredTokens, ProviderError> {
-        let answer = loop {
+    /// Whether nobody signed out or in again since these tokens were read.
+    fn stands(&self, held: &HeldTokens) -> bool {
+        held.changes == self.sign_in_changes.load(Ordering::SeqCst)
+    }
+
+    /// Keeps tokens in memory, unless they are of a sign-in from before a
+    /// change: those would take the place of the new one.
+    fn keep(&self, held: &HeldTokens) {
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.stands(held) {
+            *cached = Some(held.clone());
+        }
+    }
+
+    fn load(&self) -> Result<HeldTokens, ProviderError> {
+        // The look into the store can take its time, and the user can sign
+        // out meanwhile.
+        if let Some(held) = self.cached_and_still_stored()?
+            && self.stands(&held)
+        {
+            return Ok(held);
+        }
+        let stored = self.read_store()?;
+        self.keep(&stored);
+        Ok(stored)
+    }
+
+    fn read_store(&self) -> Result<HeldTokens, ProviderError> {
+        let (changes, answer) = loop {
             let changes = self.sign_in_changes.load(Ordering::SeqCst);
             let answer = self.secrets.get(&self.config.token_secret_name());
             // An answer from before a change is about another sign-in.
             if self.sign_in_changes.load(Ordering::SeqCst) == changes {
-                break answer;
+                break (changes, answer);
             }
         };
         let raw = answer.map_err(|error| match error {
@@ -492,71 +534,78 @@ impl TokenManager {
                 self.sign_in_hint()
             ))
         })?;
-        *self
-            .cached
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tokens.clone());
         self.note_confirmed();
-        Ok(tokens)
+        Ok(HeldTokens { tokens, changes })
     }
 
-    fn store(&self, tokens: &StoredTokens) {
-        if let Ok(serialized) = serde_json::to_string(tokens)
-            && let Err(error) = self
-                .secrets
-                .set(&self.config.token_secret_name(), &serialized)
+    /// Writes the tokens of a refresh that came with a new refresh token,
+    /// which the next start of the daemon needs. Google gives the same one
+    /// on, so this write does not happen today. It goes only over the
+    /// sign-in with the `replaced` one: a store that the user emptied, or
+    /// that holds another sign-in, stays as it is.
+    fn store_in_place_of(&self, replaced: &str, held: &HeldTokens) {
+        let name = self.config.token_secret_name();
+        let is_replaced = self.secrets.get(&name).is_ok_and(|raw| {
+            serde_json::from_str::<StoredTokens>(&raw)
+                .is_ok_and(|stored| stored.refresh_token.as_deref() == Some(replaced))
+        });
+        if is_replaced
+            && self.stands(held)
+            && let Ok(serialized) = serde_json::to_string(&held.tokens)
+            && let Err(error) = self.secrets.set(&name, &serialized)
         {
             logging::warning(
                 "Could not persist refreshed Google Drive tokens",
                 &[("error", error.to_string())],
             );
         }
-        *self
-            .cached
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tokens.clone());
     }
 
     fn access_token(&self) -> Result<String, ProviderError> {
-        let tokens = self.load()?;
-        let now_ms = Self::now_ms();
-        if tokens.expires_at_ms > now_ms + TOKEN_REFRESH_MARGIN_MS {
-            return Ok(tokens.access_token);
+        let held = self.load()?;
+        if held.is_fresh() {
+            return Ok(held.tokens.access_token);
         }
         // One refresh at a time. Several workers find the token near its
         // end at the same moment; the first one asks, and the others
-        // take what it stored.
+        // take what it got.
         let _refreshing = self
             .refreshing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tokens = self.load()?;
-        if tokens.expires_at_ms > Self::now_ms() + TOKEN_REFRESH_MARGIN_MS {
-            return Ok(tokens.access_token);
+        let held = self.load()?;
+        if held.is_fresh() {
+            return Ok(held.tokens.access_token);
         }
-        self.force_refresh(&tokens)
+        self.force_refresh(&held)
     }
 
     /// A request with `rejected` as its access token got a 401. One
     /// refresh runs at a time: workers that were refused together wait
     /// here, and each one after the first takes the token the first
-    /// one stored.
+    /// one got.
     fn refresh_after_rejection(&self, rejected: &str) -> Result<String, ProviderError> {
         let _refreshing = self
             .refreshing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // The store is read again: another process may have stored a
-        // newer sign-in. The tokens in memory go only when the store
-        // answered. A store that cannot be asked says nothing, and the
-        // refresh token in memory is then the one to try.
-        let held = self
-            .cached
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        // newer sign-in. With the same one, the tokens in memory are the
+        // newer ones, because a refresh keeps its token there. They go
+        // only when the store answered. A store that cannot be asked says
+        // nothing, and the refresh token in memory is then the one to try.
+        let held = self.held();
         let current = match (self.read_store(), held) {
-            (Ok(stored), _) => stored,
+            (Ok(stored), Some(held))
+                if held.changes == stored.changes
+                    && held.tokens.refresh_token == stored.tokens.refresh_token =>
+            {
+                held
+            }
+            (Ok(stored), _) => {
+                self.keep(&stored);
+                stored
+            }
             (Err(error), Some(held))
                 if error.kind == vapor_shared::ProviderErrorKind::StoreUnavailable =>
             {
@@ -567,20 +616,23 @@ impl TokenManager {
                 return Err(error);
             }
         };
-        if current.access_token != rejected
-            && current.expires_at_ms > Self::now_ms() + TOKEN_REFRESH_MARGIN_MS
-        {
-            return Ok(current.access_token);
+        if current.tokens.access_token != rejected && current.is_fresh() {
+            return Ok(current.tokens.access_token);
         }
         self.force_refresh(&current)
     }
 
-    /// Refreshes the access token. When Google refuses the refresh
+    /// Refreshes the access token, and keeps the new one in memory. The
+    /// store holds the sign-in, and a refresh writes nothing there: such a
+    /// write could undo a sign-out or a new sign-in of that moment. A
+    /// daemon that starts asks for a token of its own.
+    ///
+    /// When Google refuses the refresh
     /// token, the cache is dropped so the next call reads the secret
     /// store again: that is how a daemon picks up a new
     /// `vapor auth login` without a restart.
-    fn force_refresh(&self, current: &StoredTokens) -> Result<String, ProviderError> {
-        let Some(refresh_token) = current.refresh_token.as_deref() else {
+    fn force_refresh(&self, current: &HeldTokens) -> Result<String, ProviderError> {
+        let Some(refresh_token) = current.tokens.refresh_token.as_deref() else {
             self.invalidate();
             return Err(ProviderError::authentication(format!(
                 "Google Drive access token expired and no refresh token is stored; {}",
@@ -600,14 +652,24 @@ impl TokenManager {
                 self.sign_in_hint()
             )));
         }
-        let refreshed = match oauth::refresh_tokens(
+        let answer = oauth::refresh_tokens(
             self.transport.as_ref(),
             &self.config.client_id,
             self.config.client_secret.as_deref(),
             refresh_token,
             Self::now_ms(),
-        ) {
-            Ok(refreshed) => refreshed,
+        );
+        if !self.stands(current) {
+            // The user signed out or in again while the refresh ran. After
+            // a sign-out the store gives the reason, and after a sign-in
+            // the next try uses the new one.
+            self.load()?;
+            return Err(ProviderError::transient(
+                "the sign-in of this profile changed during a token refresh",
+            ));
+        }
+        let tokens = match answer {
+            Ok(tokens) => tokens,
             Err(error) => {
                 if error.kind == vapor_shared::ProviderErrorKind::Authentication {
                     *self
@@ -620,43 +682,15 @@ impl TokenManager {
                 return Err(error);
             }
         };
-        // The store is read again before the write: the sign-in can
-        // have changed while the refresh ran.
-        match self.secrets.get(&self.config.token_secret_name()) {
-            // No tokens in the store: a sign-out, or a write of another
-            // process that is half done. To write the new tokens would
-            // sign the profile in again. They stay in memory until the
-            // next look at the store says which of the two it was.
-            Err(vapor_platform::SecretStoreError::NotFound(_)) => {
-                *self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(refreshed.clone());
-                let mut look = self
-                    .look
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let now = std::time::Instant::now();
-                let since = *look.missing_since.get_or_insert(now);
-                look.due = Some(since + look.confirm);
-                return Ok(refreshed.access_token);
-            }
-            // The store holds another sign-in. The tokens of this
-            // refresh belong to the one the user replaced.
-            Ok(raw)
-                if serde_json::from_str::<StoredTokens>(&raw)
-                    .is_ok_and(|stored| stored.refresh_token.as_deref() != Some(refresh_token)) =>
-            {
-                self.forget_the_sign_in();
-                return Err(ProviderError::transient(
-                    "the sign-in of this profile changed during a token refresh",
-                ));
-            }
-            _ => {}
+        let refreshed = HeldTokens {
+            tokens,
+            changes: current.changes,
+        };
+        if refreshed.tokens.refresh_token.as_deref() != Some(refresh_token) {
+            self.store_in_place_of(refresh_token, &refreshed);
         }
-        self.store(&refreshed);
-        self.note_confirmed();
-        Ok(refreshed.access_token)
+        self.keep(&refreshed);
+        Ok(refreshed.tokens.access_token)
     }
 
     fn sign_in_hint(&self) -> String {
@@ -2075,7 +2109,6 @@ impl GoogleDriveProvider {
                 transport,
                 cached: Mutex::new(None),
                 sign_in_changes: AtomicU64::new(0),
-                followed_changes: AtomicU64::new(0),
                 look: Mutex::new(StoreLook {
                     due: None,
                     missing_since: None,

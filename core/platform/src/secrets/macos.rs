@@ -2,8 +2,8 @@
 //!
 //! Every secret is one generic-password item in the user's login
 //! keychain: the service attribute is Vapor's namespace and the account
-//! attribute is the secret name, so `vapor auth login` from the CLI and a
-//! token refresh inside `vapord` read and write the same item.
+//! attribute is the secret name, so what `vapor auth login` writes is the
+//! item that `vapord` reads.
 //!
 //! Keychain items carry an access list naming the applications allowed
 //! to read them without a prompt. A new item is created with the calling

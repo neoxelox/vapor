@@ -87,6 +87,9 @@ pub trait InitHost {
     fn can_sign_in(&self, provider: &str) -> bool;
     /// Signs in to `provider` and gives the sign-in to store.
     fn sign_in(&mut self, provider: &str) -> Result<auth::NewSignIn, Refusal>;
+    /// Tells the daemon, if one runs, that the sign-in of a profile that
+    /// it has changed.
+    fn sign_in_changed(&mut self, profile: &str);
     /// Looks into the cloud once.
     fn look(&mut self, request: &CloudRequest) -> CloudAnswer;
     fn service(&mut self) -> ServiceState;
@@ -823,7 +826,11 @@ fn make_sign_in(
     .map_err(AuthError::from)?;
     auth::login_with(secrets.store, account, &watch, || {
         host.sign_in(&account.provider)
-    })
+    })?;
+    if is_a_profile {
+        host.sign_in_changed(&account.profile_id);
+    }
+    Ok(())
 }
 
 /// Signs in each account whose provider needs it and that holds no
@@ -1017,6 +1024,10 @@ mod tests {
                     code: constants::auth::REFUSAL_SIGN_IN_FAILED,
                     message,
                 })
+        }
+
+        fn sign_in_changed(&mut self, profile: &str) {
+            self.calls.push(format!("tell the daemon {profile}"));
         }
 
         fn look(&mut self, request: &CloudRequest) -> CloudAnswer {
@@ -1605,7 +1616,9 @@ mod tests {
             .run(&InitRequest::default(), None, &mut host)
             .expect("second run");
         assert!(report.initialized, "{report:?}");
-        assert_eq!(host.calls, ["sign-in gdrive", "service"]);
+        // A daemon that runs holds the profile for that sign-in.
+        let told = format!("tell the daemon {FIRST}");
+        assert_eq!(host.calls, ["sign-in gdrive", told.as_str(), "service"]);
     }
 
     #[test]

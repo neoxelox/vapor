@@ -39,7 +39,7 @@ extension AppShellViewModel {
       // The window says there that the sign-in is stored.
       openMainWindow(
         onProfile: profile, pane: AccessibilityID.Sidebar.overview, byUser: false)
-      // The daemon takes it at its next check of the cloud folder.
+      // The daemon checks the cloud folder with it now.
       healthMonitor.readNow { reading, _ in
         reading.isSettled
           && reading.status?.signInRequired.contains { $0.profileId == profile } != true

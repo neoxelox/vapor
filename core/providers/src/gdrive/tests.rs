@@ -7183,6 +7183,269 @@ fn a_sign_out_that_the_provider_is_told_of_stops_it_at_its_next_request() {
     );
 }
 
+/// What Google answers to a token refresh.
+const REFRESHED: &str = r#"{"access_token":"ya29.fresh","expires_in":3600}"#;
+
+/// The access token that the last request went with.
+fn bearer_of_the_last_request(transport: &ScriptedHttpTransport) -> String {
+    let requests = transport.recorded_requests();
+    let headers = &requests.last().expect("a request").headers;
+    let bearer = headers.iter().find(|(name, _)| name == "Authorization");
+    bearer.expect("an access token").1.clone()
+}
+
+/// A worker reads the tokens, the user signs out, another worker follows
+/// that, and only then the first one writes what it read into memory.
+#[test]
+fn tokens_that_a_worker_writes_into_memory_after_a_sign_out_are_not_used() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+    let read_before = provider.tokens.cached.lock().expect("cached").clone();
+    assert!(read_before.is_some());
+
+    secrets
+        .delete("auth.default.gdrive.token")
+        .expect("sign out");
+    provider.sign_in_changed();
+    provider
+        .ensure_cloud_root("/Vapor")
+        .expect_err("another worker follows the sign-out");
+    *provider.tokens.cached.lock().expect("cached") = read_before;
+
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, ROOT_LISTING);
+    let error = provider
+        .ensure_cloud_root("/Vapor")
+        .expect_err("signed out");
+    assert_eq!(error.kind, ProviderErrorKind::Authentication);
+    assert_eq!(transport.recorded_requests().len(), before, "no request");
+}
+
+/// The user signs out while a token refresh waits for Google, and the
+/// probe of the root follows the sign-out before the refresh ends.
+#[test]
+fn a_refresh_that_ends_after_a_sign_out_gives_no_token() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), 0);
+    let (tokens, store) = (provider.tokens.clone(), secrets.clone());
+    transport.while_request_runs(1, move || {
+        store.delete("auth.default.gdrive.token").expect("sign out");
+        tokens.sign_in_changes.fetch_add(1, Ordering::SeqCst);
+        tokens.load().map(drop).expect_err("the probe of the root");
+    });
+    transport.push_response(200, REFRESHED);
+    transport.push_response(200, ROOT_LISTING);
+
+    for _ in 0..2 {
+        let error = provider
+            .ensure_cloud_root("/Vapor")
+            .expect_err("signed out");
+        assert_eq!(error.kind, ProviderErrorKind::Authentication);
+    }
+    assert_eq!(transport.recorded_requests().len(), 1, "the refresh alone");
+    assert_eq!(secrets.list().expect("list"), Vec::<String>::new());
+}
+
+/// The user signs in to another account while a token refresh of the
+/// first one waits for Google.
+#[test]
+fn a_refresh_that_ends_after_a_new_sign_in_gives_no_token_of_the_old_one() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), 0);
+    let other = format!(
+        r#"{{"accessToken":"ya29.other","refreshToken":"1//other","expiresAtMs":{}}}"#,
+        u64::MAX / 2
+    );
+    let (tokens, store, new) = (provider.tokens.clone(), secrets.clone(), other.clone());
+    transport.while_request_runs(1, move || {
+        store
+            .set("auth.default.gdrive.token", &new)
+            .expect("sign in");
+        tokens.sign_in_changes.fetch_add(1, Ordering::SeqCst);
+    });
+    transport.push_response(200, REFRESHED);
+
+    let error = provider
+        .ensure_cloud_root("/Vapor")
+        .expect_err("the token belongs to the sign-in that was replaced");
+    assert_eq!(error.kind, ProviderErrorKind::Transient);
+    assert_eq!(
+        secrets.get("auth.default.gdrive.token").expect("tokens"),
+        other
+    );
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+    assert_eq!(bearer_of_the_last_request(&transport), "Bearer ya29.other");
+}
+
+/// A store in which the user signs out at a read, once `signs_out` is
+/// set, and the provider is told of it.
+#[derive(Default)]
+struct StoreThatIsEmptiedAtALook {
+    inner: InMemorySecretStore,
+    signs_out: Mutex<Option<Arc<TokenManager>>>,
+}
+
+impl SecretStore for StoreThatIsEmptiedAtALook {
+    fn get(&self, name: &str) -> Result<String, vapor_platform::SecretStoreError> {
+        if let Some(tokens) = self.signs_out.lock().expect("signs out").take() {
+            self.inner.delete(name)?;
+            tokens.sign_in_changes.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), vapor_platform::SecretStoreError> {
+        self.inner.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), vapor_platform::SecretStoreError> {
+        self.inner.delete(name)
+    }
+    fn list(&self) -> Result<Vec<String>, vapor_platform::SecretStoreError> {
+        self.inner.list()
+    }
+}
+
+/// A store that counts its writes.
+#[derive(Default)]
+struct StoreThatCountsWrites {
+    inner: InMemorySecretStore,
+    writes: std::sync::atomic::AtomicU32,
+}
+
+impl SecretStore for StoreThatCountsWrites {
+    fn get(&self, name: &str) -> Result<String, vapor_platform::SecretStoreError> {
+        self.inner.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), vapor_platform::SecretStoreError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), vapor_platform::SecretStoreError> {
+        self.inner.delete(name)
+    }
+    fn list(&self) -> Result<Vec<String>, vapor_platform::SecretStoreError> {
+        self.inner.list()
+    }
+}
+
+/// A write of a refresh can come right after the user signed out or in,
+/// and then it undoes that. So a refresh writes nothing.
+#[test]
+fn a_refresh_keeps_its_token_in_memory_and_writes_nothing() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(StoreThatCountsWrites::default());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), 0);
+    let signed_in = secrets.get("auth.default.gdrive.token").expect("tokens");
+    transport.push_response(200, REFRESHED);
+    for _ in 0..2 {
+        transport.push_response(200, ROOT_LISTING);
+        provider.ensure_cloud_root("/Vapor").expect("signed in");
+        assert_eq!(bearer_of_the_last_request(&transport), "Bearer ya29.fresh");
+        look_at_the_store_now(&provider, Duration::ZERO);
+    }
+    assert_eq!(transport.recorded_requests().len(), 3, "one refresh");
+    assert_eq!(
+        secrets.get("auth.default.gdrive.token").expect("tokens"),
+        signed_in
+    );
+    assert_eq!(
+        secrets.writes.load(Ordering::SeqCst),
+        1,
+        "the sign-in alone"
+    );
+}
+
+/// The access token in the store is an old one after a refresh. A request
+/// that Drive refuses later does not go again with that one.
+#[test]
+fn a_401_after_a_refresh_does_not_bring_the_stored_access_token_back() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport.clone(), secrets, u64::MAX / 2);
+    for (token, bearer) in [
+        ("ya29.second", "Bearer ya29.second"),
+        ("ya29.third", "Bearer ya29.third"),
+    ] {
+        transport.push_response(401, "");
+        transport.push_response(
+            200,
+            format!(r#"{{"access_token":"{token}","expires_in":3600}}"#),
+        );
+        transport.push_response(200, ROOT_LISTING);
+        provider.ensure_cloud_root("/Vapor").expect("signed in");
+        assert_eq!(bearer_of_the_last_request(&transport), bearer);
+    }
+    assert_eq!(transport.recorded_requests().len(), 6);
+    // Another request that Drive refused with the second token takes the
+    // third one, with no request of its own.
+    assert_eq!(
+        provider
+            .tokens
+            .refresh_after_rejection("ya29.second")
+            .expect("the token of the refresh before"),
+        "ya29.third"
+    );
+    assert_eq!(transport.recorded_requests().len(), 6);
+}
+
+/// A new refresh token has to last over a restart, so that one is
+/// written, and only over the sign-in that it takes the place of.
+#[test]
+fn a_new_refresh_token_is_written_over_the_one_that_it_replaces() {
+    const REPLACED: &str =
+        r#"{"access_token":"ya29.fresh","refresh_token":"1//next","expires_in":3600}"#;
+    const OTHER: &str = r#"{"accessToken":"ya29.other","refreshToken":"1//other","expiresAtMs":1}"#;
+    const NAME: &str = "auth.default.gdrive.token";
+    type Change = fn(&InMemorySecretStore);
+    let changes: [(Change, Option<&str>); 3] = [
+        (|_| {}, Some("1//next")),
+        (|store| store.delete(NAME).expect("sign out"), None),
+        (
+            |store| store.set(NAME, OTHER).expect("sign in"),
+            Some("1//other"),
+        ),
+    ];
+    for (change, refresh_token) in changes {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let provider = provider_signed_in_until(transport.clone(), secrets.clone(), 0);
+        let store = secrets.clone();
+        transport.while_request_runs(1, move || change(&store));
+        transport.push_response(200, REPLACED);
+        transport.push_response(200, ROOT_LISTING);
+        provider.ensure_cloud_root("/Vapor").expect("the refresh");
+        let stored = secrets.get(NAME).ok().map(|tokens| {
+            let tokens: StoredTokens = serde_json::from_str(&tokens).expect("tokens");
+            tokens.refresh_token.expect("a refresh token")
+        });
+        assert_eq!(stored.as_deref(), refresh_token);
+    }
+}
+
+/// A look into the store that is slow, while the user signs out.
+#[test]
+fn a_sign_out_during_a_look_into_the_store_counts_for_that_look_too() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(StoreThatIsEmptiedAtALook::default());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+    let before = transport.recorded_requests().len();
+    *secrets.signs_out.lock().expect("signs out") = Some(provider.tokens.clone());
+    look_at_the_store_now(&provider, Duration::from_secs(2));
+    transport.push_response(200, ROOT_LISTING);
+    let error = provider
+        .ensure_cloud_root("/Vapor")
+        .expect_err("signed out");
+    assert_eq!(error.kind, ProviderErrorKind::Authentication);
+    assert_eq!(transport.recorded_requests().len(), before, "no request");
+}
+
 /// The engine says it on the tick thread, and a worker can wait for a
 /// store that takes its time.
 #[test]
@@ -7352,46 +7615,29 @@ fn a_store_that_answers_late_is_not_asked_again_at_once() {
     );
 }
 
-/// What a store does at a chosen read, as another process that acts at
-/// that moment makes it.
-enum AtThatRead {
-    /// `vapor auth logout`.
-    SignOut,
-    /// `vapor auth login` with another account.
-    SignIn(String),
-    /// A keychain that is locked from then on.
-    StopAnswering,
-}
-
-struct StoreThatChanges {
+/// A keychain that is locked after some reads.
+struct StoreThatLocks {
     inner: InMemorySecretStore,
     reads_before: std::sync::Mutex<u32>,
-    at_that_read: AtThatRead,
     stopped: std::sync::atomic::AtomicBool,
 }
 
-impl StoreThatChanges {
-    fn new(reads_before: u32, at_that_read: AtThatRead) -> Self {
+impl StoreThatLocks {
+    fn new(reads_before: u32) -> Self {
         Self {
             inner: InMemorySecretStore::new(),
             reads_before: std::sync::Mutex::new(reads_before),
-            at_that_read,
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
-impl SecretStore for StoreThatChanges {
+impl SecretStore for StoreThatLocks {
     fn get(&self, name: &str) -> Result<String, vapor_platform::SecretStoreError> {
         let mut left = self.reads_before.lock().expect("reads");
         if *left == 0 {
-            match &self.at_that_read {
-                AtThatRead::SignOut => self.inner.delete(name)?,
-                AtThatRead::SignIn(tokens) => self.inner.set(name, tokens)?,
-                AtThatRead::StopAnswering => self
-                    .stopped
-                    .store(true, std::sync::atomic::Ordering::SeqCst),
-            }
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         *left = left.saturating_sub(1);
         if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
@@ -7413,81 +7659,10 @@ impl SecretStore for StoreThatChanges {
 }
 
 #[test]
-fn a_refresh_that_ends_after_a_sign_out_does_not_write_the_tokens_back() {
-    let transport = Arc::new(ScriptedHttpTransport::new());
-    // The first read gives the tokens, which are at their end. The
-    // user signs out while the refresh runs.
-    let secrets = Arc::new(StoreThatChanges::new(1, AtThatRead::SignOut));
-    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), 0);
-    transport.push_response(200, r#"{"access_token":"ya29.fresh","expires_in":3600}"#);
-    // The call that asked for the refresh still goes: one empty look
-    // is not yet a sign-out.
-    transport.push_response(200, ROOT_LISTING);
-    provider
-        .ensure_cloud_root("/Vapor")
-        .expect("the call of the refresh");
-    assert_eq!(
-        secrets.inner.list().expect("list"),
-        Vec::<String>::new(),
-        "the new tokens are not written into a store the user emptied"
-    );
-
-    // The next look confirms the sign-out.
-    look_at_the_store_now(&provider, Duration::ZERO);
-    let before = transport.recorded_requests().len();
-    let error = provider
-        .ensure_cloud_root("/Vapor")
-        .expect_err("signed out");
-    assert_eq!(error.kind, ProviderErrorKind::Authentication);
-    assert_eq!(transport.recorded_requests().len(), before);
-    assert_eq!(secrets.inner.list().expect("list"), Vec::<String>::new());
-}
-
-#[test]
-fn a_refresh_does_not_write_an_old_sign_in_over_a_new_one() {
-    let transport = Arc::new(ScriptedHttpTransport::new());
-    // The user signs in with another account while the refresh of the
-    // first one runs.
-    let other = format!(
-        r#"{{"accessToken":"ya29.other","refreshToken":"1//other","expiresAtMs":{}}}"#,
-        u64::MAX / 2
-    );
-    let secrets = Arc::new(StoreThatChanges::new(1, AtThatRead::SignIn(other.clone())));
-    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), 0);
-    transport.push_response(200, r#"{"access_token":"ya29.fresh","expires_in":3600}"#);
-
-    let error = provider
-        .ensure_cloud_root("/Vapor")
-        .expect_err("the tokens of the refresh belong to the sign-in that was replaced");
-    assert_eq!(error.kind, ProviderErrorKind::Transient);
-    assert_eq!(
-        secrets
-            .inner
-            .get("auth.default.gdrive.token")
-            .expect("tokens"),
-        other,
-        "the store keeps the new sign-in"
-    );
-
-    // The next call uses the new sign-in.
-    transport.push_response(200, ROOT_LISTING);
-    provider.ensure_cloud_root("/Vapor").expect("signed in");
-    assert!(
-        transport
-            .recorded_requests()
-            .last()
-            .expect("a request")
-            .headers
-            .iter()
-            .any(|(name, value)| name == "Authorization" && value == "Bearer ya29.other")
-    );
-}
-
-#[test]
 fn a_store_that_does_not_answer_does_not_sign_the_profile_out() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     // The keychain locks after the first read.
-    let secrets = Arc::new(StoreThatChanges::new(1, AtThatRead::StopAnswering));
+    let secrets = Arc::new(StoreThatLocks::new(1));
     let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
     transport.push_response(200, ROOT_LISTING);
     provider.ensure_cloud_root("/Vapor").expect("signed in");
@@ -7506,7 +7681,7 @@ fn a_store_that_cannot_be_asked_at_the_start_is_tried_again_and_asks_for_no_sign
     let transport = Arc::new(ScriptedHttpTransport::new());
     // The keychain is locked when the daemon starts, before the user
     // unlocks it.
-    let secrets = Arc::new(StoreThatChanges::new(u32::MAX, AtThatRead::StopAnswering));
+    let secrets = Arc::new(StoreThatLocks::new(u32::MAX));
     let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
     secrets
         .stopped
@@ -7537,7 +7712,7 @@ fn a_store_that_cannot_be_asked_at_the_start_is_tried_again_and_asks_for_no_sign
 fn a_401_while_the_store_cannot_be_asked_refreshes_with_the_tokens_in_memory() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     // The keychain locks after the first read.
-    let secrets = Arc::new(StoreThatChanges::new(1, AtThatRead::StopAnswering));
+    let secrets = Arc::new(StoreThatLocks::new(1));
     let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
     transport.push_response(401, "");
     transport.push_response(200, r#"{"access_token":"ya29.fresh","expires_in":3600}"#);
