@@ -130,6 +130,9 @@ public struct ProfilesPane: Equatable, Sendable {
     /// it is.
     case signedIn(email: String?)
     case signedOut
+    /// Somebody is signed in, and the cloud did not say who: there is no
+    /// route to it, or it does not answer now.
+    case unreached(reason: String)
     case failed(reason: String)
   }
 

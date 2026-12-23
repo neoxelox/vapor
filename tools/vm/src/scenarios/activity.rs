@@ -211,7 +211,7 @@ fn stop_daemon(ctx: &Ctx) -> Result<(), Failure> {
 
 // -- The pane ---------------------------------------------------------
 
-fn open_activity(ctx: &Ctx) -> Result<(), Failure> {
+pub fn open_activity(ctx: &Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     ctx.app()
         .click(SIDEBAR_ACTIVITY, Some(MAIN_WINDOW))
@@ -232,7 +232,7 @@ fn nodes(ctx: &Ctx, selector: &str) -> Option<Vec<Node>> {
 }
 
 /// The messages that the pane shows, from the top.
-fn shown(ctx: &Ctx) -> Option<Vec<String>> {
+pub fn shown(ctx: &Ctx) -> Option<Vec<String>> {
     Some(
         nodes(ctx, EVENT_MESSAGE)?
             .iter()

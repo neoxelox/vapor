@@ -89,6 +89,12 @@ public struct ActionFailure: Equatable, Codable, Sendable {
   }
 }
 
+/// A list of ignore rules got another content in `vapor.json` while the
+/// user edited it in Settings, so the save would drop what is there.
+public struct IgnoreRulesChanged: Error, Equatable {
+  public init() {}
+}
+
 extension VaporLocalizedCatalog {
   /// Why an action failed, for a person: the words of the CLI when it
   /// gave any, and the app's own when it could not, or when those of the
@@ -97,6 +103,9 @@ extension VaporLocalizedCatalog {
     if error is DaemonStartPaused {
       return formatted(
         "failure_reason_crash_loop_paused_format", text("menubar_acknowledge_crash_loop_pause"))
+    }
+    if error is IgnoreRulesChanged {
+      return text("failure_reason_ignore_rules_changed")
     }
     if let refused = error as? AnswerRefused {
       switch refused.code {

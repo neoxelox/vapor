@@ -114,6 +114,9 @@ still hold their installers.
   app and the installer on a clean macOS host every release cycle.
   Tier VM `V143` checks the jobs and the login item across an update
   and a rollback (N-1 → N → N-1).
+- `macos.md` MT-13: the owner's test by hand of what no guest can show.
+  It comes last, when almost all of the other tasks of the app are
+  done.
 
 ### Wave 11: Headless and server use
 

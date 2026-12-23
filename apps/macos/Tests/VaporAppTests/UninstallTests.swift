@@ -196,7 +196,7 @@ func whileTheCommandRunsSettingsReadsNothingAndChangesNothing() async throws {
   var shown = app.viewModel.trashSettings
   shown.retentionDays += 23
   app.viewModel.trashSettings = shown
-  app.viewModel.readSettingGroups()
+  app.viewModel.settingsWindowOpened()
   #expect(app.viewModel.trashSettings == shown)
   await app.settle()
   await app.settle()

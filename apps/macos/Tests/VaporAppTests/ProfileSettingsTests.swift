@@ -170,6 +170,45 @@ func aProfileWithNoSignInOffersOneAndASignOutAsksFirst() async throws {
   #expect(app.viewModel.account(of: work) == .signedOut, "the account is read again")
 }
 
+/// The cloud is away, and the sign-in on this device is not: it can go.
+@MainActor
+@Test(arguments: [
+  VaporConstants.Profile.accountUnreachable, VaporConstants.Profile.accountRateLimited,
+  VaporConstants.Profile.accountNoAnswer,
+])
+func aSignInWhoseCloudIsAwayCanBeRemoved(code: String) async throws {
+  let app = try await ProfilesApp(accounts: ["work": "alice@example.com"])
+  app.controller.failures["account(work)"] = VaporCLIServiceError.refused(
+    arguments: [], code: code, reason: "Google Drive is away")
+  app.viewModel.selectSettingsProfile("work")
+  await app.settle()
+  #expect(app.viewModel.account(of: work) == .unreached(reason: "Google Drive is away"))
+
+  app.viewModel.askSignOut(of: work)
+  #expect(app.viewModel.profilesPane.question == .signOut(work, email: nil))
+  app.controller.failures["account(work)"] = nil
+  app.viewModel.confirmProfileQuestion()
+  await app.settle()
+  #expect(app.count("sign-out(work)") == 1)
+  #expect(app.viewModel.account(of: work) == .signedOut)
+}
+
+/// Whether somebody is signed in is not known, so there is nothing to
+/// offer.
+@MainActor
+@Test
+func anAccountFailureThatNamesNoSignInOffersNoSignOut() async throws {
+  let app = try await ProfilesApp()
+  app.controller.failures["account(work)"] = VaporCLIServiceError.refused(
+    arguments: [], code: "store-unavailable", reason: "the keychain is locked")
+  app.viewModel.selectSettingsProfile("work")
+  await app.settle()
+  #expect(app.viewModel.account(of: work) == .failed(reason: "the keychain is locked"))
+
+  app.viewModel.askSignOut(of: work)
+  #expect(app.viewModel.profilesPane.question == nil)
+}
+
 @MainActor
 @Test
 func aRenameSendsTheNameOnceAndNeverAnEmptyOne() async throws {
@@ -1123,7 +1162,7 @@ func theWindowShowsWhatACommandWroteWhileTheAppRan() async throws {
   try app.writeConfiguration(#"{"trash": {"retentionDays": 14}}"#)
   #expect(app.viewModel.trashSettings.retentionDays == 7)
 
-  app.viewModel.readSettingGroups()
+  app.viewModel.settingsWindowOpened()
 
   #expect(app.viewModel.trashSettings.retentionDays == 14)
 }

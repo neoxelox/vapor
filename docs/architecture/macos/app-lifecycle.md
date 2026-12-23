@@ -358,8 +358,9 @@ plain alert, because a sign-in brings back what it removes.
 
 A control of General, Ignore Rules, or Trash writes one field of its
 group of `vapor.json`, under the lock of the file, and keeps every other
-field. The daemon takes each of them live. The window reads the three
-groups again from the file each time it opens.
+field. The daemon takes each of them live. When the window opens, the
+app reads the file again if it changed since the last read, as it does
+with each read of the daemon.
 
 While "Uninstall Vapor…" runs its command, the whole window is off, and
 no read or change of a tab starts the CLI or writes a file: also not one
@@ -429,8 +430,11 @@ The Profiles tab reads more than a read of the daemon gives:
   --json`: one time for each profile while the window is open, and
   again after a sign-in, a sign-out, or a change of the provider. A
   provider whose cloud folder is on the device (`cloudOnDevice` of
-  `vapor providers --json`) has no account, and the app asks nothing. The address of the account never
-  goes into the log of the app.
+  `vapor providers --json`) has no account, and the app asks nothing.
+  The address of the account never goes into the log of the app. When
+  the cloud cannot say whose account it is (`unreachable`,
+  `rate-limited`, `no-answer`), the row gives the reason and still
+  offers Sign Out, which needs no cloud.
 - The removals that are not over, from `vapor profiles list --json`:
   when the tab opens, after a removal, and, while one is listed, with
   each read of the daemon that no further read follows. The app tries

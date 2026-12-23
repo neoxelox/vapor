@@ -91,11 +91,6 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 `docs/architecture/testing-strategy.md`. macOS-specific scope lives in
 `docs/plans/macos.md §7.1`.
 
-- [ ] MT-2 Tier VM scenarios that the first version does not have
-      (`docs/development/vm-verification.md`): the consent of Sign In
-      in the browser, the configuration issue box, the ignore rules
-      editor and the language picker of Settings, the action Sync Now,
-      and the login item approval hint.
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg
@@ -106,6 +101,20 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       --token -` takes it inside a guest. Decide with the
       owner whether it is a leg of `./scripts/release.sh` next to the
       Drive leg of Tier E2E (`./scripts/e2e.sh --provider gdrive`).
+- [ ] MT-13 The test by hand of what no guest can show. It is one of
+      the last tasks of the Mac app: the owner does it one time, on a
+      Mac of their own, when almost all of the other tasks are done, so
+      that the test covers the most complete version (owner,
+      2026-12-23). An agent gives the installer and the steps, and
+      writes down the result.
+      1. A local folder in Documents, one in Desktop, and one in
+         Downloads: what macOS asks for each, and what Vapor shows
+         after a "no". A guest has System Integrity Protection off, and
+         macOS asks nothing there. Optional, when an external disk is at
+         hand: the same two questions for a local folder on it.
+      2. A sign-in in the browser with the real consent page of Google
+         and the test account. The suite has no Internet, and Google
+         checks for a person.
 
 ## Backlog
 

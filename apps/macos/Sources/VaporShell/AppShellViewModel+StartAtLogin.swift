@@ -25,7 +25,7 @@ extension AppShellViewModel {
       self.autoLaunchChangesInProgress -= 1
       switch outcome {
       case .success(let result):
-        self.clearConfigurationIssueIfResolved()
+        self.readChangedConfiguration()
         // The setting changed, and the daemon is what did not start.
         self.reportPausedStart(result, of: .bootstrap)
         self.logger.info(

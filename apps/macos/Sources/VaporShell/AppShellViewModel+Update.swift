@@ -110,9 +110,11 @@ extension AppShellViewModel {
   /// The new app opens no window, so a window of this one would vanish
   /// in front of the user, with what was typed into it. A window that was
   /// asked for counts from the request: SwiftUI can take a second to put
-  /// it on the screen.
+  /// it on the screen. The new app takes the daemon as it is, so a start
+  /// that waits for the repair of `vapor.json` comes first.
   private func mayEndForUpdate(_ starter: any InstalledAppStarting) -> Bool {
     let isInUse = hasOpenWindow || settingsWereOpened || starter.isInUse
-    return !isInUse && !isQuitting && signInCancellations.isEmpty && uninstallFlow == .idle
+    return !isInUse && !isQuitting && !startWaitsForTheRepair && signInCancellations.isEmpty
+      && uninstallFlow == .idle
   }
 }

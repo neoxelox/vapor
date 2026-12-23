@@ -1186,6 +1186,10 @@ for what is already granted nor acts on what is not.
   `tccutil`; and no script that drives System Settings. A command that
   reads a setting is fine. Work that must change a setting runs in a
   Tier VM guest (§9.9).
+- Never stop a process of the contributor's machine by a pattern or
+  by a name (`pkill`, `killall`), with any option. An agent stops only
+  a job that its own session started, by its process id (owner,
+  2026-12-23).
 
 ## 11) Definition of done
 

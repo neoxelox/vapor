@@ -31,28 +31,32 @@ extension AppShellViewModel {
     state.postIgnoreRules = rules
   }
 
+  /// Saves the lists that the user changed, and only those. A list that
+  /// got another content in the file since the edit began is not written
+  /// the first time: the user learns of it, and a second save replaces it.
   public func saveIgnoreRuleSettings() {
-    let preIgnoreRules = VaporConfiguration.rules(fromEditorText: state.preIgnoreRules)
-    let postIgnoreRules = VaporConfiguration.rules(fromEditorText: state.postIgnoreRules)
-    state.preIgnoreRules = VaporConfiguration.editorText(for: preIgnoreRules)
-    state.postIgnoreRules = VaporConfiguration.editorText(for: postIgnoreRules)
-
-    // The button saves two lists, and only one may have changed: the
-    // other one can still be the default, which is never written.
-    var changedKeys: Set<String> = []
-    if preIgnoreRules != configuration.preIgnoreRules {
-      changedKeys.insert(VaporConstants.ConfigKeys.preIgnoreRules)
-    }
-    if postIgnoreRules != configuration.postIgnoreRules {
-      changedKeys.insert(VaporConstants.ConfigKeys.postIgnoreRules)
-    }
-    guard !changedKeys.isEmpty else {
+    // A hand edit of the last seconds counts too.
+    readChangedConfiguration()
+    let edited = Self.ignoreRuleLists.filter(hasUnsavedRules)
+    guard !edited.isEmpty else {
       return
     }
-
-    _ = save(.ignoreRules, changedKeys) {
-      $0.preIgnoreRules = preIgnoreRules
-      $0.postIgnoreRules = postIgnoreRules
+    let changedInTheFile = edited.filter { self[keyPath: $0.base] != rulesInTheFile($0) }
+    guard changedInTheFile.isEmpty else {
+      for list in changedInTheFile {
+        self[keyPath: list.base] = rulesInTheFile(list)
+      }
+      report(IgnoreRulesChanged(), of: .ignoreRules)
+      return
+    }
+    let rules = edited.map { VaporConfiguration.rules(fromEditorText: state[keyPath: $0.text]) }
+    let isSaved = save(.ignoreRules, Set(edited.map(\.key))) {
+      for (list, rules) in zip(edited, rules) {
+        $0[keyPath: list.rules] = rules
+      }
+    }
+    if isSaved {
+      edited.forEach(showRulesOfTheFile)
     }
   }
 
@@ -134,20 +138,6 @@ extension AppShellViewModel {
       .bool(enabled))
   }
 
-  /// The trash and the limits as `vapor.json` holds them now: the
-  /// window shows what a command changed while the app ran. While an
-  /// uninstall runs, the window shows what it read last.
-  public func readSettingGroups() {
-    guard mayUseTheRuntimeDirectory else {
-      return
-    }
-    let groups = configurationStore.loadResult().configuration.additionalKeys
-    for key in [trashGroup, limitsGroup, VaporConstants.ConfigKeys.idleBoost] {
-      configuration.additionalKeys[key] = groups[key]
-    }
-    showSettingGroups()
-  }
-
   private var trashGroup: String { VaporConstants.ConfigKeys.trash }
   private var limitsGroup: String { VaporConstants.ConfigKeys.resourceLimits }
 
@@ -167,6 +157,7 @@ extension AppShellViewModel {
     do {
       configuration.additionalKeys[group] = try configurationStore.saveField(
         field, of: group, as: value)
+      readChangedConfiguration()
     } catch {
       report(error, of: action)
     }
@@ -202,7 +193,7 @@ extension AppShellViewModel {
       return false
     }
     configuration = changed
-    clearConfigurationIssueIfResolved()
+    readChangedConfiguration()
     return true
   }
 
@@ -212,21 +203,120 @@ extension AppShellViewModel {
     state.effectiveLanguageCode = localization.effectiveLanguageCode
   }
 
-  /// After a save, the banner reflects the file as it is now: a value the
-  /// save did not touch can still be invalid.
-  func clearConfigurationIssueIfResolved() {
-    guard state.configurationIssuePath != nil || state.configurationIssueReason != nil else {
-      return
+  /// Shows what `configuration` holds: at the start, and when
+  /// `vapor.json` changed.
+  func showConfiguration() {
+    // A toggle that runs shows what the user asked for.
+    if autoLaunchChangesInProgress == 0 {
+      state.autoLaunchEnabled = configuration.autoLaunch
     }
+    state.useGitignore = configuration.useGitignore
+    state.useVaporignore = configuration.useVaporignore
+    Self.ignoreRuleLists.forEach(showRulesOfTheFile)
+    state.language = configuration.language
+    state.effectiveLanguageCode = localization.effectiveLanguageCode
+  }
 
-    let issue = configurationStore.loadResult().issue
-    state.configurationIssuePath = issue?.configPath
-    state.configurationIssueReason = issue?.reason
-    if issue == nil {
-      // The issue hid what the daemon does; ask it.
-      state.syncState = .checking
+  /// Reads `vapor.json` again when it changed since the app read it, and
+  /// returns whether an issue of the file ended. Each read of the daemon
+  /// asks, so the app shows within one of them what a user or a command
+  /// wrote, and so does each save of the app.
+  @discardableResult
+  func readChangedConfiguration() -> Bool {
+    guard mayUseTheRuntimeDirectory, configurationStore.hasChangedSinceTheLastRead else {
+      return false
+    }
+    let hadIssue = state.hasConfigurationIssue
+    let loaded = configurationStore.loadResult()
+    // A file that broke holds nothing to take: the app goes on with what
+    // it read last, as the daemon does.
+    if !loaded.isUnreadable {
+      take(loaded.configuration)
+    }
+    show(loaded.issue)
+    guard hadIssue, loaded.issue == nil else {
+      return false
+    }
+    logger.info("The issue of vapor.json ended")
+    // What did not work with the broken file says nothing about this one,
+    // and the issue hid what the daemon does.
+    state.actionFailure = nil
+    state.syncState = .checking
+    state.syncDetail = nil
+    if startWaitsForTheRepair {
+      startSync()
+    } else {
       healthMonitor.readNow()
     }
+    return true
+  }
+
+  /// Shows what is wrong with `vapor.json`, or that nothing is.
+  func show(_ issue: VaporConfigurationLoadIssue?) {
+    state.configurationIssuePath = issue?.configPath
+    state.configurationIssueReason = issue.map { $0.sentence.map(localized) ?? $0.reason }
+    if issue != nil {
+      state.syncState = .error
+      state.syncDetail = state.configurationIssueReason
+    }
+  }
+
+  /// Takes the file as a new start does: a save writes over what the user
+  /// has in the file when the app works on something older. A rule list
+  /// with an edit that is not saved keeps the edit, and what it began
+  /// from.
+  private func take(_ fresh: VaporConfiguration) {
+    let drafts = Self.ignoreRuleLists
+      .filter {
+        state[keyPath: $0.text]
+          != VaporConfiguration.editorText(for: configuration[keyPath: $0.rules])
+      }
+      .map { (list: $0, text: state[keyPath: $0.text], base: self[keyPath: $0.base]) }
+    configuration = fresh
+    localization = localizationStore.resolve(languageCode: fresh.language)
+    showConfiguration()
+    showSettingGroups()
+    for draft in drafts {
+      state[keyPath: draft.list.text] = draft.text
+      // The file can have come to the same rules as the edit.
+      if hasUnsavedRules(draft.list) {
+        self[keyPath: draft.list.base] = draft.base
+      }
+    }
+  }
+
+  // MARK: The two lists of ignore rules
+
+  /// One list: its key in `vapor.json`, its rules in the configuration,
+  /// its text in the editor, and the rules that the text began from.
+  struct IgnoreRuleList {
+    let key: String
+    let rules: WritableKeyPath<VaporConfiguration, [String]>
+    let text: WritableKeyPath<AppShellState, String>
+    let base: ReferenceWritableKeyPath<AppShellViewModel, [String]>
+  }
+
+  static let ignoreRuleLists = [
+    IgnoreRuleList(
+      key: VaporConstants.ConfigKeys.preIgnoreRules, rules: \.preIgnoreRules,
+      text: \.preIgnoreRules, base: \.preIgnoreRulesBase),
+    IgnoreRuleList(
+      key: VaporConstants.ConfigKeys.postIgnoreRules, rules: \.postIgnoreRules,
+      text: \.postIgnoreRules, base: \.postIgnoreRulesBase),
+  ]
+
+  private func rulesInTheFile(_ list: IgnoreRuleList) -> [String] {
+    VaporConfiguration.trimmed(configuration[keyPath: list.rules])
+  }
+
+  func hasUnsavedRules(_ list: IgnoreRuleList) -> Bool {
+    VaporConfiguration.rules(fromEditorText: state[keyPath: list.text]) != rulesInTheFile(list)
+  }
+
+  private func showRulesOfTheFile(_ list: IgnoreRuleList) {
+    state[keyPath: list.text] = VaporConfiguration.editorText(
+      for: configuration[keyPath: list.rules])
+    self[keyPath: list.base] = rulesInTheFile(list)
   }
 
   private static func normalizedLanguage(_ language: String) -> String {

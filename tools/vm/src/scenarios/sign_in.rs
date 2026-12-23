@@ -1,8 +1,9 @@
 //! The browser sign-in that a user starts from the app: the button
 //! works while a sign-in waits, each profile has its own, the app comes
-//! back when the browser is done, and no command outlives what started
-//! it. The guest has no route to the Internet, so a page of Google that
-//! has to answer is a stand-in in the guest (`google.py`).
+//! back when the browser is done, no command outlives what started it,
+//! and the Profiles tab of Settings signs a profile in and out. The
+//! guest has no route to the Internet, so a page of Google that has to
+//! answer is a stand-in in the guest (`google.py`).
 
 use std::fs;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use vapor_e2e::wait::{hold_for, wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_platform::secrets::LOCKED_LOGIN_KEYCHAIN;
-use vapor_shared::constants::env;
+use vapor_shared::constants::{auth, env, folders};
 
 use super::keychain::{
     FAKE_CLIENT_ID, FAKE_CLIENT_SECRET, GUEST_PASSWORD, LOGIN_KEYCHAIN, restart_daemon,
@@ -18,9 +19,9 @@ use super::keychain::{
 };
 use crate::guest::guest_results;
 use crate::scenario::{
-    APP_BUNDLE_ID, Ctx, GuestKind, MAIN_WINDOW, MENU_QUIT, NOTICE_ACTION_FAILURE,
+    APP_BUNDLE_ID, Ctx, GuestKind, MAIN_WINDOW, MENU_QUIT, MENU_SETTINGS, NOTICE_ACTION_FAILURE,
     NOTICE_SIGN_IN_BUTTON, OVERVIEW_STATUS, PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT,
-    Scenario, Start,
+    Scenario, SettingsTab, Start,
 };
 use crate::ui::{self, Node, Ui};
 
@@ -54,11 +55,32 @@ pub fn scenarios() -> Vec<Scenario> {
             guest: GuestKind::Shared(Start::Unconfigured),
             run: quit_ends_a_sign_in,
         },
+        Scenario {
+            id: "V146",
+            name: "sign-in-and-out-in-settings",
+            proves: "in the Profiles tab of Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in; while Drive cannot be reached the account row says so and still offers Sign Out; with Drive there it names the account, and Sign Out asks first, signs the profile out, and offers Sign In again",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: sign_in_and_out_in_settings,
+        },
     ]
 }
 
 const NOTICE_SIGN_IN_PROGRESS: &str = "id=notice.sign-in-progress";
 const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
+const PROFILES_TAB: &str = "id=settings.tab.profiles";
+const PROFILE_NAME: &str = "id=settings.profile.name";
+const ACCOUNT: &str = "id=settings.profile.account";
+const SIGN_IN: &str = "id=settings.profile.sign-in";
+const SIGN_OUT: &str = "id=settings.profile.sign-out";
+/// The question of the Profiles tab, which macOS puts over the window.
+const QUESTION: &str = "role=AXSheet";
+const CONFIRM: &str = "id=settings.profile.confirm";
+/// The address of the account that `google.py drive` gives.
+const ACCOUNT_ADDRESS: &str = "vapor-vm@example.com";
+/// How long the account row takes at most: the look into the cloud up to
+/// its own limit, and then the app with the answer.
+const ACCOUNT_TIMEOUT: Duration =
+    Duration::from_secs(folders::LOOK_TIMEOUT_SECONDS + READ_TIMEOUT.as_secs());
 
 /// A profile of a scenario: its id, and its name in the app.
 type Profile = (&'static str, &'static str);
@@ -409,4 +431,172 @@ fn front_app(ctx: &Ctx) -> Option<String> {
     let script = "id of app (path to frontmost application as text)";
     let output = ctx.guest.sh_ok(&format!("osascript -e '{script}'")).ok()?;
     Some(output.trim().to_string())
+}
+
+fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
+    fs::write(ctx.dir().join("google.py"), GOOGLE)?;
+    let result = with_profiles_that_ask(ctx, &[HOME], |ctx| {
+        google(ctx, "start")?;
+        open_profiles_tab(ctx)?;
+        let signed_out = filled(ctx, "profiles_settings_signed_out_format", "Google Drive")?;
+        wait_account(ctx, &signed_out, |text| text == signed_out)?;
+        ctx.shot("signed-out")?;
+
+        press_settings_sign_in(ctx)?;
+        google(ctx, "deny")?;
+        let refused = filled(ctx, "action_failed_sign_in_format", "")?;
+        let reason = ctx.app().wait(
+            NOTICE_ACTION_FAILURE,
+            Some(PROFILES_TAB),
+            READ_TIMEOUT,
+            "the reason of the refused sign-in under its button",
+            // The code that Google gives for a person who says no.
+            |node| node.text().starts_with(&refused) && node.text().contains("access_denied"),
+        )?;
+        ctx.note(format!("under Sign In: {}", reason.text()));
+        ensure!(
+            sign_in_state(ctx, HOME.0)? == auth::STATE_SIGNED_OUT,
+            "a refused sign-in signed the profile in"
+        );
+        open_profiles_tab(ctx)?;
+        ctx.shot("refused")?;
+
+        // An accepted sign-in brings the main window to the front, and
+        // the user goes back to Settings.
+        press_settings_sign_in(ctx)?;
+        google(ctx, "accept")?;
+        wait_for_the_app_in_front(ctx)?;
+        ensure!(
+            sign_in_state(ctx, HOME.0)? == auth::STATE_SIGNED_IN,
+            "an accepted sign-in left the profile signed out"
+        );
+        open_profiles_tab(ctx)?;
+        let unread = filled(ctx, "profiles_settings_account_failed_format", "")?;
+        let row = wait_account(ctx, &format!("{unread}<a reason>"), |text| {
+            text.strip_prefix(&unread)
+                .is_some_and(|reason| !reason.trim().is_empty())
+        })?;
+        ctx.note(format!("with no Drive: {}", row.text()));
+        ctx.app().wait(
+            SIGN_OUT,
+            Some(PROFILES_TAB),
+            READ_TIMEOUT,
+            "Sign Out next to an account that cannot be read",
+            Node::is_enabled,
+        )?;
+        ctx.shot("drive-cannot-be-reached")?;
+
+        // The tab reads the account once each time the window opens.
+        google(ctx, "drive")?;
+        close_settings(ctx)?;
+        open_profiles_tab(ctx)?;
+        let named = filled(ctx, "profiles_settings_signed_in_format", ACCOUNT_ADDRESS)?;
+        wait_account(ctx, &named, |text| text == named)?;
+        ctx.shot("signed-in")?;
+
+        ctx.app().click(SIGN_OUT, Some(PROFILES_TAB))?;
+        let title = filled(
+            ctx,
+            "profiles_settings_sign_out_title_format",
+            ACCOUNT_ADDRESS,
+        )?;
+        ctx.app().wait(
+            &format!("value={title}"),
+            Some(QUESTION),
+            READ_TIMEOUT,
+            &format!("the question \"{title}\""),
+            Node::is_on_screen,
+        )?;
+        ctx.shot("sign-out-asks")?;
+        ctx.app().click(CONFIRM, Some(QUESTION))?;
+        ctx.app().wait_gone(QUESTION, None)?;
+        wait_account(ctx, &signed_out, |text| text == signed_out)?;
+        ctx.app().wait_for(SIGN_IN, Some(PROFILES_TAB))?;
+        let state = sign_in_state(ctx, HOME.0)?;
+        ensure!(
+            state == auth::STATE_SIGNED_OUT,
+            "after Sign Out, `auth status` says {state}"
+        );
+        ctx.shot("signed-out-again")
+    });
+    let stopped = google(ctx, "stop");
+    result.and(stopped)
+}
+
+/// Opens Settings from the menu on the Profiles tab, which shows the one
+/// profile of the scenario.
+fn open_profiles_tab(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.click_menu_item(MENU_SETTINGS)?;
+    ctx.settings_tab(SettingsTab::Profiles)?;
+    let (_, name) = HOME;
+    ctx.app()
+        .wait(
+            PROFILE_NAME,
+            Some(PROFILES_TAB),
+            READ_TIMEOUT,
+            &format!("the tab to show the profile \"{name}\""),
+            |node| node.text() == name,
+        )
+        .map(drop)
+}
+
+/// Closes the Settings window with its close button. The window has no
+/// identifier: it is the window that holds the tab.
+fn close_settings(ctx: &Ctx) -> Result<(), Failure> {
+    let nodes = ctx.app().tree()?;
+    let tab = PROFILES_TAB.trim_start_matches("id=");
+    let title = nodes
+        .iter()
+        .position(|node| node.id.as_deref() == Some(tab))
+        .and_then(|at| {
+            nodes[..at]
+                .iter()
+                .rev()
+                .find(|node| node.role == "AXWindow")
+        })
+        .and_then(|window| window.title.clone())
+        .filter(|title| !title.is_empty())
+        .ok_or_else(|| Failure::new("Settings must be a window with a title"))?;
+    ctx.app()
+        .press(CLOSE_BUTTON, Some(&format!("title={title}")))?;
+    ctx.app().wait_gone(PROFILES_TAB, None)
+}
+
+/// Presses Sign In in the Profiles tab and waits for the browser.
+fn press_settings_sign_in(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.app().click(SIGN_IN, Some(PROFILES_TAB))?;
+    wait_for_the_front(ctx, SAFARI)
+}
+
+/// Waits until the account row says what `accept` takes.
+fn wait_account(ctx: &Ctx, what: &str, accept: impl Fn(&str) -> bool) -> Result<Node, Failure> {
+    ctx.app().wait(
+        ACCOUNT,
+        Some(PROFILES_TAB),
+        ACCOUNT_TIMEOUT,
+        &format!("the account row to say \"{what}\""),
+        |node| accept(node.text()),
+    )
+}
+
+/// A text of the catalog with its one `%@` filled. An empty `value`
+/// gives the part before it.
+fn filled(ctx: &Ctx, key: &str, value: &str) -> Result<String, Failure> {
+    let text = ctx.copy.get(key)?;
+    Ok(if value.is_empty() {
+        text.split("%@").next().unwrap_or_default().to_string()
+    } else {
+        text.replacen("%@", value, 1)
+    })
+}
+
+/// The state that `vapor auth status --json` gives a profile.
+fn sign_in_state(ctx: &Ctx, id: &str) -> Result<String, Failure> {
+    let report: serde_json::Value = serde_json::from_str(&ctx.vapor_ok("auth status --json")?)?;
+    Ok(report["profiles"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["profileId"] == id))
+        .and_then(|row| row["state"].as_str())
+        .unwrap_or_default()
+        .to_string())
 }

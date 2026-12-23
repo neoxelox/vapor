@@ -335,7 +335,7 @@ fn step_up(ctx: &Ctx, stepper: &str) -> Result<(), Failure> {
 }
 
 /// Opens a menu of choices and chooses the item with `title`.
-fn choose(ctx: &Ctx, picker: &str, title: &str) -> Result<(), Failure> {
+pub fn choose(ctx: &Ctx, picker: &str, title: &str) -> Result<(), Failure> {
     let item = format!("title={title}");
     ctx.app().open_menu(picker)?;
     ctx.app().wait(

@@ -7,6 +7,9 @@ sign-in for the code. Every value is fake.
                      trusts an authority made here
   google.py accept   the page of the sign-in that waits accepts
   google.py deny     the page of the sign-in that waits refuses access
+  google.py drive    the host of Drive comes here too: it gives the
+                     address of the account, and every other request
+                     fails as a Drive that is away for now
   google.py stop     everything as it was
 
 It changes the hosts file and the trust of the system, so it runs in a
@@ -25,6 +28,10 @@ import time
 import urllib.parse
 
 HOSTS = ("accounts.google.com", "oauth2.googleapis.com")
+# Only `drive` sends it here: with it, the daemon talks to a stand-in in
+# place of no Drive at all.
+DRIVE = "www.googleapis.com"
+ACCOUNT = "vapor-vm@example.com"
 AUTHORITY = "Vapor VM sign-in test authority"
 KEYCHAIN = "/Library/Keychains/System.keychain"
 RESULTS = "/Volumes/My Shared Files/results"
@@ -52,7 +59,7 @@ subjectKeyIdentifier = hash
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = {", ".join(f"DNS:{host}" for host in HOSTS)}
+subjectAltName = {", ".join(f"DNS:{host}" for host in (*HOSTS, DRIVE))}
 authorityKeyIdentifier = keyid
 """
 
@@ -68,6 +75,9 @@ def sudo(*command, check=True):
 class Google(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         address = urllib.parse.urlsplit(self.path)
+        if self.to_drive():
+            self.drive(address.path)
+            return
         query = dict(urllib.parse.parse_qsl(address.query))
         if address.path != "/o/oauth2/v2/auth":
             self.send_error(404)
@@ -87,12 +97,31 @@ class Google(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.to_drive():
+            self.drive(None)
+            return
         sign_in = {
             "access_token": "ya29.test",
             "refresh_token": "1//vapor-vm-test",
             "expires_in": 3599,
         }
         self.answer("application/json", json.dumps(sign_in).encode())
+
+    def do_OTHER(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.drive(None)
+
+    do_PUT = do_PATCH = do_DELETE = do_OTHER
+
+    def to_drive(self):
+        return self.headers.get("Host", "").split(":")[0] == DRIVE
+
+    def drive(self, path):
+        if path == "/drive/v3/about":
+            about = {"user": {"emailAddress": ACCOUNT}}
+            self.answer("application/json", json.dumps(about).encode())
+        else:
+            self.send_error(503)
 
     def answer(self, kind, body):
         self.send_response(200)
@@ -156,6 +185,17 @@ def start():
         sys.exit(f"google.py: a browser does not get the page: {page[:500]}")
 
 
+def drive():
+    hosts = pathlib.Path("/etc/hosts").read_text().rstrip("\n")
+    write_hosts(f"{hosts}\n127.0.0.1 {DRIVE} {MARK}\n")
+    address = f"https://{DRIVE}/drive/v3/about"
+    for _ in range(30):
+        if ACCOUNT in run("nscurl", address, check=False).stdout:
+            return
+        time.sleep(1)
+    sys.exit(f"google.py: {address} does not give the address of the account")
+
+
 def accept():
     answer(ACCEPTED)
 
@@ -206,7 +246,10 @@ def main():
         ["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"], capture_output=True, text=True)
     if guest.stdout.strip() != "1" or not os.path.isdir(RESULTS):
         sys.exit("google.py: not a Tier VM guest; stop")
-    steps = {"start": start, "accept": accept, "deny": deny, "stop": stop, "serve": serve}
+    steps = {
+        "start": start, "accept": accept, "deny": deny, "drive": drive, "stop": stop,
+        "serve": serve,
+    }
     try:
         steps[sys.argv[1]]()
     except subprocess.CalledProcessError as error:

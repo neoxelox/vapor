@@ -87,7 +87,11 @@ final class AppFixture {
       onReading: { [weak viewModel] reading, request in
         DispatchQueue.main.async { viewModel?.take(reading, request: request) }
       },
-      onFailure: { _ in }
+      onFailure: { [weak viewModel] error, isFollowedUp in
+        DispatchQueue.main.async {
+          viewModel?.applyFailedReading(error, isFollowedUp: isFollowedUp)
+        }
+      }
     )
     return followUps
   }

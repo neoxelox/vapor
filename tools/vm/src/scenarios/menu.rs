@@ -582,7 +582,8 @@ fn restart_needed(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.close_menu()
 }
 
-fn daemon_process(ctx: &Ctx) -> Option<String> {
+/// The process id of the daemon.
+pub fn daemon_process(ctx: &Ctx) -> Option<String> {
     ctx.guest
         .sh_ok("pgrep -x vapord")
         .ok()

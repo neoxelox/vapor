@@ -40,15 +40,6 @@ public struct SyncProfile: Equatable, Identifiable, Sendable {
 /// daemon, and it depends on that file alone. So a read at rest costs
 /// one look at the file and starts nothing. Used on one queue.
 final class SyncProfileReader {
-  /// What tells one version of the file from the next. A file that takes
-  /// the place of the old one has another number. A write in place and a
-  /// new mode change the time alone.
-  private struct FileVersion: Equatable {
-    let number: ino_t
-    let changedSeconds: Int
-    let changedNanoseconds: Int
-  }
-
   private let configurationURL: URL
   private let list: () throws -> [SyncProfile]
   private let logger: StructuredLogger
@@ -73,7 +64,7 @@ final class SyncProfileReader {
   func read() -> [SyncProfile]? {
     // Before the list: a change that comes while it runs shows as
     // another version at the next read.
-    let version = fileVersion()
+    let version = FileVersion(of: configurationURL)
     if let known, known.version == version {
       return known.profiles
     }
@@ -91,17 +82,5 @@ final class SyncProfileReader {
       }
     }
     return known?.profiles
-  }
-
-  private func fileVersion() -> FileVersion {
-    var info = stat()
-    // Of the file behind a link, which is the one that the CLI reads.
-    // With no file the zeros stay, which no file has.
-    _ = stat(configurationURL.path, &info)
-    return FileVersion(
-      number: info.st_ino,
-      changedSeconds: info.st_ctimespec.tv_sec,
-      changedNanoseconds: info.st_ctimespec.tv_nsec
-    )
   }
 }

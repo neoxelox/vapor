@@ -17,7 +17,9 @@ struct LanguageSettings: View {
 
   private var languageBinding: Binding<String> {
     Binding(
-      get: { viewModel.state.language },
+      // The language in use: the one of `vapor.json` can have no catalog,
+      // and then no item of the picker is its own.
+      get: { viewModel.state.effectiveLanguageCode },
       set: { viewModel.setLanguage($0) }
     )
   }
