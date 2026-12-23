@@ -37,6 +37,13 @@ pub trait FilesystemCapabilities: Send + Sync {
         self.case_sensitivity()
     }
 
+    /// Whether the volume that holds `path` can take the composed and
+    /// the decomposed Unicode form of a name (`café`) for one name. It is
+    /// apart from case: a case-sensitive APFS volume keeps capitals
+    /// apart and folds the forms. A yes is no proof for a volume that the
+    /// OS does not format by default: the disk says it for each name.
+    fn folds_unicode_forms_at(&self, path: &Path) -> bool;
+
     /// Reads a metadata tag from `path`. `Ok(None)` when the tag is
     /// absent; `Err` when the filesystem cannot answer (unsupported,
     /// permission, missing file).
@@ -54,7 +61,8 @@ pub trait FilesystemCapabilities: Send + Sync {
 
 /// In-memory `FilesystemCapabilities` for tests. Defaults: xattr
 /// supported, case-sensitive: matches the typical Linux ext4 / xfs
-/// default. Tests override either toggle to assert per-OS behavior;
+/// default, which keeps the Unicode forms of a name apart too. Tests
+/// override either toggle to assert per-OS behavior;
 /// flipping `supports_xattr` off makes every tag write fail with
 /// `Unsupported` so side-file fallback paths are exercisable.
 #[derive(Debug)]
@@ -110,6 +118,10 @@ impl FilesystemCapabilities for InMemoryFilesystemCapabilities {
         self.lock().case_sensitivity
     }
 
+    fn folds_unicode_forms_at(&self, _path: &Path) -> bool {
+        false
+    }
+
     fn read_tag(&self, path: &Path, name: &str) -> io::Result<Option<String>> {
         let inner = self.lock();
         if !inner.supports_xattr {
@@ -158,11 +170,11 @@ fn unsupported_tag_error() -> io::Error {
 /// Per-OS defaults reflect the documented matrix in
 /// `docs/architecture/platform-abstractions.md`:
 ///
-/// | OS | xattr | case |
-/// |---|---|---|
-/// | macOS | yes | insensitive (APFS / HFS+ default) |
-/// | Linux | yes (ext4/xfs/btrfs typical) | sensitive |
-/// | Windows | no (ADS lands later) | insensitive |
+/// | OS | xattr | case | Unicode forms |
+/// |---|---|---|---|
+/// | macOS | yes | insensitive (APFS / HFS+ default) | folded (each APFS and HFS+ volume) |
+/// | Linux | yes (ext4/xfs/btrfs typical) | sensitive | kept apart |
+/// | Windows | no (ADS lands later) | insensitive | kept apart (NTFS) |
 #[derive(Debug)]
 pub struct NativeFilesystemCapabilities {
     supports_xattr: bool,
@@ -221,6 +233,14 @@ impl FilesystemCapabilities for NativeFilesystemCapabilities {
     #[cfg(target_os = "macos")]
     fn case_sensitivity_at(&self, path: &Path) -> CaseSensitivity {
         volume_case_sensitivity(path).unwrap_or(self.case_sensitivity)
+    }
+
+    /// No call of macOS says it for a volume, so a volume of another kind
+    /// than APFS and HFS+ gets a yes too. After a wrong yes the caller
+    /// only reads the disk for nothing. After a wrong no, a cloud file
+    /// could land in a folder that a rule hides.
+    fn folds_unicode_forms_at(&self, _path: &Path) -> bool {
+        cfg!(target_os = "macos")
     }
 
     #[cfg(unix)]
@@ -341,6 +361,16 @@ mod tests {
         assert_eq!(
             native.case_sensitivity_at(&temp.path().join("missing/deeper")),
             native.case_sensitivity()
+        );
+    }
+
+    #[test]
+    fn the_answer_about_unicode_forms_is_what_the_volume_does() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        std::fs::write(temp.path().join("caf\u{e9}"), b"x").expect("seed");
+        assert_eq!(
+            NativeFilesystemCapabilities::for_current_host().folds_unicode_forms_at(temp.path()),
+            temp.path().join("cafe\u{301}").exists()
         );
     }
 

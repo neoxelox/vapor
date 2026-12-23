@@ -6706,7 +6706,7 @@ fn folder_is_out_of_sync(env: &ExecutionEnv<'_>, folder: &Path) -> bool {
 
 /// Whether this device stores `path` under a spelling that hides it,
 /// while the rules do not hide `path` as it is written. On a volume that
-/// folds case and Unicode forms, `Archive/a.txt` lands in the folder
+/// folds case or Unicode forms, `Archive/a.txt` lands in the folder
 /// `archive` that the rule `archive/` keeps out of sync: the path is that
 /// hidden entry, and syncs in no direction. See
 /// [`hidden_under_the_spelling_of_the_disk`].
@@ -6746,7 +6746,7 @@ fn hidden_under_the_spelling_of_the_disk<'s>(
     kinds: &[bool],
     spelling_of_path: impl FnOnce() -> &'s crate::name_collision::LocalSpelling,
 ) -> bool {
-    if !filter.may_hide_another_spelling_of(path) || !crate::name_collision::folds_case_at(root) {
+    if !filter.may_hide_another_spelling_of(path) || !crate::name_collision::folds_names_at(root) {
         return false;
     }
     let Some(stored) = spelled_as_on_the_disk(root, path, spelling_of_path) else {
@@ -6809,17 +6809,22 @@ fn spelled_as_on_the_disk<'s>(
                 return Some(stored.join(path.strip_prefix(entry).ok()?));
             }
             // The answer for an entry behind a link is about the place
-            // where the link leads, not about the folders on the way.
+            // where the link leads, not about the folders on the way. And
+            // it tells two spellings of a folder above by a key that can
+            // fold less than the volume does (`ΟΔΟΣ` and `οδος`), so each
+            // folder with a name that is not ASCII is asked for itself.
             LocalSpelling::Exact
-                if fs::symlink_metadata(entry)
-                    .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file())
+                if entry
+                    .strip_prefix(root)
+                    .is_ok_and(|names| names.as_os_str().is_ascii())
+                    && fs::symlink_metadata(entry)
+                        .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file())
                     && matches!(vapor_shared::paths::link_above(root, entry), Ok(None)) =>
             {
                 return None;
             }
-            // Not here, behind a link, or a link or a special file: such
-            // an entry reads as exact whatever the spelling of the
-            // folders above it.
+            // Not here, not ASCII, behind a link, or a link or a special
+            // file: the answer says nothing of the folders above it.
             LocalSpelling::Exact | LocalSpelling::Absent => {}
         }
         entry = entry.parent()?;
@@ -31198,13 +31203,16 @@ mod tests {
     /// in the folder.
     #[test]
     fn a_cloud_file_under_hidden_capitals_comes_down_in_no_mode() {
-        let cases: [(&[&str], Option<&str>, &str); 4] = [
-            (&["archive/"], None, "Archive/b.txt"),
-            (&["archive/*"], None, "Archive/b.txt"),
-            (&["archive/sub/"], None, "Archive/sub/b.txt"),
-            (&[], Some("b.txt\n"), "Archive/b.txt"),
+        let cases: [(&str, &[&str], Option<&str>, &str); 5] = [
+            ("archive", &["archive/"], None, "Archive/b.txt"),
+            ("archive", &["archive/*"], None, "Archive/b.txt"),
+            ("archive", &["archive/sub/"], None, "Archive/sub/b.txt"),
+            ("archive", &[], Some("b.txt\n"), "Archive/b.txt"),
+            // One step to lower case gives another small sigma, and the
+            // file is here: only a look at the folder itself tells.
+            ("οδος", &["οδος/"], None, "ΟΔΟΣ/a.txt"),
         ];
-        for (rules, rules_of_the_folder, wanted) in cases {
+        for (folder, rules, rules_of_the_folder, wanted) in cases {
             for mode in [
                 vapor_shared::SyncMode::TwoWay,
                 vapor_shared::SyncMode::PullOnly,
@@ -31217,7 +31225,7 @@ mod tests {
                 }
                 fixture.sync_mode = mode;
                 let case = format!("{rules:?} {rules_of_the_folder:?} in {mode:?}");
-                let here = fixture.local_root.join("archive");
+                let here = fixture.local_root.join(folder);
                 std::fs::create_dir_all(&here).expect("folder here");
                 std::fs::write(here.join("a.txt"), b"out of sync").expect("file here");
                 if let Some(rules_of_the_folder) = rules_of_the_folder {
@@ -31379,6 +31387,10 @@ mod tests {
                 "the folder on the way in the other Unicode form"),
             row(&["\u{e9}cole/"], &["\u{e9}cole/"], "\u{c9}cole/b.txt", FILE, true,
                 "a capital that is not ASCII"),
+            row(&["οδος/"], &["οδος/"], "ΟΔΟΣ/a.txt", FILE, true,
+                "a final sigma, which one step to lower case does not give"),
+            row(&["οδος/sub/"], &["οδος/", "οδος/sub/"], "ΟΔΟΣ/sub/a.txt", FILE, true,
+                "a final sigma in the name of a folder above"),
             row(&["Cafe*/"], &["Cafe\u{301} Photos/"], "Caf\u{e9} Photos/a.txt", FILE, true,
                 "a wildcard that takes the combining mark of the disk"),
         ];

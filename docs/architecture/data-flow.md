@@ -1666,7 +1666,7 @@ comes after the rename still stops it. The removal and the new entry
 then do what any removal and any new file do in the mode of the
 profile (`sync-modes.md`).
 
-On a volume that folds case and Unicode forms, a path is that hidden
+On a volume that folds case or Unicode forms, a path is that hidden
 entry, and syncs in no direction, when the disk spells a name of it in
 another way (capitals or a Unicode form) and, with the spellings of the
 disk put in, the rules or Vapor's own names hide it. From the sync root

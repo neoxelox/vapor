@@ -282,6 +282,34 @@ pub fn fold_name(name: &str) -> String {
     name.nfc().flat_map(char::to_lowercase).collect()
 }
 
+/// The key that two spellings of one name share on APFS, which folds more
+/// than [`fold_name`]: the full case folding of Unicode. `straße` and
+/// `STRASSE` share it, and so do the two small sigmas. Another volume folds
+/// less and can hold two such names side by side. So this key says only that
+/// two spellings can be one name, and the disk says whether they are.
+pub fn fold_name_fully(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    let lower = |name: &str| -> String { name.chars().flat_map(char::to_lowercase).collect() };
+    // Taken apart first, as APFS does: the iota below `ῃ` is a mark there,
+    // which comes after each other mark, and its capital is a letter.
+    let apart: String = name.nfd().collect();
+    // The way through upper case gives the full folding.
+    let mut upper = String::with_capacity(name.len());
+    for letter in lower(&apart).chars() {
+        // The one letter that folds to itself and has the capital of
+        // another one, `i`.
+        if letter == 'ı' {
+            upper.push(letter);
+        } else {
+            upper.extend(letter.to_uppercase());
+        }
+    }
+    lower(&upper).nfc().collect()
+}
+
 /// Two stored names are the text that was asked for, each in a Unicode
 /// form of its own. They look the same, so the message writes the
 /// letters that differ as code points.
@@ -432,6 +460,40 @@ mod tests {
             "`caf\\u{e9}.txt` and `cafe\\u{301}.txt` have names that differ only in their Unicode \
              form"
         );
+    }
+
+    /// The spellings that APFS takes for one name share a key, also
+    /// where one step to lower case tells them apart.
+    #[test]
+    fn a_name_folds_by_the_full_case_folding_of_unicode() {
+        for (one, other) in [
+            ("Readme.MD", "readme.md"),
+            ("caf\u{e9}", "CAFE\u{301}"),
+            ("οδος", "ΟΔΟΣ"),
+            ("straße", "STRASSE"),
+            ("straße", "STRA\u{1e9e}E"),
+            // One letter with two marks, and its capital as three
+            // characters.
+            ("\u{390}", "\u{399}\u{308}\u{301}"),
+            ("\u{1fc3}\u{1df4}", "\u{397}\u{1df4}\u{399}"),
+            // A ligature, the long s, and the sign for kelvin.
+            ("\u{fb01}le", "FILE"),
+            ("\u{17f}et", "SET"),
+            ("300\u{212a}", "300k"),
+        ] {
+            assert_eq!(
+                fold_name_fully(one),
+                fold_name_fully(other),
+                "{one} and {other}"
+            );
+        }
+        for (one, other) in [("cafe", "caf\u{e9}"), ("strase", "straße"), ("ı", "i")] {
+            assert_ne!(
+                fold_name_fully(one),
+                fold_name_fully(other),
+                "{one} and {other}"
+            );
+        }
     }
 
     /// What does not sync has no spelling that a synced name differs
