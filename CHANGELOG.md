@@ -212,6 +212,7 @@ in its pull request and in the documents under `docs/`.
 - A script test that fails names the command that ended it, with its line and its exit status. A case could fail with an empty log before, as one did on Windows.
 - The Swift lint can fail now, the Tier 1 time budget does not count the compiler, and lint refuses an em dash and a locale catalog that does not parse.
 - A trash test no longer fails on Linux now and then: the purge names its claim of a folder that a stopped removal left so that it never has the name of the old claim.
+- CI on macOS is faster: the e2e suite runs three scenarios for each core on a virtual Mac, those with a disk image next to the others, and the build job compiles `vapor` and `vapord` once and not twice.
 - The profile tests that wait for the worker threads of the daemon give them 30 seconds of real time, so a slow runner no longer fails them with no fault in the product.
 - `scripts/version.sh` refuses a version that does not sort above the current one. The release gate checks the format and changes no file. The assets of a published release are not replaced.
 - Tier E2E (`./scripts/e2e.sh`) drives the real binaries in sandboxes on every pull request. Tier S (`./scripts/soak.sh`) is hours of seeded file churn with a no-loss check, as a release gate.

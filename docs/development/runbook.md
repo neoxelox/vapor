@@ -13,9 +13,10 @@
 
 ## Local script entry points
 
-- Build both stacks (release): `./scripts/build.sh`. The Rust build
-  ends with the size of `vapor` and `vapord` and fails when one is over
-  25 MiB (on Windows it only prints the sizes).
+- Build what ships, in release: `./scripts/build.sh` builds `vapor`,
+  `vapord`, and the Mac app. The Rust build ends with the size of the
+  two binaries and fails when one is over 25 MiB (on Windows it only
+  prints the sizes). Lint and the tests compile the other crates.
 - Build + package macOS app bundle: `./scripts/build.sh package`
 - Clean build and dist artifacts, the repo-local `.vapor/`, and the Tier VM guests of this checkout: `./scripts/clean.sh` (it keeps `.vapor/drive-runs/`, the records of the Google Drive folders that a soak kept, so the next Drive run moves those folders to the trash)
 - Lint both stacks: `./scripts/lint.sh`
@@ -88,7 +89,7 @@ before a commit lands:
 
 Any failure aborts the commit. The hook does no release build and no
 e2e run: e2e is the contributor's step when the change needs it
-(`AGENTS.md` §8.4), and CI builds every binary from a fresh checkout.
+(`AGENTS.md` §8.4), and CI builds what ships from a fresh checkout.
 
 Operational notes:
 

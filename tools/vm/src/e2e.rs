@@ -29,8 +29,8 @@ const OUTPUT: &str = "e2e-output.txt";
 const SANDBOXES: &str = "e2e-sandboxes.tgz";
 
 /// How long a run in a guest gets: a time for its start and one for each
-/// scenario. The longest scenario with a disk image takes 76 s on a
-/// quiet Mac, and they run one after the other.
+/// scenario. The longest scenario takes about 100 s, and several run at
+/// a time, so only a harness that hangs reaches the limit.
 const START_LIMIT: Duration = Duration::from_secs(120);
 const SCENARIO_LIMIT: Duration = Duration::from_secs(240);
 

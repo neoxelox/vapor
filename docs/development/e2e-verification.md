@@ -169,7 +169,7 @@ Two obligations when Tier E2E applies:
 ./scripts/e2e.sh --full                # add the launchd round-trip (disposable runners only)
 ./scripts/e2e.sh --sandbox             # manual sandbox: provision + leave a daemon running
 ./scripts/e2e.sh --sandbox-stop        # stop and remove every manual sandbox
-./scripts/e2e.sh --jobs 1              # one scenario at a time (default: one per core, three for Google Drive)
+./scripts/e2e.sh --jobs 1              # one scenario at a time (default: one per core, three per core on a virtual Mac, three for Google Drive)
 ```
 
 Scenarios run several at a time. Each has its own sandbox, runtime
@@ -178,18 +178,25 @@ the host's CPU and disk, and the harness treats each sandbox as a
 smaller computer for it: the daemon under test gets two concurrent
 transfers per direction, and every wait deadline grows by half per
 extra scenario running (a bound, so a green run costs nothing extra;
-a loaded host does not read as a failure). Scenarios that mount disk
-images take a lock among themselves. The queue starts with the
-launchd round-trip when `--full` asks for it (the longest scenario by
-far: real crash-loop backoff and the supervisor's tick, in a sandbox
-of its own), then the scenarios the previous run found longest, read
-from the last report, so the tail is the slowest scenario and not the
-sum.
+a loaded host does not read as a failure). Scenarios with a disk image
+run next to the others, and only their attaches and detaches take
+turns: the system gives the number of a detached disk to the next one,
+so each detach first looks up the number that its image has now. The
+queue starts with the launchd round-trip when `--full` asks for it
+(real crash-loop backoff and the supervisor's tick, in a sandbox of its
+own), then the scenarios the previous run found longest, read from the
+last report, so the tail is the slowest scenario and not the sum. A run
+with no earlier report, as on a CI runner, starts with the longest ones
+by a list in `tools/e2e/src/runner.rs`.
 The default suite takes about as long as its slowest scenario, a
 little over a minute on a twelve-core laptop and under two in a
 container, against nine and a half in sequence; the summary line
 reports wall time. A scenario is mostly a daemon waiting on its own
-timers, so one per core leaves the host far from saturated.
+timers, so one per core leaves the host far from saturated. On a
+virtual Mac, a guest or a GitHub-hosted runner, no person works, so the
+harness starts three per core there. In a guest with four cores 194
+scenarios took 322 s that way, with 26% of the CPU used on average and
+82% at most.
 
 Output is one line per scenario:
 
@@ -500,7 +507,7 @@ link stays a link, and the file that it names gets the new line.
 ### How many at a time
 
 Three Drive scenarios run at a time (`--jobs` changes it). The default
-mode runs one per core because its scenarios share only the CPU. Drive
+mode runs more because its scenarios share only the CPU. Drive
 scenarios share one account, and Google limits the requests of an
 account as a whole, for every run and every person that uses it at
 that moment. Three keeps a run to a few requests a second, and the
