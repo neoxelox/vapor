@@ -429,8 +429,11 @@ The Profiles tab reads more than a read of the daemon gives:
   --json`: one time for each profile while the window is open, and
   again after a sign-in, a sign-out, or a change of the provider. A
   provider whose cloud folder is on the device (`cloudOnDevice` of
-  `vapor providers --json`) has no account, and the app asks nothing. The address of the account never
-  goes into the log of the app.
+  `vapor providers --json`) has no account, and the app asks nothing.
+  The address of the account never goes into the log of the app. When
+  the cloud cannot say whose account it is (`unreachable`,
+  `rate-limited`, `no-answer`), the row gives the reason and still
+  offers Sign Out, which needs no cloud.
 - The removals that are not over, from `vapor profiles list --json`:
   when the tab opens, after a removal, and, while one is listed, with
   each read of the daemon that no further read follows. The app tries

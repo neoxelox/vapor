@@ -168,16 +168,7 @@ public final class AppShellViewModel: ObservableObject {
     // Startup reads must stay in-process (config file only): a read of
     // the daemon spawns the `vapor` CLI, so the state stays `Checking`
     // until the read after the bootstrap reports back.
-    state.autoLaunchEnabled = self.configuration.autoLaunch
-    // What the file names, until the daemon says which provider it runs.
-    state.providerName = VaporConstants.Provider.displayName(
-      forKind: self.configuration.providerKind)
-    state.useGitignore = self.configuration.useGitignore
-    state.useVaporignore = self.configuration.useVaporignore
-    state.preIgnoreRules = VaporConfiguration.editorText(for: self.configuration.preIgnoreRules)
-    state.postIgnoreRules = VaporConfiguration.editorText(for: self.configuration.postIgnoreRules)
-    state.language = self.configuration.language
-    state.effectiveLanguageCode = localization.effectiveLanguageCode
+    showConfiguration()
     state.vaporDirectoryPath = self.configurationStore.resolveVaporDirectoryURL().path
     state.configurationIssuePath = resolvedConfigurationLoadIssue?.configPath
     state.configurationIssueReason = resolvedConfigurationLoadIssue?.reason

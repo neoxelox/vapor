@@ -96,6 +96,12 @@ func startupPreservesUserSelectedLanguageCodeEvenWhenCatalogFallsBackToEnglish()
 
   let persisted = configurationStore.load()
   #expect(persisted.language == "zz-unavailable-locale")
+
+  // The picker shows the language in use, which is one of its items, and
+  // a choice of it is what writes the file.
+  #expect(viewModel.availableLanguageCodes.contains(viewModel.state.effectiveLanguageCode))
+  viewModel.setLanguage(viewModel.state.effectiveLanguageCode)
+  #expect(configurationStore.load().language == "en")
 }
 
 @MainActor
@@ -266,6 +272,113 @@ func aConfigurationThatIsWholeAgainShowsWhatTheDaemonDoes() async throws {
   #expect(app.viewModel.state.syncState == .checking)
   await app.settle()
   #expect(app.viewModel.state.syncState == .idle)
+}
+
+/// The user repairs the file in an editor while the app runs, which has
+/// the defaults on the screen and in its next save.
+@MainActor
+@Test
+func aFileThatTheUserRepairsIsTakenAsANewStartTakesIt() async throws {
+  let app = try AppFixture(vaporJSON: #"{"preIgnoreRules": ["theirs/"], "#)
+  app.viewModel.updatePostIgnoreRulesDraft("mine/")
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  #expect(app.viewModel.state.hasConfigurationIssue)
+  #expect(app.viewModel.state.syncState == .error)
+
+  // One value is still of the wrong type: the rest counts.
+  let repaired =
+    #"{"preIgnoreRules": ["theirs/"], "postIgnoreRules": ["old/"], "trash": {"retentionDays": 7}, "#
+  try app.writeConfiguration(repaired + #""useGitignore": "no"}"#)
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  #expect(app.viewModel.state.configurationIssueReason?.contains("`useGitignore`") == true)
+  #expect(app.viewModel.state.syncState == .error)
+  #expect(app.viewModel.state.preIgnoreRules == "theirs/")
+
+  try app.writeConfiguration(repaired + #""useGitignore": false}"#)
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  // The end of the issue asks for one more read.
+  await app.settle()
+  #expect(!app.viewModel.state.hasConfigurationIssue)
+  #expect(app.viewModel.state.syncState == .idle)
+  #expect(!app.viewModel.state.useGitignore)
+  #expect(app.viewModel.trashSettings.retentionDays == 7)
+  #expect(app.viewModel.state.postIgnoreRules == "mine/", "an edit that is not saved stays")
+
+  app.viewModel.saveIgnoreRuleSettings()
+  #expect(app.store.load().preIgnoreRules == ["theirs/"])
+  #expect(app.store.load().postIgnoreRules == ["mine/"])
+}
+
+/// The CLI refuses a file that does not parse, so the reads of the daemon
+/// fail from the moment that it breaks until its repair.
+@MainActor
+@Test
+func aFileThatBreaksWhileTheAppRunsShowsAsAnErrorAndNoProfileKeepsItsState() async throws {
+  let app = try AppFixture(vaporJSON: "{}")
+  app.controller.profileList = [
+    SyncProfile(id: "home", name: "Home", providerKind: "filesystem", isEnabled: true)
+  ]
+  app.controller.statuses = [.sample(profiles: [.sample(id: "home")])]
+  app.viewModel.bootstrapDaemonLifecycleIfNeeded()
+  await app.settle()
+  #expect(app.viewModel.state.syncState == .idle)
+  #expect(app.viewModel.state.profiles.map(\.syncState) == [.idle])
+
+  let refused = VaporCLIServiceError.commandFailed(
+    arguments: ["service", "status"], exitCode: 1, standardError: "parse error")
+  try app.writeConfiguration("{ \"useGitignore\": tru")
+  // Not while an uninstall removes the file.
+  app.viewModel.uninstallFlow = .removing
+  app.viewModel.applyFailedReading(refused)
+  #expect(!app.viewModel.state.hasConfigurationIssue)
+  app.viewModel.uninstallFlow = .idle
+
+  app.viewModel.applyFailedReading(refused)
+  let state = app.viewModel.state
+  #expect(state.configurationIssuePath == app.configurationURL.path)
+  #expect(state.syncState == .error)
+  #expect(state.syncDetail == state.configurationIssueReason)
+  #expect(state.profiles.map(\.syncState) == [.checking])
+  #expect(!state.daemonIsReachable, "a control has nobody to ask")
+
+  // The same file again, and then its repair.
+  app.viewModel.applyFailedReading(refused)
+  #expect(app.viewModel.state.syncState == .error)
+  try app.writeConfiguration("{}")
+  app.viewModel.applyFailedReading(refused)
+  #expect(!app.viewModel.state.hasConfigurationIssue)
+  #expect(app.viewModel.state.syncState == .checking, "the read that follows says the state")
+  await app.settle()
+  #expect(app.viewModel.state.profiles.map(\.syncState) == [.idle])
+}
+
+/// The user edits the ignore rules in an editor while the app runs, and
+/// later adds a rule to the same list in Settings. An app that still shows
+/// the old list would write it back with the new rule.
+@MainActor
+@Test
+func aHandEditOfAGoodFileIsNotLostToALaterSave() async throws {
+  let app = try AppFixture(
+    vaporJSON: #"{"preIgnoreRules": ["old/"], "postIgnoreRules": ["last/"]}"#)
+  app.viewModel.updatePostIgnoreRulesDraft("last/\nmine/")
+
+  try app.writeConfiguration(
+    #"{"preIgnoreRules": ["theirs/"], "postIgnoreRules": ["last/"], "useGitignore": false}"#)
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  #expect(!app.viewModel.state.hasConfigurationIssue)
+  #expect(app.viewModel.state.syncState == .idle)
+  #expect(app.viewModel.state.preIgnoreRules == "theirs/")
+  #expect(!app.viewModel.state.useGitignore)
+  #expect(app.viewModel.state.postIgnoreRules == "last/\nmine/", "an edit that is not saved stays")
+
+  app.viewModel.updatePreIgnoreRulesDraft(app.viewModel.state.preIgnoreRules + "\nadded/")
+  app.viewModel.saveIgnoreRuleSettings()
+  #expect(app.store.load().preIgnoreRules == ["theirs/", "added/"])
+  #expect(app.store.load().postIgnoreRules == ["last/", "mine/"])
 }
 
 private func makeTemporaryRoot(fileManager: FileManager) -> URL {

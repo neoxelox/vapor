@@ -169,7 +169,7 @@
   "settings_restart_required_format": "Restart needed: %@",
   "config_issue_group": "Configuration Issue",
   "config_issue_preserved_file_format": "Vapor kept your existing config file unchanged at %@.",
-  "config_issue_using_defaults": "Vapor is using in-memory defaults until you fix or replace that file.",
+  "config_issue_using_defaults": "Settings shows the defaults for what Vapor cannot read, until you fix or replace that file.",
   "runtime_directory_format": "Runtime directory: %@",
   "settings_uninstall": "Uninstall Vapor…",
   "settings_uninstall_hint": "Removes Vapor from this device. Your synced folders and their files stay.",

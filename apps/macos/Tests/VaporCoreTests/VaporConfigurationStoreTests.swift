@@ -3,6 +3,55 @@ import Testing
 
 @testable import VaporCore
 
+/// The user repairs the file by this text.
+@Test
+func theReasonOfAFileThatDoesNotParseSaysWhereInWords() throws {
+  let rootURL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-config-tests")
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: rootURL) }
+  let store = VaporConfigurationStore(environment: ["VAPOR_DIR": rootURL.path])
+  let configurationURL = VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL)
+
+  for text in ["{\n  \"useGitignore\": tru", "{\n  \"language\": \"en\",,\n}", "[]"] {
+    try Data(text.utf8).write(to: configurationURL)
+    let reason = try #require(store.loadResult().issue?.reason)
+    #expect(!reason.contains("DecodingError") && !reason.contains("NSCocoaErrorDomain"))
+    if text.contains(",,") {
+      #expect(reason.contains("Unexpected character ',' around line"))
+    }
+  }
+}
+
+/// The app asks with each read of the daemon, and reads the file only
+/// after a yes.
+@Test
+func aFileHasChangedOnlyAfterSomebodyWroteItSinceTheLastRead() throws {
+  let rootURL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-config-tests")
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: rootURL) }
+  let store = VaporConfigurationStore(environment: ["VAPOR_DIR": rootURL.path])
+  let configurationURL = VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL)
+  #expect(!store.hasChangedSinceTheLastRead, "nothing was read yet")
+
+  _ = store.loadResult()
+  #expect(!store.hasChangedSinceTheLastRead, "there is still no file")
+  // A write in place, one that takes the place of the file, and the end
+  // of the file.
+  try Data("{}".utf8).write(to: configurationURL)
+  #expect(store.hasChangedSinceTheLastRead)
+  _ = store.loadResult()
+  #expect(!store.hasChangedSinceTheLastRead)
+  try Data(#"{"language": "en"}"#.utf8).write(to: configurationURL, options: .atomic)
+  #expect(store.hasChangedSinceTheLastRead)
+  _ = store.loadResult()
+  try FileManager.default.removeItem(at: configurationURL)
+  #expect(store.hasChangedSinceTheLastRead)
+}
+
 @Test
 func aLoadWithNoFileGivesTheDefaultsAndWritesNothing() throws {
   let fileManager = FileManager.default

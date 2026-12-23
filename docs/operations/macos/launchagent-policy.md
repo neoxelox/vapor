@@ -317,6 +317,13 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   time at the next login, removes its login item, and starts no daemon.
   After `true`, the app registers its login item again at its next
   start.
+- A user can switch Vapor off under Background App Activity, on the
+  page Login Items of System Settings. macOS then does not open the app
+  at login, and it ends an app that is in the menu bar only; one with a
+  window open goes on. Both jobs and the setting stay as they are, so
+  sync goes on. The app shows the hint with the way back at a read of
+  the daemon or at its next start, and the hint goes once Vapor is on
+  again. Seen on macOS 27 (Tier VM `V151`).
 
 Every install of the account uses the same two labels, so a command
 first checks whose job it is. The definition names its runtime

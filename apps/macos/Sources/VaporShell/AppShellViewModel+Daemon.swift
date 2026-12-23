@@ -92,6 +92,7 @@ extension AppShellViewModel {
   /// Shows what one read of the daemon found. The Rust core owns
   /// detection and restart policy; the app only reflects the answer.
   func apply(_ reading: DaemonReading) {
+    readChangedConfiguration()
     let status = reading.status
     state.crashLoopPaused = reading.service.health == .crashLoopPaused
     // A toggle that runs shows what the user asked for; a read that
@@ -166,10 +167,20 @@ extension AppShellViewModel {
   /// A daemon that could not be read keeps the state it last had. The
   /// app that never had one says why instead of checking for ever.
   func applyFailedReading(_ error: any Error) {
+    // The CLI refuses a file that does not parse, so this can be the read
+    // that finds it broken, or repaired. After a repair another read of
+    // the daemon follows.
+    guard !readChangedConfiguration() else {
+      return
+    }
     readActivity()
     readDiagnosticsAfterFailedReading()
     readOpenQuestions()
     readTrash()
+    guard !state.hasConfigurationIssue else {
+      state.showConfigurationIssueWithNoAnswer()
+      return
+    }
     guard state.syncState == .checking, !state.daemonIsReachable else {
       return
     }

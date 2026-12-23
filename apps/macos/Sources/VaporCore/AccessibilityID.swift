@@ -53,6 +53,7 @@ public enum AccessibilityID {
     public static let autoLaunch = "overview.auto-launch"
     public static let runtimeDirectory = "overview.runtime-directory"
     public static let configurationIssue = "overview.configuration-issue"
+    public static let configurationIssueReason = "overview.configuration-issue-reason"
     public static let noProfile = "overview.no-profile"
     public static let setUp = "overview.set-up"
 

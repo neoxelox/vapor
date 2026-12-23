@@ -268,6 +268,8 @@ public final class VaporConfigurationStore {
   private let logger: StructuredLogger
   private let encoder = JSONEncoder()
   private let decoder = JSONDecoder()
+  /// The file as the last read found it, `nil` before the first one.
+  private var lastRead: FileVersion?
 
   public init(
     fileManager: FileManager = .default,
@@ -285,9 +287,22 @@ public final class VaporConfigurationStore {
     loadResult().configuration
   }
 
+  /// Whether the file changed since this store read it: a user or a
+  /// command wrote it, or the store itself did. It costs one look at the
+  /// file and reads nothing.
+  public var hasChangedSinceTheLastRead: Bool {
+    lastRead.map { $0 != FileVersion(of: configurationURL) } ?? false
+  }
+
+  private var configurationURL: URL {
+    VaporPaths.configurationFileURL(vaporDirectoryURL: resolveVaporDirectoryURL())
+  }
+
   public func loadResult() -> VaporConfigurationLoadResult {
-    let configurationURL = VaporPaths.configurationFileURL(
-      vaporDirectoryURL: resolveVaporDirectoryURL())
+    let configurationURL = configurationURL
+    // Before the read: a change that comes while it runs shows as another
+    // version later.
+    lastRead = FileVersion(of: configurationURL)
 
     // A read writes nothing. A value in the file wins over a default,
     // so a default that is written down would hide the better one of a
@@ -323,17 +338,34 @@ public final class VaporConfigurationStore {
         "Failed to load vapor configuration; preserving existing file and using in-memory defaults",
         metadata: [
           "config_path": configurationURL.path,
-          "error": String(describing: error),
+          "error": Self.reason(for: error),
         ]
       )
       return VaporConfigurationLoadResult(
         configuration: VaporConfiguration(),
         issue: VaporConfigurationLoadIssue(
           configPath: configurationURL.path,
-          reason: String(describing: error)
+          reason: Self.reason(for: error)
         )
       )
     }
+  }
+
+  /// What is wrong with the file, for the user who repairs it. A
+  /// `DecodingError` describes itself with its Swift type, and the parser
+  /// gives the place in the text in the error under it.
+  private static func reason(for error: any Error) -> String {
+    let context: DecodingError.Context
+    switch error {
+    case DecodingError.dataCorrupted(let found), DecodingError.keyNotFound(_, let found),
+      DecodingError.typeMismatch(_, let found), DecodingError.valueNotFound(_, let found):
+      context = found
+    default:
+      return error.localizedDescription
+    }
+    let detail =
+      (context.underlyingError as NSError?)?.userInfo[NSDebugDescriptionErrorKey] as? String
+    return [context.debugDescription, detail].compactMap(\.self).joined(separator: " ")
   }
 
   /// Writes `keys` from `configuration` onto `vapor.json` as it is now,

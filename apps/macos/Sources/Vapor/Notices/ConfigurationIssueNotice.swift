@@ -18,6 +18,7 @@ struct ConfigurationIssueSection: View {
         Text(configurationIssueReason)
           .font(.caption)
           .foregroundStyle(.secondary)
+          .accessibilityIdentifier(AccessibilityID.Overview.configurationIssueReason)
         Text(viewModel.localized("config_issue_using_defaults"))
           .font(.caption)
           .foregroundStyle(.secondary)

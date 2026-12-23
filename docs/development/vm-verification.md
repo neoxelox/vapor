@@ -728,6 +728,12 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V139 `profile-remove` | shared | Remove Profile asks first, and Cancel keeps the profile. Remove takes it out of `vapor.json` and of the list, keeps the files of both folders, and names the trash folders that still hold files of the profile. |
 | V140 `profile-removal-waits` | shared | A removal that cannot delete the sync state stays in the list of profiles with its name and what it waits for. Once nothing is in its way, Try Again ends it, and the tab still names the profile and both folders whose files stay. |
 | V141 `profile-account` | fresh | A profile whose cloud folder is on a disk has no account. A Google Drive profile with no sign-in says so and offers Sign In. Add Profile… opens the setup. Cancel of that setup leaves the `vapor.json` entry and the sign-in state of the profile as they were. |
+| V146 `sign-in-and-out-in-settings` | shared | In the Profiles tab, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in. While Google Drive cannot be reached, the account row says so and still offers Sign out. With Drive there, the row names the account, and Sign out asks first, signs the profile out, and offers Sign in again. The pages of Google and the account of Drive are the stand-in of `V68`. |
+| V147 `configuration-issue` | shared | A `vapor.json` that stops parsing while the app runs, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu. No profile keeps its old state. The app leaves the file as it is, and the last control of General stays in reach. When the user repairs the file by hand, the box and the state go with no new start of the app, and Settings shows the rules of the file. A value of the wrong type is named, and a change of that setting ends the box too. |
+| V148 `ignore-rules` | shared | Rules that the user writes in both editors of Ignore rules reach `vapor.json` with Save and the daemon with no restart. A new file that a baseline rule names stays out of the cloud folder, and one that an override rule takes back syncs. With `.vaporignore` patterns off, a file that a `.vaporignore` kept out syncs. |
+| V149 `language-with-no-catalog` | shared | With a language in `vapor.json` that Vapor has no catalog for, the app speaks English and the picker of Settings shows the language in use. The file keeps its value until the user chooses a language. |
+| V150 `sync-now` | shared | Sync now on the Overview and Sync now in the menu each ask the daemon for one scan of everything. The timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and the Activity pane lists both requests. |
+| V151 `login-item-switched-off` | fresh | When a person switches Vapor off in Login Items of System Settings, the Overview and the menu say that macOS keeps Vapor from starting at login. The button opens that page of System Settings, and the hint goes once Vapor is on again, all with no new start of the app. With no window open, where macOS ends the app at the switch, the daemon still syncs and the next start says the same. |
 | V101 `click-on-a-covered-control` | shared | The harness clicks a control only where macOS has that control. A control under a notification of macOS gets its click after the notification is closed. A click on a control under a window of another app fails and names that app. |
 | V112 `diagnostics-pace-and-limits` | shared | The Diagnostics pane shows the pace of the profile and the limits of the processor, the memory, and the network that `vapor status --json` gives, in the texts of the catalog, and says that the limits are one budget for all profiles. |
 | V113 `diagnostics-files-that-cannot-sync` | shared | The Diagnostics pane names each of twelve files that the daemon cannot read, more than the ten of the status, with the reason of the daemon. Show in Finder opens the folder of a file. After one file can be read again, Try Again Now syncs it, and it leaves the list. |
@@ -1078,15 +1084,19 @@ pace that the daemon reports.
 - **The look.** A scenario proves that a control exists and what it
   says. Whether the screen looks right is the owner's judgement, from
   the screenshots.
-- **The Google sign-in in a scenario.** No scenario of the suite asks
-  for the Internet yet, so none signs in to Google, and `V68` uses a
-  stand-in. A manual guest with `--internet` can.
+- **The consent page of Google.** No scenario of the suite asks for
+  the Internet yet, so none signs in to Google. `V68`, `V118` to
+  `V120`, and `V146` use a stand-in for its pages, and `V146` one for
+  the account of Google Drive too. The owner tests the real page by
+  hand, one time, with the test account, when almost all tasks of the
+  Mac app are done (`docs/tasks/macos.md`).
 - **Gatekeeper and notarization.** The image has Gatekeeper and System
   Integrity Protection off, and a local build is signed ad hoc.
 - **What macOS asks about a folder.** With System Integrity Protection
   off, macOS asks nothing in a guest for a folder in Documents,
   Desktop, or Downloads, or on another disk, and the daemon goes in.
-  What it asks on a Mac with that protection on is tested by hand.
+  What it asks on a Mac with that protection on, and what Vapor shows
+  after a "no", is a part of the same test by hand.
 - **An update between two releases.** `V143` updates and rolls back
   between two builds. Until a release ships an installer, its proof
   uses a stand-in with the same schema, so the branch for a changed

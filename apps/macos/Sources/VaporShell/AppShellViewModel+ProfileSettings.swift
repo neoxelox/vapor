@@ -47,9 +47,12 @@ extension AppShellViewModel {
     profilesPane.isOnScreen = false
   }
 
+  /// The window shows the file as it is now, and not as the last read of
+  /// the daemon found it. While an uninstall runs, it shows what the app
+  /// read last.
   public func settingsWindowOpened() {
     isSettingsWindowOpen = true
-    readSettingGroups()
+    readChangedConfiguration()
   }
 
   /// The window closed: what it read is old the next time it opens. The
@@ -151,7 +154,22 @@ extension AppShellViewModel {
       profilesPane.accounts[profile] = .signedOut
     case .failure(let error):
       log("The account of a profile could not be read", error, metadata: ["profile": profile])
-      profilesPane.accounts[profile] = .failed(reason: localization.reason(for: error))
+      let reason = localization.reason(for: error)
+      profilesPane.accounts[profile] =
+        Self.isAboutTheCloud(error) ? .unreached(reason: reason) : .failed(reason: reason)
+    }
+  }
+
+  /// The CLI asks the cloud with the sign-in that it read, so with these
+  /// codes there is one, and a sign-out needs no cloud.
+  private static func isAboutTheCloud(_ error: any Error) -> Bool {
+    switch error {
+    case VaporCLIServiceError.refused(_, VaporConstants.Profile.accountUnreachable?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountRateLimited?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.accountNoAnswer?, _):
+      return true
+    default:
+      return false
     }
   }
 
@@ -163,8 +181,13 @@ extension AppShellViewModel {
   }
 
   public func askSignOut(of profile: SyncProfile) {
-    if case .signedIn(let email) = account(of: profile) {
+    switch account(of: profile) {
+    case .signedIn(let email):
       profilesPane.question = .signOut(profile, email: email)
+    case .unreached:
+      profilesPane.question = .signOut(profile, email: nil)
+    case .reading, .none, .signedOut, .failed:
+      break
     }
   }
 

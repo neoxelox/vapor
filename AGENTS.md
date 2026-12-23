@@ -1159,6 +1159,10 @@ for what is already granted nor acts on what is not.
   account, above, is the one exception), or run agent work on a
   provider account that is not one of the owner's personal ones
   (§8.12).
+- Never stop a process of the contributor's machine by a pattern or
+  by a name (`pkill`, `killall`), with any option. An agent stops only
+  a job that its own session started, by its process id (owner,
+  2026-12-23).
 - Never change a setting of the contributor's machine (owner,
   2026-12-05). On a Mac: no `defaults write`, `defaults delete`, or
   `defaults import`, also not with the path of a private file, because

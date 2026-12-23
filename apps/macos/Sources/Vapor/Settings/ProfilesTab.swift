@@ -449,10 +449,7 @@ private struct ProfileAccountRow: View {
               ?? viewModel.localized("profiles_settings_signed_in_unnamed_format", provider)
           )
           .accessibilityIdentifier(AccessibilityID.Settings.account)
-          Button(viewModel.localized("profiles_settings_sign_out")) {
-            viewModel.askSignOut(of: profile)
-          }
-          .accessibilityIdentifier(AccessibilityID.Settings.signOut)
+          signOutButton
         case .signedOut:
           VStack(alignment: .trailing, spacing: 4) {
             Text(viewModel.localized("profiles_settings_signed_out_format", provider))
@@ -462,13 +459,29 @@ private struct ProfileAccountRow: View {
               buttonIdentifier: AccessibilityID.Settings.signIn,
               progressIdentifier: AccessibilityID.Settings.signInProgress)
           }
+        case .unreached(let reason):
+          VStack(alignment: .trailing, spacing: 4) {
+            failure(reason)
+            signOutButton
+          }
         case .failed(let reason):
-          Text(viewModel.localized("profiles_settings_account_failed_format", reason))
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier(AccessibilityID.Settings.account)
+          failure(reason)
         }
       }
     }
+  }
+
+  private func failure(_ reason: String) -> some View {
+    Text(viewModel.localized("profiles_settings_account_failed_format", reason))
+      .fixedSize(horizontal: false, vertical: true)
+      .accessibilityIdentifier(AccessibilityID.Settings.account)
+  }
+
+  private var signOutButton: some View {
+    Button(viewModel.localized("profiles_settings_sign_out")) {
+      viewModel.askSignOut(of: profile)
+    }
+    .accessibilityIdentifier(AccessibilityID.Settings.signOut)
   }
 }
 

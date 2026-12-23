@@ -134,20 +134,6 @@ extension AppShellViewModel {
       .bool(enabled))
   }
 
-  /// The trash and the limits as `vapor.json` holds them now: the
-  /// window shows what a command changed while the app ran. While an
-  /// uninstall runs, the window shows what it read last.
-  public func readSettingGroups() {
-    guard mayUseTheRuntimeDirectory else {
-      return
-    }
-    let groups = configurationStore.loadResult().configuration.additionalKeys
-    for key in [trashGroup, limitsGroup, VaporConstants.ConfigKeys.idleBoost] {
-      configuration.additionalKeys[key] = groups[key]
-    }
-    showSettingGroups()
-  }
-
   private var trashGroup: String { VaporConstants.ConfigKeys.trash }
   private var limitsGroup: String { VaporConstants.ConfigKeys.resourceLimits }
 
@@ -202,7 +188,7 @@ extension AppShellViewModel {
       return false
     }
     configuration = changed
-    clearConfigurationIssueIfResolved()
+    readChangedConfiguration()
     return true
   }
 
@@ -212,20 +198,72 @@ extension AppShellViewModel {
     state.effectiveLanguageCode = localization.effectiveLanguageCode
   }
 
-  /// After a save, the banner reflects the file as it is now: a value the
-  /// save did not touch can still be invalid.
-  func clearConfigurationIssueIfResolved() {
-    guard state.configurationIssuePath != nil || state.configurationIssueReason != nil else {
-      return
+  /// Shows what `configuration` holds: at the start, and when
+  /// `vapor.json` changed.
+  func showConfiguration() {
+    // A toggle that runs shows what the user asked for.
+    if autoLaunchChangesInProgress == 0 {
+      state.autoLaunchEnabled = configuration.autoLaunch
     }
+    // What the file names, until the daemon says which provider it runs.
+    state.providerName = VaporConstants.Provider.displayName(
+      forKind: configuration.providerKind)
+    state.useGitignore = configuration.useGitignore
+    state.useVaporignore = configuration.useVaporignore
+    state.preIgnoreRules = VaporConfiguration.editorText(for: configuration.preIgnoreRules)
+    state.postIgnoreRules = VaporConfiguration.editorText(for: configuration.postIgnoreRules)
+    state.language = configuration.language
+    state.effectiveLanguageCode = localization.effectiveLanguageCode
+  }
 
-    let issue = configurationStore.loadResult().issue
-    state.configurationIssuePath = issue?.configPath
-    state.configurationIssueReason = issue?.reason
-    if issue == nil {
-      // The issue hid what the daemon does; ask it.
-      state.syncState = .checking
-      healthMonitor.readNow()
+  /// Reads `vapor.json` again when it changed since the app read it, and
+  /// returns whether an issue of the file ended. Each read of the daemon
+  /// asks, so the app shows within one of them what a user or a command
+  /// wrote, and so does each save of the app.
+  @discardableResult
+  func readChangedConfiguration() -> Bool {
+    guard mayUseTheRuntimeDirectory, configurationStore.hasChangedSinceTheLastRead else {
+      return false
+    }
+    let hadIssue = state.hasConfigurationIssue
+    let loaded = configurationStore.loadResult()
+    state.configurationIssuePath = loaded.issue?.configPath
+    state.configurationIssueReason = loaded.issue?.reason
+    take(loaded.configuration)
+    if let issue = loaded.issue {
+      state.syncState = .error
+      state.syncDetail = issue.reason
+      return false
+    }
+    guard hadIssue else {
+      return false
+    }
+    logger.info("The issue of vapor.json ended")
+    // The issue hid what the daemon does; ask it.
+    state.syncState = .checking
+    healthMonitor.readNow()
+    return true
+  }
+
+  /// Takes the file as a new start does: a save writes over what the user
+  /// has in the file when the app works on something older. A rule list
+  /// with an edit that is not saved keeps the edit.
+  private func take(_ fresh: VaporConfiguration) {
+    let preIgnoreRules = state.preIgnoreRules
+    let postIgnoreRules = state.postIgnoreRules
+    let editsPreIgnoreRules =
+      VaporConfiguration.rules(fromEditorText: preIgnoreRules) != configuration.preIgnoreRules
+    let editsPostIgnoreRules =
+      VaporConfiguration.rules(fromEditorText: postIgnoreRules) != configuration.postIgnoreRules
+    configuration = fresh
+    localization = localizationStore.resolve(languageCode: fresh.language)
+    showConfiguration()
+    showSettingGroups()
+    if editsPreIgnoreRules {
+      state.preIgnoreRules = preIgnoreRules
+    }
+    if editsPostIgnoreRules {
+      state.postIgnoreRules = postIgnoreRules
     }
   }
 
