@@ -43,7 +43,14 @@ Full process doc: `docs/development/e2e-verification.md`. Policy:
   guard: never run one outside a sandbox.
 - Never pass `--full` on a developer machine: it installs a real
   LaunchAgent (the `R01` round-trip) and is for disposable CI runners.
-  It refuses when a `sh.arn.vapor.daemon` LaunchAgent exists.
+  It refuses on a Mac that is not a virtual machine, and when a
+  `sh.arn.vapor.daemon` LaunchAgent exists.
+- Never attach a disk image or change a volume on a contributor's Mac,
+  also not by hand for a reproduction (owner, 2026-12-23). A scenario
+  with `Need::DiskImage` skips there by name. Run it in a guest:
+  `./scripts/vm.sh --e2e --only Sxx`. A new scenario that needs a disk
+  image, a full disk, or a read-only disk declares `Need::DiskImage` and
+  uses `diskimage::DiskImage`; nothing else is to do.
 - Never open the macOS app or any packaged app.
 - No network. The filesystem provider is the default; `--provider
   gdrive` is opt-in and needs credentials the owner provides.
@@ -61,6 +68,8 @@ Full process doc: `docs/development/e2e-verification.md`. Policy:
 ./scripts/e2e.sh --json out.json     # machine-readable report
 ./scripts/e2e.sh --daemon vapord     # drive the shipped daemon binary
 ./scripts/e2e.sh --jobs 1            # one at a time, when a failure might be contention
+./scripts/vm.sh --e2e                # each scenario with a disk image, in a macOS guest
+./scripts/vm.sh --e2e --only S95     # one of them
 ```
 
 A failure that looks like a timeout under the parallel run is retried

@@ -311,6 +311,10 @@ tests is the tree that merges, and the tag step checks it.
      takes it from the environment at run time. Each sandbox gets a
      secret store of its own in the memory of the harness
      (`docs/development/e2e-verification.md`, "Google Drive mode").
+     Then the scenarios that attach a disk image run in a macOS guest
+     (`./scripts/vm.sh --e2e`), because the e2e legs before it skip them
+     on a contributor's Mac. A scenario that is skipped in the guest
+     fails the gate.
      Then one soak cell runs against a folder of the same test
      account: two-way mode, steady load, seed 7, 30 minutes, the
      throttle inputs on a walk (`--throttle walk`), and the faults
@@ -334,10 +338,10 @@ tests is the tree that merges, and the tag step checks it.
      run the soak cell or the latency cases fails the gate, where a run
      by hand reports a skip.
      The last leg is Tier VM (`./scripts/vm.sh`): it builds the
-     installer and tests it in a macOS virtual machine. It needs Tart
-     and the guest image on the maintainer's Mac
-     (`docs/development/vm-verification.md`), and a missing leg fails
-     the gate here too.
+     installer and tests it in a macOS virtual machine. This leg and the
+     one of the disk images need Tart and the guest image on the
+     maintainer's Mac (`docs/development/vm-verification.md`), and a
+     missing leg fails the gate here too.
      Its scenario of an update installs this release over the last
      one and rolls back, so it needs the installer of the last release:
      `./scripts/release.sh --previous <that file>`. Keep that file out
@@ -527,7 +531,7 @@ see a release that a person deleted. So the rules are:
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, `format`, `lint`, `test`, e2e for every provider, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, `format`, `lint`, `test`, e2e for every provider, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.

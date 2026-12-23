@@ -11,8 +11,8 @@ They never ship, and they run only inside a guest. They kill the
 daemon, move the sync roots away, and write to `~/Vapor`,
 `~/CloudDrive`, and `~/.vapor` of the user they run as: on a machine
 with a real install that is damage. `vt.py`, which the others import,
-and `wl_npm.sh` refuse to start where the read-only share of a guest
-is missing.
+refuses to start on a Mac that is not a virtual machine and where the
+read-only share of a guest is missing. `wl_npm.sh` asks for the share.
 
 ## How to run them
 
@@ -62,7 +62,7 @@ The guest image has Python 3, git, node, npm, and sqlite3.
 | `inspect_tls.sh` | A network that inspects TLS, for the real check of the HTTP transport (`docs/development/vm-verification.md`, "A network that inspects TLS"): an authority of its own, a proxy auto-configuration script on a local server, and `vapor-inspecting-proxy`, which records the host, the time, and the byte counts of each tunnel. `route` sets the script in the network settings of the guest, and `trust` makes the system trust the authority. It ends at its first line outside a guest. |
 | `presence.swift` | Posts a small pointer move every few seconds, so macOS counts a user at the device and the daemon runs `Throttled`. |
 | `disk_leaves.py` | A disk image over the folder `docs` of `~/Vapor` (`local`) or of the cloud folder (`cloud`), with the installed daemon. The other side edits a file while the disk hides it, and the disk leaves. Says whether the edit reached the side of the disk with no `vapor reconcile` and how fast, and whether a file that the user removes there afterwards leaves the other side and stays gone. |
-| `disks.sh` | Host side: builds the test binaries of `vapor-platform` and `vapor-daemon`, copies them next to the tools, and runs their `in_a_guest` tests in the guest. These attach real disk images: a disk mounted in a folder as the trash takes it, on the volume of the folder and before a copy to another volume, a purge of an item that holds a disk, a removal that meets a disk, and the folders and the staged file of an upload under a disk. They refuse to run where the share of a guest is missing. |
+| `disks.sh` | Host side: builds the test binaries of `vapor-platform` and `vapor-daemon`, copies them next to the tools, and runs their `in_a_guest` tests in the guest. These attach real disk images: a disk mounted in a folder as the trash takes it, on the volume of the folder and before a copy to another volume, a purge of an item that holds a disk, a removal that meets a disk, and the folders and the staged file of an upload under a disk. They refuse to run on a Mac that is not a virtual machine. |
 | `in-guest.sh`, `monstat.py` | Host side: run a command in the manual guest (with `STDIN=1`, on the host's stdin), and summarize the sampler's CSV. |
 | `sign_in.py` | Host side: prints the sign-in of the Drive test account from the gitignored `.env`, for a pipe into the guest. It refuses a terminal. |
 

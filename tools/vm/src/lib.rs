@@ -12,6 +12,7 @@
 //! Process doc: `docs/development/vm-verification.md`.
 
 pub mod app_contract;
+pub mod e2e;
 pub mod guest;
 pub mod host;
 pub mod inspecting_proxy;
@@ -22,5 +23,6 @@ pub mod scenarios;
 pub mod service_contract;
 #[cfg(all(test, unix))]
 mod stand_in;
+pub mod store_files;
 pub mod tart;
 pub mod ui;

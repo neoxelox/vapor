@@ -73,7 +73,8 @@ refuses() {
 # passes <options of the Tier VM leg>
 passes() {
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
-  [[ "$legs" == "e2e --drive-check"*$'\n'"vm $1" ]] || fail "expected the legs from the first to 'vm $1': $legs"
+  [[ "$legs" == "e2e --drive-check"*$'\n'"vm --e2e"$'\n'*$'\n'"vm $1" ]] ||
+    fail "expected the legs from the first to 'vm --e2e' and 'vm $1': $legs"
 }
 
 # The setting is on, and no release has an installer yet.

@@ -42,11 +42,6 @@ const DISK_SIZE: &str = "60";
 /// every checkout on the Mac shares, so one that hangs must end. Each
 /// of these answers in about a second on an idle Mac.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
-/// The same for a list. Tart reads the disk image of each VM that does
-/// not run, one after the other, so a list takes most of a second for
-/// each on an idle Mac. A store keeps the prepared guests of earlier
-/// recipes, so it can hold many.
-const LIST_LIMIT: Duration = Duration::from_secs(60);
 /// The same for a call that copies, moves, or removes the files of a
 /// VM, or tells it to save itself.
 const CHANGE_LIMIT: Duration = Duration::from_secs(60);
@@ -94,8 +89,7 @@ impl Vm {
 pub trait Store {
     fn list(&self) -> Result<Vec<Vm>, Failure>;
     /// Whether a VM runs macOS. Apple's limit of two guests counts
-    /// macOS guests only, and `tart list` does not say what a VM runs.
-    /// With no answer it counts as one.
+    /// macOS guests only. With no answer it counts as one.
     fn is_macos(&self, name: &str) -> bool;
     fn clone_vm(&self, source: &str, name: &str) -> Result<(), Failure>;
     /// Stops a VM. A VM that does not run is not an error.
@@ -245,17 +239,9 @@ impl Tart {
         })
     }
 
-    /// Whether the pinned image is in Tart's store. It asks for images
-    /// only, so it reads no disk of a guest and needs no lock.
-    pub fn image_present(&self) -> Result<bool, Failure> {
-        let image = image();
-        Ok(self.list_source("oci")?.iter().any(|vm| vm.name == image))
-    }
-
-    fn list_source(&self, source: &str) -> Result<Vec<Vm>, Failure> {
-        let arguments = ["list", "--source", source, "--format", "json"];
-        let text = self.call_ok(&arguments, "list its VMs", LIST_LIMIT)?;
-        parse_list(&text)
+    /// Whether the pinned image is in Tart's store.
+    pub fn image_present(&self) -> bool {
+        self.host.has_image(IMAGE_REPOSITORY, IMAGE_DIGEST)
     }
 
     /// Downloads the pinned image. The only call that uses the
@@ -400,18 +386,15 @@ impl Tart {
 
 impl Store for Tart {
     fn list(&self) -> Result<Vec<Vm>, Failure> {
-        self.list_source("local")
+        self.host
+            .vms()
+            .map_err(|error| Failure::new(format!("cannot look at Tart's store: {error}")))
     }
 
     fn is_macos(&self, name: &str) -> bool {
-        self.call(
-            &["get", name, "--format", "json"],
-            "read a VM's configuration",
-            ANSWER_LIMIT,
-        )
-        .ok()
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
-        .is_none_or(|configuration| configuration["OS"] != "linux")
+        self.host
+            .system(name)
+            .is_none_or(|system| system != "linux")
     }
 
     fn clone_vm(&self, source: &str, name: &str) -> Result<(), Failure> {
@@ -440,21 +423,6 @@ impl Store for Tart {
 pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.split('.').map(|part| part.parse::<u32>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
-}
-
-pub fn parse_list(text: &str) -> Result<Vec<Vm>, Failure> {
-    let rows: Vec<serde_json::Value> = serde_json::from_str(text)?;
-    Ok(rows
-        .iter()
-        .map(|row| {
-            let field = |name: &str| row[name].as_str().unwrap_or_default().to_string();
-            Vm {
-                name: field("Name"),
-                source: field("Source"),
-                state: field("State"),
-            }
-        })
-        .collect())
 }
 
 /// The arguments of `tart run` for a guest. A guest has no window and
@@ -570,9 +538,8 @@ mod tests {
     #[test]
     fn every_call_ends_at_its_limit_with_a_failure_that_names_both() {
         const NAME: &str = "vapor-vm-x-run-1-shared";
-        let calls: [(&'static str, u64, AnyCall); 10] = [
+        let calls: [(&'static str, u64, AnyCall); 9] = [
             ("--version", 30, |tart| tart.version().err()),
-            ("list", 60, |tart| tart.list().err()),
             ("set", 30, |tart| tart.configure(NAME).err()),
             ("clone", 60, |tart| tart.clone_vm("source", NAME).err()),
             ("rename", 60, |tart| tart.rename(NAME, "vapor-vm-x-2").err()),
@@ -604,12 +571,13 @@ mod tests {
                 assert!(says.contains(&format!("`tart {name}")), "{says}");
             }
         }
+    }
 
-        // With no answer about a VM it counts for Apple's limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_vm_that_nothing_is_known_of_counts_for_the_limit_of_apple() {
         let mac = Mac::new(Path::new("/no/lock"));
-        mac.hang(Some("get"));
-        assert!(Tart::on(Arc::new(mac.clone())).is_macos("my-own-vm"));
-        assert_eq!(mac.passed(), Duration::from_secs(30));
+        assert!(Tart::on(Arc::new(mac)).is_macos("my-own-vm"));
     }
 
     #[test]
@@ -624,22 +592,6 @@ mod tests {
             Some(true)
         );
         assert_eq!(is_restored(""), None);
-    }
-
-    #[test]
-    fn the_list_tells_our_clones_from_images_and_other_vms() {
-        let list = parse_list(
-            r#"[
-              {"Name":"vapor-vm-run-1","Source":"local","State":"running","Running":true},
-              {"Name":"my-own-vm","Source":"local","State":"stopped","Running":false},
-              {"Name":"ghcr.io/x/y@sha256:1","Source":"OCI","State":"stopped","Running":false}
-            ]"#,
-        )
-        .expect("the list parses");
-        assert_eq!(list.len(), 3);
-        assert!(list[0].is_ours() && list[0].is_running());
-        assert!(!list[1].is_ours() && !list[1].is_running());
-        assert!(!list[2].is_ours());
     }
 
     #[test]

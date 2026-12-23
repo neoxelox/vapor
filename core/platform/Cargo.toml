@@ -35,6 +35,10 @@ tempfile = { workspace = true }
 # tests of another crate. A crate turns it on under
 # `[dev-dependencies]` only, so no build that ships has it.
 copy-hook = []
+# Tells a virtual Mac from the Mac of a contributor, for the tests and
+# the tools that change the machine that they run on. A crate of the
+# product turns it on under `[dev-dependencies]` only.
+virtual-mac = []
 
 [lib]
 path = "src/lib.rs"

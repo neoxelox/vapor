@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use vapor_platform::service::contract::{
     Job, JobProcess, LABEL_PREFIX, STDERR_LINE, STDOUT_LINE, ServiceHost, Verdict,
 };
+use vapor_platform::virtual_mac;
 use vapor_platform::{NativeServiceInstaller, ServiceDescriptor, ServiceInstaller, ServiceStatus};
 
 /// The name of the program, as the harness stages it.
@@ -51,42 +52,10 @@ const STDERR_FILE: &str = "stderr.log";
 
 // -- The guard --------------------------------------------------------
 
-/// Why a machine may not run the contract, or `None` for a virtual Mac.
-/// `hypervisor` is `kern.hv_vmm_present`, which the kernel sets to 1
-/// when it runs under a hypervisor, and `model` is `hw.model`, which
-/// Apple's virtualization framework gives as `VirtualMac<n>,<m>`. A Mac
-/// that a person works on reads 0 and a model such as `Mac14,9`.
-pub fn refusal(os: &str, hypervisor: Option<&str>, model: Option<&str>) -> Option<String> {
-    if os != "macos" {
-        return Some(format!(
-            "it runs only in a macOS guest for now, and this machine runs {os}"
-        ));
-    }
-    if hypervisor.map(str::trim) != Some("1") {
-        return Some(format!(
-            "this Mac is not a virtual machine (kern.hv_vmm_present is {})",
-            hypervisor.map_or("unreadable", str::trim)
-        ));
-    }
-    let model = model.map(str::trim).unwrap_or_default();
-    if !model.starts_with("VirtualMac") {
-        return Some(format!(
-            "this Mac is not a virtual Mac (hw.model is `{model}`)"
-        ));
-    }
-    None
-}
-
 /// Fails unless this machine is a virtual Mac. Reads two values of the
 /// kernel and nothing of the service manager.
 pub fn check_machine() -> Result<(), String> {
-    let os = std::env::consts::OS;
-    let (hypervisor, model) = if os == "macos" {
-        (sysctl("kern.hv_vmm_present"), sysctl("hw.model"))
-    } else {
-        (None, None)
-    };
-    match refusal(os, hypervisor.as_deref(), model.as_deref()) {
+    match virtual_mac::refusal() {
         None => Ok(()),
         Some(reason) => Err(format!(
             "{PROGRAM} changes the jobs and the app of the machine that it runs on, \
@@ -94,17 +63,6 @@ pub fn check_machine() -> Result<(), String> {
              Run it with `./scripts/vm.sh --only {SCENARIOS}`."
         )),
     }
-}
-
-fn sysctl(name: &str) -> Option<String> {
-    let output = Command::new("/usr/sbin/sysctl")
-        .args(["-n", name])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 // -- The report -------------------------------------------------------
@@ -456,20 +414,6 @@ fn ignore_stop() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_virtual_mac_may_run_the_contract() {
-        assert_eq!(refusal("macos", Some("1\n"), Some("VirtualMac2,1\n")), None);
-        // A Mac that a person works on.
-        let host = refusal("macos", Some("0\n"), Some("Mac14,9\n")).expect("refused");
-        assert!(host.contains("not a virtual machine"), "{host}");
-        // A value that cannot be read refuses too.
-        assert!(refusal("macos", None, Some("VirtualMac2,1")).is_some());
-        assert!(refusal("macos", Some("1"), None).is_some());
-        // A hypervisor flag on hardware that is not a virtual Mac.
-        assert!(refusal("macos", Some("1"), Some("Mac14,9")).is_some());
-        assert!(refusal("linux", Some("1"), Some("VirtualMac2,1")).is_some());
-    }
 
     #[test]
     fn a_report_whose_lock_is_free_is_a_process_that_is_gone() {

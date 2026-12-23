@@ -19,6 +19,7 @@ use vapor_e2e::report::Verdict;
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
 
+use crate::e2e;
 use crate::guest::{Guest, Session, guest_results, guest_stage};
 use crate::host::Load;
 use crate::places::{self, Claim, Files, Place, Places, Processes, Ps};
@@ -26,14 +27,14 @@ use crate::scenario::{
     APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, PREVIOUS_INSTALLER, SETUP_CANCEL,
     SETUP_WINDOW, Scenario, Start,
 };
-use crate::scenarios::{self, install::E2E_BINARIES};
+use crate::scenarios;
 use crate::service_contract;
 use crate::tart::{self, MAX_MACOS_GUESTS, MIN_TART_VERSION, Store, Tart, VM_PREFIX, Vm};
 use crate::ui::{self, DRIVER};
 
 /// How long a start waits before its one more try when another program
-/// had the disk image of its guest open. A look at Tart's store has an
-/// image open for less than a second.
+/// had the disk image of its guest open. A `tart list` has an image open
+/// for less than a second.
 const START_AGAIN_AFTER: Duration = Duration::from_secs(2);
 
 /// The places for guests, in Tart's store on this Mac.
@@ -81,7 +82,7 @@ impl Paths {
     }
 
     /// The name of a guest of this checkout: `vapor-vm-<tag>-<rest>`.
-    fn guest_name(&self, rest: &str) -> String {
+    pub(crate) fn guest_name(&self, rest: &str) -> String {
         format!("{VM_PREFIX}{}-{rest}", self.checkout)
     }
 
@@ -252,9 +253,9 @@ pub fn check_host() -> Result<(), Failure> {
     Ok(())
 }
 
-fn check_image() -> Result<(), Failure> {
+pub(crate) fn check_image() -> Result<(), Failure> {
     ensure!(
-        Tart::default().image_present()?,
+        Tart::default().image_present(),
         "the guest image is not in Tart's store. A run never downloads; pull it one time with:\n  ./scripts/vm.sh --setup"
     );
     Ok(())
@@ -284,14 +285,7 @@ pub fn stage(paths: &Paths, previous: Option<&Path>) -> Result<(), Failure> {
 
     // The e2e binaries and the contract program are staged when they
     // exist; the scenario that needs one says so when it does not.
-    let e2e = paths.stage.join("e2e");
-    fs::create_dir_all(&e2e)?;
-    for name in E2E_BINARIES {
-        let binary = paths.target_debug().join(name);
-        if binary.is_file() {
-            fs::copy(&binary, e2e.join(name))?;
-        }
-    }
+    stage_e2e(paths)?;
     let contract = paths.target_debug().join(service_contract::PROGRAM);
     if contract.is_file() {
         fs::copy(&contract, paths.stage.join(service_contract::PROGRAM))?;
@@ -299,7 +293,19 @@ pub fn stage(paths: &Paths, previous: Option<&Path>) -> Result<(), Failure> {
     Ok(())
 }
 
-fn stage_driver(paths: &Paths) -> Result<(), Failure> {
+pub(crate) fn stage_e2e(paths: &Paths) -> Result<(), Failure> {
+    let e2e = paths.stage.join("e2e");
+    fs::create_dir_all(&e2e)?;
+    for name in e2e::BINARIES {
+        let binary = paths.target_debug().join(name);
+        if binary.is_file() {
+            fs::copy(&binary, e2e.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_driver(paths: &Paths) -> Result<(), Failure> {
     fs::create_dir_all(&paths.stage)?;
     let driver = paths
         .vm_root
@@ -385,7 +391,10 @@ fn find_prepared<P: Processes>(places: &Places<Tart, P>, place: Place) -> Result
 /// the name of a guest of this checkout: the list and the store show
 /// who has the place, and `--guest-stop` removes what a killed process
 /// left. The caller staged the driver.
-fn ensure_prepared<P: Processes>(claim: &Claim<'_, Tart, P>, paths: &Paths) -> Result<(), Failure> {
+pub(crate) fn ensure_prepared<P: Processes>(
+    claim: &Claim<'_, Tart, P>,
+    paths: &Paths,
+) -> Result<(), Failure> {
     let (places, place) = (claim.places(), claim.place());
     if find_prepared(places, place)? {
         return Ok(());
@@ -465,7 +474,7 @@ fn prepare(tart: &Tart, guest: &mut Guest) -> Result<(), Failure> {
 /// The places as this process sees them. The lock file and the list
 /// are in the user's temporary directory, and they are all that the
 /// tier keeps on the host outside the repository and Tart's store.
-fn tart_places(paths: &Paths, wait: Duration) -> Result<TartPlaces, Failure> {
+pub(crate) fn tart_places(paths: &Paths, wait: Duration) -> Result<TartPlaces, Failure> {
     let checkout = vapor_shared::paths::canonicalize(&paths.repo_root).map_err(|error| {
         Failure::new(format!(
             "cannot resolve {}: {error}",
@@ -553,7 +562,7 @@ fn start_clone<P: Processes>(
 
 /// Starts `name` as a clone of the prepared guest of the claim's
 /// place, which [`ensure_prepared`] made.
-fn start_guest<P: Processes>(
+pub(crate) fn start_guest<P: Processes>(
     claim: &Claim<'_, Tart, P>,
     name: &str,
     paths: &Paths,
@@ -921,7 +930,7 @@ fn guests_of<P: Processes>(places: &Places<Tart, P>, prefix: &str) -> Result<Vec
 /// The failure of a run that left a guest whose name starts with
 /// `prefix`. A look that fails is one too, and not the end of the run:
 /// the report of its scenarios is still to be written.
-fn guest_left<P: Processes>(
+pub(crate) fn guest_left<P: Processes>(
     places: &Places<Tart, P>,
     prefix: &str,
     dir: &Path,
@@ -948,7 +957,7 @@ fn guest_left<P: Processes>(
     Some(result)
 }
 
-fn run_id() -> String {
+pub(crate) fn run_id() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -1098,7 +1107,7 @@ pub fn setup(repo_root: &Path) -> Result<(), Failure> {
     let paths = Paths::new(repo_root)?;
     check_host()?;
     let places = tart_places(&paths, places::DEFAULT_WAIT)?;
-    if places.store().image_present()? {
+    if places.store().image_present() {
         println!("[vm] the guest image is already in Tart's store");
     } else {
         println!(
@@ -1121,7 +1130,7 @@ pub fn setup(repo_root: &Path) -> Result<(), Failure> {
 /// run deletes: a manual guest whose window a person closed, and what a
 /// process that was killed left of a prepared guest. A guest that runs
 /// is never touched here; only its owner ends it.
-fn remove_ended_guests(paths: &Paths, places: &TartPlaces) -> Result<(), Failure> {
+pub(crate) fn remove_ended_guests(paths: &Paths, places: &TartPlaces) -> Result<(), Failure> {
     // Under the lock no guest is between its clone and its start.
     places.locked(|| {
         let store = places.store();
@@ -1464,7 +1473,7 @@ mod tests_on_a_stand_in {
 
     #[test]
     fn a_call_that_hangs_ends_and_leaves_the_lock_free() {
-        for call in ["list", "clone", "exec", "stop", "delete"] {
+        for call in ["clone", "exec", "stop", "delete"] {
             let desk = Desk::with_prepared_guests();
             let places = desk.places(1);
             let claim = places.ask(Place::Shared).expect("asks");
@@ -1731,11 +1740,11 @@ mod tests_on_a_stand_in {
         assert_eq!(result.verdict, Verdict::Fail);
         assert!(result.reasons[0].contains(GUEST), "{:?}", result.reasons);
 
-        desk.mac.hang(Some("list"));
+        desk.mac.lose_store();
         let result = left().expect("nothing says that no guest is left");
         assert_eq!(result.verdict, Verdict::Fail);
         assert!(
-            result.reasons[0].contains("did not end within 60s"),
+            result.reasons[0].contains("cannot look at Tart's store"),
             "{:?}",
             result.reasons
         );
@@ -1743,11 +1752,11 @@ mod tests_on_a_stand_in {
     }
 
     #[test]
-    fn no_look_reads_the_disk_of_a_guest_without_the_lock() {
+    fn no_look_attaches_a_disk_image_and_each_one_has_the_lock() {
         let desk = Desk::new();
-        assert!(desk.places(1).store().image_present().expect("a look"));
+        assert!(desk.places(1).store().image_present());
         let (places, paths) = (desk.places(1), desk.paths(1));
-        // Someone else's VM, which a look asks Tart about.
+        // Someone else's VM, whose system a look asks for.
         desk.mac.add("my-own-vm", "local", "running");
         let claim = places.ask(Place::Shared).expect("asks");
         ensure_prepared(&claim, &paths).expect("it is made");
@@ -1757,13 +1766,13 @@ mod tests_on_a_stand_in {
         assert_eq!(left, [GUEST]);
         guest.detach();
 
-        let reads: Vec<_> = ["list", "get"]
-            .into_iter()
-            .flat_map(|call| desk.mac.calls(call))
-            .filter(|call| !call.arguments.iter().any(|argument| argument == "oci"))
-            .collect();
-        assert!(reads.iter().any(|call| call.arguments[0] == "get"));
-        assert!(reads.iter().all(|call| call.locked), "{reads:?}");
+        // Tart attaches the disk image of each guest that does not run
+        // for these two, on the Mac of the contributor.
+        for call in ["list", "get"] {
+            assert!(desk.mac.calls(call).is_empty(), "`tart {call}` ran");
+        }
+        let looks = desk.mac.looks();
+        assert!(!looks.is_empty() && looks.iter().all(|locked| *locked));
     }
 
     #[test]

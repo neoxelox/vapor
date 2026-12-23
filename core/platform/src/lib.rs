@@ -36,6 +36,8 @@ pub mod secrets;
 pub mod service;
 pub mod time;
 pub mod trash;
+#[cfg(any(test, feature = "virtual-mac"))]
+pub mod virtual_mac;
 pub mod volume_space;
 
 pub use app_install::{AppInstall, AppInstallError, InMemoryAppInstall, NativeAppInstall};

@@ -83,7 +83,12 @@ account) can start after the PR opens, next to CI and the review
 - `./scripts/e2e.sh` is host-safe: everything lives under
   `.vapor/e2e/`, no service install, no app launch, no network.
 - Never run `--full` locally: it installs a real LaunchAgent and is for
-  disposable CI runners.
+  disposable CI runners. The harness refuses it on a Mac that is not a
+  virtual machine.
+- On a contributor's Mac each scenario with the need `disk-image` skips
+  by name (owner, 2026-12-23). When the change touches what one of them
+  proves, run it in a guest: `./scripts/vm.sh --e2e --only Sxx`. Report
+  that run next to the one of `./scripts/e2e.sh`.
 - A change that adds e2e-observable behaviour adds a scenario under
   `tools/e2e/src/scenarios/` in the same change set, run once against
   the base commit (must fail) and once after (must pass). A green run

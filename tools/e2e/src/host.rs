@@ -37,7 +37,8 @@ pub enum Need {
     CaseInsensitiveFs,
     /// The sandbox sits on a case-sensitive filesystem.
     CaseSensitiveFs,
-    /// Throwaway disk images can be created and mounted (macOS `hdiutil`).
+    /// Throwaway disk images can be created and mounted (macOS
+    /// `hdiutil`), which happens in a virtual machine only.
     DiskImage,
     /// The sandbox filesystem accepts a file name that is not UTF-8
     /// (ext4 and tmpfs do; APFS refuses).
@@ -98,7 +99,8 @@ pub struct Host {
     pub launchd: bool,
     pub launchd_blocker: Option<String>,
     pub case_insensitive_fs: bool,
-    pub disk_image: bool,
+    /// Why no disk image can be attached, or `None`.
+    pub disk_image_blocker: Option<String>,
     pub non_utf8_names: bool,
     pub secret_store: bool,
     pub full: bool,
@@ -124,7 +126,7 @@ impl Host {
             launchd,
             launchd_blocker,
             case_insensitive_fs: probe_case_insensitive(sandbox_root),
-            disk_image: crate::diskimage::DiskImage::available(),
+            disk_image_blocker: crate::diskimage::DiskImage::blocker(),
             non_utf8_names: probe_non_utf8_names(sandbox_root),
             secret_store: probe_secret_store(),
             full,
@@ -146,7 +148,7 @@ impl Host {
             Need::Gdrive => self.provider == Provider::Gdrive,
             Need::CaseInsensitiveFs => self.case_insensitive_fs,
             Need::CaseSensitiveFs => !self.case_insensitive_fs,
-            Need::DiskImage => self.disk_image,
+            Need::DiskImage => self.disk_image_blocker.is_none(),
             Need::NonUtf8Names => self.non_utf8_names,
             Need::SecretStore => self.secret_store,
         };
@@ -158,6 +160,7 @@ impl Host {
                     .launchd_blocker
                     .clone()
                     .unwrap_or_else(|| "launchd unavailable".to_string()),
+                Need::DiskImage => self.disk_image_blocker.clone().unwrap_or_default(),
                 Need::Full => "run with --full to include it".to_string(),
                 Need::Gdrive => {
                     "run with --provider gdrive, which uses the dedicated test account".to_string()
@@ -292,6 +295,15 @@ fn detect_launchd(full: bool) -> (bool, Option<String>) {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(reason) = vapor_platform::virtual_mac::refusal() {
+            return (
+                false,
+                Some(format!(
+                    "it installs a real LaunchAgent, which happens in a virtual machine only, \
+                     and {reason}"
+                )),
+            );
+        }
         let launchctl_print = |target: &str| {
             Command::new("launchctl")
                 .args(["print", target])
@@ -372,5 +384,22 @@ pub fn launchd_domain_target() -> String {
     #[cfg(not(unix))]
     {
         "gui/0".to_string()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mac_that_is_not_virtual_refuses_full_before_it_asks_launchd() {
+        if vapor_platform::virtual_mac::refusal().is_none() {
+            // A CI runner is a virtual Mac and runs with `--full`.
+            return;
+        }
+        let (usable, blocker) = detect_launchd(true);
+        assert!(!usable);
+        let blocker = blocker.expect("a reason");
+        assert!(blocker.contains("in a virtual machine only"), "{blocker}");
     }
 }

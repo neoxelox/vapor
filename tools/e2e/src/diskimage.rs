@@ -4,9 +4,14 @@
 //! volume for disk-full tests, exFAT for no-xattr and coarse-mtime
 //! tests, FAT32 and exFAT for a top folder with no creation time, as on
 //! a card. The image is detached and deleted on drop.
+//!
+//! An attach changes the machine outside the sandbox, so it happens in a
+//! virtual machine only, and never on the Mac of a contributor.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use vapor_platform::virtual_mac;
 
 use crate::Failure;
 
@@ -46,16 +51,29 @@ pub struct DiskImage {
 }
 
 impl DiskImage {
-    /// Whether this host can create and attach disk images.
-    pub fn available() -> bool {
-        cfg!(target_os = "macos")
-            && Command::new("hdiutil")
-                .arg("info")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
+    /// Why no disk image is attached on this machine, or `None` where
+    /// one can be.
+    pub fn blocker() -> Option<String> {
+        if !cfg!(target_os = "macos") {
+            return Some("only macOS has `hdiutil`".to_string());
+        }
+        if let Some(refusal) = Self::refusal() {
+            return Some(refusal);
+        }
+        let works = Command::new("hdiutil")
+            .arg("info")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        (!works).then(|| "`hdiutil info` does not work here".to_string())
+    }
+
+    /// The rule behind [`Self::blocker`], which starts no `hdiutil`.
+    fn refusal() -> Option<String> {
+        virtual_mac::refusal().map(|reason| {
+            format!("a disk image is attached in a virtual machine only, and {reason}")
+        })
     }
 
     /// Creates a `size_mb` image under `directory` and mounts it at
@@ -86,6 +104,10 @@ impl DiskImage {
         size_mb: u32,
         fs: ImageFs,
     ) -> Result<Self, Failure> {
+        // Here too, for a caller that did not ask for the need.
+        if let Some(refusal) = Self::refusal() {
+            return Err(Failure::new(refusal));
+        }
         let image_path = image_path.to_path_buf();
         let mount_point = mount_point.to_path_buf();
         std::fs::create_dir_all(&mount_point)?;
@@ -208,5 +230,28 @@ impl DiskImage {
 impl Drop for DiskImage {
     fn drop(&mut self) {
         self.detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_that_is_no_virtual_mac_makes_no_disk_image() {
+        if virtual_mac::refusal().is_none() {
+            // A CI runner is a virtual Mac: the scenarios attach there.
+            return;
+        }
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let failure = DiskImage::create(directory.path(), "disk", 16, ImageFs::Apfs)
+            .expect_err("no disk image");
+        assert!(
+            failure.message.contains("in a virtual machine only"),
+            "{failure}"
+        );
+        let left = std::fs::read_dir(directory.path()).expect("it lists");
+        assert_eq!(left.count(), 0, "it made a file or a folder");
+        assert!(DiskImage::blocker().is_some());
     }
 }

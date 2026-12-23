@@ -10,6 +10,10 @@
 #
 # Usage:
 #   ./scripts/vm.sh [run options]   run the scenario suite
+#   ./scripts/vm.sh --e2e           run each scenario of Tier E2E that
+#                                   attaches a disk image, in a guest;
+#                                   --only S95,S96 names others. It
+#                                   builds no installer
 #   ./scripts/vm.sh --setup         pull the guest image (one time, 36 GB)
 #   ./scripts/vm.sh --guest         start a guest for manual work
 #   ./scripts/vm.sh --guest --window  the same, with its screen in a
@@ -70,6 +74,7 @@ skip_build=0
 for arg in "$@"; do
   case "$arg" in
     --setup) subcommand="setup" ;;
+    --e2e) subcommand="e2e" ;;
     --guest) subcommand="guest" ;;
     --guest-stop) subcommand="guest-stop" ;;
     --list) subcommand="list" ;;
@@ -91,8 +96,23 @@ build_driver() {
     --scratch-path "$VM_ROOT/driver-build"
 }
 
+# The e2e harness runs inside a guest. It refuses binaries with a
+# built-in Google Drive client, so these are built without one, as
+# `scripts/e2e.sh` builds them.
+build_e2e() {
+  env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+    cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-e2e -p vapor-cli -p vapor-daemon
+}
+
 case "$subcommand" in
   setup)
+    build_driver
+    ;;
+  e2e)
+    if [[ "$skip_build" -eq 0 ]]; then
+      build_e2e
+    fi
     build_driver
     ;;
   run | guest)
@@ -103,12 +123,8 @@ case "$subcommand" in
         echo "[vm] the installer did not build; full log: $VM_ROOT/build.log"
         exit 2
       }
-      # The service round trip runs the e2e harness inside a guest. That
-      # harness refuses binaries with a built-in Google Drive client, so
-      # these are built without one, as `scripts/e2e.sh` builds them.
-      env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
-        cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" \
-        -p vapor-e2e -p vapor-cli -p vapor-daemon
+      # For the scenario of the service round trip.
+      build_e2e
     fi
     build_driver
     ;;

@@ -5368,8 +5368,8 @@ mod tests {
 
     /// Tests with real disk images. They make, attach, and detach
     /// images, which a contributor's Mac must not do: they run in a Tier
-    /// VM guest (`tools/vm/workloads/disks.sh`), and refuse to run where
-    /// the read-only share of a guest is missing.
+    /// VM guest (`tools/vm/workloads/disks.sh`), and refuse to run on a
+    /// Mac that is not a virtual machine.
     #[cfg(target_os = "macos")]
     mod in_a_guest {
         use super::*;
@@ -5384,9 +5384,10 @@ mod tests {
 
         impl RealDisk {
             fn made(image: &Path) -> Self {
-                assert!(
-                    Path::new("/Volumes/My Shared Files/stage").is_dir(),
-                    "attaches disk images: runs in a Tier VM guest only"
+                assert_eq!(
+                    vapor_platform::virtual_mac::refusal(),
+                    None,
+                    "attaches disk images: runs in a virtual machine only"
                 );
                 let made = Command::new("hdiutil")
                     .args(["create", "-quiet", "-size", "16m", "-fs", "APFS"])

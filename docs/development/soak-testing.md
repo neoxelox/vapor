@@ -275,7 +275,11 @@ mode").
 ```
 
 `--cloud-image-mb` and `--local-image-mb` put a root on a throwaway
-disk image of its own (macOS), with the file system that
+disk image of its own (macOS). A disk image is attached on a virtual
+Mac only (`e2e-verification.md`, "Scenarios that run in a guest"), so
+on a contributor's Mac such a cell skips by name, and with `--no-skip`
+it fails. The cells with an image run on the GitHub-hosted runner only:
+start `soak.yml` by hand for one. The image has the file system that
 `--cloud-image-fs` and `--local-image-fs` name. With
 `apfs-case-sensitive` on both, a change of capitals is a plain rename
 on both sides, as on Linux. The default volume of a Mac folds case.
@@ -508,8 +512,8 @@ pointer.
 The same rules as Tier E2E: everything under `.vapor/e2e/`, never
 `~/.vapor`, no service install, no app launch, no network with the
 filesystem provider. A disk image, for the cloud root, the local
-root, or both, is created and mounted under the sandbox with `hdiutil`
-and detached by the driver or by `clean.sh`.
+root, or both, is created and mounted under the sandbox with `hdiutil`,
+on a virtual Mac only, and detached by the driver or by `clean.sh`.
 
 ## Where the long runs happen
 

@@ -19,7 +19,7 @@ sha2 = { workspace = true }
 vapor-ipc = { path = "../../core/ipc" }
 # The cloud side of a Google Drive scenario acts through the provider
 # crate, with its tokens in an in-memory store of the platform crate.
-vapor-platform = { path = "../../core/platform" }
+vapor-platform = { path = "../../core/platform", features = ["virtual-mac"] }
 vapor-providers = { path = "../../core/providers" }
 vapor-shared = { path = "../../core/shared" }
 

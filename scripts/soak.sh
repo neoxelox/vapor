@@ -97,7 +97,8 @@ if [[ "$subcommand" == "run" && "$drive_mode" -eq 1 ]]; then
 fi
 
 # Exit 3 from the driver names a host need the cell cannot do without
-# (no native watcher on this OS, no disk image tool, no Unix signals).
+# (no native watcher on this OS, no Unix signals, a disk image on a Mac
+# that is not a virtual machine).
 # That is a skip, not a failure: the run is reported as skipped and the
 # wrapper exits clean, the way the e2e harness treats a scenario whose
 # need the host cannot meet. With `--no-skip` it stays a failure.

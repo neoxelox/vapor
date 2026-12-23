@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::store_files::StoreFiles;
+use crate::tart::Vm;
+
 /// How often a program that runs is asked whether it ended.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -54,6 +57,17 @@ pub trait Host: Clock {
         log: &Path,
         detached: bool,
     ) -> io::Result<Box<dyn Running>>;
+
+    /// The VMs of Tart's store with their states, without the images
+    /// that were pulled. No look attaches a disk image.
+    fn vms(&self) -> Result<Vec<Vm>, String>;
+
+    /// The system that a VM runs (`darwin`, `linux`), or `None` when
+    /// the store does not say it.
+    fn system(&self, name: &str) -> Option<String>;
+
+    /// Whether Tart pulled this image.
+    fn has_image(&self, repository: &str, digest: &str) -> bool;
 
     /// The line of the log of macOS that says that a VM could not start
     /// in the last `time` because its disk image was open somewhere
@@ -129,6 +143,18 @@ impl Host for ThisMac {
             .stderr(err)
             .spawn()?;
         Ok(Box::new(child))
+    }
+
+    fn vms(&self) -> Result<Vec<Vm>, String> {
+        StoreFiles::of_this_user().vms()
+    }
+
+    fn system(&self, name: &str) -> Option<String> {
+        StoreFiles::of_this_user().system(name)
+    }
+
+    fn has_image(&self, repository: &str, digest: &str) -> bool {
+        StoreFiles::of_this_user().has_image(repository, digest)
     }
 
     fn refused_disk(&self, time: Duration) -> Result<Option<String>, String> {
@@ -239,9 +265,9 @@ pub fn output_within(
 ) -> io::Result<Option<Output>> {
     if printed == Printed::Kept {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        // `tart list` starts a `diskutil` for each disk image, and that
-        // can be what hangs. In a process group of their own both end
-        // at the limit. A call that a person watches stays in the group
+        // Tart starts programs of its own, such as `diskutil`, and one
+        // of them can be what hangs. In a process group of their own all
+        // end at the limit. A call that a person watches stays in the group
         // of the terminal, so that Ctrl-C ends it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(command, 0);

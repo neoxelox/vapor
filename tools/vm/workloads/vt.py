@@ -28,11 +28,21 @@ VDIR = os.environ.get("VT_VDIR", HOME + "/.vapor")
 DB = os.environ.get("VT_DB", VDIR + "/state/vapor.sqlite")
 OUT = os.environ.get("VT_OUT", "/Volumes/My Shared Files/results/out")
 
-# The read-only share that only a Tier VM guest has. The workloads
-# kill the daemon, move sync roots, and answer questions: on a machine
-# with a real install that is damage, so nothing here runs outside a
-# guest.
+# The workloads kill the daemon, move sync roots, attach disk images,
+# and answer questions: on a machine with a real install that is damage,
+# so nothing here runs outside a guest. A guest is a virtual Mac by the
+# rule of `core/platform/src/virtual_mac.rs`, with the read-only share
+# that only a guest of Tier VM has.
 GUEST_STAGE = "/Volumes/My Shared Files/stage"
+
+
+def sysctl(name):
+    p = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+if sysctl("kern.hv_vmm_present") != "1" or not sysctl("hw.model").startswith("VirtualMac"):
+    sys.exit("vt: this Mac is not a virtual machine. The workloads run only inside a Tier VM guest.")
 if not os.path.isdir(GUEST_STAGE):
     sys.exit(f"vt: {GUEST_STAGE} is missing: this is not a Tier VM guest. The workloads run only inside one.")
 

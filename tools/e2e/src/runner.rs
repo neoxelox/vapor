@@ -222,7 +222,8 @@ pub fn product_paths_profile(
     })
 }
 
-fn select(all: &[Scenario], only: &[String]) -> Result<Vec<Scenario>, Failure> {
+/// The scenarios with the ids or the names of `only`, or all of them.
+pub fn select(all: &[Scenario], only: &[String]) -> Result<Vec<Scenario>, Failure> {
     if only.is_empty() {
         return Ok(all.to_vec());
     }
@@ -503,7 +504,18 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
     let skip_reason = scenario
         .needs
         .iter()
-        .find_map(|need| host.check(*need).err())
+        .find_map(|need| {
+            let reason = host.check(*need).err()?;
+            // Every scenario with this need has another place to run.
+            Some(if *need == Need::DiskImage && host.os == "macos" {
+                format!(
+                    "{reason}. It runs in a guest: ./scripts/vm.sh --e2e --only {}",
+                    scenario.id
+                )
+            } else {
+                reason
+            })
+        })
         .or_else(|| crate::wait::stop_requested().then(|| "the run was stopped".to_string()));
     if let Some(reason) = skip_reason {
         result.reasons.push(reason);

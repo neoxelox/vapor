@@ -6,7 +6,8 @@ GitHub Actions workflows are defined in `.github/workflows/`:
 - `test.yml`: runs the Tier 1 suites via repository scripts, then the
   Tier E2E harness (`./scripts/e2e.sh`) on every OS job; the macOS job
   passes `--full` (the launchd round-trip on a disposable runner) and
-  every job uploads the harness's JSON report as the
+  runs the scenarios that attach a disk image, which no contributor's
+  Mac runs. Every job uploads the harness's JSON report as the
   `e2e-report-<os>` artifact. Scenarios whose needs the host cannot
   meet skip by name: the Linux job runs the daemon scenarios (not the
   launchd round-trip or the disk-image ones), the Windows job runs the

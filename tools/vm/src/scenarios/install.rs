@@ -6,11 +6,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use vapor_e2e::report::Verdict;
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_platform::service::contract::{LABEL_PREFIX, POINTS};
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
+use crate::e2e;
 use crate::guest::{guest_results, guest_stage};
 use crate::scenario::{
     APP_MENU_SETTINGS, APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, NOTICE_ACTION_FAILURE,
@@ -28,10 +30,6 @@ const ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(600);
 /// waits in vain waits a minute and a half, so a native installer that
 /// breaks every point still ends within this.
 const CONTRACT_TIMEOUT: Duration = Duration::from_secs(1200);
-
-/// Names of the debug binaries the e2e harness needs, as the runner
-/// stages them under `e2e/` in the stage share.
-pub const E2E_BINARIES: &[&str] = &["vapor", "vapord", "vapor-e2e"];
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -389,47 +387,26 @@ fn start_at_login(ctx: &mut Ctx) -> Result<(), Failure> {
 /// contributor's Mac that scenario is refused, because it installs a
 /// real LaunchAgent; a fresh guest is the disposable machine it needs.
 fn service_round_trip(ctx: &mut Ctx) -> Result<(), Failure> {
-    let stage = guest_stage();
     ensure!(
         ctx.guest
-            .succeeds(&format!("test -x '{stage}/e2e/vapor-e2e'")),
+            .succeeds(&format!("test -x '{}/e2e/vapor-e2e'", guest_stage())),
         "the stage has no e2e harness; run the tier through ./scripts/vm.sh, which builds it"
     );
-    let report = format!("{}/{}/e2e-report.json", guest_results(), ctx.slug);
-    let root = "$HOME/vapor-e2e";
-    let copy = "mkdir -p \"$HOME/vapor-e2e/target/debug\" && cp";
-    let binaries: Vec<String> = E2E_BINARIES
-        .iter()
-        .map(|name| format!("'{stage}/e2e/{name}'"))
-        .collect();
-    ctx.guest.sh_ok(&format!(
-        "{copy} {} \"{root}/target/debug/\"",
-        binaries.join(" ")
-    ))?;
-
-    let output = ctx.guest.sh_within(
-        &format!(
-            "cd \"{root}\" && ./target/debug/vapor-e2e --repo-root \"{root}\" run --only R01 --full --skip-build --json '{report}' > '{}/{}/e2e-output.txt' 2>&1",
-            guest_results(),
-            ctx.slug
-        ),
+    let (status, report) = e2e::in_guest(
+        ctx.guest,
+        &format!("{}/{}", guest_results(), ctx.slug),
+        ctx.dir(),
+        "--only R01 --full",
         ROUND_TRIP_TIMEOUT,
     )?;
-    let text = std::fs::read_to_string(ctx.dir().join("e2e-report.json")).unwrap_or_default();
-    let verdict = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|report| {
-            report["scenarios"]
-                .as_array()?
-                .iter()
-                .find(|scenario| scenario["id"] == "R01")
-                .map(|scenario| scenario["verdict"].as_str().unwrap_or_default().to_string())
-        })
-        .unwrap_or_default();
+    let verdict = report
+        .scenarios
+        .iter()
+        .find(|scenario| scenario.id == "R01")
+        .map(|scenario| scenario.verdict);
     ensure!(
-        output.status.success() && verdict == "pass",
-        "R01 did not pass in the guest (exit {}, verdict `{verdict}`); see e2e-output.txt",
-        output.status
+        status.success() && verdict == Some(Verdict::Pass),
+        "R01 did not pass in the guest ({status}, verdict {verdict:?}); see e2e-output.txt"
     );
     ctx.note("R01 of Tier E2E passed inside the guest");
     Ok(())
