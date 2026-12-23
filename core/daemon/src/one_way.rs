@@ -21,16 +21,39 @@ use crate::state_db::{
 pub const DECISION_KIND: &str = constants::decision::KIND_ONE_WAY_MODE;
 pub const OPTION_ENABLE: &str = constants::decision::OPTION_ENABLE;
 
-/// What an acknowledgement is for: the mode and the two roots. The
-/// state entry holds it; a profile whose scope gives another value was
-/// not acknowledged.
+/// What an acknowledgement is for: the mode and the two roots, one on
+/// each line. The state entry holds it; a profile whose scope gives
+/// another value was not acknowledged. Two mirrors never have one value:
+/// a line break in a path would let the parts of one read as the parts
+/// of another, so it is escaped.
 pub fn fingerprint(mode: SyncMode, local_root: &Path, cloud_root: &str) -> String {
     format!(
         "{}\n{}\n{}",
         mode.as_config_value(),
-        local_root.display(),
-        cloud_root
+        on_one_line(local_root.as_os_str().as_encoded_bytes()),
+        on_one_line(cloud_root.as_bytes())
     )
+}
+
+/// A path as one line of text that no other path has. A path of plain
+/// text stays as it is. A byte that is no text, which a file name on
+/// Linux can hold, is written by its number.
+fn on_one_line(path: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(path.len());
+    for chunk in path.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            match character {
+                '\\' => line.push_str("\\\\"),
+                '\n' => line.push_str("\\n"),
+                character => line.push(character),
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(line, "\\x{byte:02x}");
+        }
+    }
+    line
 }
 
 /// Whether the user acknowledged this mode for these two roots.
@@ -226,6 +249,46 @@ mod tests {
 
     fn at(seconds: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn two_mirrors_never_have_one_fingerprint() {
+        let of =
+            |local: &str, cloud: &str| fingerprint(SyncMode::PushOnly, Path::new(local), cloud);
+        // The text that the state of a confirmed profile holds.
+        assert_eq!(
+            of("/Users/sam/My Photos", "/Vapor/Photos"),
+            "push-only\n/Users/sam/My Photos\n/Vapor/Photos"
+        );
+        // A line break moves a part of one path into the other one, and
+        // an escaped line break is not the two characters that show it.
+        let mirrors = [
+            of("/a\n/b", "/c"),
+            of("/a", "/b\n/c"),
+            of("/a\\n/b", "/c"),
+            of("/a\\\n/b", "/c"),
+            of("/a", "/b\\n/c"),
+        ];
+        for (index, mirror) in mirrors.iter().enumerate() {
+            assert_eq!(mirror.lines().count(), 3, "{mirror:?}");
+            assert!(!mirrors[..index].contains(mirror), "{mirror:?}");
+        }
+    }
+
+    /// Two folders whose names are no text show as one text.
+    #[cfg(unix)]
+    #[test]
+    fn two_folders_whose_names_are_no_text_have_two_fingerprints() {
+        use std::os::unix::ffi::OsStrExt;
+        let of = |name: &[u8]| {
+            fingerprint(
+                SyncMode::PushOnly,
+                Path::new(std::ffi::OsStr::from_bytes(name)),
+                "/cloud",
+            )
+        };
+        assert_ne!(of(b"/a/\xff"), of(b"/a/\xfe"));
+        assert_ne!(of(b"/a/\xff"), of(b"/a/\\xff"));
     }
 
     #[test]
