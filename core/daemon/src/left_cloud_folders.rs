@@ -111,7 +111,9 @@ pub(crate) fn every_disk_folder(
             })
     });
     let left = notes(state_db)?.into_iter().map(|(_, folder)| folder);
-    Ok(adopted.into_iter().chain(moved).chain(left).collect())
+    // The new path of a moved folder comes first: its old path can be
+    // on a disk that hangs, and a look ends there.
+    Ok(moved.into_iter().chain(adopted).chain(left).collect())
 }
 
 /// What a look into one folder came to.
@@ -119,6 +121,8 @@ pub(crate) fn every_disk_folder(
 pub(crate) enum Look {
     /// Nothing of the profile waits there.
     Over,
+    /// No folder is at the path. A later look can find one.
+    NoFolder(String),
     /// The folder is away, or something there is not over: a later look
     /// can end it.
     Later(String),
@@ -131,8 +135,8 @@ pub(crate) enum Look {
 
 /// Puts back what stopped deletions of the profile took out in each of
 /// `folders`, one after the other on a thread of its own, and waits for
-/// it for `wait` at the most. A disk that hangs keeps that thread, and
-/// the folders after it get no look.
+/// each one for `wait` at the most. A disk that hangs keeps that thread,
+/// and the folders after it get no look.
 pub(crate) fn look_into(profile_id: &str, folders: &[DiskFolder], wait: Duration) -> Vec<Look> {
     let profile_id = profile_id.to_string();
     look_with(folders, wait, move |folder| {
@@ -158,6 +162,9 @@ fn look_with(
                 let look = match put_back(folder) {
                     Ok(true) => Look::Over,
                     Ok(false) => Look::Later("a deletion there is not over".to_string()),
+                    Err(error) if error.kind == ProviderErrorKind::NotFound => {
+                        Look::NoFolder(error.message)
+                    }
                     Err(error) if error.kind == ProviderErrorKind::Permanent => {
                         Look::NextStart(error.message)
                     }
@@ -168,7 +175,6 @@ fn look_with(
                 }
             }
         });
-    let deadline = Instant::now() + wait;
     let mut stopped = spawned
         .err()
         .map(|error| format!("cannot start the look: {error}"));
@@ -178,7 +184,7 @@ fn look_with(
             if let Some(why) = &stopped {
                 return Look::NotReached(why.clone());
             }
-            match looks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            match looks.recv_timeout(wait) {
                 Ok(look) => look,
                 Err(ended) => {
                     stopped = Some("the look at another folder did not end".to_string());
@@ -189,6 +195,34 @@ fn look_with(
                     Look::NextStart(why.to_string())
                 }
             }
+        })
+        .collect()
+}
+
+/// The path of each folder in which something can still wait after
+/// `looks`, and why nobody knows. The user can have moved a folder, so it
+/// is looked for at two paths: a path with no folder says nothing when
+/// the same folder was found at the other one.
+pub(crate) fn still_open<'a>(
+    folders: &'a [DiskFolder],
+    looks: &'a [Look],
+) -> Vec<(&'a str, &'a str)> {
+    let found_elsewhere = |identity: &str| {
+        folders
+            .iter()
+            .zip(looks)
+            .any(|(folder, look)| folder.identity == identity && *look == Look::Over)
+    };
+    folders
+        .iter()
+        .zip(looks)
+        .filter_map(|(folder, look)| match look {
+            Look::Over => None,
+            Look::NoFolder(_) if found_elsewhere(&folder.identity) => None,
+            Look::NoFolder(why)
+            | Look::Later(why)
+            | Look::NextStart(why)
+            | Look::NotReached(why) => Some((folder.cloud_root.as_str(), why.as_str())),
         })
         .collect()
 }
@@ -298,7 +332,7 @@ impl LeftCloudFolders {
                     state_db.delete_state(&entry.key)?;
                     continue;
                 }
-                Look::Later(reason) => (reason, true),
+                Look::NoFolder(reason) | Look::Later(reason) => (reason, true),
                 Look::NextStart(reason) => {
                     self.not_in_this_run.insert(entry.key.clone());
                     (reason, true)
@@ -392,7 +426,7 @@ mod tests {
         // The user moved the folder, and no run of the profile saw it.
         assert_eq!(
             every(Some("/disk/moved")),
-            [folder("/disk/b", "id-b"), folder("/disk/moved", "id-b")]
+            [folder("/disk/moved", "id-b"), folder("/disk/b", "id-b")]
         );
     }
 
@@ -432,6 +466,8 @@ mod tests {
             (Look::Over, 1, false, false),
             (Look::Later(why()), kept - 1, true, true),
             (Look::Later(why()), kept, false, false),
+            (Look::NoFolder(why()), kept - 1, true, true),
+            (Look::NoFolder(why()), kept, false, false),
             (Look::NextStart(why()), kept - 1, true, false),
             (Look::NextStart(why()), kept, false, false),
             // Nobody looked, so nothing says that the disk is away.
@@ -455,14 +491,15 @@ mod tests {
 
     #[test]
     fn a_look_says_when_the_next_one_can_help() {
-        let folders =
-            ["over", "busy", "away", "refuses"].map(|name| folder(&format!("/{name}"), name));
+        let folders = ["over", "busy", "gone", "away", "refuses"]
+            .map(|name| folder(&format!("/{name}"), name));
         // Each look ends at once: the wait is for a host that hangs.
         let looks = look_with(&folders, Duration::from_secs(60), |folder| {
             match folder.identity.as_str() {
                 "over" => Ok(true),
                 "busy" => Ok(false),
-                "away" => Err(ProviderError::not_found("away")),
+                "gone" => Err(ProviderError::not_found("gone")),
+                "away" => Err(ProviderError::cloud_root_unavailable("away")),
                 _ => Err(ProviderError::permanent("refused")),
             }
         });
@@ -471,10 +508,39 @@ mod tests {
             [
                 Look::Over,
                 Look::Later("a deletion there is not over".to_string()),
+                Look::NoFolder("gone".to_string()),
                 Look::Later("away".to_string()),
                 Look::NextStart("refused".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_is_open_unless_it_was_found_at_its_other_path() {
+        let folders = [folder("/moved", "id"), folder("/before", "id")];
+        let open = |looks: [Look; 2]| {
+            still_open(&folders, &looks)
+                .into_iter()
+                .map(|(path, _)| path.to_string())
+                .collect::<Vec<_>>()
+        };
+        let why = || "why".to_string();
+        let none: [&str; 0] = [];
+        assert_eq!(open([Look::Over, Look::Over]), none);
+        assert_eq!(open([Look::Over, Look::NoFolder(why())]), none);
+        assert_eq!(
+            open([Look::NoFolder(why()), Look::NoFolder(why())]),
+            ["/moved", "/before"]
+        );
+        // The other path is a copy with the same marker, and the folder
+        // of before keeps what it has.
+        for look in [
+            Look::Later(why()),
+            Look::NextStart(why()),
+            Look::NotReached(why()),
+        ] {
+            assert_eq!(open([Look::Over, look]), ["/before"]);
+        }
     }
 
     #[test]

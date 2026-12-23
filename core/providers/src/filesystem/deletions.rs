@@ -20,13 +20,17 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::comparing::ComparingArea;
 use super::{
     FilesystemProvider, cloud_trash_day, hex_of, holds_what_was_seen, marker_identity,
     unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath};
+
+/// Why the record of a deletion in another cloud folder than the one of
+/// now ends. The engine looks into the folder that the profile left, when
+/// it knows its path, and one line names each object that goes back.
+const IN_ANOTHER_FOLDER: &str = "the profile syncs another cloud folder now; when a line says that Vapor put the object back, nothing is left to do";
 
 /// What the daemon stores for one compared deletion of a file, and
 /// for one object that no listing shows that the user said goes.
@@ -441,22 +445,6 @@ impl FilesystemProvider {
         is_of_the_root(record, root, held.as_deref())
     }
 
-    /// The one line for a record of a deletion in another cloud folder
-    /// than the one that the profile syncs now.
-    fn log_in_a_left_folder(&self, record: &DiskDeletion) {
-        if a_look_finds(&self.comparing, record) {
-            crate::logging::info(
-                "Ended the comparison of a deletion in a cloud folder that the profile left; an object that still waits there goes back to its path",
-                &[("path", record.path().to_string())],
-            );
-        } else {
-            deletion_checks::log_left_in_the_trash(
-                record.path(),
-                "the profile syncs another cloud folder now",
-            );
-        }
-    }
-
     fn end_a_lost_comparison(
         &self,
         record: &DiskDeletion,
@@ -469,7 +457,7 @@ impl FilesystemProvider {
             }
         };
         if !self.is_of_the_root(record, root) {
-            self.log_in_a_left_folder(record);
+            deletion_checks::log_left_in_the_trash(record.path(), IN_ANOTHER_FOLDER);
             return Ok(());
         }
         let Some(place) = &taken_out.place else {
@@ -525,7 +513,7 @@ impl FilesystemProvider {
         root: &Path,
     ) -> Result<(), ProviderError> {
         if !self.is_of_the_root(record, root) {
-            self.log_in_a_left_folder(record);
+            deletion_checks::log_left_in_the_trash(record.path(), IN_ANOTHER_FOLDER);
             return Ok(());
         }
         let Some(place) = &taken.place else {
@@ -639,20 +627,6 @@ fn empty_the_comparing_area(
         )));
     }
     is_empty.map_err(|error| ProviderError::permanent(error.to_string()))
-}
-
-/// Whether a look into the cloud folder of `record`, which the profile
-/// left, finds what the deletion took out. The engine noted the folder
-/// by the identity of its marker, and a look reads the folder of this
-/// install only: an entry that an earlier device id made stays there.
-fn a_look_finds(comparing: &ComparingArea, record: &DiskDeletion) -> bool {
-    let (root, root_id) = record.root();
-    let root = Path::new(root);
-    root_id.is_some_and(|identity| !identity.is_empty())
-        && comparing.install_is_stored()
-        && record
-            .place()
-            .is_none_or(|place| root.join(place).starts_with(comparing.folder(root)))
 }
 
 /// The one line for a record that did not note where its object went:
@@ -1735,7 +1709,8 @@ mod tests {
         );
         drop(ending);
         // An id of one run finds no entry of an earlier one.
-        look_with(&provider(false), &cloud.identity).expect_err("no stored device id");
+        let error = look_with(&provider(false), &cloud.identity).expect_err("no stored device id");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Permanent);
         let marker = cloud
             .root
             .join(vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME);
@@ -1757,7 +1732,8 @@ mod tests {
         let before_it_left = provider(true);
         let away = cloud.root.with_extension("away");
         fs::rename(&cloud.root, &away).expect("away");
-        look_with(&before_it_left, &cloud.identity).expect_err("no folder there");
+        let error = look_with(&before_it_left, &cloud.identity).expect_err("no folder there");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::NotFound);
         assert!(!cloud.root.exists());
         fs::rename(&away, &cloud.root).expect("back");
 
@@ -1788,35 +1764,5 @@ mod tests {
         assert!(look(&cloud.identity).expect("a look"));
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
         assert!(in_the_comparing_area(&cloud).is_empty());
-    }
-
-    /// The user hears that an object stays only where no look finds it.
-    #[test]
-    fn a_look_finds_an_entry_of_this_install_in_a_folder_with_an_identity() {
-        let of = |device_id: &str, stored| ComparingArea::of_install(device_id, stored, "default");
-        let now = of("device-b", true);
-        let root = Path::new("/cloud-before");
-        let record = |root_id: Option<&str>, place: Option<&Path>| {
-            let text = &records_of_each_kind(root, 1)[0];
-            let Ok(DiskDeletion::DeletionCheck(mut taken)) = serde_json::from_str(text) else {
-                panic!("the first record is of a deletion");
-            };
-            taken.root_id = root_id.map(str::to_string);
-            taken.place = place.map(|place| {
-                let place = place.strip_prefix(root).expect("in the cloud folder");
-                place.to_string_lossy().into_owned()
-            });
-            DiskDeletion::DeletionCheck(taken)
-        };
-        let of_now = now.folder(root).join("run-0/a.txt");
-        let of_before = of("device-a", true).folder(root).join("run-0/a.txt");
-        assert!(a_look_finds(&now, &record(Some("id"), Some(&of_now))));
-        assert!(a_look_finds(&now, &record(Some("id"), None)));
-        assert!(!a_look_finds(&now, &record(Some("id"), Some(&of_before))));
-        assert!(!a_look_finds(&now, &record(None, Some(&of_now))));
-        assert!(!a_look_finds(
-            &of("device-b", false),
-            &record(Some("id"), Some(&of_now))
-        ));
     }
 }

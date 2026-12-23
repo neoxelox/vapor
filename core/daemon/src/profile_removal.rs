@@ -28,7 +28,7 @@ use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants;
 
 use crate::config_reload::{FileStamp, file_stamp};
-use crate::left_cloud_folders::{Look, every_disk_folder, look_into};
+use crate::left_cloud_folders::{every_disk_folder, look_into, still_open};
 use crate::logging;
 use crate::profiles::{is_valid_profile_id, resolve_profiles};
 use crate::root_identity::read_stored;
@@ -362,22 +362,8 @@ fn put_back_what_waits_in_the_cloud(state_directory: &Path, order: &RemovalOrder
     };
     let wait = Duration::from_secs(constants::profile::REMOVAL_DISK_WAIT_SECONDS);
     let looks = look_into(&order.profile_id, &folders, wait);
-    // A folder that the user moved is looked for at two paths.
-    let ended: Vec<&str> = folders
-        .iter()
-        .zip(&looks)
-        .filter(|(_, look)| **look == Look::Over)
-        .map(|(folder, _)| folder.identity.as_str())
-        .collect();
-    for (folder, look) in folders.iter().zip(&looks) {
-        match look {
-            Look::Later(reason) | Look::NextStart(reason) | Look::NotReached(reason)
-                if !ended.contains(&folder.identity.as_str()) =>
-            {
-                log_cloud_folder_left(order, Some(&folder.cloud_root), reason);
-            }
-            _ => {}
-        }
+    for (cloud_root, reason) in still_open(&folders, &looks) {
+        log_cloud_folder_left(order, Some(cloud_root), reason);
     }
 }
 
