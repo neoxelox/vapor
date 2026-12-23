@@ -3171,7 +3171,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the top folder of a card. That folder is known by the mark of its
   volume instead (`fs_ops::volume_mark`): the UUID that the volume got
   when it was formatted, which stays with the card at any path and
-  differs from card to card. macOS reads it with `getattrlist`; Linux
+  differs from card to card. A mark that macOS makes up for one mount
+  counts as none (`platform-abstractions.md`). macOS reads it with
+  `getattrlist`; Linux
   takes the name of the link in `/dev/disk/by-uuid` that leads to the
   device of the volume. The record holds a digest of the mark and never
   the mark: the evidence of a question shows the record, and a mark can
