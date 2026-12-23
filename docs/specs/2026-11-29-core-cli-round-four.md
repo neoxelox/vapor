@@ -334,6 +334,26 @@ path for each folder, and no command listed the folders of an account.
 | D61 | A sign-in with no profile is stored under the id that the first profile gets. `vapor auth login --provider` makes it, `vapor auth status` lists it as `pending`, and the first profile takes it. `vapor init` asks for the provider, the sign-in, the two folders, the mode, and the start at login, shows a summary, and asks `Start now`. Before that yes it writes the sign-in and nothing else. The question of a one-way mode comes right after the start, also in a terminal: "Enable <mode>", and after a no the profile syncs nothing and `init` offers `two-way`. `init` finds the question of the daemon or opens it, in one write, so there is one question. `init` never writes the acknowledgement: a yes on the terminal is the answer of `vapor decisions resolve --mark`, and with `--json` the question is in the report (coordinator, 2026-12-11). |
 | D62 | Both folder steps show the folders of one place, in the app and in `vapor init`. A new folder is a path until the start: the daemon makes it at its first contact, as it makes `/Vapor`, so a user who stops leaves no folder. `vapor folders list` gives one level: folders only, sorted by name, at most 5 000. Two folders of one name are one row, and its path stands for the folder that the cloud made first. A name that no path can name, such as a `/` in a Google Drive name, cannot be chosen. A look into an account runs in `vapord cloud`, because only `vapord` reads a stored sign-in on every build, and it writes its lines in the log and no other file, the secret store included. `vapor profiles check` says what is at each folder and what would stop the profile, with the rules of `profiles add`, and `vapor auth account` names the account. A path from an app comes on `--stdin`, which keeps its letters. A path on the command line takes the letters of the folder that the cloud has, and it is refused when the cloud has the text in two Unicode forms (coordinator, 2026-12-11). |
 
+### Round 17, 2026-12-23
+
+A run on `main` showed that a mirror could empty the other side at its
+first contact. The user has `Photos`, types `Photo` as the local folder
+of a `push-only` profile, and confirms the mode. Vapor made the folder
+`Photo`, empty, and two seconds later the cloud folder was empty too. A
+disk that is not connected gave the same. The owner decided: "it must
+behave similar as the pull-only sync on the 'cloud folder does not
+exist' case, where vapor does not make it and waits and asks" (owner,
+2026-12-23). The build then found that `pull-only` kept D9 for a cloud
+path that changes later, and not at a first contact: there it made the
+cloud folder, and the mirror moved every file of the device to the
+trash.
+
+| # | Decision |
+|---|---|
+| D63 | Vapor never makes the folder that a mirror copies from: the device folder of a `push-only` profile, the cloud folder of a `pull-only` one. D63 completes D9, D17, and D19: it holds for both mirrors, and for the first contact too. The profile waits and asks `root-missing`, with no `recreate`, and nothing is removed on the other side. A first contact that finds no folder ends the confirmation of the mirror, and the profile asks for it again when a folder is there, because nobody can tell that folder from another disk or from an empty one. The setup names the missing folder before Start, in the app and in the CLI. No profile makes a local folder that the enabled `push-only` profile of the same device copies from (owner, 2026-12-23; the confirmation and the shared folder: coordinator, 2026-12-23). D63 narrows D62: a new folder is made at the start, but not that one. |
+
+### The rows of synced files, 2026-12-11
+
 A user who saves a file looks at the activity for its name, and no
 entry named it. The timeline had an event for a removal in the cloud
 and for a mirror revert, and one for each scan of a folder. Those
@@ -887,6 +907,36 @@ Built 2026-12-13.
 - A `vapor` with no `vapord` next to it looks in its own process. A
   `vapord` that is only on the `PATH` is never asked, because it can be
   of another build.
+
+D63 is built 2026-12-23.
+
+- One table (`offers_recreate`) says by side and mode whether Vapor
+  makes a folder. The start, the first look, the tries after a refusal,
+  the probe of the cloud root, and the answer `recreate` read it.
+- The state database keeps the mirror whose first contact found no
+  folder (`one_way.source_missing`), by the mode and the two paths. So
+  a restart, and a yes that another surface records while the folder is
+  missing, end the confirmation too.
+- A `pull-only` profile makes no cloud root any more, which replaces a
+  sentence above. It can still have adopted the later one of two
+  folders, when Google Drive did not show the first one yet.
+- Two profiles on one local folder: the runtime of the other profile
+  knows the mirror too, from the profiles of the moment. A folder that
+  leaves after the start is made by nobody.
+- A folder that the system does not show keeps the confirmation. It is
+  no proof that the folder is missing.
+- The first look at a local root resolves the configured path, as each
+  later look does. A link that got another target between the start and
+  that look left the profile on the old folder until a restart.
+- `vapor profiles set` refuses a missing folder only when it changes
+  that folder or the mode. A disk that is away blocks no other setting.
+  `vapor profiles check` judges a profile that exists the same way, so
+  the Settings of the app refuse such a change too, and so does a
+  change of the provider.
+- Two profiles can share a cloud folder too. There the check would need
+  the folders of the other profiles in each of three ways, and two
+  paths that are equal as text can be two accounts. It is left as an
+  idea in the backlog of `docs/tasks/core.md`.
 
 ## Verification
 

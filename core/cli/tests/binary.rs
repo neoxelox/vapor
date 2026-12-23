@@ -271,6 +271,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
 
     let local = home.path().join("local");
     let cloud = home.path().join("cloud");
+    std::fs::create_dir(&local).expect("the folder that push-only copies from");
     let added = vapor(
         home.path(),
         &[
@@ -291,7 +292,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         text.contains("vapor decisions list"),
         "with no terminal a one-way mode is left for the daemon to ask: {text}"
     );
-    assert!(!local.exists(), "adding a profile creates no folder");
+    assert!(!cloud.exists(), "adding a profile creates no folder");
 
     // One edit of one profile: the result on stdout. A refusal has exit
     // code 1, as `{code, message}` on stdout with `--json`, and on
@@ -670,7 +671,16 @@ fn a_change_from_an_app_keeps_its_letters_gives_its_question_and_refuses_with_a_
     }
 
     // A one-way mode gives the question that the profile waits for, the
-    // same one at each look, until it has its answer.
+    // same one at each look, until it has its answer. The folder that it
+    // copies from has to exist.
+    let missing = given(&set, values!({ "mode": "pull-only" }));
+    assert_eq!(
+        json(&missing)["code"],
+        "folder-missing",
+        "{}",
+        stdout(&missing)
+    );
+    std::fs::create_dir(at("Cafe\u{301}")).expect("the cloud folder");
     let mirror = given(&set, values!({ "mode": "pull-only" }));
     assert!(mirror.status.success(), "{}", stderr(&mirror));
     let question = json(&mirror)["question"].clone();

@@ -4,12 +4,14 @@
 //! cloud.
 //!
 //! It makes nothing. A new folder is a path, and the daemon makes the
-//! folder when the profile starts.
+//! folder when the profile starts. One that a mirror copies from has to
+//! exist: the daemon does not make it.
 
 use std::io;
 use std::path::Path;
 
 use vapor_daemon::cloud_look::{CloudRefusal, Spelling};
+use vapor_daemon::root_identity::{RootSide, source_of_the_mirror};
 use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderLevel};
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::{self, filtering, folders as names, provider as kinds};
@@ -26,6 +28,10 @@ const PAGE: usize = 20;
 
 const HELP: &str = "A number opens a folder, `.` takes the open one, `..` goes up, and `n` is a \
                     new folder in it. Or type a whole path, or a part of a name.";
+
+/// [`HELP`] for the folder that a mirror copies from: it has to exist.
+const HELP_FOR_A_SOURCE: &str = "A number opens a folder, `.` takes the open one, and `..` goes \
+                                 up. Or type a whole path, or a part of a name.";
 
 /// A folder that the profile can have.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,6 +86,42 @@ pub fn cloud_folder(
         filtering::default_cloud_root(provider),
         &mut places,
     )
+}
+
+/// Asks once more for the folder that the mode of `profile` copies from,
+/// when nothing is at its path. A setup asks for the mode after the
+/// folders, and only the mode says that this folder has to exist. Gives
+/// the side of the folder with what was chosen in its place.
+pub fn source_folder_again(
+    prompter: &mut dyn Prompter,
+    config: &VaporConfig,
+    profile: &CheckRequest,
+    ask: &mut Ask<'_>,
+) -> Result<Option<(RootSide, Chosen)>, ProfilesError> {
+    let mode = profile.mode.as_deref().unwrap_or_default();
+    let mode =
+        vapor_daemon::sync_directories::parse_sync_mode(mode).map_err(ProfilesError::Invalid)?;
+    let Some(side) = source_of_the_mirror(mode) else {
+        return Ok(None);
+    };
+    let mut alone = profile.clone();
+    match side {
+        RootSide::Local => alone.cloud = None,
+        RootSide::Cloud => alone.local = None,
+    }
+    let Some(problem) = check::check(config, &alone, ask)?
+        .problems
+        .into_iter()
+        .find(|problem| problem.code == names::PROBLEM_MISSING)
+    else {
+        return Ok(None);
+    };
+    prompter.show(&problem.message);
+    let chosen = match side {
+        RootSide::Local => local_folder(prompter, config, profile, ask)?,
+        RootSide::Cloud => cloud_folder(prompter, config, profile, ask)?,
+    };
+    Ok(Some((side, chosen)))
 }
 
 /// The folders to choose from, on this device or in the cloud.
@@ -164,6 +206,16 @@ impl Places<'_, '_> {
         })
     }
 
+    /// Whether the mode of the profile, when it is known, copies from the
+    /// folder that is asked for.
+    fn is_the_source(&self) -> bool {
+        let mode = self.profile.mode.as_deref().unwrap_or_default();
+        vapor_daemon::sync_directories::parse_sync_mode(mode)
+            .ok()
+            .and_then(source_of_the_mirror)
+            .is_some_and(|side| side.label() == self.side)
+    }
+
     /// Whether `text` is a whole path here.
     fn is_path(&self, text: &str) -> bool {
         text.starts_with('/')
@@ -197,7 +249,11 @@ fn choose(
     let top = folders::top(places.provider);
     let mut suggestion = suggestion.to_string();
     let mut open = enter(top, prompter, places);
-    prompter.show(HELP);
+    prompter.show(if places.is_the_source() {
+        HELP_FOR_A_SOURCE
+    } else {
+        HELP
+    });
     loop {
         let answer = prompter.ask(question, &suggestion)?;
         let next = if answer == suggestion {
@@ -260,7 +316,7 @@ fn read(
             open.from = if next < level.folders.len() { next } else { 0 };
             Next::Show(page(open))
         }
-        "n" => {
+        "n" if !places.is_the_source() => {
             let name = prompter.ask("Name of the new folder", NEW_FOLDER)?;
             let name = name.trim();
             if name.contains(['/', std::path::MAIN_SEPARATOR]) || [".", ".."].contains(&name) {
@@ -287,7 +343,7 @@ fn read(
                     Some(path) => Next::Open(path.clone()),
                     None => Next::Show(remark(folder).unwrap_or_default()),
                 },
-                None => Next::Show(find(level, text)),
+                None => Next::Show(find(level, text, !places.is_the_source())),
             }
         }
     })
@@ -330,14 +386,19 @@ fn page(open: &Open) -> String {
 }
 
 /// The rows of `level` whose name has `part` in it.
-fn find(level: &FolderLevel, part: &str) -> String {
+fn find(level: &FolderLevel, part: &str, may_be_new: bool) -> String {
     let wanted = part.to_lowercase();
     let mut rows: Vec<usize> = (0..level.folders.len())
         .filter(|row| level.folders[*row].name.to_lowercase().contains(&wanted))
         .collect();
     if rows.is_empty() {
+        let new = if may_be_new {
+            " `n` is a new folder there."
+        } else {
+            ""
+        };
         return format!(
-            "No folder in {} has `{part}` in its name. `n` is a new folder there.",
+            "No folder in {} has `{part}` in its name.{new}",
             shown(&level.path)
         );
     }

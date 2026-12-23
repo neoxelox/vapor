@@ -23,6 +23,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest, Spelling};
 use vapor_daemon::profile_removal::SignInWatch;
+use vapor_daemon::root_identity::RootSide;
 use vapor_platform::SecretStore;
 use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants::{self, init as names};
@@ -403,15 +404,9 @@ fn first_profile(
         spelling: request.spelling,
         ..CheckRequest::default()
     };
-    let mut look = |request: &CloudRequest| {
-        if sign_in.state == names::STATE_WAITS {
-            return CloudAnswer::Refused(CloudRefusal::new(
-                constants::folders::REFUSAL_SIGN_IN_REQUIRED,
-                "not signed in yet",
-            ));
-        }
-        host.look(request)
-    };
+    let waits_for_the_sign_in = sign_in.state == names::STATE_WAITS;
+    let mut look =
+        |request: &CloudRequest| look_after_the_sign_in(host, waits_for_the_sign_in, request);
     let mut chosen = None;
     if let Some(prompter) = prompter.as_deref_mut() {
         if profile.local.is_none() {
@@ -445,12 +440,24 @@ fn first_profile(
             host.note(&cloud.remark);
         }
     }
-    let folder = cloud.remark;
+    let mut folder = cloud.remark;
 
     if let Some(prompter) = prompter.as_deref_mut()
         && add.mode.is_none()
     {
         add.mode = Some(profiles::ask_mode(prompter)?);
+        profile.cloud = add.cloud.clone();
+        profile.mode = add.mode.clone();
+        let mut look =
+            |request: &CloudRequest| look_after_the_sign_in(host, waits_for_the_sign_in, request);
+        match browse::source_folder_again(prompter, &config, &profile, &mut look)? {
+            Some((RootSide::Local, chosen)) => add.local = Some(chosen.path),
+            Some((RootSide::Cloud, chosen)) => {
+                add.cloud = Some(chosen.path);
+                folder = chosen.remark;
+            }
+            None => {}
+        }
     }
     let service = plan_service(request, prompter.as_deref_mut(), host)?;
     if let Some(prompter) = prompter {
@@ -480,6 +487,21 @@ fn first_profile(
         folder,
         service,
     }))
+}
+
+/// The answer of the cloud, which nobody can ask before the sign-in.
+fn look_after_the_sign_in(
+    host: &mut dyn InitHost,
+    waits_for_the_sign_in: bool,
+    request: &CloudRequest,
+) -> CloudAnswer {
+    if waits_for_the_sign_in {
+        return CloudAnswer::Refused(CloudRefusal::new(
+            constants::folders::REFUSAL_SIGN_IN_REQUIRED,
+            "not signed in yet",
+        ));
+    }
+    host.look(request)
 }
 
 /// The two folders with the rules of `profiles check`: each problem
@@ -940,7 +962,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
     use vapor_platform::InMemorySecretStore;
-    use vapor_providers::folders::FolderState;
+    use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderState};
 
     /// The id of the first profile.
     const FIRST: &str = constants::profile::DEFAULT_PROFILE_ID;
@@ -952,8 +974,8 @@ mod tests {
         sign_in: Option<Result<String, String>>,
         /// The sign-in of a browser, in place of `sign_in`.
         browser: Option<auth::NewSignIn>,
-        /// What a look at a folder finds.
-        folder: Result<FolderState, CloudRefusal>,
+        /// What a look at a folder finds. `None` looks at the disk.
+        folder: Option<Result<FolderState, CloudRefusal>>,
         /// The cloud takes no sign-in but one that this run makes.
         stale: bool,
         service: ServiceState,
@@ -967,7 +989,7 @@ mod tests {
             Self {
                 sign_in: None,
                 browser: None,
-                folder: Ok(FolderState::New),
+                folder: Some(Ok(FolderState::New)),
                 stale: false,
                 service: ServiceState::NotInstalled,
                 install: Ok(None),
@@ -1009,7 +1031,10 @@ mod tests {
                 }
                 CloudLook::Folder { path, .. } => {
                     let path = path.clone();
-                    let folder = self.folder.clone();
+                    let folder = self
+                        .folder
+                        .clone()
+                        .unwrap_or_else(|| DiskFolders.look_at(&path).map_err(CloudRefusal::from));
                     (
                         "folder",
                         folder.map(|state| CloudAnswer::Folder { path, state }),
@@ -1103,9 +1128,12 @@ mod tests {
     }
 
     impl Install {
+        /// With the folder that [`Self::flags`] names on this device.
         fn fresh() -> Self {
+            let temp = TempDir::new().expect("temp");
+            std::fs::create_dir(temp.path().join("local")).expect("local folder");
             Self {
-                temp: TempDir::new().expect("temp"),
+                temp,
                 store: Arc::new(InMemorySecretStore::new()),
             }
         }
@@ -1300,7 +1328,7 @@ mod tests {
         let install = Install::fresh();
         let mut host = Scripted {
             sign_in: Some(Ok("ya29.test".to_string())),
-            folder: Ok(FolderState::Exists),
+            folder: Some(Ok(FolderState::Exists)),
             ..Scripted::default()
         };
         let local = install.typed_folder("local");
@@ -1672,7 +1700,7 @@ mod tests {
         ] {
             let install = Install::fresh();
             let mut host = Scripted {
-                folder: folder.clone(),
+                folder: Some(folder.clone()),
                 ..Scripted::default()
             };
             let ended = install.run(&install.flags(), None, &mut host);
@@ -1734,6 +1762,77 @@ mod tests {
                 "{:?}",
                 host.notes
             );
+        }
+    }
+
+    /// The mode comes after the folders, and only the mode says that one
+    /// of them has to exist: a terminal asks for that one again.
+    #[test]
+    fn a_mirror_of_a_folder_that_is_not_there_is_not_set_up() {
+        for (mode, question, side) in [
+            ("push-only", "Folder on this device", "local"),
+            ("pull-only", "Folder in the cloud", "cloud"),
+        ] {
+            let install = Install::fresh();
+            std::fs::create_dir(install.folder("files")).expect("a folder with files");
+            let (there, new) = (install.typed_folder("files"), install.typed_folder("fils"));
+            // The other folder can be new.
+            let other = install.typed_folder("other");
+            let (local, cloud) = match side {
+                "local" => (new, other),
+                _ => (other, new),
+            };
+            let on_the_disk = || Scripted {
+                folder: None,
+                ..Scripted::default()
+            };
+            let mut host = on_the_disk();
+            let mut answers = Answers::new(&["", local, cloud, mode, new, there, "", "yes", "yes"]);
+            let report = install
+                .run(&InitRequest::default(), Some(&mut answers), &mut host)
+                .expect("init");
+            let times = answers.asked.iter().filter(|asked| *asked == question);
+            assert_eq!(times.count(), 3, "{:?}", answers.asked);
+            assert!(
+                answers
+                    .shown
+                    .iter()
+                    .any(|shown| shown.contains("fils does not exist")),
+                "{:?}",
+                answers.shown
+            );
+            // The first list offers a new folder. The one after the mode
+            // does not: Vapor would not make it.
+            let offers: Vec<bool> = answers
+                .shown
+                .iter()
+                .filter(|shown| shown.starts_with("A number opens a folder"))
+                .map(|shown| shown.contains("new folder"))
+                .collect();
+            assert_eq!(offers, [true, true, false], "{:?}", answers.shown);
+            let profile = &report.profiles[0];
+            let source = match side {
+                "local" => profile.local_root.as_deref(),
+                _ => profile.cloud_root.as_deref(),
+            };
+            assert!(
+                source.is_some_and(|source| source.ends_with("files")),
+                "{mode}: {profile:?}"
+            );
+
+            // With nobody to ask, the command says what is wrong and
+            // writes nothing.
+            let install = Install::fresh();
+            let request = InitRequest {
+                local: Some(install.folder(if side == "local" { "fils" } else { "local" })),
+                cloud: Some(install.folder("cloud")),
+                mode: Some(mode.to_string()),
+                ..InitRequest::default()
+            };
+            let ended = install.run(&request, None, &mut on_the_disk());
+            let refused = Refusal::from(ended.expect_err("no folder to copy from"));
+            assert_eq!(refused.code, constants::folders::PROBLEM_MISSING);
+            assert!(!install.config().exists(), "{mode}: nothing is written");
         }
     }
 

@@ -1817,7 +1817,9 @@ impl Provider for FilesystemProvider {
 
     fn root_identity(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
         let expanded = expand_cloud_directory(cloud_root)?;
-        match fs::symlink_metadata(&expanded) {
+        // The cloud folder can be a link, which `take_cloud_root` follows
+        // too. A link whose target is gone is a folder that is missing.
+        match fs::metadata(&expanded) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
                 return Err(ProviderError::permanent(format!(
@@ -7858,6 +7860,39 @@ mod tests {
             );
             assert!(!error.passes(), "{call}: {error:?}");
         }
+    }
+
+    /// The path of the cloud folder can be a link to it: every call about
+    /// the root finds the folder there, and with its target gone, none
+    /// finds or makes one.
+    #[cfg(unix)]
+    #[test]
+    fn a_cloud_root_that_is_a_link_is_the_folder_that_it_leads_to() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let base = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+        let (folder, link) = (base.join("folder"), base.join("link"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::os::unix::fs::symlink(&folder, &link).expect("link");
+        let cloud_root = link.to_string_lossy().into_owned();
+        let provider = provider_at(&folder);
+        assert_eq!(provider.root_identity(&cloud_root).expect("read"), None);
+        let adopted = provider.adopt_root(&cloud_root, "device-a").expect("adopt");
+        assert!(adopted.is_some());
+        assert_eq!(provider.root_identity(&cloud_root).expect("read"), adopted);
+        assert_eq!(
+            provider
+                .take_cloud_root(&cloud_root, adopted.as_deref())
+                .expect("take"),
+            adopted
+        );
+
+        std::fs::rename(&folder, base.join("away")).expect("the target goes");
+        let gone = provider.root_identity(&cloud_root).expect_err("gone");
+        assert_eq!(gone.kind, vapor_shared::ProviderErrorKind::NotFound);
+        provider
+            .ensure_cloud_root(&cloud_root)
+            .expect_err("nothing is made through the link");
+        assert!(!folder.exists());
     }
 
     #[cfg(unix)]

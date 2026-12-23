@@ -35,14 +35,16 @@ public struct FolderChange: Equatable, Sendable {
   /// The new path, as the check resolved it.
   public var path: String
 
-  /// `nil` when the path is no folder, or nobody could look at it: the
-  /// check says why with a problem or with the refusal of its look.
+  /// `nil` when the path is no folder, when nobody could look at it, and
+  /// when the source of a mirror is not there. The check says why with a
+  /// problem or with the refusal of its look.
   public init?(
     _ folder: SetupFolder, to checked: CheckedFolder, mode: String, profileName: String,
     oldPath: String
   ) {
     switch checked.state {
     case .exists: found = .folder
+    case .new where folder.isSource(of: mode): return nil
     case .new: found = .nothing
     case .refused: found = .keptOut
     case .notAFolder, .unchecked: return nil
@@ -73,16 +75,10 @@ public struct FolderChange: Equatable, Sendable {
     case (_, .folder):
       words.append(CatalogSentence("profiles_settings_change_asks_format", profileName, path))
       asks = true
-    case (.local, .nothing) where mode == Modes.pushOnly:
-      words.append(CatalogSentence("profiles_settings_change_push_only_makes_none"))
-      words.append(CatalogSentence("profiles_settings_change_waits_format", profileName, path))
     case (.local, .nothing):
       words.append(
         CatalogSentence("profiles_settings_change_asks_to_make_format", profileName, path))
       asks = true
-    case (.cloud, .nothing) where mode == Modes.pullOnly:
-      words.append(CatalogSentence("profiles_settings_change_pull_only_makes_none"))
-      words.append(CatalogSentence("profiles_settings_change_waits_format", profileName, path))
     case (.cloud, .nothing):
       words.append(CatalogSentence("profiles_settings_change_makes_format", path))
     }

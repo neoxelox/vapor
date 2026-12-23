@@ -1162,9 +1162,11 @@ pub fn local_root_folder(root: &Path) -> LocalRootFolder {
 /// What a worker does with the local root.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalRootTask {
-    /// Read the marker. With no identity recorded yet, the first
-    /// contact: make the folder when it is missing, and adopt it.
-    Check { first_contact: bool },
+    /// Read the marker.
+    Check,
+    /// With no identity recorded yet: adopt the folder. One that is
+    /// missing is made first, where the mode makes it.
+    FirstContact { makes_the_folder: bool },
     /// Carry out `recreate`: make a folder that is missing, and adopt
     /// it. A folder that is there now was not made by the answer, and is
     /// only read.
@@ -1229,8 +1231,7 @@ pub fn look_where_the_configured_path_leads(
 /// [`look_at_local_root`] for the folder that the path in the
 /// configuration leads to now, on a worker. A check and an answer see
 /// the same folder: a path that leads elsewhere is `Elsewhere`, and the
-/// watched folder is not looked at. The first contact looks at the path
-/// that the profile was composed on.
+/// watched folder is not looked at.
 pub fn look_at_the_configured_local_root(
     configured: Option<&Path>,
     root: &Path,
@@ -1239,29 +1240,31 @@ pub fn look_at_the_configured_local_root(
     device_id: &str,
     now: SystemTime,
 ) -> LocalRootLook {
-    let led = match &task {
-        LocalRootTask::Check {
-            first_contact: true,
-        } => None,
-        _ => {
-            configured.and_then(|configured| look_where_the_configured_path_leads(configured, root))
-        }
-    };
-    match (led, &task) {
+    let led =
+        configured.and_then(|configured| look_where_the_configured_path_leads(configured, root));
+    let makes_the_folder = matches!(
+        task,
+        LocalRootTask::Recreate
+            | LocalRootTask::FirstContact {
+                makes_the_folder: true
+            }
+    );
+    match led {
         // The path leads to no folder while the watched folder is there:
-        // a link whose target went. `recreate` makes no folder through
-        // a link, and waits for a path that leads to one. Any other
-        // answer finds the root missing.
-        (Some(LocalRootLook::Missing), LocalRootTask::Recreate) if root.is_dir() => {
+        // a link whose target went. No folder is made through a link,
+        // and the task waits for a path that leads to one. Any other
+        // task finds the root missing.
+        Some(LocalRootLook::Missing) if makes_the_folder && root.is_dir() => {
             LocalRootLook::CannotMake(
                 "the path of the local root is a link to a folder that does not exist".to_string(),
             )
         }
-        // The folder at the path went: `recreate` makes it again.
-        (Some(LocalRootLook::Missing), LocalRootTask::Recreate) | (None, _) => {
+        // The folder at the path went, and the task makes it.
+        Some(LocalRootLook::Missing) if makes_the_folder => {
             look_at_local_root(root, task, root_id, device_id, now)
         }
-        (Some(look), _) => look,
+        None => look_at_local_root(root, task, root_id, device_id, now),
+        Some(look) => look,
     }
 }
 
@@ -1392,17 +1395,14 @@ pub fn look_at_local_root(
         if what_tells_the_folder(root).is_ok_and(|now| now == folder) {
             return look;
         }
-        let check = LocalRootTask::Check {
-            first_contact: false,
-        };
-        look_at_local_root(root, check, None, device_id, now)
+        look_at_local_root(root, LocalRootTask::Check, None, device_id, now)
     };
     match (task, local_root_folder(root)) {
         // The folder that is made here is the one of the profile. A
         // folder that is there stays as it is.
         (
-            LocalRootTask::Check {
-                first_contact: true,
+            LocalRootTask::FirstContact {
+                makes_the_folder: true,
             },
             _,
         )
@@ -1412,7 +1412,8 @@ pub fn look_at_local_root(
         },
         (_, LocalRootFolder::Gone) => LocalRootLook::Missing,
         (_, LocalRootFolder::Refused(reason)) => LocalRootLook::Refused(reason),
-        (LocalRootTask::Check { .. }, LocalRootFolder::There) => there(read_marker_seen(root)),
+        (LocalRootTask::FirstContact { .. }, LocalRootFolder::There) => adopt(),
+        (LocalRootTask::Check, LocalRootFolder::There) => there(read_marker_seen(root)),
         (LocalRootTask::Recreate, LocalRootFolder::There) => {
             match read_marker_seen(root) {
                 // The folder that this answer made, when a full drive or
@@ -1499,18 +1500,16 @@ fn record_marker_seen(
 
 /// What a check of the local root at `root` asks a worker to do, from
 /// what the profile recorded: the first contact, the marker that a root
-/// with none gets at each check, or a read of the marker.
+/// with none gets at each check, or a read of the marker. A first
+/// contact `makes_the_folder` unless a mirror copies from it.
 pub fn local_check_task(
     state_db: &mut DurableStateDb,
     root: &Path,
+    makes_the_folder: bool,
 ) -> Result<LocalRootTask, StateDbError> {
-    let read = LocalRootTask::Check {
-        first_contact: false,
-    };
+    let read = LocalRootTask::Check;
     Ok(match recorded_identity(state_db, RootSide::Local)? {
-        None => LocalRootTask::Check {
-            first_contact: true,
-        },
+        None => LocalRootTask::FirstContact { makes_the_folder },
         Some(identity) if identity.is_empty() => match recorded_local_folder(state_db)? {
             // The folder that a waiting answer made is only read: the
             // answer gives it its marker.
@@ -1687,15 +1686,24 @@ pub fn settle_local_look(
 /// tick can tell without reading a file. `Ready`: the marker file still
 /// has the size and the modification time that a worker read it with.
 /// The reading is in the state database, so it outlives a restart.
-/// `Missing`: the adopted folder is not there. `Unreachable`: the
+/// `Missing`: the adopted folder is not there, or a first contact makes
+/// none (`makes_the_folder`, as in [`local_check_task`]). `Unreachable`: the
 /// system does not show it. `None`: a worker reads the root first. A
 /// first contact makes the folder here, so that a watcher can start on
 /// it, and the worker adopts it.
 pub fn local_root_at_start(
     state_db: &DurableStateDb,
     root: &Path,
+    makes_the_folder: bool,
 ) -> Result<Option<RootStatus>, StateDbError> {
     if recorded_identity(state_db, RootSide::Local)?.is_none() {
+        if !makes_the_folder {
+            return Ok(match local_root_folder(root) {
+                LocalRootFolder::There => None,
+                LocalRootFolder::Gone => Some(RootStatus::Missing),
+                LocalRootFolder::Refused(reason) => Some(RootStatus::Unreachable(reason)),
+            });
+        }
         if let Err(error) = make_local_root(root) {
             crate::logging::error(
                 "Failed to create missing local root",
@@ -1729,17 +1737,19 @@ pub fn same_local_folder(left: &Path, right: &Path) -> bool {
 }
 
 /// Checks the local root and adopts it when the profile has no recorded
-/// identity yet (creating the directory then, and only then), or gives
-/// it the marker that it could not take before, on the thread that
-/// calls it: a runtime that is built on its own, before it
-/// ticks. A profile of the daemon has a worker look at its root.
+/// identity yet (creating the directory then, and only then, where the
+/// mode makes it), or gives it the marker that it could not take before,
+/// on the thread that calls it: a runtime that is built on its own,
+/// before it ticks. A profile of the daemon has a worker look at its
+/// root.
 pub fn check_local_root(
     state_db: &mut DurableStateDb,
     root: &Path,
+    sync_mode: vapor_shared::SyncMode,
     device_id: &str,
     now: SystemTime,
 ) -> Result<RootStatus, StateDbError> {
-    let task = local_check_task(state_db, root)?;
+    let task = local_check_task(state_db, root, offers_recreate(RootSide::Local, sync_mode))?;
     let look = look_at_local_root(root, task, None, device_id, now);
     settle_local_look(state_db, root, look, now)
 }
@@ -2022,10 +2032,19 @@ pub use vapor_shared::constants::decision::{
     OPTION_REATTACH, OPTION_RECREATE,
 };
 
-/// Whether the question about a missing root offers to make the folder
-/// again, by side and mode. A folder that is made again is empty. Where
-/// it is the source of truth of a mirror, the mirror then removes every
-/// file on the other side, so the question offers nothing there.
+/// The side that a one-way mode copies from. `two-way` has none.
+pub fn source_of_the_mirror(sync_mode: vapor_shared::SyncMode) -> Option<RootSide> {
+    [RootSide::Local, RootSide::Cloud]
+        .into_iter()
+        .find(|side| !offers_recreate(*side, sync_mode))
+}
+
+/// Whether Vapor makes the folder of a root in this mode: at a first
+/// contact, and again when the question about a missing root is
+/// answered so. A folder that Vapor makes is empty. Where it is the
+/// source of truth of a mirror, the mirror then removes every file on
+/// the other side, so Vapor never makes it, and the question offers
+/// nothing.
 pub fn offers_recreate(side: RootSide, sync_mode: vapor_shared::SyncMode) -> bool {
     use vapor_shared::SyncMode::{PullOnly, PushOnly, TwoWay};
     match (side, sync_mode) {
@@ -2038,56 +2057,217 @@ pub fn offers_recreate(side: RootSide, sync_mode: vapor_shared::SyncMode) -> boo
     }
 }
 
-/// The question a missing root asks, in words that are true for the
-/// mode of the profile.
-pub fn missing_question(side: RootSide, root: &str, sync_mode: vapor_shared::SyncMode) -> String {
-    if !offers_recreate(side, sync_mode) {
-        let (cause, this, other, put_back) = match side {
-            RootSide::Local => (
-                "a volume unplugged, a folder moved or deleted",
-                "folder on this device",
-                "cloud folder",
-                "Put it back",
-            ),
-            RootSide::Cloud => (
-                "deleted, moved, or on a volume that is not mounted",
-                "cloud folder",
-                "folder on this device",
-                "Restore it",
+/// Whether a first contact makes the local folder: in a mode that does,
+/// and while no other profile copies from the folder (`neighbour`).
+pub fn makes_the_local_root(sync_mode: vapor_shared::SyncMode, neighbour: Option<&str>) -> bool {
+    offers_recreate(RootSide::Local, sync_mode) && neighbour.is_none()
+}
+
+/// What a profile knows about a root that is not there. Its status, its
+/// question, and the answers that it offers follow from it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MissingRoot {
+    /// The folder that the profile adopted.
+    Adopted,
+    /// The profile adopted a folder at another place, and the user set
+    /// this one since.
+    AtAnotherPlace,
+    /// The profile adopted no folder of this side yet.
+    FirstContact,
+    /// The same for a local folder that the `push-only` profile named
+    /// here copies from: nobody makes it.
+    SourceOf(String),
+}
+
+impl MissingRoot {
+    /// `neighbour` is another profile whose mirror copies from the local
+    /// folder of this one.
+    pub fn local(
+        state_db: &DurableStateDb,
+        root: &Path,
+        sync_mode: vapor_shared::SyncMode,
+        neighbour: Option<&str>,
+    ) -> Result<Self, StateDbError> {
+        if recorded_identity(state_db, RootSide::Local)?.is_none() {
+            return Ok(match neighbour {
+                Some(mirror) if offers_recreate(RootSide::Local, sync_mode) => {
+                    Self::SourceOf(mirror.to_string())
+                }
+                _ => Self::FirstContact,
+            });
+        }
+        let root = vapor_shared::paths::canonicalize_ahead(root);
+        Ok(match recorded_place(state_db, RootSide::Local)? {
+            Some(place) if Some(place.as_str()) != root.to_str() => Self::AtAnotherPlace,
+            _ => Self::Adopted,
+        })
+    }
+
+    /// Where Vapor makes the folder, one at a new place is never missing.
+    /// What is missing there is the adopted one, under another spelling
+    /// of its path.
+    pub fn cloud(
+        state_db: &DurableStateDb,
+        provider: &str,
+        cloud_root: &str,
+        sync_mode: vapor_shared::SyncMode,
+    ) -> Result<Self, StateDbError> {
+        if recorded_identity(state_db, RootSide::Cloud)?.is_none() {
+            return Ok(Self::FirstContact);
+        }
+        Ok(match recorded_place(state_db, RootSide::Cloud)? {
+            Some(place)
+                if !is_cloud_place(&place, provider, cloud_root)
+                    && !offers_recreate(RootSide::Cloud, sync_mode) =>
+            {
+                Self::AtAnotherPlace
+            }
+            _ => Self::Adopted,
+        })
+    }
+
+    /// Whether the user can have the folder made again, empty.
+    pub fn offers_recreate(&self, side: RootSide, sync_mode: vapor_shared::SyncMode) -> bool {
+        offers_recreate(side, sync_mode) && !matches!(self, Self::SourceOf(_))
+    }
+
+    /// The answers that the question offers. With none, the profile waits
+    /// for the folder, and the user can put it there or change the path
+    /// or the mode.
+    pub fn options(
+        &self,
+        side: RootSide,
+        sync_mode: vapor_shared::SyncMode,
+    ) -> Vec<crate::state_db::DecisionOption> {
+        if self.offers_recreate(side, sync_mode) {
+            missing_options(side, sync_mode)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// What the question is about, for the surfaces. `mirror` is the
+    /// profile whose mode keeps the folder from being made, when it is
+    /// not the profile that asks.
+    pub fn evidence(&self, side: RootSide, root: &str) -> serde_json::Value {
+        let mut evidence = serde_json::json!({ "side": side.label(), "root": root });
+        if let Self::SourceOf(mirror) = self {
+            evidence["mirror"] = mirror.as_str().into();
+        }
+        evidence
+    }
+
+    /// Why the profile waits, for its status.
+    pub fn reason(&self, side: RootSide, root: &str, sync_mode: vapor_shared::SyncMode) -> String {
+        let mode = sync_mode.as_config_value();
+        let is_the_source = !offers_recreate(side, sync_mode);
+        let no_source = format!(
+            "Vapor makes no folder that a {mode} profile copies from, and waits for it. When a \
+             folder is there, Vapor asks"
+        );
+        let why = match self {
+            Self::Adopted => {
+                "Vapor waits for it and never re-creates a folder it synced before".to_string()
+            }
+            Self::FirstContact if is_the_source => {
+                format!("{no_source} you to confirm the mirror again")
+            }
+            Self::AtAnotherPlace if is_the_source => format!("{no_source} before it syncs with it"),
+            Self::FirstContact => "Vapor waits for it".to_string(),
+            Self::AtAnotherPlace => {
+                "the profile synced another folder before, so Vapor makes none here on its own"
+                    .to_string()
+            }
+            Self::SourceOf(mirror) => format!(
+                "Vapor makes no folder that the push-only profile `{mirror}` copies from, and \
+                 waits for it"
             ),
         };
-        return format!(
-            "The {} root {root} is missing ({cause}). This profile is {}, so the {this} is the \
-             source of truth, and an empty one would empty the {other}. Vapor waits for it and \
-             makes no folder there, so nothing gets deleted anywhere. {put_back} and Vapor \
-             resumes on its own, or give the profile another {} folder or another sync mode.",
-            side.label(),
-            sync_mode.as_config_value(),
-            side.label(),
-        );
+        format!("{} root {root} is missing; {why}", side.label())
     }
-    let question = match side {
-        RootSide::Local => format!(
-            "The local root {root} is missing (a volume unplugged, a folder moved or \
-             deleted). Vapor is waiting for it and will not create a folder there on its own, \
-             so nothing gets deleted anywhere. Put it back and Vapor resumes on its own, or \
-             re-create it empty and let the cloud fill it: nothing is deleted on either side."
-        ),
-        RootSide::Cloud => format!(
-            "The cloud root {root} is missing (deleted, moved, or on a volume that is \
-             not mounted). Vapor is waiting for it and will not create it on its own, so nothing \
-             gets deleted anywhere. Restore it and Vapor resumes on its own, or re-create it \
-             empty and let this device fill it: nothing is deleted on either side."
-        ),
-    };
-    match sync_mode {
-        vapor_shared::SyncMode::TwoWay => question,
-        mode => format!(
-            "{question} This profile is {}, so Vapor asks you to confirm {} for the new \
-             folder before it fills it.",
-            mode.as_config_value(),
-            mode.as_config_value()
-        ),
+
+    /// The question, in words that are true for the mode of the profile.
+    pub fn question(
+        &self,
+        side: RootSide,
+        root: &str,
+        sync_mode: vapor_shared::SyncMode,
+    ) -> String {
+        let mode = sync_mode.as_config_value();
+        if let Self::SourceOf(mirror) = self {
+            return format!(
+                "The local root {root} is missing (a path with a typing error, a volume \
+                 unplugged, a folder moved or deleted). Profile `{mirror}` is push-only and \
+                 copies from this folder too, so an empty one would empty its cloud folder. Vapor \
+                 waits for it and makes no folder there, so nothing gets deleted anywhere. When a \
+                 folder is there, Vapor goes on on its own, or give the profile another local \
+                 folder."
+            );
+        }
+        if !offers_recreate(side, sync_mode) {
+            let (cause, this, other, put_back) = match side {
+                RootSide::Local => (
+                    "a volume unplugged, a folder moved or deleted",
+                    "folder on this device",
+                    "cloud folder",
+                    "Put it back",
+                ),
+                RootSide::Cloud => (
+                    "deleted, moved, or on a volume that is not mounted",
+                    "cloud folder",
+                    "folder on this device",
+                    "Restore it",
+                ),
+            };
+            let typed = match self {
+                Self::Adopted => "",
+                _ => "a path with a typing error, ",
+            };
+            let next = match self {
+                Self::Adopted => format!("{put_back} and Vapor resumes on its own"),
+                Self::AtAnotherPlace => {
+                    "When a folder is there, Vapor asks before it syncs with it".to_string()
+                }
+                _ => format!("When a folder is there, Vapor asks you to confirm {mode} again"),
+            };
+            return format!(
+                "The {} root {root} is missing ({typed}{cause}). This profile is {mode}, so the \
+                 {this} is the source of truth, and an empty one would empty the {other}. Vapor \
+                 waits for it and makes no folder there, so nothing gets deleted anywhere. \
+                 {next}, or give the profile another {} folder or another sync mode.",
+                side.label(),
+                side.label(),
+            );
+        }
+        let question = match side {
+            RootSide::Local if *self == Self::AtAnotherPlace => format!(
+                "The local root {root} is missing (a path with a typing error, a volume \
+                 unplugged, a folder moved or deleted). This profile synced another folder \
+                 before, so Vapor will not create one there on its own, and nothing gets deleted \
+                 anywhere. When a folder is there, Vapor asks about it, unless it is the one from \
+                 before, moved. Or re-create it empty and let the cloud fill it: nothing is \
+                 deleted on either side."
+            ),
+            RootSide::Local => format!(
+                "The local root {root} is missing (a volume unplugged, a folder moved or \
+                 deleted). Vapor is waiting for it and will not create a folder there on its own, \
+                 so nothing gets deleted anywhere. Put it back and Vapor resumes on its own, or \
+                 re-create it empty and let the cloud fill it: nothing is deleted on either side."
+            ),
+            RootSide::Cloud => format!(
+                "The cloud root {root} is missing (deleted, moved, or on a volume that is \
+                 not mounted). Vapor is waiting for it and will not create it on its own, so nothing \
+                 gets deleted anywhere. Restore it and Vapor resumes on its own, or re-create it \
+                 empty and let this device fill it: nothing is deleted on either side."
+            ),
+        };
+        match sync_mode {
+            vapor_shared::SyncMode::TwoWay => question,
+            _ => format!(
+                "{question} This profile is {mode}, so Vapor asks you to confirm {mode} for the \
+                 new folder before it fills it."
+            ),
+        }
     }
 }
 
@@ -2130,8 +2310,8 @@ pub fn replaced_options(sync_mode: vapor_shared::SyncMode) -> [crate::state_db::
     }]
 }
 
-/// Refuses a `recreate` answer where the mode offers none
-/// ([`offers_recreate`]): such an answer reaches the daemon only from a
+/// Refuses a `recreate` answer where the question offers none
+/// ([`MissingRoot::offers_recreate`]): such an answer reaches the daemon only from a
 /// question that offered it before (another mode, an older build). The
 /// question opens again, in the words and with the options of the mode,
 /// and nothing else changes. Returns why, for the log and the timeline.
@@ -2140,11 +2320,12 @@ pub fn refuse_recreate(
     decision: &crate::state_db::DecisionRecord,
     side: RootSide,
     root: &str,
+    missing: &MissingRoot,
     sync_mode: vapor_shared::SyncMode,
     now: SystemTime,
 ) -> Result<String, StateDbError> {
-    let question = missing_question(side, root, sync_mode);
-    let options = missing_options(side, sync_mode);
+    let question = missing.question(side, root, sync_mode);
+    let options = missing.options(side, sync_mode);
     state_db.in_one_write(|state_db| {
         state_db.reopen_decision(decision.id, now)?;
         // The folder that the refused answer was to make is no
@@ -2226,6 +2407,17 @@ pub fn question(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use vapor_shared::SyncMode;
+
+    /// The check of a `two-way` profile.
+    fn check_local_root(
+        state_db: &mut DurableStateDb,
+        root: &Path,
+        device_id: &str,
+        now: SystemTime,
+    ) -> Result<RootStatus, StateDbError> {
+        super::check_local_root(state_db, root, SyncMode::TwoWay, device_id, now)
+    }
 
     fn db(temp: &TempDir) -> DurableStateDb {
         DurableStateDb::open(temp.path().join("state/vapor.sqlite")).expect("open")
@@ -2357,8 +2549,8 @@ mod tests {
         another_writer(&root);
         let look = look_at_local_root(
             &root,
-            LocalRootTask::Check {
-                first_contact: true,
+            LocalRootTask::FirstContact {
+                makes_the_folder: true,
             },
             None,
             "dev",
@@ -2379,8 +2571,8 @@ mod tests {
             .root_id;
         let look = look_at_local_root(
             &root,
-            LocalRootTask::Check {
-                first_contact: true,
+            LocalRootTask::FirstContact {
+                makes_the_folder: true,
             },
             None,
             "dev",
@@ -2548,7 +2740,7 @@ mod tests {
                     "{kind:?}: a worker moves nothing in it"
                 );
                 assert_eq!(
-                    local_root_at_start(state_db, &root).expect("start"),
+                    local_root_at_start(state_db, &root, true).expect("start"),
                     None,
                     "{kind:?}: a start waits for a look"
                 );
@@ -3214,7 +3406,7 @@ mod tests {
         // A marker that lands later replaces the record of the folder.
         let seen = match look_at_local_root(
             &root,
-            local_check_task(&mut state_db, &root).expect("task"),
+            local_check_task(&mut state_db, &root, true).expect("task"),
             None,
             "dev",
             at(2),
@@ -3315,7 +3507,7 @@ mod tests {
                 MISSING_DECISION_KIND,
                 crate::state_db::DecisionScope::Profile,
                 Some(&root),
-                &missing_question(
+                &MissingRoot::Adopted.question(
                     RootSide::Local,
                     &root.display().to_string(),
                     SyncMode::TwoWay,
@@ -3474,6 +3666,36 @@ mod tests {
         assert!(!root.exists(), "a once-adopted root is never re-created");
     }
 
+    /// A first look at a link whose target went, while the folder that it
+    /// led to is there: nothing is made or adopted through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_look_makes_and_adopts_nothing_through_a_link_that_leads_nowhere() {
+        let temp = TempDir::new().expect("temp");
+        let watched = vapor_shared::paths::canonicalize(temp.path())
+            .expect("canonical")
+            .join("before");
+        std::fs::create_dir(&watched).expect("folder");
+        let link = temp.path().join("Vapor");
+        std::os::unix::fs::symlink(temp.path().join("nowhere"), &link).expect("link");
+        for makes_the_folder in [true, false] {
+            let look = look_at_the_configured_local_root(
+                Some(&link),
+                &watched,
+                LocalRootTask::FirstContact { makes_the_folder },
+                None,
+                "dev",
+                at(1),
+            );
+            match makes_the_folder {
+                true => assert!(matches!(look, LocalRootLook::CannotMake(_)), "{look:?}"),
+                false => assert_eq!(look, LocalRootLook::Missing),
+            }
+            assert!(!temp.path().join("nowhere").exists());
+            assert!(root_marker::read_marker(&watched).expect("read").is_none());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_root_that_is_a_link_to_a_folder_is_present_on_every_start() {
@@ -3587,7 +3809,7 @@ mod tests {
                 return;
             }
             let status = check_local_root(&mut state_db, &root, "dev", at(2)).expect("check");
-            let at_start = local_root_at_start(&state_db, &root).expect("start");
+            let at_start = local_root_at_start(&state_db, &root, true).expect("start");
             let adopted = local_root_is_adopted(&state_db, &root);
             let answers = [
                 LocalRootTask::Recreate,
@@ -4122,6 +4344,77 @@ mod tests {
         );
     }
 
+    /// A folder that is missing at the place where the profile adopted it
+    /// was synced before, and comes back. One at a place that the user
+    /// set since is neither, and its texts do not say so.
+    #[test]
+    fn a_root_that_is_missing_at_another_place_was_never_synced_there() {
+        use vapor_shared::SyncMode::{PullOnly, PushOnly, TwoWay};
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let (root, other) = (temp.path().join("home"), temp.path().join("other"));
+        std::fs::create_dir_all(&root).expect("folder");
+        let local = |state_db: &DurableStateDb, root: &Path, mode| {
+            MissingRoot::local(state_db, root, mode, None).expect("local")
+        };
+        let cloud = |state_db: &DurableStateDb, root: &str, mode| {
+            MissingRoot::cloud(state_db, "gdrive", root, mode).expect("cloud")
+        };
+        assert_eq!(local(&state_db, &root, TwoWay), MissingRoot::FirstContact);
+        assert_eq!(cloud(&state_db, "/A", TwoWay), MissingRoot::FirstContact);
+
+        reattach_here(&mut state_db, &root, at(1)).expect("adopt");
+        adopt_cloud(&mut state_db, "gdrive", "/A", "id", at(1)).expect("adopt");
+        std::fs::remove_dir_all(&root).expect("the folder goes");
+        for mode in [TwoWay, PullOnly, PushOnly] {
+            for (side, at_home, elsewhere) in [
+                (
+                    RootSide::Local,
+                    local(&state_db, &root, mode),
+                    local(&state_db, &other, mode),
+                ),
+                (
+                    RootSide::Cloud,
+                    cloud(&state_db, "/A", mode),
+                    cloud(&state_db, "/B", mode),
+                ),
+            ] {
+                let case = format!("{mode:?} {side:?}");
+                assert_eq!(at_home, MissingRoot::Adopted, "{case}");
+                let reason = at_home.reason(side, "here", mode);
+                assert!(reason.contains("synced before"), "{case}: {reason}");
+                let question = at_home.question(side, "here", mode);
+                assert!(
+                    question.contains("resumes on its own"),
+                    "{case}: {question}"
+                );
+                // Vapor makes a cloud folder at a new place, but for a
+                // mirror that copies from it.
+                if side == RootSide::Cloud && mode != PullOnly {
+                    assert_eq!(elsewhere, MissingRoot::Adopted, "{case}");
+                    continue;
+                }
+                assert_eq!(elsewhere, MissingRoot::AtAnotherPlace, "{case}");
+                let reason = elsewhere.reason(side, "there", mode);
+                assert!(
+                    !reason.contains("a folder it synced before"),
+                    "{case}: {reason}"
+                );
+                let question = elsewhere.question(side, "there", mode);
+                assert!(
+                    question.contains("When a folder is there, Vapor asks")
+                        && !question.contains("resumes on its own"),
+                    "{case}: {question}"
+                );
+                assert_eq!(
+                    elsewhere.options(side, mode).is_empty(),
+                    !offers_recreate(side, mode),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_record_of_the_folder_that_an_answer_makes_lasts_as_long_as_the_answer() {
         use vapor_shared::SyncMode;
@@ -4136,7 +4429,7 @@ mod tests {
                         MISSING_DECISION_KIND,
                         crate::state_db::DecisionScope::Profile,
                         Some(&root),
-                        &missing_question(
+                        &MissingRoot::Adopted.question(
                             RootSide::Local,
                             &root.display().to_string(),
                             SyncMode::TwoWay,
@@ -4183,6 +4476,7 @@ mod tests {
             &answer,
             RootSide::Local,
             &root.display().to_string(),
+            &MissingRoot::Adopted,
             SyncMode::PushOnly,
             at(7),
         )

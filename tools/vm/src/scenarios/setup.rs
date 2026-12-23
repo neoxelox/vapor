@@ -76,6 +76,13 @@ pub fn scenarios() -> Vec<Scenario> {
             run: folder_problems,
         },
         Scenario {
+            id: "V158",
+            name: "setup-mirror-needs-its-folder",
+            proves: "a local folder that does not exist shows as a problem on the cloud step once push-only is chosen under Advanced, with Continue off; the local step then says that Vapor does not make the folder, and a folder that exists turns Continue on; no folder is made and the cloud folder keeps its file; once the user makes the missing folder, Try Again on the cloud step turns Continue on",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: mirror_needs_its_folder,
+        },
+        Scenario {
             id: "V124",
             name: "setup-one-way-cancel",
             proves: "pull-only under Advanced asks its warning after Start, Enable Pull-Only… after its Cancel shows the warning again, and Cancel there then Use Two-Way gives a profile that syncs two-way",
@@ -116,6 +123,7 @@ const SIGN_IN_STATE: &str = "id=setup.sign-in-state";
 const LOCAL_PATH: &str = "id=setup.local-path";
 const CHOOSE_LOCAL: &str = "id=setup.choose-local";
 const LOCAL_RESULT: &str = "id=setup.local-result";
+const CHECK_CLOUD_AGAIN: &str = "id=setup.check-cloud-again";
 pub(super) const CLOUD_PATH: &str = "id=setup.cloud-path";
 pub(super) const CLOUD_RESULT: &str = "id=setup.cloud-result";
 const ADVANCED: &str = "id=setup.advanced";
@@ -141,6 +149,8 @@ const PANEL_OPEN: &str = "title=Open";
 const FILESYSTEM: &str = "filesystem";
 const GDRIVE: &str = "gdrive";
 const PULL_ONLY: &str = "pull-only";
+const PUSH_ONLY: &str = "push-only";
+const TWO_WAY: &str = "two-way";
 
 /// How long Start takes at most: `vapor init` registers the jobs and
 /// waits for the daemon.
@@ -575,10 +585,17 @@ fn local_folder_panel(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 /// The message of the first problem that `vapor profiles check` gives
-/// for `folder` with these folders of a new filesystem profile.
-fn problem(ctx: &Ctx, local: &str, cloud: Option<&str>, folder: &str) -> Result<String, Failure> {
+/// for `folder` with these folders of a new filesystem profile in
+/// `mode`.
+fn problem(
+    ctx: &Ctx,
+    local: &str,
+    cloud: Option<&str>,
+    mode: &str,
+    folder: &str,
+) -> Result<String, Failure> {
     let mut request = serde_json::json!({
-        "provider": FILESYSTEM, "local": local, "mode": "two-way",
+        "provider": FILESYSTEM, "local": local, "mode": mode,
     });
     if let Some(cloud) = cloud {
         request["cloud"] = cloud.into();
@@ -612,7 +629,7 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
     choose_provider(ctx, FILESYSTEM)?;
     wait_step(ctx, "setup_local_title", &[])?;
 
-    let not_a_folder = problem(ctx, &file, None, "local")?;
+    let not_a_folder = problem(ctx, &file, None, TWO_WAY, "local")?;
     set_folder(ctx, LOCAL_PATH, &file, LOCAL_RESULT, &not_a_folder)?;
     expect_go_on(ctx, false)?;
     ctx.shot("a-file")?;
@@ -633,7 +650,7 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     go_on(ctx)?;
     wait_step(ctx, "setup_cloud_title", &[])?;
-    let overlap = problem(ctx, &inside, Some(&sync), "cloud")?;
+    let overlap = problem(ctx, &inside, Some(&sync), TWO_WAY, "cloud")?;
     set_folder(ctx, CLOUD_PATH, &sync, CLOUD_RESULT, &overlap)?;
     expect_go_on(ctx, false)?;
     ctx.shot("overlap-on-the-cloud-step")?;
@@ -643,6 +660,72 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_shows(ctx, LOCAL_RESULT, &is_new(ctx, &inside)?)?;
     expect_go_on(ctx, true)?;
     ctx.shot("the-local-step-on-the-way-back")?;
+    ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW)).map(drop)
+}
+
+fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = home(ctx)?;
+    let (mistyped, local, cloud) = (
+        format!("{home}/VaporTest/Photo"),
+        format!("{home}/VaporTest/Photos"),
+        format!("{home}/VaporTest/backup"),
+    );
+    ctx.guest.sh_ok(&format!(
+        "mkdir -p \"{local}\" \"{cloud}\" && printf 'kept\\n' > \"{cloud}/kept.txt\""
+    ))?;
+    open_from_the_menu(ctx)?;
+    choose_provider(ctx, FILESYSTEM)?;
+    wait_step(ctx, "setup_local_title", &[])?;
+    let is_new = is_new(ctx, &mistyped)?;
+    set_folder(ctx, LOCAL_PATH, &mistyped, LOCAL_RESULT, &is_new)?;
+    go_on(ctx)?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
+    let local_exists = text(ctx, "setup_folder_exists_format", &[&local])?;
+    let cloud_exists = text(ctx, "setup_folder_exists_format", &[&cloud])?;
+    set_folder(ctx, CLOUD_PATH, &cloud, CLOUD_RESULT, &cloud_exists)?;
+    expect_go_on(ctx, true)?;
+
+    // Only the mode says that the local folder has to exist.
+    ctx.app().click(DISCLOSURE, Some(ADVANCED))?;
+    ctx.app()
+        .click(&format!("id=setup.mode.{PUSH_ONLY}"), Some(SETUP_WINDOW))?;
+    let missing = problem(ctx, &mistyped, Some(&cloud), PUSH_ONLY, "local")?;
+    wait_shows(ctx, CLOUD_RESULT, &missing)?;
+    expect_go_on(ctx, false)?;
+    ctx.shot("push-only-with-no-local-folder")?;
+
+    ctx.app().click(BACK, Some(SETUP_WINDOW))?;
+    wait_step(ctx, "setup_local_title", &[])?;
+    wait_shows(ctx, MESSAGE, ctx.copy.get("setup_local_source_message")?)?;
+    let not_made = text(ctx, "setup_folder_source_missing_format", &[&mistyped])?;
+    wait_shows(ctx, LOCAL_RESULT, &not_made)?;
+    ctx.shot("the-local-step-of-push-only")?;
+
+    set_folder(ctx, LOCAL_PATH, &local, LOCAL_RESULT, &local_exists)?;
+    go_on(ctx)?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
+    wait_shows(ctx, CLOUD_RESULT, &cloud_exists)?;
+    expect_go_on(ctx, true)?;
+    ctx.shot("push-only-with-its-folder")?;
+    ensure!(
+        ctx.guest.succeeds(&format!(
+            "test ! -e \"{mistyped}\" && test -f \"{cloud}/kept.txt\""
+        )),
+        "the setup made a folder or changed the cloud folder"
+    );
+
+    // The user makes the folder that is missing, as the problem says,
+    // and the same step looks again.
+    ctx.app().click(BACK, Some(SETUP_WINDOW))?;
+    wait_step(ctx, "setup_local_title", &[])?;
+    set_folder(ctx, LOCAL_PATH, &mistyped, LOCAL_RESULT, &not_made)?;
+    go_on(ctx)?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
+    wait_shows(ctx, CLOUD_RESULT, &missing)?;
+    ctx.guest.sh_ok(&format!("mkdir \"{mistyped}\""))?;
+    ctx.app().click(CHECK_CLOUD_AGAIN, Some(SETUP_WINDOW))?;
+    wait_shows(ctx, CLOUD_RESULT, &cloud_exists)?;
+    expect_go_on(ctx, true)?;
     ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW)).map(drop)
 }
 

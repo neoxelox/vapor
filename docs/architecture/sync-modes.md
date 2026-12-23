@@ -230,16 +230,45 @@ and does not empty the trash of a cloud folder. The rules:
   is one question whoever asks first. A yes on the terminal answers it
   as `vapor decisions resolve --mark` does, and the daemon applies the
   answer. With `--json` the question goes out in the report. A `vapor resume` does not lift the hold.
-- **A new cloud folder path is no empty source of truth.** In
-  `two-way` and `push-only`, a cloud folder path that the user gives a
-  profile, and that names no folder, is made and filled from the
-  device (`data-flow.md` §Root identity). A `pull-only` profile makes
-  no such folder. The cloud is its source of truth, an empty folder
-  there says that every file is gone, and one confirmation of the
-  warning would move every file of the device to the trash. The
-  profile waits and opens the `root-missing` decision instead. In
-  `push-only` the folder is made, and the warning above asks again for
-  the new pair of roots before anything is sent.
+- **A folder that Vapor makes is no source of truth.** Vapor never
+  makes the folder that a mirror copies from: the cloud folder of a
+  `pull-only` profile, the device folder of a `push-only` one. A new
+  folder is empty, an empty source says that every file is gone, and
+  the mirror would then remove every file on the other side. A path
+  with a typing error is enough for that. So the setup refuses such a
+  path before the start (`vapor profiles check` gives the problem
+  `folder-missing`), and the daemon waits behind the `root-missing`
+  question, with no option. This holds at the first contact of a
+  profile, for a folder that leaves between the start and the first
+  look, for a path or a mode that changes while the daemon runs, and
+  for a cloud folder path that the user sets later.
+- **The first contact that finds no folder ends the confirmation.**
+  The user gave it for a folder that was not there. When a folder is
+  at the path later, it can be another disk, or an empty folder that
+  somebody made to end the question. Nobody can tell, so the mirror
+  asks for its confirmation once more before it runs. A yes that
+  another surface records in the meantime ends too. The profile keeps
+  this in its state DB (`one_way.source_missing`), so a restart
+  changes nothing, and no yes lets the mirror run while the record is
+  there. A change to another mirror or to `two-way` removes it, together
+  with a yes that came for the mirror before. A folder that the system
+  does not show is not one that is missing: the profile waits with the
+  cause, and the confirmation stays.
+- **Another profile does not make it either.** Two profiles can share
+  a local folder. While an enabled `push-only` profile copies from it,
+  no other profile makes it at its own first contact: that one waits
+  too, and names the mirror in its reason. The rule goes by the
+  profiles of the moment, also for a profile that runs, so the folder
+  is made when the mirror goes. The setup gives `folder-missing` for
+  such a folder and names the mirror. A cloud folder that two
+  profiles of one device share has no such check yet
+  (`docs/tasks/core.md`).
+- **The other side is made.** In `two-way` and `push-only`, a cloud
+  folder path that names no folder is made and filled from the device,
+  and in `two-way` and `pull-only` so is the device folder, which the
+  cloud fills (`data-flow.md` §Root identity). For a new cloud folder
+  path in `push-only`, the warning above asks again for the new pair of
+  roots before anything is sent.
 - **A missing source of truth is not made again.** When the folder
   that a mirror copies from goes missing (the cloud folder in
   `pull-only`, the device folder in `push-only`), the `root-missing`
@@ -313,7 +342,8 @@ and does not empty the trash of a cloud folder. The rules:
 
 Covered by the daemon's integration tests and the e2e harness (S12 runs a
 pull-only daemon end to end; S62 holds a one-way profile until its
-warning is answered):
+warning is answered; S249 and S250 give a mirror a path with no folder
+to copy from):
 
 - `pull-only`: a local edit is reverted to the cloud canonical; a local-only
   file is removed; a cloud deletion removes the local copy; no upload ever

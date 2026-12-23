@@ -4019,6 +4019,7 @@ mod tests {
         crate::root_identity::check_local_root(
             &mut fixture.state_db,
             &fixture.local_root,
+            vapor_shared::SyncMode::TwoWay,
             "testdev",
             ts(0),
         )

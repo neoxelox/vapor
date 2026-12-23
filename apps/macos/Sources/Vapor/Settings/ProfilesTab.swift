@@ -378,6 +378,7 @@ private struct ProfileDetail: View {
         .font(.headline)
       CloudFolderBrowserView(
         viewModel: viewModel, model: browser, providerName: providerName,
+        offersNewFolder: !SetupFolder.cloud.isSource(of: profile.syncMode),
         choose: { path in
           cloudFolders = nil
           viewModel.askFolderChange(.cloud, of: profile, to: path)

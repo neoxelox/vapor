@@ -155,7 +155,12 @@ each of the two folders has the problem), `folder-shared` (another
 profile has the same local folder, and one of the two is `pull-only`,
 or both are `filesystem` profiles whose cloud folders overlap; two
 profiles with neither share a local folder),
-`folder-refused`, or `folder-ambiguous`. `profiles add` and `init`
+`folder-missing` (a one-way mode copies from this folder, the mode of
+this profile or of another `push-only` one with the same local folder,
+and nothing is there: Vapor makes no such folder), `folder-refused`, or
+`folder-ambiguous`. A folder that the profile has already gives no
+`folder-missing`, because its disk can be away.
+`profiles add` and `init`
 run the same check and refuse a folder with the code of its problem,
 but for `folder-refused`: the system can let the daemon read a folder
 that the command may not read.
@@ -280,8 +285,11 @@ in the shape of `decisions list --json`, when the profile runs in a
 one-way mode that has no confirmation for its two folders. The command
 opens the question, or finds the one that the daemon opened, so there
 is one. `set` refuses a folder that overlaps another one or the files
-of Vapor with `folder-overlap`, and a folder that two profiles cannot
-share with `folder-shared`, as `profiles check` names them.
+of Vapor with `folder-overlap`, a folder that two profiles cannot
+share with `folder-shared`, and a change that lets a one-way mode copy
+from a folder that is not there with `folder-missing`, as `profiles
+check` names them. `set` does not ask a cloud that is not on this
+device: there the daemon waits for the folder.
 A refusal is `{"code", "message"}` with `--json`:
 
 | `code` | Meaning |

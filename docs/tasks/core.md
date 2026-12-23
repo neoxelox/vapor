@@ -1016,6 +1016,12 @@ is not counted as open work (`README.md`).
       for each such file of a card. The idea: a default ignore rule for
       them, which the owner decides. Found by the e2e scenarios of the
       cards, 2026-12-14.
+- [ ] P-99 Do not mirror a cloud folder that another profile of this
+      device has just made. Two profiles use one cloud folder, and that
+      folder does not exist yet. At one start the first profile makes
+      it, and a confirmed `pull-only` profile then finds it, still
+      empty, and moves the files of its folder on this device to the
+      trash.
 - [ ] P-93 Let the settings store of `core/lifecycle` put back an
       absent `autoLaunch` key. To turn start at login off, `vapor`
       first writes the value that it read, to test that `vapor.json`

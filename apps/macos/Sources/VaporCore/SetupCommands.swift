@@ -124,6 +124,15 @@ public struct ProfileCheckRequest: Equatable, Sendable {
 public enum SetupFolder: String, Equatable, Sendable {
   case local
   case cloud
+
+  /// `mode` makes the other side an exact copy of this folder. Vapor
+  /// makes no such folder: an empty one would empty the other side.
+  public func isSource(of mode: String) -> Bool {
+    switch self {
+    case .local: mode == VaporConstants.SyncModes.pushOnly
+    case .cloud: mode == VaporConstants.SyncModes.pullOnly
+    }
+  }
 }
 
 /// What a command refused, with its code.

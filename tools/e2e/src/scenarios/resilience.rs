@@ -240,6 +240,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: push_only_local_root_missing_waits,
         },
         Scenario {
+            id: "S249",
+            name: "push-only-mistyped-local-folder-waits",
+            proves: "in push-only, a local path that leads to no folder at the first contact holds the profile behind a root-missing question with no answer to choose: Vapor makes no folder there, also after a restart, and the cloud folder keeps every file; when a folder is there, the mirror asks for its confirmation before it runs, and no question is left",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: push_only_mistyped_local_folder_waits,
+        },
+        Scenario {
+            id: "S250",
+            name: "pull-only-mistyped-cloud-folder-waits",
+            proves: "in pull-only, a cloud path that leads to no folder at the first contact holds the profile the same way: Vapor makes no folder there, the device keeps every file, and the mirror asks for its confirmation when a folder is there",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: pull_only_mistyped_cloud_folder_waits,
+        },
+        Scenario {
             id: "S159",
             name: "missing-cloud-root-under-another-spelling-waits",
             proves: "a missing cloud root that the user writes another way (through a link to the folder above it) is the adopted root: the profile waits behind a root-missing question and makes no folder, the device keeps every file, and the folder that is put back lifts the hold",
@@ -2489,6 +2505,129 @@ fn push_only_local_root_missing_waits(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("Local root is missing");
     ctx.allow_warning("local root");
+    Ok(())
+}
+
+fn push_only_mistyped_local_folder_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    a_mirror_waits_for_its_source(ctx, "push-only", "local", &home.local, &home.cloud)
+}
+
+fn pull_only_mistyped_cloud_folder_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    a_mirror_waits_for_its_source(ctx, "pull-only", "cloud", &home.cloud, &home.local)
+}
+
+/// `source` is the path that the mirror copies from, with no folder at
+/// it, and `target` holds files. The user says yes to the mirror each
+/// time it asks.
+fn a_mirror_waits_for_its_source(
+    ctx: &mut Ctx,
+    mode: &str,
+    side: &str,
+    source: &Path,
+    target: &Path,
+) -> Result<(), Failure> {
+    // Longer than the first check of a profile, and than one check of
+    // its roots after it.
+    const NOTHING_IS_MADE: Duration =
+        Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 8);
+
+    let home = ctx.primary.clone();
+    let files = ["one.txt", "two.txt", "three.txt"];
+    for name in files {
+        write_file(&target.join(name), "kept\n")?;
+    }
+    ctx.configure_scope(&home)?;
+    if source.exists() {
+        fs::remove_dir(source)?;
+    }
+    ctx.cli().config_set("syncMode", mode)?;
+    let kind = ctx.paths.daemon_kind;
+    let daemon = ctx.start_daemon_in(&home, kind, false)?;
+
+    let cli = ctx.cli();
+    let every_file = || files.iter().all(|name| target.join(name).is_file());
+    let open = |kind: &str| -> Option<serde_json::Value> {
+        crate::scenarios::modes::open_decisions(&cli)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|decision| decision["kind"] == kind)
+    };
+    let confirm = |question: &serde_json::Value| {
+        cli.run(&[
+            "decisions",
+            "resolve",
+            &question["id"].to_string(),
+            "--choose",
+            constants::decision::OPTION_ENABLE,
+        ])
+    };
+    ctx.wait_until(
+        Duration::from_secs(60),
+        "a root-missing question, or a file that is gone",
+        || {
+            if let Some(question) = open(constants::decision::KIND_ONE_WAY_MODE) {
+                let _ = confirm(&question);
+            }
+            open(constants::decision::KIND_ROOT_MISSING).is_some() || !every_file()
+        },
+    )?;
+    let nothing_is_made = |cause: &str| -> Result<(), Failure> {
+        ensure!(
+            every_file(),
+            "{cause}: {mode} removed the files of the other side"
+        );
+        ensure!(
+            !source.exists(),
+            "{cause}: Vapor made the {side} folder that {mode} copies from"
+        );
+        Ok(())
+    };
+    nothing_is_made("after the start")?;
+    let asked = question_with_no_answer(ctx, side)?;
+    std::thread::sleep(NOTHING_IS_MADE);
+    nothing_is_made("after a check of the roots")?;
+
+    ctx.stop_daemon(daemon)?;
+    ctx.start_daemon_in(&home, kind, false)?;
+    std::thread::sleep(NOTHING_IS_MADE);
+    nothing_is_made("after a restart")?;
+    ensure!(
+        question_with_no_answer(ctx, side)? == asked,
+        "the restart asked a second question"
+    );
+
+    // A folder comes to the path. Nobody can tell whether it is the one
+    // that the user meant, so the mirror asks before it runs.
+    write_file(&source.join("theirs.txt"), "theirs\n")?;
+    let mut question = None;
+    ctx.wait_until(
+        Duration::from_secs(60),
+        "the mirror to ask for its confirmation",
+        || {
+            question = open(constants::decision::KIND_ONE_WAY_MODE);
+            question.is_some()
+        },
+    )?;
+    ensure!(
+        every_file() && !target.join("theirs.txt").exists(),
+        "{mode} ran before the user confirmed it"
+    );
+    let answer = confirm(&question.unwrap_or_default())?;
+    ensure!(answer.success(), "{}", answer.combined());
+    ctx.wait_until(CONVERGE_TIMEOUT, "the mirror to run", || {
+        target.join("theirs.txt").is_file() && files.iter().all(|name| !target.join(name).exists())
+    })?;
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    let left = crate::scenarios::modes::open_decisions(&cli)?;
+    ensure!(left.is_empty(), "a question is left: {left:?}");
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("Local root is missing");
+    ctx.allow_warning("local root");
+    ctx.allow_warning("cloud root");
     Ok(())
 }
 

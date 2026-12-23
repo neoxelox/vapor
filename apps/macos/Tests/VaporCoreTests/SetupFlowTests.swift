@@ -439,6 +439,47 @@ func aChangeOfTheProviderNeedsAFolderThatSomebodyLookedAt() {
   #expect(added.canContinue)
 }
 
+/// A problem tells the user to make the folder that a mirror copies
+/// from, so each step looks again at the same path.
+@Test
+func theMissingSourceOfAMirrorIsLookedAtAgain() {
+  let pushOnly = VaporConstants.SyncModes.pushOnly
+  let local = "/Users/mary/Vapor"
+  let cloud = filesystem.suggestedCloudFolder
+  let isNew = CheckedFolder(path: local, state: .new)
+  var flow = atTheCloudFolder(of: filesystem)
+  flow.setLocal("/Users/mary/Other")
+  flow.setLocal(local)
+  flow.take(.success(ProfileCheck(local: isNew)), ofLocal: local)
+  #expect(!flow.localNeedsCheck, "Start makes the folder")
+  let isAskedInTwoWay = flow.setLocal(local)
+  #expect(!isAskedInTwoWay, "the folder has its answer")
+
+  flow.setMode(pushOnly)
+  flow.setCloud(cloud)
+  let missing = FolderProblem(code: "folder-missing", folder: .local, message: "make it")
+  flow.take(
+    .success(
+      ProfileCheck(
+        local: isNew, cloud: CheckedFolder(path: cloud, state: .exists), problems: [missing])),
+    ofCloud: cloud, local: local, mode: pushOnly, round: flow.round)
+  #expect(!flow.canContinue)
+  #expect(flow.cloud.needsCheck)
+  #expect(flow.localNeedsCheck)
+
+  // The user makes the folder, and the same paths are checked again.
+  let isAskedAgain = flow.setCloud(cloud)
+  #expect(isAskedAgain)
+  flow.take(
+    .success(foundPair(local, cloud)), ofCloud: cloud, local: local, mode: pushOnly,
+    round: flow.round)
+  #expect(flow.canContinue)
+  let isAskedOnTheWayBack = flow.setLocal(local)
+  #expect(isAskedOnTheWayBack)
+  flow.take(.success(found(local, .exists)), ofLocal: local)
+  #expect(!flow.localNeedsCheck)
+}
+
 /// The cloud answers for the account that it was asked with. A slow
 /// answer for the account before is not the one of the account now.
 @Test
@@ -486,10 +527,9 @@ func theLastScreenOfAChangeOfTheProviderSaysWhatHappensToTheFolders() throws {
       ]
     ),
     (
-      "pull-only", .new,
+      "push-only", .new,
       [
-        "profiles_settings_change_pull_only_makes_none", "profiles_settings_change_waits_format",
-        "profiles_settings_change_mirror_waits_format",
+        "profiles_settings_change_makes_format", "profiles_settings_change_mirror_waits_format",
         "profiles_settings_change_old_stays_format",
       ]
     ),
