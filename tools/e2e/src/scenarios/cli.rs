@@ -191,6 +191,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: an_answer_is_for_the_question_that_was_read,
         },
         Scenario {
+            id: "S252",
+            name: "a-conflict-question-waits-for-its-folder",
+            proves: "while another folder with versions of its own is at the path of the local folder, a conflict question stays in vapor decisions list with its number and its mark, also with the daemon stopped and after a restart; an answer to it is refused with the reason, and no file moves in either folder; when the folder is back, the question is the same one, and the answer with the first mark is taken and syncs",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_conflict_question_waits_for_its_folder,
+        },
+        Scenario {
             id: "S206",
             name: "an-answer-loses-no-more-than-it-said",
             proves: "with the trash turned off after the list, the mark of an option that said trash is refused with the code versions-changed, and nothing goes; an answer that was taken, and that waits in a pause while the trash goes off, is not applied: the question opens again under its number and says permanent, the timeline says why, and the file stays; the answer with its new mark is applied after the resume",
@@ -1987,6 +1995,109 @@ fn an_answer_is_for_the_question_that_was_read(ctx: &mut Ctx) -> Result<(), Fail
         })?;
     }
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn a_conflict_question_waits_for_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let copy = a_second_version(ctx, "doc")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question", || {
+        open_conflicts(&cli).is_some_and(|open| open.len() == 1)
+    })?;
+    let read = open_conflicts(&cli).unwrap_or_default().remove(0);
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder leaves, and another one with the same names and a
+    // version more takes its path.
+    let away = ctx.sandbox.root.join("local-that-is-away");
+    fs::rename(&home.local, &away)?;
+    let third = "doc~conflict-another-mac-1750000000456.txt";
+    let own = ["doc.txt", copy.as_str(), third];
+    for name in own {
+        write_file(&home.local.join(name), "a file of the other folder\n")?;
+    }
+    let same_question = |when: &str| -> Result<(), Failure> {
+        let listed = open_conflicts(&cli)
+            .ok_or_else(|| Failure::new(format!("{when}: decisions list did not answer")))?;
+        ensure!(
+            listed == [read.clone()],
+            "{when}: the question must stay as it was: {read}, then {listed:?}"
+        );
+        Ok(())
+    };
+    let stays_for = |when: &str, seconds: u64| -> Result<(), Failure> {
+        let end = std::time::Instant::now() + Duration::from_secs(seconds);
+        while std::time::Instant::now() < end {
+            same_question(when)?;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(())
+    };
+    same_question("right after the swap")?;
+    crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
+    // Longer than the time between two looks of the daemon.
+    stays_for(
+        "behind the hold",
+        constants::conflict::DECISION_SYNC_SECONDS + 3,
+    )?;
+
+    let refused = answer_with_its_mark(&cli, &read, &copy)?;
+    let code = refusal_code(&refused)?;
+    ensure!(
+        code == "answer-failed"
+            && refused
+                .stdout
+                .contains("is not the folder this profile adopted"),
+        "the answer must be refused with the reason: {refused:?}"
+    );
+    same_question("after the refused answer")?;
+    ctx.stop_daemon(0)?;
+    same_question("with the daemon stopped")?;
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
+    stays_for(
+        "after a restart",
+        constants::conflict::DECISION_SYNC_SECONDS + 3,
+    )?;
+    for name in own {
+        ensure!(
+            read_string(&home.local.join(name))? == "a file of the other folder\n",
+            "{name} of the other folder changed"
+        );
+        ensure!(
+            !home.cloud.join(third).exists(),
+            "a file of the other folder went to the cloud"
+        );
+    }
+    ensure!(
+        read_string(&away.join("doc.txt"))? == "the edit that kept the name\n"
+            && read_string(&away.join(&copy))? == "the edit that was replaced\n",
+        "a version in the folder that is away changed"
+    );
+
+    // The folder is back: nothing was lost, and the number and the mark
+    // that the user read first still answer.
+    fs::remove_dir_all(&home.local)?;
+    fs::rename(&away, &home.local)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    stays_for(
+        "with the folder back",
+        constants::conflict::DECISION_SYNC_SECONDS + 3,
+    )?;
+    let taken = answer_with_its_mark(&cli, &read, &copy)?;
+    ensure!(taken.success(), "the first mark still answers: {taken:?}");
+    for root in [&home.local, &home.cloud] {
+        ctx.wait_until(CONVERGE_TIMEOUT, "the chosen version on each side", || {
+            !root.join(&copy).exists()
+                && read_string(&root.join("doc.txt"))
+                    .is_ok_and(|text| text == "the edit that was replaced\n")
+        })?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("Sync root replaced");
     Ok(())
 }
 
