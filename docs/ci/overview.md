@@ -73,7 +73,7 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   platform's environment, then one `publish` job that assembles the
   GitHub Release.
 
-Two things about when a run exists:
+Three things about when a run exists, and what it tests:
 
 - A pull request that conflicts with `main` gets no run. A job checks
   out the merge, and GitHub cannot make it. The pull request goes on
@@ -83,6 +83,10 @@ Two things about when a run exists:
   which ends as `cancelled`. A run looks only at what its own merge
   changed, so code of a cancelled run is tested by the next merge that
   touches code, and a red run can come from an earlier pull request.
+- A run of a pull request tests the merge with the `main` of the moment
+  of its push. A later merge that makes a job shorter or repairs a test
+  does not reach that run. It reaches the pull request at its next change
+  of code ("A push with the same code").
 
 ## What a job runs for a change
 

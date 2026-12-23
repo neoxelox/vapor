@@ -684,7 +684,7 @@ its log before you change the test. These differences come back:
 | Windows | A folder cannot get another name while a file in it is open, and `File::open` refuses a folder. | It closes its files first, and sets a time with `test_files::set_modified`. |
 | Windows | `fs_ops::volume_of_metadata` and `fs_ops::node_of_metadata` give `None`. | Code asks `fs_ops::volume_of` then, or takes the value for unknown. |
 | Windows | A path below a file is `NotFound`, where Unix says `NotADirectory`. | Code that sorts errors treats both the same. |
-| Windows, Linux | A helper whose only users are `#[cfg(unix)]`, and a `let mut` or a cast that one system needs, are errors (`-D warnings`). | The helper has the gate of its users. |
+| Windows, Linux | A helper whose only users are for macOS, and a `let mut` or a cast that one system needs, are errors (`-D warnings`). On Windows the same holds for a helper whose only users are `#[cfg(unix)]`. | The helper has the gate of its users. |
 | Windows, Linux | A rename with no overwrite of a file onto its own name fails with `AlreadyExists`. macOS lets it pass. | Code handles the same name before the rename. |
 | Windows, Linux | It is another SQLite. The plan of a query differs, and the one of macOS keeps `-wal` and `-shm` after the last close. | It asserts the counters of a statement and not its plan, and no exact set of files. |
 | Linux | The volume tells case apart. The default volume of a Mac, and Windows, do not. | It sets the rule for names itself. |
