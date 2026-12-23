@@ -108,6 +108,23 @@ struct Join {
     into: String,
 }
 
+/// A record of a walk to the cloud root, with every field set.
+#[cfg(test)]
+pub(super) fn record_of_a_walk(made_at_ms: u64) -> String {
+    NewRoot {
+        parent_id: "root".to_string(),
+        names: vec!["Vapor".to_string(), "Sync".to_string()],
+        token: "walk-token".to_string(),
+        made_at_ms,
+        ids: vec!["folder-vapor".to_string(), "folder-sync".to_string()],
+        joins: Some(Join {
+            level: 0,
+            into: "folder-first".to_string(),
+        }),
+    }
+    .text()
+}
+
 impl NewRoot {
     fn text(&self) -> String {
         serde_json::to_string(&RootRecord::NewRoot(self.clone())).expect("a record serializes")

@@ -91,6 +91,37 @@ pub(super) struct Trashed {
     noted_at_ms: u64,
 }
 
+/// One record of each kind of a deletion that this provider stores,
+/// with every field set.
+#[cfg(test)]
+pub(super) fn records_of_each_kind(noted_at_ms: u64) -> Vec<String> {
+    [
+        DriveDeletion::DeletionCheck(Trashed {
+            root_id: "root-id".to_string(),
+            id: "file-a".to_string(),
+            path: "/docs/a.txt".to_string(),
+            folder: false,
+            size: 5,
+            md5: Some("5d41402abc4b2a76b9719d911017c592".to_string()),
+            noted_at_ms,
+        }),
+        DriveDeletion::UnlistedCheck(TrashedUnlisted {
+            root_id: "root-id".to_string(),
+            folder_id: "folder-docs".to_string(),
+            id: "file-b".to_string(),
+            name: "b.txt".to_string(),
+            directory: false,
+            size: Some(5),
+            modified_at_ms: 1_700_000_000_000,
+            noted_at_ms,
+            path: "/docs/b.txt".to_string(),
+        }),
+    ]
+    .iter()
+    .map(|record| serde_json::to_string(record).expect("a record serializes"))
+    .collect()
+}
+
 impl DeletionRecord for DriveDeletion {
     fn object(&self) -> Option<&str> {
         match self {

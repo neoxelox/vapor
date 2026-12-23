@@ -20,7 +20,7 @@ extension AppShellViewModel {
         return
       }
 
-      self.lifecycleCoordinator?.handleMainWindowClosed()
+      self.leaveDockWithLastWindow()
       self.logger.info("Prepared menubar-only startup surface")
     }
   }
@@ -29,11 +29,23 @@ extension AppShellViewModel {
     isMainWindowOpen = false
     userOpensMainWindow = false
     goOnWithUpdate()
-    // The setup window keeps the app in the Dock.
-    guard setup == nil else {
+    leaveDockWithLastWindow()
+  }
+
+  /// A window of Vapor is open: the main window, Settings, or the setup.
+  var hasOpenWindow: Bool {
+    isMainWindowOpen || isSettingsWindowOpen || setup != nil
+  }
+
+  /// Each window that closes calls this, and the last one takes the app
+  /// out of the Dock. An app that leaves the Dock goes behind the other
+  /// apps, and macOS can refuse it the front after that, so a window that
+  /// is still open would be behind them.
+  func leaveDockWithLastWindow() {
+    guard !hasOpenWindow else {
       return
     }
-    lifecycleCoordinator?.handleMainWindowClosed()
+    lifecycleCoordinator?.handleLastWindowClosed()
   }
 
   /// The window that `openMainWindow` opened is on the screen.

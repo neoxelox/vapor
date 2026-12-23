@@ -102,14 +102,6 @@ decides the order; this is the order by what a user loses.
   (2026-11-29): `core.md` C6-14 (`vapor run` on Windows).
 - Real providers in a guest: `macos.md` MT-6.
 
-### Wave 9: macOS app UX
-
-Status: pending and unblocked.
-
-- `macos.md` M4-6: a change of the provider of a profile. Settings >
-  Profiles renames, enables, disables, and removes a profile, sets its
-  mode and its folders, and adds one with the setup window.
-
 ### Wave 10: macOS distribution hardening
 
 Status: pending. The installer is in place: `Vapor-macos-arm64.pkg`

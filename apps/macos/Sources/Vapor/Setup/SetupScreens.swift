@@ -22,7 +22,8 @@ struct NameScreen: View {
 }
 
 /// Where the files sync. Nothing is chosen at first: the app never
-/// assumes a provider.
+/// assumes a provider. A profile that changes its provider cannot choose
+/// the one that it has.
 struct ProviderScreen: View {
   @ObservedObject var viewModel: AppShellViewModel
   @ObservedObject var setup: SetupModel
@@ -31,8 +32,12 @@ struct ProviderScreen: View {
     if let providers = setup.flow.providers {
       RadioChoices(
         choices: providers.map {
-          .init(
-            id: $0.id, title: $0.name, detail: $0.unavailableReason, isEnabled: $0.isAvailable,
+          let isCurrent = $0.id == setup.flow.before?.provider
+          return RadioChoices.Choice(
+            id: $0.id, title: $0.name,
+            detail: isCurrent
+              ? viewModel.localized("setup_change_provider_current") : $0.unavailableReason,
+            isEnabled: $0.isAvailable && !isCurrent,
             accessibilityID: AccessibilityID.Setup.provider($0.id))
         },
         selectedID: setup.flow.providerId,
@@ -143,6 +148,10 @@ struct LocalFolderScreen: View {
       }
       FolderResult(viewModel: viewModel, check: setup.flow.local)
         .accessibilityIdentifier(AccessibilityID.Setup.localResult)
+      if setup.flow.local.needsCheck {
+        Button(viewModel.localized("folders_try_again")) { setup.checkLocalAgain() }
+          .accessibilityIdentifier(AccessibilityID.Setup.checkLocalAgain)
+      }
     }
   }
 }
@@ -177,15 +186,30 @@ struct CloudFolderScreen: View {
           .accessibilityIdentifier(AccessibilityID.Setup.chooseCloud)
         }
       }
-      FolderResult(viewModel: viewModel, check: flow.cloud)
+      FolderResult(viewModel: viewModel, check: flow.cloud, isChange: flow.before != nil)
         .accessibilityIdentifier(AccessibilityID.Setup.cloudResult)
+      // The list has the same button when it got no answer.
+      if flow.cloud.needsCheck, setup.cloudBrowser?.browser.gotNoAnswer != true {
+        Button(viewModel.localized("folders_try_again")) { setup.askCloudAgain() }
+          .accessibilityIdentifier(AccessibilityID.Setup.checkCloudAgain)
+      }
       if let browser = setup.cloudBrowser {
         CloudFolderBrowserView(
           viewModel: viewModel, model: browser, providerName: flow.provider?.name ?? "",
-          choose: { setup.setCloud($0) }, signInAgain: { setup.signInAgain() })
+          choose: { setup.setCloud($0) }, signInAgain: { setup.signInAgain() },
+          tryAgain: { setup.askCloudAgain() })
       } else {
         Spacer()
       }
+      // A profile that changes its provider keeps its mode.
+      if flow.before == nil {
+        advanced
+      }
+    }
+  }
+
+  @ViewBuilder private var advanced: some View {
+    VStack(alignment: .leading, spacing: 8) {
       // The modes come under the group, not in it. The accessibility
       // element of a group takes the area of its content too, and it
       // would then answer for a click on a mode.
@@ -211,7 +235,7 @@ struct CloudFolderScreen: View {
               detail: viewModel.localized("\(key)_detail"),
               accessibilityID: AccessibilityID.Setup.mode(mode))
           },
-          selectedID: flow.mode,
+          selectedID: setup.flow.mode,
           select: { setup.setMode($0) }
         )
         // In line with the word, past the chevron.
@@ -277,13 +301,70 @@ struct StartScreen: View {
   }
 
   private func row(_ key: String, _ value: String, _ id: String) -> some View {
+    SummaryRow(label: viewModel.localized(key), value: value, identifier: id)
+  }
+}
+
+/// What the change of the provider does, before the user makes it.
+struct ProviderChangeScreen: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let flow: SetupFlow
+  let before: ProfileBeforeChange
+
+  var body: some View {
+    let folderBefore = place(
+      before.cloud ?? viewModel.localized("profiles_settings_folder_not_set"),
+      before.providerName)
+    VStack(alignment: .leading, spacing: 16) {
+      Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
+        SummaryRow(
+          label: viewModel.localized("setup_change_summary_before"), value: folderBefore,
+          identifier: AccessibilityID.Setup.summaryBefore)
+        SummaryRow(
+          label: viewModel.localized("setup_change_summary_after"),
+          value: place(flow.chosenCloud ?? "", flow.provider?.name ?? ""),
+          identifier: AccessibilityID.Setup.summaryCloud)
+        if case .signedIn(let account?) = flow.signIn {
+          SummaryRow(
+            label: viewModel.localized("setup_summary_account"), value: account,
+            identifier: AccessibilityID.Setup.summaryAccount)
+        }
+      }
+      Text(effect(folderBefore))
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier(AccessibilityID.Setup.changeEffect)
+    }
+  }
+
+  private func place(_ folder: String, _ provider: String) -> String {
+    viewModel.localized("setup_summary_cloud_format", folder, provider)
+  }
+
+  private func effect(_ folderBefore: String) -> String {
+    var sentences = (flow.change(from: folderBefore)?.sentences ?? [])
+      .map { viewModel.localized($0) }
+    if before.needsSignIn {
+      sentences.append(
+        viewModel.localized("setup_change_signs_out_format", before.providerName))
+    }
+    return sentences.joined(separator: " ")
+  }
+}
+
+/// One line of the summary on the last screen.
+private struct SummaryRow: View {
+  let label: String
+  let value: String
+  let identifier: String
+
+  var body: some View {
     GridRow {
-      Text(viewModel.localized(key)).foregroundStyle(.secondary)
+      Text(label).foregroundStyle(.secondary)
       Text(value)
         .textSelection(.enabled)
         .lineLimit(2)
         .truncationMode(.middle)
-        .accessibilityIdentifier(id)
+        .accessibilityIdentifier(identifier)
     }
   }
 }
@@ -293,6 +374,9 @@ struct StartScreen: View {
 struct FolderResult: View {
   @ObservedObject var viewModel: AppShellViewModel
   let check: SetupFlow.FolderCheck
+  /// The cloud folder of a profile that changes its provider: nothing
+  /// happens to it before the last screen, which says what does.
+  var isChange = false
 
   var body: some View {
     if let (text, isProblem) = line {
@@ -316,6 +400,16 @@ struct FolderResult: View {
         return (problem.message, true)
       }
       switch folder.state {
+      case .new where isChange:
+        return (viewModel.localized("setup_change_folder_new_format", folder.path), false)
+      case .exists where isChange:
+        return (viewModel.localized("setup_change_folder_exists_format", folder.path), false)
+      case .unchecked where isChange:
+        return (
+          viewModel.localized(
+            "setup_change_folder_unchecked_format",
+            folder.uncheckedBecause?.message ?? folder.path), true
+        )
       case .new:
         return (viewModel.localized("setup_folder_new_format", folder.path), false)
       case .exists where !folder.sharedWith.isEmpty:

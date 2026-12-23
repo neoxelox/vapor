@@ -171,7 +171,7 @@ func cancelOfAnAddedProfileRemovesTheSignInThatItStored() async throws {
   await settle(app, setup)
 
   #expect(app.controller.operations.contains("sign-in-new(gdrive photos)"))
-  #expect(app.controller.operations.last == "sign-out(photos)")
+  #expect(app.controller.operations.last == "sign-out(photos gdrive)")
   #expect(app.viewModel.setup == nil)
   #expect(app.controller.starts.isEmpty)
 }
@@ -211,7 +211,8 @@ func aSignInForANameThatTheUserLeftSignsInNoOtherName() async throws {
   #expect(setup.flow.signIn == .notYet)
   setup.cancel()
   await settle(app, setup)
-  #expect(app.controller.operations.filter { $0.hasPrefix("sign-out") } == ["sign-out(work)"])
+  #expect(
+    app.controller.operations.filter { $0.hasPrefix("sign-out") } == ["sign-out(work gdrive)"])
 }
 
 /// Start with another cloud than the one of a sign-in that still waits
@@ -345,7 +346,7 @@ func eachSignInThatTheSetupStoredGoesWhenNoProfileUsesIt() async throws {
   await settle(cancelled, setup)
   #expect(
     cancelled.controller.operations.filter { $0.hasPrefix("sign-out") }
-      == ["sign-out(photos)", "sign-out(pictures)"])
+      == ["sign-out(photos gdrive)", "sign-out(pictures gdrive)"])
 
   // Start keeps the sign-in of the new profile only.
   let started = try await appThatStarts(with: [home])
@@ -359,7 +360,9 @@ func eachSignInThatTheSetupStoredGoesWhenNoProfileUsesIt() async throws {
     await settle(started, adding)
   }
   #expect(started.controller.operations.contains("add(pictures)"))
-  #expect(started.controller.operations.filter { $0.hasPrefix("sign-out") } == ["sign-out(photos)"])
+  #expect(
+    started.controller.operations.filter { $0.hasPrefix("sign-out") }
+      == ["sign-out(photos gdrive)"])
   #expect(started.viewModel.setup == nil)
 
   // A sign-in that waited before the setup opened stays at Cancel.
@@ -450,7 +453,7 @@ func aSignInThatWaitedNamesItsAccountAsAfterABrowserSignIn() async throws {
 
   #expect(setup.flow.screen == .localFolder)
   #expect(setup.flow.signIn == .signedIn(account: "ana@example.com"))
-  #expect(first.controller.operations.contains("account(first)"))
+  #expect(first.controller.operations.contains("account(first gdrive)"))
 
   let added = try await appThatStarts(
     with: [home], pending: [PendingSignIn(profileId: "photos", provider: drive.id)])
@@ -466,7 +469,7 @@ func aSignInThatWaitedNamesItsAccountAsAfterABrowserSignIn() async throws {
 
   #expect(adding.flow.screen == .localFolder)
   #expect(adding.flow.signIn == .signedIn(account: "ana@example.com"))
-  #expect(added.controller.operations.contains("account(photos)"))
+  #expect(added.controller.operations.contains("account(photos gdrive)"))
 }
 
 @MainActor

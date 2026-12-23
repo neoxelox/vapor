@@ -32,11 +32,15 @@ private struct ProfilesApp {
       ProviderChoice(id: "gdrive", name: "Google Drive", needsSignIn: true),
     ]
     fixture.controller.accounts = accounts
-    // The CLI writes `vapor.json` with a change of a mode or a folder,
-    // and the app lists the profiles again when the file changed.
+    // The CLI writes `vapor.json` with a change of a mode, a folder, or
+    // a provider, and the app lists the profiles again when the file
+    // changed.
     let file = fixture.configurationURL
     fixture.controller.onOperation = { operation in
-      guard operation.hasPrefix("mode(") || operation.hasPrefix("folder(") else {
+      guard
+        operation.hasPrefix("mode(") || operation.hasPrefix("folder(")
+          || operation.hasPrefix("provider(")
+      else {
         return
       }
       let text = (try? Data(contentsOf: file)) ?? Data("{}".utf8)
@@ -44,6 +48,7 @@ private struct ProfilesApp {
     }
     fixture.viewModel.healthMonitor.readNow()
     await fixture.settle()
+    fixture.viewModel.settingsWindowOpened()
     fixture.viewModel.profilesTabAppeared()
     await settle()
   }
@@ -58,6 +63,40 @@ private struct ProfilesApp {
       await drain(AppShellViewModel.accountsQueue)
       await fixture.settle()
     }
+  }
+
+  /// The setup that "Change…" of the provider of `profile` opens.
+  func changeProvider(of profile: SyncProfile) async throws -> SetupModel {
+    viewModel.openProviderChange(of: profile)
+    let setup = try #require(viewModel.setup)
+    await settle(setup)
+    return setup
+  }
+
+  /// Returns when the commands of `setup`, and those that their answers
+  /// started, have ended.
+  func settle(_ setup: SetupModel) async {
+    for _ in 0..<2 {
+      for queue in [setup.reads, setup.signIns, setup.writes] {
+        await drain(queue)
+      }
+    }
+    await settle()
+  }
+
+  /// `setup` on its last screen, with a new folder in Google Drive.
+  func goToTheLastScreen(of setup: SetupModel) async {
+    controller.checkAnswer = { request in
+      ProfileCheck(cloud: request.cloud.map { CheckedFolder(path: $0, state: .new) })
+    }
+    setup.choose(provider: "gdrive")
+    setup.goOn()
+    setup.signIn()
+    await settle(setup)
+    setup.goOn()
+    setup.setCloud("/Home")
+    await settle(setup)
+    setup.goOn()
   }
 
   private func drain(_ queue: DispatchQueue) async {
@@ -645,6 +684,381 @@ func aProfileStaysBusyUntilItsLastCommandEnded() async throws {
   checks.signal()
   await app.settle()
   #expect(!app.viewModel.profilesPane.isBusy("work"))
+}
+
+// MARK: The provider
+
+/// Keeps whether the app is in the Dock.
+@MainActor
+private final class DockRuntime: AppRuntimeControlling {
+  var isInDock = false
+  let isInFront = true
+
+  func setDockVisible(_ isVisible: Bool) { isInDock = isVisible }
+  func askForFront() {}
+  func terminateApplication() {}
+  func endAfterUninstall() {}
+}
+
+/// An app that leaves the Dock goes behind the other apps, with each
+/// window that is still open. So only the last window that closes takes
+/// it out of the Dock, whichever window that is.
+@MainActor
+@Test
+func onlyTheLastWindowThatClosesTakesTheAppOutOfTheDock() async throws {
+  let app = try await ProfilesApp()
+  let runtime = DockRuntime()
+  app.viewModel.configureAppRuntimeControllerIfNeeded(runtime)
+  var broughtBack = 0
+  app.viewModel.presentSettings = { broughtBack += 1 }
+
+  // The main window closes next to Settings.
+  app.viewModel.openMainWindow()
+  app.viewModel.handleMainWindowClosed()
+  #expect(runtime.isInDock)
+
+  // The setup closes next to Settings, on any tab of it.
+  app.viewModel.profilesTabDisappeared()
+  var setup = try await app.changeProvider(of: home)
+  #expect(runtime.isInDock)
+  setup.cancel()
+  await app.settle(setup)
+  #expect(runtime.isInDock)
+  #expect(broughtBack == 1)
+
+  // Settings closes next to the main window.
+  app.viewModel.openMainWindow()
+  app.viewModel.settingsWindowClosed()
+  #expect(runtime.isInDock)
+  app.viewModel.handleMainWindowClosed()
+  #expect(!runtime.isInDock)
+  app.viewModel.settingsWindowOpened()
+  app.viewModel.profilesTabAppeared()
+  await app.settle()
+
+  // A setup that is open keeps the app there too, and ends with no way
+  // back once Settings is closed.
+  setup = try await app.changeProvider(of: home)
+  app.viewModel.profilesTabDisappeared()
+  app.viewModel.settingsWindowClosed()
+  #expect(runtime.isInDock)
+  setup.cancel()
+  await app.settle(setup)
+  #expect(!runtime.isInDock)
+  #expect(broughtBack == 1)
+
+  app.viewModel.settingsWindowOpened()
+  #expect(!runtime.isInDock, "Settings alone does not put the app in the Dock")
+}
+
+/// How the setup that changes a provider ends.
+private enum SetupClose: CaseIterable, Sendable {
+  case done, cancel, window, windowDuringARefusedCommand
+}
+
+/// While the setup that changes the provider of a profile is open, the
+/// other settings of that profile wait, and those of no other one. They
+/// come back with each end of the setup. A refused command alone is no
+/// end: the setup stays open with the reason.
+@MainActor
+@Test(arguments: SetupClose.allCases)
+private func theSettingsOfAProfileWaitForTheChangeOfItsProvider(close: SetupClose) async throws {
+  let app = try await ProfilesApp()
+  #expect(!app.viewModel.changesProvider(of: home))
+  let setup = try await app.changeProvider(of: home)
+  #expect(app.viewModel.changesProvider(of: home))
+  #expect(!app.viewModel.changesProvider(of: work))
+
+  let command = "provider(home gdrive /Home)"
+  app.controller.failures[command] = VaporCLIServiceError.refused(
+    arguments: [], code: "folder-overlap", reason: "refused")
+  await app.goToTheLastScreen(of: setup)
+  setup.goOn()
+  if close != .windowDuringARefusedCommand {
+    await app.settle(setup)
+    #expect(app.count(command) == 1)
+    #expect(app.viewModel.changesProvider(of: home), "the setup shows the refusal")
+  }
+  switch close {
+  case .done:
+    app.controller.failures[command] = nil
+    setup.goOn()
+  case .cancel:
+    setup.cancel()
+  case .window, .windowDuringARefusedCommand:
+    app.viewModel.handleSetupWindowClosed()
+  }
+  await app.settle(setup)
+  await app.settle()
+  let after = try #require(app.viewModel.settingsProfiles.first { $0.id == home.id })
+  #expect(after.providerKind == (close == .done ? "gdrive" : "filesystem"))
+  #expect(!app.viewModel.changesProvider(of: after))
+}
+
+/// A profile that gets a provider back can have another account there.
+@MainActor
+@Test
+func theAccountIsReadAgainWhenAProfileGetsItsProviderBack() async throws {
+  let app = try await ProfilesApp(accounts: ["work": "alice@example.com"])
+  app.viewModel.selectSettingsProfile("work")
+  await app.settle()
+  #expect(app.viewModel.account(of: work) == .signedIn(email: "alice@example.com"))
+
+  var onDisk = work
+  onDisk.providerKind = "filesystem"
+  let steps: [(SyncProfile, ProfilesPane.Account)] = [
+    (onDisk, .none), (work, .signedIn(email: "bob@example.com")),
+  ]
+  for (profile, account) in steps {
+    app.controller.accounts = ["work": "bob@example.com"]
+    app.controller.profileList = [home, profile]
+    try app.fixture.writeConfiguration(#"{"profiles": [{"provider": "\#(profile.providerKind)"}]}"#)
+    app.viewModel.healthMonitor.readNow()
+    await app.settle()
+    #expect(app.viewModel.settingsProfile == profile)
+    #expect(app.viewModel.account(of: profile) == account)
+  }
+}
+
+/// With no route to the cloud the folder has no answer, and the change
+/// waits. "Try Again" asks for the folder and for the list.
+@MainActor
+@Test
+func aFolderOfTheCloudWithNoAnswerIsLookedAtAgain() async throws {
+  let app = try await ProfilesApp()
+  let setup = try await app.changeProvider(of: home)
+  await app.goToTheLastScreen(of: setup)
+  setup.goBack()
+  let noRoute = VaporCLIServiceError.refused(
+    arguments: [], code: VaporConstants.CloudLook.unreachable, reason: "no route")
+  app.controller.failures["folders(gdrive home top)"] = noRoute
+  app.controller.checkAnswer = { request in
+    ProfileCheck(
+      cloud: request.cloud.map {
+        CheckedFolder(
+          path: $0, state: .unchecked,
+          uncheckedBecause: CommandRefusal(code: "unreachable", message: "no route"))
+      })
+  }
+  setup.setCloud("/Other")
+  setup.cloudBrowser?.open(nil)
+  await app.settle(setup)
+  let browser = try #require(setup.cloudBrowser)
+  await app.fixture.settle(browser.queue)
+  #expect(!setup.flow.canContinue)
+  #expect(browser.browser.gotNoAnswer)
+
+  app.controller.failures["folders(gdrive home top)"] = nil
+  app.controller.checkAnswer = { request in
+    ProfileCheck(cloud: request.cloud.map { CheckedFolder(path: $0, state: .new) })
+  }
+  setup.askCloudAgain()
+  await app.settle(setup)
+  await app.fixture.settle(browser.queue)
+  #expect(setup.flow.canContinue)
+  #expect(!browser.browser.gotNoAnswer)
+}
+
+/// The window closes while the last command runs, and the command is
+/// refused: no profile takes the sign-in, so it goes. Nothing but the
+/// command holds the setup then.
+@MainActor
+@Test
+func aRefusalAfterTheWindowClosedRemovesTheSignIn() async throws {
+  let app = try await ProfilesApp()
+  let command = "provider(home gdrive /Home)"
+  app.controller.failures[command] = VaporCLIServiceError.refused(
+    arguments: [], code: "folder-overlap", reason: "refused")
+  let mayEnd = DispatchSemaphore(value: 0)
+  app.controller.onOperation = { operation in
+    if operation == command {
+      mayEnd.wait()
+    }
+  }
+  let writes = try await closeDuringTheLastCommand(app)
+  mayEnd.signal()
+  await app.fixture.settle(writes)
+  await app.fixture.settle(writes)
+  #expect(app.viewModel.setup == nil)
+  #expect(app.commands.filter { $0.hasPrefix("sign-out") } == ["sign-out(home gdrive)"])
+}
+
+/// Returns the queue of the commands of the setup, and no reference to
+/// the setup.
+@MainActor
+private func closeDuringTheLastCommand(_ app: ProfilesApp) async throws -> DispatchQueue {
+  let setup = try await app.changeProvider(of: home)
+  await app.goToTheLastScreen(of: setup)
+  setup.goOn()
+  app.viewModel.handleSetupWindowClosed()
+  return setup.writes
+}
+
+/// A terminal gave the profile the provider while the setup was open:
+/// the profile uses the sign-in, so Cancel leaves it. It leaves each one
+/// too when nobody can tell.
+@MainActor
+@Test
+func cancelLeavesASignInThatAProfileCanUse() async throws {
+  for isUnreadable in [false, true] {
+    let app = try await ProfilesApp()
+    let setup = try await app.changeProvider(of: home)
+    await app.goToTheLastScreen(of: setup)
+    if isUnreadable {
+      app.controller.failures["pending-sign-ins"] = VaporCLIServiceError.refused(
+        arguments: [], code: "configuration-unreadable", reason: "vapor.json is broken")
+    } else {
+      app.controller.pendingSignInList = []
+    }
+    setup.cancel()
+    await app.settle(setup)
+    #expect(app.viewModel.setup == nil)
+    #expect(!app.commands.contains { $0.hasPrefix("sign-out") }, "\(isUnreadable)")
+  }
+}
+
+@MainActor
+@Test
+func aChangeOfTheProviderSignsInFirstAndEndsInTheTab() async throws {
+  let app = try await ProfilesApp()
+  var broughtBack = 0
+  app.viewModel.presentSettings = { broughtBack += 1 }
+  let setup = try await app.changeProvider(of: home)
+  app.controller.accounts = ["home": "alice@example.com"]
+  await app.goToTheLastScreen(of: setup)
+  #expect(setup.flow.screen == .start)
+  #expect(app.count("sign-in-new(gdrive home)") == 1)
+  // The check names the pair and the mode that the profile would have.
+  #expect(
+    app.controller.checks.last
+      == ProfileCheckRequest(
+        id: "home", provider: "gdrive", local: "/Users/alice/Home", cloud: "/Home",
+        mode: "two-way"))
+  #expect(app.viewModel.settingsProfile == home, "nothing changes before the last button")
+
+  setup.goOn()
+  await app.settle(setup)
+  await app.settle()
+
+  #expect(app.count("provider(home gdrive /Home)") == 1)
+  #expect(app.viewModel.setup == nil)
+  #expect(!app.viewModel.isMainWindowOpen, "the user is in Settings")
+  #expect(broughtBack == 1)
+  let changed = try #require(app.viewModel.settingsProfile)
+  #expect(changed.providerKind == "gdrive")
+  #expect(changed.cloudRoot == "/Home")
+  #expect(app.viewModel.account(of: changed) == .signedIn(email: "alice@example.com"))
+  #expect(!app.commands.contains { $0.hasPrefix("sign-out") }, "the CLI ends the old sign-in")
+}
+
+/// Cancel takes back the sign-in that this setup made, and no other one
+/// of the profile. One that waited before stays.
+@MainActor
+@Test
+func cancelOfAChangeOfTheProviderRemovesOnlyItsOwnSignIn() async throws {
+  let app = try await ProfilesApp()
+  var broughtBack = 0
+  app.viewModel.presentSettings = { broughtBack += 1 }
+  let setup = try await app.changeProvider(of: home)
+  await app.goToTheLastScreen(of: setup)
+  setup.cancel()
+  await app.settle(setup)
+  #expect(broughtBack == 1, "the user goes back to Settings")
+  #expect(app.commands.filter { $0.hasPrefix("sign-out") } == ["sign-out(home gdrive)"])
+  #expect(!app.commands.contains { $0.hasPrefix("provider(") })
+  #expect(app.viewModel.setup == nil)
+
+  let waits = try await ProfilesApp()
+  waits.controller.pendingSignInList = [PendingSignIn(profileId: "home", provider: "gdrive")]
+  let resumed = try await waits.changeProvider(of: home)
+  #expect(resumed.flow.screen == .cloudFolder)
+  // The user closed Settings in the meantime: it stays closed.
+  waits.viewModel.profilesTabDisappeared()
+  waits.viewModel.settingsWindowClosed()
+  waits.viewModel.presentSettings = { Issue.record("Settings opened again") }
+  resumed.cancel()
+  await waits.settle(resumed)
+  #expect(!waits.commands.contains { $0.hasPrefix("sign-out") })
+}
+
+@MainActor
+@Test
+func aMirrorWithAnotherProviderWaitsForItsConfirmationWithNoAlert() async throws {
+  var mirror = home
+  mirror.syncMode = VaporConstants.SyncModes.pushOnly
+  let app = try await ProfilesApp([mirror, work])
+  app.controller.statuses = [.sample(profiles: [.sample(id: "home", decisions: 1)])]
+  let setup = try await app.changeProvider(of: mirror)
+  await app.goToTheLastScreen(of: setup)
+  setup.goOn()
+  await app.settle(setup)
+
+  #expect(app.count("provider(home gdrive /Home)") == 1)
+  // The question about the folder in Decisions comes first.
+  #expect(app.viewModel.setup == nil)
+  #expect(app.viewModel.profilesPane.question == nil)
+  #expect(app.viewModel.profilesPane.confirmations["home"] != nil)
+}
+
+/// A refused change leaves the profile as it is. The screen says why, or
+/// asks for the sign-in that something took away.
+@MainActor
+@Test
+func aRefusedChangeOfTheProviderKeepsTheSetupOpen() async throws {
+  for (code, screen) in [
+    (VaporConstants.CloudLook.signInRequired, SetupFlow.Screen.signIn),
+    ("folder-overlap", .start),
+  ] {
+    let app = try await ProfilesApp()
+    app.controller.failures["provider(home gdrive /Home)"] = VaporCLIServiceError.refused(
+      arguments: [], code: code, reason: "refused: \(code)")
+    let setup = try await app.changeProvider(of: home)
+    await app.goToTheLastScreen(of: setup)
+    setup.goOn()
+    await app.settle(setup)
+
+    #expect(app.viewModel.setup === setup)
+    #expect(setup.flow.screen == screen)
+    #expect(!setup.flow.isBusy)
+    #expect(setup.flow.failure == (screen == .start ? "refused: \(code)" : nil))
+    #expect(app.viewModel.settingsProfile?.providerKind == "filesystem")
+  }
+}
+
+/// While Vapor is removed, the change of a provider starts no command:
+/// not from the tab, and not from a setup that is open.
+@MainActor
+@Test
+func aChangeOfTheProviderRunsNoCommandDuringARemoval() async throws {
+  for isOpen in [false, true] {
+    let app = try await ProfilesApp()
+    defer { StructuredLogger.speak(in: app.fixture.rootURL) }
+    var setup: SetupModel?
+    if isOpen {
+      let open = try await app.changeProvider(of: home)
+      await app.goToTheLastScreen(of: open)
+      setup = open
+    }
+    app.viewModel.prepareUninstall()
+    await app.settle()
+    try #require(app.viewModel.uninstallFlow == .asking(app.controller.removalPlan))
+    app.viewModel.uninstall(emptyTrash: false)
+    await app.settle()
+    try #require(!app.viewModel.mayUseTheRuntimeDirectory)
+    let before = app.commands
+
+    app.viewModel.openProviderChange(of: home)
+    #expect(app.viewModel.setup === setup)
+    if let setup {
+      setup.goOn()
+      setup.signIn()
+      setup.setCloud("/Elsewhere")
+      setup.cancel()
+      await app.settle(setup)
+    }
+    await app.settle()
+    #expect(app.commands == before, "\(isOpen)")
+  }
 }
 
 // MARK: The trash and the limits

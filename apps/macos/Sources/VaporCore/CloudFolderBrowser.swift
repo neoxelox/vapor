@@ -30,6 +30,16 @@ public struct CloudFolderBrowser: Equatable, Sendable {
     return requested
   }
 
+  /// The level that was asked for did not come.
+  public var gotNoAnswer: Bool {
+    switch level {
+    case .noRoute, .failed:
+      return true
+    case .reading, .shown, .signInNeeded, nil:
+      return false
+    }
+  }
+
   /// Up opens the level that holds this one. A level that could not be
   /// read has one too, unless it is the top.
   public var canGoUp: Bool {

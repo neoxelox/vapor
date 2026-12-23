@@ -213,6 +213,7 @@ private struct ProfileDetail: View {
 
   var body: some View {
     let isBusy = viewModel.profilesPane.isBusy(profile.id)
+    let changesProvider = viewModel.changesProvider(of: profile)
     Form {
       Section {
         TextField(viewModel.localized("profiles_settings_name"), text: $name)
@@ -229,8 +230,18 @@ private struct ProfileDetail: View {
             .accessibilityIdentifier(AccessibilityID.Settings.profileDisabled)
         }
       }
+      .disabled(changesProvider)
       Section {
+        ProfileProviderRow(viewModel: viewModel, profile: profile)
+        if changesProvider {
+          Text(viewModel.localized("profiles_settings_provider_changes"))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier(AccessibilityID.Settings.providerChanges)
+        }
         ProfileAccountRow(viewModel: viewModel, profile: profile)
+          .disabled(changesProvider)
       }
       Section {
         folder(
@@ -259,9 +270,11 @@ private struct ProfileDetail: View {
           .accessibilityIdentifier(AccessibilityID.Settings.changeCloudFolder)
         }
       }
+      .disabled(changesProvider)
       Section {
         ProfileModeRows(viewModel: viewModel, profile: profile)
       }
+      .disabled(changesProvider)
       Section {
         Button(viewModel.localized("profiles_settings_remove"), role: .destructive) {
           viewModel.askRemoval(of: profile)
@@ -274,6 +287,7 @@ private struct ProfileDetail: View {
           ],
           profile: profile.id)
       }
+      .disabled(changesProvider)
     }
     .formStyle(.grouped)
     .disabled(isBusy)
@@ -385,6 +399,31 @@ private struct ProfileDetail: View {
     .frame(width: 520, height: 400)
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier(AccessibilityID.Settings.cloudFolders)
+  }
+}
+
+/// Where the profile syncs to, and the way to another provider.
+private struct ProfileProviderRow: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let profile: SyncProfile
+
+  var body: some View {
+    LabeledContent(viewModel.localized("profiles_settings_provider")) {
+      HStack {
+        Text(VaporConstants.Provider.displayName(forKind: profile.providerKind))
+          .accessibilityIdentifier(AccessibilityID.Settings.provider)
+        Button(viewModel.localized("profiles_settings_change_provider")) {
+          viewModel.openProviderChange(of: profile)
+        }
+        // The setup needs what the providers say, and the folder that
+        // the profile keeps.
+        .disabled(
+          viewModel.profilesPane.provider(profile.providerKind) == nil
+            || profile.localRoot == nil
+        )
+        .accessibilityIdentifier(AccessibilityID.Settings.changeProvider)
+      }
+    }
   }
 }
 

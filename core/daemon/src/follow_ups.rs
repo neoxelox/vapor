@@ -12,8 +12,10 @@
 //! next start, and removes each one when the provider says that its
 //! work ended.
 //!
-//! The engine never reads a record. The key of its entry is a hash of
-//! the text, so the same text names the same entry in every run.
+//! The engine never reads a record. The key of its entry names the
+//! provider that owes the work, and ends with a hash of the text, so
+//! the same text names the same entry in every run, and no provider
+//! gets a record of another kind.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -24,21 +26,33 @@ use vapor_shared::constants;
 
 use crate::state_db::{DurableStateDb, StateDbError};
 
-/// Hands the stored records to `provider`, and forgets the ones it
-/// does not take. Called one time for a provider, before its first
+/// Hands the stored records of `provider` to it, and forgets the ones
+/// it does not take. Called one time for a provider, before its first
 /// tick.
+///
+/// The records of another provider stay stored until the profile adopts
+/// a cloud root of this one: a provider that is set back before that
+/// goes on with its work.
 pub(crate) fn resume(
     state_db: &mut DurableStateDb,
     provider: &dyn Provider,
 ) -> Result<(), StateDbError> {
-    let stored = state_db.states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)?;
+    if crate::root_identity::adopted_cloud_provider(state_db)?.as_deref() == Some(provider.name()) {
+        // A worker of the provider before can report its record after
+        // the adoption.
+        let ended = state_db.in_one_write(|state_db| {
+            end_the_records_of_other_providers(state_db, provider.name())
+        })?;
+        log_the_end_of_records(provider.name(), ended);
+    }
+    let stored = state_db.states_with_prefix(&key_prefix(provider.name()))?;
     if stored.is_empty() {
         return Ok(());
     }
     let not_taken =
         provider.resume_follow_ups(stored.into_iter().map(|entry| entry.value).collect());
     for record in &not_taken {
-        state_db.delete_state(&state_key(record))?;
+        state_db.delete_state(&state_key(provider.name(), record))?;
     }
     if !not_taken.is_empty() {
         crate::logging::info(
@@ -47,6 +61,39 @@ pub(crate) fn resume(
         );
     }
     Ok(())
+}
+
+/// Ends the work that every provider but `provider` still owes: the
+/// profile adopted a cloud root of `provider`, and those records name a
+/// cloud that it no longer syncs. Returns how many, for
+/// [`log_the_end_of_records`] once the write holds.
+pub(crate) fn end_the_records_of_other_providers(
+    state_db: &mut DurableStateDb,
+    provider: &str,
+) -> Result<usize, StateDbError> {
+    let own = key_prefix(provider);
+    let mut ended = 0_usize;
+    for entry in state_db.states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)? {
+        if !entry.key.starts_with(&own) {
+            state_db.delete_state(&entry.key)?;
+            ended += 1;
+        }
+    }
+    Ok(ended)
+}
+
+/// One line for the records that an adoption of a cloud root of
+/// `provider` ended, and none for none.
+pub(crate) fn log_the_end_of_records(provider: &str, ended: usize) {
+    if ended > 0 {
+        crate::logging::warning(
+            "The profile syncs with another provider now; dropped the work that the provider before it still owed",
+            &[
+                ("provider", provider.to_string()),
+                ("records", ended.to_string()),
+            ],
+        );
+    }
 }
 
 /// Tells `provider` of each upload that a record holds and whose
@@ -115,9 +162,10 @@ pub(crate) fn note_lost_uploads(
 /// a record that started is stored, and one that finished is removed.
 /// The runtime calls it at the end of each tick, inside the batch of
 /// the tick, so the record of a write is saved with the sync index row
-/// of that write.
+/// of that write. `provider` is the name of the one that reported them.
 pub(crate) fn store(
     state_db: &mut DurableStateDb,
+    provider: &str,
     changes: Vec<FollowUpChange>,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
@@ -135,12 +183,12 @@ pub(crate) fn store(
                 } else if stored >= constants::provider::FOLLOW_UPS_STORED_MAX {
                     over_the_limit += 1;
                 } else {
-                    state_db.set_state(&state_key(&record), &record, now)?;
+                    state_db.set_state(&state_key(provider, &record), &record, now)?;
                     stored += 1;
                 }
             }
             FollowUpChange::Finished(record) => {
-                if state_db.delete_state(&state_key(&record))? {
+                if state_db.delete_state(&state_key(provider, &record))? {
                     stored = stored.saturating_sub(1);
                 }
             }
@@ -160,10 +208,18 @@ pub(crate) fn store(
     Ok(())
 }
 
-/// The key of the entry that holds `record`.
-fn state_key(record: &str) -> String {
+/// What the key of each record of `provider` starts with.
+fn key_prefix(provider: &str) -> String {
+    format!(
+        "{}{provider}.",
+        constants::provider::FOLLOW_UP_STATE_KEY_PREFIX
+    )
+}
+
+/// The key of the entry that holds `record` of `provider`.
+fn state_key(provider: &str, record: &str) -> String {
     let digest = Sha256::digest(record.as_bytes());
-    let mut key = String::from(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX);
+    let mut key = key_prefix(provider);
     for byte in &digest[..16] {
         key.push_str(&format!("{byte:02x}"));
     }
@@ -187,12 +243,14 @@ mod tests {
     }
 
     /// A provider that owes what a test says, and takes back every
-    /// record but the ones named in `refuses`.
+    /// record but the ones named in `refuses`. Its name is `kind`, or
+    /// one that is no provider kind.
     #[derive(Default)]
     struct OwingProvider {
         changes: Mutex<Vec<FollowUpChange>>,
         resumed: Mutex<Vec<String>>,
         refuses: Vec<String>,
+        kind: Option<&'static str>,
     }
 
     impl OwingProvider {
@@ -203,7 +261,7 @@ mod tests {
 
     impl Provider for OwingProvider {
         fn name(&self) -> &'static str {
-            "owing"
+            self.kind.unwrap_or("owing")
         }
         fn capabilities(&self) -> ProviderCapabilities {
             ProviderCapabilities::GDRIVE_MVP
@@ -266,6 +324,20 @@ mod tests {
         }
     }
 
+    /// Stores what `provider` reported, as the runtime does.
+    fn save(
+        state_db: &mut DurableStateDb,
+        provider: &OwingProvider,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        store(
+            state_db,
+            provider.name(),
+            provider.take_follow_up_changes(),
+            now,
+        )
+    }
+
     fn stored(state_db: &DurableStateDb) -> Vec<String> {
         state_db
             .states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)
@@ -282,15 +354,15 @@ mod tests {
 
         provider.report(FollowUpChange::Started("check a".to_string()));
         provider.report(FollowUpChange::Started("check b".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(10)).expect("store");
+        save(&mut state_db, &provider, at(10)).expect("store");
         assert_eq!(stored(&state_db), ["check a", "check b"]);
 
         // Nothing new: nothing is written, and nothing is lost.
-        store(&mut state_db, provider.take_follow_up_changes(), at(20)).expect("store");
+        save(&mut state_db, &provider, at(20)).expect("store");
         assert_eq!(stored(&state_db), ["check a", "check b"]);
 
         provider.report(FollowUpChange::Finished("check a".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(30)).expect("store");
+        save(&mut state_db, &provider, at(30)).expect("store");
         assert_eq!(stored(&state_db), ["check b"]);
 
         // A record that starts and ends between two saves leaves
@@ -299,7 +371,7 @@ mod tests {
         provider.report(FollowUpChange::Started("check c".to_string()));
         provider.report(FollowUpChange::Finished("check c".to_string()));
         provider.report(FollowUpChange::Finished("never stored".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(40)).expect("store");
+        save(&mut state_db, &provider, at(40)).expect("store");
         assert_eq!(stored(&state_db), ["check b"]);
     }
 
@@ -313,14 +385,14 @@ mod tests {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let provider = OwingProvider::default();
         provider.report(FollowUpChange::Started("before the write".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(10)).expect("store");
+        save(&mut state_db, &provider, at(10)).expect("store");
         assert_eq!(stored(&state_db), ["before the write"]);
 
         provider.report(FollowUpChange::Started("with the outcome".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(20)).expect("store");
+        save(&mut state_db, &provider, at(20)).expect("store");
         assert_eq!(stored(&state_db), ["before the write", "with the outcome"]);
         provider.report(FollowUpChange::Finished("before the write".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(30)).expect("store");
+        save(&mut state_db, &provider, at(30)).expect("store");
         assert_eq!(stored(&state_db), ["with the outcome"]);
 
         // In one tick the three changes leave the same.
@@ -328,7 +400,7 @@ mod tests {
         provider.report(FollowUpChange::Started("before the write".to_string()));
         provider.report(FollowUpChange::Started("with the outcome".to_string()));
         provider.report(FollowUpChange::Finished("before the write".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(40)).expect("store");
+        save(&mut state_db, &provider, at(40)).expect("store");
         assert_eq!(stored(&state_db), ["with the outcome"]);
     }
 
@@ -338,7 +410,7 @@ mod tests {
         let earlier = OwingProvider::default();
         for (record, when) in [("oldest", 10), ("unreadable", 20), ("newest", 30)] {
             earlier.report(FollowUpChange::Started(record.to_string()));
-            store(&mut state_db, earlier.take_follow_up_changes(), at(when)).expect("store");
+            save(&mut state_db, &earlier, at(when)).expect("store");
         }
 
         let provider = OwingProvider {
@@ -352,12 +424,137 @@ mod tests {
             "oldest first"
         );
         assert_eq!(stored(&state_db), ["oldest", "newest"]);
+    }
 
-        // A provider that owes nothing after a write takes none: the
-        // records of another provider do not stay.
-        let filesystem = vapor_providers::FilesystemProvider::new();
-        resume(&mut state_db, &filesystem).expect("resume");
-        assert!(stored(&state_db).is_empty());
+    fn owing(kind: &'static str) -> OwingProvider {
+        OwingProvider {
+            kind: Some(kind),
+            ..OwingProvider::default()
+        }
+    }
+
+    /// The profile adopts a cloud root of `kind`.
+    fn adopt(state_db: &mut DurableStateDb, kind: &str, now: SystemTime) {
+        let root = format!("/{kind}");
+        crate::root_identity::adopt_cloud(state_db, kind, &root, &root, now).expect("adopt");
+    }
+
+    #[test]
+    fn a_provider_gets_its_own_records_and_an_adoption_ends_those_of_the_one_before() {
+        let (drive, disk) = (constants::provider::GDRIVE, constants::provider::FILESYSTEM);
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        adopt(&mut state_db, drive, at(5));
+        let earlier = owing(drive);
+        for (record, when) in [("check a", 10), ("check b", 20)] {
+            earlier.report(FollowUpChange::Started(record.to_string()));
+            save(&mut state_db, &earlier, at(when)).expect("store");
+        }
+
+        // The profile has another provider, which did not adopt its
+        // cloud root yet, and stores work of its own before it does.
+        let other = owing(disk);
+        resume(&mut state_db, &other).expect("resume");
+        assert!(other.resumed.lock().expect("lock").is_empty());
+        other.report(FollowUpChange::Started("new root".to_string()));
+        save(&mut state_db, &other, at(30)).expect("store");
+        assert_eq!(stored(&state_db), ["check a", "check b", "new root"]);
+
+        // A daemon that starts again there gives each provider its own:
+        // the new one, and the one before when the user sets it back.
+        let other = owing(disk);
+        resume(&mut state_db, &other).expect("the next start");
+        assert_eq!(*other.resumed.lock().expect("lock"), ["new root"]);
+        let set_back = owing(drive);
+        let mut copy = DurableStateDb::open_in_memory().expect("open");
+        adopt(&mut copy, drive, at(5));
+        for entry in state_db
+            .states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)
+            .expect("list")
+        {
+            copy.set_state(&entry.key, &entry.value, entry.updated_at)
+                .expect("copy");
+        }
+        resume(&mut copy, &set_back).expect("resume");
+        assert_eq!(
+            *set_back.resumed.lock().expect("lock"),
+            ["check a", "check b"]
+        );
+
+        // The adoption ends the work of the provider before, and no
+        // other.
+        adopt(&mut state_db, disk, at(40));
+        assert_eq!(stored(&state_db), ["new root"]);
+
+        // So does a start, for a record that came after the adoption.
+        earlier.report(FollowUpChange::Started("late".to_string()));
+        save(&mut state_db, &earlier, at(50)).expect("store");
+        assert_eq!(stored(&state_db), ["new root", "late"]);
+        resume(&mut state_db, &owing(disk)).expect("resume");
+        assert_eq!(stored(&state_db), ["new root"]);
+    }
+
+    const CHILD: &str = "follow_ups::tests::the_child_changes_the_provider";
+
+    /// Run by the test below, in a process of its own: a profile that
+    /// owes nothing changes its provider, then one that owes two
+    /// records. The first try of each adoption fails.
+    #[test]
+    #[ignore = "the child of the test below"]
+    fn the_child_changes_the_provider() {
+        let (drive, disk) = (constants::provider::GDRIVE, constants::provider::FILESYSTEM);
+        for records in [&[][..], &["check a", "check b"]] {
+            let mut state_db = DurableStateDb::open_in_memory().expect("open");
+            adopt(&mut state_db, drive, at(5));
+            let earlier = owing(drive);
+            for record in records {
+                earlier.report(FollowUpChange::Started(record.to_string()));
+            }
+            save(&mut state_db, &earlier, at(10)).expect("store");
+            resume(&mut state_db, &owing(disk)).expect("resume");
+            // An adoption that the database does not take ends nothing,
+            // and says nothing.
+            state_db.fail_writes(
+                "INSERT",
+                "state_entries",
+                &format!("NEW.key = '{}'", constants::state::CLOUD_ROOT_PATH_KEY),
+            );
+            crate::root_identity::adopt_cloud(&mut state_db, disk, "/disk", "id", at(15))
+                .expect_err("the write fails");
+            state_db.clear_write_faults();
+            assert_eq!(stored(&state_db), records);
+            adopt(&mut state_db, disk, at(20));
+            resume(&mut state_db, &owing(disk)).expect("the next start");
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_records_at_a_change_of_the_provider_is_one_warning_with_their_number() {
+        use constants::runtime::{DAEMON_LOG_FILE_NAME, LOGS_DIRECTORY_NAME};
+        let runtime = tempfile::TempDir::new().expect("runtime directory");
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--ignored", "--exact", CHILD])
+            .env(constants::env::VAPOR_DIR, runtime.path())
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = runtime
+            .path()
+            .join(LOGS_DIRECTORY_NAME)
+            .join(DAEMON_LOG_FILE_NAME);
+        let log = std::fs::read_to_string(log).expect("the log of the child");
+        let warnings: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("[WARNING]"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{log}");
+        for part in ["another provider", "provider=filesystem", "records=2"] {
+            assert!(warnings[0].contains(part), "no {part:?} in {}", warnings[0]);
+        }
     }
 
     #[test]
@@ -365,7 +562,7 @@ mod tests {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let earlier = OwingProvider::default();
         earlier.report(FollowUpChange::Started("check a".to_string()));
-        store(&mut state_db, earlier.take_follow_up_changes(), at(10)).expect("store");
+        save(&mut state_db, &earlier, at(10)).expect("store");
 
         let stand_in = vapor_providers::suspended_provider();
         resume(&mut state_db, stand_in.as_ref()).expect("resume");
@@ -383,7 +580,7 @@ mod tests {
         provider.report(FollowUpChange::Started(
             "x".repeat(constants::state::MAX_STATE_VALUE_LENGTH + 1),
         ));
-        store(&mut state_db, provider.take_follow_up_changes(), at(10)).expect("store");
+        save(&mut state_db, &provider, at(10)).expect("store");
         assert_eq!(
             stored(&state_db).len(),
             constants::provider::FOLLOW_UPS_STORED_MAX
@@ -393,7 +590,7 @@ mod tests {
         // The end of a stored record makes room for the next one.
         provider.report(FollowUpChange::Finished("check 0".to_string()));
         provider.report(FollowUpChange::Started("fits again".to_string()));
-        store(&mut state_db, provider.take_follow_up_changes(), at(20)).expect("store");
+        save(&mut state_db, &provider, at(20)).expect("store");
         assert!(stored(&state_db).contains(&"fits again".to_string()));
         assert_eq!(
             stored(&state_db).len(),

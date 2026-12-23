@@ -6,7 +6,7 @@ import VaporTestSupport
 
 @MainActor
 @Test
-func closingMainWindowKeepsDaemonRunning() {
+func closingTheLastWindowKeepsDaemonRunning() {
   let launchAgent = RecordingServiceController()
   let runtime = RecordingAppRuntimeController()
   let manager = DaemonLifecycleManager(launchAgentController: launchAgent)
@@ -15,7 +15,7 @@ func closingMainWindowKeepsDaemonRunning() {
     runtimeController: runtime
   )
 
-  coordinator.handleMainWindowClosed()
+  coordinator.handleLastWindowClosed()
 
   #expect(launchAgent.operations.isEmpty)
   #expect(runtime.operations == ["dock:false"])

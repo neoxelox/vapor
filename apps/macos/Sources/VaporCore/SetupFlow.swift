@@ -1,9 +1,10 @@
 import Foundation
 
 /// The setup of a profile, screen by screen: the first run of the app,
-/// and "Add Profile". It has the steps of `vapor init` in the same
-/// order, and it writes nothing before Start. This type holds what the
-/// user chose and what the CLI answered; the shell runs the commands.
+/// "Add Profile", and the change of the provider of a profile. It has
+/// the steps of `vapor init` in the same order, and it writes nothing
+/// before Start. This type holds what the user chose and what the CLI
+/// answered; the shell runs the commands.
 public struct SetupFlow: Equatable, Sendable {
   public enum Purpose: Equatable, Sendable {
     /// No profile exists: Start is `vapor init`, which also registers
@@ -12,6 +13,19 @@ public struct SetupFlow: Equatable, Sendable {
     /// Start is `vapor profiles add`, and the running daemon takes the
     /// profile.
     case addProfile
+    /// Start is `vapor profiles set`: the profile gets another provider
+    /// and a cloud folder there, and keeps its folder on this device and
+    /// its mode.
+    case changeProvider(ProfileBeforeChange)
+
+    /// The purpose in the log, without the folders of the profile.
+    public var name: String {
+      switch self {
+      case .firstRun: "firstRun"
+      case .addProfile: "addProfile"
+      case .changeProvider: "changeProvider"
+      }
+    }
   }
 
   /// The screens, each with one decision.
@@ -69,8 +83,9 @@ public struct SetupFlow: Equatable, Sendable {
   public private(set) var screen: Screen
   /// The name of an added profile, as the user types it.
   public var name: String
-  /// The id of an added profile, from the check of its name. `nil` in a
-  /// first run: the CLI gives the first profile its id.
+  /// The id of an added profile, from the check of its name, or of the
+  /// profile that changes. `nil` in a first run: the CLI gives the first
+  /// profile its id.
   public private(set) var profileId: String?
   /// `nil` until `vapor providers` answers.
   public private(set) var providers: [ProviderChoice]?
@@ -91,12 +106,33 @@ public struct SetupFlow: Equatable, Sendable {
   public private(set) var oneWay: OneWay?
   /// The sign-ins that no profile uses yet.
   private var pending: [PendingSignIn] = []
+  /// Goes up with each provider and each sign-in. The cloud answers for
+  /// the account that it was asked with, so an answer from another round
+  /// is old.
+  public private(set) var round = 0
 
   public init(purpose: Purpose, suggestedLocalFolder: String) {
     self.purpose = purpose
     self.screen = purpose == .addProfile ? .name : .provider
     self.name = ""
     self.localPath = suggestedLocalFolder
+    if case .changeProvider(let profile) = purpose {
+      self.name = profile.name
+      self.profileId = profile.id
+      self.mode = profile.mode
+      self.localPath = profile.local
+      // The folder that the profile syncs already: no screen asks for
+      // it, and the check of the pair names it.
+      self.local = .checked(CheckedFolder(path: profile.local, state: .exists), problems: [])
+    }
+  }
+
+  /// The profile whose provider changes. `nil` in any other setup.
+  public var before: ProfileBeforeChange? {
+    if case .changeProvider(let profile) = purpose {
+      return profile
+    }
+    return nil
   }
 
   public var provider: ProviderChoice? {
@@ -110,7 +146,7 @@ public struct SetupFlow: Equatable, Sendable {
     if provider?.needsSignIn == true {
       screens.append(.signIn)
     }
-    return screens + [.localFolder, .cloudFolder, .start]
+    return screens + (before == nil ? [.localFolder] : []) + [.cloudFolder, .start]
   }
 
   public var canGoBack: Bool {
@@ -134,7 +170,7 @@ public struct SetupFlow: Equatable, Sendable {
     case .localFolder:
       return local.isUsable
     case .cloudFolder:
-      return local.isUsable && cloud.isUsable
+      return local.isUsable && chosenCloud != nil
     case .start:
       return chosenLocal != nil && chosenCloud != nil
     }
@@ -146,9 +182,24 @@ public struct SetupFlow: Equatable, Sendable {
   }
 
   /// The same for the cloud folder, with the letters that the cloud
-  /// stores.
+  /// stores. A profile that exists changes only to a folder that somebody
+  /// looked at: the last screen says what happens to it.
   public var chosenCloud: String? {
-    cloud.usablePath
+    if before != nil, case .checked(let folder, _) = cloud, folder.state == .unchecked {
+      return nil
+    }
+    return cloud.usablePath
+  }
+
+  /// What the change of the provider does with the cloud folder. `nil`
+  /// in any other setup, and while no folder is chosen. `oldFolder` is
+  /// the cloud folder of the profile in the words of the screen.
+  public func change(from oldFolder: String) -> FolderChange? {
+    guard let before, chosenCloud != nil, case .checked(let folder, _) = cloud else {
+      return nil
+    }
+    return FolderChange(
+      .cloud, to: folder, mode: before.mode, profileName: before.name, oldPath: oldFolder)
   }
 
   /// What Start writes. `nil` while a folder is not usable.
@@ -241,14 +292,18 @@ public struct SetupFlow: Equatable, Sendable {
     }
     choose(provider: provider.id)
     signIn = .signedIn(account: nil)
-    screen = .localFolder
+    screen = before == nil ? .localFolder : .cloudFolder
   }
 
+  /// The provider that a profile has already is no choice for its change.
   public mutating func choose(provider id: String) {
-    guard id != providerId, let choice = providers?.first(where: { $0.id == id }) else {
+    guard id != providerId, id != before?.provider,
+      let choice = providers?.first(where: { $0.id == id })
+    else {
       return
     }
     providerId = id
+    round += 1
     signIn = .notYet
     cloudPath = choice.suggestedCloudFolder
     cloud = .notChecked
@@ -261,12 +316,13 @@ public struct SetupFlow: Equatable, Sendable {
 
   public mutating func signInEnded(_ outcome: SignIn) {
     signIn = outcome
+    round += 1
     cloud = .notChecked
   }
 
-  /// The account of the sign-in that ended well.
-  public mutating func take(account: String?) {
-    if case .signedIn = signIn {
+  /// The account of the sign-in that ended well in `round`.
+  public mutating func take(account: String?, round: Int) {
+    if case .signedIn = signIn, round == self.round {
       signIn = .signedIn(account: account)
     }
   }
@@ -316,12 +372,15 @@ public struct SetupFlow: Equatable, Sendable {
     local = Self.folderCheck(check, of: .local)
   }
 
-  /// The answer of a check of the pair, with the cloud folder of `path`.
+  /// The answer of a check of the pair, with the cloud folder of `path`,
+  /// asked in `round`.
   public mutating func take(
     _ check: Result<ProfileCheck, CheckFailure>, ofCloud path: String, local localPath: String,
-    mode: String
+    mode: String, round: Int
   ) {
-    guard path == cloudPath, localPath == local.checkedPath, mode == self.mode else {
+    guard path == cloudPath, localPath == local.checkedPath, mode == self.mode,
+      round == self.round
+    else {
       return
     }
     cloud = Self.folderCheck(check, of: .cloud)
@@ -392,13 +451,21 @@ extension SetupFlow.FolderCheck {
     return folder.path
   }
 
+  /// Somebody looked at the folder, or a problem says that the user must
+  /// choose another one. A check that failed, and one that nobody could
+  /// make, such as with no route to the cloud, are no answer: the same
+  /// path is checked again.
   var hasAnswer: Bool {
-    switch self {
-    case .checked, .failed:
-      return true
-    case .notChecked, .checking:
+    guard case .checked(let folder, let problems) = self else {
       return false
     }
+    return folder.state != .unchecked || !problems.isEmpty
+  }
+
+  /// The screen of the folder checks it when it comes, and "Try Again"
+  /// does.
+  public var needsCheck: Bool {
+    !hasAnswer && self != .checking
   }
 
   /// The path that the last check looked at, also with problems: the

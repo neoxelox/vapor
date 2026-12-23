@@ -70,12 +70,17 @@ func aSignInThatWaitsForItsProfileIsRead() throws {
   runner.answers["auth status"] = .init(
     standardOutput: """
       {"profiles":[{"profileId":"work","provider":"gdrive","state":"signed-in"}],
-       "pending":[{"profileId":"default","provider":"gdrive"}]}
+       "pending":[{"profileId":"photos","provider":"gdrive"}],
+       "switching":[{"profileId":"home","provider":"gdrive"}]}
       """)
   let controller = VaporCLIServiceController(runner: runner)
 
+  // One for a profile that comes, and one for the change of a provider.
   #expect(
-    try controller.pendingSignIns() == [PendingSignIn(profileId: "default", provider: "gdrive")])
+    try controller.pendingSignIns() == [
+      PendingSignIn(profileId: "photos", provider: "gdrive"),
+      PendingSignIn(profileId: "home", provider: "gdrive"),
+    ])
   #expect(runner.invocations == [["auth", "status", "--json"]])
 }
 
@@ -225,15 +230,19 @@ func theSignInOfANewProfileNamesItsProviderAndItsId() throws {
 
   try controller.signIn(provider: "gdrive", profile: nil, cancellation: .init())
   try controller.signIn(provider: "gdrive", profile: "photos", cancellation: .init())
-  #expect(try controller.account(profile: "photos") == "mary@example.com")
-  #expect(try controller.signOut(profile: "photos"))
+  #expect(try controller.account(profile: "photos", provider: nil) == "mary@example.com")
+  #expect(try controller.account(profile: "photos", provider: "gdrive") == "mary@example.com")
+  #expect(try controller.signOut(profile: "photos", provider: nil))
+  #expect(try controller.signOut(profile: "photos", provider: "gdrive"))
 
   #expect(
     runner.invocations == [
       ["auth", "login", "--provider", "gdrive", "--browser", "--json"],
       ["auth", "login", "--provider", "gdrive", "--profile", "photos", "--browser", "--json"],
       ["auth", "account", "--profile", "photos", "--json"],
+      ["auth", "account", "--profile", "photos", "--provider", "gdrive", "--json"],
       ["auth", "logout", "--profile", "photos", "--json"],
+      ["auth", "logout", "--profile", "photos", "--provider", "gdrive", "--json"],
     ])
 }
 
@@ -243,7 +252,7 @@ func aProviderWithNoAccountHasNoAddress() throws {
   runner.answers["auth account"] = .init(
     standardOutput: #"{"profileId":"default","provider":"filesystem","email":null}"#)
 
-  #expect(try VaporCLIServiceController(runner: runner).account(profile: nil) == nil)
+  #expect(try VaporCLIServiceController(runner: runner).account(profile: nil, provider: nil) == nil)
   #expect(runner.invocations == [["auth", "account", "--json"]])
 }
 

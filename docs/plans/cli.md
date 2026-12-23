@@ -57,10 +57,10 @@ vapor trash list|restore|empty          # what Vapor removed, on this device and
 vapor config get|set <key> [value]      # edits vapor.json
 vapor providers [--json]                # the providers of this build, and which need a sign-in
 vapor auth login [--profile <id>] [--provider <provider>] [--json]
-                                        # signs a profile in, also one that does not exist yet (--token - reads stdin)
-vapor auth logout [--profile <id>]
-vapor auth status [--profile <id>] [--json]  # signed-in / signed-out / not-needed, and what waits for its profile; never the token
-vapor auth account [--profile <id>] [--json] # the account of the sign-in, as the cloud says it
+                                        # signs a profile in, also one that does not exist yet, and to another provider before `profiles set --provider` (--token - reads stdin)
+vapor auth logout [--profile <id>] [--provider <provider>]
+vapor auth status [--profile <id>] [--json]  # signed-in / signed-out / not-needed, and what waits for its profile or for another provider; never the token
+vapor auth account [--profile <id>] [--provider <provider>] [--json] # the account of the sign-in, as the cloud says it
 vapor service bootstrap                 # install+start only with a profile and autolaunch on
 vapor service install                   # native ServiceInstaller, with the supervisor (--linger on|off on Linux)
 vapor service uninstall                 # stops the daemon and removes the service

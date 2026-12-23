@@ -98,6 +98,8 @@ public final class AppShellViewModel: ObservableObject {
   /// `nil`.
   @Published public var selectedPane: String?
   public internal(set) var isMainWindowOpen = false
+  /// Settings is open, on any tab.
+  public internal(set) var isSettingsWindowOpen = false
   /// The user opened the main window in Vapor, and it does not show yet.
   var userOpensMainWindow = false
   var hasScheduledBootstrap = false

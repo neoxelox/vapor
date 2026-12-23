@@ -31,8 +31,9 @@ public struct ProviderChoice: Equatable, Identifiable, Sendable {
 }
 
 /// A sign-in that is stored and that no profile uses yet: a setup that
-/// ended after the sign-in goes on at the folders.
-public struct PendingSignIn: Equatable, Sendable {
+/// ended after the sign-in goes on at the folders. The profile does not
+/// exist, or it syncs with another provider.
+public struct PendingSignIn: Hashable, Sendable {
   public var profileId: String
   public var provider: String
 
@@ -60,6 +61,35 @@ public struct NewProfile: Equatable, Sendable {
     self.id = id
     self.name = name
     self.provider = provider
+    self.local = local
+    self.cloud = cloud
+    self.mode = mode
+  }
+}
+
+/// What a profile has before its provider changes: the change keeps all
+/// of it but the provider and the cloud folder.
+public struct ProfileBeforeChange: Equatable, Sendable {
+  public var id: String
+  public var name: String
+  public var provider: String
+  /// The name of the provider, for the words of the setup.
+  public var providerName: String
+  /// The provider has an account, so the change ends a sign-in.
+  public var needsSignIn: Bool
+  public var local: String
+  public var cloud: String?
+  public var mode: String
+
+  public init(
+    id: String, name: String, provider: String, providerName: String, needsSignIn: Bool,
+    local: String, cloud: String?, mode: String
+  ) {
+    self.id = id
+    self.name = name
+    self.provider = provider
+    self.providerName = providerName
+    self.needsSignIn = needsSignIn
     self.local = local
     self.cloud = cloud
     self.mode = mode

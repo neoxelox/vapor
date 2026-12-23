@@ -57,7 +57,8 @@
 
 - Auto-launch at login starts `vapord` and keeps Vapor as a menubar surface
   without opening the main window.
-- Closing the main window closes the UI and removes Dock presence.
+- Closing the main window closes the UI and removes Dock presence, when
+  no other window of Vapor is open (**The Dock**, below).
 - Closing the main window does not stop `vapord` and does not remove
   menubar status/control.
 - Reopening from menubar focuses the existing main window when present, or
@@ -388,13 +389,47 @@ profile then waits for its confirmation with no alert: the question
 about the folder in Decisions comes first. "Add Profile…" under the
 list opens the setup of a profile.
 
+Change… of the provider opens the setup window for the profile that
+exists, with four of its steps: the provider, the sign-in when that
+provider has accounts, the cloud folder, and what happens. The profile
+keeps its folder on the device and its mode, and it syncs on. The
+sign-in goes under the id of the profile and the new provider, where it
+waits (`vapor auth login --profile --provider`), and a later setup goes
+on at the cloud folder with it. The last step says what the daemon does
+with the folder, in the words of the alert for another cloud folder. A
+folder that nobody could look at stops the change there too. Change
+Provider is one command, `vapor profiles set` with the provider and the
+folder on stdin, and it ends the sign-in to the provider before. Cancel
+removes only the sign-ins that this setup stored (`vapor auth logout
+--profile --provider`), and nothing else was written.
+
+While the setup of the change is open, the other settings of that
+profile wait, and the tab says so: the last step says what happens for
+the folder and the mode that the profile had when the setup opened. The
+title of the window has the name of the profile, and "Change…" of any
+profile brings the open setup to the front. A folder in the cloud that
+got no answer, such as with no route, is checked again by "Try Again",
+and when the step comes again. After Cancel, and after a change that is
+refused when the window is closed already, the app removes only the
+sign-ins that `vapor auth status` still lists as waiting: a terminal can
+have given the profile that provider in the meantime.
+
+**The Dock.** The main window and the setup put the app in the Dock, and
+Settings alone does not. The app leaves the Dock with its last window:
+the main window, Settings, or the setup, in any order. macOS puts another
+app in front when an app leaves the Dock, and can refuse it the front
+after that, so a window that is still open would be behind that app. The
+rule is in one place (`leaveDockWithLastWindow`), and the close of each
+window calls it. A setup that ends with only Settings open brings
+Settings to the front, after a Cancel too.
+
 The Profiles tab reads more than a read of the daemon gives:
 
 - The account of the selected profile, with `vapor auth account
   --json`: one time for each profile while the window is open, and
-  again after a sign-in or a sign-out. A provider whose cloud folder is
-  on the device (`cloudOnDevice` of `vapor providers --json`) has no
-  account, and the app asks nothing. The address of the account never
+  again after a sign-in, a sign-out, or a change of the provider. A
+  provider whose cloud folder is on the device (`cloudOnDevice` of
+  `vapor providers --json`) has no account, and the app asks nothing. The address of the account never
   goes into the log of the app.
 - The removals that are not over, from `vapor profiles list --json`:
   when the tab opens, after a removal, and, while one is listed, with

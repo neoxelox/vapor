@@ -8,7 +8,9 @@
 //! A sign-in can come before its profile: an onboarding signs in first,
 //! and `vapor.json` holds nothing until the user starts Vapor. The
 //! sign-in is stored under the id that the profile then gets, so
-//! nothing moves when the profile is written.
+//! nothing moves when the profile is written. A sign-in for another
+//! provider of a profile that exists waits in the same way, for the
+//! change of the provider (`vapor profiles set --provider`).
 
 use std::error::Error;
 use std::fmt::{self, Display};
@@ -65,7 +67,8 @@ pub enum AuthError {
         profile: String,
         provider: String,
     },
-    /// The profile exists, with another provider than the one given.
+    /// The profile exists, with another provider than the one given,
+    /// and no id was named.
     OtherProvider {
         profile: String,
         provider: String,
@@ -120,7 +123,7 @@ impl Display for AuthError {
             ),
             Self::NoSignIn { profile, provider } => write!(
                 f,
-                "profile '{profile}' uses the {provider} provider, which needs no sign-in"
+                "the {provider} provider needs no sign-in, also not for profile '{profile}'"
             ),
             Self::OtherProvider {
                 profile,
@@ -129,7 +132,8 @@ impl Display for AuthError {
             } => write!(
                 f,
                 "profile '{profile}' uses the {provider} provider, not {requested}; to sign in \
-                 for a new profile, give the id that it will have: --profile <id>"
+                 for a new profile, give the id that it will have: --profile <new id>; to change \
+                 the provider of this profile, give its id: --profile {profile}"
             ),
             Self::Invalid(reason) => write!(f, "{reason}"),
             Self::CannotStoreNow { profile, reason } => write!(
@@ -258,7 +262,9 @@ pub fn login_target(
 
 /// The profile as [`select_profile`] finds it, or with `provider` a
 /// profile that does not exist yet. That one has the id given, or the
-/// id of the first profile while the install has none.
+/// id of the first profile while the install has none. A profile that
+/// exists and was named, with another provider than its own, is the
+/// sign-in that waits for the change of its provider.
 pub fn target(
     config: &VaporConfig,
     requested: Option<&str>,
@@ -269,11 +275,19 @@ pub fn target(
         .transpose()
         .map_err(|error| AuthError::Invalid(error.to_string()))?;
     match (select_profile(config, requested), provider) {
-        (Ok(profile), Some(provider)) if provider != profile.provider_kind => {
-            Err(AuthError::OtherProvider {
-                profile: profile.id,
-                provider: profile.provider_kind,
-                requested: provider,
+        (Ok(profile), Some(provider)) if provider != profile.provider_kind.trim() => {
+            // With no id, a new profile and a change of the provider of
+            // the only one read the same.
+            if requested.is_none() {
+                return Err(AuthError::OtherProvider {
+                    profile: profile.id,
+                    provider: profile.provider_kind,
+                    requested: provider,
+                });
+            }
+            Ok(Account {
+                profile_id: profile.id,
+                provider,
             })
         }
         (Ok(profile), _) => Ok(Account::of(&profile)),
@@ -302,6 +316,27 @@ fn pending_sign_ins(stored: &[String], config: &VaporConfig) -> Vec<Account> {
             *item == vapor_daemon::profiles::TOKEN
                 && needs_sign_in(provider)
                 && !profiles.iter().any(|profile| profile.id == *profile_id)
+        })
+        .map(|(profile_id, provider, _)| Account {
+            profile_id: profile_id.to_string(),
+            provider: provider.to_string(),
+        })
+        .collect()
+}
+
+/// The sign-ins in the store for a profile of `config` and another
+/// provider than its own: each waits for the change of the provider.
+fn switching_sign_ins(stored: &[String], config: &VaporConfig) -> Vec<Account> {
+    let profiles = resolve_profiles(config);
+    stored
+        .iter()
+        .filter_map(|name| secret_key_parts(name))
+        .filter(|(profile_id, provider, item)| {
+            *item == vapor_daemon::profiles::TOKEN
+                && needs_sign_in(provider)
+                && profiles.iter().any(|profile| {
+                    profile.id == *profile_id && profile.provider_kind.trim() != *provider
+                })
         })
         .map(|(profile_id, provider, _)| Account {
             profile_id: profile_id.to_string(),
@@ -351,7 +386,7 @@ impl AccountReport {
                 self.profile_id
             ),
             None if !needs_sign_in(&self.provider) => format!(
-                "Profile {} syncs with {provider}, which has no account.",
+                "{provider} has no account, so profile {} needs no sign-in to it.",
                 self.profile_id
             ),
             None => format!(
@@ -364,18 +399,23 @@ impl AccountReport {
 
 /// The profile that `vapor auth account` is about: one that exists, or,
 /// when no profile has the id, the sign-in that waits for it. With no
-/// profile at all, an id is one that a sign-in can be for. A sign-in of
-/// one of the `removals` waits for no profile. `no_store` is why the
-/// host has no store, when it has none.
+/// profile at all, an id is one that a sign-in can be for. With
+/// `provider`, the account of that provider, as [`target`] takes it: a
+/// sign-in that waits for the change of the provider of a profile has
+/// an account too. A sign-in of one of the `removals` waits for no
+/// profile. `no_store` is why the host has no store, when it has none.
 pub fn account_target(
     store: &dyn SecretStore,
     no_store: Option<&str>,
     config: &VaporConfig,
     removals: &[RemovalOrder],
     requested: Option<&str>,
+    provider: Option<&str>,
 ) -> Result<Account, AuthError> {
     let error = match select_profile(config, requested) {
-        Ok(profile) => return Ok(Account::of(&profile)),
+        // An account is read and never made, so with no id the only
+        // profile is the one that is meant.
+        Ok(profile) => return target(config, Some(&profile.id), provider),
         Err(error @ (AuthError::UnknownProfile { .. } | AuthError::NoProfile)) => error,
         Err(error) => return Err(error),
     };
@@ -392,7 +432,9 @@ pub fn account_target(
                 .iter()
                 .any(|removal| removal.profile_id == account.profile_id)
         })
-        .find(|account| account.profile_id == id);
+        .find(|account| {
+            account.profile_id == id && provider.is_none_or(|provider| account.provider == provider)
+        });
     match (waiting, error) {
         (Some(account), _) => Ok(account),
         (None, AuthError::NoProfile) => Err(AuthError::NotSignedIn(None)),
@@ -553,6 +595,74 @@ pub fn signed_in(store: &dyn SecretStore, account: &Account) -> Result<bool, Aut
     Ok(stored_names(store)?.contains(&key(&account.profile_id, &account.provider)))
 }
 
+/// Refuses the change of the provider of `profile_id` to `provider`
+/// while no sign-in waits for it, when the provider has one. Without
+/// the sign-in the profile would wait for a cloud that it cannot open,
+/// and the sign-in of the provider before would be gone. `no_store` is
+/// why the host has no store, when it has none.
+pub fn require_switch_sign_in(
+    store: &dyn SecretStore,
+    no_store: Option<&str>,
+    profile_id: &str,
+    provider: &str,
+) -> Result<(), Refusal> {
+    if !needs_sign_in(provider) {
+        return Ok(());
+    }
+    if let Some(reason) = no_store {
+        return Err(Refusal {
+            code: codes::REFUSAL_STORE_UNAVAILABLE,
+            message: format!("this host keeps no sign-in: {reason}"),
+        });
+    }
+    let account = Account {
+        profile_id: profile_id.to_string(),
+        provider: provider.to_string(),
+    };
+    if signed_in(store, &account)? {
+        return Ok(());
+    }
+    Err(Refusal {
+        code: constants::folders::REFUSAL_SIGN_IN_REQUIRED,
+        message: format!(
+            "profile '{profile_id}' has no sign-in to {provider} yet; sign in first: vapor auth \
+             login --profile {profile_id} --provider {provider}"
+        ),
+    })
+}
+
+/// Removes the sign-in of `before`, the provider that a `set` replaced:
+/// it is of no use to the profile now. The configuration is read again,
+/// because another command can have given the profile that provider back
+/// since. The change is written by then, so what stops the removal
+/// fails nothing: the caller gets the line to show. `no_store` is why
+/// the host has no store, when it has none.
+pub fn forget_the_provider_before(
+    store: &dyn SecretStore,
+    no_store: Option<&str>,
+    config: &VaporConfig,
+    profile_id: &str,
+    before: &str,
+) -> Option<String> {
+    // A profile that is gone took its sign-ins with it.
+    let has_another = select_profile(config, Some(profile_id))
+        .is_ok_and(|profile| profile.provider_kind.trim() != before);
+    if !needs_sign_in(before) || !has_another {
+        return None;
+    }
+    let reason = match no_store {
+        Some(reason) => reason.to_string(),
+        None => logout_from(store, profile_id, Some(before))
+            .err()?
+            .to_string(),
+    };
+    Some(format!(
+        "the sign-in of profile {profile_id} to {} can be left in the secret store: {reason}; \
+         remove it with: vapor auth logout --profile {profile_id} --provider {before}",
+        constants::provider::display_name(before)
+    ))
+}
+
 /// Removes the sign-ins a profile id holds for every provider but
 /// `keep`: what a sign-in made before the profile existed leaves behind
 /// when the profile is then written for another provider. The profile is
@@ -588,15 +698,24 @@ fn stored_names(store: &dyn SecretStore) -> Result<Vec<String>, AuthError> {
     Ok(store.list()?)
 }
 
-/// Removes every credential the profile holds, for any provider, so a
-/// profile that switched providers leaves nothing behind. Returns whether
-/// anything was removed. A credential that is there and cannot be
-/// removed is an error, never "was not signed in".
-pub fn logout_from(store: &dyn SecretStore, profile_id: &str) -> Result<bool, AuthError> {
+/// Removes the credentials the profile holds: the one of `provider`,
+/// or with `None` the one of every provider, so a profile that switched
+/// providers leaves nothing behind and a sign-in that waits for a
+/// change of the provider goes too. Returns whether anything was
+/// removed. A credential that is there and cannot be removed is an
+/// error, never "was not signed in".
+pub fn logout_from(
+    store: &dyn SecretStore,
+    profile_id: &str,
+    provider: Option<&str>,
+) -> Result<bool, AuthError> {
     let stored = stored_names(store)?;
     let mut removed = false;
-    for provider in constants::provider::ALL {
-        let name = key(profile_id, provider);
+    for kind in constants::provider::ALL {
+        if provider.is_some_and(|provider| provider != *kind) {
+            continue;
+        }
+        let name = key(profile_id, kind);
         if !stored.contains(&name) {
             continue;
         }
@@ -625,6 +744,9 @@ pub struct AuthStatusReport {
     /// The sign-ins that are for no profile yet. An onboarding that
     /// stopped after its sign-in goes on from here.
     pub pending: Vec<Account>,
+    /// The sign-ins for a profile and another provider than its own:
+    /// each waits for the change of the provider.
+    pub switching: Vec<Account>,
     /// Why this host keeps no sign-in, when it has no secret store. No
     /// sign-in can be made here until that is fixed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -649,9 +771,11 @@ pub fn status_from(
             .iter()
             .any(|removal| removal.profile_id == account.profile_id)
     });
+    let mut switching = switching_sign_ins(&stored, config);
     let profiles = match profile {
         Some(id) => {
             pending.retain(|account| account.profile_id == id);
+            switching.retain(|account| account.profile_id == id);
             match select_profile(config, Some(id)) {
                 Ok(profile) => vec![profile],
                 Err(AuthError::UnknownProfile { .. }) if !pending.is_empty() => Vec::new(),
@@ -680,8 +804,47 @@ pub fn status_from(
     Ok(AuthStatusReport {
         profiles: entries,
         pending,
+        switching,
         problem: None,
     })
+}
+
+/// The command that uses a sign-in which waits for the change of the
+/// provider of its profile.
+fn switch_command(account: &Account) -> String {
+    format!(
+        "vapor profiles set {} --provider {} --cloud <folder>",
+        account.profile_id, account.provider
+    )
+}
+
+/// What `vapor auth login` says once the sign-in is stored.
+pub fn render_login(config: &VaporConfig, account: &Account) -> String {
+    let said = format!(
+        "Signed profile {} in to {}.",
+        account.profile_id, account.provider
+    );
+    match select_profile(config, Some(&account.profile_id)) {
+        Ok(profile) if profile.provider_kind.trim() != account.provider => format!(
+            "{said} It still syncs with {}; change that with: {}",
+            profile.provider_kind.trim(),
+            switch_command(account)
+        ),
+        _ => said,
+    }
+}
+
+/// What `vapor auth logout` says: about the sign-in to `provider`, or
+/// about every one of the profile.
+pub fn render_logout(profile_id: &str, provider: Option<&str>, removed: bool) -> String {
+    match (removed, provider) {
+        (true, None) => format!("Signed profile {profile_id} out."),
+        (true, Some(provider)) => format!("Signed profile {profile_id} out of {provider}."),
+        (false, None) => format!("Profile {profile_id} was not signed in."),
+        (false, Some(provider)) => {
+            format!("Profile {profile_id} was not signed in to {provider}.")
+        }
+    }
 }
 
 pub fn render_status(report: &AuthStatusReport) -> String {
@@ -700,7 +863,20 @@ pub fn render_status(report: &AuthStatusReport) -> String {
             constants::auth::STATE_SIGNED_IN
         )
     });
-    profiles.chain(pending).collect::<Vec<_>>().join("\n")
+    let switching = report.switching.iter().map(|account| {
+        format!(
+            "{} ({}): {}, for the change of the provider: {}",
+            account.profile_id,
+            account.provider,
+            constants::auth::STATE_SIGNED_IN,
+            switch_command(account)
+        )
+    });
+    profiles
+        .chain(pending)
+        .chain(switching)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Production constructor for the native secret store (the login
@@ -1381,6 +1557,12 @@ pub(super) mod tests {
             Ok(account("photos", "gdrive"))
         );
         let other = config_with(&[("work", "filesystem")]);
+        // A profile that is named takes a sign-in for another provider:
+        // it waits for the change of the provider.
+        assert_eq!(
+            target(&other, Some("work"), Some("gdrive")),
+            Ok(account("work", "gdrive"))
+        );
 
         for (config, profile, provider, says) in [
             (&none, None, None, "--provider"),
@@ -1388,11 +1570,114 @@ pub(super) mod tests {
             (&none, None, Some("filesystem"), "needs no sign-in"),
             (&none, None, Some("dropbox"), "unknown provider"),
             (&none, Some("Not An Id"), Some("gdrive"), "not a profile id"),
-            (&other, None, Some("gdrive"), "--profile <id>"),
-            (&other, Some("work"), Some("gdrive"), "not gdrive"),
+            // With no id, the command cannot tell a new profile from a
+            // change of the provider, and says how to give each one.
+            (&other, None, Some("gdrive"), "--profile <new id>"),
+            (&other, None, Some("gdrive"), "--profile work"),
+            (&one, Some("work"), Some("filesystem"), "needs no sign-in"),
         ] {
             let refused = target(config, profile, provider).expect_err(says);
             assert!(refused.contains(says), "{refused}");
+        }
+    }
+
+    /// A sign-in for another provider of a profile that exists waits
+    /// for the change of the provider: the status shows it, and the
+    /// profile keeps the state of its own sign-in.
+    #[test]
+    fn a_sign_in_for_another_provider_of_a_profile_waits_for_the_change() {
+        let store = InMemorySecretStore::new();
+        let config = config_with(&[("work", "filesystem"), ("home", "gdrive")]);
+        signed_in_as(&store, &account("work", "gdrive"), "ya29.test");
+
+        let report = status_from(&store, &config, &[], None).expect("status");
+        assert_eq!(report.switching, [account("work", "gdrive")]);
+        assert!(report.pending.is_empty(), "{report:?}");
+        assert_eq!(report.profiles[0].state, constants::auth::STATE_NOT_NEEDED);
+        assert_eq!(report.profiles[1].state, constants::auth::STATE_SIGNED_OUT);
+        let text = render_status(&report);
+        assert!(
+            text.contains("vapor profiles set work --provider gdrive --cloud <folder>"),
+            "{text}"
+        );
+        let home = status_from(&store, &config, &[], Some("home")).expect("status");
+        assert!(home.switching.is_empty(), "{home:?}");
+        let work = status_from(&store, &config, &[], Some("work")).expect("status");
+        assert_eq!(work.switching, report.switching);
+
+        // The account of the sign-in that waits, and of the profile.
+        let found =
+            |profile, provider| account_target(&store, None, &config, &[], profile, provider);
+        assert_eq!(
+            found(Some("work"), Some("gdrive")).expect("waits"),
+            account("work", "gdrive")
+        );
+        assert_eq!(
+            found(Some("work"), None).expect("the profile"),
+            account("work", "filesystem")
+        );
+        let refused = found(None, Some("gdrive")).expect_err("two profiles");
+        assert!(
+            matches!(refused, AuthError::AmbiguousProfile(_)),
+            "{refused}"
+        );
+
+        // Once the profile has the provider, the sign-in is its own.
+        let switched = config_with(&[("work", "gdrive"), ("home", "gdrive")]);
+        let report = status_from(&store, &switched, &[], None).expect("status");
+        assert!(report.switching.is_empty(), "{report:?}");
+        assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_IN);
+    }
+
+    /// The change of the provider needs the sign-in first, and a host
+    /// that keeps none says why. A provider with no sign-in needs none.
+    #[test]
+    fn a_change_of_the_provider_needs_its_sign_in_first() {
+        let store = InMemorySecretStore::new();
+        let refused = require_switch_sign_in(&store, None, "work", "gdrive").expect_err("none");
+        assert_eq!(refused.code, constants::folders::REFUSAL_SIGN_IN_REQUIRED);
+        assert!(
+            refused
+                .message
+                .contains("vapor auth login --profile work --provider gdrive"),
+            "{}",
+            refused.message
+        );
+        signed_in_as(&store, &account("work", "gdrive"), "ya29.test");
+        require_switch_sign_in(&store, None, "work", "gdrive").expect("signed in");
+        let refused = require_switch_sign_in(&store, Some("no keychain"), "work", "gdrive")
+            .expect_err("no store");
+        assert_eq!(refused.code, codes::REFUSAL_STORE_UNAVAILABLE);
+        let locked = Locked;
+        let refused = require_switch_sign_in(&locked, None, "work", "gdrive").expect_err("locked");
+        assert_eq!(refused.code, codes::REFUSAL_STORE_UNAVAILABLE);
+        require_switch_sign_in(&locked, Some("no keychain"), "work", "filesystem")
+            .expect("a folder on a disk needs no sign-in");
+    }
+
+    /// A store that does not answer, as a locked keychain.
+    struct Locked;
+
+    impl SecretStore for Locked {
+        fn get(&self, _name: &str) -> Result<String, SecretStoreError> {
+            Err(SecretStoreError::Unavailable(
+                "the keychain is locked".into(),
+            ))
+        }
+        fn set(&self, _name: &str, _value: &str) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::Unavailable(
+                "the keychain is locked".into(),
+            ))
+        }
+        fn delete(&self, _name: &str) -> Result<(), SecretStoreError> {
+            Err(SecretStoreError::Unavailable(
+                "the keychain is locked".into(),
+            ))
+        }
+        fn list(&self) -> Result<Vec<String>, SecretStoreError> {
+            Err(SecretStoreError::Unavailable(
+                "the keychain is locked".into(),
+            ))
         }
     }
 
@@ -1407,7 +1692,7 @@ pub(super) mod tests {
         assert_eq!(
             serde_json::to_string(&report).expect("json"),
             format!(
-                r#"{{"profiles":[],"pending":[{{"profileId":"{FIRST}","provider":"gdrive"}}]}}"#
+                r#"{{"profiles":[],"pending":[{{"profileId":"{FIRST}","provider":"gdrive"}}],"switching":[]}}"#
             )
         );
         assert!(
@@ -1467,7 +1752,7 @@ pub(super) mod tests {
         let config = config_with(&[("work", "gdrive")]);
         assert_eq!(logout_target(&store, &config, None).expect("work"), "work");
         let target = logout_target(&store, &config, Some("photos")).expect("photos");
-        assert!(logout_from(&store, &target).expect("logout"));
+        assert!(logout_from(&store, &target, None).expect("logout"));
         assert!(!signed_in(&store, &photos).expect("signed out"));
         assert!(signed_in(&store, &first).expect("kept"));
         assert!(matches!(
@@ -1492,6 +1777,61 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_change_of_the_provider_forgets_the_sign_in_before_and_says_when_it_cannot() {
+        let store = InMemorySecretStore::new();
+        let drive = account("work", "gdrive");
+        signed_in_as(&store, &drive, "ya29.test");
+        let on = |provider| config_with(&[("work", provider)]);
+        let forget = |no_store, config: &VaporConfig, before| {
+            forget_the_provider_before(&store, no_store, config, "work", before)
+        };
+
+        // Another command gave the profile the provider back, or
+        // removed the profile.
+        assert_eq!(forget(None, &on("gdrive"), "gdrive"), None);
+        assert_eq!(forget(None, &VaporConfig::default(), "gdrive"), None);
+        assert!(signed_in(&store, &drive).expect("store"));
+
+        let note = forget(Some("no keychain"), &on("filesystem"), "gdrive").expect("a note");
+        for part in [
+            "no keychain",
+            "vapor auth logout --profile work --provider gdrive",
+        ] {
+            assert!(note.contains(part), "{note}");
+        }
+        assert_eq!(
+            forget(Some("no keychain"), &on("gdrive"), "filesystem"),
+            None,
+            "a folder on a disk has no sign-in"
+        );
+
+        assert_eq!(forget(None, &on("filesystem"), "gdrive"), None);
+        assert!(!signed_in(&store, &drive).expect("store"));
+    }
+
+    #[test]
+    fn the_texts_of_a_sign_in_and_a_sign_out_name_the_provider() {
+        let config = config_with(&[("work", "filesystem")]);
+        let said = render_login(&config, &account("work", "gdrive"));
+        for part in [
+            "still syncs with filesystem",
+            "vapor profiles set work --provider gdrive --cloud <folder>",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        for config in [config_with(&[("work", "gdrive")]), VaporConfig::default()] {
+            assert_eq!(
+                render_login(&config, &account("work", "gdrive")),
+                "Signed profile work in to gdrive."
+            );
+        }
+        assert_eq!(
+            render_logout("work", Some("gdrive"), false),
+            "Profile work was not signed in to gdrive."
+        );
+    }
+
+    #[test]
     fn several_profiles_need_an_explicit_profile() {
         let config = config_with(&[("work", "gdrive"), ("home", "gdrive")]);
         let error = select_profile(&config, None).expect_err("ambiguous");
@@ -1513,11 +1853,13 @@ pub(super) mod tests {
                 state: constants::auth::STATE_SIGNED_IN,
             }],
             pending: vec![account("photos", "gdrive")],
+            switching: vec![account("home", "gdrive")],
             problem: None,
         };
         let fields = concat!(
             r#""profiles":[{"profileId":"work","provider":"gdrive","state":"signed-in"}],"#,
-            r#""pending":[{"profileId":"photos","provider":"gdrive"}]"#
+            r#""pending":[{"profileId":"photos","provider":"gdrive"}],"#,
+            r#""switching":[{"profileId":"home","provider":"gdrive"}]"#
         );
         let shape = |report: &AuthStatusReport| serde_json::to_string(report).expect("serialize");
         assert_eq!(shape(&report), format!("{{{fields}}}"));
@@ -1655,8 +1997,8 @@ pub(super) mod tests {
         for id in ["work", "home"] {
             signed_in_as(&store, &account(id, "gdrive"), "token");
         }
-        assert!(logout_from(&store, "work").expect("logout"));
-        assert!(!logout_from(&store, "work").expect("second logout"));
+        assert!(logout_from(&store, "work", None).expect("logout"));
+        assert!(!logout_from(&store, "work", None).expect("second logout"));
 
         let report = status_from(&store, &config, &[], None).expect("status");
         let signed_in: Vec<_> = report
@@ -1666,6 +2008,26 @@ pub(super) mod tests {
             .map(|entry| entry.profile_id.as_str())
             .collect();
         assert_eq!(signed_in, vec!["home"]);
+    }
+
+    /// A sign-out with a provider removes the sign-in of that provider
+    /// alone: a setup that is cancelled takes back the sign-in that it
+    /// made, and the profile stays signed in to its own provider.
+    #[test]
+    fn a_sign_out_of_one_provider_keeps_the_other_sign_in() {
+        let store = InMemorySecretStore::new();
+        let (own, waits) = (account("work", "gdrive"), account("work", "filesystem"));
+        signed_in_as(&store, &own, "ya29.own");
+        signed_in_as(&store, &waits, "a sign-in that no provider reads");
+        assert!(logout_from(&store, "work", Some("filesystem")).expect("logout"));
+        assert!(!signed_in(&store, &waits).expect("gone"));
+        assert!(signed_in(&store, &own).expect("kept"));
+        assert!(!logout_from(&store, "work", Some("filesystem")).expect("none left"));
+
+        // With no provider, the sign-in that waits goes too.
+        signed_in_as(&store, &waits, "a sign-in that no provider reads");
+        assert!(logout_from(&store, "work", None).expect("logout"));
+        assert!(store.list().expect("names").is_empty());
     }
 
     /// A store that holds credentials and refuses to give or remove
@@ -1707,10 +2069,10 @@ pub(super) mod tests {
 
         // The credential is there and cannot be removed: that is not
         // "was not signed in".
-        let refused = logout_from(&store, "work").expect_err("the store refused");
+        let refused = logout_from(&store, "work", None).expect_err("the store refused");
         assert!(refused.to_string().contains("refused"), "{refused}");
         store.refuse_delete = false;
-        assert!(logout_from(&store, "work").expect("logout"));
+        assert!(logout_from(&store, "work", None).expect("logout"));
         let report = status_from(&store, &config, &[], None).expect("status");
         assert_eq!(report.profiles[0].state, constants::auth::STATE_SIGNED_OUT);
     }
@@ -1776,7 +2138,7 @@ pub(super) mod tests {
         let home = config_with(&[("home", "filesystem")]);
 
         let found = |config, removals: &[RemovalOrder], profile| {
-            account_target(&store, None, config, removals, profile)
+            account_target(&store, None, config, removals, profile, None)
         };
         assert_eq!(
             found(&none, &[], None).expect("waits"),
@@ -1789,6 +2151,10 @@ pub(super) mod tests {
         assert_eq!(
             found(&home, &[], Some(FIRST)).expect("waits"),
             account(FIRST, "gdrive")
+        );
+        assert_eq!(
+            account_target(&store, None, &home, &[], None, Some("gdrive")).expect("the only one"),
+            account("home", "gdrive")
         );
         let leaving = [RemovalOrder {
             profile_id: FIRST.to_string(),
@@ -1814,8 +2180,8 @@ pub(super) mod tests {
         );
 
         // A host with no store cannot say what waits.
-        let refused =
-            account_target(&store, Some("no keychain"), &none, &[], None).expect_err("no store");
+        let refused = account_target(&store, Some("no keychain"), &none, &[], None, None)
+            .expect_err("no store");
         let refused = Refusal::from(refused);
         assert_eq!(refused.code, codes::REFUSAL_STORE_UNAVAILABLE);
         assert!(
@@ -1824,7 +2190,7 @@ pub(super) mod tests {
             refused.message
         );
         assert_eq!(
-            account_target(&store, Some("no keychain"), &home, &[], None).expect("exists"),
+            account_target(&store, Some("no keychain"), &home, &[], None, None).expect("exists"),
             account("home", "filesystem")
         );
     }

@@ -48,7 +48,8 @@ private func atTheCloudFolder(of provider: ProviderChoice) -> SetupFlow {
   flow.setCloud(provider.suggestedCloudFolder)
   flow.take(
     .success(foundPair("/Users/mary/Vapor", provider.suggestedCloudFolder)),
-    ofCloud: provider.suggestedCloudFolder, local: "/Users/mary/Vapor", mode: flow.mode)
+    ofCloud: provider.suggestedCloudFolder,
+    local: "/Users/mary/Vapor", mode: flow.mode, round: flow.round)
   return flow
 }
 
@@ -74,7 +75,7 @@ func theSignInComesOnlyForAProviderWithAnAccount() {
   }
   flow.signInEnded(.signedIn(account: nil))
   #expect(flow.canContinue)
-  flow.take(account: "mary@example.com")
+  flow.take(account: "mary@example.com", round: flow.round)
   #expect(flow.signIn == .signedIn(account: "mary@example.com"))
 }
 
@@ -186,7 +187,7 @@ func aProblemOfThePairShowsOnTheCloudStepAndTheWayBackStaysOpen() {
     .success(
       foundPair("/Users/mary/Vapor", filesystem.suggestedCloudFolder, problems: [shared])),
     ofCloud: filesystem.suggestedCloudFolder, local: "/Users/mary/Vapor",
-    mode: VaporConstants.SyncModes.pullOnly)
+    mode: VaporConstants.SyncModes.pullOnly, round: flow.round)
   #expect(!flow.canContinue)
   guard case .checked(_, let problems) = flow.cloud else {
     Issue.record("the cloud folder has its answer")
@@ -202,7 +203,7 @@ func aProblemOfThePairShowsOnTheCloudStepAndTheWayBackStaysOpen() {
   flow.take(
     .success(foundPair("/Users/mary/Vapor", filesystem.suggestedCloudFolder)),
     ofCloud: filesystem.suggestedCloudFolder, local: "/Users/mary/Vapor",
-    mode: VaporConstants.SyncModes.twoWay)
+    mode: VaporConstants.SyncModes.twoWay, round: flow.round)
   #expect(flow.canContinue)
 
   let overlap = [
@@ -212,13 +213,14 @@ func aProblemOfThePairShowsOnTheCloudStepAndTheWayBackStaysOpen() {
   flow.setCloud("/Users/mary/Vapor/cloud")
   flow.take(
     .success(foundPair("/Users/mary/Vapor", "/Users/mary/Vapor/cloud", problems: overlap)),
-    ofCloud: "/Users/mary/Vapor/cloud", local: "/Users/mary/Vapor", mode: flow.mode)
+    ofCloud: "/Users/mary/Vapor/cloud",
+    local: "/Users/mary/Vapor", mode: flow.mode, round: flow.round)
   #expect(!flow.canContinue)
 
   flow.setCloud("/Users/mary/cloud")
   flow.take(
     .success(foundPair("/Users/mary/Vapor", "/Users/mary/cloud")),
-    ofCloud: "/Users/mary/cloud", local: "/Users/mary/Vapor", mode: flow.mode)
+    ofCloud: "/Users/mary/cloud", local: "/Users/mary/Vapor", mode: flow.mode, round: flow.round)
   #expect(flow.canContinue)
   #expect(flow.chosenLocal == "/Users/mary/Vapor")
 }
@@ -232,7 +234,7 @@ func anotherLocalFolderOrModeChecksThePairAgain() {
   flow.take(
     .success(foundPair("/Users/mary/Vapor", filesystem.suggestedCloudFolder)),
     ofCloud: filesystem.suggestedCloudFolder, local: "/Users/mary/Vapor",
-    mode: VaporConstants.SyncModes.twoWay)
+    mode: VaporConstants.SyncModes.twoWay, round: flow.round)
   #expect(flow.cloud == .checking, "the answer for the mode before")
 
   flow.goBack()
@@ -251,7 +253,7 @@ func aCloudFolderWithNoAnswerFromTheCloudStaysUsable() {
         cloud: CheckedFolder(
           path: "/Photos", state: .unchecked,
           uncheckedBecause: CommandRefusal(code: "unreachable", message: "no route")))),
-    ofCloud: "/Photos", local: "/Users/mary/Vapor", mode: flow.mode)
+    ofCloud: "/Photos", local: "/Users/mary/Vapor", mode: flow.mode, round: flow.round)
 
   #expect(flow.canContinue)
   #expect(flow.chosenCloud == "/Photos")
@@ -264,7 +266,7 @@ func startWritesTheFoldersAsTheChecksGaveThem() {
   // The cloud stores the name with its own letters.
   flow.take(
     .success(foundPair("/Users/mary/Vapor", "/Fotos")), ofCloud: "/fotos",
-    local: "/Users/mary/Vapor", mode: flow.mode)
+    local: "/Users/mary/Vapor", mode: flow.mode, round: flow.round)
   flow.goOn()
 
   #expect(flow.screen == .start)
@@ -336,4 +338,172 @@ func nothingMovesWhileTheOneWayQuestionWaits() {
 
   flow.declineOneWay()
   #expect(flow.oneWay?.declined == true)
+}
+
+/// The profile `home` on a disk folder, about to change its provider.
+private func change(
+  from provider: ProviderChoice = filesystem, mode: String = "two-way",
+  waiting: [PendingSignIn] = []
+) -> SetupFlow {
+  var flow = SetupFlow(
+    purpose: .changeProvider(
+      ProfileBeforeChange(
+        id: "home", name: "Home", provider: provider.id, providerName: provider.name,
+        needsSignIn: provider.needsSignIn, local: "/Users/mary/Home", cloud: "/Volumes/Disk/Home",
+        mode: mode)),
+    suggestedLocalFolder: "/Users/mary/Vapor")
+  flow.take(providers: [filesystem, drive, unavailable], pending: waiting)
+  return flow
+}
+
+@Test
+func aChangeOfTheProviderAsksForNoNameNoLocalFolderAndNoMode() {
+  var flow = change()
+  #expect(flow.screen == .provider)
+  #expect(flow.screens == [.provider, .cloudFolder, .start])
+
+  // The provider that the profile has is no choice.
+  flow.choose(provider: filesystem.id)
+  #expect(flow.providerId == nil)
+  #expect(!flow.canContinue)
+
+  flow.choose(provider: drive.id)
+  #expect(flow.screens == [.provider, .signIn, .cloudFolder, .start])
+  flow.goOn()
+  flow.signInEnded(.signedIn(account: "mary@example.com"))
+  flow.goOn()
+  #expect(flow.screen == .cloudFolder)
+  #expect(!flow.canContinue, "the folder in the cloud was not looked at")
+
+  flow.setCloud("/Home")
+  flow.take(
+    .success(foundPair("/Users/mary/Home", "/Home")), ofCloud: "/Home",
+    local: "/Users/mary/Home", mode: "two-way", round: flow.round)
+  #expect(flow.canContinue)
+  #expect(
+    flow.newProfile
+      == NewProfile(
+        id: "home", provider: "gdrive", local: "/Users/mary/Home", cloud: "/Home",
+        mode: "two-way"))
+}
+
+/// A sign-in for the change that waited goes on at the cloud folder. One
+/// for another profile does not.
+@Test
+func aChangeOfTheProviderGoesOnWithTheSignInThatWaits() {
+  let resumed = change(waiting: [PendingSignIn(profileId: "home", provider: drive.id)])
+  #expect(resumed.screen == .cloudFolder)
+  #expect(resumed.signIn == .signedIn(account: nil))
+  #expect(resumed.cloudPath == drive.suggestedCloudFolder)
+
+  let other = change(waiting: [PendingSignIn(profileId: "work", provider: drive.id)])
+  #expect(other.screen == .provider)
+  #expect(other.providerId == nil)
+}
+
+/// The last screen says what happens to the folder, so a folder that
+/// nobody could look at stops the change, unlike a new profile.
+@Test
+func aChangeOfTheProviderNeedsAFolderThatSomebodyLookedAt() {
+  let refusal = CommandRefusal(code: "unreachable", message: "no route")
+  let unchecked = ProfileCheck(
+    cloud: CheckedFolder(path: "/Home", state: .unchecked, uncheckedBecause: refusal))
+  var flow = change()
+  flow.choose(provider: drive.id)
+  flow.show(.cloudFolder)
+  flow.setCloud("/Home")
+  flow.take(
+    .success(unchecked), ofCloud: "/Home",
+    local: "/Users/mary/Home", mode: "two-way", round: flow.round)
+  #expect(!flow.canContinue)
+  #expect(flow.newProfile == nil)
+  #expect(flow.change(from: "before") == nil)
+
+  // The same path is looked at again, and its answer lets the user go on.
+  #expect(flow.cloud.needsCheck)
+  let isAskedAgain = flow.setCloud("/Home")
+  #expect(isAskedAgain)
+  #expect(!flow.cloud.needsCheck, "a check runs")
+  flow.take(
+    .success(foundPair("/Users/mary/Home", "/Home")), ofCloud: "/Home",
+    local: "/Users/mary/Home", mode: "two-way", round: flow.round)
+  #expect(flow.canContinue)
+  let isAskedOnceMore = flow.setCloud("/Home")
+  #expect(!isAskedOnceMore, "the folder has its answer")
+
+  var added = atTheCloudFolder(of: drive)
+  added.setCloud("/Home")
+  added.take(
+    .success(unchecked), ofCloud: "/Home",
+    local: "/Users/mary/Vapor", mode: "two-way", round: added.round)
+  #expect(added.canContinue)
+}
+
+/// The cloud answers for the account that it was asked with. A slow
+/// answer for the account before is not the one of the account now.
+@Test
+func anAnswerForTheAccountBeforeIsOld() {
+  var flow = change()
+  flow.choose(provider: drive.id)
+  flow.goOn()
+  flow.signInEnded(.signedIn(account: nil))
+  flow.goOn()
+  flow.setCloud("/Home")
+  let before = flow.round
+
+  flow.goBack()
+  flow.signInStarts()
+  flow.signInEnded(.signedIn(account: nil))
+  flow.goOn()
+  flow.setCloud("/Home")
+  flow.take(account: "mary@example.com", round: before)
+  #expect(flow.signIn == .signedIn(account: nil))
+  flow.take(
+    .success(foundPair("/Users/mary/Home", "/Home")), ofCloud: "/Home",
+    local: "/Users/mary/Home", mode: "two-way", round: before)
+  #expect(flow.cloud == .checking)
+  flow.take(
+    .success(foundPair("/Users/mary/Home", "/Home")), ofCloud: "/Home",
+    local: "/Users/mary/Home", mode: "two-way", round: flow.round)
+  #expect(flow.canContinue)
+}
+
+@Test
+func theLastScreenOfAChangeOfTheProviderSaysWhatHappensToTheFolders() throws {
+  for (mode, state, keys) in [
+    (
+      "two-way", CheckedFolder.State.new,
+      [
+        "profiles_settings_change_makes_format", "profiles_settings_change_deletes_nothing",
+        "profiles_settings_change_old_stays_format",
+      ]
+    ),
+    (
+      "two-way", .exists,
+      [
+        "profiles_settings_change_asks_format", "profiles_settings_change_keeps_both",
+        "profiles_settings_change_old_stays_format",
+      ]
+    ),
+    (
+      "pull-only", .new,
+      [
+        "profiles_settings_change_pull_only_makes_none", "profiles_settings_change_waits_format",
+        "profiles_settings_change_mirror_waits_format",
+        "profiles_settings_change_old_stays_format",
+      ]
+    ),
+  ] {
+    var flow = change(from: drive, mode: mode)
+    flow.choose(provider: filesystem.id)
+    flow.goOn()
+    flow.setCloud("/Volumes/Disk/New")
+    flow.take(
+      .success(ProfileCheck(cloud: CheckedFolder(path: "/Volumes/Disk/New", state: state))),
+      ofCloud: "/Volumes/Disk/New", local: "/Users/mary/Home", mode: mode, round: flow.round)
+    let sentences = try #require(flow.change(from: "/Home in Google Drive")).sentences
+    #expect(sentences.map(\.key) == keys, "\(mode) \(state)")
+    #expect(
+      sentences.last?.values == ["/Home in Google Drive"], "the folder before is named")
+  }
 }

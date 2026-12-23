@@ -116,8 +116,8 @@ const SIGN_IN_STATE: &str = "id=setup.sign-in-state";
 const LOCAL_PATH: &str = "id=setup.local-path";
 const CHOOSE_LOCAL: &str = "id=setup.choose-local";
 const LOCAL_RESULT: &str = "id=setup.local-result";
-const CLOUD_PATH: &str = "id=setup.cloud-path";
-const CLOUD_RESULT: &str = "id=setup.cloud-result";
+pub(super) const CLOUD_PATH: &str = "id=setup.cloud-path";
+pub(super) const CLOUD_RESULT: &str = "id=setup.cloud-result";
 const ADVANCED: &str = "id=setup.advanced";
 const SUMMARY_MODE: &str = "id=setup.summary-mode";
 const START_AT_LOGIN: &str = "id=setup.start-at-login";
@@ -127,7 +127,7 @@ const USE_TWO_WAY: &str = "id=setup.use-two-way";
 const ONE_WAY_ENABLE: &str = "id=setup.one-way-enable";
 const ONE_WAY_ENABLE_AGAIN: &str = "id=setup.one-way-enable-again";
 const ONE_WAY_CANCEL: &str = "id=setup.one-way-cancel";
-const FOLDERS_MESSAGE: &str = "id=folders.message";
+pub(super) const FOLDERS_MESSAGE: &str = "id=folders.message";
 const SWITCHER: &str = "id=sidebar.profile-switcher";
 const ADD_PROFILE: &str = "id=sidebar.add-profile";
 /// A sheet on the setup window: the folder panel of macOS, or the
@@ -150,7 +150,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The text of `key` in the English catalog with `values` in its
 /// places, in order.
-fn text(ctx: &Ctx, key: &str, values: &[&str]) -> Result<String, Failure> {
+pub(super) fn text(ctx: &Ctx, key: &str, values: &[&str]) -> Result<String, Failure> {
     let mut text = ctx.copy.get(key)?.to_string();
     for value in values {
         let place = ["%@", "%lld"]
@@ -168,7 +168,7 @@ fn text(ctx: &Ctx, key: &str, values: &[&str]) -> Result<String, Failure> {
 }
 
 /// Waits until a control of the setup window shows exactly `expected`.
-fn wait_shows(ctx: &Ctx, selector: &str, expected: &str) -> Result<Node, Failure> {
+pub(super) fn wait_shows(ctx: &Ctx, selector: &str, expected: &str) -> Result<Node, Failure> {
     ctx.app().wait(
         selector,
         Some(SETUP_WINDOW),
@@ -179,16 +179,16 @@ fn wait_shows(ctx: &Ctx, selector: &str, expected: &str) -> Result<Node, Failure
 }
 
 /// Waits until the window shows the step with the title of `key`.
-fn wait_step(ctx: &Ctx, key: &str, values: &[&str]) -> Result<(), Failure> {
+pub(super) fn wait_step(ctx: &Ctx, key: &str, values: &[&str]) -> Result<(), Failure> {
     wait_shows(ctx, TITLE, &text(ctx, key, values)?).map(drop)
 }
 
-fn go_on(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn go_on(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().click(GO_ON, Some(SETUP_WINDOW)).map(drop)
 }
 
 /// Fails unless Continue is there with `enabled`.
-fn expect_go_on(ctx: &Ctx, enabled: bool) -> Result<(), Failure> {
+pub(super) fn expect_go_on(ctx: &Ctx, enabled: bool) -> Result<(), Failure> {
     let node = ctx.app().wait_for(GO_ON, Some(SETUP_WINDOW))?;
     ensure!(
         node.is_enabled() == enabled,
@@ -199,7 +199,7 @@ fn expect_go_on(ctx: &Ctx, enabled: bool) -> Result<(), Failure> {
 }
 
 /// Waits for the setup window, which the app opened.
-fn wait_window(ctx: &Ctx) -> Result<Node, Failure> {
+pub(super) fn wait_window(ctx: &Ctx) -> Result<Node, Failure> {
     ctx.app().wait(
         SETUP_WINDOW,
         None,
@@ -224,13 +224,13 @@ fn choose_provider(ctx: &Ctx, provider: &str) -> Result<(), Failure> {
 }
 
 /// The home folder of the user of the guest.
-fn home(ctx: &Ctx) -> Result<String, Failure> {
+pub(super) fn home(ctx: &Ctx) -> Result<String, Failure> {
     ctx.guest.sh_ok("printf %s \"$HOME\"")
 }
 
 /// Types a path into a field of the setup, and waits for the result
 /// line under it to say `result`.
-fn set_folder(
+pub(super) fn set_folder(
     ctx: &Ctx,
     field: &str,
     path: &str,
@@ -296,7 +296,7 @@ fn profiles(ctx: &Ctx) -> Result<Vec<Value>, Failure> {
 }
 
 /// A file made on one side reaches the other one.
-fn syncs(ctx: &Ctx, from: &str, to: &str, file: &str) -> Result<(), Failure> {
+pub(super) fn syncs(ctx: &Ctx, from: &str, to: &str, file: &str) -> Result<(), Failure> {
     ctx.guest
         .sh_ok(&format!("printf 'setup\\n' > \"{from}/{file}\""))?;
     wait_until(STATUS_TIMEOUT, &format!("{file} to reach {to}"), || {
@@ -306,7 +306,7 @@ fn syncs(ctx: &Ctx, from: &str, to: &str, file: &str) -> Result<(), Failure> {
 
 /// Makes the stand-in for Google answer in the guest, and gives the app
 /// that starts next a client of Google Drive.
-fn stand_in_for_google(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn stand_in_for_google(ctx: &Ctx) -> Result<(), Failure> {
     fs::write(ctx.dir().join("google.py"), GOOGLE)?;
     ctx.guest.sh_ok(&format!(
         "launchctl setenv {} {FAKE_CLIENT_ID} && launchctl setenv {} {FAKE_CLIENT_SECRET}",
@@ -333,6 +333,11 @@ fn sign_in(ctx: &mut Ctx, answer: &str) -> Result<(), Failure> {
 /// window back in front of the browser.
 fn signed_in_to_google(ctx: &mut Ctx) -> Result<(), Failure> {
     choose_provider(ctx, GDRIVE)?;
+    accept_in_the_browser(ctx)
+}
+
+/// The sign-in step, up to the sign-in that the browser gives.
+pub(super) fn accept_in_the_browser(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_sign_in_title_format", &["Google Drive"])?;
     expect_go_on(ctx, false)?;
     sign_in(ctx, "accept")?;

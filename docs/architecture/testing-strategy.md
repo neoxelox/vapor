@@ -81,8 +81,10 @@ Target modules with heavy coverage expected in `core/daemon`:
 - `follow_ups.rs`: a record of work that a provider owes is stored
   until the provider reports its end; the stored records go back to
   the provider at a start, and the ones it does not take are
-  forgotten; the stand-in provider of a profile that does not run
-  leaves them; the store is bounded.
+  forgotten; a provider gets its own records only, and the adoption of
+  a cloud folder ends those of every other provider; the stand-in
+  provider of a profile that does not run leaves them; the store is
+  bounded.
 - `remote_move.rs`: a file or a folder that got another name in the
   cloud is renamed with everything in it, and the index rows follow;
   a new path that is taken is never replaced; work that is queued

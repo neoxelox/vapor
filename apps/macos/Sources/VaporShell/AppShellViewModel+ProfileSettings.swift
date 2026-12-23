@@ -6,9 +6,10 @@ import VaporCore
 ///
 /// The providers are read once while the window is open, and the account
 /// of a profile once, when the tab shows it first and again after a
-/// sign-in or a sign-out. The removals that are not over are read when
-/// the tab comes on the screen and with each look at the daemon while one
-/// is open, because the end of a removal does not change `vapor.json`.
+/// sign-in, a sign-out, or a change of its provider. The removals that
+/// are not over are read when the tab comes on the screen and with each
+/// look at the daemon while one is open, because the end of a removal does
+/// not change `vapor.json`.
 ///
 /// A read, the end of one, a read of the daemon, and a field that loses
 /// its focus start the CLI from here. None does while an uninstall runs
@@ -46,6 +47,11 @@ extension AppShellViewModel {
     profilesPane.isOnScreen = false
   }
 
+  public func settingsWindowOpened() {
+    isSettingsWindowOpen = true
+    readSettingGroups()
+  }
+
   /// The window closed: what it read is old the next time it opens. The
   /// confirmations and the mirror counts come from the daemon, and stay.
   public func settingsWindowClosed() {
@@ -55,6 +61,9 @@ extension AppShellViewModel {
     pane.mirrors = profilesPane.mirrors
     profilesPane = pane
     clearProfileFailure()
+    isSettingsWindowOpen = false
+    goOnWithUpdate()
+    leaveDockWithLastWindow()
   }
 
   public func selectSettingsProfile(_ id: SyncProfile.ID?) {
@@ -118,6 +127,7 @@ extension AppShellViewModel {
     let id = profile.id
     let read = UUID()
     profilesPane.accounts[id] = .reading
+    profilesPane.accountProviders[id] = profile.providerKind
     profilesPane.accountReads[id] = read
     let manager = daemonLifecycleManager
     Self.accountsQueue.async { [weak self] in
@@ -148,8 +158,7 @@ extension AppShellViewModel {
   /// A sign-in or a sign-out changed the account: the tab reads it again
   /// when it shows the profile.
   func accountChanged(of profile: String) {
-    profilesPane.accounts[profile] = nil
-    profilesPane.accountReads[profile] = nil
+    profilesPane.forgetAccount(of: profile)
     readAccountOfSettingsProfile()
   }
 
@@ -226,10 +235,7 @@ extension AppShellViewModel {
     perform(
       action, profile: id, on: Self.profilesQueue,
       settledAfter: { change in
-        guard change.question != nil else {
-          return { reading, _ in reading.isSettled }
-        }
-        return Self.listsConfirmation(of: id)
+        Self.shows(change)
       },
       operation,
       completion: { [weak self] result in
@@ -240,18 +246,33 @@ extension AppShellViewModel {
         guard case .success(let change) = result else {
           return
         }
-        if let question = change.question {
-          self.profilesPane.confirmations[id] = question
-          self.profilesPane.returnedConfirmations[id] = question
-          if asksAtOnce {
-            self.profilesPane.question = .mode(question, mode: change.profile.syncMode)
-          }
-        } else if !VaporConstants.SyncModes.isOneWay(change.profile.syncMode) {
-          self.profilesPane.confirmations[id] = nil
-          self.profilesPane.returnedConfirmations[id] = nil
+        self.takeConfirmation(of: change)
+        if asksAtOnce, let question = change.question {
+          self.profilesPane.question = .mode(question, mode: change.profile.syncMode)
         }
       }
     )
+  }
+
+  /// The confirmation that a change returned waits in the tab until the
+  /// daemon lists it. A profile that is in `two-way` waits for none.
+  func takeConfirmation(of change: ProfileChange) {
+    let id = change.profile.id
+    if let question = change.question {
+      profilesPane.confirmations[id] = question
+      profilesPane.returnedConfirmations[id] = question
+    } else if !VaporConstants.SyncModes.isOneWay(change.profile.syncMode) {
+      profilesPane.confirmations[id] = nil
+      profilesPane.returnedConfirmations[id] = nil
+    }
+  }
+
+  /// The daemon shows `change`, with the confirmation that it opened.
+  nonisolated static func shows(_ change: ProfileChange) -> DaemonHealthMonitor.Settled {
+    guard change.question != nil else {
+      return { reading, _ in reading.isSettled }
+    }
+    return listsConfirmation(of: change.profile.id)
   }
 
   /// The daemon lists the confirmation of `profile`, or the profile has
@@ -519,6 +540,12 @@ extension AppShellViewModel {
     }
     if !profilesPane.removals.isEmpty, !reading.isFollowedUp {
       readRemovals()
+    }
+    // A command changed the provider: its account is another one, also
+    // when the profile gets the provider before back later.
+    for profile in settingsProfiles
+    where profilesPane.accountProviders[profile.id].map({ $0 != profile.providerKind }) == true {
+      profilesPane.forgetAccount(of: profile.id)
     }
     readAccountOfSettingsProfile()
   }

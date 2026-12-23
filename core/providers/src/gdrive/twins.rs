@@ -126,6 +126,36 @@ pub(super) struct NewFolder {
     id: Option<String>,
 }
 
+/// One record of each kind of a create, and of a walk to the cloud
+/// root, that this provider stores, with every field set.
+#[cfg(test)]
+pub(super) fn records_of_each_kind(made_at_ms: u64) -> Vec<String> {
+    [
+        TwinRecord::NewFile(NewFile {
+            root_id: "root-id".to_string(),
+            parent_id: "folder-docs".to_string(),
+            name: "c.txt".to_string(),
+            md5: "5d41402abc4b2a76b9719d911017c592".to_string(),
+            op_id: "op-c".to_string(),
+            made_at_ms,
+            id: Some("file-c".to_string()),
+            told_at: Some("/docs/c.txt".to_string()),
+        }),
+        TwinRecord::NewFolder(NewFolder {
+            root_id: "root-id".to_string(),
+            parent_id: "folder-docs".to_string(),
+            name: "d".to_string(),
+            token: "folder-token".to_string(),
+            made_at_ms,
+            id: Some("folder-d".to_string()),
+        }),
+    ]
+    .iter()
+    .map(|record| serde_json::to_string(record).expect("a record serializes"))
+    .chain([root::record_of_a_walk(made_at_ms)])
+    .collect()
+}
+
 impl TwinRecord {
     fn root_id(&self) -> &str {
         match self {

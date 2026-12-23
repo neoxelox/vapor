@@ -390,8 +390,9 @@ enum FoldersAction {
     /// List the folders in one folder. Files are left out, and nothing
     /// is written.
     List {
-        /// The provider, when no profile has it yet: `filesystem` or
-        /// `gdrive`.
+        /// The provider: `filesystem` or `gdrive` (default: the one of
+        /// the profile). Another one than the profile has, with
+        /// `--profile`, lists for the change of the provider.
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
         /// The profile whose sign-in to use (default: the only
@@ -535,7 +536,11 @@ enum ProfilesAction {
     /// cautious.
     Set {
         id: String,
-        /// The cloud provider: `filesystem` or `gdrive`.
+        /// The cloud provider: `filesystem` or `gdrive`. Another one
+        /// than the profile has needs `--cloud`, the folder there. One
+        /// with a sign-in needs that first: `vapor auth login --profile
+        /// <id> --provider <provider>`. The sign-in to the provider
+        /// before is removed.
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
         /// The folder on this device.
@@ -679,14 +684,21 @@ enum AuthAction {
     /// Sign a profile in to its provider. Google Drive opens the
     /// browser; on a host without one, pipe a token on stdin. With
     /// `--provider` the profile need not exist yet.
+    ///
+    /// To change the provider of a profile, sign it in to the new
+    /// provider first: `vapor auth login --profile <id> --provider
+    /// <provider>`. The sign-in waits, and the profile syncs on with
+    /// its own provider, until `vapor profiles set <id> --provider
+    /// <provider> --cloud <folder>` changes it.
     Login {
         /// The profile to sign in (default: the only profile). For a
         /// profile that does not exist yet, the id that it will have
         /// (default: the id of the first profile).
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
-        /// The provider to sign in to, for a profile that does not
-        /// exist yet: `gdrive`. A profile that exists has its own.
+        /// The provider to sign in to: `gdrive`. A profile that exists
+        /// has its own; another one, with `--profile`, is for the
+        /// change of the provider of that profile.
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
         /// Read a token from stdin instead of signing in: `--token -`.
@@ -703,12 +715,17 @@ enum AuthAction {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a profile's stored credentials. A sign-in for a profile
-    /// that does not exist yet is removed too.
+    /// Remove a profile's stored credentials, the sign-in that waits
+    /// for the change of its provider too. A sign-in for a profile that
+    /// does not exist yet is removed too.
     Logout {
         /// The profile to sign out (default: the only profile).
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
+        /// Only the sign-in to this provider (default: every sign-in of
+        /// the profile).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -728,6 +745,11 @@ enum AuthAction {
         /// while it does not exist yet).
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
+        /// The account of this provider: one that a sign-in for the
+        /// change of the provider of the profile holds (default: the
+        /// provider of the profile).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -1516,6 +1538,20 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 return refuse(refusal, json);
             }
             let config = vapor_shared::config::load_from(&path).config;
+            // Another provider that has a sign-in needs it before the
+            // profile takes the provider: nothing is written without it.
+            if let (Some(new), Ok(profile)) =
+                (&provider, auth_cmd::select_profile(&config, Some(&id)))
+                && let Ok(new) = profiles_cmd::known_provider(new)
+                && new != profile.provider_kind.trim()
+            {
+                let (store, no_store) = auth_cmd::build_native_store();
+                if let Err(refusal) =
+                    auth_cmd::require_switch_sign_in(store.as_ref(), no_store.as_deref(), &id, &new)
+                {
+                    return refuse(refusal, json);
+                }
+            }
             let cloud = match (cloud, auth_cmd::select_profile(&config, Some(&id))) {
                 (Some(given), Ok(profile)) if typed => {
                     let account = auth_cmd::Account {
@@ -1685,6 +1721,18 @@ fn change_profile(
         Ok(outcome) => outcome,
         Err(error) => return refuse(refusal::Refusal::from(error), json),
     };
+    if let Some(before) = outcome.provider_before() {
+        let (store, no_store) = auth_cmd::build_native_store();
+        if let Some(left) = auth_cmd::forget_the_provider_before(
+            store.as_ref(),
+            no_store.as_deref(),
+            &vapor_shared::config::load_from(config_path).config,
+            id,
+            before,
+        ) {
+            eprintln!("vapor: note: {left}");
+        }
+    }
     // A surface shows the warning of a one-way mode right after the
     // change that makes the profile wait for it.
     let starts = matches!(
@@ -2222,8 +2270,11 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
     {
         eprintln!("vapor: warning: {issue}");
     }
-    if let AuthAction::Account { profile, .. } = action {
-        return dispatch_account(&loaded, profile.as_deref(), json);
+    if let AuthAction::Account {
+        profile, provider, ..
+    } = action
+    {
+        return dispatch_account(&loaded, profile.as_deref(), provider.as_deref(), json);
     }
     match run_auth(action, &loaded) {
         Ok(said) => {
@@ -2305,6 +2356,7 @@ fn run_auth(
                     read_auth_token().map(auth_cmd::NewSignIn::from)
                 }
             })?;
+            let said = auth_cmd::render_login(config, &account);
             let signed_in = auth_cmd::AuthStatusEntry {
                 profile_id: account.profile_id,
                 provider: account.provider,
@@ -2313,13 +2365,14 @@ fn run_auth(
             if json {
                 print_json(serde_json::to_string_pretty(&signed_in))
             } else {
-                Ok(format!(
-                    "Signed profile {} in to {}.",
-                    signed_in.profile_id, signed_in.provider
-                ))
+                Ok(said)
             }
         }
-        AuthAction::Logout { profile, json } => {
+        AuthAction::Logout {
+            profile,
+            provider,
+            json,
+        } => {
             // The stand-in store holds nothing: a sign-out from it would
             // say that there was none to remove.
             if let Some(reason) = no_store {
@@ -2328,17 +2381,24 @@ fn run_auth(
                     message: format!("this host keeps no sign-in: {reason}"),
                 });
             }
+            let provider = provider
+                .as_deref()
+                .map(profiles_cmd::known_provider)
+                .transpose()
+                .map_err(|error| auth_cmd::AuthError::Invalid(error.to_string()))?;
             let profile = auth_cmd::logout_target(store.as_ref(), config, profile.as_deref())?;
-            let removed = auth_cmd::logout_from(store.as_ref(), &profile)?;
+            let removed = auth_cmd::logout_from(store.as_ref(), &profile, provider.as_deref())?;
             if json {
                 print_json(serde_json::to_string_pretty(&auth_cmd::SignedOut {
                     profile_id: profile,
                     removed,
                 }))
-            } else if removed {
-                Ok(format!("Signed profile {profile} out."))
             } else {
-                Ok(format!("Profile {profile} was not signed in."))
+                Ok(auth_cmd::render_logout(
+                    &profile,
+                    provider.as_deref(),
+                    removed,
+                ))
             }
         }
         AuthAction::Status { profile, json } => {
@@ -2371,6 +2431,7 @@ fn run_auth(
 fn dispatch_account(
     loaded: &vapor_shared::config::VaporConfigLoadResult,
     profile: Option<&str>,
+    provider: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, String> {
     let (store, no_store) = auth_cmd::build_native_store();
@@ -2384,6 +2445,7 @@ fn dispatch_account(
         &loaded.config,
         &removals,
         profile,
+        provider,
     )
     .map_err(|error| CloudRefusal::from(refusal::Refusal::from(error)))
     .and_then(|account| auth_cmd::account_report(account, &mut cloud_cmd::ask));

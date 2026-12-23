@@ -930,8 +930,9 @@ impl WorkersOfAnEnd {
         }
         let count = records.len();
         let now = self.clock.now_system();
-        let stored = DurableStateDb::open(&self.database)
-            .and_then(|mut state_db| crate::follow_ups::store(&mut state_db, records, now));
+        let stored = DurableStateDb::open(&self.database).and_then(|mut state_db| {
+            crate::follow_ups::store(&mut state_db, self.provider.name(), records, now)
+        });
         match stored {
             Ok(()) => logging::info(
                 "Stored the work that the provider owes for the workers of a profile whose runtime ends",
@@ -1756,7 +1757,8 @@ impl DaemonRuntime {
             // written.
             let changes = self.follow_ups_to_store();
             self.unsaved_follow_ups.clone_from(&changes);
-            let saved = crate::follow_ups::store(&mut self.state_db, changes, now);
+            let provider = self.app.provider().name();
+            let saved = crate::follow_ups::store(&mut self.state_db, provider, changes, now);
             follow_ups_written = saved.is_ok();
             // Saved with the work that synced the files.
             let failures_ended = self.end_failures_of_synced_files();
@@ -3065,7 +3067,13 @@ impl DaemonRuntime {
             ],
         );
 
-        if let Some(slowdown_until) = app.restore_retry_slowdown(&mut state_db, now)? {
+        // The slowdown is what the provider of the adopted cloud root
+        // asked for; another provider did not ask.
+        let slowdown_is_its_own = crate::root_identity::adopted_cloud_provider(&state_db)?
+            .is_none_or(|adopted| adopted == app.provider().name());
+        if slowdown_is_its_own
+            && let Some(slowdown_until) = app.restore_retry_slowdown(&mut state_db, now)?
+        {
             logging::warning(
                 "Restored retry slowdown window from durable state",
                 &[("retry_slowdown_until", format!("{:?}", slowdown_until))],
@@ -7728,7 +7736,10 @@ impl DaemonRuntime {
         // the database. The work its provider owes for it is stored
         // all the same, so the next start does it.
         let changes = self.follow_ups_to_store();
-        if let Err(error) = crate::follow_ups::store(&mut self.state_db, changes.clone(), now) {
+        let provider = self.app.provider().name();
+        if let Err(error) =
+            crate::follow_ups::store(&mut self.state_db, provider, changes.clone(), now)
+        {
             // The end of the runtime stores them once more.
             self.unsaved_follow_ups = changes;
             return Err(error.into());
@@ -7772,7 +7783,8 @@ impl DaemonRuntime {
             );
         }
         let now = self.clock.now_system();
-        crate::follow_ups::store(&mut self.state_db, workers.take_records(), now)?;
+        let provider = self.app.provider().name();
+        crate::follow_ups::store(&mut self.state_db, provider, workers.take_records(), now)?;
         Ok(())
     }
 
@@ -10488,8 +10500,14 @@ impl DaemonRuntime {
         self.app.set_run_state(RunState::Error, reason.into());
     }
 
+    /// The name of the provider of this runtime
+    /// ([`vapor_providers::Provider::name`]).
+    pub(crate) fn provider_name(&self) -> &'static str {
+        self.app.provider().name()
+    }
+
     /// The polls that are still out for this profile, for the runtime
-    /// that is composed next for it: the poll of this runtime, and the
+    /// that is composed next for it with this provider: the poll of this runtime, and the
     /// polls of earlier runtimes that this one waits for.
     pub(crate) fn take_polls_in_flight(&mut self) -> Vec<crate::remote_sync::EarlierPoll> {
         let mut polls = std::mem::take(&mut self.earlier_polls);

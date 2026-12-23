@@ -31,11 +31,13 @@ extension VaporCLIServiceController {
     let arguments = ["auth", "status", "--json"]
     let response: AuthStatusResponse = try decode(
       data: runExpectingSuccess(arguments: arguments), arguments: arguments)
-    return response.pending.map { PendingSignIn(profileId: $0.profileId, provider: $0.provider) }
+    return (response.pending + response.switching).map {
+      PendingSignIn(profileId: $0.profileId, provider: $0.provider)
+    }
   }
 
-  /// The browser sign-in of a profile that does not exist yet: the first
-  /// one when `profile` is `nil`.
+  /// The browser sign-in of a profile that does not exist yet, the first
+  /// one when `profile` is `nil`, or of one that changes its provider.
   public func signIn(
     provider: String, profile: String?, cancellation: VaporCLICancellation
   ) throws {
@@ -54,8 +56,10 @@ extension VaporCLIServiceController {
 
   /// The address of the account that a sign-in is for, as the cloud
   /// says it. `nil` for a provider with no account.
-  public func account(profile: String?) throws -> String? {
-    let arguments = ["auth", "account"] + Self.profileOption(profile) + ["--json"]
+  public func account(profile: String?, provider: String?) throws -> String? {
+    let arguments =
+      ["auth", "account"] + Self.profileOption(profile) + Self.providerOption(provider)
+      + ["--json"]
     let response: AccountResponse = try decode(
       data: run(arguments, input: nil, timeoutSeconds: Self.lookBoundSeconds),
       arguments: arguments)
@@ -157,8 +161,12 @@ extension VaporCLIServiceController {
       arguments: arguments)
   }
 
-  private static func profileOption(_ profile: String?) -> [String] {
+  static func profileOption(_ profile: String?) -> [String] {
     profile.map { ["--profile", $0] } ?? []
+  }
+
+  static func providerOption(_ provider: String?) -> [String] {
+    provider.map { ["--provider", $0] } ?? []
   }
 
   private static func fields(of profile: NewProfile) -> [(String, String?)] {
@@ -193,12 +201,15 @@ extension VaporCLIServiceController {
   }
 
   private struct AuthStatusResponse: Decodable {
-    struct Pending: Decodable {
+    struct Waiting: Decodable {
       let profileId: String
       let provider: String
     }
 
-    let pending: [Pending]
+    /// For a profile that does not exist yet.
+    let pending: [Waiting]
+    /// For a profile and another provider than its own.
+    let switching: [Waiting]
   }
 
   private struct AccountResponse: Decodable {

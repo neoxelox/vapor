@@ -943,50 +943,60 @@ fn a_sign_out_where_no_store_opens_is_refused() {
     );
 }
 
-/// `VAPOR_SECRETS_COMMAND` names the program that keeps the sign-ins,
-/// on macOS as on Linux.
-///
-/// The first question goes to `vapor doctor`, which reads no secret. A
-/// build that ignored the variable fails there, before any command
-/// writes one, so no write reaches the keychain of the host. Each
-/// command also has a time limit, so nothing that waits can hold the
-/// suite.
+/// A sign-in as `--token -` reads it.
 #[cfg(unix)]
-#[test]
-fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
-    let home = TempDir::new().expect("home");
+const TOKEN: &str = r#"{"accessToken":"ya29.test","refreshToken":"1//test","expiresAtMs":1}"#;
+
+/// A home directory whose sign-ins an external program keeps, each one
+/// as a file. The program writes down its arguments.
+#[cfg(unix)]
+struct Keeper {
+    home: TempDir,
     // Next to the test binaries: a temporary directory of the host can
     // be on a volume that runs no program.
-    let tools = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tools");
-    let keeper = tools.path().join("keeper.sh");
-    let kept = home.path().join("kept");
-    let calls = home.path().join("calls.log");
-    // Keeps each secret as a file, and writes down its arguments. It
-    // takes two words before the verb, as a real wrapper can. Another
-    // process writes it: a file that this process has open for writing
-    // can reach the child of another test thread, and a program that
-    // anything has open for writing does not start.
-    let made = Command::new("sh")
-        .arg("-c")
-        .arg(r#"printf '%s' "$2" > "$1" && chmod 700 "$1""#)
-        .arg("sh")
-        .arg(&keeper)
-        .arg(format!(
-            "#!/bin/sh\necho \"$@\" >> \"{calls}\"\n[ \"$1\" = \"--vault\" ] && shift 2\nstore=\"{kept}\"\nmkdir -p \"$store\"\ncase \"$1\" in\n  get) [ -f \"$store/$2\" ] || exit 1; cat \"$store/$2\" ;;\n  set) cat > \"$store/$2\" ;;\n  delete) rm -f \"$store/$2\" ;;\n  list) ls \"$store\" ;;\n  *) exit 2 ;;\nesac\n",
-            calls = calls.display(),
-            kept = kept.display(),
-        ))
-        .status()
-        .expect("make the keeper");
-    assert!(made.success(), "the keeper is in place");
-    let command = format!("{} --vault team-a", keeper.display());
-    let run = |args: &[&str], input: Option<&str>| -> Output {
+    _tools: TempDir,
+    command: String,
+}
+
+#[cfg(unix)]
+impl Keeper {
+    fn new() -> Self {
+        let home = TempDir::new().expect("home");
+        let tools = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tools");
+        let keeper = tools.path().join("keeper.sh");
+        // It takes two words before the verb, as a real wrapper can.
+        // Another process writes it: a file that this process has open
+        // for writing can reach the child of another test thread, and a
+        // program that anything has open for writing does not start.
+        let made = Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf '%s' "$2" > "$1" && chmod 700 "$1""#)
+            .arg("sh")
+            .arg(&keeper)
+            .arg(format!(
+                "#!/bin/sh\necho \"$@\" >> \"{calls}\"\n[ \"$1\" = \"--vault\" ] && shift 2\nstore=\"{kept}\"\nmkdir -p \"$store\"\ncase \"$1\" in\n  get) [ -f \"$store/$2\" ] || exit 1; cat \"$store/$2\" ;;\n  set) cat > \"$store/$2\" ;;\n  delete) rm -f \"$store/$2\" ;;\n  list) ls \"$store\" ;;\n  *) exit 2 ;;\nesac\n",
+                calls = home.path().join("calls.log").display(),
+                kept = home.path().join("kept").display(),
+            ))
+            .status()
+            .expect("make the keeper");
+        assert!(made.success(), "the keeper is in place");
+        Self {
+            command: format!("{} --vault team-a", keeper.display()),
+            home,
+            _tools: tools,
+        }
+    }
+
+    /// Runs the binary with this keeper. Nothing that waits can hold
+    /// the suite: the command has a time limit.
+    fn run(&self, args: &[&str], input: Option<&str>) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vapor"))
             .args(args)
-            .env("VAPOR_DIR", home.path())
+            .env("VAPOR_DIR", self.home.path())
             .env("VAPOR_ENV", "dev")
-            .env("HOME", home.path())
-            .env("VAPOR_SECRETS_COMMAND", &command)
+            .env("HOME", self.home.path())
+            .env("VAPOR_SECRETS_COMMAND", &self.command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1011,15 +1021,33 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         child.wait_with_output().expect("vapor binary ends")
-    };
-    let kept_files = || -> Vec<String> {
-        std::fs::read_dir(&kept)
+    }
+
+    /// The names of the secrets that it keeps.
+    fn kept_files(&self) -> Vec<String> {
+        std::fs::read_dir(self.home.path().join("kept"))
             .into_iter()
             .flatten()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect()
-    };
+    }
+}
+
+/// `VAPOR_SECRETS_COMMAND` names the program that keeps the sign-ins,
+/// on macOS as on Linux.
+///
+/// The first question goes to `vapor doctor`, which reads no secret. A
+/// build that ignored the variable fails there, before any command
+/// writes one, so no write reaches the keychain of the host.
+#[cfg(unix)]
+#[test]
+fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
+    let keeper = Keeper::new();
+    let home = &keeper.home;
+    let run = |args: &[&str], input: Option<&str>| keeper.run(args, input);
+    let kept_files = || keeper.kept_files();
+    let token = TOKEN;
 
     // Before any profile and any secret: which store is in use. With no
     // profile, doctor asks the store nothing.
@@ -1040,8 +1068,6 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
         !stdout(&doctor).contains("team-a"),
         "doctor shows an argument of the command"
     );
-
-    let token = r#"{"accessToken":"ya29.test","refreshToken":"1//test","expiresAtMs":1}"#;
 
     // An app signs in before any profile exists. The sign-in waits for
     // the first one, and a logout takes it away.
@@ -1069,7 +1095,9 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert_eq!(
         status,
         serde_json::json!({
-            "profiles": [], "pending": [{ "profileId": FIRST, "provider": "gdrive" }]
+            "profiles": [],
+            "pending": [{ "profileId": FIRST, "provider": "gdrive" }],
+            "switching": []
         })
     );
     let logout = run(&["auth", "logout"], None);
@@ -1108,7 +1136,7 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
         "{files:?}"
     );
     assert_eq!(
-        std::fs::read_to_string(kept.join(&files[0])).expect("the kept secret"),
+        std::fs::read_to_string(home.path().join("kept").join(&files[0])).expect("the kept secret"),
         token
     );
 
@@ -1151,9 +1179,93 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
     assert!(kept_files().is_empty());
 
     // The token went in on standard input, in every call.
-    let called = std::fs::read_to_string(&calls).expect("the calls");
+    let called = std::fs::read_to_string(home.path().join("calls.log")).expect("the calls");
     assert!(called.contains("set "), "{called}");
     assert!(!called.contains("ya29.test"), "{called}");
+}
+
+/// Two commands change the provider of a profile: the sign-in to the
+/// new one, which waits, and the change, which takes the sign-in of the
+/// provider before away.
+#[cfg(unix)]
+#[test]
+fn a_sign_in_and_a_set_change_the_provider_of_a_profile() {
+    let keeper = Keeper::new();
+    let home = keeper.home.path();
+    let args = |line: &'static str| line.split(' ').collect::<Vec<_>>();
+    let ok = |args: &[&str], input: Option<&str>| {
+        let output = keeper.run(args, input);
+        assert!(output.status.success(), "{args:?}: {}", stdout(&output));
+        assert_eq!(stderr(&output), "", "{args:?}");
+        json(&output)
+    };
+    let refused = |args: &[&str], input: Option<&str>| {
+        let output = keeper.run(args, input);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        json(&output)
+    };
+    let written = || std::fs::read_to_string(home.join("vapor.json")).expect("vapor.json");
+
+    let (local, cloud) = (home.join("local"), home.join("cloud"));
+    let (local, cloud) = (local.to_string_lossy(), cloud.to_string_lossy());
+    let mut add = args("profiles add --id work --provider filesystem --json");
+    add.extend(["--local", &local, "--cloud", &cloud]);
+    ok(&add, None);
+    let before = written();
+
+    // With no sign-in to the new provider nothing changes, and with no
+    // id the sign-in could be for another profile.
+    let set = args("profiles set work --stdin --json");
+    let to_drive = r#"{"provider":"gdrive","cloud":"/Vapor"}"#;
+    let answer = refused(&set, Some(to_drive));
+    assert_eq!(answer["code"], "sign-in-required", "{answer}");
+    let answer = refused(
+        &args("auth login --provider gdrive --token - --json"),
+        Some(TOKEN),
+    );
+    assert_eq!(answer["code"], "invalid-request", "{answer}");
+    assert!(keeper.kept_files().is_empty());
+
+    let login = ok(
+        &args("auth login --profile work --provider gdrive --token - --json"),
+        Some(TOKEN),
+    );
+    assert_eq!(login["provider"], "gdrive", "{login}");
+    assert_eq!(
+        ok(&args("auth status --json"), None),
+        serde_json::json!({
+            "profiles": [{ "profileId": "work", "provider": "filesystem", "state": "not-needed" }],
+            "pending": [],
+            "switching": [{ "profileId": "work", "provider": "gdrive" }]
+        })
+    );
+    assert_eq!(written(), before, "the profile keeps its provider");
+    // The provider that the profile has, by its name, asks nobody.
+    assert_eq!(
+        ok(&args("auth account --provider filesystem --json"), None),
+        serde_json::json!({ "profileId": "work", "provider": "filesystem", "email": null })
+    );
+
+    let changed = ok(&set, Some(to_drive));
+    assert_eq!(changed["profile"]["provider"], "gdrive", "{changed}");
+    assert_eq!(
+        ok(&args("auth status --json"), None),
+        serde_json::json!({
+            "profiles": [{ "profileId": "work", "provider": "gdrive", "state": "signed-in" }],
+            "pending": [],
+            "switching": []
+        })
+    );
+
+    // Another cloud folder of the same provider keeps the sign-in.
+    ok(&set, Some(r#"{"provider":"gdrive","cloud":"/Vapor/Work"}"#));
+    assert_eq!(keeper.kept_files().len(), 1);
+
+    let back = serde_json::json!({ "provider": "filesystem", "cloud": cloud }).to_string();
+    let changed = ok(&set, Some(&back));
+    assert_eq!(changed["profile"]["provider"], "filesystem", "{changed}");
+    assert!(keeper.kept_files().is_empty());
+    assert_eq!(written(), before);
 }
 
 #[test]
@@ -2028,8 +2140,13 @@ fn each_limit_of_a_profile_has_the_option_that_its_key_names() {
     use vapor_cli::commands::profiles::LimitField;
     let home = TempDir::new().expect("home");
     let help = stdout(&vapor(home.path(), &["profiles", "set", "--help"]));
+    // The lines that name an option, not the text about it, which can
+    // name the option of another command.
     let options: Vec<&str> = help
-        .split_whitespace()
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with('-'))
+        .flat_map(str::split_whitespace)
         .filter(|word| word.starts_with("--"))
         .map(|word| word.trim_end_matches(','))
         .collect();
