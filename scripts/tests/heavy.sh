@@ -28,11 +28,11 @@ trap 'rm -rf "$TEST_ROOT"' EXIT
 # Runs a command each moment until it succeeds.
 until_ok() {
   local tries
-  for ((tries = 0; tries < 400; tries++)); do
+  for ((tries = 0; tries < 1200; tries++)); do
     if "$@" 2>/dev/null; then return 0; fi
     sleep 0.05
   done
-  fail "not after 20 s: $*"
+  fail "not after 60 s: $*"
 }
 
 has() { grep -qF -- "$2" "$1"; }
@@ -84,7 +84,7 @@ OF
   cat >"$here/work.sh" <<WORK
 #!/usr/bin/env bash
 echo "\$1 starts" >>"$here/log"
-for ((tries = 0; tries < 400; tries++)); do
+for ((tries = 0; tries < 1200; tries++)); do
   [[ ! -e "$here/\$1.go" ]] || break
   sleep 0.05
 done
@@ -230,7 +230,7 @@ case_a_term_reaches_the_job() {
   cat >"$here/cleans.sh" <<CLEANS
 trap 'echo "cleaned" >>"$here/log"; exit 9' TERM
 echo "job starts" >>"$here/log"
-for ((tries = 0; tries < 400; tries++)); do sleep 0.05; done
+for ((tries = 0; tries < 1200; tries++)); do sleep 0.05; done
 CLEANS
   start job build "$BASH" "$here/cleans.sh"; job=$started
   runs job
@@ -238,6 +238,85 @@ CLEANS
   wait "$job" || status=$?
   [[ "$status" == 9 ]] || fail "status $status"
   log_is "job starts,cleaned,"
+}
+
+# A shell that a TERM ends passes nothing on. The lane stays taken until
+# what the shell had started ended too, and the harness under it gets one
+# signal, also when the sender signals every process of the job.
+looked_two_times() { [[ "$(wc -l <"$here/looks")" -ge 2 ]]; }
+term_keeps_the_lane() {
+  local way="$1" job next status
+  prepare "term-$way"
+  # The parent looks at the job at each turn, and says that it did.
+  sed -i.bak -e 's/^LOOKS_EVERY = 5$/LOOKS_EVERY = 0/' \
+    -e "s|^        looks_again = .*|&; open(\"$here/looks\", \"a\").write(\"look\\\\n\")|" "$here/scripts/heavy.sh"
+  cat >"$here/harness.sh" <<HARNESS
+trap 'echo "harness got TERM" >>"$here/log"' TERM
+echo "harness starts" >>"$here/log"
+for ((tries = 0; tries < 1200; tries++)); do
+  [[ ! -e "$here/harness.go" ]] || break
+  sleep 0.05
+done
+echo "harness ends" >>"$here/log"
+HARNESS
+  as_from_a_terminal "$BASH" "$here/scripts/job.sh" build "$BASH" -c "'$BASH' '$here/harness.sh'; true"     >"$here/job.out" 2>"$here/job.err" &
+  job=$!
+  runs harness
+  start next build; next=$started
+  waits next
+  # Two more looks: the second one began when the harness was there.
+  : >"$here/looks"
+  until_ok looked_two_times
+  if [[ "$way" == every ]]; then kill -TERM -- "-$job"; else kill -TERM "$job"; fi
+  until_ok has "$here/log" "harness got TERM"
+  # Time for a second signal, which must not come.
+  sleep 2
+  log_is "harness starts,harness got TERM,"
+  let_go next
+  let_go harness
+  status=0
+  wait "$job" || status=$?
+  [[ "$status" == 143 ]] || fail "status $status"
+  wait "$next"
+  log_is "harness starts,harness got TERM,harness ends,next starts,next ends,"
+}
+case_a_term_to_the_job_keeps_the_lane_until_all_ended() { term_keeps_the_lane one; }
+case_a_term_to_every_process_keeps_it_too() { term_keeps_the_lane every; }
+
+case_a_signal_that_is_off_stays_off() {
+  local job
+  prepare nohup
+  (
+    trap '' HUP
+    exec "$BASH" "$here/scripts/job.sh" build /bin/sh -c "kill -HUP \$\$; '$here/work.sh' job"
+  ) >"$here/job.out" 2>"$here/job.err" &
+  job=$!
+  runs job
+  kill -HUP "$job"
+  let_go job
+  wait "$job" || fail "status $?: $(cat "$here/job.err")"
+}
+
+# The clock of the machine goes to another time zone while a job runs.
+case_another_time_zone_changes_no_record() {
+  local job
+  prepare time-zone
+  TZ=UTC-9 "$BASH" "$here/scripts/job.sh" build env TZ=UTC+5     "$BASH" "$here/scripts/step.sh" build "$here/work.sh" inner >"$here/job.out" 2>&1 &
+  job=$!
+  runs inner
+  let_go inner
+  wait "$job"
+}
+
+# The python3 of Xcode adds variables. The job has those of the shell.
+case_the_job_has_the_environment_of_the_shell() {
+  local said
+  prepare environment
+  mkdir -p "$here/bin"
+  printf '#!/bin/sh\nexport ADDED_BY_PYTHON=added\nexec "%s" "$@"\n' "$(command -v python3)" >"$here/bin/python3"
+  chmod +x "$here/bin/python3"
+  said="$(PATH="$here/bin:$PATH" MINE="two words" "$BASH" "$here/scripts/job.sh" build /bin/sh -c 'echo "${ADDED_BY_PYTHON-none} $MINE"')"
+  [[ "$said" == "none two words" ]] || fail "$said"
 }
 
 # Holds the lock $1 as a job does in the moment before it wrote its
@@ -248,7 +327,7 @@ source "$here/scripts/heavy.sh"
 exec 9<>"\$1"
 vapor_heavy_try 9
 echo "stranger starts" >>"$here/log"
-for ((tries = 0; tries < 400; tries++)); do
+for ((tries = 0; tries < 1200; tries++)); do
   [[ ! -e "$here/stranger.go" ]] || break
   sleep 0.05
 done
@@ -455,8 +534,8 @@ case_jobs_for_both_lanes_do_not_block_each_other() {
     fail "two jobs ran at one time: $(cat "$here/log")"
 }
 
-# A job that has the lane of the builds cannot ask for the one of the
-# guests: a job that has the other one could wait for it.
+# A job that has one lane cannot ask for the other one: two jobs could
+# wait for each other.
 case_the_order_of_the_lanes_cannot_be_turned() {
   local said status=0
   prepare turned
@@ -464,9 +543,11 @@ case_the_order_of_the_lanes_cannot_be_turned() {
   said="$("$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/job.sh" guest echo passed 2>&1)" || status=$?
   [[ "$status" == 70 ]] || fail "status $status: $said"
   [[ "$said" == *"name both lanes"* && "$said" != *passed* ]] || fail "$said"
-  # The other way round there is no such pair.
-  said="$("$BASH" "$here/scripts/job.sh" guest "$BASH" "$here/scripts/step.sh" build echo passed 2>&1)"
-  [[ "$said" == passed ]] || fail "$said"
+  # The other way round it would wait behind a job for both lanes, which
+  # waits for the lane that this one has.
+  status=0
+  said="$("$BASH" "$here/scripts/job.sh" guest "$BASH" "$here/scripts/step.sh" build echo passed 2>&1)" || status=$?
+  [[ "$status" == 70 && "$said" == *"name both lanes"* && "$said" != *passed* ]] || fail "status $status: $said"
   status=0
   said="$("$BASH" "$here/scripts/job.sh" biuld echo passed 2>&1)" || status=$?
   [[ "$status" == 70 && "$said" != *passed* ]] || fail "a lane that does not exist gives $status: $said"
@@ -641,6 +722,9 @@ commit_line() {
 git_beside_a_job() {
   local first call
   : >"$here/log"
+  # The command empties its output only when it starts, and a line of the
+  # round before is no answer for this one.
+  : >"$here/git.out"
   rm -f "$here/first.go"
   start first build; first=$started
   runs first
@@ -714,7 +798,13 @@ case_ctrl_c_ends_a_commit_that_waits() {
   last_is mine
 }
 
-no_process_in() { ! ps -axo pgid= | grep -qw "$1"; }
+# The list is read whole first: `grep -q` ends early, and with `pipefail`
+# the stopped `ps` would then say that the process is not there.
+no_process_in() {
+  local groups
+  groups="$(ps -axo pgid=)" || return 1
+  ! grep -qw "$1" <<<"$groups"
+}
 
 # Every shell script that compiles, tests, or runs a crate does it as a
 # job: the whole script is one, or the command is. A script that is not
@@ -765,6 +855,11 @@ cases=(
   case_the_status_of_the_job_comes_back
   case_ctrl_c_ends_a_call_that_waits
   case_a_term_reaches_the_job
+  case_a_term_to_the_job_keeps_the_lane_until_all_ended
+  case_a_term_to_every_process_keeps_it_too
+  case_a_signal_that_is_off_stays_off
+  case_another_time_zone_changes_no_record
+  case_the_job_has_the_environment_of_the_shell
   case_a_record_of_another_process_lets_nobody_pass
   case_a_free_lock_is_taken_also_under_its_last_holder
   case_two_subshells_of_one_script_are_two_jobs

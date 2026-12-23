@@ -74,7 +74,8 @@ The scripts hold the rule for every checkout of the user
   something (`vm.sh --guest-stop`, `vm.sh --clean`,
   `e2e.sh --sandbox-stop`). A manual guest and a manual sandbox stay up
   after their command, and only their build and their start are a job.
-- After a `kill -9` of the script that has the lock, its compiler or its
+- A `kill` of the job that the line names ends all of it, and the lane is
+  free when its last process ended. After a `kill -9` its compiler or its
   harness can still run. End it too: the next job does not wait for it.
 - A raw `cargo` or `swift` command takes no lock. Use the scripts.
 - Windows has no lock: the bash of Git for Windows has no program for it.

@@ -167,6 +167,11 @@ The harness reads the options before the script builds the installer,
 so an option that it does not know ends the run at once and builds
 nothing.
 
+A run builds first, and then it waits for its turn with the guests
+(`docs/development/runbook.md`, "Heavy jobs take turns"). It takes the
+build into its stage when that turn starts. Do not edit or build in the
+checkout while a run waits: the guest would get another build.
+
 `--e2e` runs scenarios of Tier E2E in one fresh guest and none of this
 tier, and it builds no installer (`e2e-verification.md`, "Scenarios that
 run in a guest").

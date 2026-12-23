@@ -94,10 +94,11 @@ vapor_heavy_queue() {
 }
 
 # When the process $1 started. With its number this names one process: a
-# number is used again after a process ended.
+# number is used again after a process ended. `ps` prints the time of the
+# time zone, and that of the machine can change while a job runs.
 vapor_heavy_born() {
   if [[ "$VAPOR_HEAVY_SYSTEM" == "Darwin" ]]; then
-    LC_ALL=C ps -o lstart= -p "$1" | awk '{ $1 = $1; print }'
+    TZ=UTC LC_ALL=C ps -o lstart= -p "$1" | awk '{ $1 = $1; print }'
   else
     # In clock ticks since the start of the system. `ps` gives a time of
     # the day, which can change by a second from one call to the next.
@@ -272,24 +273,30 @@ if said:
     print("[heavy] starts after %d s" % (time.time() - asked), file=sys.stderr)
 '
 
-# Takes the lanes of $1 that no parent holds, and waits for them. A job
-# that needs both keeps none while it waits, so no two jobs wait for each
-# other. VAPOR_HEAVY_TAKEN has the files of the locks.
+# Takes the lanes of $1, and waits for them, unless a parent holds them. A
+# job that needs both keeps none while it waits, and one that has a lane
+# cannot ask for the other one. So no two jobs wait for each other.
+# VAPOR_HEAVY_TAKEN has the files of the locks.
 vapor_heavy_take() {
-  local order lane file me wanted=()
+  local order lane file me held="" wanted=()
   VAPOR_HEAVY_TAKEN=()
   order="$(vapor_heavy_order "$1")" || exit $?
   for lane in $order; do
-    if vapor_heavy_held_above "$lane"; then
-      continue
-    fi
-    if [[ "$lane" == "guest" ]] && vapor_heavy_held_above build; then
-      vapor_heavy_fail "${0##*/} asks for the lane of the guests inside a job that has only the one of the builds: name both lanes where that job starts"
-    fi
-    vapor_heavy_open "$lane"
     wanted+=("$lane")
   done
-  [[ ${#wanted[@]} -gt 0 ]] || return 0
+  for lane in guest build; do
+    if vapor_heavy_held_above "$lane"; then held+=" $lane "; fi
+  done
+  if [[ -n "$held" ]]; then
+    for lane in "${wanted[@]}"; do
+      [[ "$held" == *" $lane "* ]] ||
+        vapor_heavy_fail "${0##*/} asks for the lane $lane inside a job that has only the lane ${held// /}: name both lanes where that job starts"
+    done
+    return 0
+  fi
+  for lane in "${wanted[@]}"; do
+    vapor_heavy_open "$lane"
+  done
 
   python3 -I -c "$VAPOR_HEAVY_TURN" "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "${wanted[@]}" \
     || exit $?
@@ -325,25 +332,127 @@ vapor_heavy() {
   return "$status"
 }
 
-# The parent of a job that takes the place of its shell. It has the number of the process
-# that took the lock, and it keeps the lock until the job ended. A shell
-# cannot be this parent: it does not pass a signal on, and the harnesses
-# clean up after one. A Ctrl-C reaches the job from the terminal. Python
-# gives a child no descriptor but the first three.
+# The parent of a job that takes the place of its shell. It has the number
+# of the process that took the lock, and it keeps the lock until the job
+# ended. A shell cannot be this parent: it does not pass a signal on, and
+# the harnesses clean up after one. A Ctrl-C reaches the job from the
+# terminal. Python gives a child no descriptor but the first three.
+#
+# When a signal stops the job, the lock stays until all of the job ended. A
+# shell that a signal ends leaves its compiler or its harness behind, so
+# the signal goes on to what the shell had started. But who stops a job
+# often signals each of its processes, and a harness takes a second signal
+# as "end at once", without its cleanup. The witness tells the two apart:
+# a child that does nothing. When it died, every process was signalled,
+# and the parent only waits. The parent looks at the processes of the job
+# every few seconds, because a shell that ended no longer says which ones
+# were its own.
+#
+# The first argument has the names of the variables that the shell
+# exports. The python3 of Xcode adds variables for a compiler, and the job
+# gets none of them.
 VAPOR_HEAVY_PARENT='
-import signal, subprocess, sys
-job, early = None, []
-def pass_on(number, frame):
-    if job is None:
-        early.append(number)
-    else:
-        job.send_signal(number)
-signal.signal(signal.SIGTERM, pass_on)
-signal.signal(signal.SIGHUP, pass_on)
-signal.signal(signal.SIGINT, lambda number, frame: None)
-job = subprocess.Popen(sys.argv[1:], close_fds=True)
-for number in early:
-    job.send_signal(number)
+import os, select, signal, subprocess, sys, time
+
+LOOKS_EVERY = 5
+asked = []
+wakes, wake = os.pipe()
+os.set_blocking(wakes, False)
+os.set_blocking(wake, False)
+signal.set_wakeup_fd(wake, warn_on_full_buffer=False)
+signal.signal(signal.SIGCHLD, lambda number, frame: None)
+# A signal that nohup or a shell turned off stays off, for the job too.
+if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+    signal.signal(signal.SIGINT, lambda number, frame: None)
+for number in (signal.SIGTERM, signal.SIGHUP):
+    if signal.getsignal(number) != signal.SIG_IGN:
+        signal.signal(number, lambda number, frame: asked.append(number))
+
+# Each process of the job as (number, start), with the number of its parent.
+known = {}
+
+def start_of(number, text):
+    # The time that ps prints on Linux can change by a second from one call
+    # to the next.
+    if sys.platform != "linux":
+        return text
+    try:
+        with open("/proc/%d/stat" % number) as stat:
+            return stat.read().rpartition(")")[2].split()[19]
+    except OSError:
+        return ""
+
+def look():
+    job.poll()
+    ps = subprocess.Popen(
+        ["ps", "-axo", "pid=,ppid=,lstart="], stdout=subprocess.PIPE, text=True,
+        env=dict(os.environ, TZ="UTC", LC_ALL="C"),
+    )
+    rows = ps.communicate()[0].splitlines()
+    # A signal to every process ends this one too. No answer does not say
+    # that the job ended.
+    if ps.returncode != 0:
+        return
+    now = {}
+    for row in rows:
+        number, parent, text = row.split(None, 2)
+        number = int(number)
+        if number not in (ps.pid, witness.pid):
+            now[number, start_of(number, text)] = int(parent)
+    for one in [one for one in known if one not in now]:
+        del known[one]
+    found = True
+    while found:
+        above = {os.getpid()} | {number for number, start in known}
+        found = {one: parent for one, parent in now.items() if parent in above and one not in known}
+        known.update(found)
+
+def new_witness():
+    # It ends with its input, so with this parent.
+    return subprocess.Popen(
+        ["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+
+def wait_for_all():
+    global witness
+    heard, passed_on, told = 0, None, set()
+    look()
+    while known:
+        if len(asked) > heard:
+            time.sleep(1)
+            heard = len(asked)
+            if witness.poll() is None:
+                passed_on, told = asked[-1], set()
+            else:
+                witness = new_witness()
+        running = {number for number, start in known}
+        for one, parent in known.items():
+            # Its own parent comes first, and can end it in good order.
+            if passed_on and parent not in running and one not in told:
+                told.add(one)
+                try:
+                    os.kill(one[0], passed_on)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        time.sleep(0.2)
+        look()
+
+kept = set(sys.argv[1].split())
+environment = {name: value for name, value in os.environ.items() if name in kept}
+witness = new_witness()
+job = subprocess.Popen(sys.argv[2:], close_fds=True, env=environment)
+looks_again = time.time() + LOOKS_EVERY
+while job.poll() is None and not asked:
+    select.select([wakes], [], [], 1)
+    try:
+        os.read(wakes, 512)
+    except BlockingIOError:
+        pass
+    if time.time() > looks_again:
+        look()
+        looks_again = time.time() + LOOKS_EVERY
+if asked or job.returncode < 0:
+    wait_for_all()
 status = job.wait()
 sys.exit(status if status >= 0 else 128 - status)
 '
@@ -366,7 +475,7 @@ vapor_heavy_exec() {
     exec "$@"
   fi
   vapor_heavy_take "$lanes"
-  exec python3 -I -c "$VAPOR_HEAVY_PARENT" "$@"
+  exec python3 -I -c "$VAPOR_HEAVY_PARENT" "$(compgen -e)" "$@"
 }
 
 # The script starts again from its top as the job, so it calls this
