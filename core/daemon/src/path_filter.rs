@@ -86,6 +86,9 @@ pub struct EventPathFilter {
     watch_root: PathBuf,
     rules: Vec<CompiledRule>,
     matcher: RuleMatcher,
+    /// The globs of the ignore rules, matched with a compare that folds
+    /// case; `None` when one of them did not build.
+    folded: Option<RuleMatcher>,
     /// The ignore files these rules were read from, each with the
     /// state it had then. A walk that meets an ignore file in another
     /// state, or one that is not here, holds rules that are not in
@@ -344,10 +347,12 @@ impl EventPathFilter {
                 ],
             );
         }
+        let folded = folded_ignore_matcher(&rules, &left_out, globs_per_set, build_glob_set);
         Self {
             watch_root: watch_root.to_path_buf(),
             rules,
             matcher,
+            folded,
             ignore_files,
         }
     }
@@ -409,6 +414,37 @@ impl EventPathFilter {
             &normalized_relative_path,
             is_folder,
         )
+    }
+
+    /// Whether a rule or one of Vapor's own names may hide `path` under
+    /// another spelling of its names: a glob of an ignore rule matches
+    /// it with a compare that folds ASCII capitals, or a name of it folds
+    /// to one of Vapor's own. The globs fold no other letter and no
+    /// Unicode form, so a path with a name that is not ASCII may always
+    /// be hidden. A check in memory, so that only such a path costs a
+    /// look at how the disk spells it. A negation can only take a path
+    /// back, so it is left out: the answer is `true` for every path that
+    /// is hidden under some spelling.
+    pub fn may_hide_another_spelling_of(&self, path: &Path) -> bool {
+        let Ok(relative_path) = path.strip_prefix(&self.watch_root) else {
+            return false;
+        };
+        if !relative_path.as_os_str().is_ascii() {
+            return true;
+        }
+        if relative_path.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| is_internal_name(&vapor_shared::paths::fold_name(name)))
+        }) {
+            return true;
+        }
+        let Some(folded) = &self.folded else {
+            return true;
+        };
+        let normalized = normalize_relative_path(relative_path);
+        !normalized.is_empty() && folded.sets.iter().any(|(set, _)| set.is_match(&normalized))
     }
 
     /// The rule, as it was written, that keeps `path` out of sync:
@@ -747,6 +783,47 @@ fn parse_rule_line(raw_line: &str) -> Option<(RuleAction, String)> {
     }
 
     Some((RuleAction::Ignore, trimmed.to_string()))
+}
+
+/// The globs of the ignore rules in `rules`, built again to compare
+/// with ASCII capitals folded. The rules in `left_out` apply to no path,
+/// so they are left out here too. `None` when one of the others does
+/// not build: then any path may be hidden under another spelling.
+fn folded_ignore_matcher(
+    rules: &[CompiledRule],
+    left_out: &[usize],
+    globs_per_set: usize,
+    build_set: SetBuilder,
+) -> Option<RuleMatcher> {
+    let mut folded = Vec::new();
+    for rule in rules
+        .iter()
+        .enumerate()
+        .filter(|(index, rule)| rule.action == RuleAction::Ignore && !left_out.contains(index))
+        .map(|(_, rule)| rule)
+    {
+        let mut globs = Vec::with_capacity(rule.globs.len());
+        for rule_glob in &rule.globs {
+            let glob = GlobBuilder::new(rule_glob.glob.glob())
+                .literal_separator(true)
+                .backslash_escape(true)
+                .case_insensitive(true)
+                .build()
+                .ok()?;
+            globs.push(RuleGlob {
+                glob,
+                folder_only: rule_glob.folder_only,
+            });
+        }
+        folded.push(CompiledRule {
+            action: RuleAction::Ignore,
+            globs,
+            pattern: String::new(),
+            origin: None,
+        });
+    }
+    let (matcher, left_out) = RuleMatcher::build_with(&folded, globs_per_set, build_set);
+    left_out.is_empty().then_some(matcher)
 }
 
 fn compile_rule(
@@ -1587,16 +1664,19 @@ mod tests {
         }
     }
 
+    /// A builder that refuses each set that holds a glob of the rule
+    /// `huge`, as a rule of hundreds of kilobytes is refused.
+    fn refuse_one_glob(globs: &[(&Glob, GlobOwner)]) -> Option<GlobSet> {
+        if globs.iter().any(|(glob, _)| glob.glob() == "**/huge/**") {
+            return None;
+        }
+        build_glob_set(globs)
+    }
+
     /// A glob that does not build even alone takes its whole rule out, and
     /// every other rule still applies.
     #[test]
     fn a_rule_with_a_glob_that_does_not_build_is_left_out_whole() {
-        fn refuse_one_glob(globs: &[(&Glob, GlobOwner)]) -> Option<GlobSet> {
-            if globs.iter().any(|(glob, _)| glob.glob() == "**/huge/**") {
-                return None;
-            }
-            build_glob_set(globs)
-        }
         let mut rules = Vec::new();
         append_user_rules(&mut rules, &["*.key".into(), "huge".into(), ".env".into()]);
 
@@ -1609,5 +1689,25 @@ mod tests {
         // The globs of the rule that did build are left out with it.
         assert_eq!(decide("huge"), None);
         assert_eq!(decide("a/huge"), None);
+    }
+
+    /// A rule that is left out hides no path, so the check of other
+    /// capitals leaves it out too: the other rules still say which paths
+    /// a rule may hide under other capitals, and the rest costs no look
+    /// at the disk.
+    #[test]
+    fn a_rule_left_out_is_left_out_of_the_check_of_capitals() {
+        let mut rules = Vec::new();
+        append_user_rules(&mut rules, &["*.key".into(), "huge".into(), ".env".into()]);
+        let (_, left_out) = RuleMatcher::build_with(&rules, 2, refuse_one_glob);
+
+        let folded = folded_ignore_matcher(&rules, &left_out, 2, refuse_one_glob)
+            .expect("the rules that apply build with case folded");
+
+        let may_hide = |path: &str| folded.sets.iter().any(|(set, _)| set.is_match(path));
+        assert!(may_hide("ID.KEY"));
+        assert!(may_hide("App/.ENV"));
+        assert!(!may_hide("Huge"));
+        assert!(!may_hide("notes.txt"));
     }
 }

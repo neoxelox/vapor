@@ -1374,7 +1374,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "unicode-normalization",
  "vapor-ipc",
  "vapor-platform",
  "vapor-providers",

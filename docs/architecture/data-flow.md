@@ -1565,8 +1565,49 @@ walk of the folder that held it and of the one that holds it now, for
 a file the removal of the old name and the download of the new one,
 where the planner still turns a moved file into a local rename. A move
 to a name that an ignore rule hides, or from one, is a removal or a
-new entry. A file that the rename took out of its folder leaves the
-folder to the check of §Directory and symlink semantics.
+new entry, never a move in the cloud. That holds for a change of
+capitals only, for a move that the cloud is owed, for a move that an
+upload or a download finds, and when both sides renamed the entry.
+Vapor reads the rules when it would make the move, so a rule that
+comes after the rename still stops it. The removal and the new entry
+then do what any removal and any new file do in the mode of the
+profile (`sync-modes.md`).
+
+On a volume that folds case and Unicode forms, a path is that hidden
+entry, and syncs in no direction, when the disk spells a name of it in
+another way (capitals or a Unicode form) and, with the spellings of the
+disk put in, the rules or Vapor's own names hide it. From the sync root
+down, an entry that is here is judged with the kind that it has on the
+disk: a link or a special file is no folder, and nothing below it is on
+the way, so the planner meets it as under any name. The part that is
+not here is judged as folders down to the last name, which is a file
+for a transfer, and a file or a folder for a cloud removal of a path
+that is not here. No download lands in the hidden entry, and nothing is
+sent from it. A removal in the cloud leaves it here, and its row gets
+the mark that a scan gives the row of a name that a rule hides as it
+is written. A scan that lists a folder under a spelling other than the
+one of the disk keeps the marks of its rows. A removal that this device
+made while the path synced still reaches the cloud on the evidence of
+its row. In `two-way`, the expansion of a removed folder leaves in the
+cloud each file under it with no row and no record of its upload, or
+with a marked row, and each folder that holds such a file. In
+`push-only`, the folder leaves the cloud whole. The planner first
+matches the globs of the rules in memory, with ASCII capitals folded,
+and checks whether a name folds to one of Vapor's own; a rule that is
+left out as too large to match is left out there too. A path with a
+name that is not ASCII always passes this check, because the globs
+fold no other letter and no Unicode form. Only a path that passes costs
+a question to the volume, a read of how the disk spells the deepest
+entry on the way that is here, a look for a link above it, and one
+`lstat` for each name down to it. An entry behind a link reads as
+spelled as written, so the check then reads the folders above the
+link. In `two-way`, a scan that finds a synced folder under
+capitals that a rule hides queues the removal of the cloud folder,
+except in the merge after an answer about a root. In the one-way
+modes, in that merge, and when no row under the folder is left, the
+scan reports a `collision` event that names both spellings. A file
+that the rename took out of its folder leaves the folder to the check
+of §Directory and symlink semantics.
 
 **Work under the folder.** A folder that gets another name in the
 cloud while a file in it uploads, or just before a save in it goes up,

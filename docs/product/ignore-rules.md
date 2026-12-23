@@ -15,6 +15,21 @@ here.
   an event is even recorded; to the changes that arrive from the
   cloud; and to the comparison of both folders.
 - An ignored folder is not entered. Nothing under it is read.
+- A rename to a name that the rules hide is a removal, also when only
+  the capitals change, and the file stays here under its new name. A
+  rename from such a name is a new file. Each does what a removal or a
+  new file does in the sync mode of the profile: in `two-way`, the copy
+  in the cloud goes to the trash of the cloud when it is still what
+  synced, and a copy that changed in the cloud stays there.
+- On a disk that ignores capitals, as the disk of a Mac does by
+  default, `Archive` and `archive` are one folder. With the rule
+  `archive/`, a cloud file under `Archive/` would land in the hidden
+  folder, so it stays in the cloud, and a scan reports the clash of the
+  two names in `vapor timeline`. A rule that hides only a part of the
+  folder, as `archive/*` or `archive/old/`, keeps that part out the
+  same way. The disk of a Mac also takes the two Unicode forms of a
+  name such as `café` for one name, and Vapor's own folders, such as
+  `.vapor`, stay out under any capitals.
 
 ## Where the rules come from
 
