@@ -85,14 +85,15 @@ the_first_installer_passes() {
 
 an_installer_that_the_gate_lacks_stops_it() {
   gate lacks "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
-  refuses "gh release download v0.2.0 --pattern Vapor-macos-arm64.pkg --dir .context/previous"
+  refuses "gh release download v0.2.0 --pattern Vapor-macos-arm64.pkg --dir .context/previous --clobber"
   refuses "./scripts/release.sh --previous .context/previous/Vapor-macos-arm64.pkg"
 }
 
+# The gate has the file, so it does not read the releases.
 the_installer_of_the_last_release_reaches_tier_vm() {
   local installer="$TEST_ROOT/Vapor-macos-arm64.pkg"
   : >"$installer"
-  gate has "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER" --previous "$installer"
+  gate has "$TEST_ROOT/gh:$PATH" true "" "" --previous "$installer"
   passes "--previous $installer"
   [[ "$said" != *"skipped"* ]] || fail "nothing was skipped: $said"
 }

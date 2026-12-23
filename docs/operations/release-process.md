@@ -327,8 +327,8 @@ tests is the tree that merges, and the tag step checks it.
      Drive mode").
      Then the latency cases run against a folder of the same account
      (`./scripts/perf.sh --provider gdrive`): one change at a time, in
-     each direction. Their figures gate nothing yet, and a case that
-     fails fails the gate
+     each direction. A case that fails, or a figure over its budget of
+     `maintainer-mac-gdrive`, fails the gate
      (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
      The gate runs both Drive legs with `--no-skip`: a host that cannot
      run the soak cell or the latency cases fails the gate, where a run
