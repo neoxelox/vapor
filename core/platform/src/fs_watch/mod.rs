@@ -101,6 +101,9 @@ impl Error for FsWatcherError {
 ///   onto the supplied [`Sender`]. No DB / hash / network work runs in
 ///   the callback. Per-component symlink resolution runs on the runtime
 ///   thread, not in the callback (see `core/daemon::fs_events`).
+/// - A folder inside the root whose disk leaves (an unmount) is reported
+///   as [`WatchEventKind::Created`], and what happens in it after that is
+///   reported too, whether the disk came before the watcher or later.
 pub trait FsWatcher: Send + 'static {
     fn watch_root(&self) -> &Path;
 }

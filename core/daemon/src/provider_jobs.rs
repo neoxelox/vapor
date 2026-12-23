@@ -541,8 +541,10 @@ pub(crate) enum ProviderJobKind {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LocalWorkError {
     /// What it removes is a disk mounted inside the sync folder, or
-    /// holds one: it waits for the disk to leave.
-    OnAnotherVolume,
+    /// holds one: it waits for the disk to leave. `never_left` says that
+    /// the item was at its path the whole time, and not in the trash for
+    /// a moment.
+    OnAnotherVolume { never_left: bool },
     /// The folder at the local root is not the one that the profile
     /// adopted: nothing moved, and the work waits for the root.
     NotTheAdoptedRoot,

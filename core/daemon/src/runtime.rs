@@ -30407,6 +30407,117 @@ mod tests {
         assert_eq!(fixture.runtime.trash().expect("a trash").list().len(), 1);
     }
 
+    /// A btrfs subvolume has no mount point, so the look on the tick
+    /// thread does not see it, and the worker of the trash refuses the
+    /// folder. Until then nothing changed, and the removal waits: each
+    /// look later than the one before once it lasts, with no attempt
+    /// spent.
+    #[test]
+    fn a_mirror_keeps_a_folder_with_a_volume_that_no_list_of_mounts_holds() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        fixture.tick(6_000); // baseline
+        let cloud_file = fixture.cloud_root.join("parent/plain.txt");
+        std::fs::create_dir_all(cloud_file.parent().expect("parent")).expect("cloud folder");
+        std::fs::write(&cloud_file, b"plain").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(cloud_file.clone(), timestamp_ms(fixture.now_ms));
+        fixture.converge(24);
+        let parent = vapor_shared::paths::canonicalize(&fixture.watch_root.join("parent"))
+            .expect("mirrored");
+        let volume = parent.join("deep/volume");
+        std::fs::create_dir_all(&volume).expect("the folder of the volume");
+        std::fs::write(volume.join("mine.txt"), b"mine").expect("a file of the volume");
+
+        let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        mounts.set_misses_volumes(true);
+        let boundary = fixture
+            .runtime
+            .volumes
+            .take()
+            .expect("a boundary for the local root")
+            .with_mounts(mounts.clone());
+        fixture.runtime.volumes = Some(boundary);
+        let trash_root = fixture.watch_root.parent().expect("temp").join("trash");
+        let trash = crate::trash::LocalTrash::new(
+            "default",
+            trash_root.clone(),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )
+        .with_sync_root(Some(fixture.watch_root.clone()))
+        .with_mounts(mounts);
+        let found_by_the_walk = trash.volume_with_no_mount_point.clone();
+        *found_by_the_walk.lock().expect("volume") = Some(volume.clone());
+        fixture.runtime.attach_trash(trash);
+        let row = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db()
+                .sync_index(&fixture.watch_root.join("parent/plain.txt"))
+                .expect("read the index")
+        };
+        let row_before = row(&fixture);
+        assert!(row_before.is_some(), "the mirrored file has a row");
+
+        std::fs::remove_dir_all(fixture.cloud_root.join("parent")).expect("removed in the cloud");
+        fixture.feed.emit_removed(
+            fixture.cloud_root.join("parent"),
+            timestamp_ms(fixture.now_ms),
+        );
+        // The wait after each look, by the count of the looks.
+        let mut waits = std::collections::BTreeMap::new();
+        for _ in 0..200 {
+            fixture.tick(6_000);
+            let waiting = fixture
+                .runtime
+                .state_db()
+                .list_queue_intents(8)
+                .expect("read the queue")
+                .into_iter()
+                .find(|intent| intent.path.ends_with("parent"));
+            if let Some(waiting) = waiting.filter(|intent| intent.wait_count > 0) {
+                assert_eq!(waiting.attempt_count, 0, "a wait is no failure");
+                let wait = waiting
+                    .available_at
+                    .duration_since(timestamp_ms(fixture.now_ms))
+                    .unwrap_or_default();
+                waits.entry(waiting.wait_count).or_insert(wait);
+            }
+        }
+        assert_eq!(
+            std::fs::read(parent.join("plain.txt")).expect("the folder waits as a whole"),
+            b"plain"
+        );
+        assert_eq!(
+            std::fs::read(volume.join("mine.txt")).expect("the volume is not moved"),
+            b"mine"
+        );
+        assert_eq!(row(&fixture), row_before, "no row changed");
+        assert!(fixture.runtime.trash().expect("a trash").list().is_empty());
+        assert_eq!(
+            std::fs::read_dir(&trash_root).map_or(0, Iterator::count),
+            0,
+            "no entry was started"
+        );
+        let first = waits.values().next().expect("the removal waits");
+        let last = waits.values().last().expect("the removal waits");
+        assert!(
+            waits.len() as u32 > constants::engine::PLANNER_WAIT_STRETCH_AFTER && last > first,
+            "the wait grows: {waits:?}"
+        );
+
+        // The volume goes: the mirror moves the folder to the trash.
+        *found_by_the_walk.lock().expect("volume") = None;
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        assert!(!parent.exists());
+        assert_eq!(fixture.runtime.trash().expect("a trash").list().len(), 1);
+    }
+
     /// The disk goes back with the folder on each try, and is listed
     /// under the old path no more: what says that the removal waits is
     /// the answer of the worker, not a later look at the folder.

@@ -113,60 +113,6 @@ are never reused.
         it holds no ignore file of the user.
 
 
-### Found by the heavy-user session in a Mac guest (2026-11-22)
-
-The release installer of `0.2.0-alpha.3` (`d18a288`), installed in a
-Tier VM guest and used through `vapor` between two folders (the
-filesystem provider, two-way): about 200 edge cases in both
-directions, conflict and race cases, lifecycle faults, a coding
-workload with a real git repository, real `npm ci` and
-`rm -rf node_modules` cycles, and a workload that moves folders. What
-passed is in the description of the pull request that added these
-tasks. Each task below was seen in the installed product, and E-37 in
-a CI run of that pull request. A second run on 2026-11-23 used the
-build of `80c842a`, after the engine change of that day; where a task
-says nothing else, the second run showed the same. E-24, E-29, and
-E-37 were not run again. `docs/tasks/README.md` has the order by what
-a task costs a user.
-
-- [ ] E-75 On Linux the look for a disk inside a folder that a
-      `pull-only` mirror removes still walks the folders under it on
-      the tick thread. A btrfs subvolume that is not mounted on its
-      own has a device of its own and is in no list of mounts
-      (`/proc/self/mountinfo`), so the list alone would let the mirror
-      move the folder to the trash with what the subvolume holds. The
-      mount table of Linux says that it does not cover every volume
-      (`MountTable::covers_every_volume`), and the volume boundary
-      then compares the device of each subfolder, as before
-      2026-11-29. The trash makes the same look again on its worker,
-      before and after the move, and a disk that it finds makes the
-      mirror wait. macOS reads no folder. The same subvolume inside a
-      cloud folder on a disk is left out of the listings by its
-      device, but the provider does not name it for the planner
-      (`leaves_out`, `leaves_out_under` read the mounts): an intent
-      for a path in it is refused for good and not ended with no
-      action, a mirror does not wait for it, and the removal of a
-      cloud folder that holds one is queued again at each scan (the
-      provider answers each one, so nothing loops). The look at each
-      folder also passes over a subfolder that it cannot read. To
-      close them: a way
-      to find a subvolume with no walk (`STATX_MNT_ID` does not find
-      one either, PL-11), or no walk in the planner, which the look of
-      the trash makes safe for a mirror. Not checked on a real btrfs
-      volume.
-- [ ] E-74 On Linux, nothing may ask for a walk when a disk that was
-      mounted inside a folder of this device leaves. On macOS the
-      watcher reports the mount point at the unmount, and the daemon
-      reads it as a folder that appeared: it reports each file in it,
-      which takes the mark off its index row, and the files sync again
-      at once (e2e S135). inotify probably gives no event in the
-      parent folder at an unmount, so the files that the disk hid
-      would wait for the next scan of everything, and a file that the
-      user removes meanwhile would come back. Not checked on Linux. To
-      close it: a run of S135 on Linux, and, when it is red, a walk of
-      the folder above a mount point that the list of the mounts no
-      longer names.
-
 ## Providers
 
 - [ ] P-5 Decide the Google verification path again before other
@@ -438,21 +384,6 @@ runners. What remains before Linux ships a surface:
 
 ## Tests and tools
 
-- [ ] CT-16 Run the contract of `ServiceInstaller` against the systemd
-      user unit of Linux. The Tier VM program `vapor-service-contract`
-      (`tools/vm`) builds on Linux and drives the native installer
-      through the trait. It needs a Linux arm of its guard (a container
-      or a virtual machine, as `systemd-detect-virt` reports it) and a
-      host with a user systemd: a container whose first process is
-      systemd, with a user session, or a Linux guest. Read from the
-      code and not run: the point `not-installed` probably fails.
-      `systemctl --user stop` of a unit that is gone exits with an
-      error, and the trait says that a stop of a job that is not
-      installed succeeds. `vapor service uninstall` stops the daemon
-      after the uninstall, so a user meets the same error. The point
-      `environment` may fail too: systemd reads `%` and `$` in
-      `Environment=` and `ExecStart=`, and the contract gives values
-      with both.
 - [ ] TR-8 Adopt the Drive budgets from three rounds on the daemon of
       the release. The budgets of the class `maintainer-mac-gdrive`
       came from a daemon before small files moved through Google Drive

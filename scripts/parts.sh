@@ -135,8 +135,8 @@ vapor_parts_of() {
       ;;
     # The test of the lock is the only one that they have.
     scripts/build.sh | scripts/clean.sh | scripts/e2e.sh | scripts/format.sh | scripts/fuzz.sh | \
-      scripts/perf.sh | scripts/resources.sh | scripts/soak.sh | scripts/vm.sh | \
-      scripts/rust/build.sh | scripts/rust/shipping.sh | scripts/swift/build.sh | \
+      scripts/perf.sh | scripts/resources.sh | scripts/service-contract.sh | scripts/soak.sh | \
+      scripts/vm.sh | scripts/rust/build.sh | scripts/rust/shipping.sh | scripts/swift/build.sh | \
       scripts/swift/format.sh)
       known=true
       ;;

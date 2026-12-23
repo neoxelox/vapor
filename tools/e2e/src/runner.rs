@@ -524,7 +524,7 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
         .find_map(|need| {
             let reason = host.check(*need).err()?;
             // Every scenario with this need has another place to run.
-            Some(if *need == Need::DiskImage && host.os == "macos" {
+            Some(if need.runs_in_a_guest() && host.os == "macos" {
                 format!(
                     "{reason}. It runs in a guest: ./scripts/vm.sh --e2e --only {}",
                     scenario.id

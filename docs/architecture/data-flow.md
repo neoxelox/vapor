@@ -1266,8 +1266,8 @@ cloud folder, by the table above.
 **A profile syncs the volume of its local root, and no other.** A
 folder inside the root that is on another volume (a disk or a disk
 image mounted there) is left out in both directions. A disk that is
-unmounted leaves an empty folder, and the watcher reports nothing at
-an unmount: every file that had synced through the folder would have an
+unmounted leaves an empty folder, and the watcher reports no file that
+went with it: every file that had synced through the folder would have an
 index row, no local file, and an unchanged cloud copy, which is the
 evidence of a deletion made on this device. So nothing syncs through
 such a folder, and no row is written for it. The check holds no state:
@@ -1373,11 +1373,13 @@ a folder on a disk stops it, and the item stays in the trash until the
 disk left. A restore makes no root that is missing. A trash that is
 off removes no part of a folder that holds a disk. A discard on a
 worker that a disk stops says so in its answer, and the removal waits
-for the disk with no attempt spent. On a host where a volume can sit
-in a folder with no mount point of its own (a btrfs subvolume on
-Linux), the planner still looks at the device of each folder under
-it, as before, and the trash looks the same way on its worker
-(`docs/tasks/core.md`). A
+for the disk with no attempt spent. A volume can also sit in a folder
+with no mount point of its own: a btrfs subvolume on Linux, which no
+list of mounts names. Only a walk of the folder finds it, so the
+planner does not look for it. The trash walks the folder on its worker
+before the move and again after it, and refuses the folder. Nothing
+moved until then, and the removal waits for the subvolume as it waits
+for a disk. The walk passes over a subfolder that it cannot read. A
 name or a place that the cloud changed is not one rename on this
 device when the old or the new path is on another volume: the entry
 is handled file by file, and each of those files ends with no action.
@@ -1453,7 +1455,12 @@ never left to tell the two apart from a name that is missing.
 - A path that reaches another device with no mount point of its own
   on the way (through a link, into a subvolume) is refused for good,
   as before, and so is a path that leaves the cloud folder through a
-  link. A move whose source is on the disk is refused for good too:
+  link. So a btrfs subvolume inside the cloud folder has a limit that
+  a disk has not. A listing leaves it out, but `leaves_out` and
+  `leaves_out_under` answer from the mounts, which do not name it. Work
+  for a path in it shows as work that failed, and the removal of a
+  cloud folder that holds one is asked for again at each scan. No file
+  in the subvolume is read or removed. A move whose source is on the disk is refused for good too:
   the engine then uploads the new path as a new file.
 - A `pull-only` mirror removes a folder of this device as a whole. It
   waits while a disk is mounted inside the cloud folder of that name
@@ -1503,10 +1510,13 @@ reports a disk that left as a change of the folder at its mount point
 of the root the list of the mounts holds: the engine walks the folder
 that held it, with no
 wait for the scan of everything. A reading of the mounts that failed
-changes nothing. On this device, the watcher of macOS reports the
-mount point when the disk leaves, and the daemon takes it for a folder
-that appeared: it reports each file in it, and each one takes the mark
-off its row. On Linux that event is not checked (`docs/tasks/core.md`).
+changes nothing. On this device, the watcher reports the mount point
+when the disk leaves, and the daemon takes it for a folder that
+appeared: it reports each file in it, and each one takes the mark off
+its row. On Linux the watcher sees it in the list of the mounts, and
+watches the folder again (`platform-abstractions.md`, `FsWatcher`). A
+file that the user removes in the first seconds, before its row lost
+the mark, comes back from the cloud.
 
 ## A name or a place that the cloud changed
 

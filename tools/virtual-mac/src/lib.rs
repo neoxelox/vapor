@@ -1,8 +1,50 @@
-//! Whether this machine is a virtual Mac, for the tests and the tools
+//! Whether this machine is a virtual one, for the tests and the tools
 //! that change the machine that they run on: they attach disk images,
-//! install launchd jobs, or remove the installed app. A virtual machine
-//! can be thrown away and the Mac of a contributor cannot, so all of
+//! install login jobs, or remove the installed app. A virtual machine
+//! can be thrown away and the machine of a contributor cannot, so all of
 //! them ask here, and nothing sets the answer from outside.
+
+/// Why this machine is no virtual one, or `None` for a virtual Mac and
+/// for a Linux in a virtual machine, such as a GitHub-hosted runner.
+pub fn machine_refusal() -> Option<String> {
+    if std::env::consts::OS == "linux" {
+        judge_linux(
+            detected("--container").as_deref(),
+            detected("--vm").as_deref(),
+        )
+    } else {
+        refusal()
+    }
+}
+
+/// `container` and `vm` are the words that `systemd-detect-virt` prints
+/// for the two questions: a name, or `none`. A container refuses, also in
+/// a virtual machine: it has the kernel of its host, and it can be the
+/// place where a person works. WSL counts as one. A machine that gives no
+/// answer refuses.
+fn judge_linux(container: Option<&str>, vm: Option<&str>) -> Option<String> {
+    let said = |answer: Option<&str>| {
+        answer
+            .map(|word| word.trim().to_string())
+            .filter(|word| !word.is_empty())
+    };
+    let (Some(container), Some(vm)) = (said(container), said(vm)) else {
+        return Some("`systemd-detect-virt` does not say what this Linux machine is".to_string());
+    };
+    if container != "none" {
+        return Some(format!("this Linux is a container ({container})"));
+    }
+    (vm == "none").then(|| "this Linux machine is not a virtual machine".to_string())
+}
+
+fn detected(kind: &str) -> Option<String> {
+    // It exits with an error for `none`, so only its word counts.
+    let output = std::process::Command::new("systemd-detect-virt")
+        .arg(kind)
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
 
 /// Why this machine is no virtual Mac, or `None` for one, such as a
 /// guest of Tier VM or a GitHub-hosted macOS runner.
@@ -53,7 +95,7 @@ fn sysctl(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::judge;
+    use super::{judge, judge_linux};
 
     #[test]
     fn only_a_virtual_mac_is_one() {
@@ -67,5 +109,25 @@ mod tests {
         // A hypervisor flag on hardware that is not a virtual Mac.
         assert!(judge("macos", Some("1"), Some("Mac14,9")).is_some());
         assert!(judge("linux", Some("1"), Some("VirtualMac2,1")).is_some());
+    }
+
+    #[test]
+    fn only_a_linux_in_a_virtual_machine_and_in_no_container_is_one() {
+        for vm in ["microsoft\n", "kvm\n", "apple\n"] {
+            assert_eq!(judge_linux(Some("none\n"), Some(vm)), None, "{vm}");
+        }
+        for (container, vm) in [
+            (Some("none\n"), Some("none\n")),
+            // A container on the machine of a person, and one in the
+            // virtual machine that Docker has on a Mac.
+            (Some("podman\n"), Some("none\n")),
+            (Some("docker\n"), Some("apple\n")),
+            (Some("wsl\n"), Some("microsoft\n")),
+            (None, Some("kvm\n")),
+            (Some("none\n"), None),
+            (Some(""), Some("")),
+        ] {
+            assert!(judge_linux(container, vm).is_some(), "{container:?} {vm:?}");
+        }
     }
 }

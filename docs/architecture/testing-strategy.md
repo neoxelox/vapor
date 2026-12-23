@@ -327,7 +327,9 @@ Every trait has one. `ServiceInstaller` runs
 `core/platform/src/service/contract.rs` against the fake in Tier 1, and
 against the native installer and the real launchd in a fresh Tier VM
 guest (scenario `V28`): its native implementation registers real jobs,
-which no test does on a contributor's Mac (owner, 2026-11-29).
+which no test does on a contributor's Mac (owner, 2026-11-29). The Linux
+job of `test.yml` runs the same body against the systemd of its user
+(`./scripts/service-contract.sh`).
 `AppInstall` does the same for the same reason
 (`core/platform/src/app_install/contract.rs`, scenario `V97`): its
 native implementation removes the installed app. The guest program

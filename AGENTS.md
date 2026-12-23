@@ -787,8 +787,10 @@ of the following:
   the in-memory fake and the native impl on the shipping OS. The native
   `ServiceInstaller` registers real jobs, so its body runs against the
   real launchd in a Tier VM guest and never on a contributor's Mac
-  (owner, 2026-11-29). The native `AppInstall` removes the installed
-  app, so its body runs there too. Catches fake-vs-native drift.
+  (owner, 2026-11-29), and against the systemd of a CI runner on Linux
+  (`./scripts/service-contract.sh`). The native `AppInstall` removes the
+  installed app, so its body runs in a guest too. Catches fake-vs-native
+  drift.
 - **Bidirectional race tests**: simultaneous local/remote edits,
   rename+modify, delete/restore, loop-prevention verification.
 - **Crash / restart / recovery tests**: pre/post-restart durable

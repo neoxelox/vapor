@@ -160,6 +160,7 @@ in its pull request and in the documents under `docs/`.
 - A folder that you rename while files in it download now moves in the cloud as one folder, and the files land in it. Before, the folder was split in two on both sides. Two profiles on one folder of this device that download at the same moment no longer give a file the content of another one.
 - A `pull-only` profile no longer copies to this device the file that a link in the cloud folder leads to. Vapor syncs no link, in either direction.
 - A disk that you mount inside a sync folder while Vapor removes or uploads there no longer has its files moved to the trash or left behind on it, and the files that a disk hid in a cloud folder sync again as soon as it leaves. A file outside a sync folder that a link in it points to never goes to the trash.
+- On Linux, a folder keeps syncing when a disk that was mounted at it leaves, also when the disk was there before Vapor started, and a mounted disk uses no inotify watches. `vapor service uninstall` ends with no error, and a `%` or a `$` in a path no longer breaks the login service.
 - A file named `meta.json` that Vapor removed can be listed and restored from the trash.
 - A sync folder that is read-only syncs. Before, it was read as a replaced folder after the first check.
 - A cloud folder that Vapor cannot list no longer stops every scan: the scan syncs the other folders, tries that folder again with a growing wait, and `vapor status` names it when it keeps failing. A rate limit no longer starts a scan again each second.

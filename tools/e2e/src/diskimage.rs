@@ -1,12 +1,15 @@
-//! Throwaway disk images (macOS `hdiutil`). A scenario or a soak phase
-//! mounts one to get a filesystem with different rules from the
-//! sandbox's own: case-sensitive APFS for collision tests, a tiny
-//! volume for disk-full tests, exFAT for no-xattr and coarse-mtime
-//! tests, FAT32 and exFAT for a top folder with no creation time, as on
-//! a card. The image is detached and deleted on drop.
+//! Throwaway disk images. A scenario or a soak phase mounts one to get a
+//! filesystem with different rules from the sandbox's own: case-sensitive
+//! APFS for collision tests, a tiny volume for disk-full tests, exFAT for
+//! no-xattr and coarse-mtime tests, FAT32 and exFAT for a top folder with
+//! no creation time, as on a card. The image is detached and deleted on
+//! drop.
+//!
+//! macOS has `hdiutil` for all of them. Linux makes a plain disk (ext4)
+//! and btrfs, on a loop device that `sudo` mounts.
 //!
 //! An attach changes the machine outside the sandbox, so it happens in a
-//! virtual machine only, and never on the Mac of a contributor.
+//! virtual machine only, and never on the machine of a contributor.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +30,11 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageFs {
+    /// What the system puts on a disk by default: APFS on macOS, ext4 on
+    /// Linux. For a scenario about a disk, whatever is on it.
+    Plain,
+    /// btrfs, whose subvolumes have no mount point. Linux only.
+    Btrfs,
     /// Case-sensitive APFS.
     ApfsCaseSensitive,
     /// Default (case-insensitive) APFS.
@@ -42,12 +50,22 @@ pub enum ImageFs {
 }
 
 impl ImageFs {
-    fn hdiutil_name(self) -> &'static str {
+    fn hdiutil_name(self) -> Option<&'static str> {
         match self {
-            ImageFs::ApfsCaseSensitive => "Case-sensitive APFS",
-            ImageFs::Apfs => "APFS",
-            ImageFs::ExFat => "ExFAT",
-            ImageFs::Fat32 | ImageFs::Fat32NoSerial => "MS-DOS FAT32",
+            ImageFs::ApfsCaseSensitive => Some("Case-sensitive APFS"),
+            ImageFs::Apfs | ImageFs::Plain => Some("APFS"),
+            ImageFs::ExFat => Some("ExFAT"),
+            ImageFs::Fat32 | ImageFs::Fat32NoSerial => Some("MS-DOS FAT32"),
+            ImageFs::Btrfs => None,
+        }
+    }
+
+    /// The program that makes the filesystem in a file on Linux.
+    fn linux_mkfs(self) -> Option<&'static str> {
+        match self {
+            ImageFs::Plain => Some("mkfs.ext4"),
+            ImageFs::Btrfs => Some("mkfs.btrfs"),
+            _ => None,
         }
     }
 }
@@ -60,8 +78,32 @@ pub struct DiskImage {
 }
 
 impl DiskImage {
-    /// Why no disk image is attached on this machine, or `None` where
+    /// Why no disk with `fs` is mounted on this machine, or `None` where
     /// one can be.
+    pub fn blocker_of(fs: ImageFs) -> Option<String> {
+        if !cfg!(target_os = "linux") {
+            return match fs.hdiutil_name() {
+                None => Some("only Linux has btrfs".to_string()),
+                Some(_) => Self::blocker(),
+            };
+        }
+        if let Some(refusal) = Self::refusal() {
+            return Some(refusal);
+        }
+        let Some(mkfs) = fs.linux_mkfs() else {
+            return Some(format!("Linux makes no disk with {fs:?} here"));
+        };
+        let there = Command::new(mkfs)
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok();
+        (!there).then(|| format!("`{mkfs}` is not installed"))
+    }
+
+    /// Why this machine attaches no image of the kinds that `hdiutil`
+    /// makes, or `None` where it does.
     pub fn blocker() -> Option<String> {
         if !cfg!(target_os = "macos") {
             return Some("only macOS has `hdiutil`".to_string());
@@ -78,11 +120,13 @@ impl DiskImage {
         (!works).then(|| "`hdiutil info` does not work here".to_string())
     }
 
-    /// The rule behind [`Self::blocker`], which starts no `hdiutil`.
+    /// The rule behind both, which mounts nothing and makes no file.
     fn refusal() -> Option<String> {
-        vapor_virtual_mac::refusal().map(|reason| {
-            format!("a disk image is attached in a virtual machine only, and {reason}")
-        })
+        refusal_on(
+            std::env::consts::OS,
+            vapor_virtual_mac::machine_refusal(),
+            SUDO,
+        )
     }
 
     /// Creates a `size_mb` image under `directory` and mounts it at
@@ -120,6 +164,12 @@ impl DiskImage {
         let image_path = image_path.to_path_buf();
         let mount_point = mount_point.to_path_buf();
         std::fs::create_dir_all(&mount_point)?;
+        if cfg!(target_os = "linux") {
+            return Self::create_on_linux(image_path, mount_point, size_mb, fs);
+        }
+        let hdiutil_name = fs
+            .hdiutil_name()
+            .ok_or_else(|| Failure::new(format!("hdiutil makes no {fs:?}")))?;
         let turn = one_at_a_time();
         let create = Command::new("hdiutil")
             .args([
@@ -128,7 +178,7 @@ impl DiskImage {
                 "-size",
                 &format!("{size_mb}m"),
                 "-fs",
-                fs.hdiutil_name(),
+                hdiutil_name,
                 "-volname",
                 name,
             ])
@@ -160,6 +210,47 @@ impl DiskImage {
         Ok(image)
     }
 
+    /// The image is a file in the sandbox, and the user of the run owns
+    /// what is on it.
+    fn create_on_linux(
+        image_path: PathBuf,
+        mount_point: PathBuf,
+        size_mb: u32,
+        fs: ImageFs,
+    ) -> Result<Self, Failure> {
+        let mkfs = fs
+            .linux_mkfs()
+            .ok_or_else(|| Failure::new(format!("Linux makes no disk with {fs:?} here")))?;
+        std::fs::File::create_new(&image_path)?.set_len(u64::from(size_mb) * 1024 * 1024)?;
+        let mut image = Self {
+            image_path: vapor_shared::paths::canonicalize(&image_path)?,
+            mount_point,
+            attached: false,
+        };
+        let made = (|| -> Result<(), Failure> {
+            run(Command::new(mkfs).arg("-q").arg(&image.image_path))?;
+            image.connect()?;
+            let mount_point = image.mount_point.display().to_string();
+            let owner = format!(
+                "--reference={}",
+                image
+                    .image_path
+                    .parent()
+                    .unwrap_or(&image.image_path)
+                    .display()
+            );
+            sudo(&["chown", &owner, &mount_point])?;
+            // ext4 makes this folder for its repair tool. It is root's,
+            // and a scenario looks for files that nobody put on the disk.
+            if fs == ImageFs::Plain {
+                sudo(&["rmdir", &format!("{mount_point}/lost+found")])?;
+            }
+            Ok(())
+        })();
+        // On a failure the drop detaches the image and removes it.
+        made.map(|()| image)
+    }
+
     /// Mounts the image at its mount point, as a disk that the user
     /// connects.
     pub fn connect(&mut self) -> Result<(), Failure> {
@@ -175,6 +266,17 @@ impl DiskImage {
     fn attach(&mut self, read_only: bool) -> Result<(), Failure> {
         let _turn = one_at_a_time();
         std::fs::create_dir_all(&self.mount_point)?;
+        if cfg!(target_os = "linux") {
+            sudo(&[
+                "mount",
+                "-o",
+                if read_only { "loop,ro" } else { "loop" },
+                &self.image_path.display().to_string(),
+                &self.mount_point.display().to_string(),
+            ])?;
+            self.attached = true;
+            return Ok(());
+        }
         let attach = Command::new("hdiutil")
             .args(["attach", "-nobrowse", "-noautoopen"])
             .args(read_only.then_some("-readonly"))
@@ -189,6 +291,20 @@ impl DiskImage {
             )));
         }
         self.attached = true;
+        // A detach looks the image up by its path. With the image under
+        // another spelling there, it would find no device, say nothing,
+        // and leave the disk attached. The mount point is still the one
+        // of this attach, so it takes the disk away here.
+        if self.device()?.is_none() {
+            run(Command::new("hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.mount_point))?;
+            self.attached = false;
+            return Err(Failure::new(format!(
+                "hdiutil info does not list {} under that path",
+                self.image_path.display()
+            )));
+        }
         Ok(())
     }
 
@@ -229,6 +345,12 @@ impl DiskImage {
         let Some(device) = self.device()? else {
             return Ok(true);
         };
+        if cfg!(target_os = "linux") {
+            // Forced, the mount leaves at once, and the kernel lets go of
+            // the disk when its last file is closed.
+            let force = if force { "--lazy" } else { "--quiet" };
+            return Ok(sudo(&["umount", force, &device]).is_ok());
+        }
         let detach = Command::new("hdiutil")
             .args(["detach", "-quiet"])
             .args(force.then_some("-force"))
@@ -237,9 +359,15 @@ impl DiskImage {
         Ok(detach.success())
     }
 
-    /// The device that the image has now (`/dev/disk8`), or `None` when
-    /// it is not attached.
+    /// The device that the image has now (`/dev/disk8`, `/dev/loop8`), or
+    /// `None` when it is not attached.
     fn device(&self) -> Result<Option<String>, Failure> {
+        if cfg!(target_os = "linux") {
+            let devices = run(Command::new("losetup")
+                .args(["--noheadings", "--output", "NAME", "--associated"])
+                .arg(&self.image_path))?;
+            return Ok(devices.lines().next().map(|name| name.trim().to_owned()));
+        }
         let info = Command::new("hdiutil").arg("info").output()?;
         if !info.status.success() {
             return Err(Failure::new(format!(
@@ -250,6 +378,42 @@ impl DiskImage {
         let info = String::from_utf8_lossy(&info.stdout);
         Ok(device_of(&info, &self.image_path))
     }
+}
+
+/// Why no disk is mounted on this machine: `machine` says why it is no
+/// virtual one. A mount on Linux needs the rights of root, which `sudo`
+/// has to give with no password.
+fn refusal_on(os: &str, machine: Option<String>, sudo: &str) -> Option<String> {
+    if let Some(reason) = machine {
+        return Some(format!(
+            "a disk image is attached in a virtual machine only, and {reason}"
+        ));
+    }
+    (os == "linux" && as_root(sudo, &["true"]).is_err())
+        .then(|| "a mount needs `sudo`, and `sudo` asks for a password here".to_string())
+}
+
+const SUDO: &str = "sudo";
+
+/// Runs a command as root, and never asks for a password.
+fn sudo(command: &[&str]) -> Result<String, Failure> {
+    as_root(SUDO, command)
+}
+
+fn as_root(sudo: &str, command: &[&str]) -> Result<String, Failure> {
+    run(Command::new(sudo).arg("--non-interactive").args(command))
+}
+
+/// What the command prints, or why it failed.
+fn run(command: &mut Command) -> Result<String, Failure> {
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(Failure::new(format!(
+            "{command:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Clears the serial number in the two boot sectors of the first
@@ -288,8 +452,8 @@ impl Drop for DiskImage {
 }
 
 /// The device of `image` in what `hdiutil info` prints: for each
-/// attached image a line with its path, and after it one line for each
-/// device, the whole disk first.
+/// attached image a line of `=`, a line with its path, and after it one
+/// line for each device, the whole disk first.
 fn device_of(info: &str, image: &Path) -> Option<String> {
     let mut is_the_image = false;
     for line in info.lines() {
@@ -297,6 +461,8 @@ fn device_of(info: &str, image: &Path) -> Option<String> {
             && name.trim() == "image-path"
         {
             is_the_image = Path::new(path) == image;
+        } else if line.starts_with("====") {
+            is_the_image = false;
         } else if is_the_image && line.starts_with("/dev/disk") {
             return line.split_whitespace().next().map(str::to_owned);
         }
@@ -343,6 +509,32 @@ image-type      : read/write
         assert_eq!(device_of("", Path::new("/sandbox/S95/card.dmg")), None);
     }
 
+    #[test]
+    fn a_disk_of_the_next_image_is_not_the_one_of_this_image() {
+        // The first image has no device yet, and the second one no line
+        // with a path that this parser knows.
+        let info = "\
+================================================
+image-path      : /private/sandbox/S95/card.dmg
+image-type      : read/write
+================================================
+image-alias     : /sandbox/S96/disk.dmg
+/dev/disk4\tFDisk_partition_scheme\t
+";
+        assert_eq!(
+            device_of(info, Path::new("/private/sandbox/S95/card.dmg")),
+            None
+        );
+        // Another spelling of a path is not found: an attach fails then.
+        assert_eq!(
+            device_of(
+                &TWO_DISKS.replace("/sandbox", "/private/sandbox"),
+                Path::new("/sandbox/S95/other-card.dmg")
+            ),
+            None
+        );
+    }
+
     /// The system gives the number of a detached disk to the next one. On
     /// a machine that makes no disk image, the test above is what checks
     /// the lookup.
@@ -379,21 +571,39 @@ image-type      : read/write
         assert_eq!(second.device().expect("a lookup"), number);
     }
 
+    /// `true` and `false` stand in for a `sudo` that gives the rights and
+    /// for one that asks for a password.
+    #[cfg(unix)]
     #[test]
-    fn a_machine_that_is_no_virtual_mac_makes_no_disk_image() {
-        if vapor_virtual_mac::refusal().is_none() {
-            // A CI runner is a virtual Mac: the scenarios attach there.
+    fn a_disk_needs_a_virtual_machine_and_on_linux_a_sudo_that_asks_for_no_password() {
+        assert_eq!(refusal_on("linux", None, "true"), None);
+        let asks = refusal_on("linux", None, "false").expect("no mount with a password");
+        assert!(asks.contains("asks for a password"), "{asks}");
+        assert_eq!(
+            refusal_on("macos", None, "false"),
+            None,
+            "hdiutil needs none"
+        );
+        let person = refusal_on("linux", Some("a person works on it".to_string()), "true")
+            .expect("no disk on the machine of a person");
+        assert!(person.contains("a person works on it"), "{person}");
+    }
+
+    #[test]
+    fn a_machine_that_is_not_virtual_makes_no_disk_image() {
+        let Some(refusal) = DiskImage::refusal() else {
+            // A CI runner is a virtual machine: the scenarios attach there.
             return;
-        }
+        };
         let directory = tempfile::tempdir().expect("a temporary directory");
         let failure = DiskImage::create(directory.path(), "disk", 16, ImageFs::Apfs)
             .expect_err("no disk image");
-        assert!(
-            failure.message.contains("in a virtual machine only"),
-            "{failure}"
-        );
+        assert_eq!(failure.message, refusal);
         let left = std::fs::read_dir(directory.path()).expect("it lists");
         assert_eq!(left.count(), 0, "it made a file or a folder");
+        for fs in [ImageFs::Plain, ImageFs::Btrfs, ImageFs::Apfs] {
+            assert!(DiskImage::blocker_of(fs).is_some(), "{fs:?}");
+        }
         assert!(DiskImage::blocker().is_some());
     }
 }

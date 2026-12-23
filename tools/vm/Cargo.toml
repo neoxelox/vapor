@@ -39,8 +39,9 @@ name = "vapor-vm"
 path = "src/main.rs"
 
 # Runs the contract of `ServiceInstaller` against the real launchd of a
-# guest. The harness stages it into the guest; it refuses to run on a
-# machine that is not a virtual machine.
+# guest, or against the systemd of the user on a Linux CI runner. The
+# harness stages it into the guest; it refuses to run on a machine that is
+# not a virtual machine.
 [[bin]]
 name = "vapor-service-contract"
 path = "src/bin/service_contract.rs"

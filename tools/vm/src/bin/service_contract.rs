@@ -1,5 +1,5 @@
 //! `vapor-service-contract`: runs the contract of `ServiceInstaller` or
-//! of `AppInstall` against the native one inside a Tier VM guest. See
+//! of `AppInstall` against the native one inside a virtual machine. See
 //! `vapor_vm::service_contract` and `vapor_vm::app_contract`.
 //!
 //! ```text
@@ -23,7 +23,7 @@ use vapor_vm::service_contract::{
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
-        // launchd in a guest starts the copies of the program this way.
+        // The service manager starts the copies of the program this way.
         Some("job") if arguments.len() >= 3 => {
             if let Err(refusal) = check_machine() {
                 eprintln!("[contract] {refusal}");

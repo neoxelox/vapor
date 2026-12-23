@@ -11,10 +11,14 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   does not know as a virtual one, so a runner that changes makes the job
   red. Every job uploads the harness's JSON report as the
   `e2e-report-<os>` artifact. Scenarios whose needs the host cannot
-  meet skip by name: the Linux job runs the daemon scenarios (not the
-  launchd round-trip or the disk-image ones), the Windows job runs the
-  harness and `S01` and picks up the daemon scenarios once its native
-  traits ship.
+  meet skip by name: the Linux job runs the daemon scenarios, and of
+  the ones with a disk those that need a plain one or btrfs (not the
+  launchd round-trip or what only `hdiutil` makes), the Windows job runs
+  the harness and `S01` and picks up the daemon scenarios once its
+  native traits ship. The Linux job also runs the contract of
+  `ServiceInstaller` against the systemd of its user
+  (`./scripts/service-contract.sh`, about two minutes). It starts that
+  systemd first, because a step of a job has no login session.
 - `build.yml`: runs distribution builds via repository scripts. The
   macOS job also builds the installer, unsigned, installs it on the
   runner, and checks that the app is in `/Applications`, that `vapor`

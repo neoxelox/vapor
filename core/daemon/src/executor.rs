@@ -3163,13 +3163,17 @@ impl StagedExecutor {
                     self.complete(state_db, &intent, report)?;
                     Ok(None)
                 }
-                ProviderJobOutcome::LocalWork(Err(LocalWorkError::OnAnotherVolume)) => {
+                ProviderJobOutcome::LocalWork(Err(LocalWorkError::OnAnotherVolume {
+                    never_left,
+                })) => {
                     // A disk mounted at the item or in it since the
-                    // planner looked: the removal waits for it, as the
-                    // planner makes it wait. The item can have been away
-                    // for a moment, and a read of the ignore files that
-                    // runs then missed the ones in it.
-                    if let Some(filter) = env.path_filter {
+                    // planner looked, or a volume that no list of mounts
+                    // holds: the removal waits for it, as the planner
+                    // makes it wait. An item that was away for a moment
+                    // can be missing in a read of the ignore files that
+                    // ran then. One that stayed asks for no read: each
+                    // read holds the profile, and this wait can last.
+                    if !never_left && let Some(filter) = env.path_filter {
                         filter.request_reload();
                     }
                     note_wait_for_a_disk(&intent, WAITS_FOR_A_DISK);
@@ -11630,7 +11634,11 @@ fn discard_outcome(
                 ))),
             }
         }
-        Err(error) if fs_ops::is_on_another_volume(&error) => Err(LocalWorkError::OnAnotherVolume),
+        Err(error) if fs_ops::is_on_another_volume(&error) => {
+            Err(LocalWorkError::OnAnotherVolume {
+                never_left: fs_ops::never_left_its_path(&error),
+            })
+        }
         Err(error) => Err(LocalWorkError::Failed(format!(
             "{failed} {}: {error}",
             path.display()
@@ -11732,7 +11740,7 @@ impl OsFileWalk<'_> {
         }
         match fs_ops::volume_of(folder) {
             Ok(volume) if volume == *self.volume => {}
-            Ok(_) => return Err(LocalWorkError::OnAnotherVolume),
+            Ok(_) => return Err(LocalWorkError::OnAnotherVolume { never_left: false }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(LocalWorkError::Failed(format!(
@@ -11962,9 +11970,10 @@ fn apply_remote_delete_locally(
                 {
                     return waits_for_a_disk();
                 }
-                // The move of a folder runs on a worker: it walks the
-                // folder, and it reads the mounts again after the move,
-                // for a disk mounted in the folder since this look.
+                // The move of a folder runs on a worker. It walks the
+                // folder first, where the list of the mounts can miss a
+                // volume, and it looks again after the move, for a disk
+                // mounted in the folder since this look.
                 return PlanOutcome::DiscardOnWorker {
                     cloud_folder_waits: false,
                     what: DiscardOf::Folder,
@@ -17612,7 +17621,7 @@ mod tests {
                 &folder,
                 &elsewhere,
                 true,
-                Err(LocalWorkError::OnAnotherVolume),
+                Err(LocalWorkError::OnAnotherVolume { never_left: false }),
             ),
             (
                 &folder,
@@ -19208,7 +19217,7 @@ mod tests {
                 None,
                 &|| false
             ),
-            Err(LocalWorkError::OnAnotherVolume)
+            Err(LocalWorkError::OnAnotherVolume { never_left: true })
         );
         assert!(root.join("folder/sub/a.txt").is_file());
 
@@ -27698,33 +27707,39 @@ mod tests {
 
     /// A disk was in the folder, so the worker put the folder back from
     /// the trash. A read of the ignore files in that moment missed the
-    /// ones in it. Vapor asks for one more read itself.
+    /// ones in it. Vapor asks for one more read itself. A folder that the
+    /// worker refused before it moved anything asks for none: the read
+    /// holds the profile, and a volume can stay in the folder for good.
     #[cfg(unix)]
     #[test]
-    fn a_folder_that_a_worker_put_back_asks_for_a_read_of_the_rules() {
-        let (mut fixture, removal, gate) = a_removal_sent_to_a_busy_worker();
-        let filter = fixture.path_filter.clone().expect("filter");
-        assert!(!filter.rebuild_pending());
+    fn only_a_folder_that_a_worker_put_back_asks_for_a_read_of_the_rules() {
+        for never_left in [false, true] {
+            let (mut fixture, removal, gate) = a_removal_sent_to_a_busy_worker();
+            let filter = fixture.path_filter.clone().expect("filter");
+            assert!(!filter.rebuild_pending());
 
-        drop(gate);
-        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::inline();
-        let context = JobContext {
-            provider: fixture.app.provider_arc(),
-            bandwidth: fixture.bandwidth.clone(),
-            clock: fixture.clock.clone(),
-            root_identity: fixture.executor.root_identity.clone(),
-            device_room: None,
-            profile_id: fixture.profile_id.to_string(),
-            rules_are_unknown: None,
-        };
-        fixture.executor.jobs.dispatch(
-            removal.id,
-            context,
-            ProviderJobKind::LocalWork(Box::new(|| Err(LocalWorkError::OnAnotherVolume))),
-        );
-        fixture.tick_at(fixture_now(), |_| {});
+            drop(gate);
+            fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::inline();
+            let context = JobContext {
+                provider: fixture.app.provider_arc(),
+                bandwidth: fixture.bandwidth.clone(),
+                clock: fixture.clock.clone(),
+                root_identity: fixture.executor.root_identity.clone(),
+                device_room: None,
+                profile_id: fixture.profile_id.to_string(),
+                rules_are_unknown: None,
+            };
+            fixture.executor.jobs.dispatch(
+                removal.id,
+                context,
+                ProviderJobKind::LocalWork(Box::new(move || {
+                    Err(LocalWorkError::OnAnotherVolume { never_left })
+                })),
+            );
+            fixture.tick_at(fixture_now(), |_| {});
 
-        assert!(filter.rebuild_pending());
+            assert_eq!(filter.rebuild_pending(), !never_left, "{never_left}");
+        }
     }
 
     /// One change of a synced file `project/a.txt`, planned under the rule

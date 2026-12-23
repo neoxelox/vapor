@@ -24,6 +24,8 @@ pub use macos::NativeMountTable;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::NativeMountTable;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{MOUNTINFO, disks_inside};
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod windows;
@@ -146,6 +148,31 @@ pub fn mounts_inside(mount_points: &[PathBuf], root: &Path, names: NameRule) -> 
         .filter(|point| is_inside(point, root, names))
         .cloned()
         .collect()
+}
+
+/// The folders inside `root` whose volume left between two readings of
+/// the mounts: what is at the path now is on the volume of `root`. A
+/// folder that is still at or under a mount inside `root` is none of
+/// them (the upper one of two mounts at one folder left, or a disk
+/// inside a disk), and of a disk that left with another one in it, only
+/// the outer mount point is named.
+pub fn mounts_that_left(
+    before: &[PathBuf],
+    now: &[PathBuf],
+    root: &Path,
+    names: NameRule,
+) -> Vec<PathBuf> {
+    let mut left: Vec<PathBuf> = Vec::new();
+    for point in mounts_inside(before, root, names) {
+        if mount_inside(now, root, &point, names).is_some()
+            || left.iter().any(|outer| names.starts_with(&point, outer))
+        {
+            continue;
+        }
+        left.retain(|inner| !names.starts_with(inner, &point));
+        left.push(point);
+    }
+    left
 }
 
 /// The path of the mount point `point` under `root`: the names that
@@ -311,6 +338,41 @@ mod tests {
             ),
             Some(Path::new("/cloud/outer"))
         );
+    }
+
+    #[test]
+    fn a_disk_that_left_is_named_by_its_outer_folder_and_only_when_nothing_covers_it() {
+        let root = Path::new("/sync");
+        let paths = |paths: &[&str]| -> Vec<PathBuf> { paths.iter().map(PathBuf::from).collect() };
+        let left = |before: &[&str], now: &[&str]| {
+            mounts_that_left(&paths(before), &paths(now), root, NameRule::Exact)
+        };
+        // A disk that stays, one that comes, and one of another folder.
+        assert_eq!(left(&["/", "/sync/a"], &["/", "/sync/a"]), paths(&[]));
+        assert_eq!(left(&["/"], &["/", "/sync/a"]), paths(&[]));
+        assert_eq!(left(&["/", "/other/a"], &["/"]), paths(&[]));
+        // The root and what is above it are no disk inside it.
+        assert_eq!(left(&["/", "/sync"], &["/"]), paths(&[]));
+
+        assert_eq!(
+            left(&["/", "/sync/a", "/sync/b"], &["/", "/sync/b"]),
+            paths(&["/sync/a"])
+        );
+        // A disk with another one in it, in both orders of the list.
+        for before in [
+            ["/sync/a", "/sync/a/deep/inner"],
+            ["/sync/a/deep/inner", "/sync/a"],
+        ] {
+            assert_eq!(left(&before, &[]), paths(&["/sync/a"]), "{before:?}");
+            assert_eq!(
+                left(&before, &["/sync/a"]),
+                paths(&[]),
+                "the outer disk still covers the folder"
+            );
+        }
+        // Two mounts at one folder: the folder is free when both left.
+        assert_eq!(left(&["/sync/a", "/sync/a"], &["/sync/a"]), paths(&[]));
+        assert_eq!(left(&["/sync/a", "/sync/a"], &[]), paths(&["/sync/a"]));
     }
 
     /// A wrong "no" lets a mirror remove a folder with a disk in it.

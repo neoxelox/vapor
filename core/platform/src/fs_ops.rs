@@ -787,6 +787,9 @@ mod one_volume;
 #[derive(Debug)]
 pub struct OnAnotherVolume {
     pub path: PathBuf,
+    /// The operation looked before it moved anything, so the item was at
+    /// its path the whole time.
+    pub never_left: bool,
 }
 
 impl std::fmt::Display for OnAnotherVolume {
@@ -807,8 +810,28 @@ pub fn on_another_volume(path: &Path) -> io::Error {
         io::ErrorKind::ResourceBusy,
         OnAnotherVolume {
             path: path.to_path_buf(),
+            never_left: false,
         },
     )
+}
+
+/// The same error of an operation that looked first and moved nothing.
+pub fn holds_another_volume(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        OnAnotherVolume {
+            path: path.to_path_buf(),
+            never_left: true,
+        },
+    )
+}
+
+/// Whether `error` is the one of [`holds_another_volume`].
+pub fn never_left_its_path(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<OnAnotherVolume>())
+        .is_some_and(|stopped| stopped.never_left)
 }
 
 /// Whether `error` says that an operation stopped at another volume.

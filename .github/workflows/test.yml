@@ -188,12 +188,26 @@ jobs:
           fi
           ./scripts/test.sh
 
+      # One scenario of Tier E2E mounts a disk with btrfs. The runner
+      # image does not promise its tools. The other systems never mount
+      # btrfs, so only the Linux job installs them, when they are not
+      # there.
+      - name: Install btrfs-progs (Linux)
+        if: steps.scope.outputs.mode == 'full' && matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          if ! command -v mkfs.btrfs >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends btrfs-progs
+          fi
+
       # Tier E2E: black-box run of the real vapor + vapord binaries in a
       # sandbox under the repo-local .vapor/e2e/, on every runner. The
       # harness skips (and names) every scenario whose need the host
       # cannot meet: Linux runs the daemon scenarios on inotify and
-      # skips the launchd and disk-image ones; on Windows the daemon
-      # scenarios skip until its native fs-watch ships. macOS adds
+      # skips the launchd ones and those with an image that only macOS
+      # makes; on Windows the daemon scenarios skip until its native
+      # fs-watch ships. macOS adds
       # --full, the service lifecycle round-trip against the real
       # launchd: it installs a real LaunchAgent, so that phase is meant
       # for disposable runners like this one; contributors run plain
@@ -207,6 +221,22 @@ jobs:
           else
             ./scripts/e2e.sh
           fi
+
+      # The contract of the ServiceInstaller trait registers real jobs,
+      # so it runs on a machine that is thrown away. macOS runs it in a
+      # guest of Tier VM (docs/development/vm-verification.md), and this
+      # is the place for Linux. A step has no login session, and without
+      # one no systemd runs for the user: lingering starts it, and the
+      # start of its unit waits until it answers. A step that failed
+      # before does not hide what the contract finds.
+      - name: Run the service contract against systemd (Linux)
+        if: ${{ !cancelled() && steps.scope.outputs.mode == 'full' && matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          ./scripts/service-contract.sh
 
       # The report always; the daemon logs and outputs of the sandboxes
       # the harness preserved (failed scenarios only), so a red run can

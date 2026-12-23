@@ -40,8 +40,8 @@ Observation channels are the product's own surfaces, never test hooks:
 same types the CLI serializes), exit codes, the daemon log, and
 read-only queries against the durable state DB. The harness runs on
 the host it is built on: macOS and Linux today (the launchd round-trip
-and the disk-image scenarios run on a virtual Mac only and skip
-elsewhere by name), Windows once its native platform traits ship (until then its
+and the scenarios with an image that only `hdiutil` makes run on a
+virtual Mac only and skip elsewhere by name), Windows once its native platform traits ship (until then its
 daemon scenarios skip, by name). A Linux run over a macOS checkout
 works from a container with `CARGO_TARGET_DIR` pointing outside the
 host's `target/` (so the two toolchains never overwrite each other's
@@ -241,7 +241,9 @@ this OS), `unix`, `fifo`, `posix-mode`, `xattr`, `launchd` (with
 `full`, `filesystem-provider`, `gdrive-provider`,
 `case-insensitive-fs`, `case-sensitive-fs`, `disk-image` (macOS
 `hdiutil` on a virtual Mac, used to mount a case-sensitive or tiny
-volume; see "Scenarios that run in a guest"),
+volume; see "Scenarios that run in a guest"), `disk` (a plain disk: an
+image on a virtual Mac, a loop device on a virtual Linux machine),
+`btrfs` (the same with btrfs, on Linux; needs `mkfs.btrfs`),
 `non-utf8-names` (the sandbox filesystem accepts a file name that is
 not UTF-8: ext4 and tmpfs do, APFS refuses), `secret-store` (a sandbox
 has the secret store of the harness, which needs Unix sockets: macOS
@@ -250,7 +252,8 @@ and Linux).
 ### Scenarios that run in a guest
 
 A disk image that is attached is a disk of the whole machine, so a
-scenario with the need `disk-image` never runs on a contributor's Mac.
+scenario with the need `disk-image` or `disk` never runs on a
+contributor's Mac.
 It runs on a virtual one: a guest of Tier VM or a GitHub-hosted runner.
 From a Mac:
 
@@ -268,12 +271,14 @@ the sandboxes of the scenarios that failed (`e2e-sandboxes.tgz`) are in
 A skip in the guest makes the run red.
 
 A scenario is chosen by its need and not by a list, so a new one with
-`Need::DiskImage` is covered with no other change.
+`Need::DiskImage` or `Need::Disk` is covered with no other change.
 
 **How the harness knows.** A virtual Mac reads 1 for
 `kern.hv_vmm_present`, and its `hw.model` starts with `VirtualMac`. A
-contributor's Mac reads 0 and a model such as `Mac14,9`. The check is
-one function (`tools/virtual-mac/src/lib.rs`), and the soak driver,
+contributor's Mac reads 0 and a model such as `Mac14,9`. On Linux,
+`systemd-detect-virt` has to name a hypervisor and no container. A
+container refuses, WSL too, and so does no answer. A Linux mount also needs `sudo` that asks for no
+password. The check is one file (`tools/virtual-mac/src/lib.rs`), and the soak driver,
 Tier VM, and the tests named `in_a_guest` use it too. No option and no
 variable changes the answer. The helper that attaches an image asks as
 well, so a scenario that forgets its need fails and attaches nothing.
@@ -755,9 +760,9 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S130 | a `push-only` first sync onto a cloud folder that holds the same files sends nothing and counts no mirror revert in `vapor status`; an edit in the cloud that the mirror puts back counts one |
 | S131 | in `pull-only`, `reattach` of an empty folder at the path of the cloud root holds the profile behind the `one-way-mode` question, also after a restart, and removes nothing on this device; the mirror runs over the new folder only after the user confirms `pull-only` again |
 | S132 | a file that a program saves in place while its upload runs, with the size and the modification time that it had, reaches the cloud as the whole last save: no version that was never on this device lands, and no conflict copy is made |
-| S135 | the files that a disk hid in a folder of this device are in sync again when it leaves, with no `vapor reconcile`, after a scan that ran while the disk was there: an edit made in the cloud meanwhile comes down, nothing lands on the disk, and a file that the user removes after the disk left leaves the cloud and stays gone (needs a disk image) |
-| S136 | a disk that leaves a folder of the cloud folder asks for a walk of that folder: an edit made on this device while the disk hid the cloud copy reaches the cloud with no `vapor reconcile`, and nothing lands on the disk (needs a disk image) |
-| S137 | an upload whose cloud folder gets a disk mounted over it while the bytes are sent writes nothing on the disk and leaves no staged file behind when the disk leaves; the file lands after that (needs a disk image) |
+| S135 | the files that a disk hid in a folder of this device are in sync again when it leaves, with no `vapor reconcile`, after a scan that ran while the disk was there: an edit made in the cloud meanwhile comes down, nothing lands on the disk, and a file that the user removes after the disk left leaves the cloud and stays gone (needs a disk) |
+| S136 | a disk that leaves a folder of the cloud folder asks for a walk of that folder: an edit made on this device while the disk hid the cloud copy reaches the cloud with no `vapor reconcile`, and nothing lands on the disk (needs a disk) |
+| S137 | an upload whose cloud folder gets a disk mounted over it while the bytes are sent writes nothing on the disk and leaves no staged file behind when the disk leaves; the file lands after that (needs a disk) |
 | S138 | a cloud root that is removed file by file, its marker and the folder last, removes nothing on this device: each deletion waits for the cloud to stop removing, the root counts as missing first, and the trash stays empty |
 | S139 | with Google Drive, a file that is deleted on this device, and that another device writes again while the deletion waits for a place to run, stays in the cloud with the content of the other device and comes back to this device: the deletion removes only the object that it compared |
 | S140 | a folder that left this device and the cloud leaves no index row under it: a file that comes back in it with the content it had is sent to the cloud, and does not go to the trash as a file that the cloud deleted |
@@ -863,6 +868,8 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S241 | a profile that syncs a folder on a disk signs in to Google Drive while it syncs on, and `vapor folders list`, `vapor auth account`, and `vapor profiles check` answer for that sign-in; `vapor profiles set` then moves it to a new folder in Google Drive, which the daemon makes and fills; it moves back to a disk folder and leaves no sign-in; at a second change to Google Drive, to a folder that holds other files, the daemon asks, and the answer `reattach` merges the two sides; each folder that the profile left keeps every file, and nothing goes to the trash. It needs the sign-in of the test account, so the default run and CI skip it by name |
 | S244 | a local folder that is the top folder of a read-only FAT32 card with no serial number, which nothing tells from another card, holds its profile: nothing syncs, and `vapor status --json` says why; connected writable one time, it syncs both ways, and read-only again it syncs on with no question; another such card at its path asks `root-replaced` and no file leaves the cloud (needs a disk image) |
 | S245 | a confirmed `push-only` profile that holds for a full card with no serial number makes no folder when the card is ejected, asks `root-missing`, and leaves the cloud folder as it is; when the card is back and has room, the mirror asks for its confirmation again before it runs (needs a disk image) |
+| S257 | a `pull-only` mirror whose local folder is on btrfs removes no folder while a subvolume is somewhere inside it, though no list of mounts names it: the folder that the cloud removed stays with the subvolume and its file, its removal waits with the reason in the queue, no attempt spent, and one line in the daemon log, and when the subvolume is gone the folder is removed (needs btrfs) |
+| S258 | the folder under a disk that was mounted before the daemon started is watched when the disk leaves: an edit made in the cloud meanwhile comes down, and after that a new file, an edit two folders down, and a removal on this device reach the cloud, with no `vapor reconcile`, and nothing of the disk is sent (needs a disk) |
 | S247 | a removal that cannot delete the sync state stays open, and `vapor profiles list --json` shows it with the name of the profile; each later `vapor profiles remove` names both folders as the first one did, in the JSON, which has the name too, and in the text, and ends the removal once nothing is in its way; no file on either side is touched |
 | S242 | an ignore file that loses its permissions while the daemon runs holds its folder: the file that it hides and a new file of the folder stay on this device, another folder syncs, status, `vapor blocked`, and `vapor ignored` name the ignore file, a restart changes nothing, and when the file can be read again the folder syncs by its rules |
 | S243 | a `pull-only` mirror removes nothing in a folder whose ignore file it cannot read: a file on this device alone stays, also when the cloud removes the folder above and the file next to the folder leaves this device, and when the ignore file can be read again the mirror removes the file that no rule hides and keeps the one that a rule hides |
@@ -932,8 +939,9 @@ Discipline rules:
 - **The Windows daemon.** Its scenarios skip until the native
   platform traits ship; the harness itself builds and runs `S01` there
   on every PR that changes code. Linux runs the daemon scenarios; what it skips is the
-  launchd round-trip and the disk-image scenarios; a systemd
-  round-trip of its own is still to be written.
+  launchd round-trip and the scenarios with an image that only
+  `hdiutil` makes; a systemd round-trip of its own is still to be
+  written.
 
 ## Relationship to the other tiers
 

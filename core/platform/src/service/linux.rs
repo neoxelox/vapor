@@ -76,14 +76,16 @@ impl NativeServiceInstaller {
 
     /// The unit file. Paths and arguments are quoted the systemd way
     /// (double quotes, backslash escapes) so a space in the runtime
-    /// directory survives, and a `%` (and a `$` on the command line) is
+    /// directory survives, and a `%` (and a `$` in an argument) is
     /// doubled, so systemd reads it as the character and not as a
     /// specifier or a variable.
     pub fn unit_contents(&self) -> String {
-        let mut exec = quote_exec(&self.descriptor.executable_path.display().to_string());
+        // systemd replaces no variable in the path of the program, so a
+        // `$` there stands for itself.
+        let mut exec = quote(&self.descriptor.executable_path.display().to_string());
         for argument in &self.descriptor.arguments {
             exec.push(' ');
-            exec.push_str(&quote_exec(argument));
+            exec.push_str(&quote_argument(argument));
         }
         let mut unit = String::new();
         unit.push_str("[Unit]\n");
@@ -108,11 +110,16 @@ impl NativeServiceInstaller {
                 quote(&format!("{key}={value}"))
             ));
         }
-        if let Some(path) = &self.descriptor.stdout_path {
-            unit.push_str(&format!("StandardOutput=append:{}\n", path.display()));
-        }
-        if let Some(path) = &self.descriptor.stderr_path {
-            unit.push_str(&format!("StandardError=append:{}\n", path.display()));
+        // The rest of the line is the path: it takes no quotes, and a
+        // `%` in it is a specifier.
+        for (key, path) in [
+            ("StandardOutput", &self.descriptor.stdout_path),
+            ("StandardError", &self.descriptor.stderr_path),
+        ] {
+            if let Some(path) = path {
+                let path = path.display().to_string().replace('%', "%%");
+                unit.push_str(&format!("{key}=append:{path}\n"));
+            }
         }
         unit.push_str("\n[Install]\nWantedBy=default.target\n");
         unit
@@ -151,6 +158,20 @@ impl NativeServiceInstaller {
             .args(args)
             .output()
             .map_err(|error| ServiceInstallError::Backend(Box::new(error)))
+    }
+
+    /// What systemd says about the unit, or `None` when the user manager
+    /// does not answer.
+    fn show_state(&self) -> Result<Option<String>, ServiceInstallError> {
+        let output = self.systemctl(&[
+            "show",
+            "--property=LoadState,ActiveState",
+            &self.unit_name(),
+        ])?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
     }
 
     fn systemctl_ok(&self, args: &[&str]) -> Result<(), ServiceInstallError> {
@@ -237,9 +258,10 @@ fn current_uid() -> u32 {
     }
 }
 
-/// systemd quoting: double quotes with `\\` and `"` escaped.
-/// A value of an `Environment=` line: quoted, with `%` doubled, which
-/// systemd reads as one `%` and never as a specifier (`%h`, `%u`).
+/// A value of an `Environment=` line, or the path of the program, the
+/// way systemd quotes: in double quotes, with `\\` and `"` escaped, and
+/// with `%` doubled, which systemd reads as one `%` and never as a
+/// specifier (`%h`, `%u`).
 fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -255,9 +277,9 @@ fn quote(value: &str) -> String {
     out
 }
 
-/// A word of the `ExecStart=` line: as [`quote`], and with `$` doubled,
-/// which systemd reads as one `$` and never as a variable there.
-fn quote_exec(value: &str) -> String {
+/// An argument on the `ExecStart=` line: as [`quote`], and with `$`
+/// doubled, which systemd reads as one `$` and never as a variable there.
+fn quote_argument(value: &str) -> String {
     quote(value).replace('$', "$$")
 }
 
@@ -305,18 +327,31 @@ fn unquote(quoted: &str) -> Option<String> {
     Some(out)
 }
 
+/// The value of `key` in what `systemctl show` printed.
+fn shown<'a>(show: &'a str, key: &str) -> Option<&'a str> {
+    show.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .map(str::trim)
+}
+
 /// Whether `systemctl show` describes a unit that systemd holds: one
 /// still loaded, or one whose process runs on after a `daemon-reload`
 /// dropped its file (`LoadState=not-found`). A unit that ended stays
 /// listed as `failed` until it is reset, and holds nothing.
 fn unit_is_held(show: &str) -> bool {
-    let value = |key: &str| {
-        show.lines()
-            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
-            .map(str::trim)
-    };
-    value("LoadState") == Some("loaded")
-        || !matches!(value("ActiveState"), None | Some("inactive" | "failed"))
+    shown(show, "LoadState") == Some("loaded")
+        || !matches!(
+            shown(show, "ActiveState"),
+            None | Some("inactive" | "failed")
+        )
+}
+
+/// Whether `systemctl show` says that systemd finds no such unit and
+/// that no process of it runs. An answer that leaves one of the two out
+/// does not say it.
+fn unit_is_not_there(show: &str) -> bool {
+    shown(show, "LoadState") == Some("not-found")
+        && matches!(shown(show, "ActiveState"), Some("inactive" | "failed"))
 }
 
 impl ServiceInstaller for NativeServiceInstaller {
@@ -325,12 +360,7 @@ impl ServiceInstaller for NativeServiceInstaller {
             return Ok(false);
         }
         // A user manager that does not answer holds no unit.
-        let output = self.systemctl(&[
-            "show",
-            "--property=LoadState,ActiveState",
-            &self.unit_name(),
-        ])?;
-        Ok(output.status.success() && unit_is_held(&String::from_utf8_lossy(&output.stdout)))
+        Ok(self.show_state()?.is_some_and(|state| unit_is_held(&state)))
     }
 
     fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
@@ -374,7 +404,18 @@ impl ServiceInstaller for NativeServiceInstaller {
     fn stop_daemon(&self) -> Result<(), ServiceInstallError> {
         // systemd waits `TimeoutStopSec` for the process and then kills
         // it, so the stop ends with the process gone.
-        self.systemctl_ok(&["stop", &self.unit_name()])
+        let stopped = self.systemctl_ok(&["stop", &self.unit_name()]);
+        // `systemctl stop` fails for a unit that is not there, and there
+        // is nothing to stop then. Only the word of systemd says so: with
+        // no answer, the failure stands.
+        if stopped.is_err()
+            && self
+                .show_state()?
+                .is_some_and(|state| unit_is_not_there(&state))
+        {
+            return Ok(());
+        }
+        stopped
     }
 
     fn kill_daemon(&self) -> Result<(), ServiceInstallError> {
@@ -423,6 +464,28 @@ mod tests {
         assert!(!held("not-found", "inactive"));
         assert!(!held("not-found", "failed"));
         assert!(!unit_is_held(""));
+    }
+
+    #[test]
+    fn a_unit_is_not_there_only_when_systemd_says_both_halves_of_it() {
+        assert!(unit_is_not_there(
+            "LoadState=not-found\nActiveState=inactive\n"
+        ));
+        // A unit that a kill ended stays listed after its file left.
+        assert!(unit_is_not_there(
+            "LoadState=not-found\nActiveState=failed\n"
+        ));
+        for show in [
+            "",
+            "LoadState=not-found\n",
+            "ActiveState=inactive\n",
+            "LoadState=loaded\nActiveState=inactive\n",
+            "LoadState=masked\nActiveState=inactive\n",
+            "LoadState=not-found\nActiveState=active\n",
+            "LoadState=not-found\nActiveState=deactivating\n",
+        ] {
+            assert!(!unit_is_not_there(show), "{show:?}");
+        }
     }
 
     fn descriptor(keep_alive: bool) -> ServiceDescriptor {
@@ -525,6 +588,29 @@ mod tests {
         assert!(unit.contains("StandardOutput=append:/home/alex/.vapor/logs/vapord.stdout.log\n"));
         assert!(unit.contains("WantedBy=default.target\n"));
         assert!(!unit.contains("Restart=always"));
+    }
+
+    /// Each line of a unit has its own rule for `%` and `$`: a path that
+    /// follows another one names a file that is not there.
+    #[test]
+    fn a_path_with_a_percent_or_a_dollar_sign_stays_the_path_that_it_is() {
+        let installer = NativeServiceInstaller::with_unit_path(
+            ServiceDescriptor {
+                executable_path: PathBuf::from("/opt/100% $vapor/vapord"),
+                stdout_path: Some(PathBuf::from("/home/alex/100% $sync/out.log")),
+                stderr_path: Some(PathBuf::from("/home/alex/100% $sync/err.log")),
+                ..descriptor(false)
+            },
+            PathBuf::from("/tmp/x.service"),
+        );
+        let unit = installer.unit_contents();
+        for line in [
+            "ExecStart=\"/opt/100%% $vapor/vapord\" ",
+            "StandardOutput=append:/home/alex/100%% $sync/out.log\n",
+            "StandardError=append:/home/alex/100%% $sync/err.log\n",
+        ] {
+            assert!(unit.contains(line), "{line:?} is not in {unit}");
+        }
     }
 
     #[test]
