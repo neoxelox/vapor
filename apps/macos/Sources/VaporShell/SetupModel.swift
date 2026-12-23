@@ -381,7 +381,7 @@ public final class SetupModel: ObservableObject {
 
   /// Checks the local folder of the screen, unless it has its answer.
   public func checkLocalAgain() {
-    if flow.local.needsCheck {
+    if flow.localNeedsCheck {
       setLocal(flow.localPath)
     }
   }

@@ -333,7 +333,7 @@ public struct SetupFlow: Equatable, Sendable {
   /// it has no answer yet.
   @discardableResult
   public mutating func setLocal(_ path: String) -> Bool {
-    guard path != localPath || !local.hasAnswer else {
+    guard path != localPath || localNeedsCheck || !local.hasAnswer else {
       return false
     }
     localPath = path
@@ -350,6 +350,18 @@ public struct SetupFlow: Equatable, Sendable {
     cloudPath = path
     cloud = .checking
     return true
+  }
+
+  /// The local step looks at its folder without the mode, so a source
+  /// that is missing has no problem there. The user is told to make it,
+  /// so the step looks again.
+  public var localNeedsCheck: Bool {
+    if case .checked(let folder, _) = local, folder.state == .new,
+      SetupFolder.local.isSource(of: mode)
+    {
+      return true
+    }
+    return local.needsCheck
   }
 
   /// Another mode makes another pair: the cloud step checks it again.
@@ -454,9 +466,13 @@ extension SetupFlow.FolderCheck {
   /// Somebody looked at the folder, or a problem says that the user must
   /// choose another one. A check that failed, and one that nobody could
   /// make, such as with no route to the cloud, are no answer: the same
-  /// path is checked again.
+  /// path is checked again. So is the missing source of a mirror, which
+  /// the user can make.
   var hasAnswer: Bool {
     guard case .checked(let folder, let problems) = self else {
+      return false
+    }
+    if problems.contains(where: { $0.code == VaporConstants.FolderProblems.missing }) {
       return false
     }
     return folder.state != .unchecked || !problems.isEmpty

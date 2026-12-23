@@ -28,9 +28,9 @@ use vapor_daemon::profiles::{
     ProfileSet, ResolvedProfile, is_valid_profile_id, profile_id_problem, resolve_entry,
 };
 use vapor_daemon::resource_budget::LimitsInEffect;
-use vapor_daemon::root_identity::{RootSide, source_of_the_mirror};
+use vapor_daemon::root_identity::RootSide;
 use vapor_daemon::singleton::{SingletonLock, SingletonLockError};
-use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderState};
+use vapor_providers::folders::nothing_is_at;
 use vapor_shared::config::{
     IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig, VaporConfigLoadResult,
 };
@@ -1837,7 +1837,7 @@ pub fn change(
             if !scope_changed && !limits_changed {
                 return Ok(outcome(current, &load.config, false));
             }
-            if let Some(problem) = missing_source_of(changed, current) {
+            if let Some(problem) = missing_source_of(changed, current, &after) {
                 return Err(ProfilesError::Folder(problem));
             }
         }
@@ -1947,30 +1947,39 @@ fn check_as_add_does(
     known_provider(&changed.provider_kind).map(drop)
 }
 
-/// The problem of a change that makes a folder the source of the mirror
-/// of `changed`, when nothing is there. A cloud that is no folder on this
-/// device is not asked: the daemon waits for its folder.
+/// The problem of a change that gives a mirror a folder to copy from
+/// where nothing is: the mirror of `changed`, or the one of another of
+/// the `profiles` with the same local folder. A cloud that is no folder
+/// on this device is not asked: the daemon waits for its folder.
 fn missing_source_of(
     changed: &ResolvedProfile,
     current: &ResolvedProfile,
+    profiles: &[ResolvedProfile],
 ) -> Option<FolderProblem> {
-    let mode = changed.scope.sync_mode;
-    let side = source_of_the_mirror(mode)?;
-    let provider = changed.provider_kind.trim();
-    let path = match side {
-        RootSide::Local => changed.scope.local_root.as_ref()?.display().to_string(),
-        RootSide::Cloud if provider == constants::provider::FILESYSTEM => {
-            changed.scope.cloud_root.clone()
-        }
-        RootSide::Cloud => return None,
+    let neighbours: Vec<ResolvedProfile> = profiles
+        .iter()
+        .filter(|profile| profile.id != changed.id)
+        .cloned()
+        .collect();
+    let mirrors = check::Mirrors {
+        neighbours: &neighbours,
+        own: Some(current),
     };
-    if check::copies_already_from(current, mode, provider, &path) {
-        return None;
-    }
-    match DiskFolders.look_at(&path) {
-        Ok(FolderState::New) => check::missing_source(mode, &path),
-        _ => None,
-    }
+    let provider = changed.provider_kind.trim();
+    let local = changed.scope.local_root.as_ref()?.display().to_string();
+    let on_this_device = provider == constants::provider::FILESYSTEM;
+    [
+        (RootSide::Local, Some(local)),
+        (
+            RootSide::Cloud,
+            on_this_device.then(|| changed.scope.cloud_root.clone()),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(side, path)| {
+        let path = path.filter(|path| nothing_is_at(path))?;
+        mirrors.missing_source(side, changed.scope.sync_mode, provider, &path)
+    })
 }
 
 /// The two folders of profile `id` as `config` holds them, with the
@@ -4567,6 +4576,27 @@ mod tests {
             ..Settings::default()
         };
         assert!(set(other_cloud).expect("the side that Vapor makes").changed);
+
+        // The folder is the source of this profile. Another one gets it
+        // only once it is there.
+        let second = AddRequest {
+            id: Some("work".to_string()),
+            ..request(&temp, "work")
+        };
+        add(&path, &storage(&temp), &second, None, now()).expect("add");
+        let onto_it = || Settings {
+            local: Some(local.clone()),
+            ..Settings::default()
+        };
+        let before = std::fs::read_to_string(&path).expect("read");
+        let refusal = change(&path, "work", &Change::Set(onto_it())).expect_err("refused");
+        let refusal = Refusal::from(refusal);
+        assert_eq!(refusal.code, constants::folders::PROBLEM_MISSING);
+        assert!(refusal.message.contains(FIRST), "{}", refusal.message);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        std::fs::create_dir_all(&local).expect("the disk is back");
+        let changed = change(&path, "work", &Change::Set(onto_it())).expect("it is there");
+        assert!(changed.changed);
     }
 
     #[test]

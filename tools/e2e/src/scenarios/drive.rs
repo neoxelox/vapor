@@ -320,6 +320,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(mirror_compares_before_it_downloads(ctx)),
         },
         Scenario {
+            id: "S251",
+            name: "drive-pull-only-mistyped-cloud-folder-waits",
+            proves: "with Google Drive, a pull-only profile whose cloud path leads to no folder at its first contact makes none and waits behind a root-missing question, and the device keeps its file; the folder that somebody makes there is adopted, and the mirror runs after its confirmation",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(pull_only_mistyped_cloud_folder_waits(ctx)),
+        },
+        Scenario {
             id: "S241",
             name: "drive-a-profile-changes-its-provider",
             proves: "a profile that syncs a folder on a disk signs in to Google Drive while it syncs on, and vapor folders list, vapor auth account, and vapor profiles check answer for that sign-in; vapor profiles set then moves it to a new folder in Google Drive, which the daemon makes and fills; it moves back to a disk folder and leaves no sign-in; at a second change to Google Drive, to a folder that holds other files, the daemon asks, and the answer reattach merges the two sides; each folder that the profile left keeps every file, and nothing goes to the trash",
@@ -334,14 +342,6 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: NEEDS_UNIX,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(cloud_move_out_of_a_folder_with_unread_rules(ctx)),
-        },
-        Scenario {
-            id: "S251",
-            name: "drive-pull-only-mistyped-cloud-folder-waits",
-            proves: "with Google Drive, a pull-only profile whose cloud path leads to no folder at its first contact makes none and waits behind a root-missing question, and the device keeps its file; the folder that somebody makes there is adopted, and the mirror runs after its confirmation",
-            needs: NEEDS,
-            expect: Expect::Pass,
-            run: |ctx| with_the_cloud_in_mind(pull_only_mistyped_cloud_folder_waits(ctx)),
         },
     ]
 }

@@ -522,11 +522,13 @@ public enum VaporConstants {
   }
 
   /// The problems of `vapor profiles check` that the app reads. Mirrors
-  /// `constants.rs::folders::REFUSAL_REFUSED`.
+  /// `constants.rs::folders::REFUSAL_REFUSED` and `PROBLEM_MISSING`.
   public enum FolderProblems {
     /// macOS keeps Vapor out of the folder. The state of the folder says
     /// it too.
     public static let refused = "folder-refused"
+    /// A mirror copies from this folder, and nothing is there.
+    public static let missing = "folder-missing"
   }
 
   public enum ServiceHealth {

@@ -2623,6 +2623,7 @@ fn a_mirror_waits_for_its_source(
     let left = crate::scenarios::modes::open_decisions(&cli)?;
     ensure!(left.is_empty(), "a question is left: {left:?}");
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("A one-way mode needs the user's confirmation");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("Local root is missing");
     ctx.allow_warning("local root");

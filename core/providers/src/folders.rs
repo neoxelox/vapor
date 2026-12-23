@@ -230,6 +230,16 @@ impl FolderBrowser for DiskFolders {
     }
 }
 
+/// Whether nothing is at `path` on this device. A look answers with a
+/// refusal where nobody may make the folder, such as on a disk that is
+/// not connected; for a folder that nobody is to make, that is a folder
+/// that is missing.
+pub fn nothing_is_at(path: &str) -> bool {
+    expand_cloud_directory(path).is_ok_and(|folder| {
+        fs::metadata(folder).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 /// Whether this process may make `folder`, which is not there, in the
 /// nearest folder around it that is. A link that leads nowhere is a
 /// file here: nothing can be made behind it.

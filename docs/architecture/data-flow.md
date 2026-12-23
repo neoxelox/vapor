@@ -3565,9 +3565,17 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   (`sync-modes.md` §Safety).
 
   At its first contact a profile also makes no local folder that an
-  enabled `push-only` profile on the same folder copies from. It waits
-  behind a `root-missing` question with no option that names the
-  mirror, and it is composed again when that mirror goes.
+  enabled `push-only` profile on the same folder copies from
+  (`MissingRoot::SourceOf`). It waits behind a `root-missing` question
+  with no option that names the mirror, in the text and as `mirror` in
+  the evidence. Each reshape of the profiles gives the mirror of now to
+  the runtimes that stay, and composes again a parked profile whose
+  mirror changed.
+
+  The reason and the question depend on what the profile knows of the
+  folder (`MissingRoot`). One that it adopted was synced before, and
+  the profile goes on when it is back. One at a path that the user set
+  since was not: Vapor asks before it syncs with a folder there.
 
   With no option the profile waits for the folder, and the question
   says what the user can do: put the folder there, or give the profile

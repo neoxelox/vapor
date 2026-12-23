@@ -2,11 +2,13 @@
 //! that is not written yet, and what stops the profile from syncing
 //! them. It changes nothing, and it uses the rules that `add` uses.
 
+use std::path::Path;
+
 use serde::Serialize;
 use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest, Spelling};
 use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
 use vapor_daemon::root_identity::{RootSide, source_of_the_mirror};
-use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderState};
+use vapor_providers::folders::{DiskFolders, FolderBrowser, FolderState, nothing_is_at};
 use vapor_shared::SyncMode;
 use vapor_shared::config::VaporConfig;
 use vapor_shared::constants::{self, folders as names};
@@ -166,7 +168,7 @@ pub fn check(
     if let Some(cloud) = &mut cloud {
         cloud.path = checked.cloud;
     }
-    let local = local.map(|mut local| {
+    let mut local = local.map(|mut local| {
         if let Some(path) = checked.local {
             local.shared_with = profiles_with(&neighbours, &path);
             local.path = path.display().to_string();
@@ -174,18 +176,27 @@ pub fn check(
         local
     });
     problems.extend(checked.problems);
-    let source = match source_of_the_mirror(mode) {
-        Some(RootSide::Local) => local.as_ref(),
-        Some(RootSide::Cloud) => cloud.as_ref(),
-        None => None,
+    let mirror = Mirrors {
+        neighbours: &neighbours,
+        own: own.as_ref(),
     };
-    if let Some(folder) = source.filter(|folder| {
-        folder.state == names::STATE_NEW
-            && !own
-                .as_ref()
-                .is_some_and(|own| copies_already_from(own, mode, &provider, &folder.path))
-    }) {
-        problems.extend(missing_source(mode, &folder.path));
+    for (side, folder) in [(RootSide::Local, &mut local), (RootSide::Cloud, &mut cloud)] {
+        let Some(folder) = folder else { continue };
+        let on_this_device = side == RootSide::Local || provider == constants::provider::FILESYSTEM;
+        let is_missing = folder.state == names::STATE_NEW
+            || folder.state == names::STATE_REFUSED
+                && on_this_device
+                && nothing_is_at(&folder.path);
+        if !is_missing {
+            continue;
+        }
+        if let Some(problem) = mirror.missing_source(side, mode, &provider, &folder.path) {
+            folder.state = names::STATE_NEW;
+            problems.retain(|refused| {
+                (refused.code, refused.folder) != (names::REFUSAL_REFUSED, problem.folder)
+            });
+            problems.push(problem);
+        }
     }
     // One cause can break two rules. The first one is enough to choose
     // another folder.
@@ -204,10 +215,60 @@ pub fn check(
     })
 }
 
-/// The problem of a mirror whose source, the folder at `path`, does not
-/// exist. `None` for `two-way`, which copies from neither side alone.
-pub fn missing_source(mode: SyncMode, path: &str) -> Option<FolderProblem> {
-    let (folder, other, choose) = match source_of_the_mirror(mode)? {
+/// The profiles that decide whether Vapor makes a missing folder of a
+/// profile: the profile as it is now, when it exists, and the others.
+pub struct Mirrors<'a> {
+    pub neighbours: &'a [ResolvedProfile],
+    pub own: Option<&'a ResolvedProfile>,
+}
+
+impl Mirrors<'_> {
+    /// The problem of the folder at `path`, which is not there, when a
+    /// mirror copies from it: the one of this profile in `mode`, or the
+    /// one of a neighbour with the same local folder. A folder that the
+    /// profile has already can be on a disk that is away. It stops no
+    /// change of the rest of the profile: the daemon waits for it.
+    pub fn missing_source(
+        &self,
+        side: RootSide,
+        mode: SyncMode,
+        provider: &str,
+        path: &str,
+    ) -> Option<FolderProblem> {
+        let has_it = self.own.is_some_and(|own| match side {
+            RootSide::Local => has_the_local_folder(own, Path::new(path)),
+            RootSide::Cloud => own.provider_kind.trim() == provider && own.scope.cloud_root == path,
+        });
+        if source_of_the_mirror(mode) == Some(side) {
+            let has_the_mirror = has_it && self.own.is_some_and(|own| own.scope.sync_mode == mode);
+            return (!has_the_mirror).then(|| missing_source(side, mode, path));
+        }
+        if side == RootSide::Cloud || has_it {
+            return None;
+        }
+        let mirror = self.neighbours.iter().find(|profile| {
+            profile.enabled
+                && profile.invalid.is_none()
+                && source_of_the_mirror(profile.scope.sync_mode) == Some(RootSide::Local)
+                && has_the_local_folder(profile, Path::new(path))
+        })?;
+        Some(FolderProblem {
+            code: names::PROBLEM_MISSING,
+            folder: names::LOCAL,
+            message: format!(
+                "{path} does not exist. Profile `{}` is push-only and makes its cloud folder \
+                 equal to it, so Vapor does not make it: an empty folder would empty that cloud \
+                 folder. Choose another folder, or make this one first",
+                mirror.id
+            ),
+        })
+    }
+}
+
+/// The problem of a mirror in `mode` that copies from `side`, where
+/// nothing is at `path`.
+fn missing_source(side: RootSide, mode: SyncMode, path: &str) -> FolderProblem {
+    let (folder, other, choose) = match side {
         RootSide::Local => (names::LOCAL, "the cloud folder", "Choose the folder"),
         RootSide::Cloud => (
             names::CLOUD,
@@ -215,7 +276,7 @@ pub fn missing_source(mode: SyncMode, path: &str) -> Option<FolderProblem> {
             "Choose the cloud folder",
         ),
     };
-    Some(FolderProblem {
+    FolderProblem {
         code: names::PROBLEM_MISSING,
         folder,
         message: format!(
@@ -224,40 +285,22 @@ pub fn missing_source(mode: SyncMode, path: &str) -> Option<FolderProblem> {
              first",
             mode.as_config_value()
         ),
-    })
+    }
 }
 
-/// Whether the mirror of `profile` copies from the folder at `path`
-/// already. Such a folder can be on a disk that is away, and it stops no
-/// change of the rest of the profile: the daemon waits for it.
-pub fn copies_already_from(
-    profile: &ResolvedProfile,
-    mode: SyncMode,
-    provider: &str,
-    path: &str,
-) -> bool {
-    let scope = &profile.scope;
-    scope.sync_mode == mode
-        && match source_of_the_mirror(mode) {
-            Some(RootSide::Local) => {
-                scope.local_root.as_deref() == Some(std::path::Path::new(path))
-            }
-            Some(RootSide::Cloud) => {
-                profile.provider_kind.trim() == provider && scope.cloud_root == path
-            }
-            None => false,
-        }
+fn has_the_local_folder(profile: &ResolvedProfile, local: &Path) -> bool {
+    profile
+        .scope
+        .local_root
+        .as_deref()
+        .is_some_and(|other| vapor_daemon::sync_directories::local_roots_are_one(other, local))
 }
 
 fn profiles_with(neighbours: &[ResolvedProfile], local: &std::path::Path) -> Vec<String> {
     neighbours
         .iter()
         .filter(|profile| profile.enabled && profile.invalid.is_none())
-        .filter(|profile| {
-            profile.scope.local_root.as_deref().is_some_and(|other| {
-                vapor_daemon::sync_directories::local_roots_are_one(other, local)
-            })
-        })
+        .filter(|profile| has_the_local_folder(profile, local))
         .map(|profile| profile.id.clone())
         .collect()
 }
@@ -498,6 +541,79 @@ mod tests {
                 .map(|problem| (problem.code, problem.folder));
             assert_eq!(found, problem, "{mode} {local} {cloud_state:?}");
         }
+    }
+
+    /// Nobody may make a folder where a disk is not connected, so a look
+    /// there is refused. Where the profile copies from the folder, it is
+    /// one that is missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_on_a_disk_that_is_away_is_missing_and_not_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let volumes = temp.path().join("volumes");
+        std::fs::create_dir(&volumes).expect("folder");
+        std::fs::set_permissions(&volumes, std::fs::Permissions::from_mode(0o555)).expect("lock");
+        if std::fs::create_dir(volumes.join("probe")).is_ok() {
+            // Permissions do not stop this user.
+            return;
+        }
+        let away = volumes.join("disk/Photos").display().to_string();
+        for (mode, state, code) in [
+            ("push-only", names::STATE_NEW, names::PROBLEM_MISSING),
+            ("two-way", names::STATE_REFUSED, names::REFUSAL_REFUSED),
+        ] {
+            let request = CheckRequest {
+                mode: Some(mode.to_string()),
+                ..request(Some(&away), None)
+            };
+            let report = check(
+                &VaporConfig::default(),
+                &request,
+                &mut cloud(Ok(FolderState::New)),
+            )
+            .expect("a report");
+            assert_eq!(report.local.expect("local").state, state, "{mode}");
+            let codes: Vec<&str> = report.problems.iter().map(|found| found.code).collect();
+            assert_eq!(codes, [code], "{mode}");
+        }
+        std::fs::set_permissions(&volumes, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+    }
+
+    /// Another profile copies from the missing folder, so Vapor does not
+    /// make it for this one either, whatever its mode.
+    #[test]
+    fn a_missing_folder_that_a_neighbour_copies_from_names_the_neighbour() {
+        let temp = TempDir::new().expect("temp");
+        let at = |name: &str| temp.path().join(name).display().to_string();
+        let config = |enabled: bool| VaporConfig {
+            profiles: vec![vapor_shared::config::ProfileConfig {
+                id: "copy".to_string(),
+                enabled: Some(enabled),
+                local_root: Some(at("shared")),
+                cloud_root: Some(at("backup")),
+                sync_mode: Some("push-only".to_string()),
+                ..Default::default()
+            }],
+            ..VaporConfig::default()
+        };
+        let found = |enabled: bool| {
+            let request = CheckRequest {
+                id: Some("home".to_string()),
+                ..request(Some(&at("shared")), Some(&at("cloud")))
+            };
+            check(&config(enabled), &request, &mut cloud(Ok(FolderState::New)))
+                .expect("a report")
+                .problems
+        };
+        let problems = found(true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].code, names::PROBLEM_MISSING);
+        assert_eq!(problems[0].folder, names::LOCAL);
+        assert!(problems[0].message.contains("`copy`"), "{problems:?}");
+        assert!(found(false).is_empty());
+        std::fs::create_dir(at("shared")).expect("folder");
+        assert!(found(true).is_empty());
     }
 
     /// The disk with the source of a mirror can be away while the user

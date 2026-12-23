@@ -249,11 +249,17 @@ and does not empty the trash of a cloud folder. The rules:
   asks for its confirmation once more before it runs. A yes that
   another surface records in the meantime ends too. The profile keeps
   this in its state DB (`one_way.source_missing`), so a restart
-  changes nothing.
+  changes nothing, and no yes lets the mirror run while the record is
+  there. A change to another mirror or to `two-way` removes it. A
+  folder that the system does not show is not one that is missing: the
+  profile waits with the cause, and the confirmation stays.
 - **Another profile does not make it either.** Two profiles can share
   a local folder. While an enabled `push-only` profile copies from it,
   no other profile makes it at its own first contact: that one waits
-  too, and names the mirror in its reason. A cloud folder that two
+  too, and names the mirror in its reason. The rule goes by the
+  profiles of the moment, also for a profile that runs, so the folder
+  is made when the mirror goes. The setup gives `folder-missing` for
+  such a folder and names the mirror. A cloud folder that two
   profiles of one device share has no such check yet
   (`docs/tasks/core.md`).
 - **The other side is made.** In `two-way` and `push-only`, a cloud

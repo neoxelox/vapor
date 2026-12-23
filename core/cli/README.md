@@ -155,10 +155,11 @@ each of the two folders has the problem), `folder-shared` (another
 profile has the same local folder, and one of the two is `pull-only`,
 or both are `filesystem` profiles whose cloud folders overlap; two
 profiles with neither share a local folder),
-`folder-missing` (a one-way mode copies from this folder, and nothing is
-there: Vapor makes no such folder), `folder-refused`, or
-`folder-ambiguous`. The folder that a one-way profile copies from
-already gives no `folder-missing`, because its disk can be away.
+`folder-missing` (a one-way mode copies from this folder, the mode of
+this profile or of another `push-only` one with the same local folder,
+and nothing is there: Vapor makes no such folder), `folder-refused`, or
+`folder-ambiguous`. A folder that the profile has already gives no
+`folder-missing`, because its disk can be away.
 `profiles add` and `init`
 run the same check and refuse a folder with the code of its problem,
 but for `folder-refused`: the system can let the daemon read a folder

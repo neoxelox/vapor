@@ -78,7 +78,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V158",
             name: "setup-mirror-needs-its-folder",
-            proves: "a local folder that does not exist shows as a problem on the cloud step once push-only is chosen under Advanced, with Continue off; the local step then says that Vapor does not make the folder, and a folder that exists turns Continue on; no folder is made and the cloud folder keeps its file",
+            proves: "a local folder that does not exist shows as a problem on the cloud step once push-only is chosen under Advanced, with Continue off; the local step then says that Vapor does not make the folder, and a folder that exists turns Continue on; no folder is made and the cloud folder keeps its file; once the user makes the missing folder, Try Again on the cloud step turns Continue on",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: mirror_needs_its_folder,
         },
@@ -123,6 +123,7 @@ const SIGN_IN_STATE: &str = "id=setup.sign-in-state";
 const LOCAL_PATH: &str = "id=setup.local-path";
 const CHOOSE_LOCAL: &str = "id=setup.choose-local";
 const LOCAL_RESULT: &str = "id=setup.local-result";
+const CHECK_CLOUD_AGAIN: &str = "id=setup.check-cloud-again";
 pub(super) const CLOUD_PATH: &str = "id=setup.cloud-path";
 pub(super) const CLOUD_RESULT: &str = "id=setup.cloud-result";
 const ADVANCED: &str = "id=setup.advanced";
@@ -706,14 +707,26 @@ fn mirror_needs_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_shows(ctx, CLOUD_RESULT, &cloud_exists)?;
     expect_go_on(ctx, true)?;
     ctx.shot("push-only-with-its-folder")?;
-    ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW))?;
     ensure!(
         ctx.guest.succeeds(&format!(
             "test ! -e \"{mistyped}\" && test -f \"{cloud}/kept.txt\""
         )),
         "the setup made a folder or changed the cloud folder"
     );
-    Ok(())
+
+    // The user makes the folder that is missing, as the problem says,
+    // and the same step looks again.
+    ctx.app().click(BACK, Some(SETUP_WINDOW))?;
+    wait_step(ctx, "setup_local_title", &[])?;
+    set_folder(ctx, LOCAL_PATH, &mistyped, LOCAL_RESULT, &not_made)?;
+    go_on(ctx)?;
+    wait_step(ctx, "setup_cloud_title", &[])?;
+    wait_shows(ctx, CLOUD_RESULT, &missing)?;
+    ctx.guest.sh_ok(&format!("mkdir \"{mistyped}\""))?;
+    ctx.app().click(CHECK_CLOUD_AGAIN, Some(SETUP_WINDOW))?;
+    wait_shows(ctx, CLOUD_RESULT, &cloud_exists)?;
+    expect_go_on(ctx, true)?;
+    ctx.app().click(SETUP_CANCEL, Some(SETUP_WINDOW)).map(drop)
 }
 
 /// The steps of a filesystem profile between the folders of the shared

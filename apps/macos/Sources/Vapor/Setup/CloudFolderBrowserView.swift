@@ -12,6 +12,9 @@ struct CloudFolderBrowserView: View {
   @ObservedObject var viewModel: AppShellViewModel
   @ObservedObject var model: CloudBrowserModel
   let providerName: String
+  /// Vapor makes the folder that does not exist yet, but not one that a
+  /// mirror copies from.
+  let offersNewFolder: Bool
   let choose: (String) -> Void
   /// Where the user signs in again when the cloud does not take the
   /// sign-in. `nil` hides the button.
@@ -37,12 +40,14 @@ struct CloudFolderBrowserView: View {
           .foregroundStyle(.secondary)
           .accessibilityIdentifier(AccessibilityID.CloudFolders.path)
         Spacer()
-        Button(viewModel.localized("folders_new_folder")) {
-          newFolderName = ""
-          namesNewFolder = true
+        if offersNewFolder {
+          Button(viewModel.localized("folders_new_folder")) {
+            newFolderName = ""
+            namesNewFolder = true
+          }
+          .disabled(shown == nil)
+          .accessibilityIdentifier(AccessibilityID.CloudFolders.newFolder)
         }
-        .disabled(shown == nil)
-        .accessibilityIdentifier(AccessibilityID.CloudFolders.newFolder)
         Button(viewModel.localized("folders_use_this_folder")) {
           shown.map { choose($0.path) }
         }

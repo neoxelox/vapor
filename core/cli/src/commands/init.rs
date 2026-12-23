@@ -1801,6 +1801,15 @@ mod tests {
                 "{:?}",
                 answers.shown
             );
+            // The first list offers a new folder. The one after the mode
+            // does not: Vapor would not make it.
+            let offers: Vec<bool> = answers
+                .shown
+                .iter()
+                .filter(|shown| shown.starts_with("A number opens a folder"))
+                .map(|shown| shown.contains("new folder"))
+                .collect();
+            assert_eq!(offers, [true, true, false], "{:?}", answers.shown);
             let profile = &report.profiles[0];
             let source = match side {
                 "local" => profile.local_root.as_deref(),

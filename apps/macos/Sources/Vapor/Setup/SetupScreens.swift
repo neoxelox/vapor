@@ -151,7 +151,7 @@ struct LocalFolderScreen: View {
         isSource: SetupFolder.local.isSource(of: setup.flow.mode)
       )
       .accessibilityIdentifier(AccessibilityID.Setup.localResult)
-      if setup.flow.local.needsCheck {
+      if setup.flow.localNeedsCheck {
         Button(viewModel.localized("folders_try_again")) { setup.checkLocalAgain() }
           .accessibilityIdentifier(AccessibilityID.Setup.checkLocalAgain)
       }
@@ -199,6 +199,7 @@ struct CloudFolderScreen: View {
       if let browser = setup.cloudBrowser {
         CloudFolderBrowserView(
           viewModel: viewModel, model: browser, providerName: flow.provider?.name ?? "",
+          offersNewFolder: !SetupFolder.cloud.isSource(of: flow.mode),
           choose: { setup.setCloud($0) }, signInAgain: { setup.signInAgain() },
           tryAgain: { setup.askCloudAgain() })
       } else {

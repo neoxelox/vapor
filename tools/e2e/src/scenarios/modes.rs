@@ -192,7 +192,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S89",
             name: "profiles-set-changes-one-profile",
-            proves: "vapor profiles set changes the mode of one profile in vapor.json, and the daemon that runs starts the profile again in that mode with no restart: it holds until the user confirms the mirror, then removes a file that only the cloud has; a later change of the local folder holds the profile and deletes nothing",
+            proves: "vapor profiles set changes the mode of one profile in vapor.json, and the daemon that runs starts the profile again in that mode with no restart: it holds until the user confirms the mirror, then removes a file that only the cloud has; it then refuses a local folder that is not there, and the same change by vapor config set holds the profile and deletes nothing",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: profiles_set_changes_one_profile,
@@ -1660,17 +1660,30 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         "a push-only profile took a file from the cloud"
     );
 
-    // Another local folder: the profile adopted the first one, so it
-    // holds with a question. It makes no folder and deletes nothing.
+    // The mirror would copy from another local folder, and nothing is
+    // there: the change is refused.
     let moved = ctx.sandbox.root.join("moved-local");
-    ctx.allow_warning("Local root is missing; holding the profile until it returns");
-    cli.ok(&[
+    let before = read_string(&home.config_path())?;
+    let refused = cli.run(&[
         "profiles",
         "set",
         DEFAULT_PROFILE_ID,
         "--local",
         &moved.to_string_lossy(),
     ])?;
+    ensure!(
+        !refused.success()
+            && refused.stderr.contains("moved-local does not exist")
+            && read_string(&home.config_path())? == before,
+        "set took a folder that is not there for the mirror to copy from: {}",
+        refused.combined()
+    );
+
+    // The same path in the file. The profile adopted the first folder,
+    // so it holds with a question. It makes no folder and deletes
+    // nothing.
+    ctx.allow_warning("Local root is missing; holding the profile until it returns");
+    cli.config_set("localRoot", &moved.to_string_lossy())?;
     // The profile is composed again and parks: it says that its folder
     // is missing, and it asks. A profile that only starts again is not
     // that.
