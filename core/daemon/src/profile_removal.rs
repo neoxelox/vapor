@@ -19,7 +19,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -28,9 +28,10 @@ use vapor_shared::config::{VaporConfig, VaporConfigLoadResult};
 use vapor_shared::constants;
 
 use crate::config_reload::{FileStamp, file_stamp};
+use crate::left_cloud_folders::{Look, every_disk_folder, look_into};
 use crate::logging;
 use crate::profiles::{is_valid_profile_id, resolve_profiles};
-use crate::root_identity::{RootSide, stored_identity};
+use crate::root_identity::read_stored;
 
 /// What an order says. Its file name is the id of the profile; the rest
 /// helps to carry it out.
@@ -337,58 +338,55 @@ fn try_to_carry_out(
     delete_order(state_directory, profile_id).map_err(|error| WaitsFor::state(&error))
 }
 
-/// Puts back each object that a deletion of the profile took out of its
-/// cloud folder on a disk to compare, and that a stop left there. Only
-/// the state database says which folder the profile adopted, so this
-/// comes before the database goes. A disk that is away, or that does
-/// not answer, holds no removal: what waits on it stays there.
+/// Puts back each object that a deletion of the profile took out of a
+/// cloud folder on a disk to compare, and that a stop left there: in
+/// the folder that the profile has, and in each one that it left. Only
+/// the state database names them, so this comes before the database
+/// goes. A disk that is away, or that does not answer, holds no
+/// removal: what waits on it stays there.
 fn put_back_what_waits_in_the_cloud(state_directory: &Path, order: &RemovalOrder) {
-    if order.provider.as_deref() != Some(constants::provider::FILESYSTEM) {
-        return;
-    }
-    let Some(cloud_root) = order.cloud_root.clone() else {
-        return;
-    };
     let database =
         vapor_shared::runtime_paths::profile_database_path_in(state_directory, &order.profile_id);
-    let identity = match stored_identity(&database, RootSide::Cloud) {
-        Ok(Some(identity)) if !identity.is_empty() => identity,
-        // The profile never took a cloud folder.
-        Ok(_) => return,
+    let configured = order
+        .cloud_root
+        .as_deref()
+        .filter(|_| order.provider.as_deref() == Some(constants::provider::FILESYSTEM));
+    let folders = match read_stored(&database, |state_db| {
+        every_disk_folder(state_db, configured)
+    }) {
+        Ok(folders) => folders.unwrap_or_default(),
         Err(error) => {
-            log_cloud_folder_left(order, &error);
+            log_cloud_folder_left(order, None, &error);
             return;
         }
     };
-    let (done, ended) = mpsc::channel();
-    let profile_id = order.profile_id.clone();
-    let worker = std::thread::Builder::new()
-        .name("vapor-removal-sweep".to_string())
-        .spawn(move || {
-            let _ = done.send(vapor_providers::filesystem::end_comparisons_of_removed(
-                &profile_id,
-                &cloud_root,
-                &identity,
-            ));
-        });
-    let limit = Duration::from_secs(constants::profile::REMOVAL_DISK_WAIT_SECONDS);
-    let outcome = match worker {
-        Ok(_) => match ended.recv_timeout(limit) {
-            Ok(result) => result.map_err(|error| error.message),
-            Err(_) => Err("the disk does not answer".to_string()),
-        },
-        Err(error) => Err(error.to_string()),
-    };
-    if let Err(reason) = outcome {
-        log_cloud_folder_left(order, &reason);
+    let wait = Duration::from_secs(constants::profile::REMOVAL_DISK_WAIT_SECONDS);
+    let looks = look_into(&order.profile_id, &folders, wait);
+    // A folder that the user moved is looked for at two paths.
+    let ended: Vec<&str> = folders
+        .iter()
+        .zip(&looks)
+        .filter(|(_, look)| **look == Look::Over)
+        .map(|(folder, _)| folder.identity.as_str())
+        .collect();
+    for (folder, look) in folders.iter().zip(&looks) {
+        match look {
+            Look::Later(reason) | Look::NextStart(reason) | Look::NotReached(reason)
+                if !ended.contains(&folder.identity.as_str()) =>
+            {
+                log_cloud_folder_left(order, Some(&folder.cloud_root), reason);
+            }
+            _ => {}
+        }
     }
 }
 
-fn log_cloud_folder_left(order: &RemovalOrder, reason: &str) {
+fn log_cloud_folder_left(order: &RemovalOrder, cloud_root: Option<&str>, reason: &str) {
     logging::info(
-        "Could not look into the cloud folder of a removed profile; a file that a stopped deletion took out there to compare stays in the comparing area of its trash",
+        "Could not look into a cloud folder of a removed profile; a file that a stopped deletion took out there to compare stays in the comparing area of its trash",
         &[
             ("profile_id", order.profile_id.clone()),
+            ("cloud_root", cloud_root.unwrap_or_default().to_string()),
             ("reason", reason.to_string()),
         ],
     );

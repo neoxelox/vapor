@@ -195,8 +195,19 @@ struct TokenEndpointResponse {
     expires_in: u64,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    error_description: Option<String>,
+}
+
+/// The error code of an answer about a sign-in, for a message or the
+/// log: the code when it has the form of one, as `invalid_grant` has,
+/// and else words of Vapor. A server, or whoever sends a request to the
+/// redirect address, can write anything in that field, and in the
+/// description next to it, which no message holds.
+pub fn shown_error_code(code: &str) -> &str {
+    let has_the_form = (1..=40).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_');
+    if has_the_form { code } else { "unknown error" }
 }
 
 /// Exchanges an authorization code for tokens (PKCE grant).
@@ -273,11 +284,11 @@ fn token_request(
         ))
     })?;
     if let Some(error) = parsed.error {
+        let code = shown_error_code(&error);
         logging::warning(
             "OAuth token request rejected",
-            &[("error_code", error.clone())],
+            &[("error_code", code.to_string())],
         );
-        let description = parsed.error_description.unwrap_or_default();
         // Only an answer about the grant or the client means the sign-in
         // is gone. A server that is busy or limits the rate says so with
         // a 4xx too (`temporarily_unavailable`, `slow_down`), and a new
@@ -285,16 +296,18 @@ fn token_request(
         return Err(match error.as_str() {
             "invalid_grant" | "invalid_client" | "unauthorized_client" => {
                 ProviderError::authentication(format!(
-                    "authorization is no longer valid ({error}): {description}; run `vapor auth login`"
+                    "authorization is no longer valid ({code}); run `vapor auth login`"
                 ))
             }
             "temporarily_unavailable" | "server_error" | "slow_down" | "rate_limit_exceeded" => {
-                ProviderError::transient(format!("token endpoint is busy: {error}"))
+                ProviderError::transient(format!("token endpoint is busy: {code}"))
             }
             _ if response.status >= 500 || response.status == 429 => {
-                ProviderError::transient(format!("token endpoint failed: {error}"))
+                ProviderError::transient(format!("token endpoint failed: {code}"))
             }
-            _ => ProviderError::authentication(format!("token request rejected: {error}")),
+            _ => ProviderError::authentication(format!(
+                "token request rejected ({code}); run `vapor auth login`"
+            )),
         });
     }
     if parsed.access_token.is_empty() {
@@ -424,6 +437,65 @@ mod tests {
             .expect_err("invalid grant must fail");
         assert_eq!(error.kind, ProviderErrorKind::Authentication);
         assert!(error.message.contains("vapor auth login"));
+    }
+
+    #[test]
+    fn a_refused_token_request_names_the_code_and_no_text_of_the_server() {
+        let sign_in = "; run `vapor auth login`";
+        for (status, code, message) in [
+            (
+                400,
+                "invalid_grant",
+                format!("authorization is no longer valid (invalid_grant){sign_in}"),
+            ),
+            (
+                400,
+                "invalid_scope",
+                format!("token request rejected (invalid_scope){sign_in}"),
+            ),
+            (
+                400,
+                "slow_down",
+                "token endpoint is busy: slow_down".to_string(),
+            ),
+            (
+                503,
+                "backend_error",
+                "token endpoint failed: backend_error".to_string(),
+            ),
+            (
+                400,
+                "Bad token 1//rt of someone@example.test",
+                format!("token request rejected (unknown error){sign_in}"),
+            ),
+            (
+                503,
+                "someone@example.test",
+                "token endpoint failed: unknown error".to_string(),
+            ),
+        ] {
+            let transport = ScriptedHttpTransport::new();
+            transport.push_response(
+                status,
+                format!(
+                    r#"{{"error":"{code}","error_description":"Token 1//rt of someone@example.test"}}"#
+                ),
+            );
+            let error = refresh_tokens(&transport, "client", None, "1//rt", 0)
+                .expect_err("the endpoint refused");
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
+    fn a_code_is_shown_only_in_the_form_of_one() {
+        for code in ["invalid_grant", "access_denied"] {
+            assert_eq!(shown_error_code(code), code);
+        }
+        let long = "a".repeat(41);
+        for text in ["", "Access denied", "\u{1b}[31mred", "a@b", &long] {
+            assert_eq!(shown_error_code(text), "unknown error", "{text:?}");
+        }
     }
 
     #[test]

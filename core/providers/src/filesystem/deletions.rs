@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use super::comparing::ComparingArea;
 use super::{
     FilesystemProvider, cloud_trash_day, hex_of, holds_what_was_seen, marker_identity,
     unlisted_object,
@@ -440,6 +441,22 @@ impl FilesystemProvider {
         is_of_the_root(record, root, held.as_deref())
     }
 
+    /// The one line for a record of a deletion in another cloud folder
+    /// than the one that the profile syncs now.
+    fn log_in_a_left_folder(&self, record: &DiskDeletion) {
+        if a_look_finds(&self.comparing, record) {
+            crate::logging::info(
+                "Ended the comparison of a deletion in a cloud folder that the profile left; an object that still waits there goes back to its path",
+                &[("path", record.path().to_string())],
+            );
+        } else {
+            deletion_checks::log_left_in_the_trash(
+                record.path(),
+                "the profile syncs another cloud folder now",
+            );
+        }
+    }
+
     fn end_a_lost_comparison(
         &self,
         record: &DiskDeletion,
@@ -452,12 +469,7 @@ impl FilesystemProvider {
             }
         };
         if !self.is_of_the_root(record, root) {
-            // The file is outside the cloud folder that the profile
-            // syncs now, and Vapor writes nothing there.
-            deletion_checks::log_left_in_the_trash(
-                &taken_out.path,
-                "the profile syncs another cloud folder now",
-            );
+            self.log_in_a_left_folder(record);
             return Ok(());
         }
         let Some(place) = &taken_out.place else {
@@ -513,10 +525,7 @@ impl FilesystemProvider {
         root: &Path,
     ) -> Result<(), ProviderError> {
         if !self.is_of_the_root(record, root) {
-            deletion_checks::log_left_in_the_trash(
-                &taken.path,
-                "the profile syncs another cloud folder now",
-            );
+            self.log_in_a_left_folder(record);
             return Ok(());
         }
         let Some(place) = &taken.place else {
@@ -572,39 +581,78 @@ impl FilesystemProvider {
     }
 }
 
-/// Puts back what a deletion of the profile `profile_id`, which is
-/// gone for good, took out of the cloud folder `cloud_root` to compare,
-/// as [`FilesystemProvider::sweep_comparing`] does at a start: no run of
-/// the profile comes after this one. It acts only in the folder whose
-/// marker holds `adopted_identity`, and not while a provider of the
-/// profile still lives in this process. The error says why something
-/// that waits there stays there.
-pub fn end_comparisons_of_removed(
+/// Puts back what a stopped deletion of the profile `profile_id` took
+/// out of the cloud folder `cloud_root` to compare, as
+/// [`FilesystemProvider::sweep_comparing`] does at a start: for a folder
+/// that no run of the profile syncs any more. It acts only in the folder
+/// whose marker holds `identity`, and it makes no folder at that path
+/// and no marker. Returns whether nothing of the profile waits there any
+/// more: an entry of a provider that still lives in this process stays.
+/// The error says why nobody knows that. It is permanent when another
+/// look of this process would come to the same.
+pub fn put_back_in_a_left_folder(
     profile_id: &str,
     cloud_root: &str,
-    adopted_identity: &str,
-) -> Result<(), ProviderError> {
+    identity: &str,
+) -> Result<bool, ProviderError> {
     put_back_what_was_taken(
         &FilesystemProvider::for_profile(profile_id),
         cloud_root,
-        adopted_identity,
+        identity,
     )
 }
 
 fn put_back_what_was_taken(
     provider: &FilesystemProvider,
     cloud_root: &str,
-    adopted_identity: &str,
-) -> Result<(), ProviderError> {
-    let found = crate::Provider::take_cloud_root(provider, cloud_root, Some(adopted_identity))?;
-    if found.as_deref() != Some(adopted_identity) {
+    identity: &str,
+) -> Result<bool, ProviderError> {
+    if !provider.comparing.install_is_stored() {
+        return Err(ProviderError::permanent(
+            "vapor.json holds no device id, which names the folder of this install there",
+        ));
+    }
+    let found = crate::Provider::take_cloud_root(provider, cloud_root, Some(identity))?;
+    if found.as_deref() != Some(identity) {
         return Err(ProviderError::cloud_root_unavailable(format!(
             "the folder at {cloud_root} is not the cloud folder that the profile synced"
         )));
     }
-    provider
-        .sweep_comparing(&provider.canonical_root()?)
-        .map_err(|error| ProviderError::permanent(error.to_string()))
+    empty_the_comparing_area(provider, &provider.canonical_root()?)
+}
+
+/// Sweeps the comparing area of `root`, which `provider` took, and says
+/// whether nothing is left in it. A disk that leaves meanwhile reads as
+/// an empty area, so the answer counts only while the root is there
+/// after the listing.
+fn empty_the_comparing_area(
+    provider: &FilesystemProvider,
+    root: &Path,
+) -> Result<bool, ProviderError> {
+    let is_empty = provider
+        .sweep_comparing(root)
+        .and_then(|()| provider.comparing.holds_no_entry(root));
+    if !provider.holds_the_root_it_took(root) {
+        return Err(ProviderError::cloud_root_unavailable(format!(
+            "the cloud folder at {} went away",
+            root.display()
+        )));
+    }
+    is_empty.map_err(|error| ProviderError::permanent(error.to_string()))
+}
+
+/// Whether a look into the cloud folder of `record`, which the profile
+/// left, finds what the deletion took out. The engine noted the folder
+/// by the identity of its marker, and a look reads the folder of this
+/// install only: an entry that an earlier device id made stays there.
+fn a_look_finds(comparing: &ComparingArea, record: &DiskDeletion) -> bool {
+    let (root, root_id) = record.root();
+    let root = Path::new(root);
+    root_id.is_some_and(|identity| !identity.is_empty())
+        && comparing.install_is_stored()
+        && record
+            .place()
+            .is_none_or(|place| root.join(place).starts_with(comparing.folder(root)))
 }
 
 /// The one line for a record that did not note where its object went:
@@ -1664,35 +1712,111 @@ mod tests {
         assert!(in_the_comparing_area(&cloud).is_empty());
     }
 
-    /// A removed profile has no next run. Its removal puts the object
-    /// back, in the cloud folder that the profile adopted and in no
-    /// other one.
+    /// A folder that the profile left, or the one of a removed profile,
+    /// has no next run. A look there puts the object back, in the folder
+    /// that carries the identity and in no other one.
     #[test]
-    fn the_removal_of_a_profile_puts_back_what_a_stopped_deletion_took_out() {
+    fn a_look_into_a_left_folder_puts_back_what_a_stopped_deletion_took_out() {
         let cloud = cloud(true);
         write(&cloud, "a.txt", b"a", 1_000);
         let ending = run_of(&cloud, "device-a", true);
         take_out_by(&ending, &cloud, "a.txt", &seen(&cloud, "a.txt"), false);
-        drop(ending);
-        let provider = || provider_on(&cloud.root).of_install("device-a", true, "default");
-        let remove = |identity: &str| {
-            put_back_what_was_taken(&provider(), &cloud.root.to_string_lossy(), identity)
+        let provider = |device_id_is_stored| {
+            provider_on(&cloud.root).of_install("device-a", device_id_is_stored, "default")
         };
+        let look_with = |provider: &FilesystemProvider, identity: &str| {
+            put_back_what_was_taken(provider, &cloud.root.to_string_lossy(), identity)
+        };
+        let look = |identity: &str| look_with(&provider(true), identity);
 
-        remove("another-folder").expect_err("not the folder of the profile");
+        assert!(
+            !look(&cloud.identity).expect("a look"),
+            "the deletion can still run"
+        );
+        drop(ending);
+        // An id of one run finds no entry of an earlier one.
+        look_with(&provider(false), &cloud.identity).expect_err("no stored device id");
+        let marker = cloud
+            .root
+            .join(vapor_shared::constants::provider::ROOT_MARKER_FILE_NAME);
+        let marked = fs::read(&marker).expect("marker");
+        look("another-folder").expect_err("not the folder of the profile");
+        assert_eq!(fs::read(&marker).expect("marker"), marked);
         assert_eq!(in_the_comparing_area(&cloud), vec![b"a".to_vec()]);
 
         // Its folder there cannot be read: the caller hears of it.
-        let folder = provider().comparing.folder(&cloud.root);
+        let folder = provider(true).comparing.folder(&cloud.root);
         let aside = cloud.root.join(".vapor").join("aside");
         fs::rename(&folder, &aside).expect("aside");
         fs::write(&folder, b"no folder").expect("a file in its place");
-        remove(&cloud.identity).expect_err("the entry stays there");
+        look(&cloud.identity).expect_err("the entry stays there");
         fs::remove_file(&folder).expect("the file");
         fs::rename(&aside, &folder).expect("back");
 
-        remove(&cloud.identity).expect("put back");
+        // The disk is away: the look makes no folder at its path.
+        let before_it_left = provider(true);
+        let away = cloud.root.with_extension("away");
+        fs::rename(&cloud.root, &away).expect("away");
+        look_with(&before_it_left, &cloud.identity).expect_err("no folder there");
+        assert!(!cloud.root.exists());
+        fs::rename(&away, &cloud.root).expect("back");
+
+        // It leaves after the look took it, and another disk can come to
+        // its path: neither says that nothing waits.
+        let took_it = provider(true);
+        crate::Provider::take_cloud_root(
+            &took_it,
+            &cloud.root.to_string_lossy(),
+            Some(&cloud.identity),
+        )
+        .expect("taken");
+        let root = took_it.canonical_root().expect("root");
+        fs::rename(&cloud.root, &away).expect("away");
+        for another_disk in [false, true] {
+            if another_disk {
+                fs::create_dir(&cloud.root).expect("another disk");
+            }
+            let error = empty_the_comparing_area(&took_it, &root).expect_err("it went away");
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::CloudRootUnavailable
+            );
+        }
+        fs::remove_dir(&cloud.root).expect("the other disk leaves");
+        fs::rename(&away, &cloud.root).expect("back");
+
+        assert!(look(&cloud.identity).expect("a look"));
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"a");
         assert!(in_the_comparing_area(&cloud).is_empty());
+    }
+
+    /// The user hears that an object stays only where no look finds it.
+    #[test]
+    fn a_look_finds_an_entry_of_this_install_in_a_folder_with_an_identity() {
+        let of = |device_id: &str, stored| ComparingArea::of_install(device_id, stored, "default");
+        let now = of("device-b", true);
+        let root = Path::new("/cloud-before");
+        let record = |root_id: Option<&str>, place: Option<&Path>| {
+            let text = &records_of_each_kind(root, 1)[0];
+            let Ok(DiskDeletion::DeletionCheck(mut taken)) = serde_json::from_str(text) else {
+                panic!("the first record is of a deletion");
+            };
+            taken.root_id = root_id.map(str::to_string);
+            taken.place = place.map(|place| {
+                let place = place.strip_prefix(root).expect("in the cloud folder");
+                place.to_string_lossy().into_owned()
+            });
+            DiskDeletion::DeletionCheck(taken)
+        };
+        let of_now = now.folder(root).join("run-0/a.txt");
+        let of_before = of("device-a", true).folder(root).join("run-0/a.txt");
+        assert!(a_look_finds(&now, &record(Some("id"), Some(&of_now))));
+        assert!(a_look_finds(&now, &record(Some("id"), None)));
+        assert!(!a_look_finds(&now, &record(Some("id"), Some(&of_before))));
+        assert!(!a_look_finds(&now, &record(None, Some(&of_now))));
+        assert!(!a_look_finds(
+            &of("device-b", false),
+            &record(Some("id"), Some(&of_now))
+        ));
     }
 }

@@ -74,25 +74,6 @@ are never reused.
         Unicode forms, on each OS that ships, after a parity review; the
         check runs on such a volume; and a test on a case-sensitive
         APFS volume shows that nothing lands in the hidden folder.
-- [ ] P-97 Put a deleted file back that stays hidden in a cloud folder on
-      a disk after the profile leaves that folder. Vapor moves a file
-      that it deletes there to a hidden place first, and compares it with
-      what the user deleted. A profile that gets another provider, or
-      another folder on a disk, before that comparison ends never ends
-      it. The file is then in no list of the trash, and the user finds it
-      only by hand.
-      - Seen: in the review of the change of the provider of a profile,
-        by a read of the code. The change of the folder does the same
-        without that change.
-      - The place: `.vapor/cloud-trash/comparing/<install>/<profile>/` in
-        the cloud folder that the profile left (`data-flow.md`, "The
-        comparing area"). A return of the same profile to that folder
-        puts the file back today. The removal of a profile does it too,
-        but only in the cloud folder that the profile has at that time.
-      - Done when: the file is back at its name, or next to it, after the
-        profile adopted its new cloud folder, by a worker and with no
-        replace; a test shows it for another provider and for another
-        folder on a disk.
 - [ ] P-98 Read the ignore files inside a folder such as `build` or
       `dist` when the user's rules let that folder sync. Today Vapor
       reads none there, so a file that a `.gitignore` in it hides goes to

@@ -160,6 +160,20 @@ pub mod state {
     /// judges from them whether two profiles on one local folder have
     /// cloud folders that hold each other, before a provider answers.
     pub const CLOUD_ROOT_ANCESTRY_KEY: &str = "root_identity.cloud_ancestry";
+    /// The cloud folders on a disk that the profile left, one entry for
+    /// each, with a hash of the identity of the folder appended: a file
+    /// that a stopped deletion took out there still goes back to its
+    /// name (`docs/architecture/data-flow.md` §The end of a compared
+    /// deletion).
+    pub const LEFT_CLOUD_FOLDER_KEY_PREFIX: &str = "root_identity.cloud_left.";
+    /// How often a profile looks again into a cloud folder that it left
+    /// and that is away.
+    pub const LEFT_CLOUD_FOLDER_LOOK_INTERVAL_SECONDS: u64 = 1_800;
+    /// How long after the change the last look into such a folder comes.
+    pub const LEFT_CLOUD_FOLDER_RETENTION_MILLIS: u64 = 30 * 24 * 60 * 60 * 1_000;
+    /// How long a look waits for the disks of the folders that the
+    /// profile left.
+    pub const LEFT_CLOUD_FOLDER_WAIT_SECONDS: u64 = 5;
     /// The one-way mode and the pair of roots the user acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
     /// The mirror, as an acknowledgement names it, whose first contact
@@ -631,7 +645,7 @@ pub mod profile {
     /// How often it looks meanwhile.
     pub const REMOVAL_LOOK_MILLIS: u64 = 100;
     /// How long a removal waits for a disk of the profile: for the list
-    /// of what its trash holds, and for the cloud folder that gets back
+    /// of what its trash holds, and for the cloud folders that get back
     /// what a stopped deletion took out.
     pub const REMOVAL_DISK_WAIT_SECONDS: u64 = 5;
 }

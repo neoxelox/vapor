@@ -207,6 +207,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: new_cloud_folder_path,
         },
         Scenario {
+            id: "S259",
+            name: "left-cloud-folder-gets-its-file-back",
+            proves: "a file that a stopped deletion took out in a cloud folder on a disk goes back to its name, or next to the file that has the name, after vapor profiles set gave the profile another cloud folder: while the daemon runs, and at a later start when the disk was away at the change, with no folder made at its path meanwhile",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: left_cloud_folder_gets_its_file_back,
+        },
+        Scenario {
             id: "S94",
             name: "changed-local-folder",
             proves: "a profile whose local folder changes keeps its sync index and its queue until the user answers: a path that is set back loses nothing, and after reattach no intent of the folder before is tried, no index row names it, the two sides merge, and nothing is deleted",
@@ -1870,6 +1878,122 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// What a stop in the middle of a deletion leaves: the file is in the
+/// comparing area of this install and `profile` in the cloud folder
+/// `cloud`, under its path. Returns where it is.
+fn left_by_a_stopped_deletion(
+    ctx: &Ctx,
+    cloud: &Path,
+    profile: &str,
+    path: &str,
+    contents: &str,
+) -> Result<PathBuf, Failure> {
+    let config: serde_json::Value = serde_json::from_str(&read_string(&ctx.primary.config_path())?)
+        .map_err(|error| Failure::new(format!("vapor.json: {error}")))?;
+    let install = config["deviceId"]
+        .as_str()
+        .and_then(vapor_shared::runtime_paths::volume_trash_scope)
+        .ok_or_else(|| Failure::new("vapor.json holds no device id"))?;
+    let taken = vapor_providers::filesystem::cloud_trash_root(cloud)
+        .join(vapor_shared::constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY)
+        .join(install)
+        .join(profile)
+        .join("0123456789abcdef-0")
+        .join(path);
+    write_file(&taken, contents)?;
+    Ok(taken)
+}
+
+fn left_cloud_folder_gets_its_file_back(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let set_cloud = |cloud: &Path| {
+        cli.ok(&[
+            "profiles",
+            "set",
+            DEFAULT_PROFILE_ID,
+            "--cloud",
+            &cloud.to_string_lossy(),
+        ])
+        .map(|_| ())
+    };
+
+    // The daemon runs, and the profile leaves the folder.
+    let stopped = |ctx: &Ctx, cloud: &Path, path: &str| {
+        left_by_a_stopped_deletion(ctx, cloud, DEFAULT_PROFILE_ID, path, "taken out\n")
+    };
+    stopped(ctx, &home.cloud, "docs/gone.txt")?;
+    let name_is_taken = stopped(ctx, &home.cloud, "kept.txt")?;
+    let second = ctx.sandbox.root.join("cloud-second");
+    set_cloud(&second)?;
+    ctx.wait_exists(&second.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("docs/gone.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&name_is_taken, CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.cloud.join("docs/gone.txt"))? == "taken out\n"
+            && read_string(&home.cloud.join("kept.txt"))? == "kept\n",
+        "a file of the folder that the profile left is not as it was"
+    );
+    let beside = fs::read_dir(&home.cloud)?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("kept~restored-")
+                && read_string(&entry.path()).is_ok_and(|text| text == "taken out\n")
+        })
+        .count();
+    ensure!(
+        beside == 1,
+        "the file whose name is taken is not next to it"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The disk of the second folder is away when the profile leaves it.
+    ctx.stop_daemon(first)?;
+    stopped(ctx, &second, "later.txt")?;
+    let away = ctx.sandbox.root.join("cloud-away");
+    fs::rename(&second, &away)?;
+    let third = ctx.sandbox.root.join("cloud-third");
+    set_cloud(&third)?;
+    let without_the_disk = ctx.start_daemon()?;
+    ctx.wait_exists(&third.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(without_the_disk)?;
+    ensure!(
+        !second.exists() && !away.join("later.txt").exists(),
+        "the daemon made a folder where the disk was"
+    );
+    fs::rename(&away, &second)?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&second.join("later.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for path in ["docs/gone.txt", "later.txt"] {
+        ensure!(
+            !home.local.join(path).exists() && !third.join(path).exists(),
+            "{path} of a folder that the profile left came into the profile"
+        );
+    }
+
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    let report = oracle.compare(&home.local, &third)?;
+    ensure!(report.is_clean(), "{}", report.summary(10));
+    ctx.set_oracle(OracleMode::Skip(
+        "the profile ends on another cloud folder; compared explicitly above".to_string(),
+    ));
+    Ok(())
+}
+
 fn a_mode_set_from_an_app_gives_its_question(ctx: &mut Ctx) -> Result<(), Failure> {
     use vapor_shared::constants::decision::{KIND_ONE_WAY_MODE, OPTION_ENABLE};
     let home = ctx.primary.clone();
@@ -2425,19 +2549,11 @@ fn profile_removed_while_another_syncs(ctx: &mut Ctx) -> Result<(), Failure> {
     fs::remove_file(work_cloud.join("gone.txt"))?;
     ctx.wait_absent(&work_local.join("gone.txt"), CONVERGE_TIMEOUT)?;
 
-    // What a stop in the middle of a deletion leaves: the file is in
-    // the comparing area of this install and profile, under its path.
-    let config: serde_json::Value = serde_json::from_str(&read_string(&home.config_path())?)
-        .map_err(|error| Failure::new(format!("vapor.json: {error}")))?;
-    let install = config["deviceId"]
-        .as_str()
-        .and_then(vapor_shared::runtime_paths::volume_trash_scope)
-        .ok_or_else(|| Failure::new("vapor.json holds no device id"))?;
-    write_file(
-        &vapor_providers::filesystem::cloud_trash_root(&work_cloud)
-            .join(vapor_shared::constants::provider::CLOUD_TRASH_COMPARING_DIRECTORY)
-            .join(install)
-            .join("work/0123456789abcdef-0/stopped.txt"),
+    left_by_a_stopped_deletion(
+        ctx,
+        &work_cloud,
+        "work",
+        "stopped.txt",
         "taken out to compare\n",
     )?;
 
