@@ -425,9 +425,13 @@ pub struct ProfileStatus {
     /// `vapor auth login --profile <id>`; queued work is kept.
     #[serde(default)]
     pub sign_in_required: bool,
-    /// The disk of the local folder is full at the first contact, and
-    /// only a root marker would tell the folder from another one: sync
-    /// waits until the disk has room. `run.reason` says so in words.
+    /// The local folder takes no root marker, and nothing else tells it
+    /// from another folder: sync waits until it takes the marker.
+    /// `run.reason` says why in words.
+    #[serde(default)]
+    pub local_root_unknown: bool,
+    /// The cause of `local_root_unknown` is a disk with no room for the
+    /// marker: sync waits until the disk has room.
     #[serde(default)]
     pub local_root_full: bool,
     /// How many entries on this device the ignore rules keep out of

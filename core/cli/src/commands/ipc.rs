@@ -928,6 +928,7 @@ mod tests {
   },
   "suspended": false,
   "signInRequired": true,
+  "localRootUnknown": false,
   "localRootFull": false,
   "waitingForWriter": {
     "local": 0,

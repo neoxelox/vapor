@@ -35,6 +35,11 @@ use crate::state_db::{DurableStateDb, StateDbError};
 pub enum RootStatus {
     /// Present and carrying the recorded identity (or just adopted).
     Ready,
+    /// The profile held for a local root that nothing told from another
+    /// folder ([`RootStatus::Unknown`]), and the folder at its path has
+    /// a marker now. The profile takes it as an answer takes a folder:
+    /// from an empty index, with a merge that deletes nothing.
+    Taken,
     /// Not there. Waited for; never re-created once adopted.
     Missing,
     /// Present, but not the root the profile adopted. `found` and
@@ -47,11 +52,55 @@ pub enum RootStatus {
     /// Could not be asked (a network failure, a permission); nothing
     /// changes until it can be.
     Unreachable(String),
-    /// A local root of a first contact that holds no marker for want of
-    /// room, and that nothing else tells from another folder: its volume
-    /// keeps no creation time for it and has no mark. The profile waits
-    /// for room, and says why.
-    Full(String),
+    /// A local root that takes no marker, and that nothing else tells
+    /// from another folder: its volume keeps no creation time for it and
+    /// has no mark. Another disk at its path would read as the same root,
+    /// and its files as deletions. The profile syncs nothing until the
+    /// folder takes its marker, and says why.
+    Unknown(UnknownRoot),
+}
+
+/// Why a profile cannot tell its local root from another folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownRoot {
+    /// In words for the user, with what ends the wait.
+    pub reason: String,
+    /// The disk has no room for the marker.
+    pub full: bool,
+}
+
+impl UnknownRoot {
+    /// `cause`: why the marker could not be written, or `None` when no
+    /// write was tried.
+    fn no_marker(root: &Path, cause: Option<&str>) -> Self {
+        let marker = match cause {
+            Some(cause) => format!("it cannot write its marker there ({cause})"),
+            None => "the folder has no marker of Vapor".to_string(),
+        };
+        Self {
+            reason: format!(
+                "Vapor cannot tell the local folder {} from another one: {marker}, and the disk \
+                 gives the folder no creation time and no serial number. Nothing syncs until \
+                 the folder takes the marker one time. Make the folder writable once (on a \
+                 card, turn off the write protection); after that it can be read-only. If the \
+                 disk can never be written, choose another folder",
+                root.display()
+            ),
+            full: false,
+        }
+    }
+
+    fn no_room(root: &Path) -> Self {
+        Self {
+            reason: format!(
+                "the disk is full: Vapor needs a little room on the disk of the local folder {} \
+                 to mark it as the folder of this profile. Free some room on the disk; \
+                 Vapor tries again on its own",
+                root.display()
+            ),
+            full: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,10 +133,11 @@ impl RootSide {
 }
 
 /// The identity a profile recorded for one side. An empty string means
-/// the side was adopted with no identity: a backend without one, or a
-/// local root whose marker did not fit, which is known by its folder
-/// ([`recorded_local_folder`]) where its volume keeps a creation time
-/// for it or has a mark.
+/// the side has no identity: a backend without one, or a local root
+/// whose marker could not be written. Such a local root is known by its
+/// folder ([`recorded_local_folder`]). With no record of the folder
+/// either, the profile adopted nothing and holds
+/// ([`local_root_is_unknown`]).
 pub fn recorded_identity(
     state_db: &DurableStateDb,
     side: RootSide,
@@ -147,8 +197,9 @@ fn recorded_place(
 /// When the profile adopted its root at another path, everything that
 /// it holds about the files of that folder goes in the same write
 /// ([`DurableStateDb::forget_the_local_folder`]). Returns whether it
-/// did. The folder at `root` is the adopted one when this is called:
-/// the user answered for it, or it carries the recorded marker.
+/// did. The folder at `root` is the one of the profile when this is
+/// called: the user answered for it, it carries the recorded marker, or
+/// the profile holds for it until it takes its marker.
 pub fn settle_local_path(
     state_db: &mut DurableStateDb,
     root: &Path,
@@ -600,16 +651,62 @@ pub fn recorded_local_folder(state_db: &DurableStateDb) -> Result<Option<String>
         .map(|entry| entry.value))
 }
 
-/// Whether the profile adopted its local root with no marker and no
-/// record of its folder: a root of a build before, or a read-only top
-/// folder with no creation time on a volume with no mark. Only a look
-/// at the folder tells it from another one, and none vouches for it
-/// until a look has read it.
-pub fn local_root_known_by_nothing(state_db: &DurableStateDb) -> Result<bool, StateDbError> {
+/// Whether the profile holds for a local root that nothing tells from
+/// another folder ([`RootStatus::Unknown`]): a folder was at the path,
+/// and it has no marker and nothing that the profile could record of
+/// it. The record outlives a restart, so the hold does too, and a
+/// folder that leaves is waited for and not made again.
+pub fn local_root_is_unknown(state_db: &DurableStateDb) -> Result<bool, StateDbError> {
     Ok(
         recorded_identity(state_db, RootSide::Local)?.is_some_and(|identity| identity.is_empty())
             && recorded_local_folder(state_db)?.is_none(),
     )
+}
+
+/// Makes the next look at `root` a first contact when the profile holds
+/// for a local root at another path ([`local_root_is_unknown`]). It
+/// adopted no folder there, and the user chose this one in its place, so
+/// nothing is asked about it. What the profile holds about the files of
+/// the path before goes in the same write, with what the user confirmed
+/// for a mirror of that path. A confirmation for the mirror of `mode`,
+/// this path, and `cloud_root` stays.
+///
+/// Only a path that leads to another folder now is another path. One
+/// that leads to no folder can be the same one with its disk away, and a
+/// folder has another name after its capitals changed or a folder above
+/// it became a link: the hold stands.
+pub fn leave_an_unknown_local_root(
+    state_db: &mut DurableStateDb,
+    mode: vapor_shared::SyncMode,
+    root: &Path,
+    cloud_root: &str,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let folder = |path: &Path| {
+        vapor_shared::paths::canonicalize(path)
+            .ok()
+            .filter(|folder| folder.is_dir())
+    };
+    let Some(place) = recorded_place(state_db, RootSide::Local)? else {
+        return Ok(());
+    };
+    let Some(chosen) = folder(root) else {
+        return Ok(());
+    };
+    if folder(Path::new(&place)).as_ref() == Some(&chosen) || !local_root_is_unknown(state_db)? {
+        return Ok(());
+    }
+    state_db.in_one_write(|state_db| {
+        state_db.delete_state(RootSide::Local.state_key())?;
+        // The path before goes too: with it, a hold that starts at this
+        // path would read as one for the path before until the runtime
+        // records this one.
+        state_db.delete_state(RootSide::Local.place_key())?;
+        state_db.forget_the_local_folder(now)?;
+        crate::one_way::end_acknowledgement_of_another_mirror(
+            state_db, mode, &chosen, cloud_root, now,
+        )
+    })
 }
 
 /// Why a worker could not write the marker of a local root, and what
@@ -638,25 +735,15 @@ impl NoMarker {
         })
     }
 
-    /// A folder with nothing that tells it from another one, on a volume
-    /// that can take its marker once it has room: the profile waits for
-    /// the room. One whose volume can never take it (read-only) is
-    /// adopted with nothing to compare.
-    pub fn waits_for_room(&self) -> bool {
-        self.full && self.folder.is_none()
+    /// Why nothing tells the folder at `root` from another one, or
+    /// `None` when its record does.
+    pub fn unknown(&self, root: &Path) -> Option<UnknownRoot> {
+        match (&self.folder, self.full) {
+            (Some(_), _) => None,
+            (None, true) => Some(UnknownRoot::no_room(root)),
+            (None, false) => Some(UnknownRoot::no_marker(root, Some(&self.cause))),
+        }
     }
-}
-
-/// Why a profile waits at its first contact with a local root whose disk
-/// is full and that has nothing but a marker to tell it from another
-/// folder.
-pub fn local_root_full_reason(root: &Path) -> String {
-    format!(
-        "the disk is full: Vapor needs a little room on the disk of the local folder {} \
-         to mark it as the folder of this profile. Free some room on the disk; \
-         Vapor tries again on its own",
-        root.display()
-    )
 }
 
 /// What a record of [`what_tells_the_folder`] knows the folder by, as
@@ -670,20 +757,18 @@ fn known_by(folder: &str) -> (&'static str, String) {
     ("known_by", by.to_string())
 }
 
-/// The log line of a local root that is adopted with no marker.
+/// The log line of a local root that is adopted by its folder, with no
+/// marker.
 fn note_no_marker(root: &Path, no_marker: &NoMarker) {
-    let path = ("path", root.display().to_string());
-    let error = ("error", no_marker.cause.clone());
-    match &no_marker.folder {
-        Some(folder) => crate::logging::warning(
-            "Cannot write the root marker into the local root; Vapor knows the folder without it, and tries the marker again at each check",
-            &[path, error, known_by(folder)],
-        ),
-        None => crate::logging::warning(
-            "Cannot write the root marker into the local root, its volume keeps no creation time for it, and the volume has no mark; replacement detection is off for it",
-            &[path, error],
-        ),
-    }
+    let mut fields = vec![
+        ("path", root.display().to_string()),
+        ("error", no_marker.cause.clone()),
+    ];
+    fields.extend(no_marker.folder.as_deref().map(known_by));
+    crate::logging::warning(
+        "Cannot write the root marker into the local root; Vapor knows the folder without it, and tries the marker again at each check",
+        &fields,
+    );
 }
 
 /// Records the local root that a worker adopted: the identity of its
@@ -1060,10 +1145,11 @@ pub enum LocalRootTask {
     /// folder can have taken its place since: the user did not answer
     /// for that one, and it is only read.
     Reattach(FoundFolder),
-    /// Write the marker that the adopted root could not take, into the
-    /// folder that the profile recorded ([`recorded_local_folder`]) and
-    /// into no other one. With none recorded, into the folder that is
-    /// there: a build before kept no record of it.
+    /// Write the marker that the root could not take, into the folder
+    /// that the profile recorded ([`recorded_local_folder`]) and into no
+    /// other one. With none recorded, only into a folder that nothing
+    /// tells from another one either: the empty folder under the mount
+    /// point of a disk that left has a creation time.
     Mark(Option<String>),
 }
 
@@ -1332,9 +1418,7 @@ pub fn look_at_local_root(
         // for the tick to judge.
         (LocalRootTask::Mark(recorded), LocalRootFolder::There) => {
             match there(read_marker_seen(root)) {
-                LocalRootLook::Unmarked(folder) if recorded.is_none() || folder == recorded => {
-                    adopt_the_same(folder)
-                }
+                LocalRootLook::Unmarked(folder) if folder == recorded => adopt_the_same(folder),
                 look => look,
             }
         }
@@ -1399,9 +1483,8 @@ pub fn local_check_task(
             first_contact: true,
         },
         Some(identity) if identity.is_empty() => match recorded_local_folder(state_db)? {
-            // A root with no record of its folder takes any folder at the
-            // path but the one that a waiting answer made: that one is
-            // only read, and the answer gives it its marker.
+            // The folder that a waiting answer made is only read: the
+            // answer gives it its marker.
             None if local_creation(state_db, root)?.is_some() => read,
             folder => LocalRootTask::Mark(folder),
         },
@@ -1435,15 +1518,12 @@ pub fn settle_local_look(
         (Some(_), LocalRootLook::Unmarked(_)) => local_creation(state_db, root)?.is_some(),
         _ => false,
     };
-    // A root with no marker is the folder that the profile recorded.
-    // One that a build before adopted with no record is any folder at
-    // the path but one that an answer made, and the profile keeps no
-    // index of it once it gets a marker or a record: nothing told it
-    // from another folder before.
-    let is_the_folder = |found: &Option<String>| match &folder {
-        Some(folder) => found.as_ref() == Some(folder),
-        None => !made_by_an_answer,
-    };
+    // A root with no marker is the folder that the profile recorded. One
+    // that nothing tells from another folder has no record, and a folder
+    // with a creation time or a mark is not it. Nor is the one that an
+    // answer made.
+    let is_the_folder =
+        |found: &Option<String>| *found == folder && (folder.is_some() || !made_by_an_answer);
     match (recorded, look) {
         // The folder of a first contact: making it is the work of Vapor,
         // and the next check tries again. The profile lost no folder, so
@@ -1466,11 +1546,6 @@ pub fn settle_local_look(
             "the path of the local root leads to {} now",
             path.display()
         ))),
-        // A first contact on a full disk, with a folder that nothing but
-        // a marker tells from another one: the profile waits for room.
-        (None, LocalRootLook::Adopted(Err(no_marker))) if no_marker.waits_for_room() => {
-            Ok(RootStatus::Full(local_root_full_reason(root)))
-        }
         (None, LocalRootLook::Adopted(adopted)) => {
             state_db.in_one_write(|state_db| record_local_root(state_db, &adopted, now))?;
             match &adopted {
@@ -1481,7 +1556,12 @@ pub fn settle_local_look(
                         ("root_id", seen.root_id.clone()),
                     ],
                 ),
-                Err(no_marker) => note_no_marker(root, no_marker),
+                Err(no_marker) => {
+                    if let Some(unknown) = no_marker.unknown(root) {
+                        return Ok(RootStatus::Unknown(unknown));
+                    }
+                    note_no_marker(root, no_marker);
+                }
             }
             Ok(RootStatus::Ready)
         }
@@ -1499,14 +1579,17 @@ pub fn settle_local_look(
         (Some(_), LocalRootLook::Present(Ok(seen)) | LocalRootLook::Adopted(Ok(seen)))
             if no_marker && is_the_folder(&seen.folder) =>
         {
-            let keeps_the_index = folder.is_some();
+            let known = folder.is_some();
             let dropped = state_db.in_one_write(|state_db| {
                 record_local_root(state_db, &Ok(seen.clone()), now)?;
-                if keeps_the_index {
-                    Ok(0)
-                } else {
-                    state_db.forget_the_sync_index()
+                if known {
+                    return Ok(0);
                 }
+                // Nothing told this folder from another one before, so
+                // what the profile holds about its files, and what the
+                // user confirmed for a mirror, can be about another one.
+                merge_after_an_answer(state_db, now)?;
+                state_db.forget_the_sync_index()
             })?;
             crate::logging::info(
                 "The local root holds its root marker now",
@@ -1516,40 +1599,33 @@ pub fn settle_local_look(
                     ("dropped_index_rows", dropped.to_string()),
                 ],
             );
-            Ok(RootStatus::Ready)
+            Ok(if known {
+                RootStatus::Ready
+            } else {
+                RootStatus::Taken
+            })
         }
-        // A root known by nothing takes no folder here: only its own
-        // look, which tries to mark the folder, drops the index for it.
-        (Some(_), LocalRootLook::Unmarked(found))
-            if no_marker && folder.is_some() && is_the_folder(&found) =>
+        (Some(_), LocalRootLook::Unmarked(found)) if no_marker && is_the_folder(&found) => {
+            Ok(match folder {
+                Some(_) => RootStatus::Ready,
+                // The look of an answer, which tried no marker here.
+                None => RootStatus::Unknown(UnknownRoot::no_marker(root, None)),
+            })
+        }
+        // The marker still does not fit.
+        (Some(_), LocalRootLook::Adopted(Err(still)))
+            if no_marker && is_the_folder(&still.folder) =>
         {
-            Ok(RootStatus::Ready)
-        }
-        // The marker still does not fit. A root that a build before
-        // adopted with no record is known by its folder from now on.
-        (Some(_), LocalRootLook::Adopted(Err(still))) if no_marker => {
-            match (&folder, still.folder) {
-                (None, Some(found)) => {
-                    let dropped = state_db.in_one_write(|state_db| {
-                        state_db.set_state(constants::state::LOCAL_ROOT_FOLDER_KEY, &found, now)?;
-                        state_db.forget_the_sync_index()
-                    })?;
-                    crate::logging::info(
-                        "The local root still holds no root marker; Vapor knows the folder without it from now on",
-                        &[
-                            ("path", root.display().to_string()),
-                            ("error", still.cause),
-                            known_by(&found),
-                            ("dropped_index_rows", dropped.to_string()),
-                        ],
-                    );
-                }
-                _ => crate::logging::debug(
-                    "The root marker still does not fit into the local root",
-                    &[("path", root.display().to_string()), ("error", still.cause)],
-                ),
-            }
-            Ok(RootStatus::Ready)
+            crate::logging::debug(
+                "The root marker still does not fit into the local root",
+                &[
+                    ("path", root.display().to_string()),
+                    ("error", still.cause.clone()),
+                ],
+            );
+            Ok(still
+                .unknown(root)
+                .map_or(RootStatus::Ready, RootStatus::Unknown))
         }
         // The folder that a `recreate` answer made, and whose write did
         // not land: the answer waits to be applied, and its question
@@ -1585,9 +1661,7 @@ pub fn settle_local_look(
 /// `Missing`: the adopted folder is not there. `Unreachable`: the
 /// system does not show it. `None`: a worker reads the root first. A
 /// first contact makes the folder here, so that a watcher can start on
-/// it, and the worker adopts it. So does a root known by nothing
-/// ([`local_root_known_by_nothing`]): its first look decides whether
-/// its sync index stays.
+/// it, and the worker adopts it.
 pub fn local_root_at_start(
     state_db: &DurableStateDb,
     root: &Path,
@@ -1602,11 +1676,9 @@ pub fn local_root_at_start(
         }
         return Ok(None);
     }
-    let known_by_nothing = local_root_known_by_nothing(state_db)?;
     Ok(match local_root_folder(root) {
         LocalRootFolder::Gone => Some(RootStatus::Missing),
         LocalRootFolder::Refused(reason) => Some(RootStatus::Unreachable(reason)),
-        LocalRootFolder::There if known_by_nothing => None,
         LocalRootFolder::There if local_root_is_adopted(state_db, root) => Some(RootStatus::Ready),
         LocalRootFolder::There => None,
     })
@@ -1656,8 +1728,8 @@ pub fn check_local_root(
 /// answer (no reading yet, no file, another size or time) vouches for
 /// nothing, and the caller holds and asks for a new read. A root that
 /// could hold no marker is the folder that the profile recorded, from
-/// its metadata; with none recorded, it only has to be there. A profile
-/// that has adopted no root has nothing to lose.
+/// its metadata; with none recorded, nothing vouches for any folder. A
+/// profile that never saw a root has nothing to lose.
 pub fn local_root_is_adopted(state_db: &DurableStateDb, root: &Path) -> bool {
     match recorded_identity(state_db, RootSide::Local) {
         Ok(None) => true,
@@ -1665,8 +1737,7 @@ pub fn local_root_is_adopted(state_db: &DurableStateDb, root: &Path) -> bool {
             Ok(Some(folder)) => {
                 what_tells_the_folder(root).is_ok_and(|found| found.as_ref() == Some(&folder))
             }
-            Ok(None) => local_root_folder(root) == LocalRootFolder::There,
-            Err(_) => false,
+            Ok(None) | Err(_) => false,
         },
         Ok(Some(_)) => {
             let Ok(Some(reading)) = state_db.state(constants::state::LOCAL_ROOT_MARKER_KEY) else {
@@ -1700,19 +1771,20 @@ enum KnownBy {
     /// What tells its folder from another one, for a root with no
     /// marker ([`recorded_local_folder`]).
     Folder(String),
+    /// Nothing: no folder vouches for it.
+    Nothing,
 }
 
 impl AdoptedLocalRoot {
     /// What the profile recorded for `root`, read from the state
     /// database: no file is read, so the tick thread can call it.
-    /// `Ok(None)` for a profile that adopted no root, and for a root
-    /// with no marker, no creation time, and no volume mark: there is
-    /// nothing to compare.
+    /// `Ok(None)` for a profile that never saw a root: there is nothing
+    /// to compare.
     pub fn recorded(state_db: &DurableStateDb, root: &Path) -> Result<Option<Self>, StateDbError> {
         let known_by = match recorded_identity(state_db, RootSide::Local)? {
             None => None,
             Some(identity) if identity.is_empty() => {
-                recorded_local_folder(state_db)?.map(KnownBy::Folder)
+                Some(recorded_local_folder(state_db)?.map_or(KnownBy::Nothing, KnownBy::Folder))
             }
             Some(identity) => Some(KnownBy::Marker(identity)),
         };
@@ -1737,6 +1809,7 @@ impl AdoptedLocalRoot {
             KnownBy::Folder(folder) => {
                 what_tells_the_folder(&self.root).is_ok_and(|found| found.as_ref() == Some(folder))
             }
+            KnownBy::Nothing => false,
         }
     }
 
@@ -1754,6 +1827,7 @@ impl AdoptedLocalRoot {
                 }
                 _ => None,
             },
+            KnownBy::Nothing => None,
         }
     }
 }
@@ -1835,13 +1909,14 @@ pub fn reattach_local(
 /// identity: the flag for a merge with no deletion, the end of the
 /// deletions that the queue holds, the end of the questions about the
 /// paths of the folder before, and the end of the acknowledgement of a
-/// one-way mode. A root that goes away looks like deletions to a
-/// watcher, and those describe the outage, not the user. A question
-/// about a path names a file of the folder before, and an answer to it
-/// would act on the new one. A mirror ignores the merge, so it asks
-/// again before it runs over the new folder. Part of the one write of
-/// the answer, so no start finds the new identity without them. Returns
-/// how many questions went.
+/// one-way mode. The folder of an unknown root that takes its marker
+/// ([`RootStatus::Taken`]) gets the same writes. A root that goes away
+/// looks like deletions to a watcher, and those describe the outage, not
+/// the user. A question about a path names a file of the folder before,
+/// and an answer to it would act on the new one. A mirror ignores the
+/// merge, so it asks again before it runs over the new folder. Part of
+/// the one write of the answer, so no start finds the new identity
+/// without them. Returns how many questions went.
 pub fn merge_after_an_answer(
     state_db: &mut DurableStateDb,
     now: SystemTime,
@@ -2327,8 +2402,16 @@ mod tests {
         std::fs::rename(&away, &root).expect("the disk is back");
         assert!(adopted.is_there());
 
-        // A root that could hold no marker has nothing to compare.
+        // Nothing vouches for a root with no marker and no record of its
+        // folder, and a profile that never saw one compares nothing.
         record_identity(&mut state_db, RootSide::Local, "", at(3)).expect("record");
+        let unknown = AdoptedLocalRoot::recorded(&state_db, &root)
+            .expect("read")
+            .expect("a root to compare");
+        assert!(!unknown.is_there());
+        state_db
+            .delete_state(RootSide::Local.state_key())
+            .expect("never seen");
         assert_eq!(
             AdoptedLocalRoot::recorded(&state_db, &root).expect("read"),
             None
@@ -2374,147 +2457,551 @@ mod tests {
         assert_eq!(adopted.unreadable(), None);
     }
 
+    /// A folder that takes no marker, on a volume that keeps no creation
+    /// time for it and has no mark: nothing vouches for it, and the
+    /// profile holds until the marker lands.
     #[test]
-    fn a_root_adopted_with_no_marker_and_no_folder_takes_either_when_it_can() {
+    fn a_root_that_nothing_tells_from_another_folder_is_held_until_it_takes_its_marker() {
+        use std::io::ErrorKind;
         let _hooks = DiskHooks;
-        // What a read-only top folder of FAT leaves, and a build before
-        // for any folder whose marker did not fit: no identity, and no
-        // record of the folder.
-        let temp = TempDir::new().expect("temp");
-        let mut state_db = db(&temp);
-        let root = temp.path().join("Vapor");
-        std::fs::create_dir_all(&root).expect("root");
-        record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
-        seed_index_and_queue(&mut state_db, &root.join("a.txt"));
-        assert!(local_root_is_adopted(&state_db, &root));
-        assert_eq!(
-            AdoptedLocalRoot::recorded(&state_db, &root).expect("read"),
-            None,
-            "nothing to compare"
-        );
-        // A start leases nothing before a worker's look decides whether
-        // the index stays.
-        assert_eq!(local_root_at_start(&state_db, &root).expect("start"), None);
-        let index_rows = |state_db: &DurableStateDb| state_db.sync_index_count().expect("count");
+        for (kind, full) in [
+            (ErrorKind::ReadOnlyFilesystem, false),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::StorageFull, true),
+            (ErrorKind::QuotaExceeded, true),
+        ] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            let root = temp.path().join("Vapor");
+            std::fs::create_dir_all(&root).expect("root");
+            NO_FOLDER_TIME.set(true);
+            ADOPT_FAILS.set(Some(kind));
+            let holds = |state_db: &mut DurableStateDb, seconds| {
+                match check_local_root(state_db, &root, "dev", at(seconds)).expect("check") {
+                    RootStatus::Unknown(unknown) => {
+                        assert_eq!(unknown.full, full, "{kind:?}");
+                        assert!(
+                            unknown.reason.contains(&root.display().to_string()),
+                            "{kind:?}: {}",
+                            unknown.reason
+                        );
+                        assert_eq!(
+                            unknown.reason.contains("the disk is full"),
+                            full,
+                            "{kind:?}: {}",
+                            unknown.reason
+                        );
+                    }
+                    status => panic!("{kind:?}: {status:?}"),
+                }
+                assert!(!local_root_is_adopted(state_db, &root), "{kind:?}");
+                assert!(
+                    AdoptedLocalRoot::recorded(state_db, &root)
+                        .expect("read")
+                        .is_some_and(|adopted| !adopted.is_there()),
+                    "{kind:?}: a worker moves nothing in it"
+                );
+                assert_eq!(
+                    local_root_at_start(state_db, &root).expect("start"),
+                    None,
+                    "{kind:?}: a start waits for a look"
+                );
+            };
+            // The first contact, and the check after it.
+            holds(&mut state_db, 1);
+            holds(&mut state_db, 2);
 
-        // Still read-only, and with no time for the folder: nothing
-        // changes, and a folder that is gone is still waited for.
-        NO_FOLDER_TIME.set(true);
-        ADOPT_FAILS.set(Some(std::io::ErrorKind::ReadOnlyFilesystem));
-        let status = check_local_root(&mut state_db, &root, "dev", at(2));
-        NO_FOLDER_TIME.set(false);
-        assert_eq!(status.expect("check"), RootStatus::Ready);
-        assert_eq!(recorded_local_folder(&state_db).expect("read"), None);
-        assert_eq!(index_rows(&state_db), 1);
-        let away = temp.path().join("away");
-        std::fs::rename(&root, &away).expect("the folder goes");
-        assert_eq!(
-            check_local_root(&mut state_db, &root, "dev", at(3)).expect("check"),
-            RootStatus::Missing
-        );
-        std::fs::rename(&away, &root).expect("the folder is back");
+            // The disk leaves: no check makes a folder in its place.
+            let away = temp.path().join("away");
+            std::fs::rename(&root, &away).expect("the disk leaves");
+            assert_eq!(
+                check_local_root(&mut state_db, &root, "dev", at(3)).expect("check"),
+                RootStatus::Missing,
+                "{kind:?}"
+            );
+            assert!(!root.exists(), "{kind:?}");
+            std::fs::rename(&away, &root).expect("the disk is back");
 
-        // The marker does not fit, and the folder has a time: it is
-        // known by it from now on, and its index starts again, as
-        // nothing told it from another folder before.
-        ADOPT_FAILS.set(Some(std::io::ErrorKind::StorageFull));
-        assert_eq!(
-            check_local_root(&mut state_db, &root, "dev", at(4)).expect("check"),
-            RootStatus::Ready
-        );
-        assert!(recorded_local_folder(&state_db).expect("read").is_some());
-        assert_eq!(index_rows(&state_db), 0);
-        assert!(
-            AdoptedLocalRoot::recorded(&state_db, &root)
+            // The marker lands. What the profile holds can be about
+            // another folder: the index, a deletion in the queue, and
+            // the confirmation of a mirror go.
+            seed_index_and_queue(&mut state_db, &root.join("a.txt"));
+            state_db
+                .enqueue_intent(
+                    &root.join("b.txt"),
+                    crate::event_intents::PendingIntentKind::Delete,
+                    at(4),
+                )
+                .expect("a deletion");
+            let mode = vapor_shared::SyncMode::PushOnly;
+            crate::one_way::acknowledge(&mut state_db, mode, &root, "/cloud", at(4))
+                .expect("confirm");
+            ADOPT_FAILS.set(None);
+            assert_eq!(
+                check_local_root(&mut state_db, &root, "dev", at(5)).expect("check"),
+                RootStatus::Taken,
+                "{kind:?}"
+            );
+            let marker = root_marker::read_marker(&root)
                 .expect("read")
-                .is_some_and(|adopted| adopted.is_there())
-        );
-        assert_eq!(
-            local_root_at_start(&state_db, &root).expect("start"),
-            Some(RootStatus::Ready)
-        );
+                .expect("the marker lands");
+            assert_eq!(
+                recorded_identity(&state_db, RootSide::Local).expect("read"),
+                Some(marker.root_id)
+            );
+            assert_eq!(state_db.sync_index_count().expect("count"), 0);
+            assert!(
+                state_db
+                    .queued_kinds_at(&root.join("b.txt"))
+                    .expect("queue")
+                    .is_empty(),
+                "{kind:?}: the deletion is dropped"
+            );
+            assert!(
+                state_db
+                    .state(constants::state::MERGE_WITHOUT_DELETIONS_KEY)
+                    .expect("read")
+                    .is_some(),
+                "{kind:?}: the next scan deletes nothing"
+            );
+            assert!(
+                !crate::one_way::acknowledged(&state_db, mode, &root, "/cloud").expect("read"),
+                "{kind:?}: the mirror asks again"
+            );
 
-        // The marker fits: the folder is the recorded one, so its index
-        // stays.
-        ADOPT_FAILS.set(None);
-        seed_index_and_queue(&mut state_db, &root.join("b.txt"));
-        assert_eq!(
-            check_local_root(&mut state_db, &root, "dev", at(5)).expect("check"),
-            RootStatus::Ready
-        );
-        let marker = root_marker::read_marker(&root)
-            .expect("read")
-            .expect("the marker lands");
-        assert_eq!(
-            recorded_identity(&state_db, RootSide::Local).expect("read"),
-            Some(marker.root_id)
-        );
-        assert_eq!(recorded_local_folder(&state_db).expect("read"), None);
-        assert_eq!(index_rows(&state_db), 1);
-    }
-
-    #[test]
-    fn a_legacy_root_that_gets_a_marker_starts_its_index_again() {
-        let _hooks = DiskHooks;
-        let temp = TempDir::new().expect("temp");
-        let mut state_db = db(&temp);
-        let root = temp.path().join("Vapor");
-        std::fs::create_dir_all(&root).expect("root");
-        record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
-        seed_index_and_queue(&mut state_db, &root.join("a.txt"));
-        assert_eq!(
-            check_local_root(&mut state_db, &root, "dev", at(2)).expect("check"),
-            RootStatus::Ready
-        );
-        let marker = root_marker::read_marker(&root)
-            .expect("read")
-            .expect("the marker lands");
-        assert_eq!(
-            recorded_identity(&state_db, RootSide::Local).expect("read"),
-            Some(marker.root_id)
-        );
-        assert_eq!(state_db.sync_index_count().expect("count"), 0);
-    }
-
-    #[test]
-    fn a_first_contact_on_a_full_disk_with_no_folder_time_and_no_volume_mark_waits_for_room() {
-        let _hooks = DiskHooks;
-        let temp = TempDir::new().expect("temp");
-        let mut state_db = db(&temp);
-        let root = temp.path().join("Vapor");
-        std::fs::create_dir_all(&root).expect("root");
-        NO_FOLDER_TIME.set(true);
-        ADOPT_FAILS.set(Some(std::io::ErrorKind::StorageFull));
-        let status = check_local_root(&mut state_db, &root, "dev", at(1));
-        NO_FOLDER_TIME.set(false);
-        match status.expect("check") {
-            RootStatus::Full(reason) => assert!(reason.contains("the disk is full"), "{reason}"),
-            status => panic!("a full disk waits: {status:?}"),
+            // Read-only again: the marker vouches for the folder.
+            ADOPT_FAILS.set(Some(kind));
+            assert_eq!(
+                check_local_root(&mut state_db, &root, "dev", at(6)).expect("check"),
+                RootStatus::Ready,
+                "{kind:?}"
+            );
+            assert!(local_root_is_adopted(&state_db, &root), "{kind:?}");
+            NO_FOLDER_TIME.set(false);
+            ADOPT_FAILS.set(None);
         }
+    }
+
+    /// The empty folder under the mount point of a disk that left takes
+    /// a marker, and it is not the folder that the profile holds for: it
+    /// has a creation time.
+    #[test]
+    fn a_folder_that_can_be_told_apart_is_not_the_unknown_root() {
+        let _hooks = DiskHooks;
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("Vapor");
+        std::fs::create_dir_all(&root).expect("root");
+        NO_FOLDER_TIME.set(true);
+        ADOPT_FAILS.set(Some(std::io::ErrorKind::ReadOnlyFilesystem));
+        let status = check_local_root(&mut state_db, &root, "dev", at(1)).expect("check");
+        assert!(matches!(status, RootStatus::Unknown(_)), "{status:?}");
+        NO_FOLDER_TIME.set(false);
+        ADOPT_FAILS.set(None);
+
+        // With no marker, and with one that another profile left there.
+        for marked in [false, true] {
+            if marked {
+                root_marker::adopt(&root, "other", at(2)).expect("a marker of its own");
+            }
+            let status = check_local_root(&mut state_db, &root, "dev", at(3)).expect("check");
+            match status {
+                RootStatus::Replaced { found, folder, .. } => {
+                    assert_eq!(found.is_some(), marked);
+                    assert!(folder.is_some());
+                }
+                status => panic!("{status:?}"),
+            }
+            assert_eq!(
+                root_marker::read_marker(&root).expect("read").is_some(),
+                marked,
+                "the check marks no folder that it cannot take"
+            );
+            assert!(local_root_is_unknown(&state_db).expect("read"));
+        }
+    }
+
+    /// The path of a held root can lead to the same folder under another
+    /// name: a folder above it became a link, or its capitals changed on
+    /// a volume that folds case. The hold stands.
+    #[test]
+    fn the_same_folder_under_another_name_keeps_the_hold() {
+        let temp = TempDir::new().expect("temp");
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let mode = vapor_shared::SyncMode::TwoWay;
+        let held = |name: &str, root: &Path| {
+            let mut state_db =
+                DurableStateDb::open(temp.path().join(format!("{name}.sqlite"))).expect("db");
+            record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+            settle_local_path(&mut state_db, root, at(1)).expect("place");
+            state_db
+        };
+
+        let card = parent.join("card");
+        std::fs::create_dir(&card).expect("card");
+        let mut state_db = held("capitals", &card);
+        let respelled = parent.join("CARD");
+        std::fs::rename(&card, &respelled).expect("other capitals");
+        if vapor_shared::paths::canonicalize(&card).is_ok() {
+            leave_an_unknown_local_root(&mut state_db, mode, &card, "/cloud", at(2)).expect("look");
+            assert!(local_root_is_unknown(&state_db).expect("read"), "capitals");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let (above, moved) = (parent.join("above"), parent.join("moved"));
+            std::fs::create_dir_all(above.join("card")).expect("a folder above");
+            let mut state_db = held("link", &above.join("card"));
+            std::fs::rename(&above, &moved).expect("moved");
+            symlink(&moved, &above).expect("a link in its place");
+            leave_an_unknown_local_root(&mut state_db, mode, &above.join("card"), "/cloud", at(2))
+                .expect("look");
+            assert!(local_root_is_unknown(&state_db).expect("read"), "a link");
+
+            // The held folder itself became a link: the folder there is
+            // for the look to judge.
+            let target = parent.join("target");
+            std::fs::create_dir(&target).expect("another folder");
+            std::fs::rename(moved.join("card"), parent.join("away")).expect("the disk leaves");
+            symlink(&target, moved.join("card")).expect("a link at its place");
+            leave_an_unknown_local_root(&mut state_db, mode, &above.join("card"), "/cloud", at(3))
+                .expect("look");
+            assert!(
+                local_root_is_unknown(&state_db).expect("read"),
+                "the folder"
+            );
+        }
+    }
+
+    /// A path that leads to a file is no other folder.
+    #[test]
+    fn a_file_at_the_path_keeps_the_hold() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+        settle_local_path(&mut state_db, &parent.join("card"), at(1)).expect("place");
+        let mode = vapor_shared::SyncMode::TwoWay;
+        let file = parent.join("file");
+        std::fs::write(&file, b"no folder").expect("file");
+        leave_an_unknown_local_root(&mut state_db, mode, &file, "/cloud", at(2)).expect("look");
+        assert!(local_root_is_unknown(&state_db).expect("read"));
+    }
+
+    /// An answer that confirmed the mirror for the path before, and that
+    /// no daemon applied yet, ends with the hold, also when the user
+    /// confirmed the mirror for the new path.
+    #[test]
+    fn an_answer_for_the_path_before_ends_with_the_hold() {
+        use crate::one_way;
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+        std::fs::create_dir_all(&chosen).expect("chosen");
+        let mode = vapor_shared::SyncMode::PullOnly;
+        record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+        settle_local_path(&mut state_db, &held, at(1)).expect("place");
+        let asked = one_way::ask(&mut state_db, mode, &held, "/cloud", at(1))
+            .expect("ask")
+            .expect("a question");
+        state_db
+            .resolve_decision(asked.question.id, one_way::OPTION_ENABLE, at(1))
+            .expect("answer");
+        one_way::acknowledge(&mut state_db, mode, &chosen, "/cloud", at(2)).expect("confirm");
+
+        leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(3))
+            .expect("another path");
+        assert!(
+            !state_db
+                .decision_waits_to_be_applied(asked.question.id)
+                .expect("read"),
+            "the answer was for the folder before"
+        );
+        assert!(one_way::acknowledged(&state_db, mode, &chosen, "/cloud").expect("read"));
+
+        // Nor does a confirmation for a path that starts as the new one
+        // does, with a line break or a tab in its name.
+        for name in ["chosen\nbefore", "chosen\tbefore"] {
+            let before = parent.join(name);
+            record_identity(&mut state_db, RootSide::Local, "", at(4)).expect("record");
+            settle_local_path(&mut state_db, &before, at(4)).expect("place");
+            one_way::acknowledge(&mut state_db, mode, &before, "/cloud", at(4)).expect("confirm");
+            leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(5))
+                .expect("another path");
+            assert!(
+                !one_way::acknowledged(&state_db, mode, &before, "/cloud").expect("read"),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// The profile holds at the new path too, and the daemon stops after
+    /// it recorded that and before it recorded the path. The next start
+    /// finds the hold of this path, and no hold of the path before.
+    #[test]
+    fn a_stop_before_the_new_path_is_recorded_keeps_the_new_hold() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+        for folder in [&held, &chosen] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let mode = vapor_shared::SyncMode::PushOnly;
+        record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+        settle_local_path(&mut state_db, &held, at(1)).expect("place");
+        crate::one_way::acknowledge(&mut state_db, mode, &chosen, "/cloud", at(2))
+            .expect("confirm");
+        // The daemon stops before the first look too.
+        for seconds in [2, 3] {
+            leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(seconds))
+                .expect("a start");
+            assert_eq!(
+                recorded_identity(&state_db, RootSide::Local).expect("read"),
+                None
+            );
+        }
+        record_identity(&mut state_db, RootSide::Local, "", at(4)).expect("the hold at it");
+        leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(5))
+            .expect("the next start");
+        assert!(local_root_is_unknown(&state_db).expect("read"));
+        assert!(
+            crate::one_way::acknowledged(&state_db, mode, &chosen, "/cloud").expect("read"),
+            "what the user confirmed for the new path stays"
+        );
+    }
+
+    /// Questions and answers wait for both mirrors: each one ends or
+    /// stays by the mirror that it is for, the cloud folder included.
+    #[test]
+    fn each_question_and_answer_ends_with_its_own_mirror() {
+        use crate::one_way;
+        let mode = vapor_shared::SyncMode::PushOnly;
+        for answered in [false, true] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+            let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+            std::fs::create_dir_all(&chosen).expect("chosen");
+            record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+            settle_local_path(&mut state_db, &held, at(1)).expect("place");
+            let asked: Vec<(i64, bool)> = [
+                (&held, "/cloud", false),
+                (&held, "/new-cloud", false),
+                (&chosen, "/cloud", false),
+                (&chosen, "/new-cloud", true),
+            ]
+            .into_iter()
+            .map(|(root, cloud_root, stays)| {
+                let id = one_way::ask(&mut state_db, mode, root, cloud_root, at(1))
+                    .expect("ask")
+                    .expect("a question")
+                    .question
+                    .id;
+                if answered {
+                    state_db
+                        .resolve_decision(id, one_way::OPTION_ENABLE, at(1))
+                        .expect("answer");
+                }
+                (id, stays)
+            })
+            .collect();
+
+            // The path and the cloud folder change in one edit.
+            leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/new-cloud", at(2))
+                .expect("another path");
+            for (id, stays) in asked {
+                let decision = state_db.decision(id).expect("read").expect("kept");
+                let waits = if answered {
+                    decision.waits_to_be_applied()
+                } else {
+                    decision.is_open()
+                };
+                assert_eq!(waits, stays, "answered: {answered}, {}", decision.evidence);
+            }
+        }
+    }
+
+    /// The mode of the profile changes with its path, in one edit of the
+    /// configuration. What the user confirmed or answered counts for the
+    /// mirror of the new mode and the new path only.
+    #[test]
+    fn a_change_of_the_mode_keeps_the_confirmation_of_the_new_mirror_only() {
+        use crate::one_way;
+        use vapor_shared::SyncMode::{PullOnly, PushOnly, TwoWay};
+        let temp = TempDir::new().expect("temp");
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+        for folder in [&held, &chosen] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        for (asked, now_set, stays) in [
+            (PushOnly, PushOnly, true),
+            (PushOnly, PullOnly, false),
+            (PushOnly, TwoWay, false),
+        ] {
+            for answered in [false, true] {
+                let row = format!("{asked:?} to {now_set:?}, answered: {answered}");
+                let mut state_db = DurableStateDb::open(
+                    temp.path()
+                        .join(format!("{asked:?}{now_set:?}{answered}.sqlite")),
+                )
+                .expect("db");
+                record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+                settle_local_path(&mut state_db, &held, at(1)).expect("place");
+                let question = one_way::ask(&mut state_db, asked, &chosen, "/cloud", at(1))
+                    .expect("ask")
+                    .expect("a question")
+                    .question
+                    .id;
+                if answered {
+                    state_db
+                        .resolve_decision(question, one_way::OPTION_ENABLE, at(1))
+                        .expect("answer");
+                } else {
+                    one_way::acknowledge(&mut state_db, asked, &chosen, "/cloud", at(1))
+                        .expect("confirm");
+                }
+
+                // The path is the same: a new mode ends no hold.
+                leave_an_unknown_local_root(&mut state_db, now_set, &held, "/cloud", at(2))
+                    .expect("the same path");
+                assert!(local_root_is_unknown(&state_db).expect("read"), "{row}");
+
+                leave_an_unknown_local_root(&mut state_db, now_set, &chosen, "/cloud", at(3))
+                    .expect("another path");
+                assert!(!local_root_is_unknown(&state_db).expect("read"), "{row}");
+                let counts = if answered {
+                    state_db
+                        .decision_waits_to_be_applied(question)
+                        .expect("read")
+                } else {
+                    one_way::acknowledged(&state_db, asked, &chosen, "/cloud").expect("read")
+                };
+                assert_eq!(counts, stays, "{row}");
+            }
+        }
+    }
+
+    /// The local path is a link that gets another target while the
+    /// profile holds: another path. A folder that the system does not let
+    /// Vapor resolve says nothing, and one that only cannot be listed is
+    /// another folder, which the first look then waits for.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_folder_ends_the_hold_and_a_path_that_cannot_be_resolved_does_not() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = TempDir::new().expect("temp");
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let mode = vapor_shared::SyncMode::PushOnly;
+        let (held, other) = (parent.join("card"), parent.join("other"));
+        std::fs::create_dir(&held).expect("card");
+        std::fs::create_dir(&other).expect("other");
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        let link = parent.join("link");
+        symlink(&held, &link).expect("a link");
+        let closed = parent.join("closed");
+        std::fs::create_dir_all(closed.join("inside")).expect("closed");
+        let unlisted = parent.join("unlisted");
+        std::fs::create_dir(&unlisted).expect("unlisted");
+
+        let ends_the_hold = |name: &str, path: &Path| {
+            let mut state_db =
+                DurableStateDb::open(temp.path().join(format!("{name}.sqlite"))).expect("db");
+            record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+            settle_local_path(&mut state_db, &held, at(1)).expect("place");
+            crate::one_way::acknowledge(&mut state_db, mode, &held, "/cloud", at(1))
+                .expect("confirm");
+            leave_an_unknown_local_root(&mut state_db, mode, path, "/cloud", at(2)).expect("look");
+            let holds = local_root_is_unknown(&state_db).expect("read");
+            assert_eq!(
+                crate::one_way::acknowledged(&state_db, mode, &held, "/cloud").expect("read"),
+                holds,
+                "{name}: the confirmation ends with the hold"
+            );
+            !holds
+        };
+        assert!(!ends_the_hold("the link", &link));
+        std::fs::remove_file(&link).expect("the link goes");
+        symlink(&other, &link).expect("another target");
+        assert!(ends_the_hold("another target", &link));
+
+        set_mode(&unlisted, 0o000);
+        let unlisted_ends_it = ends_the_hold("unlisted", &unlisted);
+        set_mode(&unlisted, 0o755);
+        assert!(unlisted_ends_it);
+
+        set_mode(&closed, 0o000);
+        let hidden = std::fs::metadata(closed.join("inside")).is_err();
+        let closed_ends_it = ends_the_hold("closed", &closed.join("inside"));
+        set_mode(&closed, 0o755);
+        // A user that no permission stops sees the folder.
+        assert_eq!(closed_ends_it, !hidden);
+    }
+
+    /// The user gives a profile that holds another folder: it adopted
+    /// none before, so that is a first contact, with no question.
+    #[test]
+    fn a_profile_that_holds_takes_another_path_as_a_first_contact() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+        record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+        settle_local_path(&mut state_db, &held, at(1)).expect("place");
+        seed_index_and_queue(&mut state_db, &held.join("a.txt"));
+
+        // The same path, and one that leads nowhere, are no other
+        // folder: the disk of the profile can be away.
+        let mode = vapor_shared::SyncMode::PushOnly;
+        crate::one_way::acknowledge(&mut state_db, mode, &held, "/cloud", at(2)).expect("confirm");
+        for path in [&held, &chosen] {
+            leave_an_unknown_local_root(&mut state_db, mode, path, "/cloud", at(2))
+                .expect("no other folder");
+            assert!(local_root_is_unknown(&state_db).expect("read"));
+            assert_eq!(state_db.sync_index_count().expect("count"), 1);
+        }
+
+        // Another folder, once it is there. What the profile holds about
+        // the path before goes at once, with the confirmation for it: the
+        // path can be set back while another disk is there.
+        std::fs::create_dir_all(&chosen).expect("chosen");
+        leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(2))
+            .expect("another path");
+        assert!(!crate::one_way::acknowledged(&state_db, mode, &held, "/cloud").expect("read"));
+
+        // The user confirmed the mirror for the chosen folder already.
+        record_identity(&mut state_db, RootSide::Local, "", at(2)).expect("record");
+        settle_local_path(&mut state_db, &held, at(2)).expect("place");
+        crate::one_way::acknowledge(&mut state_db, mode, &chosen, "/cloud", at(2))
+            .expect("confirm");
+        leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(2))
+            .expect("another path");
+        assert_eq!(state_db.sync_index_count().expect("count"), 0);
+        assert_eq!(state_db.queue_depth().expect("depth"), 0);
+        assert!(
+            crate::one_way::acknowledged(&state_db, mode, &chosen, "/cloud").expect("read"),
+            "the user confirmed the mirror for the chosen folder"
+        );
+        assert_eq!(
+            check_local_root(&mut state_db, &chosen, "dev", at(2)).expect("check"),
+            RootStatus::Ready
+        );
+        settle_local_path(&mut state_db, &chosen, at(2)).expect("settle");
+
+        // An adopted root at another path stays the adopted one: the
+        // user is asked about the folder there.
+        let identity = recorded_identity(&state_db, RootSide::Local).expect("read");
+        leave_an_unknown_local_root(&mut state_db, mode, &held, "/cloud", at(3))
+            .expect("another path");
         assert_eq!(
             recorded_identity(&state_db, RootSide::Local).expect("read"),
-            None,
-            "nothing is adopted, so the next check is a first contact again"
+            identity
         );
-
-        // A quota that is used up is a full disk too. A volume that can
-        // never take the marker (read-only) is adopted with nothing to
-        // compare.
-        NO_FOLDER_TIME.set(true);
-        ADOPT_FAILS.set(Some(std::io::ErrorKind::QuotaExceeded));
-        let quota = check_local_root(&mut state_db, &root, "dev", at(2));
-        ADOPT_FAILS.set(Some(std::io::ErrorKind::ReadOnlyFilesystem));
-        let read_only = check_local_root(&mut state_db, &root, "dev", at(3));
-        NO_FOLDER_TIME.set(false);
-        assert!(matches!(quota.expect("check"), RootStatus::Full(_)));
-        assert_eq!(read_only.expect("check"), RootStatus::Ready);
-        assert_eq!(
-            recorded_identity(&state_db, RootSide::Local)
-                .expect("read")
-                .as_deref(),
-            Some("")
-        );
-        assert_eq!(recorded_local_folder(&state_db).expect("read"), None);
     }
 
     /// The top folder of a read-only card: no marker, no creation time,
@@ -2769,7 +3256,7 @@ mod tests {
     }
 
     #[test]
-    fn a_root_known_by_nothing_leaves_the_folder_of_a_waiting_answer_to_the_answer() {
+    fn an_unknown_root_leaves_the_folder_of_a_waiting_answer_to_the_answer() {
         use vapor_shared::SyncMode;
         let _hooks = DiskHooks;
         let temp = TempDir::new().expect("temp");
@@ -2824,11 +3311,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unmarked_folder_is_another_folder_for_a_root_known_by_nothing() {
+    fn an_unmarked_folder_that_only_an_answer_looked_at_is_judged_by_what_tells_it() {
         // A look that only reads the folder, as an answer does when its
-        // own folder went away before its marker landed. Nothing tells
-        // this folder from another one: the sync index stays for the
-        // question, and never meets this folder.
+        // own folder went away before its marker landed. A folder that
+        // something tells apart is another one than the unknown root.
+        // One that nothing tells apart keeps the hold. The sync index
+        // meets neither.
         let temp = TempDir::new().expect("temp");
         let mut state_db = db(&temp);
         let root = temp.path().join("local");
@@ -2836,6 +3324,7 @@ mod tests {
         record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
         seed_index_and_queue(&mut state_db, &root.join("a.txt"));
         let folder = what_tells_the_folder(&root).expect("read");
+        assert!(folder.is_some());
         let status =
             settle_local_look(&mut state_db, &root, LocalRootLook::Unmarked(folder), at(2))
                 .expect("settle");
@@ -2843,10 +3332,13 @@ mod tests {
             matches!(status, RootStatus::Replaced { found: None, .. }),
             "{status:?}"
         );
-        assert_eq!(
-            recorded_identity(&state_db, RootSide::Local).expect("read"),
-            Some(String::new())
+        let status = settle_local_look(&mut state_db, &root, LocalRootLook::Unmarked(None), at(3))
+            .expect("settle");
+        assert!(
+            matches!(&status, RootStatus::Unknown(unknown) if !unknown.full),
+            "{status:?}"
         );
+        assert!(local_root_is_unknown(&state_db).expect("read"));
         assert_eq!(state_db.sync_index_count().expect("count"), 1);
     }
 

@@ -262,7 +262,9 @@ and does not empty the trash of a cloud folder. The rules:
   yet goes with it. A stop of the daemon after the answer changes
   nothing: the next start holds too. A cloud folder of another
   provider at the same path is another pair of roots as well, and it
-  asks again when the profile first reaches it. Before that confirmation nothing is removed or
+  asks again when the profile first reaches it. So is a local folder
+  that nothing told from another one, when it takes its marker
+  (`data-flow.md` §Root identity). Before that confirmation nothing is removed or
   overwritten; after it the mirror runs over the new pair. In a
   one-way mode the `root-replaced` question says so, and so does the
   `root-missing` question where it offers `recreate`. One switch to

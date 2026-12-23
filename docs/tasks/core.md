@@ -276,7 +276,8 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       with no creation time: the root of a FAT or exFAT drive. Such a
       folder that takes no marker (a read-only drive, or a full one at
       the first contact) has nothing else that tells it from another
-      drive at its letter. Found by the review of the pull request,
+      drive at its letter, so its profile holds until the drive takes
+      the marker. Found by the review of the pull request,
       2026-12-13.
 - [ ] P-87 The mark and the creation time of a card on a Linux host.
       Check that `fs_ops::volume_mark` finds the mark of a FAT and of
