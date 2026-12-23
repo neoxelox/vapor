@@ -2796,7 +2796,9 @@ the worker that starts an upload, a download, a move, or a removal
 local root is still the adopted one: before a removal, a conflict name, a
 move by content, and a rename as the cloud did, and in the worker that
 moves something to the trash. A last step that is refused changes
-nothing, and its work goes back to the queue. A new function that changes
+nothing, and its work goes back to the queue. It is due 1 second later at
+the earliest, never at once: work that the planner does not hold would
+otherwise be sent and refused at each tick. A new function that changes
 something in the local root needs both checks, and a place in the test
 `each_last_step_on_this_device_asks_for_the_rules`.
 
@@ -2809,7 +2811,13 @@ to read, because a reload reads the whole tree and holds the work of the
 profile meanwhile. Then the walk and the queued work are due at once,
 and the planner judges each path by the rules. The daemon asks for the
 reload too when it renames the folder, or one above it, as the cloud
-did.
+did. While the ignore files are read, no change of the feed is applied: a
+move in the cloud is made here at once, and the rules in force can be
+those of before. So an edit of an ignore file delays the changes of the
+cloud until the read is over, as it delays uploads and downloads, and a
+read that fails delays them for `IGNORE_RULES_RETRY_SECONDS` more. A read
+that such a rename crossed is made again, because it can find the folder
+at neither name.
 
 ### A cloud folder that cannot be listed
 

@@ -6403,7 +6403,9 @@ fn wait_for_unknown_rules(
 /// Puts back an intent whose last step was refused, because the ignore
 /// rules of a folder that it would change something in are not known. When
 /// they are known again by now, or when the folder is not that of its own
-/// path, it is planned again at once, and the planner gives the reason.
+/// path, it is planned again after a short time, and the planner gives the
+/// reason. The time is never "now": a refusal that the planner does not
+/// foresee would send the same job again at each tick.
 fn put_back_until_the_rules_are_known(
     state_db: &mut DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -6414,7 +6416,11 @@ fn put_back_until_the_rules_are_known(
     match unknown_rules_that_hold(env, intent) {
         Some(unknown) => wait_for_unknown_rules(state_db, env, intent, &unknown, now)?,
         None => {
-            state_db.requeue_leased(intent.id, now, None)?;
+            state_db.requeue_leased(
+                intent.id,
+                now + Duration::from_millis(constants::engine::IGNORE_RULES_WAIT_MILLIS),
+                Some(constants::engine::IGNORE_RULES_WAIT_REASON),
+            )?;
         }
     }
     report.retried += 1;
@@ -10918,12 +10924,23 @@ fn move_source_for(
     app: &DaemonApp,
     intent: &DurableIntentRecord,
     plan: &TransferPlan,
-    usable: impl FnMut(&crate::state_db::SyncIndexEntry, &RemotePath) -> bool,
+    mut usable: impl FnMut(&crate::state_db::SyncIndexEntry, &RemotePath) -> bool,
 ) -> Option<(crate::state_db::SyncIndexEntry, RemotePath)> {
     if plan.precondition != RemotePrecondition::Absent {
         return None;
     }
-    renamed_from(state_db, env, app, intent, plan, usable)
+    // The object can be in the cloud at another path than its row is here,
+    // and the job asks for the rules of both.
+    let may_be_hidden = |from: &RemotePath| {
+        env.path_filter
+            .zip(env.local_root)
+            .is_some_and(|(filter, root)| {
+                filter.unknown_rules_above(&from.to_local(root)).is_some()
+            })
+    };
+    renamed_from(state_db, env, app, intent, plan, |source, from| {
+        !may_be_hidden(from) && usable(source, from)
+    })
 }
 
 /// The synced file this upload is a rename of, when there is one: an
@@ -27283,6 +27300,44 @@ mod tests {
             .is_some_and(|execution| wanted(&execution.stage))
     }
 
+    /// Whether the job that makes the change of `intent` was sent.
+    #[cfg(unix)]
+    fn is_sent(fixture: &Fixture, intent: &DurableIntentRecord) -> bool {
+        is_in_stage(fixture, intent, |stage| {
+            matches!(
+                stage,
+                ActiveStage::UploadRunning { .. }
+                    | ActiveStage::DownloadRunning { .. }
+                    | ActiveStage::MoveRunning { .. }
+                    | ActiveStage::RespellRunning { .. }
+            )
+        })
+    }
+
+    /// Whether the row of `intent` waits for a time that is not here yet.
+    #[cfg(unix)]
+    fn is_due_later(fixture: &Fixture, intent: &DurableIntentRecord) -> bool {
+        let queued = fixture.state_db.list_queue_intents(8).expect("queue");
+        queued.iter().any(|row| {
+            row.id == intent.id && row.tries() == intent.tries() && row.available_at > fixture_now()
+        })
+    }
+
+    /// Runs ten more ticks, and each one starts what is due, as the daemon
+    /// does. Returns how many jobs that make a change were sent.
+    #[cfg(unix)]
+    fn changes_sent_in_ten_ticks(fixture: &mut Fixture) -> usize {
+        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::inline();
+        for tick in 1..=10 {
+            let now = fixture_now() + Duration::from_millis(250 * tick);
+            while let Some(due) = fixture.state_db.lease_next_ready(now).expect("lease") {
+                start(fixture, due);
+            }
+            fixture.tick_at(now, |_| {});
+        }
+        fixture.executor.jobs.changes_sent
+    }
+
     /// The rules of the folder become unknown while a worker reads the
     /// file of an upload. The hash is no transfer: the upload does not
     /// start after it.
@@ -27459,17 +27514,7 @@ mod tests {
                 fixture.app.release_work(permit);
             }
             fixture.tick_at(fixture_now(), |_| {});
-            let sent = |fixture: &Fixture| {
-                is_in_stage(fixture, &intent, |stage| {
-                    matches!(
-                        stage,
-                        ActiveStage::UploadRunning { .. }
-                            | ActiveStage::DownloadRunning { .. }
-                            | ActiveStage::MoveRunning { .. }
-                    )
-                })
-            };
-            assert!(sent(&fixture), "{case} is sent to the worker");
+            assert!(is_sent(&fixture, &intent), "{case} is sent to the worker");
 
             let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
             gate.send(()).expect("the worker goes on");
@@ -27482,7 +27527,152 @@ mod tests {
                 waits_for_unknown_rules_of_its_folder(&fixture, &intent),
                 "{case}"
             );
+            assert_eq!(changes_sent_in_ten_ticks(&mut fixture), 0, "{case}");
+            assert_eq!(state(&fixture), before, "{case}");
         }
+    }
+
+    /// The rules that became unknown are not those of the folder of the
+    /// work, but of the folder that a move takes its object from. The
+    /// refused move is due after a time and not at the next tick, and it
+    /// does not go round: the file goes up as an upload of its own, and
+    /// the cloud keeps the object in the folder that waits. The second
+    /// case has the object at another path than its row.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_move_of_a_file_out_of_a_folder_with_unknown_rules_becomes_an_upload() {
+        for (row_at, case) in [
+            ("project/a.txt", "the object is at the path of its row"),
+            ("other/old.txt", "the object has another path"),
+        ] {
+            let mut fixture = Fixture::new();
+            let (project, other) = (
+                fixture.local_root.join("project"),
+                fixture.local_root.join("other"),
+            );
+            for folder in ["project", "other"] {
+                std::fs::create_dir_all(fixture.local_root.join(folder)).expect("folder");
+                std::fs::create_dir_all(fixture.cloud_root.join(folder)).expect("folder");
+            }
+            std::fs::write(project.join(".gitignore"), "*.env\n").expect("rules");
+            keep_vapor_files_out(&mut fixture);
+            let row_at = fixture.local_root.join(row_at);
+            seed_synced_index(&mut fixture, &row_at, b"synced");
+            std::fs::write(fixture.cloud_root.join("project/a.txt"), b"synced").expect("object");
+            if !row_at.starts_with(&project) {
+                fixture
+                    .state_db
+                    .record_name_alias(
+                        "project/a.txt",
+                        &row_at,
+                        &hash_hex_of_bytes(b"synced"),
+                        timestamp_ms(0),
+                    )
+                    .expect("alias");
+            }
+            let moved = other.join("moved.txt");
+            std::fs::write(&moved, b"synced").expect("file");
+
+            let mut slots = Vec::new();
+            for class in [WorkClass::SmallUpload, WorkClass::Upload] {
+                while let Ok(permit) = fixture.app.try_acquire_work(class) {
+                    slots.push(permit);
+                }
+            }
+            let intent = fixture.enqueue_and_lease(&moved, PendingIntentKind::Rename);
+            start(&mut fixture, intent.clone());
+            for _ in 0..4 {
+                fixture.tick_at(fixture_now(), |_| {});
+            }
+            fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+            let gate = keep_the_worker_busy(&mut fixture);
+            for permit in slots {
+                fixture.app.release_work(permit);
+            }
+            fixture.tick_at(fixture_now(), |_| {});
+            assert!(
+                is_in_stage(&fixture, &intent, |stage| matches!(
+                    stage,
+                    ActiveStage::MoveRunning { .. }
+                )),
+                "the move is sent to the worker: {case}"
+            );
+
+            let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
+            gate.send(()).expect("the worker goes on");
+            fixture.run_on_worker_threads();
+            if !locked {
+                return;
+            }
+            assert!(
+                names_in(&fixture.cloud_root.join("other")).is_empty(),
+                "{case}"
+            );
+            assert!(is_due_later(&fixture, &intent), "{case}");
+
+            assert_eq!(changes_sent_in_ten_ticks(&mut fixture), 1, "{case}");
+            assert_eq!(
+                names_in(&fixture.cloud_root.join("other")),
+                ["moved.txt"],
+                "{case}"
+            );
+            assert_eq!(
+                names_in(&fixture.cloud_root.join("project")),
+                ["a.txt"],
+                "{case}"
+            );
+        }
+    }
+
+    /// The same for the move of a folder that left a folder whose rules
+    /// became unknown. No other work can do what it does, so it waits.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_move_of_a_folder_out_of_a_folder_with_unknown_rules_waits() {
+        let mut fixture = Fixture::new();
+        let project = fixture.local_root.join("project");
+        let (photos, pics) = (project.join("Photos"), fixture.local_root.join("Pics"));
+        std::fs::create_dir_all(&photos).expect("folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("project/Photos")).expect("folder");
+        std::fs::write(project.join(".gitignore"), "*.env\n").expect("rules");
+        keep_vapor_files_out(&mut fixture);
+        for name in ["a.jpg", "b.jpg"] {
+            std::fs::write(photos.join(name), name).expect("file");
+            let upload = fixture.enqueue_and_lease(&photos.join(name), PendingIntentKind::Upload);
+            run_alone(&mut fixture, upload);
+        }
+        std::fs::rename(&photos, &pics).expect("the user moves the folder");
+        owe_the_move(&mut fixture, &pics, &photos, &photos);
+        let carrier = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the intent that makes the move");
+        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+        let gate = keep_the_worker_busy(&mut fixture);
+        start(&mut fixture, carrier.clone());
+        for _ in 0..4 {
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        assert!(
+            is_sent(&fixture, &carrier),
+            "the move is sent to the worker"
+        );
+
+        let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
+        gate.send(()).expect("the worker goes on");
+        fixture.run_on_worker_threads();
+        if !locked {
+            return;
+        }
+        assert!(is_due_later(&fixture, &carrier));
+        assert_eq!(changes_sent_in_ten_ticks(&mut fixture), 0);
+        assert!(waits_for_unknown_rules_of_its_folder(&fixture, &carrier));
+        assert_eq!(
+            names_in(&fixture.cloud_root.join("project/Photos")),
+            ["a.jpg", "b.jpg"]
+        );
+        assert!(!fixture.cloud_root.join("Pics").exists());
     }
 
     /// The last steps that change a file or a folder on this device, each

@@ -800,6 +800,10 @@ pub(crate) struct ProviderJobPool {
     /// Uploads dispatched while a hold is on, in their order. They go
     /// to the workers at [`Self::release_uploads`].
     held_uploads: Option<Vec<QueuedJob>>,
+    /// How many jobs that make a change were dispatched: those that ask
+    /// for the ignore rules first ([`JobContext::rules_are_unknown`]).
+    #[cfg(test)]
+    pub changes_sent: usize,
 }
 
 impl ProviderJobPool {
@@ -812,6 +816,8 @@ impl ProviderJobPool {
                 pending: VecDeque::new(),
             },
             held_uploads: None,
+            #[cfg(test)]
+            changes_sent: 0,
         }
     }
 
@@ -835,6 +841,8 @@ impl ProviderJobPool {
                 in_flight: 0,
             },
             held_uploads: None,
+            #[cfg(test)]
+            changes_sent: 0,
         }
     }
 
@@ -911,6 +919,10 @@ impl ProviderJobPool {
     }
 
     pub fn dispatch(&mut self, intent_id: i64, context: JobContext, kind: ProviderJobKind) {
+        #[cfg(test)]
+        {
+            self.changes_sent += usize::from(context.rules_are_unknown.is_some());
+        }
         let generation = self.gates.generation.load(Ordering::SeqCst);
         let job = QueuedJob {
             intent_id,
@@ -1102,6 +1114,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             generation,
         };
     }
+    let rules_are_unknown = || context.rules_are_unknown.as_ref().is_some_and(|ask| ask());
     // The last step before a change. Work that did not ask for the ignore
     // rules in time ends here and is put back.
     if matches!(
@@ -1115,7 +1128,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             context.rules_are_unknown.is_some(),
             "a job that changes something names the paths that it changes"
         );
-        if context.rules_are_unknown.as_ref().is_some_and(|ask| ask()) {
+        if rules_are_unknown() {
             return CompletedJob {
                 intent_id,
                 outcome: ProviderJobOutcome::RulesNotKnown,
@@ -1221,6 +1234,8 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             };
             match claim {
                 Err(no_room) => ProviderJobOutcome::NoRoom(no_room),
+                // To make room can take long: it empties days of the trash.
+                Ok(_) if rules_are_unknown() => ProviderJobOutcome::RulesNotKnown,
                 Ok(claim) => match no_link_above(local_root.as_deref(), &request.destination)
                     .and_then(|()| {
                         make_folder.map_or(Ok(()), |top| {
@@ -2264,6 +2279,47 @@ mod tests {
             );
             assert_eq!((names(&local), names(&cloud)), before, "change {number}");
         }
+    }
+
+    /// The rules become unknown while a download makes room on this
+    /// device. It makes no folder and starts nothing.
+    #[test]
+    fn a_download_asks_for_the_ignore_rules_again_when_it_has_its_room() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let (local, cloud) = (temp.path().join("local"), temp.path().join("cloud"));
+        for root in [&local, &cloud] {
+            std::fs::create_dir(root).expect("folder");
+        }
+        std::fs::write(cloud.join("a.txt"), b"in the cloud").expect("file");
+        let provider: Arc<dyn Provider> =
+            Arc::new(vapor_providers::FilesystemProvider::with_root(&cloud).expect("provider"));
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let context = JobContext {
+            rules_are_unknown: Some(Box::new(move || asked.fetch_add(1, Ordering::SeqCst) > 0)),
+            ..context(provider)
+        };
+        let mut pool = ProviderJobPool::inline();
+        pool.dispatch(
+            7,
+            context,
+            ProviderJobKind::Download {
+                request: DownloadRequest {
+                    remote_path: RemotePath::root().join("a.txt").expect("path"),
+                    destination: local.join("project/staged"),
+                },
+                local_root: Some(local.clone()),
+                make_folder: Some(local.join("project")),
+                size: None,
+                displaced: None,
+                cloud_root_if_missing: None,
+            },
+        );
+        let completed = pool.harvest();
+        assert!(matches!(
+            completed[0].outcome,
+            ProviderJobOutcome::RulesNotKnown
+        ));
+        assert!(!local.join("project").exists());
     }
 
     #[test]

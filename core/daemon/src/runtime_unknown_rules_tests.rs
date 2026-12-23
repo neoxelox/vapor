@@ -841,6 +841,59 @@ fn a_cloud_move_out_right_after_a_rename_takes_no_local_file_along() {
     }
 }
 
+/// The user hides a file with a new rule, then edits it. The read of the
+/// ignore file is not over when the cloud moves the file to another
+/// folder, and the rules in force do not have the new rule. The move waits
+/// for the read. It finds that the file cannot be read, and the edit stays
+/// where it is.
+#[test]
+fn a_cloud_move_out_waits_while_the_rules_are_read_again() {
+    for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+        let mut device = Device::synced(mode, PROJECT);
+        device.write("work/project/.gitignore", b".gitignore\n");
+        device.start();
+        device.converge();
+        device.write("work/project/.gitignore", b"*.env\n.gitignore\n");
+        let Some(_lock) = NoPermission::on(device.local("work/project/.gitignore")) else {
+            return;
+        };
+        // A read that fails is not over: it is tried again later. On a
+        // worker, which catches the fault, as in the daemon.
+        let filter = device.runtime().path_filter.clone().expect("filter");
+        filter.fail_the_next_rebuild();
+        filter.request_reload();
+        crate::test_wait::until("the read that fails", || {
+            filter.drive_rebuild(&crate::provider_jobs::ProviderCallMode::Threaded { waker: None });
+            filter.waits_for_a_retry()
+        });
+        device.write("work/project/config.env", SECRET);
+        device
+            .cloud
+            .rename("work/project/config.env", "other/config.env");
+        device.some_minutes_pass();
+        let config = device.local("work/project/config.env");
+        assert_eq!(
+            std::fs::read(&config).ok().as_deref(),
+            Some(SECRET),
+            "{mode:?}"
+        );
+        assert!(!device.local("other/config.env").exists(), "{mode:?}");
+
+        device.an_ignore_file_is_reported();
+        device.some_minutes_pass();
+        assert_eq!(
+            std::fs::read(&config).ok().as_deref(),
+            Some(SECRET),
+            "{mode:?}"
+        );
+        assert_eq!(
+            std::fs::read(device.local("other/config.env")).expect("comes down"),
+            b"synced before the rule",
+            "{mode:?}"
+        );
+    }
+}
+
 /// The user moves the project to another folder. Nothing in it goes up
 /// yet, so the removal of its old place waits: the cloud keeps its copies.
 #[test]

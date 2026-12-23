@@ -181,10 +181,10 @@ pub struct SharedEventPathFilter {
     last_failure: std::sync::Mutex<Option<String>>,
     /// The look at what stopped a read of the rules of a folder.
     unknown_rules_look: std::sync::Mutex<UnknownRulesLook>,
-    /// The folders that the daemon renamed while a read of the ignore
-    /// files runs, each with its old and its new path. That read can find
-    /// a folder with unknown rules at the old one.
-    renamed_during_a_read: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// Whether the daemon renamed a folder while a read of the ignore
+    /// files runs. That read can find the folder at neither name, so its
+    /// answer is not put in force.
+    renamed_during_a_read: AtomicBool,
     /// The answers of [`Self::holds_the_rules_above`] for folders, until
     /// [`Self::forget_folder_answers`], a reload that is asked for, or a
     /// rebuild that lands.
@@ -258,7 +258,7 @@ impl SharedEventPathFilter {
             retry_at: std::sync::Mutex::new(None),
             last_failure: std::sync::Mutex::new(None),
             unknown_rules_look: std::sync::Mutex::new(UnknownRulesLook::default()),
-            renamed_during_a_read: std::sync::Mutex::new(Vec::new()),
+            renamed_during_a_read: AtomicBool::new(false),
             folder_answers: std::sync::Mutex::new(FolderAnswers::default()),
             #[cfg(test)]
             fail_next_rebuild: AtomicBool::new(false),
@@ -387,10 +387,7 @@ impl SharedEventPathFilter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some();
         if a_read_runs {
-            self.renamed_during_a_read
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((old_path.to_path_buf(), new_path.to_path_buf()));
+            self.renamed_during_a_read.store(true, Ordering::Release);
         }
         if !self.rules().has_unknown_rules() {
             return;
@@ -744,21 +741,13 @@ impl SharedEventPathFilter {
             return;
         };
         *rebuild = None;
-        let renamed_meanwhile = std::mem::take(
-            &mut *self
-                .renamed_during_a_read
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+        let renamed_meanwhile = self.renamed_during_a_read.swap(false, Ordering::AcqRel);
         let rebuilt = match outcome {
-            Ok(mut rebuilt) => {
-                for (old_path, new_path) in renamed_meanwhile {
-                    if rebuilt.move_unknown_rules(&old_path, &new_path) {
-                        self.request_reload();
-                    }
-                }
-                rebuilt
+            Ok(_) if renamed_meanwhile => {
+                self.request_reload();
+                return;
             }
+            Ok(rebuilt) => rebuilt,
             Err(panic) => {
                 let metadata = [
                     ("watch_root", self.watch_root.display().to_string()),
@@ -1870,6 +1859,67 @@ mod tests {
         );
 
         assert!(!path_filter.holds_the_rules_above(&project.join("file.txt")));
+    }
+
+    /// The daemon renames a folder for the cloud while a read of the
+    /// ignore files runs, and the read finds the folder at neither name:
+    /// it listed the folder above before the rename, and asked for the
+    /// old name after it. The files are read again before any rule
+    /// changes, and a folder that waits goes on waiting in between.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_that_a_rename_of_the_daemon_crossed_is_made_again() {
+        use std::os::unix::fs::PermissionsExt;
+        for waits_before in [true, false] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let watch_root = temp_dir.path().join("watch");
+            let rules = watch_root.join("work/project/.gitignore");
+            fs::create_dir_all(rules.parent().expect("folder")).expect("create folders");
+            fs::write(&rules, "secret.env\n").expect("write .gitignore");
+            let no_permission = || {
+                fs::set_permissions(&rules, fs::Permissions::from_mode(0o000)).expect("lock");
+            };
+            if waits_before {
+                no_permission();
+            }
+            let options = EventPathFilterOptions::default();
+            let path_filter =
+                SharedEventPathFilter::with_ignore_files_read(&watch_root, options.clone());
+            no_permission();
+            if fs::read(&rules).is_ok() {
+                return;
+            }
+            let mode = crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let root = watch_root.clone();
+            let number = path_filter.rebuilds_started.fetch_add(1, Ordering::AcqRel) + 1;
+            *path_filter.rebuild.lock().expect("rebuild") = Some((
+                number,
+                crate::provider_jobs::ProviderCall::start(&mode, "ignore-rules", move || {
+                    let _ = gate.recv();
+                    EventPathFilter::without_ignore_files(&root, &options)
+                }),
+            ));
+
+            let (work, office) = (watch_root.join("work"), watch_root.join("office"));
+            fs::rename(&work, &office).expect("rename");
+            path_filter.note_own_rename(&work, &office);
+            open.send(()).expect("the read ends");
+            crate::test_wait::until("the read that the rename crossed", || {
+                path_filter.drive_rebuild(&mode);
+                path_filter.rebuild.lock().expect("rebuild").is_none()
+            });
+
+            let secret = office.join("project/secret.env");
+            assert!(path_filter.rebuild_pending(), "the files are read again");
+            assert_eq!(
+                path_filter.unknown_rules_above(&secret).is_some(),
+                waits_before
+            );
+            drive_rebuild_on_a_worker(&path_filter);
+            assert!(path_filter.unknown_rules_above(&secret).is_some());
+            assert!(!path_filter.rebuild_pending());
+        }
     }
 
     #[test]

@@ -1892,7 +1892,14 @@ impl DaemonRuntime {
             && !paused
             && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended
             && self.app.remote_poll_allowed();
-        let work_may_run = self.cloud_root_ready && !paused;
+        // A move in the cloud is made here at once, and the rules of its
+        // old folder say whether it may be. While the ignore files are
+        // read again, the rules in force can be those of before.
+        let rules_are_read_again = self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| filter.rebuild_pending());
+        let work_may_run = self.cloud_root_ready && !paused && !rules_are_read_again;
         let feed_open = work_may_run && self.earlier_polls.is_empty();
         self.changes_feed_read = feed_may_be_read && self.earlier_polls.is_empty();
         // A poll of an earlier runtime that is out is a read that has not

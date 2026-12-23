@@ -3864,27 +3864,37 @@ pub(crate) fn make_unreadable(ctx: &mut Ctx, file: &Path) -> Result<bool, Failur
     Ok(false)
 }
 
-/// Waits until `vapor status` gives `folder` as the one thing that
-/// cannot sync, with `file` in the reason.
+/// Waits until `vapor status` gives `folder` as a thing that cannot sync,
+/// with `file` in the reason, no try, and no time of a next one. A file of
+/// the folder whose work was in the queue already is one more item, with
+/// the same reason. Nothing else is in the list.
 pub(crate) fn wait_for_the_held_folder(
     ctx: &Ctx,
     folder: &Path,
     file: &Path,
 ) -> Result<(), Failure> {
-    let (folder, file) = (folder.display().to_string(), file.display().to_string());
+    let reason = format!("cannot read the ignore file {}: ", file.display());
+    let path_of = |row: &serde_json::Value| row["path"].as_str().map(PathBuf::from);
+    let waits_for_the_file = |row: &serde_json::Value| {
+        path_of(row).is_some_and(|path| path.starts_with(folder))
+            && row["attempts"] == 0
+            && row.get("nextAttemptMs").is_none()
+            && row["reason"]
+                .as_str()
+                .is_some_and(|given| given.starts_with(&reason))
+    };
     ctx.wait_until(
         CONVERGE_TIMEOUT,
         "vapor status names the folder and its ignore file",
         || {
             ctx.cli().json(&["status", "--json"]).is_ok_and(|status| {
-                let row = &status["blockedFiles"][0];
-                status["blocked"] == 1
-                    && row["path"] == folder.as_str()
-                    && row["attempts"] == 0
-                    && row.get("nextAttemptMs").is_none()
-                    && row["reason"].as_str().is_some_and(|reason| {
-                        reason.starts_with(&format!("cannot read the ignore file {file}: "))
-                    })
+                status["blockedFiles"].as_array().is_some_and(|rows| {
+                    status["blocked"] == rows.len()
+                        && rows.iter().all(waits_for_the_file)
+                        && rows
+                            .iter()
+                            .any(|row| path_of(row).as_deref() == Some(folder))
+                })
             })
         },
     )
