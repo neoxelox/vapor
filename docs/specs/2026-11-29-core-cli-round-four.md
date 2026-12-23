@@ -932,6 +932,12 @@ D66 is built 2026-12-23.
   empty again. So no earlier event has to be remembered.
 - A folder that cannot be listed counts as empty on the device: the user
   gets one question more. In the cloud the probe is tried again.
+- What the system puts there includes the folders that it keeps at the top
+  of a volume (`.fseventsd`, `System Volume Information`, `lost+found`): a
+  new, empty disk has them.
+- Every change of the mode ends a confirmation, also from one mirror to
+  the other one: the other mirror can adopt the empty folder without a
+  look, because it does not copy from it.
 - The record of a missing source (`one_way.source_missing`) stays. A
   folder with other files that comes later is not empty, and D63 asks for
   it.

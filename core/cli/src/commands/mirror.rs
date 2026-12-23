@@ -57,8 +57,32 @@ impl Mirror {
         )
     }
 
+    /// The question before the profile is written.
     pub fn question(&self) -> String {
         one_way::question(self.mode, &self.local_root, &self.cloud_root)
+    }
+
+    /// The question about a profile that is written: the daemon can have
+    /// found the folder that the mirror copies from empty, and then it
+    /// says so.
+    pub fn question_now(&self, storage: &ProfileStorage) -> String {
+        DurableStateDb::open_read_only(self.database(storage))
+            .and_then(|state_db| {
+                state_db
+                    .map(|state_db| {
+                        one_way::question_now(
+                            &state_db,
+                            self.mode,
+                            &self.local_root,
+                            &self.provider,
+                            &self.cloud_root,
+                        )
+                    })
+                    .transpose()
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.question())
     }
 
     fn database(&self, storage: &ProfileStorage) -> PathBuf {
@@ -85,13 +109,15 @@ impl Mirror {
     }
 
     /// Records the yes of a user who was asked before the profile was
-    /// written, so the daemon does not ask.
+    /// written, so the daemon does not ask. `false` when the daemon found
+    /// the folder that the mirror copies from empty since then: the user
+    /// did not read that, and the question of the daemon stays.
     pub fn acknowledge(
         &self,
         storage: &ProfileStorage,
         now: SystemTime,
-    ) -> Result<(), StateDbError> {
-        one_way::acknowledge(
+    ) -> Result<bool, StateDbError> {
+        one_way::acknowledge_from_a_setup(
             &mut DurableStateDb::open(self.database(storage))?,
             self.mode,
             &self.local_root,
@@ -138,19 +164,24 @@ impl Mirror {
     }
 
     /// Answers the question with the yes of a user who read it on this
-    /// terminal, the way `vapor decisions resolve --mark` does. The
-    /// daemon applies the answer.
+    /// terminal as `read`, the way `vapor decisions resolve --mark` does.
+    /// The daemon applies the answer. When the question has another text
+    /// now, it stays open and this returns that text.
     pub fn enable(
         &self,
         load: &VaporConfigLoadResult,
         storage: &ProfileStorage,
+        read: &str,
         now: SystemTime,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Option<String>, Refusal> {
         let mut state_db =
             DurableStateDb::open(self.database(storage)).map_err(decisions::refused)?;
         let Some(question) = self.ask_in(&mut state_db, load, now)? else {
-            return Ok(());
+            return Ok(None);
         };
+        if question.question != read {
+            return Ok(Some(question.question));
+        }
         decisions::resolve_in(
             &mut state_db,
             load,
@@ -160,6 +191,6 @@ impl Mirror {
             Some(&question.mark),
             now,
         )
-        .map(|_| ())
+        .map(|_| None)
     }
 }

@@ -1300,7 +1300,7 @@ fn add_profile(
     let (mut question, mut note) = (None, None);
     let one_way = planned.mirror().map(|mirror| {
         // The user said yes above: record it where the daemon looks.
-        if confirmed.is_some() && mirror.acknowledge(storage, now).is_ok() {
+        if confirmed.is_some() && mirror.acknowledge(storage, now).unwrap_or(false) {
             return "confirmed";
         }
         if !open_question {

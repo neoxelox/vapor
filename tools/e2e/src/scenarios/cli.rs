@@ -1228,8 +1228,9 @@ fn first_profile_moves_with_its_provider_and_mode(ctx: &mut Ctx) -> Result<(), F
     let cli = ctx.cli();
     // The first profile of an install, as `vapor profiles add` writes
     // it: the top-level keys, a mirror that the daemon asks about. The
-    // folder that it copies from has to be there.
-    fs::create_dir_all(&home.local)?;
+    // folder that it copies from has to be there, and an empty one asks
+    // one more time.
+    write_file(&home.local.join("first.txt"), "first\n")?;
     cli.ok(&[
         "profiles",
         "add",

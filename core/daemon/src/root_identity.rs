@@ -1471,13 +1471,19 @@ pub fn look_at_local_root(
         },
         (_, LocalRootFolder::Gone) => LocalRootLook::Missing,
         (_, LocalRootFolder::Refused(reason)) => LocalRootLook::Refused(reason),
-        (LocalRootTask::FirstContact { .. }, LocalRootFolder::There) => match adopt() {
-            LocalRootLook::Adopted { marker, .. } => LocalRootLook::Adopted {
-                marker,
-                is_empty: holds_no_file_of_the_user(root),
-            },
-            look => look,
-        },
+        (LocalRootTask::FirstContact { .. }, LocalRootFolder::There) => {
+            // Before the adoption and after it: a disk that mounts at the
+            // path in between shows its files, and the marker is in the
+            // empty folder under it.
+            let was_empty = holds_no_file_of_the_user(root);
+            match adopt() {
+                LocalRootLook::Adopted { marker, .. } => LocalRootLook::Adopted {
+                    marker,
+                    is_empty: was_empty || holds_no_file_of_the_user(root),
+                },
+                look => look,
+            }
+        }
         (LocalRootTask::Check, LocalRootFolder::There) => there(read_marker_seen(root)),
         (LocalRootTask::Recreate, LocalRootFolder::There) => {
             match read_marker_seen(root) {
@@ -1521,13 +1527,16 @@ pub fn look_at_local_root(
 }
 
 /// Whether an entry of a sync root says nothing about the files of the
-/// user: the marker and the folder of Vapor, and what an OS writes into a
-/// folder by itself.
+/// user: the marker, the folder, and the temporary files of Vapor, and
+/// what an OS writes by itself into a folder or keeps at the root of a
+/// volume.
 pub fn is_no_file_of_the_user(name: &str) -> bool {
     use constants::filtering;
     name.starts_with(constants::provider::ROOT_MARKER_FILE_NAME)
+        || name.starts_with(constants::provider::TEMP_FILE_PREFIX)
         || filtering::INTERNAL_IGNORE_DIRECTORY_NAMES.contains(&name)
         || filtering::is_os_folder_file(name)
+        || filtering::is_os_volume_folder(name)
 }
 
 /// Whether the folder at `root` holds nothing of the user. One that
@@ -2652,6 +2661,29 @@ mod tests {
                 look => panic!("{look:?}"),
             }
         }
+    }
+
+    /// A disk mounts at the path after the marker went into the empty
+    /// folder there: the listing after the adoption finds its files.
+    #[test]
+    fn a_folder_that_was_empty_before_its_adoption_is_an_empty_source() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("Mounted");
+        std::fs::create_dir(&root).expect("folder");
+        let file = root.join("other.txt");
+        BEFORE_ADOPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(file, b"other").expect("a file of the disk");
+            }))
+        });
+        let task = LocalRootTask::FirstContact {
+            makes_the_folder: false,
+        };
+        let look = look_at_local_root(&root, task, None, "dev", at(2));
+        assert!(
+            matches!(look, LocalRootLook::Adopted { is_empty: true, .. }),
+            "{look:?}"
+        );
     }
 
     #[test]

@@ -72,6 +72,26 @@ pub fn acknowledged(
         .is_some_and(|entry| entry.value == wanted))
 }
 
+/// The text of the question about this mirror: of the one that waits, or
+/// of the one that [`ask`] would open now.
+pub fn question_now(
+    state_db: &DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    provider: &str,
+    cloud_root: &str,
+) -> Result<String, StateDbError> {
+    let mirror = fingerprint(mode, local_root, provider, cloud_root);
+    if let Some(waits) = waiting_question(state_db, &mirror)? {
+        return Ok(waits.question);
+    }
+    Ok(if source_is_empty(state_db, &mirror)? {
+        question_about_an_empty_source(mode, local_root, cloud_root)
+    } else {
+        question(mode, local_root, cloud_root)
+    })
+}
+
 /// The question about this mirror that waits: for the user, or for the
 /// daemon to apply the answer.
 fn waiting_question(
@@ -136,11 +156,7 @@ pub fn ask(
                 opened: false,
             }));
         }
-        let question = if source_is_empty(state_db, &wanted)? {
-            question_about_an_empty_source(mode, local_root, cloud_root)
-        } else {
-            question(mode, local_root, cloud_root)
-        };
+        let question = question_now(state_db, mode, local_root, provider, cloud_root)?;
         let id = state_db.create_decision(
             DECISION_KIND,
             DecisionScope::Profile,
@@ -188,10 +204,32 @@ fn source_is_empty(state_db: &DurableStateDb, fingerprint: &str) -> Result<bool,
         .is_some_and(|entry| entry.value == fingerprint))
 }
 
-/// Records the acknowledgement. The daemon calls it when the decision
-/// is answered `enable`; a setup surface that asked the question
-/// itself (`vapor profiles add` on a terminal) calls it before the
-/// daemon ever composes the profile.
+/// Records the acknowledgement of a user who read [`question`] before the
+/// profile was written (`vapor profiles add` on a terminal). The daemon
+/// can compose the profile before this write, and find the folder that
+/// the mirror copies from empty. The user did not read that, so nothing
+/// is recorded then, and the question of the daemon stays. Returns
+/// whether the yes counts.
+pub fn acknowledge_from_a_setup(
+    state_db: &mut DurableStateDb,
+    mode: SyncMode,
+    local_root: &Path,
+    provider: &str,
+    cloud_root: &str,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let mirror = fingerprint(mode, local_root, provider, cloud_root);
+    state_db.in_one_write(|state_db| {
+        if source_is_empty(state_db, &mirror)? {
+            return Ok(false);
+        }
+        acknowledge(state_db, mode, local_root, provider, cloud_root, now)?;
+        Ok(true)
+    })
+}
+
+/// Records the acknowledgement: the user answered the open question with
+/// `enable`.
 pub fn acknowledge(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
@@ -266,11 +304,12 @@ pub fn note_missing_source(
     })
 }
 
-/// Drops the record of a missing source that is for another mirror than
-/// this one, or for any while the mode is `two-way`. A yes for that
-/// mirror goes in the same write: with the record gone, a return to the
-/// mirror would run on it.
-pub fn leave_the_missing_source_of_another_mirror(
+/// The profile is this mirror now, or `two-way`, and no other mirror any
+/// more. The record of a missing source goes, and in the same write each
+/// yes for another mirror: this mode can adopt an empty folder, or make
+/// one, that a return to the other mirror would copy from, and with the
+/// folder adopted no look at it comes any more.
+pub fn leave_the_other_mirrors(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
@@ -279,9 +318,7 @@ pub fn leave_the_missing_source_of_another_mirror(
     now: SystemTime,
 ) -> Result<(), StateDbError> {
     state_db.in_one_write(|state_db| {
-        if !state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)? {
-            return Ok(());
-        }
+        state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)?;
         if mode == SyncMode::TwoWay {
             return end_acknowledgement(state_db, now).map(|_| ());
         }
@@ -433,6 +470,27 @@ mod tests {
             .expect("ask")
             .expect("a question");
         assert_eq!(asked.question.evidence["provider"], "gdrive");
+    }
+
+    /// The user reads the plain question of a setup, and the daemon finds
+    /// the folder empty before the yes is written.
+    #[test]
+    fn a_yes_of_a_setup_does_not_count_for_a_source_that_was_found_empty() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let (mode, local) = (SyncMode::PushOnly, Path::new("/home"));
+        let says_yes = |state_db: &mut DurableStateDb| {
+            acknowledge_from_a_setup(state_db, mode, local, "filesystem", "/Vapor", at(2))
+                .expect("write")
+                && acknowledged(state_db, mode, local, "filesystem", "/Vapor").expect("read")
+        };
+        assert!(says_yes(&mut state_db));
+        let mirror = fingerprint(mode, local, "filesystem", "/Vapor");
+        end_for_an_empty_source(&mut state_db, &mirror, at(3)).expect("empty");
+        assert!(!says_yes(&mut state_db));
+        let asked = ask(&mut state_db, mode, local, "filesystem", "/Vapor", at(4))
+            .expect("ask")
+            .expect("a question");
+        assert!(asked.question.question.contains("was empty"));
     }
 
     /// Two folders whose names are no text show as one text.

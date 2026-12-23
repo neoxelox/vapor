@@ -1088,7 +1088,8 @@ fn push_only_cloud_only_folder(ctx: &mut Ctx) -> Result<(), Failure> {
 fn push_only_rename_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     fs::create_dir_all(&home.cloud)?;
-    fs::create_dir_all(&home.local)?;
+    // A mirror of an empty folder asks one more time.
+    write_file(&home.local.join("stays.txt"), "stays\n")?;
     ctx.configure_scope(&home)?;
     ctx.cli().config_set("syncMode", "push-only")?;
     ctx.start_daemon_confirming_one_way()?;
