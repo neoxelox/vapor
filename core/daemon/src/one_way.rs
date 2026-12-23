@@ -9,7 +9,9 @@
 //! cannot start a mirror on its own. A change of the mode or of a root
 //! is a new mirror and asks again.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use vapor_shared::{SyncMode, constants};
@@ -209,6 +211,37 @@ pub fn end_acknowledgement_of_another_mirror(
         .map(|_| ())
 }
 
+/// The mirrors of one profile whose first contact found no folder to copy
+/// from ([`note_missing_source`]), each by its [`fingerprint`]. The daemon
+/// keeps it for as long as it runs, and each runtime of the profile shares
+/// it: a write that fails, and a runtime that ends with it, lose neither
+/// the fact nor the end of an old confirmation.
+#[derive(Clone, Debug, Default)]
+pub struct MissingSources(Arc<Mutex<BTreeSet<String>>>);
+
+impl MissingSources {
+    pub fn note(&self, mirror: String) {
+        self.locked().insert(mirror);
+    }
+
+    pub fn holds(&self, mirror: &str) -> bool {
+        self.locked().contains(mirror)
+    }
+
+    pub fn all(&self) -> Vec<String> {
+        self.locked().iter().cloned().collect()
+    }
+
+    /// The confirmation of this mirror ended, and that is saved.
+    pub fn forget(&self, mirror: &str) {
+        self.locked().remove(mirror);
+    }
+
+    fn locked(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Records that the first contact of this mirror found no folder at the
 /// path that it copies from, and ends the acknowledgement: the user gave
 /// it for a folder that was not there, and a folder that comes there
@@ -231,16 +264,18 @@ pub fn note_missing_source(
 /// Drops the record of a missing source that is for another mirror than
 /// this one, or for any while the mode is `two-way`. A yes for that
 /// mirror goes in the same write: with the record gone, a return to the
-/// mirror would run on it.
+/// mirror would run on it. `not_recorded`: the daemon knows of such a
+/// source, and the record may not have landed.
 pub fn leave_the_missing_source_of_another_mirror(
     state_db: &mut DurableStateDb,
     mode: SyncMode,
     local_root: &Path,
     cloud_root: &str,
+    not_recorded: bool,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
     state_db.in_one_write(|state_db| {
-        if !state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)? {
+        if !state_db.delete_state(constants::state::ONE_WAY_SOURCE_MISSING_KEY)? && !not_recorded {
             return Ok(());
         }
         if mode == SyncMode::TwoWay {

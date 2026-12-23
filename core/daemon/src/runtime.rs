@@ -252,7 +252,7 @@ fn waits_for_the_source(mode: vapor_shared::SyncMode) -> String {
 }
 
 /// What a runtime does on its own while it is built.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Startup {
     /// A runtime on its own. It starts a watcher when asked, and it
     /// probes the cloud root before `build` returns.
@@ -261,8 +261,12 @@ pub(crate) enum Startup {
     /// first cloud-root probe waits for the first tick, where it runs
     /// on a worker: a provider that does not answer must not delay the
     /// daemon's start, and with it the IPC server. `neighbour_mirror` is
-    /// the start value of [`DaemonRuntime::set_neighbour_mirror`].
-    DaemonProfile { neighbour_mirror: Option<String> },
+    /// the start value of [`DaemonRuntime::set_neighbour_mirror`], and
+    /// `missing_sources` outlives the runtime.
+    DaemonProfile {
+        neighbour_mirror: Option<String>,
+        missing_sources: crate::one_way::MissingSources,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1290,10 +1294,12 @@ pub struct DaemonRuntime {
     /// Another profile that copies from this local folder in `push-only`.
     /// A folder that this profile made there would be its empty source.
     neighbour_mirror: Option<String>,
-    /// A look of this run found no folder that the mirror copies from,
-    /// and nobody ended the confirmation since. The state database keeps
-    /// the same once its write landed.
-    source_is_missing: bool,
+    /// The mirrors of this profile that found no folder to copy from. The
+    /// state database keeps the one of now too, once its write landed.
+    missing_sources: crate::one_way::MissingSources,
+    /// The ones of them whose old confirmation ended, until the commit of
+    /// the tick that did it.
+    ended_sources: Vec<String>,
     /// A worker that reads, makes, or adopts the local root, and what
     /// for. Every read and write of the marker's content runs there.
     local_root_call: Option<(
@@ -1798,6 +1804,11 @@ impl DaemonRuntime {
         let committed = self.state_db.commit_batch();
         if follow_ups_written && committed.is_ok() {
             self.unsaved_follow_ups.clear();
+        }
+        if committed.is_ok() {
+            for mirror in self.ended_sources.drain(..) {
+                self.missing_sources.forget(&mirror);
+            }
         }
         // A tick that is not saved runs its work again, and that run
         // gives the rows. What landed before an error or a panic is saved.
@@ -3219,10 +3230,12 @@ impl DaemonRuntime {
         clock: SharedClock,
         startup: Startup,
     ) -> Result<Self, DaemonRuntimeError> {
-        let start_watcher = startup
-            == Startup::Standalone {
+        let start_watcher = matches!(
+            startup,
+            Startup::Standalone {
                 start_watcher: true,
-            };
+            }
+        );
         let now = clock.now_system();
         let recovered_count = state_db.recover_leased(now)?;
         match state_db.prune_failed_intents(now) {
@@ -3282,7 +3295,9 @@ impl DaemonRuntime {
                     &device_id,
                     now,
                 )?,
-                Startup::DaemonProfile { neighbour_mirror } => {
+                Startup::DaemonProfile {
+                    neighbour_mirror, ..
+                } => {
                     match crate::root_identity::local_root_at_start(
                         &state_db,
                         local_root,
@@ -3559,6 +3574,13 @@ impl DaemonRuntime {
             DebounceLoop::with_windows_and_clock(DebounceWindows::default(), clock.clone());
         let tick_interval = debounce.tick_interval();
         let provider = app.provider_arc();
+        let (neighbour_mirror, missing_sources) = match startup {
+            Startup::DaemonProfile {
+                neighbour_mirror,
+                missing_sources,
+            } => (neighbour_mirror, missing_sources),
+            Startup::Standalone { .. } => Default::default(),
+        };
         let mut runtime = Self {
             app,
             volumes: sync_scope
@@ -3634,11 +3656,9 @@ impl DaemonRuntime {
             configured_local_root,
             _sync_root: sync_root,
             local_root_elsewhere: None,
-            source_is_missing: false,
-            neighbour_mirror: match startup {
-                Startup::DaemonProfile { neighbour_mirror } => neighbour_mirror,
-                Startup::Standalone { .. } => None,
-            },
+            neighbour_mirror,
+            missing_sources,
+            ended_sources: Vec::new(),
             local_root_call: None,
             local_answer_taken: None,
             disk_look_call: None,
@@ -5573,13 +5593,17 @@ impl DaemonRuntime {
         // it, the mark would end the confirmation that the user gives now.
         let source_was_missing = self.the_source_was_missing()?;
         if !source_was_missing {
+            let mut others = self.missing_sources.all();
+            others.retain(|mirror| !self.ended_sources.contains(mirror));
             one_way::leave_the_missing_source_of_another_mirror(
                 &mut self.state_db,
                 mode,
                 &local_root,
                 &cloud_root,
+                !others.is_empty(),
                 now,
             )?;
+            self.ended_sources.append(&mut others);
         }
         if mode == vapor_shared::SyncMode::TwoWay {
             // A confirmation is for the mirror that ran. A profile that
@@ -5603,7 +5627,7 @@ impl DaemonRuntime {
                 return Ok(());
             }
             self.decision_changes += one_way::note_found_source(&mut self.state_db, now)? as u64;
-            self.source_is_missing = false;
+            self.ended_sources.extend(self.mirror_of_now());
         }
         let Some(asked) = one_way::ask(&mut self.state_db, mode, &local_root, &cloud_root, now)?
         else {
@@ -5636,10 +5660,23 @@ impl DaemonRuntime {
         Ok(())
     }
 
+    /// This mirror, as the record of a missing source names it.
+    fn mirror_of_now(&self) -> Option<String> {
+        self.configured_local_root.as_deref().map(|local_root| {
+            crate::one_way::fingerprint(
+                self.sync_scope.sync_mode,
+                local_root,
+                &self.sync_scope.cloud_root,
+            )
+        })
+    }
+
     /// Whether the first contact of this mirror found no folder to copy
     /// from ([`crate::one_way::note_missing_source`]).
     fn the_source_was_missing(&self) -> Result<bool, StateDbError> {
-        if self.source_is_missing {
+        if self.mirror_of_now().is_some_and(|mirror| {
+            self.missing_sources.holds(&mirror) && !self.ended_sources.contains(&mirror)
+        }) {
             return Ok(true);
         }
         self.configured_local_root
@@ -6081,7 +6118,11 @@ impl DaemonRuntime {
         {
             // The profile holds from here on, also when a write below
             // fails. The next look comes here again.
-            self.source_is_missing = true;
+            self.missing_sources.note(crate::one_way::fingerprint(
+                mode,
+                local_root,
+                &self.sync_scope.cloud_root,
+            ));
             self.one_way_hold = Some(waits_for_the_source(mode));
             let withdrawn = crate::one_way::note_missing_source(
                 &mut self.state_db,
@@ -13047,6 +13088,7 @@ mod tests {
                 clock.clone(),
                 Startup::DaemonProfile {
                     neighbour_mirror: None,
+                    missing_sources: Default::default(),
                 },
             )
             .expect("runtime");
@@ -15207,6 +15249,7 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
+                missing_sources: Default::default(),
             },
         )
         .expect("runtime");
@@ -19459,6 +19502,7 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
+                missing_sources: Default::default(),
             },
         )
         .expect("runtime");
@@ -23508,6 +23552,7 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
+                missing_sources: Default::default(),
             },
         )
         .expect("runtime");
@@ -31863,6 +31908,7 @@ mod tests {
             clock.clone(),
             Startup::DaemonProfile {
                 neighbour_mirror: None,
+                missing_sources: Default::default(),
             },
         )
         .expect("runtime");
