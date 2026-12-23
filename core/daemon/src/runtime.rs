@@ -8301,10 +8301,8 @@ impl DaemonRuntime {
                                 hook();
                             }
                             !stopped.load(std::sync::atomic::Ordering::SeqCst)
-                                && !filter.as_ref().is_some_and(|filter| {
-                                    filter
-                                        .unknown_rules_for(&answered, PendingIntentKind::Delete)
-                                        .is_some()
+                                && filter.as_ref().is_none_or(|filter| {
+                                    filter.may_touch(&answered, PendingIntentKind::Delete)
                                 })
                         };
                         let removal = provider.remove_unlisted(&named, &objects, &go_on)?;
@@ -8590,25 +8588,18 @@ impl DaemonRuntime {
             if decision.scope == crate::state_db::DecisionScope::Path
                 && let Some(path) = decision.path.as_deref()
                 && let Some(filter) = &self.path_filter
+                && !filter.may_touch(path, PendingIntentKind::Delete)
             {
-                if filter
-                    .unknown_rules_for(path, PendingIntentKind::Delete)
-                    .is_some()
-                {
-                    // A worker that removes files from the cloud for this
-                    // answer stops before the next file. The answer goes
-                    // on with the files that are left.
-                    if matches!(
-                        self.cloud_only_removals.get(&decision.id),
-                        Some(CloudOnlyRemoval::Moving(_))
-                    ) {
-                        self.stop_cloud_only_removals(|id| id != decision.id);
-                    }
-                    continue;
+                // A worker that removes files from the cloud for this
+                // answer stops before the next file. The answer goes on
+                // with the files that are left.
+                if matches!(
+                    self.cloud_only_removals.get(&decision.id),
+                    Some(CloudOnlyRemoval::Moving(_))
+                ) {
+                    self.stop_cloud_only_removals(|id| id != decision.id);
                 }
-                if filter.rebuild_pending() {
-                    continue;
-                }
+                continue;
             }
             // The roots were checked some seconds ago, and the answer
             // moves or removes at its path now. With another folder at
@@ -9532,10 +9523,8 @@ impl DaemonRuntime {
                                 let may_go_on = || {
                                     adopted.as_ref().is_none_or(
                                         crate::root_identity::AdoptedLocalRoot::is_there,
-                                    ) && !filter.as_ref().is_some_and(|filter| {
-                                        filter
-                                            .unknown_rules_for(&item, PendingIntentKind::Delete)
-                                            .is_some()
+                                    ) && filter.as_ref().is_none_or(|filter| {
+                                        filter.may_touch(&item, PendingIntentKind::Delete)
                                     })
                                 };
                                 trash

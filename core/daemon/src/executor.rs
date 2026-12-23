@@ -1600,23 +1600,28 @@ impl StagedExecutor {
             stage,
             stage_started_inst,
         } = execution;
-        // This work was planned under known rules and changed nothing so
-        // far. The rules of its folder can be unknown by now. A transfer
-        // that runs goes to its end.
+        // This work was planned under the rules of before and changed
+        // nothing so far. A transfer that runs goes to its end.
         if let ActiveStage::WaitingForProbePlace { .. }
         | ActiveStage::WaitingForHash { .. }
         | ActiveStage::HashHeld { .. }
         | ActiveStage::WaitingForUpload { .. }
         | ActiveStage::WaitingForDownload { .. } = &stage
-            && let Some(unknown) = unknown_rules_that_hold(env, &intent)
+            && !may_start(env, &intent)
         {
+            if waits_for_a_read_alone(env, &intent) {
+                return Ok(Some(ActiveExecution {
+                    intent,
+                    stage,
+                    stage_started_inst,
+                }));
+            }
             if let ActiveStage::WaitingForProbePlace { lane: permit, .. }
             | ActiveStage::HashHeld { permit, .. } = stage
             {
                 app.release_work(permit);
             }
-            wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
-            report.retried += 1;
+            put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
             return Ok(None);
         }
         match stage {
@@ -1927,6 +1932,7 @@ impl StagedExecutor {
                                 Some(&respelling.new),
                                 respelling.owed_from.as_deref(),
                             ],
+                            true,
                         ),
                         ProviderJobKind::Move {
                             from,
@@ -2078,8 +2084,13 @@ impl StagedExecutor {
                 session,
                 resume_at,
             } => {
+                // An upload that waits here goes on by the rules of now: the
+                // cloud has no file of it yet. A read of the ignore files
+                // is over soon, and the upload keeps what it sent.
+                let may_start = may_start(env, &intent);
                 if !app.workgate_snapshot().caps.allow_uploads
                     || resume_at.is_some_and(|at| now_inst < at)
+                    || (!may_start && waits_for_a_read_alone(env, &intent))
                 {
                     return Ok(Some(ActiveExecution {
                         intent,
@@ -2094,7 +2105,13 @@ impl StagedExecutor {
                 }
                 self.jobs.dispatch(
                     intent.id,
-                    job_context(app, env, &self.clock, &self.root_identity),
+                    JobContext {
+                        // The worker gives the session up: that can ask
+                        // the provider.
+                        rules_are_unknown: (!may_start)
+                            .then(|| -> Box<dyn Fn() -> bool + Send> { Box::new(|| true) }),
+                        ..job_context(app, env, &self.clock, &self.root_identity)
+                    },
                     ProviderJobKind::ResumeTransfer {
                         session,
                         direction: TransferDirection::Upload,
@@ -2413,13 +2430,10 @@ impl StagedExecutor {
                 if probe_saw_cloud_root_unavailable(&probe) {
                     report.cloud_root_unavailable += 1;
                 }
-                // The rules became unknown while the cloud was asked.
-                if !is_on_another_volume(env, &intent.path)
-                    && let Some(unknown) = unknown_rules_that_hold(env, &intent)
-                {
+                // The rules can be others since the cloud was asked.
+                if !is_on_another_volume(env, &intent.path) && !may_start(env, &intent) {
                     app.release_work(permit);
-                    wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
-                    report.retried += 1;
+                    put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
                     return Ok(None);
                 }
                 let plan_outcome = match pending {
@@ -3132,7 +3146,12 @@ impl StagedExecutor {
                 ProviderJobOutcome::LocalWork(Err(LocalWorkError::OnAnotherVolume)) => {
                     // A disk mounted at the item or in it since the
                     // planner looked: the removal waits for it, as the
-                    // planner makes it wait.
+                    // planner makes it wait. The item can have been away
+                    // for a moment, and a read of the ignore files that
+                    // runs then missed the ones in it.
+                    if let Some(filter) = env.path_filter {
+                        filter.request_reload();
+                    }
                     note_wait_for_a_disk(&intent, WAITS_FOR_A_DISK);
                     let delay = stretched_wait(
                         Duration::from_secs(constants::engine::FOLDER_DELETE_WAIT_SECONDS),
@@ -3622,6 +3641,14 @@ impl StagedExecutor {
                     // the download worker read counts only while that
                     // file has the size and the time the worker saw.
                     let mut reverts_this_device = false;
+                    if let Some(filter) = env.path_filter
+                        && filter.is_ignore_file(&plan.local_path)
+                    {
+                        // The landing leaves the name empty for a moment.
+                        // A read of the ignore files that runs can find
+                        // no file there, so they are read once more.
+                        filter.request_reload();
+                    }
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
                             env,
@@ -4372,9 +4399,15 @@ impl StagedExecutor {
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
         // The hash took its time since the plan.
-        if let Some(unknown) = unknown_rules_that_hold(env, &intent) {
-            wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
-            report.retried += 1;
+        if !may_start(env, &intent) {
+            if waits_for_a_read_alone(env, &intent) {
+                return Ok(Some(ActiveExecution {
+                    intent,
+                    stage: ActiveStage::WaitingForUpload { plan },
+                    stage_started_inst,
+                }));
+            }
+            put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
             return Ok(None);
         }
         if waits_for_its_folder(state_db, env, &intent, now, report)? {
@@ -4444,7 +4477,15 @@ impl StagedExecutor {
         if intent.kind == PendingIntentKind::Delete {
             self.jobs.dispatch(
                 intent.id,
-                context_of_a_change(app, env, &self.clock, &self.root_identity, &intent, &[]),
+                context_of_a_change(
+                    app,
+                    env,
+                    &self.clock,
+                    &self.root_identity,
+                    &intent,
+                    &[],
+                    false,
+                ),
                 ProviderJobKind::RemoteDelete {
                     remote_path: plan.remote_path.clone(),
                     op_id: plan.op_id.clone(),
@@ -4588,6 +4629,7 @@ impl StagedExecutor {
                     &self.root_identity,
                     &intent,
                     &[Some(&source.path), from_here.as_deref()],
+                    false,
                 ),
                 ProviderJobKind::Move {
                     from: from.clone(),
@@ -4728,7 +4770,7 @@ impl StagedExecutor {
             move || {
                 filter
                     .as_ref()
-                    .is_some_and(|filter| filter.unknown_rules_for(&path, kind).is_some())
+                    .is_some_and(|filter| !filter.may_start(&path, kind))
             }
         };
         self.jobs.dispatch(
@@ -4784,10 +4826,16 @@ impl StagedExecutor {
     ) -> Result<Option<ActiveExecution>, StateDbError> {
         // The look at the object, or the move that the cloud refused,
         // took its time since the gate let the upload go.
-        if let Some(unknown) = unknown_rules_that_hold(env, &intent) {
+        if !may_start(env, &intent) {
             app.release_work(permit);
-            wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
-            report.retried += 1;
+            if waits_for_a_read_alone(env, &intent) {
+                return Ok(Some(ActiveExecution {
+                    intent,
+                    stage: ActiveStage::WaitingForUpload { plan },
+                    stage_started_inst: now_inst,
+                }));
+            }
+            put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
             return Ok(None);
         }
         if waits_for_its_folder(state_db, env, &intent, now, report)? {
@@ -4865,7 +4913,15 @@ impl StagedExecutor {
         };
         self.jobs.dispatch(
             intent.id,
-            context_of_a_change(app, env, &self.clock, &self.root_identity, &intent, &[]),
+            context_of_a_change(
+                app,
+                env,
+                &self.clock,
+                &self.root_identity,
+                &intent,
+                &[],
+                false,
+            ),
             ProviderJobKind::Upload(request),
         );
         Ok(Some(ActiveExecution {
@@ -4952,7 +5008,15 @@ impl StagedExecutor {
             .expect("download plans always carry a staging path");
         self.jobs.dispatch(
             intent.id,
-            context_of_a_change(app, env, &self.clock, &self.root_identity, &intent, &[]),
+            context_of_a_change(
+                app,
+                env,
+                &self.clock,
+                &self.root_identity,
+                &intent,
+                &[],
+                false,
+            ),
             ProviderJobKind::Download {
                 request: DownloadRequest {
                     remote_path: plan.remote_path.clone(),
@@ -6371,6 +6435,23 @@ fn unknown_rules_that_hold(
         .unknown_rules_for(&intent.path, intent.kind)
 }
 
+/// [`crate::fs_events::SharedEventPathFilter::may_start`] for the change
+/// that `intent` is about to make.
+fn may_start(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord) -> bool {
+    env.path_filter
+        .is_none_or(|filter| filter.may_start(&intent.path, intent.kind))
+}
+
+/// Whether work that may not start waits for nothing but a read of the
+/// ignore files, which is over soon. It keeps its place and its plan, so
+/// a large file is not hashed again for each edit of an ignore file.
+fn waits_for_a_read_alone(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord) -> bool {
+    unknown_rules_that_hold(env, intent).is_none()
+        && env
+            .path_filter
+            .is_some_and(|filter| filter.rebuild_pending())
+}
+
 /// Puts back work that waits for the ignore rules of a folder. The end of
 /// the wait makes it due, so the time is only a fallback. It is no try.
 ///
@@ -6401,10 +6482,11 @@ fn wait_for_unknown_rules(
 }
 
 /// Puts back an intent whose last step was refused, because the ignore
-/// rules of a folder that it would change something in are not known. When
-/// they are known again by now, or when the folder is not that of its own
-/// path, it is planned again after a short time, and the planner gives the
-/// reason. The time is never "now": a refusal that the planner does not
+/// rules of a folder that it would change something in are not known, the
+/// ignore files are read again, or a rule hides its path since the plan.
+/// It is no try. Where no folder with unknown rules holds its own path, it
+/// is planned again after a short time, and the planner waits for the
+/// read, gives the reason, or ends the work. The time is never "now": a refusal that the planner does not
 /// foresee would send the same job again at each tick.
 fn put_back_until_the_rules_are_known(
     state_db: &mut DurableStateDb,
@@ -6777,36 +6859,27 @@ fn plan_intent(
     // they hide syncs in no direction, as the walk leaves a hidden name
     // on both sides. A removal that this device made while the path
     // synced still reaches the cloud.
-    if matches!(
-        intent.kind,
-        PendingIntentKind::Upload
-            | PendingIntentKind::Rename
-            | PendingIntentKind::Download
-            | PendingIntentKind::ApplyRemoteDelete
-    ) && env
-        .path_filter
-        .is_some_and(|filter| filter.should_ignore(&intent.path))
+    if intent.kind.ends_at_a_hidden_path()
+        && env
+            .path_filter
+            .is_some_and(|filter| filter.should_ignore(&intent.path))
     {
         return PlanOutcome::Noop("an ignore rule hides the path");
     }
-    if matches!(
-        intent.kind,
-        PendingIntentKind::Upload
-            | PendingIntentKind::Rename
-            | PendingIntentKind::Download
-            | PendingIntentKind::ApplyRemoteDelete
-    ) && stored_under_a_hidden_spelling(
-        env,
-        &intent.path,
-        // A transfer is of a file. A cloud removal can be of a folder,
-        // and one that is not here has no kind to read.
-        if intent.kind == PendingIntentKind::ApplyRemoteDelete {
-            &[false, true]
-        } else {
-            &[false]
-        },
-        || path_here.spelling(),
-    ) {
+    if intent.kind.ends_at_a_hidden_path()
+        && stored_under_a_hidden_spelling(
+            env,
+            &intent.path,
+            // A transfer is of a file. A cloud removal can be of a folder,
+            // and one that is not here has no kind to read.
+            if intent.kind == PendingIntentKind::ApplyRemoteDelete {
+                &[false, true]
+            } else {
+                &[false]
+            },
+            || path_here.spelling(),
+        )
+    {
         // The cloud removed a name that this device holds out of sync.
         // Its row gets the mark that a walk gives the row of a name that
         // a rule hides as it is written: it is no evidence of what this
@@ -9500,18 +9573,16 @@ fn apply_local_move(
     if local_root_is_in_doubt(env, state_db) {
         return PlanOutcome::LocalRootSuspect;
     }
-    // The ignore rules can have become unknown in that time. No file of a
-    // folder with such rules moves out of it ([`local_move_candidate`]):
+    // The ignore rules can be others since that time. No file of a folder
+    // whose rules are not known moves out of it ([`local_move_candidate`]):
     // the download brings the object. Nothing comes into one either.
-    let rules_are_unknown_above = |path: &Path| {
-        env.path_filter
-            .is_some_and(|filter| filter.unknown_rules_above(path).is_some())
-    };
-    if rules_are_unknown_above(&plan.local_path) {
-        return PlanOutcome::RulesNotKnown;
-    }
-    if rules_are_unknown_above(&source.path) {
-        return PlanOutcome::Download(plan);
+    if let Some(filter) = env.path_filter {
+        if !filter.may_start(&plan.local_path, PendingIntentKind::Download) {
+            return PlanOutcome::RulesNotKnown;
+        }
+        if !filter.may_touch(&source.path, PendingIntentKind::Upload) {
+            return PlanOutcome::Download(plan);
+        }
     }
     // Links are no part of the sync, and the cloud was asked since the
     // paths were checked. With a link above the new path the rename
@@ -10333,7 +10404,7 @@ impl StagedExecutor {
     ) -> PlanOutcome {
         // The conflict name is a change in the folder. The file can hold
         // what a rule hides, and no rule may hide the new name.
-        if unknown_rules_that_hold(env, intent).is_some() {
+        if !may_start(env, intent) {
             return PlanOutcome::RulesNotKnown;
         }
         match entry_here(env.local_root, &intent.path) {
@@ -11827,11 +11898,10 @@ fn apply_remote_delete_locally(
     }
     // The same for the ignore rules: with rules that nobody knows, the
     // path can hold what the user hid.
-    if env.path_filter.is_some_and(|filter| {
-        filter
-            .unknown_rules_for(path, PendingIntentKind::ApplyRemoteDelete)
-            .is_some()
-    }) {
+    if env
+        .path_filter
+        .is_some_and(|filter| !filter.may_start(path, PendingIntentKind::ApplyRemoteDelete))
+    {
         return PlanOutcome::RulesNotKnown;
     }
     match entry_here(env.local_root, path) {
@@ -12065,7 +12135,16 @@ fn remove_dir_preserving_unsynced(
                 Left::OsFilesThatNeedACopy => left_by_the_os.push(child),
             }
         } else if metadata.is_file() {
-            if child_delete_is_safe(state_db, &child, &metadata, local_hashes)? {
+            if env
+                .path_filter
+                .is_some_and(|filter| filter.should_ignore_kind(&child, false))
+            {
+                // A file that an ignore rule hides is kept, also one that
+                // synced before the rule: a hidden name syncs in no
+                // direction. It is not sent: an upload of it would put
+                // the folder back in the cloud.
+                kept = true;
+            } else if child_delete_is_safe(state_db, &child, &metadata, local_hashes)? {
                 match discard_local(env, &child, now) {
                     Ok(()) => {
                         let _ = env.tags.remove(&child);
@@ -12088,14 +12167,6 @@ fn remove_dir_preserving_unsynced(
                         return Err(format!("cannot delete {}: {error}", child.display()));
                     }
                 }
-            } else if env
-                .path_filter
-                .is_some_and(|filter| filter.should_ignore_kind(&child, false))
-            {
-                // A file that an ignore rule hides is kept, and it is
-                // not sent: an ignored name never syncs. An upload of
-                // it would put the folder back in the cloud.
-                kept = true;
             } else {
                 kept = true;
                 if let Err(error) = state_db.enqueue_intents_coalesced(
@@ -12728,6 +12799,9 @@ fn job_context(
 /// rules again, as the last step before the change: those of the path of
 /// the intent, and of the folder above each of `places`, the other paths
 /// of this device that the job takes something from or puts something at.
+/// With `moves_a_folder`, the path of the intent can be one in the folder,
+/// and a rule that hides it says nothing of the move. The planner asks the
+/// rules about both names, so with other rules since then it is asked again.
 fn context_of_a_change(
     app: &DaemonApp,
     env: &ExecutionEnv<'_>,
@@ -12735,8 +12809,10 @@ fn context_of_a_change(
     root_identity: &Arc<crate::provider_jobs::RootIdentityReads>,
     intent: &DurableIntentRecord,
     places: &[Option<&Path>],
+    moves_a_folder: bool,
 ) -> JobContext {
     let filter = env.path_filter.cloned();
+    let planned_under = filter.as_ref().map(|filter| filter.rules_generation());
     let (path, kind) = (intent.path.clone(), intent.kind);
     let places: Vec<PathBuf> = places
         .iter()
@@ -12746,10 +12822,17 @@ fn context_of_a_change(
     JobContext {
         rules_are_unknown: Some(Box::new(move || {
             filter.as_ref().is_some_and(|filter| {
-                filter.unknown_rules_for(&path, kind).is_some()
+                let its_own_path = match moves_a_folder {
+                    true => {
+                        filter.may_touch(&path, kind)
+                            && planned_under == Some(filter.rules_generation())
+                    }
+                    false => filter.may_start(&path, kind),
+                };
+                !its_own_path
                     || places
                         .iter()
-                        .any(|place| filter.unknown_rules_above(place).is_some())
+                        .any(|place| !filter.may_touch(place, PendingIntentKind::Upload))
             })
         })),
         ..job_context(app, env, clock, root_identity)
@@ -27327,9 +27410,15 @@ mod tests {
     /// does. Returns how many jobs that make a change were sent.
     #[cfg(unix)]
     fn changes_sent_in_ten_ticks(fixture: &mut Fixture) -> usize {
+        changes_sent_in_ten_ticks_after(fixture, Duration::ZERO)
+    }
+
+    /// [`changes_sent_in_ten_ticks`], from `wait` after now.
+    #[cfg(unix)]
+    fn changes_sent_in_ten_ticks_after(fixture: &mut Fixture, wait: Duration) -> usize {
         fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::inline();
         for tick in 1..=10 {
-            let now = fixture_now() + Duration::from_millis(250 * tick);
+            let now = fixture_now() + wait + Duration::from_millis(250 * tick);
             while let Some(due) = fixture.state_db.lease_next_ready(now).expect("lease") {
                 start(fixture, due);
             }
@@ -27384,12 +27473,12 @@ mod tests {
         assert!(waits_for_unknown_rules_of_its_folder(&fixture, &upload));
     }
 
-    /// The cloud lost the folder, and a `pull-only` mirror gives its
-    /// removal to a worker. The rules of the folder become unknown before
-    /// the worker gets to it. Nothing goes: it can hold what a rule hides.
+    /// The cloud lost the folder `project`, and a `pull-only` mirror gave
+    /// its removal to a worker, which is busy until the test sends to the
+    /// last value. The folder holds a file that a rule hides.
     #[cfg(unix)]
-    #[test]
-    fn a_removal_that_waits_for_a_worker_stops_when_the_rules_became_unknown() {
+    fn a_removal_sent_to_a_busy_worker()
+    -> (Fixture, DurableIntentRecord, std::sync::mpsc::Sender<()>) {
         let mut fixture = Fixture::new();
         fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
         fixture.adopt_local_root();
@@ -27420,6 +27509,17 @@ mod tests {
                 matches!(stage, ActiveStage::DiscardRunning { .. })
             })
         });
+        (fixture, removal, second)
+    }
+
+    /// The cloud lost the folder, and a `pull-only` mirror gives its
+    /// removal to a worker. The rules of the folder become unknown before
+    /// the worker gets to it. Nothing goes: it can hold what a rule hides.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_waits_for_a_worker_stops_when_the_rules_became_unknown() {
+        let (mut fixture, removal, second) = a_removal_sent_to_a_busy_worker();
+        let project = fixture.local_root.join("project");
         let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
         second.send(()).expect("the worker goes on");
         fixture.run_on_worker_threads();
@@ -27430,19 +27530,60 @@ mod tests {
         assert!(waits_for_unknown_rules_of_its_folder(&fixture, &removal));
     }
 
-    /// Each kind of work was sent to a worker, and has not started: the
-    /// one worker is busy. Then the rules of its folder become unknown.
-    /// The worker asks as the last step, starts nothing, and the work goes
-    /// back to the queue.
+    /// A disk was in the folder, so the worker put the folder back from
+    /// the trash. A read of the ignore files in that moment missed the
+    /// ones in it. Vapor asks for one more read itself.
     #[cfg(unix)]
     #[test]
-    fn work_that_waits_for_a_worker_starts_nothing_when_the_rules_became_unknown() {
-        for (kind, case) in [
-            (PendingIntentKind::Upload, "an upload"),
-            (PendingIntentKind::Download, "a download"),
-            (PendingIntentKind::Delete, "a removal in the cloud"),
-            (PendingIntentKind::Rename, "a move in the cloud"),
-        ] {
+    fn a_folder_that_a_worker_put_back_asks_for_a_read_of_the_rules() {
+        let (mut fixture, removal, gate) = a_removal_sent_to_a_busy_worker();
+        let filter = fixture.path_filter.clone().expect("filter");
+        assert!(!filter.rebuild_pending());
+
+        drop(gate);
+        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::inline();
+        let context = JobContext {
+            provider: fixture.app.provider_arc(),
+            bandwidth: fixture.bandwidth.clone(),
+            clock: fixture.clock.clone(),
+            root_identity: fixture.executor.root_identity.clone(),
+            device_room: None,
+            profile_id: fixture.profile_id.to_string(),
+            rules_are_unknown: None,
+        };
+        fixture.executor.jobs.dispatch(
+            removal.id,
+            context,
+            ProviderJobKind::LocalWork(Box::new(|| Err(LocalWorkError::OnAnotherVolume))),
+        );
+        fixture.tick_at(fixture_now(), |_| {});
+
+        assert!(filter.rebuild_pending());
+    }
+
+    /// One change of a synced file `project/a.txt`, planned under the rule
+    /// `*.env` and with each question to the cloud asked. It waits for a
+    /// slot: `slots` holds each one.
+    #[cfg(unix)]
+    struct PlannedWork {
+        fixture: Fixture,
+        intent: DurableIntentRecord,
+        path: PathBuf,
+        slots: Vec<crate::workgate::WorkPermit>,
+        case: &'static str,
+    }
+
+    #[cfg(unix)]
+    const KINDS_OF_A_CHANGE: [PendingIntentKind; 4] = [
+        PendingIntentKind::Upload,
+        PendingIntentKind::Download,
+        PendingIntentKind::Delete,
+        PendingIntentKind::Rename,
+    ];
+
+    #[cfg(unix)]
+    impl PlannedWork {
+        fn of(kind: PendingIntentKind) -> Self {
             let mut fixture = Fixture::new();
             let project = fixture.local_root.join("project");
             std::fs::create_dir_all(&project).expect("folder");
@@ -27454,37 +27595,24 @@ mod tests {
             let first = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
             run_alone(&mut fixture, first);
             let object = fixture.cloud_root.join("project/a.txt");
-            let path = match kind {
+            let (path, case) = match kind {
                 PendingIntentKind::Upload => {
-                    std::fs::write(&file, b"changed here").expect(case);
-                    &file
+                    std::fs::write(&file, b"changed here").expect("edit");
+                    (file, "an upload")
                 }
                 PendingIntentKind::Download => {
-                    std::fs::write(&object, b"changed there").expect(case);
-                    &file
+                    std::fs::write(&object, b"changed there").expect("cloud edit");
+                    (file, "a download")
                 }
                 PendingIntentKind::Delete => {
-                    std::fs::remove_file(&file).expect(case);
-                    &file
+                    std::fs::remove_file(&file).expect("removal");
+                    (file, "a removal in the cloud")
                 }
                 _ => {
-                    std::fs::rename(&file, &moved).expect(case);
-                    &moved
+                    std::fs::rename(&file, &moved).expect("rename");
+                    (moved, "a move in the cloud")
                 }
             };
-            let state = |fixture: &Fixture| {
-                let cloud = fixture.cloud_root.join("project");
-                (
-                    names_in(&project),
-                    std::fs::read(path).ok(),
-                    names_in(&cloud),
-                    std::fs::read(cloud.join("a.txt")).ok(),
-                )
-            };
-            let before = state(&fixture);
-
-            // With no free slot the plan is made and each question asked. The
-            // job that makes the change comes when a slot is free.
             let mut slots = Vec::new();
             for class in [
                 WorkClass::SmallUpload,
@@ -27496,40 +27624,315 @@ mod tests {
                     slots.push(permit);
                 }
             }
-            let intent = fixture.enqueue_and_lease(path, kind);
+            let intent = fixture.enqueue_and_lease(&path, kind);
             start(&mut fixture, intent.clone());
-            for _ in 0..4 {
-                fixture.tick_at(fixture_now(), |_| {});
+            let mut work = Self {
+                fixture,
+                intent,
+                path,
+                slots,
+                case,
+            };
+            work.ticks(4);
+            assert!(work.waits_for_a_slot(), "{case} waits for a slot");
+            work
+        }
+
+        fn ticks(&mut self, count: usize) {
+            for _ in 0..count {
+                self.fixture.tick_at(fixture_now(), |_| {});
             }
-            assert!(
-                is_in_stage(&fixture, &intent, |stage| matches!(
+        }
+
+        fn waits_for_a_slot(&self) -> bool {
+            is_in_stage(&self.fixture, &self.intent, |stage| {
+                matches!(
                     stage,
                     ActiveStage::WaitingForUpload { .. } | ActiveStage::WaitingForDownload { .. }
-                )),
-                "{case} waits for a slot"
-            );
-            fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
-            let gate = keep_the_worker_busy(&mut fixture);
-            for permit in slots {
-                fixture.app.release_work(permit);
-            }
-            fixture.tick_at(fixture_now(), |_| {});
-            assert!(is_sent(&fixture, &intent), "{case} is sent to the worker");
+                )
+            })
+        }
 
-            let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
+        fn free_the_slots(&mut self) {
+            for permit in self.slots.drain(..) {
+                self.fixture.app.release_work(permit);
+            }
+        }
+
+        /// Sends the job that makes the change to the one worker, which is
+        /// busy until the test sends to the answer.
+        fn send_to_a_busy_worker(&mut self) -> std::sync::mpsc::Sender<()> {
+            self.fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+            let gate = keep_the_worker_busy(&mut self.fixture);
+            self.free_the_slots();
+            self.ticks(1);
+            assert!(
+                is_sent(&self.fixture, &self.intent),
+                "{} is sent to the worker",
+                self.case
+            );
+            gate
+        }
+
+        fn filter(&self) -> Arc<crate::fs_events::SharedEventPathFilter> {
+            self.fixture.path_filter.clone().expect("filter")
+        }
+
+        /// The names in the folder on both sides, with the content of the
+        /// file here and of the object `a.txt`.
+        fn both_sides(&self) -> [Vec<String>; 4] {
+            let content = |path: &Path| {
+                std::fs::read(path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .into_iter()
+                    .collect()
+            };
+            let cloud = self.fixture.cloud_root.join("project");
+            [
+                names_in(&self.fixture.local_root.join("project")),
+                content(&self.path),
+                names_in(&cloud),
+                content(&cloud.join("a.txt")),
+            ]
+        }
+
+        fn is_queued(&self) -> bool {
+            let queued = self.fixture.state_db.list_queue_intents(8).expect("queue");
+            queued.iter().any(|row| row.id == self.intent.id)
+        }
+    }
+
+    /// Each kind of work was sent to a worker, and has not started: the
+    /// one worker is busy. Then the rules of its folder become unknown.
+    /// The worker asks as the last step, starts nothing, and the work goes
+    /// back to the queue.
+    #[cfg(unix)]
+    #[test]
+    fn work_that_waits_for_a_worker_starts_nothing_when_the_rules_became_unknown() {
+        for kind in KINDS_OF_A_CHANGE {
+            let mut work = PlannedWork::of(kind);
+            let (before, case) = (work.both_sides(), work.case);
+            let gate = work.send_to_a_busy_worker();
+
+            let rules = work.fixture.local_root.join("project/.gitignore");
+            let locked = lock_the_rules(&work.fixture, &rules);
             gate.send(()).expect("the worker goes on");
-            fixture.run_on_worker_threads();
+            work.fixture.run_on_worker_threads();
             if !locked {
                 return;
             }
-            assert_eq!(state(&fixture), before, "{case}");
+            assert_eq!(work.both_sides(), before, "{case}");
             assert!(
-                waits_for_unknown_rules_of_its_folder(&fixture, &intent),
+                waits_for_unknown_rules_of_its_folder(&work.fixture, &work.intent),
                 "{case}"
             );
-            assert_eq!(changes_sent_in_ten_ticks(&mut fixture), 0, "{case}");
-            assert_eq!(state(&fixture), before, "{case}");
+            assert_eq!(changes_sent_in_ten_ticks(&mut work.fixture), 0, "{case}");
+            assert_eq!(work.both_sides(), before, "{case}");
         }
+    }
+
+    /// The same when an ignore file was reported and the read of the rules
+    /// is not over: the file that the work is about can be hidden by now.
+    /// Nothing starts. The work is no failed try, and it goes on when the
+    /// read is over, also when that read finds the rules of before.
+    #[cfg(unix)]
+    #[test]
+    fn work_that_waits_for_a_worker_starts_after_the_read_of_the_rules() {
+        for kind in KINDS_OF_A_CHANGE {
+            let mut work = PlannedWork::of(kind);
+            let (before, case) = (work.both_sides(), work.case);
+            let gate = work.send_to_a_busy_worker();
+
+            work.filter().request_reload();
+            gate.send(()).expect("the worker goes on");
+            work.fixture.run_on_worker_threads();
+            assert_eq!(work.both_sides(), before, "{case}");
+            assert!(is_due_later(&work.fixture, &work.intent), "{case}");
+            assert_eq!(changes_sent_in_ten_ticks(&mut work.fixture), 0, "{case}");
+            assert_eq!(work.both_sides(), before, "{case}");
+
+            assert!(work.filter().rebuild_if_requested());
+            changes_sent_in_ten_ticks_after(&mut work.fixture, Duration::from_secs(10));
+            assert!(!work.is_queued(), "{case} is over");
+            assert_ne!(work.both_sides(), before, "{case} is made");
+        }
+    }
+
+    /// Work that waits for a slot keeps its place and its plan while the
+    /// ignore files are read, so no file is hashed again for it. It starts
+    /// nothing in that time, and goes on after the read.
+    #[cfg(unix)]
+    #[test]
+    fn work_that_waits_for_a_slot_keeps_its_place_during_a_read_of_the_rules() {
+        for kind in KINDS_OF_A_CHANGE {
+            let mut work = PlannedWork::of(kind);
+            let (before, case) = (work.both_sides(), work.case);
+            work.filter().request_reload();
+            work.free_the_slots();
+            work.ticks(5);
+            assert!(work.waits_for_a_slot(), "{case}");
+            assert_eq!(work.both_sides(), before, "{case}");
+
+            assert!(work.filter().rebuild_if_requested());
+            work.ticks(5);
+            assert!(!work.is_queued(), "{case} is over");
+            assert_ne!(work.both_sides(), before, "{case} is made");
+        }
+    }
+
+    /// The user hides the file with a new rule while its work waits, for a
+    /// slot or for a worker. The rule is read, and the work was planned
+    /// before it. No transfer starts, and the work ends. A removal that
+    /// this device made while the file synced still reaches the cloud.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_rule_ends_the_transfers_that_were_planned_before_it() {
+        for kind in KINDS_OF_A_CHANGE {
+            for waits_for_a_worker in [false, true] {
+                let mut work = PlannedWork::of(kind);
+                let case = format!("{}, for a worker: {waits_for_a_worker}", work.case);
+                let gate = waits_for_a_worker.then(|| work.send_to_a_busy_worker());
+                let rules = work.fixture.local_root.join("project/.gitignore");
+                std::fs::write(&rules, "*.env\n*.txt\n").expect("a new rule");
+                work.filter().request_reload();
+                assert!(work.filter().rebuild_if_requested());
+                let before = work.both_sides();
+
+                match gate {
+                    Some(gate) => {
+                        gate.send(()).expect("the worker goes on");
+                        work.fixture.run_on_worker_threads();
+                    }
+                    None => work.free_the_slots(),
+                }
+                changes_sent_in_ten_ticks_after(&mut work.fixture, Duration::from_secs(10));
+                assert!(!work.is_queued(), "{case}: the work is over");
+                if kind == PendingIntentKind::Delete {
+                    assert!(work.both_sides()[3].is_empty(), "{case}");
+                } else {
+                    assert_eq!(work.both_sides(), before, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The user renamed a folder, and the move is sent to a busy worker.
+    /// Then a new rule hides the new name. No move is made to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_move_that_waits_for_a_worker_is_planned_again_under_a_new_rule() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        let rules = fixture.local_root.join(".gitignore");
+        std::fs::write(&rules, "*.env\n").expect("rules");
+        keep_vapor_files_out(&mut fixture);
+        std::fs::rename(
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        )
+        .expect("the user renames the folder");
+        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+        let gate = keep_the_worker_busy(&mut fixture);
+        let carrier = start_the_move_of_the_renamed_folder(&mut fixture);
+        for _ in 0..4 {
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        assert!(is_sent(&fixture, &carrier), "the move is sent");
+
+        std::fs::write(&rules, "*.env\nPics/\n").expect("a new rule");
+        let filter = fixture.path_filter.clone().expect("filter");
+        filter.request_reload();
+        assert!(filter.rebuild_if_requested());
+        gate.send(()).expect("the worker goes on");
+        fixture.run_on_worker_threads();
+        changes_sent_in_ten_ticks_after(&mut fixture, Duration::from_secs(10));
+
+        assert!(held.moves().is_empty(), "no move to the hidden name");
+        assert!(!fixture.cloud_root.join("Pics").exists());
+    }
+
+    /// An upload waits at a checkpoint for its share of the link. A read of
+    /// the ignore files holds it there. A new rule that hides the file ends
+    /// it, and nothing of the file is in the cloud.
+    #[test]
+    fn an_upload_at_a_checkpoint_goes_on_by_the_rules_of_now() {
+        for hidden_now in [false, true] {
+            let mut fixture = Fixture::new();
+            *fixture.bandwidth.shaper(TransferDirection::Upload) =
+                vapor_providers::BandwidthShaper::with_rate(
+                    constants::provider::TRANSFER_STEP_BYTES,
+                );
+            keep_vapor_files_out(&mut fixture);
+            let file = fixture.local_root.join("large.bin");
+            let payload = vec![7_u8; (constants::provider::TRANSFER_STEP_BYTES * 3) as usize];
+            std::fs::write(&file, &payload).expect("file");
+            let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            start(&mut fixture, upload.clone());
+            let waits = |fixture: &Fixture| {
+                fixture
+                    .executor
+                    .active
+                    .get(&upload.id)
+                    .is_some_and(|execution| {
+                        matches!(execution.stage, ActiveStage::UploadHeld { .. })
+                    })
+            };
+            for _ in 0..8 {
+                fixture.tick_at(fixture_now(), |_| {});
+                if waits(&fixture) {
+                    break;
+                }
+            }
+            assert!(waits(&fixture), "the upload waits at a checkpoint");
+
+            let filter = fixture.path_filter.clone().expect("filter");
+            if hidden_now {
+                std::fs::write(fixture.local_root.join(".gitignore"), "*.bin\n").expect("a rule");
+            }
+            filter.request_reload();
+            for _ in 0..40 {
+                fixture.tick_at(fixture_now(), |_| {});
+            }
+            assert!(waits(&fixture), "it waits for the read");
+
+            assert!(filter.rebuild_if_requested());
+            for _ in 0..40 {
+                fixture.tick_at(fixture_now(), |_| {});
+            }
+            assert!(!waits(&fixture));
+            let object = fixture.cloud_root.join("large.bin");
+            assert_eq!(object.exists(), !hidden_now);
+            assert_eq!(
+                fixture.executor.snapshot().active_total,
+                0,
+                "nothing holds its slot"
+            );
+        }
+    }
+
+    /// A download brings another version of an ignore file. Its landing
+    /// leaves the name empty for a moment, and a read of the rules in that
+    /// moment finds no file. Vapor asks for one more read itself.
+    #[test]
+    fn a_download_of_an_ignore_file_asks_for_a_read_of_the_rules() {
+        let mut fixture = Fixture::new();
+        let (rules, object) = (
+            fixture.local_root.join(".gitignore"),
+            fixture.cloud_root.join(".gitignore"),
+        );
+        std::fs::write(&rules, "*.env\n").expect("rules");
+        keep_vapor_files_out(&mut fixture);
+        let upload = fixture.enqueue_and_lease(&rules, PendingIntentKind::Upload);
+        run_alone(&mut fixture, upload);
+        std::fs::write(&object, "*.env\n*.log\n").expect("the edit of another device");
+        let filter = fixture.path_filter.clone().expect("filter");
+        assert!(!filter.rebuild_pending());
+
+        let download = fixture.enqueue_and_lease(&rules, PendingIntentKind::Download);
+        run_alone(&mut fixture, download);
+
+        assert_eq!(std::fs::read(&rules).expect("lands"), b"*.env\n*.log\n");
+        assert!(filter.rebuild_pending());
     }
 
     /// The rules that became unknown are not those of the folder of the
@@ -27677,11 +28080,19 @@ mod tests {
 
     /// The last steps that change a file or a folder on this device, each
     /// called with no question before it. With the rules of the folder not
-    /// known, each one refuses. A new function that moves, renames, or
-    /// removes something in the local root belongs in this list.
+    /// known, and while the ignore files are read again, each one refuses.
+    /// A new function that moves, renames, or removes something in the
+    /// local root belongs in this list.
     #[cfg(unix)]
     #[test]
     fn each_last_step_on_this_device_asks_for_the_rules() {
+        for a_read_is_under_way in [false, true] {
+            each_last_step_refuses(a_read_is_under_way);
+        }
+    }
+
+    #[cfg(unix)]
+    fn each_last_step_refuses(a_read_is_under_way: bool) {
         let mut fixture = Fixture::new();
         let project = fixture.local_root.join("project");
         std::fs::create_dir_all(project.join("sub")).expect("folder");
@@ -27691,7 +28102,13 @@ mod tests {
         std::fs::write(project.join("a.txt"), b"synced").expect("file");
         std::fs::write(fixture.local_root.join("other/b.txt"), b"synced").expect("file");
         keep_vapor_files_out(&mut fixture);
-        if !lock_the_rules(&fixture, &rules) {
+        if a_read_is_under_way {
+            fixture
+                .path_filter
+                .as_ref()
+                .expect("filter")
+                .request_reload();
+        } else if !lock_the_rules(&fixture, &rules) {
             return;
         }
         let tree = |fixture: &Fixture| {
@@ -27842,7 +28259,10 @@ mod tests {
             )
             .expect("no database error");
             assert!(
-                matches!(renamed, Err(crate::remote_move::NotRenamed::Refused(_))),
+                matches!(
+                    &renamed,
+                    Err(crate::remote_move::NotRenamed::Refused(why)) if why.contains("ignore rules")
+                ),
                 "a rename as the cloud did in {sync_mode:?}"
             );
         }

@@ -1115,6 +1115,20 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         };
     }
     let rules_are_unknown = || context.rules_are_unknown.as_ref().is_some_and(|ask| ask());
+    // An upload that waited at a checkpoint, and that the rules of now do
+    // not let go on. Nothing of it is a file in the cloud yet.
+    let kind = match kind {
+        ProviderJobKind::ResumeTransfer { mut session, .. } if rules_are_unknown() => {
+            session.abort();
+            return CompletedJob {
+                intent_id,
+                outcome: ProviderJobOutcome::RulesNotKnown,
+                folders_made_for_nothing: Vec::new(),
+                generation,
+            };
+        }
+        kind => kind,
+    };
     // The last step before a change. Work that did not ask for the ignore
     // rules in time ends here and is put back.
     if matches!(

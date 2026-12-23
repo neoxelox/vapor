@@ -176,7 +176,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
 2. Changes are mapped into durable intents with operation IDs. A change
    whose local-equivalent path matches the ignore rules is dropped here
    (counted as `ignored_changes`): ignore filtering is symmetric, so an
-   ignored name never syncs in either direction. The reconcile
+   ignored name never syncs in either direction. When the cloud removes
+   a folder, a file in it that a rule hides stays on this device in
+   `two-way`, also one that synced before the rule. The reconcile
    comparison walk applies the same rules to both the local and the
    remote side of every directory pair: an ignored name (`.DS_Store`,
    `node_modules/`) is never descended into, never uploaded, never
@@ -2730,7 +2732,10 @@ While a folder waits:
   work that was planned before and whose transfer did not start: while
   it waits for a slot, while its file is hashed, and while the cloud is
   asked. A worker that moves a folder to the trash, or removes the files
-  of an answer from the cloud, asks before each step and stops. A
+  of an answer from the cloud, asks before each step and stops. With the
+  trash off, the removal of a folder is one step that goes to its end: a
+  `pull-only` mirror removes that folder with its hidden files when the
+  rules are known too, so this takes nothing that the mode keeps. A
   transfer that runs goes to its end, and so does the work that a
   provider owes for a write of before the wait: it moves or puts back
   objects that were in the cloud already.
@@ -2759,6 +2764,11 @@ While a folder waits:
   with the same name waits somewhere else in the sync folder, the cloud
   keeps the removed one until Vapor can read the ignore file of the new
   one.
+  A limit: a folder that gets another place and another name before Vapor
+  sees the first change is not seen as the same folder. No file leaves
+  this device. The old copies go to the trash of the cloud, and the new
+  place sends nothing, so the cloud has these files only in its trash
+  until Vapor can read the ignore file.
 - An entry that the cloud moves out of the folder is not renamed on this
   device. The file here can hold an edit that a rule hides, and at its
   new place the edit would go to the cloud. The entry comes down as a
@@ -2790,13 +2800,26 @@ line when it ends.
 The wait is asked for in two places. Each way in asks early: it gives the
 status its reason, and spends no work. The last step before a change asks
 again, right next to the change, because an early question can be old and
-a new way in can miss it. In the cloud the last step is one function:
+a new way in can miss it. It is one function,
+`SharedEventPathFilter::may_start`, and it says no in three cases: the
+rules of the folder are not known, the ignore files are being read again,
+or a rule hides the path since the work was planned. In the cloud the last step is one function:
 the worker that starts an upload, a download, a move, or a removal
 (`run_job`). On this device it is the check that also asks whether the
 local root is still the adopted one: before a removal, a conflict name, a
 move by content, and a rename as the cloud did, and in the worker that
 moves something to the trash. A last step that is refused changes
-nothing, and its work goes back to the queue. It is due 1 second later at
+nothing, and its work goes back to the queue, with no try spent. Work
+that waits for a slot and only for the read keeps its place and its plan.
+So does an upload that waits at a checkpoint, for the throttle or for its
+share of the link. When a rule hides its file by then, or its folder
+waits, the upload is given up: nothing of it is a file in the cloud yet. A
+folder that the cloud renamed waits for the read too, because file by file
+a mirror would take its hidden files to the trash. The last step
+judges a path as it is written. So a download that waited while the user
+gave its folder capitals that a rule hides can still land in that folder;
+no file is lost.
+Work that goes back is due 1 second later at
 the earliest, never at once: work that the planner does not hold would
 otherwise be sent and refused at each tick. A new function that changes
 something in the local root needs both checks, and a place in the test
@@ -2817,7 +2840,11 @@ those of before. So an edit of an ignore file delays the changes of the
 cloud until the read is over, as it delays uploads and downloads, and a
 read that fails delays them for `IGNORE_RULES_RETRY_SECONDS` more. A read
 that such a rename crossed is made again, because it can find the folder
-at neither name.
+at neither name. Vapor also asks for a read when it lands a download on an
+ignore file, and when it puts a folder back from the trash: the file was
+away for a moment, and a read in that moment missed it. A limit: a program
+that writes ignore files faster than the tree can be read keeps the feed
+and all planned work waiting until it stops.
 
 ### A cloud folder that cannot be listed
 

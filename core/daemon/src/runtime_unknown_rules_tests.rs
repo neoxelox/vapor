@@ -1588,3 +1588,45 @@ fn a_repair_of_one_of_two_files_names_the_other() {
     device.converge();
     assert!(device.cloud_file("work/project/up.txt").is_some());
 }
+
+/// The file synced, and a rule hides it since then. Another device removes
+/// its folder in the cloud. The file stays here: a hidden name syncs in no
+/// direction, as when the cloud removes the file alone.
+#[test]
+fn a_synced_file_that_a_rule_hides_now_stays_when_the_cloud_removes_its_folder() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    device.write("Photos/notes.txt", b"it syncs");
+    device.start();
+    device.converge();
+    assert!(device.cloud_file("Photos/notes.txt").is_some());
+    device.write(".gitignore", b"notes.txt\n");
+    device.an_ignore_file_is_reported();
+    device.converge();
+
+    std::fs::remove_dir_all(device.cloud.root.join("Photos")).expect("cloud removal");
+    {
+        let mut book = device.cloud.book();
+        let id = book.id_of("Photos");
+        book.forget("Photos");
+        book.feed.push(RemoteChange {
+            path: RemotePath::new("Photos").expect("path"),
+            kind: RemoteChangeKind::Removed,
+            observed_at: SystemTime::UNIX_EPOCH,
+            op_id: None,
+            content_hash: None,
+            size_bytes: None,
+            modified_at: None,
+            id: Some(id),
+        });
+    }
+    device.converge();
+
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec![".gitignore", "Photos/notes.txt", "report.txt"]
+    );
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec![".gitignore", "report.txt"]
+    );
+}

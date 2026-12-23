@@ -422,6 +422,25 @@ impl SharedEventPathFilter {
         }
     }
 
+    /// Whether work of `kind` may start its change at `path` now. Each
+    /// step that changes something asks this right before it, whatever
+    /// asked earlier: the plan of the work can be from before the rules
+    /// that are in force now, and those can be from before the ignore
+    /// files that are there now. No, when [`Self::may_touch`] says no, or
+    /// when a rule hides the path: the planner ends such work.
+    pub(crate) fn may_start(&self, path: &Path, kind: PendingIntentKind) -> bool {
+        self.may_touch(path, kind) && !(kind.ends_at_a_hidden_path() && self.should_ignore(path))
+    }
+
+    /// [`Self::may_start`] for a path that the work takes something from
+    /// or puts something at, and for a folder that gets another place: a
+    /// rule that hides one name of a move is judged with the move. No,
+    /// while the ignore files are read again, or when a folder with
+    /// unknown rules holds the work back.
+    pub(crate) fn may_touch(&self, path: &Path, kind: PendingIntentKind) -> bool {
+        !self.rebuild_pending() && self.unknown_rules_for(path, kind).is_none()
+    }
+
     /// The folders whose ignore rules are not known. One in another is
     /// left out.
     pub(crate) fn folders_with_unknown_rules(&self) -> Vec<UnknownRules> {

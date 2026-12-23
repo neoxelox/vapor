@@ -706,7 +706,7 @@ impl ReconcileWalker {
         if self
             .path_filter
             .as_ref()
-            .is_some_and(|filter| filter.unknown_rules_above(aside).is_some())
+            .is_some_and(|filter| !filter.may_touch(aside, PendingIntentKind::Upload))
         {
             return Ok(());
         }
@@ -1481,6 +1481,15 @@ impl ReconcileWalker {
     ) -> Result<bool, WalkError> {
         self.waits_for_a_listing = false;
         for _ in 0..max_directories {
+            if self.pending_set_aside.is_some()
+                && self
+                    .path_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.rebuild_pending())
+            {
+                // A file goes back by rules that are read again now.
+                return Ok(false);
+            }
             if let Some(call) = self.pending_set_aside.as_mut() {
                 let Some(result) = call.take() else {
                     // Still comparing on its thread.
