@@ -6462,6 +6462,21 @@ impl DaemonRuntime {
                 }
             }
             RootStatus::Unknown(unknown) => {
+                // The held folder has this path from now on. It can have
+                // had another name, and the profile can have left another
+                // path before a look: that path can come back with another
+                // disk at it, so nothing confirmed for it stays.
+                if !self.local_place_settled
+                    && let Some(local_root) = &self.sync_scope.local_root
+                {
+                    crate::one_way::end_acknowledgement_of_another_mirror(
+                        &mut self.state_db,
+                        self.sync_scope.sync_mode,
+                        local_root,
+                        self.sync_scope.cloud_root.as_str(),
+                        now,
+                    )?;
+                }
                 self.settle_the_local_place(now)?;
                 if self.local_root_unknown.is_none() {
                     // A folder is at the path, so the root is not
@@ -20829,6 +20844,65 @@ mod tests {
         });
         assert!(synced);
         assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+    }
+
+    /// The hold starts, or goes on after a start, with a confirmation in
+    /// the state for a mirror of another path: one that the profile left
+    /// before a look, or the name that the held folder had before. The
+    /// path can come back with another disk at it.
+    #[test]
+    fn a_hold_ends_what_was_confirmed_for_a_mirror_of_another_path() {
+        use crate::root_identity::DiskHooks;
+        let _hooks = DiskHooks;
+        nothing_tells_the_folder(std::io::ErrorKind::ReadOnlyFilesystem);
+        let mode = vapor_shared::SyncMode::PushOnly;
+        for held_before in [false, true] {
+            let mut fixture = BidirectionalFixture::unconfirmed_with_mode(mode);
+            if held_before {
+                fixture.tick(6_000);
+                assert!(fixture.runtime.local_root_unknown().is_some());
+            }
+            let cloud_root = fixture.cloud_root.to_string_lossy().into_owned();
+            let other = fixture._temp.path().join("other");
+            let now = timestamp_ms(fixture.now_ms);
+            crate::one_way::acknowledge(
+                fixture.runtime.state_db_mut(),
+                mode,
+                &other,
+                &cloud_root,
+                now,
+            )
+            .expect("confirmed for another path");
+            let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+            for _ in 0..3 {
+                fixture.tick(6_000);
+            }
+            assert!(fixture.runtime.local_root_unknown().is_some());
+            assert!(
+                !crate::one_way::acknowledged(
+                    fixture.runtime.state_db(),
+                    mode,
+                    &other,
+                    &cloud_root
+                )
+                .expect("read"),
+                "held before: {held_before}"
+            );
+
+            // The mirror of this path is confirmed, and that stays.
+            fixture
+                .runtime
+                .acknowledge_one_way_mode(timestamp_ms(fixture.now_ms));
+            let root = fixture.watch_root.clone();
+            let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+            for _ in 0..3 {
+                fixture.tick(6_000);
+            }
+            assert!(
+                crate::one_way::acknowledged(fixture.runtime.state_db(), mode, &root, &cloud_root)
+                    .expect("read")
+            );
+        }
     }
 
     /// What an hour of the hold costs on a disk that stays read-only: a

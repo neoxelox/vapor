@@ -698,6 +698,10 @@ pub fn leave_an_unknown_local_root(
     }
     state_db.in_one_write(|state_db| {
         state_db.delete_state(RootSide::Local.state_key())?;
+        // The path before goes too: with it, a hold that starts at this
+        // path would read as one for the path before until the runtime
+        // records this one.
+        state_db.delete_state(RootSide::Local.place_key())?;
         state_db.forget_the_local_folder(now)?;
         crate::one_way::end_acknowledgement_of_another_mirror(
             state_db, mode, &chosen, cloud_root, now,
@@ -2645,14 +2649,28 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::symlink;
             let (above, moved) = (parent.join("above"), parent.join("moved"));
             std::fs::create_dir_all(above.join("card")).expect("a folder above");
             let mut state_db = held("link", &above.join("card"));
             std::fs::rename(&above, &moved).expect("moved");
-            std::os::unix::fs::symlink(&moved, &above).expect("a link in its place");
+            symlink(&moved, &above).expect("a link in its place");
             leave_an_unknown_local_root(&mut state_db, mode, &above.join("card"), "/cloud", at(2))
                 .expect("look");
             assert!(local_root_is_unknown(&state_db).expect("read"), "a link");
+
+            // The held folder itself became a link: the folder there is
+            // for the look to judge.
+            let target = parent.join("target");
+            std::fs::create_dir(&target).expect("another folder");
+            std::fs::rename(moved.join("card"), parent.join("away")).expect("the disk leaves");
+            symlink(&target, moved.join("card")).expect("a link at its place");
+            leave_an_unknown_local_root(&mut state_db, mode, &above.join("card"), "/cloud", at(3))
+                .expect("look");
+            assert!(
+                local_root_is_unknown(&state_db).expect("read"),
+                "the folder"
+            );
         }
     }
 
@@ -2708,6 +2726,7 @@ mod tests {
         for name in ["chosen\nbefore", "chosen\tbefore"] {
             let before = parent.join(name);
             record_identity(&mut state_db, RootSide::Local, "", at(4)).expect("record");
+            settle_local_path(&mut state_db, &before, at(4)).expect("place");
             one_way::acknowledge(&mut state_db, mode, &before, "/cloud", at(4)).expect("confirm");
             leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(5))
                 .expect("another path");
@@ -2715,6 +2734,93 @@ mod tests {
                 !one_way::acknowledged(&state_db, mode, &before, "/cloud").expect("read"),
                 "{name:?}"
             );
+        }
+    }
+
+    /// The profile holds at the new path too, and the daemon stops after
+    /// it recorded that and before it recorded the path. The next start
+    /// finds the hold of this path, and no hold of the path before.
+    #[test]
+    fn a_stop_before_the_new_path_is_recorded_keeps_the_new_hold() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+        for folder in [&held, &chosen] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let mode = vapor_shared::SyncMode::PushOnly;
+        record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+        settle_local_path(&mut state_db, &held, at(1)).expect("place");
+        crate::one_way::acknowledge(&mut state_db, mode, &chosen, "/cloud", at(2))
+            .expect("confirm");
+        // The daemon stops before the first look too.
+        for seconds in [2, 3] {
+            leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(seconds))
+                .expect("a start");
+            assert_eq!(
+                recorded_identity(&state_db, RootSide::Local).expect("read"),
+                None
+            );
+        }
+        record_identity(&mut state_db, RootSide::Local, "", at(4)).expect("the hold at it");
+        leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(5))
+            .expect("the next start");
+        assert!(local_root_is_unknown(&state_db).expect("read"));
+        assert!(
+            crate::one_way::acknowledged(&state_db, mode, &chosen, "/cloud").expect("read"),
+            "what the user confirmed for the new path stays"
+        );
+    }
+
+    /// Questions and answers wait for both mirrors: each one ends or
+    /// stays by the mirror that it is for, the cloud folder included.
+    #[test]
+    fn each_question_and_answer_ends_with_its_own_mirror() {
+        use crate::one_way;
+        let mode = vapor_shared::SyncMode::PushOnly;
+        for answered in [false, true] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+            let (held, chosen) = (parent.join("card"), parent.join("chosen"));
+            std::fs::create_dir_all(&chosen).expect("chosen");
+            record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
+            settle_local_path(&mut state_db, &held, at(1)).expect("place");
+            let asked: Vec<(i64, bool)> = [
+                (&held, "/cloud", false),
+                (&held, "/new-cloud", false),
+                (&chosen, "/cloud", false),
+                (&chosen, "/new-cloud", true),
+            ]
+            .into_iter()
+            .map(|(root, cloud_root, stays)| {
+                let id = one_way::ask(&mut state_db, mode, root, cloud_root, at(1))
+                    .expect("ask")
+                    .expect("a question")
+                    .question
+                    .id;
+                if answered {
+                    state_db
+                        .resolve_decision(id, one_way::OPTION_ENABLE, at(1))
+                        .expect("answer");
+                }
+                (id, stays)
+            })
+            .collect();
+
+            // The path and the cloud folder change in one edit.
+            leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/new-cloud", at(2))
+                .expect("another path");
+            for (id, stays) in asked {
+                let decision = state_db.decision(id).expect("read").expect("kept");
+                let waits = if answered {
+                    decision.waits_to_be_applied()
+                } else {
+                    decision.is_open()
+                };
+                assert_eq!(waits, stays, "answered: {answered}, {}", decision.evidence);
+            }
         }
     }
 
@@ -2845,7 +2951,6 @@ mod tests {
         let mut state_db = db(&temp);
         let parent = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
         let (held, chosen) = (parent.join("card"), parent.join("chosen"));
-        std::fs::create_dir_all(&chosen).expect("chosen");
         record_identity(&mut state_db, RootSide::Local, "", at(1)).expect("record");
         settle_local_path(&mut state_db, &held, at(1)).expect("place");
         seed_index_and_queue(&mut state_db, &held.join("a.txt"));
@@ -2854,22 +2959,24 @@ mod tests {
         // folder: the disk of the profile can be away.
         let mode = vapor_shared::SyncMode::PushOnly;
         crate::one_way::acknowledge(&mut state_db, mode, &held, "/cloud", at(2)).expect("confirm");
-        for path in [&held, &parent.join("nowhere")] {
+        for path in [&held, &chosen] {
             leave_an_unknown_local_root(&mut state_db, mode, path, "/cloud", at(2))
                 .expect("no other folder");
             assert!(local_root_is_unknown(&state_db).expect("read"));
             assert_eq!(state_db.sync_index_count().expect("count"), 1);
         }
 
-        // Another folder. What the profile holds about the path before
-        // goes at once, with the confirmation for it: the path can be
-        // set back while another disk is there.
+        // Another folder, once it is there. What the profile holds about
+        // the path before goes at once, with the confirmation for it: the
+        // path can be set back while another disk is there.
+        std::fs::create_dir_all(&chosen).expect("chosen");
         leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(2))
             .expect("another path");
         assert!(!crate::one_way::acknowledged(&state_db, mode, &held, "/cloud").expect("read"));
 
         // The user confirmed the mirror for the chosen folder already.
         record_identity(&mut state_db, RootSide::Local, "", at(2)).expect("record");
+        settle_local_path(&mut state_db, &held, at(2)).expect("place");
         crate::one_way::acknowledge(&mut state_db, mode, &chosen, "/cloud", at(2))
             .expect("confirm");
         leave_an_unknown_local_root(&mut state_db, mode, &chosen, "/cloud", at(2))

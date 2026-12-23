@@ -2975,6 +2975,11 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
     to no folder can have its disk away behind a link, so the hold
     stands and the profile asks `root-missing`. The same folder under
     another name (other capitals, a link above it) keeps the hold too.
+  - **A confirmation for another path.** A hold that starts, or goes on
+    after a start, ends what the user confirmed or answered for a mirror
+    of any other path. The held folder can have had another name, and
+    the profile can have left another path before a look at it. Such a
+    path can come back with another disk at it.
 
   A root that an older build adopted with no marker and no record of
   its folder has the same state. When its folder has a creation time or

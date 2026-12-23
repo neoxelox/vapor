@@ -5079,45 +5079,57 @@ mod tests {
 
     /// The user gives a profile another local folder while it holds for
     /// one that nothing tells apart, as the status advises: that is a
-    /// first contact, with no question and no deletion.
+    /// first contact, with no question and no deletion. In a one-way mode
+    /// that the user confirmed for that folder, the mirror runs.
     #[test]
     fn a_profile_that_holds_for_its_local_root_takes_another_folder_with_no_question() {
         use vapor_shared::constants::state;
-        let (temp, clock, local_root) = synced_profile_in(SyncMode::TwoWay);
-        let database = temp.path().join("state/profiles/default/vapor.sqlite");
-        let mut db = DurableStateDb::open(&database).expect("open");
-        let now = clock.now_system();
-        db.set_state(state::LOCAL_ROOT_IDENTITY_KEY, "", now)
-            .expect("no identity");
-        db.delete_state(state::LOCAL_ROOT_MARKER_KEY)
-            .expect("no marker");
-        let held = vapor_shared::paths::canonicalize(temp.path())
-            .expect("canonical")
-            .join("home/card");
-        db.set_state(
-            state::LOCAL_ROOT_PATH_KEY,
-            held.to_str().expect("text"),
-            now,
-        )
-        .expect("the path before");
-        drop(db);
-        std::fs::remove_dir_all(&local_root).expect("not the folder of the run before");
-        std::fs::create_dir_all(&local_root).expect("the chosen folder");
-        std::fs::write(local_root.join("chosen.txt"), b"chosen").expect("its file");
+        for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+            let (temp, clock, local_root) = synced_profile_in(mode);
+            let database = temp.path().join("state/profiles/default/vapor.sqlite");
+            let mut db = DurableStateDb::open(&database).expect("open");
+            let now = clock.now_system();
+            db.set_state(state::LOCAL_ROOT_IDENTITY_KEY, "", now)
+                .expect("no identity");
+            db.delete_state(state::LOCAL_ROOT_MARKER_KEY)
+                .expect("no marker");
+            let held = vapor_shared::paths::canonicalize(temp.path())
+                .expect("canonical")
+                .join("home/card");
+            db.set_state(
+                state::LOCAL_ROOT_PATH_KEY,
+                held.to_str().expect("text"),
+                now,
+            )
+            .expect("the path before");
+            drop(db);
+            std::fs::remove_dir_all(&local_root).expect("not the folder of the run before");
+            std::fs::create_dir_all(&local_root).expect("the chosen folder");
+            std::fs::write(local_root.join("chosen.txt"), b"chosen").expect("its file");
 
-        let mut multi = start_one_profile(&temp, &clock, SyncMode::TwoWay);
-        let cloud_root = temp.path().join("cloud");
-        for _ in 0..30 {
-            clock.advance(Duration::from_secs(6));
-            clock.advance_system(Duration::from_secs(6));
-            multi.tick_all(clock.now_system());
+            let mut multi = start_one_profile(&temp, &clock, mode);
+            let cloud_root = temp.path().join("cloud");
+            for _ in 0..30 {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                multi.tick_all(clock.now_system());
+            }
+            let runtime = multi.runtime_for("default").expect("runtime");
+            assert_eq!(
+                runtime.app().snapshot().run_state,
+                RunState::Running,
+                "{mode:?}"
+            );
+            assert_eq!(runtime.state_db().decisions_tally().expect("tally").open, 0);
+            assert!(cloud_root.join("kept.txt").is_file(), "nothing is deleted");
+            assert!(
+                local_root.join("kept.txt").is_file(),
+                "the cloud's file comes"
+            );
+            let merges = mode == SyncMode::TwoWay;
+            assert_eq!(cloud_root.join("chosen.txt").is_file(), merges, "{mode:?}");
+            assert_eq!(local_root.join("chosen.txt").is_file(), merges, "{mode:?}");
         }
-        let runtime = multi.runtime_for("default").expect("runtime");
-        assert_eq!(runtime.app().snapshot().run_state, RunState::Running);
-        assert_eq!(runtime.state_db().decisions_tally().expect("tally").open, 0);
-        assert!(cloud_root.join("chosen.txt").is_file());
-        assert!(cloud_root.join("kept.txt").is_file(), "nothing is deleted");
-        assert!(local_root.join("kept.txt").is_file(), "the sides merge");
     }
 
     /// The path of a held `pull-only` profile is set to another folder and
@@ -5164,6 +5176,67 @@ mod tests {
             clock.advance_system(Duration::from_secs(6));
             multi.tick_all(clock.now_system());
         }
+        assert!(
+            local_root.join("theirs.txt").is_file(),
+            "the mirror ran over another disk"
+        );
+        let runtime = multi.runtime_for("default").expect("composed");
+        let reason = runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("needs your confirmation"), "{reason:?}");
+    }
+
+    /// The folder above a held disk becomes a link, so the disk has
+    /// another path for a while. Then the link goes, and another disk is
+    /// at the first path. The confirmation for that path was for the
+    /// first disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_above_that_was_a_link_for_a_while_brings_no_confirmation_back() {
+        use crate::root_identity::{ADOPT_FAILS, DiskHooks, NO_FOLDER_TIME};
+        use vapor_shared::constants::state;
+        let _hooks = DiskHooks;
+        let (temp, clock, local_root) = synced_profile_in(SyncMode::PullOnly);
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        db.set_state(state::LOCAL_ROOT_IDENTITY_KEY, "", clock.now_system())
+            .expect("the hold");
+        db.delete_state(state::LOCAL_ROOT_MARKER_KEY)
+            .expect("no marker");
+        drop(db);
+        std::fs::remove_file(vapor_providers::root_marker::marker_path(&local_root))
+            .expect("no marker");
+        let ticks = |multi: &mut MultiProfileRuntime| {
+            for _ in 0..12 {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                multi.tick_all(clock.now_system());
+            }
+        };
+
+        let above = local_root.parent().expect("above").to_path_buf();
+        let moved = temp.path().join("moved");
+        std::fs::rename(&above, &moved).expect("the folder above moves");
+        std::os::unix::fs::symlink(&moved, &above).expect("a link in its place");
+        NO_FOLDER_TIME.set(true);
+        ADOPT_FAILS.set(Some(std::io::ErrorKind::ReadOnlyFilesystem));
+        let mut multi = start_one_profile(&temp, &clock, SyncMode::PullOnly);
+        ticks(&mut multi);
+        assert!(
+            multi
+                .runtime_for("default")
+                .expect("composed")
+                .local_root_unknown()
+                .is_some()
+        );
+        drop(multi);
+
+        std::fs::remove_file(&above).expect("the link goes");
+        std::fs::create_dir_all(&local_root).expect("another disk");
+        std::fs::write(local_root.join("theirs.txt"), b"theirs").expect("its file");
+        NO_FOLDER_TIME.set(false);
+        ADOPT_FAILS.set(None);
+        let mut multi = start_one_profile(&temp, &clock, SyncMode::PullOnly);
+        ticks(&mut multi);
         assert!(
             local_root.join("theirs.txt").is_file(),
             "the mirror ran over another disk"
