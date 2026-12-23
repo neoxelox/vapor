@@ -105,7 +105,7 @@ fi
 # it: `cargo +<toolchain>` makes rustup install a toolchain it lacks.
 has_fuzz_toolchain() {
   command -v rustup >/dev/null 2>&1 \
-    && rustup toolchain list 2>/dev/null | grep -q "^${FUZZ_TOOLCHAIN}-"
+    && grep -q "^${FUZZ_TOOLCHAIN}-" <<<"$(rustup toolchain list 2>/dev/null)"
 }
 
 has_cargo_fuzz() {

@@ -47,7 +47,9 @@ crate still pass their tests. It says that they and their tests compile.
 With 8 cores or more, Rust, Swift, and the script tests run side by side. The output
 is one line for each, and the log of a part is
 `.vapor/logs/<step>-<part>.log`. When a part fails, its log is in the
-output, and the last line names it.
+output, and the last line names it. On CI the script tests run in the
+`lint` jobs, so a red `lint` can be a script test: its last line names the
+file.
 
 `format` first because `lint` fails on unformatted code. A green run from
 before an edit proves nothing. A rebase is not an edit of yours: `vapor-pr` step 2 says what
@@ -118,6 +120,10 @@ account) can start after the PR opens, next to CI and the review
   status, its line, and the calls that led to it. A case leaves the
   error output of the script that it tests in its log, never in
   `/dev/null`.
+- The scripts set `pipefail`, so the last command of a pipe reads to the
+  end. `grep -q`, `head`, and an `exit` in `awk` stop early, and a
+  command that still writes then fails with status 141, now and then.
+  Read the output into a variable first, or skip the rest with a flag.
 - Every `vapor … --json` command keeps an explicit shape test, and a
   new command or flag that changes the shell contract (exit code,
   stdout versus stderr) gets a case in `core/cli/tests/binary.rs`.

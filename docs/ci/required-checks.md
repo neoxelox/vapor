@@ -179,9 +179,10 @@ to scripts.
 - Lint workflow (`.github/workflows/lint.yml`)
   - triggers: `pull_request`, `push` to `main`, `workflow_call`
   - `./scripts/lint.sh`
+  - `./scripts/test.sh --scripts`, the script tests of Tier 1
 - Test workflow (`.github/workflows/test.yml`)
   - triggers: `pull_request`, `push` to `main`, `workflow_call`
-  - `./scripts/test.sh`
+  - `./scripts/test.sh --suites`, Tier 1 without the script tests
   - a push with the same code as a green run: on macOS only
     `./scripts/swift/test.sh build`, elsewhere nothing
 - Build workflow (`.github/workflows/build.yml`)

@@ -79,7 +79,7 @@ paths=(
 # mounted; detach it before the directory goes.
 for mount in "$ROOT_DIR"/.vapor/e2e/*/*-mnt; do
   [[ -d "$mount" ]] || continue
-  if mount | grep -q " on $mount "; then
+  if [[ "$(mount)" == *" on $mount "* ]]; then
     echo "[clean] detaching disk image at $mount"
     hdiutil detach -quiet "$mount" 2>/dev/null || hdiutil detach -quiet -force "$mount" 2>/dev/null || true
   fi

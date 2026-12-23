@@ -7,7 +7,7 @@ export VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}"
 export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 
-# usage: test.sh [--changed]
+# usage: test.sh [--changed | --branch | --suites | --scripts]
 #   (none)     Tier 1
 #   --changed  the tests of what the next commit changes: the staged
 #              files, or every change of the checkout when nothing is
@@ -15,11 +15,17 @@ mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 #              tests of the crates that use a changed crate compile and do
 #              not run. The pre-commit hook runs this, and CI runs all of
 #              Tier 1.
+#   --branch   the same for the whole branch, whatever is in the checkout.
+#              The hook runs it for a commit with nothing staged, such as
+#              an amend after a rebase.
+#   --suites   Tier 1 without the script tests: the `test` jobs of CI
+#   --scripts  the script tests alone: the `lint` jobs of CI. There they
+#              share no cores with the suites, which have a time budget.
 MODE="${1:-all}"
 case "$MODE" in
-  all | --changed) ;;
+  all | --changed | --branch | --suites | --scripts) ;;
   *)
-    echo "usage: $0 [--changed]" >&2
+    echo "usage: $0 [--changed | --branch | --suites | --scripts]" >&2
     exit 2
     ;;
 esac
@@ -68,10 +74,14 @@ for file in "$ROOT_DIR"/scripts/tests/*.sh; do
   fi
 done
 
-if [[ "$MODE" == "--changed" ]]; then
+if [[ "$MODE" == "--suites" ]]; then
+  script_tests=()
+elif [[ "$MODE" == "--scripts" ]]; then
+  rust=false swift=false
+elif [[ "$MODE" == --* ]]; then
   # shellcheck source=scripts/parts.sh
   source "$ROOT_DIR/scripts/parts.sh"
-  parts="$(vapor_changed_parts)"
+  parts="$(vapor_changed_parts "$MODE")"
   plan="everything"
   if ! vapor_has_part everything "$parts"; then
     rust=false swift=false script_tests=()
@@ -110,13 +120,18 @@ build_rust() { "$ROOT_DIR/scripts/rust/test.sh" build; }
 build_swift() { "$ROOT_DIR/scripts/swift/test.sh" build; }
 run_rust() { "$ROOT_DIR/scripts/rust/test.sh" run ${crates[@]+"${crates[@]}"}; }
 run_swift() { "$ROOT_DIR/scripts/swift/test.sh" run; }
+# Every script test runs, also after one that failed, and the last line
+# names those.
 run_scripts() {
-  local name started
+  local name started failed=()
   for name in "${script_tests[@]}"; do
     started="$(date +%s)"
-    bash "$ROOT_DIR/scripts/tests/$name.sh"
+    bash "$ROOT_DIR/scripts/tests/$name.sh" || failed+=("scripts/tests/$name.sh")
     echo "[test] scripts/tests/$name.sh took $(($(date +%s) - started)) s"
   done
+  [[ ${#failed[@]} -gt 0 ]] || return 0
+  echo "[test] FAILED: ${failed[*]}" >&2
+  return 1
 }
 
 steps=()
@@ -137,14 +152,16 @@ source "$ROOT_DIR/scripts/chains.sh"
 vapor_side_by_side build ${steps[@]+"${steps[@]}"}
 
 started_at="$(date +%s)"
-# The script tests mostly wait, so they run next to the others on a runner
-# of CI too.
-[[ ${#script_tests[@]} -eq 0 ]] || steps+=(+scripts)
+[[ ${#script_tests[@]} -eq 0 ]] || steps+=(scripts)
 vapor_side_by_side run ${steps[@]+"${steps[@]}"}
 elapsed=$(( $(date +%s) - started_at ))
 
 if [[ -n "$plan" ]]; then
   echo "[test] the tests of the change ran in ${elapsed}s (compile time not counted)"
+  exit 0
+fi
+if [[ "$MODE" == "--scripts" ]]; then
+  echo "[test] the script tests ran in ${elapsed}s"
   exit 0
 fi
 

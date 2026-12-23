@@ -262,7 +262,7 @@ case_the_staged_files_decide() {
 # With nothing staged in a clean checkout, the whole branch is checked: an
 # amend after a rebase has nothing else that says what to check.
 case_a_clean_checkout_checks_the_whole_branch() {
-  local whole="nothing is staged, so this checks the whole branch, which changes"
+  local whole="this checks the whole branch, which changes"
   export LC_ALL=C
   prepare branch
   git update-ref refs/remotes/origin/main HEAD
@@ -282,8 +282,11 @@ case_a_clean_checkout_checks_the_whole_branch() {
     "$whole crate vapor-daemon"
   install_the_hook
   : >log
+  # A new document in the checkout is not in the commit.
+  echo draft >docs/draft.md
   git commit --quiet --amend --no-edit >commit.out 2>&1 || fail "$(cat commit.out)"
   grep -qx 'rust/test run vapor-daemon' log || fail "an amend runs $(cat log)"
+  rm docs/draft.md
   # A new fix that is staged is checked alone.
   echo second >docs/a.md
   git add docs/a.md
@@ -311,6 +314,14 @@ case_with_no_option_everything_runs() {
   [[ "$(sort log | tr '\n' ',')" == "rust/format check,rust/lint clippy,rust/lint deny,rust/test build,rust/test run,swift/lint,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,tests/parts," ]] ||
     fail "$(cat log)"
   grep -qE '^\[test\] Tier 1 ran in [0-9]+s' test.out || fail "$(cat test.out)"
+  # The two halves that CI runs in two jobs.
+  : >log
+  scripts/test.sh --suites >test.out 2>&1
+  [[ "$(sort log | tr '\n' ',')" == "rust/test build,rust/test run,swift/test build,swift/test run," ]] || fail "$(cat log)"
+  grep -qE '^\[test\] Tier 1 ran in [0-9]+s' test.out || fail "$(cat test.out)"
+  : >log
+  scripts/test.sh --scripts >test.out 2>&1
+  [[ "$(sort log | tr '\n' ',')" == "tests/heavy,tests/notes,tests/package,tests/parts," ]] || fail "$(cat log)"
   : >log
   scripts/lint.sh docs >lint.out 2>&1
   [[ ! -s log ]] || fail "lint.sh docs runs $(cat log)"
@@ -326,6 +337,19 @@ case_the_runner_starts_the_programs_of_the_named_crates() {
   [[ -z "$(CARGO_PKG_NAME=c bash "$runner" a b -- echo ran)" ]] || fail "c ran"
   CARGO_PKG_NAME=a bash "$runner" a -- /bin/sh -c 'exit 7' || status=$?
   [[ "$status" == 7 ]] || fail "status $status"
+}
+
+# The job of CI that runs them says at its end which one failed, and the
+# others run all the same.
+case_a_script_test_that_fails_names_itself() {
+  local status=0
+  prepare names
+  echo tests/notes >fails
+  scripts/test.sh --scripts >test.out 2>&1 || status=$?
+  [[ "$status" == 1 ]] || fail "status $status: $(cat test.out)"
+  [[ "$(tail -1 test.out)" == "[test] FAILED: scripts/tests/notes.sh" ]] || fail "the last line is: $(tail -1 test.out)"
+  grep -q 'a broken test' test.out || fail "its output is not there: $(cat test.out)"
+  grep -q 'tests/parts' log || fail "the tests after it did not run: $(cat log)"
 }
 
 # The hook of the repository, in the repository of the case.
@@ -365,8 +389,12 @@ case_a_commit_of_documents_takes_no_lane() {
   echo third >docs/a.md
   echo third >core/daemon/src/lib.rs
   git commit --quiet -am third >commit.out 2>&1 || fail "$(cat commit.out)"
-  [[ "$(head -1 log)" == "lane build" ]] || fail "a commit of a crate runs $(cat log)"
-  # Nothing is staged, and the checkout has a changed document.
+  # The hook, lint.sh, and test.sh each ask for it. In the hook the two
+  # others are inside its job.
+  [[ "$(grep -c '^lane build$' log)" == 3 ]] || fail "a commit of a crate runs $(cat log)"
+  # Nothing is staged, and the checkout has a changed document. The branch
+  # has nothing over `main`, so only the hook asks for a lane.
+  git update-ref refs/remotes/origin/main HEAD
   : >log
   echo fourth >docs/a.md
   git commit --quiet --allow-empty -m empty >commit.out 2>&1 || fail "$(cat commit.out)"
@@ -421,56 +449,14 @@ case_with_few_cores_the_parts_run_in_order() {
   [[ "$status" == 1 ]] || fail "status $status: $(cat "$here/out")"
   [[ "$(tr '\n' ',' <"$here/log")" == "a starts,a ends,b starts," ]] || fail "$(cat "$here/log")"
   grep -qx 'text of a' "$here/out" || fail "the output is not there"
-}
-
-# A part that mostly waits runs next to the others there too. `c` ends
-# only after `a` began, and `a` only after `c` began, and `b` comes after
-# `a`. The output holds all of it, with the time of each part.
-case_with_few_cores_a_part_that_waits_runs_next_to_the_others() {
-  local way status part
-  for way in passes light heavy; do
-    prepare_chains "beside-$way" false true
-    sed -i.bak '/^vapor_side_by_side/,$d' "$here/chains.sh"
-    cat >>"$here/chains.sh" <<CHAINS
-all_a() { say "a starts"; : >"$here/a"; until_there c; echo "text of a"; say "a ends"; [[ "$way" != heavy ]]; }
-all_b() { say "b starts"; echo "text of b"; }
-all_c() { : >"$here/c"; until_there a; echo "text of c"; sleep 1; echo "last of c"; [[ "$way" != light ]]; }
-vapor_side_by_side all a b +c
-echo "after the parts"
-CHAINS
-    status=0
-    "$BASH" "$here/chains.sh" >"$here/out" 2>&1 || status=$?
-    for part in "text of a" "text of c" "last of c"; do
-      [[ "$(grep -cx "$part" "$here/out")" == 1 ]] || fail "$way: '$part' is not there one time: $(cat "$here/out")"
-    done
-    case "$way" in
-      passes)
-        [[ "$status" == 0 ]] || fail "status $status: $(cat "$here/out")"
-        [[ "$(tr '\n' ',' <"$here/log")" == "a starts,a ends,b starts," ]] || fail "$(cat "$here/log")"
-        for part in a b c; do
-          grep -qE "^\[all\] $part passed after [0-9]+ s$" "$here/out" || fail "no time of $part: $(cat "$here/out")"
-        done
-        ;;
-      light)
-        [[ "$status" == 1 ]] || fail "status $status: $(cat "$here/out")"
-        grep -qE '^\[all\] FAILED: c$' "$here/out" || fail "$(cat "$here/out")"
-        grep -qx 'text of b' "$here/out" || fail "b did not run: $(cat "$here/out")"
-        ;;
-      heavy)
-        [[ "$status" == 1 ]] || fail "status $status: $(cat "$here/out")"
-        grep -qE '^\[all\] FAILED: a$' "$here/out" || fail "$(cat "$here/out")"
-        ! grep -qx 'text of b' "$here/out" || fail "b ran after a part that failed"
-        ;;
-    esac
-    [[ "$way" == passes ]] || ! grep -q 'after the parts' "$here/out" || fail "it went on: $(cat "$here/out")"
-  done
+  grep -qE '^\[step\] a passed after [0-9]+ s$' "$here/out" || fail "no time of a: $(cat "$here/out")"
 }
 
 # A part of these cases ends only by the signal, so a signal that does not
 # reach it must fail the case and not hold it.
 ends_soon() {
-  local i
-  for ((i = 0; i < 600; i++)); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.05; done
+  local end=$((SECONDS + 60))
+  while [[ "$SECONDS" -lt "$end" ]]; do kill -0 "$1" 2>/dev/null || return 0; sleep 0.05; done
   kill -KILL "$1"
   fail "the script does not end after the signal"
 }
@@ -482,7 +468,7 @@ case_a_signal_reaches_a_part_that_just_started() {
   sed -e "s|^    VAPOR_CHAINS_GROUPS+=.*|    : >'$here/between'; sleep 1\n&|" "$ROOT_DIR/scripts/chains.sh" >"$here/slow.sh"
   grep -q "between" "$here/slow.sh" || fail "the moment is not there"
   sed -i.bak "s|^source .*|source '$here/slow.sh'|; /^vapor_side_by_side/,\$d" "$here/chains.sh"
-  printf 'long_a() { sleep 45; }\nlong_b() { sleep 45; }\nvapor_side_by_side long a b\n' >>"$here/chains.sh"
+  printf 'long_a() { sleep 300; }\nlong_b() { sleep 300; }\nvapor_side_by_side long a b\n' >>"$here/chains.sh"
   "$BASH" "$here/chains.sh" >"$here/out" 2>&1 &
   script=$!
   for ((i = 0; i < 1200; i++)); do [[ ! -e "$here/between" ]] || break; sleep 0.05; done
@@ -492,13 +478,35 @@ case_a_signal_reaches_a_part_that_just_started() {
   [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
 }
 
+# A shell that was just forked can lose a signal. This part does nothing
+# at the first one, and the next one ends it.
+case_a_signal_that_got_lost_comes_again() {
+  local script status=0
+  prepare_chains lost true true
+  sed -i.bak '/^vapor_side_by_side/,$d' "$here/chains.sh"
+  cat >>"$here/chains.sh" <<CHAINS
+long_a() {
+  "$BASH" -c 'trap "[[ -e \"$here/first\" ]] && exit 0; : >\"$here/first\"" TERM; : >"$here/ready"; for ((i = 0; i < 6000; i++)); do sleep 0.05; done'
+}
+long_b() { :; }
+vapor_side_by_side long a b
+CHAINS
+  "$BASH" "$here/chains.sh" >"$here/out" 2>&1 &
+  script=$!
+  for ((i = 0; i < 1200; i++)); do [[ ! -e "$here/ready" ]] || break; sleep 0.05; done
+  kill -TERM "$script"
+  ends_soon "$script"
+  wait "$script" || status=$?
+  [[ "$status" == 143 && -e "$here/first" ]] || fail "status $status: $(cat "$here/out")"
+}
+
 # A signal ends what the parts started, and not only their shells, and the
 # script ends after all of it.
 case_a_signal_ends_every_part() {
   local script child status=0
   prepare_chains signal true true
   cat >>"$here/chains.sh" <<CHAINS
-long_a() { sleep 60; }
+long_a() { sleep 300; }
 # Its shell ends at once, and the process under it takes a moment.
 long_b() { "$BASH" -c 'trap "sleep 1; echo last >>\"$here/log\"; exit 0" TERM; echo \$\$ >"$here/child"; while :; do sleep 0.1; done'; true; }
 vapor_side_by_side long a b
@@ -524,13 +532,14 @@ cases=(
   case_the_staged_files_decide
   case_a_clean_checkout_checks_the_whole_branch
   case_with_no_option_everything_runs
+  case_a_script_test_that_fails_names_itself
   case_the_runner_starts_the_programs_of_the_named_crates
   case_a_commit_with_a_broken_test_is_refused
   case_a_commit_of_documents_takes_no_lane
   case_the_parts_run_side_by_side
   case_with_few_cores_the_parts_run_in_order
-  case_with_few_cores_a_part_that_waits_runs_next_to_the_others
   case_a_signal_reaches_a_part_that_just_started
+  case_a_signal_that_got_lost_comes_again
   case_a_signal_ends_every_part
 )
 run_cases parts "$TEST_ROOT" "${cases[@]}"

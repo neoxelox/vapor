@@ -719,7 +719,9 @@ its log before you change the test. These differences come back:
 - **Tier 1**: `./scripts/test.sh` in `test.yml` (and through
   `workflow_call` in a release). Runs unit + integration +
   platform-trait contract + property + shape-lock tests and the script
-  tests under `scripts/tests/`. Runs on every PR that changes what it
+  tests under `scripts/tests/`. On CI the script tests run in the `lint`
+  jobs (`./scripts/test.sh --scripts`) and the rest in the `test` jobs
+  (`--suites`). Runs on every PR that changes what it
   covers (`docs/ci/overview.md`). Required check on
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so
