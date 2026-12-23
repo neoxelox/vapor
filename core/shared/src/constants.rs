@@ -1494,6 +1494,11 @@ pub mod filtering {
         OS_FOLDER_FILES.contains(&name)
     }
 
+    /// The start of the name of an AppleDouble file. On a volume that
+    /// keeps no extended attributes (FAT, exFAT), macOS writes those of a
+    /// file or a folder into such a file next to it.
+    pub const APPLE_DOUBLE_PREFIX: &str = "._";
+
     /// What an OS keeps at the root of a volume, for a sync root that is
     /// a whole external drive. A `*` stands at the end of a name only.
     const OS_VOLUME_RULES: &[&str] = &[

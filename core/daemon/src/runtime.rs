@@ -5932,7 +5932,13 @@ impl DaemonRuntime {
         };
         let cloud_root = self.sync_scope.cloud_root.clone();
         if self.missing_source_owed {
-            self.note_missing_source(now)?;
+            if self.note_missing_source(now).is_err() {
+                return Ok(());
+            }
+            logging::info(
+                "Recorded that the folder a mirror copies from was missing",
+                &[("sync_mode", mode.as_config_value().to_string())],
+            );
         }
         // A yes from the time when the folder was not there ends when the
         // folder comes. A write that failed then is tried again here, and
@@ -5990,9 +5996,10 @@ impl DaemonRuntime {
             // The answer is about a mirror this profile no longer is.
             return Ok("ignored: the profile's mode or roots changed since the question".into());
         }
-        if self
-            .the_source_was_missing()
-            .map_err(|error| error.to_string())?
+        if self.missing_source_owed
+            || self
+                .the_source_was_missing()
+                .map_err(|error| error.to_string())?
         {
             return Ok(format!(
                 "ignored: the folder that {} copies from is not there; Vapor asks again when it is",
@@ -6288,7 +6295,19 @@ impl DaemonRuntime {
                 self.app.set_run_state(RunState::Error, reason.clone());
             }
             self.one_way_hold = Some(reason);
-            self.note_missing_source(now)?;
+            let owed_before = self.missing_source_owed;
+            if let Err(error) = self.note_missing_source(now) {
+                // Each tick tries it again. A tick that fails for it each
+                // time would end the runtime, and nothing else knows that
+                // the folder was missing.
+                if !owed_before {
+                    logging::warning(
+                        "Could not record that the folder a mirror copies from is missing; holding the profile until it is recorded",
+                        &[("error", error.to_string())],
+                    );
+                }
+                return Ok(());
+            }
             self.hold_until_one_way_is_acknowledged(now)?;
         }
         self.note_a_root_merge_that_stopped(side, "waits for the folder");
@@ -6925,8 +6944,14 @@ impl DaemonRuntime {
         };
         match status {
             RootStatus::Ready | RootStatus::Taken => {
-                let moved = self.settle_the_local_place(now)?;
                 let taken = status == RootStatus::Taken;
+                // The write that took the marker ended the confirmation.
+                // The hold comes before each step that can fail: the next
+                // look finds the folder ready, and asks nothing.
+                if taken {
+                    self.ask_for_the_mirror_again(RootSide::Local, now);
+                }
+                let moved = self.settle_the_local_place(now)?;
                 if taken {
                     // What the watchers and the feed told before is about
                     // a folder that nobody could tell from another one,
@@ -6948,9 +6973,6 @@ impl DaemonRuntime {
                 let scan_is_owed = std::mem::take(&mut self.reconcile_after_root_check);
                 if was_held || was_in_doubt || scan_is_owed || moved || taken {
                     self.enqueue_startup_reconstruction_reconcile(now)?;
-                }
-                if taken {
-                    self.ask_for_the_mirror_again(RootSide::Local, now);
                 }
                 if was_held {
                     self.restore_run_state_after_root_recovery("local root is back");

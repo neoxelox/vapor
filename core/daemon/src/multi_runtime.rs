@@ -9972,7 +9972,8 @@ mod tests {
                 block_the_state_database(temp.path());
                 ChangingProfile::composed(temp, &config, false)
             };
-            for _ in 0..3 {
+            // More ticks than a profile may fail one after the other.
+            for _ in 0..MAX_CONSECUTIVE_PROFILE_TICK_ERRORS + 2 {
                 profile.tick();
             }
             std::fs::create_dir_all(profile.path("home")).expect("a folder comes");
@@ -10140,6 +10141,8 @@ mod tests {
                 &[".DS_Store"],
                 // A new disk, and a stop while the marker was written.
                 &[".fseventsd/", ".Trash-501/", ".vapor-tmp-root-1"],
+                // The same on exFAT.
+                &["._.Trashes", "._.vapor-root"],
             ] {
                 let what = format!("{mode} {holds:?}");
                 let temp = folders_with_an_empty_source(mode, holds);
@@ -10252,6 +10255,96 @@ mod tests {
                 .open_questions()
                 .iter()
                 .any(|asked| asked == ASKS_FOR_THE_MIRROR),
+            "{:?}",
+            profile.open_questions()
+        );
+    }
+
+    /// Nothing tells the folder from another one, so the confirmed mirror
+    /// holds until it takes its marker. A later write of that tick fails.
+    #[test]
+    fn a_tick_that_fails_after_the_folder_took_its_marker_leaves_the_mirror_held() {
+        use crate::root_identity::{ADOPT_FAILS, DiskHooks, NO_FOLDER_TIME};
+        let _hooks = DiskHooks;
+        for (mode, kept) in [
+            ("push-only", "cloud/cloud.txt"),
+            ("pull-only", "home/home.txt"),
+        ] {
+            NO_FOLDER_TIME.set(true);
+            ADOPT_FAILS.set(Some(std::io::ErrorKind::ReadOnlyFilesystem));
+            let mut profile =
+                ChangingProfile::at_its_first_contact("home", "cloud", mode, &["home", "cloud"]);
+            for _ in 0..3 {
+                profile.tick();
+            }
+            let runtime = &mut profile.multi.slots[0].runtime;
+            assert!(runtime.local_root_unknown().is_some(), "{mode}");
+            // The scan of the start waits in the queue. Without it, the tick
+            // that takes the marker writes a new one.
+            let database = runtime.state_db_mut();
+            database
+                .discard_queued_of_kind(crate::event_intents::PendingIntentKind::ReconcileSubtree)
+                .expect("no scan waits");
+            database.fail_writes("INSERT", "queue_intents", "1");
+            ADOPT_FAILS.set(None);
+            assert!(
+                profile.tick_until(|profile| profile.multi.slots[0].consecutive_tick_errors > 0),
+                "{mode}"
+            );
+            profile.multi.slots[0]
+                .runtime
+                .state_db_mut()
+                .clear_write_faults();
+            for _ in 0..10 {
+                profile.tick();
+            }
+            assert!(profile.path(kept).is_file(), "{mode}: the mirror ran");
+            assert!(
+                profile.asks(ASKS_FOR_THE_MIRROR),
+                "{mode}: {:?}",
+                profile.open_questions()
+            );
+        }
+    }
+
+    /// The folder goes before the first look, and the write that records
+    /// it fails. The user answers the question from before.
+    #[test]
+    fn a_yes_counts_for_no_folder_while_the_record_of_that_is_owed() {
+        let temp = TempDir::new().expect("temp dir");
+        for (folder, file) in [("home", "home.txt"), ("cloud", "cloud.txt")] {
+            std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+            std::fs::write(temp.path().join(folder).join(file), b"kept").expect("file");
+        }
+        let config = ChangingProfile::config(temp.path(), "home", "cloud", "push-only");
+        let mut profile = ChangingProfile::composed(temp, &config, false);
+        profile.multi.slots[0].runtime.state_db_mut().fail_writes(
+            "INSERT",
+            "state_entries",
+            &format!(
+                "NEW.key = '{}'",
+                constants::state::ONE_WAY_SOURCE_MISSING_KEY
+            ),
+        );
+        std::fs::rename(profile.path("home"), profile.path("away")).expect("unplug");
+        profile.tick();
+        profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+        profile.multi.slots[0]
+            .runtime
+            .state_db_mut()
+            .clear_write_faults();
+        profile.tick();
+        std::fs::create_dir_all(profile.path("home")).expect("another disk");
+        std::fs::write(profile.path("home/other.txt"), b"other").expect("its file");
+        for _ in 0..10 {
+            profile.tick();
+        }
+        assert!(
+            profile.path("cloud/cloud.txt").is_file(),
+            "the mirror ran on a yes for no folder"
+        );
+        assert!(
+            profile.asks(ASKS_FOR_THE_MIRROR),
             "{:?}",
             profile.open_questions()
         );

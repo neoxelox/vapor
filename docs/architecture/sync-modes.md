@@ -275,7 +275,8 @@ and does not empty the trash of a cloud folder. The rules:
   marker of Vapor, its `.vapor` folder, and its temporary files are no
   files of the user. Neither is what a system writes into a folder by
   itself (`OS_FOLDER_FILES`) or keeps at the top of a volume
-  (`OS_VOLUME_RULES`), which a new, empty disk has. A folder whose files
+  (`OS_VOLUME_RULES`), which a new, empty disk has, nor the `._` file that
+  macOS writes next to one of these on FAT and exFAT. A folder whose files
   come or change during the look asks too, or is looked at again. It does not matter
   who made the folder or when the yes came. A folder that another profile
   already began to fill is not empty, and neither is another folder with
