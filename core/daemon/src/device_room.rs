@@ -13,30 +13,34 @@
 //! daemon, so two profiles on one volume never take the reserve
 //! together, and a claim counts only on its own volume. When nobody can
 //! say which volume a folder is on, it can be any of them: its claim
-//! counts on each one, and each claim counts for it. The room is
-//! read with no lock held: a volume whose server is away makes one
-//! download wait, not every download of the daemon. A reading can be
-//! older than the bytes that the other downloads wrote while it was
-//! taken, and those bytes are in no claim any more. So a download fits
-//! only when it also fits beside them. When they alone decide, the room
-//! is read again, a few times at the most.
+//! counts on each one, and each claim counts for it.
+//!
+//! The room is read with no lock held: a volume whose server is away
+//! makes one download wait, not every download of the daemon. A reading
+//! can be older than the bytes that the other downloads wrote while it
+//! was taken, and those bytes are in no claim any more. So a download
+//! fits only when it also fits beside them. When they alone decide, the
+//! room is read again, a few times at the most, and then the download
+//! waits.
 //!
 //! A download that does not fit takes room from Vapor's trash on its
 //! volume first: the oldest days go, the fewest that make it fit, and
-//! none when all of them together do not. One download at a time does
-//! that, so two never remove days for one shortfall. A take after which
-//! the volume did not get the room back stops the takes on that volume
-//! for a while: a local snapshot can keep the blocks of the removed
-//! files. A count of the trash on a volume holds for a while too, so
-//! the downloads that wait do not read every entry at each look.
+//! none when all of them together do not. None go either when only bytes
+//! in doubt keep the download away ([`NoRoom::in_doubt`]): the trash is
+//! the undo of the user, and no shortage is proved. One download at a
+//! time does that, so two never remove days for one shortfall. A take
+//! after which the volume did not get the room back stops the takes on
+//! that volume for a while: a local snapshot can keep the blocks of the
+//! removed files. A count of the trash on a volume holds for a while
+//! too, so the downloads that wait do not read every entry at each look.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
+use vapor_platform::VolumeSpace;
 use vapor_platform::fs_ops::{self, VolumeId};
-use vapor_platform::{VolumeSpace, VolumeSpaceReading};
 use vapor_providers::{ProviderError, TransferSession, TransferStep};
 use vapor_shared::constants;
 
@@ -96,35 +100,34 @@ struct Claims {
 
 struct LiveClaim {
     id: u64,
-    /// `None` when nobody can say which volume it is.
+    /// `None` when nobody can say which volume it is: it can be any.
     volume: Option<VolumeId>,
     left: Arc<AtomicU64>,
 }
 
-/// Whether two folders can be on one volume. An unknown volume can be
-/// any volume.
-fn can_be_one(a: Option<&VolumeId>, b: Option<&VolumeId>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
 impl Claims {
-    /// The bytes that the downloads on `volume` still have to write.
-    fn held_on(&self, volume: Option<&VolumeId>) -> u64 {
-        self.live
-            .iter()
-            .filter(|claim| can_be_one(claim.volume.as_ref(), volume))
-            .map(|claim| claim.left.load(Ordering::SeqCst))
-            .fold(0, u64::saturating_add)
+    /// The bytes that the downloads still have to write on `volume`, and
+    /// those that they may write there: one of the two volumes is not
+    /// known.
+    fn held_on(&self, volume: Option<&VolumeId>) -> (u64, u64) {
+        let (mut held, mut maybe) = (0_u64, 0_u64);
+        for claim in &self.live {
+            let left = claim.left.load(Ordering::SeqCst);
+            match (claim.volume.as_ref(), volume) {
+                (Some(on), Some(volume)) if on == volume => held = held.saturating_add(left),
+                (Some(_), Some(_)) => {}
+                _ => maybe = maybe.saturating_add(left),
+            }
+        }
+        (held, maybe)
     }
 
-    /// The bytes that the downloads wrote on `volume` so far.
+    /// The bytes that the downloads wrote on `volume` so far, or may
+    /// have.
     fn written_on(&self, volume: Option<&VolumeId>) -> u64 {
         self.written
             .iter()
-            .filter(|(on, _)| can_be_one(on.as_ref(), volume))
+            .filter(|(on, _)| on.is_none() || volume.is_none() || on.as_ref() == volume)
             .map(|(_, bytes)| *bytes)
             .fold(0, u64::saturating_add)
     }
@@ -154,11 +157,18 @@ pub struct NoRoom {
     /// The room of the volume, less what the other downloads on it still
     /// have to write.
     pub free: u64,
+    /// The bytes that decided when the payload fits in `free`, and that
+    /// may not take room there: the reading can count what the others
+    /// wrote while it was taken, and a claim on an unknown volume can be
+    /// on another one.
+    pub in_doubt: u64,
     pub reserve: u64,
 }
 
 impl NoRoom {
-    /// The bytes that have to be freed for the payload to fit.
+    /// The bytes that have to be freed for the payload to fit. 0 when
+    /// only bytes in doubt keep it away: that proves no shortage, so
+    /// nothing is removed for it.
     fn need(&self) -> u64 {
         self.size
             .unwrap_or(0)
@@ -170,7 +180,7 @@ impl NoRoom {
     pub fn describe(&self, path: &str) -> String {
         let room = format!(
             "{} is free, and {} stays free",
-            vapor_shared::size_text(self.free),
+            vapor_shared::size_text(self.free.saturating_sub(self.in_doubt)),
             vapor_shared::size_text(self.reserve)
         );
         match self.size {
@@ -209,8 +219,8 @@ impl DeviceRoom {
         })
     }
 
-    /// [`Self::claim`] for a download of `profile_id`. A payload that
-    /// does not fit takes room from the oldest days of Vapor's trash on
+    /// [`Self::claim`] for a download of `profile_id`. A payload that is
+    /// proved not to fit takes room from the oldest days of Vapor's trash on
     /// its volume, when together they make it fit. Removes files, so it
     /// runs on a worker.
     pub fn claim_with_the_trash(
@@ -240,7 +250,8 @@ impl DeviceRoom {
             return Err(short);
         };
         let now = SystemTime::now();
-        if self.trash_gave_no_room_on(&volume, now)
+        if short.need() == 0
+            || self.trash_gave_no_room_on(&volume, now)
             || self
                 .counted_trash_on(&volume)
                 .is_some_and(|bytes| bytes < short.need())
@@ -372,18 +383,13 @@ impl DeviceRoom {
         volume: Option<VolumeId>,
         size: Option<u64>,
     ) -> Result<RoomClaim, NoRoom> {
-        let bytes = size.unwrap_or(0);
-        let (mut claims, short) = self.check(folder, volume.as_ref(), bytes);
-        if let Ok(Some((free, reserve))) = short {
-            return Err(NoRoom {
-                size,
-                free,
-                reserve,
-            });
+        let (mut claims, short) = self.check(folder, volume.as_ref(), size);
+        if let Ok(Some(short)) = short {
+            return Err(short);
         }
         let id = claims.next_id;
         claims.next_id += 1;
-        let left = Arc::new(AtomicU64::new(bytes));
+        let left = Arc::new(AtomicU64::new(size.unwrap_or(0)));
         claims.live.push(LiveClaim {
             id,
             volume,
@@ -396,10 +402,9 @@ impl DeviceRoom {
         })
     }
 
-    /// The free room and the reserve when `size` bytes do not fit on the
-    /// volume of `folder` beside the downloads that run, or `None` when
-    /// they fit. The claims come back locked, as they were for the
-    /// answer.
+    /// What a payload of `size` bytes lacks on the volume of `folder`
+    /// beside the downloads that run, or `None` when it fits. The claims
+    /// come back locked, as they were for the answer.
     ///
     /// What the downloads wrote during the read can be missing in the
     /// reading, and it is in no claim any more. The payload has to fit
@@ -410,8 +415,8 @@ impl DeviceRoom {
         &self,
         folder: &Path,
         volume: Option<&VolumeId>,
-        size: u64,
-    ) -> (MutexGuard<'_, Claims>, std::io::Result<Option<(u64, u64)>>) {
+        size: Option<u64>,
+    ) -> (MutexGuard<'_, Claims>, std::io::Result<Option<NoRoom>>) {
         let mut reads = 0;
         loop {
             let written_before = self.lock().written_on(volume);
@@ -422,16 +427,31 @@ impl DeviceRoom {
                 Ok(reading) => reading,
                 Err(error) => return (claims, Err(error)),
             };
-            let held = claims.held_on(volume);
-            let short = shortfall(reading, held, size);
-            if short.is_some() {
-                return (claims, Ok(short));
-            }
-            let in_doubt = claims.written_on(volume).saturating_sub(written_before);
-            let short = shortfall(reading, held.saturating_add(in_doubt), size);
-            if short.is_none() || reads == constants::engine::DEVICE_ROOM_READS {
-                return (claims, Ok(short));
-            }
+            let (held, maybe_held) = claims.held_on(volume);
+            let written = claims.written_on(volume).saturating_sub(written_before);
+            let free = reading.available_bytes.saturating_sub(held);
+            let reserve = reserve_for(reading.capacity_bytes);
+            let fits_beside = |in_doubt: u64| {
+                free.saturating_sub(in_doubt) >= size.unwrap_or(0).saturating_add(reserve)
+            };
+            let in_doubt = if !fits_beside(0) {
+                0
+            } else if !fits_beside(maybe_held) {
+                maybe_held
+            } else if fits_beside(maybe_held.saturating_add(written)) {
+                return (claims, Ok(None));
+            } else if reads < constants::engine::DEVICE_ROOM_READS {
+                continue;
+            } else {
+                maybe_held.saturating_add(written)
+            };
+            let short = NoRoom {
+                size,
+                free,
+                in_doubt,
+                reserve,
+            };
+            return (claims, Ok(Some(short)));
         }
     }
 
@@ -457,23 +477,17 @@ impl DeviceRoom {
         volume: Option<VolumeId>,
         size: u64,
     ) -> std::io::Result<bool> {
-        let (claims, short) = self.check(folder, volume.as_ref(), size);
+        let (claims, short) = self.check(folder, volume.as_ref(), Some(size));
         drop(claims);
-        let Some((free, reserve)) = short? else {
+        let Some(short) = short? else {
             return Ok(true);
         };
         let (Some(home), Some(volume)) = (&self.trash, volume) else {
             return Ok(false);
         };
-        if self.trash_gave_no_room_on(&volume, SystemTime::now()) {
+        if short.need() == 0 || self.trash_gave_no_room_on(&volume, SystemTime::now()) {
             return Ok(false);
         }
-        let need = NoRoom {
-            size: Some(size),
-            free,
-            reserve,
-        }
-        .need();
         let bytes = match self.counted_trash_on(&volume) {
             Some(bytes) => bytes,
             None => self
@@ -482,7 +496,7 @@ impl DeviceRoom {
                 .map(|day| day.bytes)
                 .fold(0, u64::saturating_add),
         };
-        Ok(bytes >= need)
+        Ok(bytes >= short.need())
     }
 
     fn lock(&self) -> MutexGuard<'_, Claims> {
@@ -494,14 +508,6 @@ impl DeviceRoom {
     fn release(&self, id: u64) {
         self.lock().live.retain(|claim| claim.id != id);
     }
-}
-
-/// The free room and the reserve, when `size` bytes do not fit beside
-/// `held` bytes of other downloads.
-fn shortfall(reading: VolumeSpaceReading, held: u64, size: u64) -> Option<(u64, u64)> {
-    let free = reading.available_bytes.saturating_sub(held);
-    let reserve = reserve_for(reading.capacity_bytes);
-    (free < size.saturating_add(reserve)).then_some((free, reserve))
 }
 
 /// The nearest folder of `path` that exists, and its volume when the
@@ -528,6 +534,11 @@ pub struct RoomClaim {
 impl RoomClaim {
     fn wrote(&self, bytes: u64) {
         self.room.lock().wrote(self.id, bytes);
+    }
+
+    /// The download still has `bytes` to write at the least.
+    fn has_left(&self, bytes: u64) {
+        self.left.fetch_max(bytes, Ordering::SeqCst);
     }
 
     /// The download writes nothing more, and its payload is gone.
@@ -573,6 +584,12 @@ impl ClaimedSession {
 
 impl TransferSession for ClaimedSession {
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
+        // The session read the size of the remote file when it began. The
+        // claim did not know it, or knew the one from before the file
+        // grew.
+        if let Some(left) = self.inner.remaining_bytes() {
+            self.claim.has_left(left);
+        }
         let step = self.inner.step(max_bytes);
         match &step {
             Ok(TransferStep::Progressed { bytes_transferred }) => {
@@ -580,8 +597,7 @@ impl TransferSession for ClaimedSession {
                 self.claim.wrote(*bytes_transferred);
             }
             // The payload is on the volume. The step that ends it says
-            // only the size of the whole, and a payload of no known size
-            // has nothing left in its claim.
+            // only the size of the whole.
             Ok(TransferStep::Completed(outcome)) => {
                 let left = self.claim.left.load(Ordering::SeqCst);
                 let last = outcome.bytes_total.saturating_sub(self.written);
@@ -609,7 +625,7 @@ impl TransferSession for ClaimedSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_platform::InMemoryVolumeSpace;
+    use vapor_platform::{InMemoryVolumeSpace, VolumeSpaceReading};
 
     const MIB: u64 = 1024 * 1024;
 
@@ -707,6 +723,7 @@ mod tests {
 
     /// Room on a volume with 60 000 of 100 000 bytes free, where another
     /// download has a claim on `payload` bytes. 5 000 bytes stay free.
+    /// The trash is the folder `trash` of the folder.
     fn room_beside_a_download_of(
         payload: u64,
         step: u64,
@@ -721,7 +738,8 @@ mod tests {
             other: Mutex::new(None),
             reads: AtomicU64::new(0),
         });
-        let room = DeviceRoom::new(volume.clone());
+        let trash = folder.path().join("trash");
+        let room = DeviceRoom::with_trash(volume.clone(), Some(trash), "this-device");
         let other = room
             .claim(&folder.path().join("other.bin"), Some(payload))
             .expect("fits");
@@ -757,8 +775,127 @@ mod tests {
         let short = room
             .claim(&folder.path().join("new.bin"), Some(26_000))
             .expect_err("1 000 bytes short");
-        assert_eq!(short.free, 30_000);
+        assert_eq!((short.free, short.in_doubt), (31_000, 1_000));
         assert_eq!(volume.reads.load(Ordering::SeqCst), 3);
+    }
+
+    /// The trash of the profile `p` in `home`, with one file of `bytes`
+    /// bytes from a day long ago.
+    fn a_trash_with_one_day(home: &Path, bytes: usize) -> crate::trash::LocalTrash {
+        let trash = crate::trash::LocalTrash::new(
+            "p",
+            home.join("p"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        let file = home.with_file_name("old.bin");
+        std::fs::write(&file, vec![1u8; bytes]).expect("seed");
+        trash
+            .discard(
+                &file,
+                "cloud-delete",
+                std::time::UNIX_EPOCH + Duration::from_secs(3 * 24 * 60 * 60),
+                &|| true,
+            )
+            .expect("discard");
+        trash
+    }
+
+    #[test]
+    fn a_shortage_that_nobody_can_prove_removes_nothing_from_the_trash() {
+        let (folder, room, _volume) = room_beside_a_download_of(30_000, 1_000, false);
+        let folder = folder.path();
+        let trash = a_trash_with_one_day(&folder.join("trash"), 30_000);
+        let payload = folder.join("new.bin");
+
+        // The other download writes during each read, and only that keeps
+        // the payload away.
+        let short = room
+            .claim_with_the_trash("p", &payload, Some(26_000))
+            .expect_err("1 000 bytes in doubt");
+        assert_eq!(short.in_doubt, 1_000);
+        assert!(!room.holds(folder, 26_000).expect("a reading"));
+
+        // A claim that can be on this volume or on another one.
+        let unknown = room
+            .claim_on(folder, None, Some(20_000))
+            .expect("fits beside the other download");
+        let short = room
+            .claim_with_the_trash("p", &payload, Some(10_000))
+            .expect_err("the claim can be on this volume");
+        assert_eq!(short.in_doubt, 20_000);
+        assert!(!room.holds(folder, 10_000).expect("a reading"));
+        drop(unknown);
+
+        assert_eq!(trash.list().len(), 1, "the day stays");
+        assert!(room.take_gifts_of("p").is_empty());
+
+        // The same trash gives its day for a shortage that is proved.
+        room.claim_with_the_trash("p", &payload, Some(40_000))
+            .expect_err("the volume of this test gets nothing back");
+        assert!(trash.list().is_empty());
+    }
+
+    /// A volume as [`TreeVolume`] reads it, where another download writes
+    /// 8 000 bytes before each reading once the trash gave back room.
+    struct GivingVolume {
+        tree: TreeVolume,
+        used_at_start: u64,
+        other: Mutex<Option<RoomClaim>>,
+        written: AtomicU64,
+    }
+
+    impl VolumeSpace for GivingVolume {
+        fn reading(&self, path: &Path) -> std::io::Result<VolumeSpaceReading> {
+            let reading = self.tree.reading(path)?;
+            let used = reading.capacity_bytes - reading.available_bytes;
+            if used < self.used_at_start
+                && let Some(other) = self.other.lock().expect("not poisoned").as_ref()
+            {
+                other.wrote(8_000);
+                self.written.fetch_add(8_000, Ordering::SeqCst);
+            }
+            Ok(VolumeSpaceReading {
+                available_bytes: reading.available_bytes - self.written.load(Ordering::SeqCst),
+                capacity_bytes: reading.capacity_bytes,
+            })
+        }
+    }
+
+    #[test]
+    fn a_take_whose_room_is_in_doubt_after_it_starts_no_pause() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let trash = a_trash_with_one_day(&home, 12_000);
+        std::fs::write(temp.path().join("others.bin"), vec![1u8; 30_000]).expect("others");
+        let tree = TreeVolume {
+            tree: temp.path().to_path_buf(),
+            capacity: 100_000,
+        };
+        let start = tree.reading(temp.path()).expect("a reading");
+        let volume = Arc::new(GivingVolume {
+            tree,
+            used_at_start: start.capacity_bytes - start.available_bytes,
+            other: Mutex::new(None),
+            written: AtomicU64::new(0),
+        });
+        let room = DeviceRoom::with_trash(volume.clone(), Some(home), "this-device");
+        let other = room
+            .claim(&temp.path().join("other.bin"), Some(30_000))
+            .expect("fits");
+        *volume.other.lock().expect("not poisoned") = Some(other);
+
+        // The payload is 10 000 bytes short beside the other download,
+        // and the day gives 12 000. Each reading then counts 8 000 bytes
+        // that the other one wrote while it was taken.
+        let size = start.available_bytes - 30_000 - 5_000 + 10_000;
+        let short = room
+            .claim_with_the_trash("p", &temp.path().join("new.bin"), Some(size))
+            .expect_err("8 000 bytes in doubt");
+        assert_eq!(short.in_doubt, 8_000);
+        assert!(trash.list().is_empty(), "the day went");
+        let gifts = room.take_gifts_of("p");
+        assert!(gifts.len() == 1 && gifts[0].room_came, "{gifts:?}");
     }
 
     /// A volume of `capacity` bytes whose used room is what the files
@@ -1385,7 +1522,7 @@ mod tests {
         let short = room
             .claim_on(folder, None, Some(30 * MIB))
             .expect_err("the two can be on one volume");
-        assert_eq!(short.free, 10 * MIB);
+        assert_eq!((short.free, short.in_doubt), (40 * MIB, 30 * MIB));
         assert!(!room.holds_on(folder, None, 30 * MIB).expect("a reading"));
 
         // The first look after the other download ends finds the room.
@@ -1480,6 +1617,7 @@ mod tests {
         let held = || {
             room.lock()
                 .held_on(Some(&fs_ops::volume_of(folder.path()).expect("volume")))
+                .0
         };
 
         session.step(10 * MIB).expect("a step");
@@ -1492,12 +1630,24 @@ mod tests {
     }
 
     #[test]
-    fn a_download_of_no_known_size_counts_what_it_wrote() {
-        struct Whole(u64);
+    fn a_download_of_no_known_size_counts_what_it_writes_and_what_it_wrote() {
+        /// Writes its payload in one step, and keeps what the claims held
+        /// in that step.
+        struct Whole {
+            says_what_is_left: bool,
+            room: Arc<DeviceRoom>,
+            volume: VolumeId,
+            held: Arc<AtomicU64>,
+        }
         impl TransferSession for Whole {
+            fn remaining_bytes(&self) -> Option<u64> {
+                self.says_what_is_left.then_some(30 * MIB)
+            }
             fn step(&mut self, _max_bytes: u64) -> Result<TransferStep, ProviderError> {
+                let (held, _) = self.room.lock().held_on(Some(&self.volume));
+                self.held.store(held, Ordering::SeqCst);
                 Ok(TransferStep::Completed(vapor_providers::TransferOutcome {
-                    bytes_total: self.0,
+                    bytes_total: 30 * MIB,
                     content_hash: String::new(),
                     remote_modified_at: None,
                     remote_id: None,
@@ -1507,15 +1657,26 @@ mod tests {
             fn abort(&mut self) {}
         }
         let folder = tempfile::TempDir::new().expect("temp dir");
-        let (room, _) = room_of(40 * MIB, 64 * MIB);
-        let claim = room
-            .claim(&folder.path().join(".vapor-tmp-dl-a-op1"), None)
-            .expect("the reserve is free");
-        let mut session = ClaimedSession::new(Box::new(Whole(30 * MIB)), claim);
-        session.step(MIB).expect("the end");
-        // The claim that ended takes nothing back from the count.
-        drop(session);
         let volume = fs_ops::volume_of(folder.path()).expect("volume");
-        assert_eq!(room.lock().written_on(Some(&volume)), 30 * MIB);
+        for says_what_is_left in [true, false] {
+            let (room, _) = room_of(40 * MIB, 64 * MIB);
+            let claim = room
+                .claim(&folder.path().join(".vapor-tmp-dl-a-op1"), None)
+                .expect("the reserve is free");
+            let held = Arc::new(AtomicU64::new(0));
+            let session = Whole {
+                says_what_is_left,
+                room: Arc::clone(&room),
+                volume: volume.clone(),
+                held: Arc::clone(&held),
+            };
+            let mut session = ClaimedSession::new(Box::new(session), claim);
+            session.step(MIB).expect("the end");
+            // The claim that ended takes nothing back from the count.
+            drop(session);
+            let expected = if says_what_is_left { 30 * MIB } else { 0 };
+            assert_eq!(held.load(Ordering::SeqCst), expected);
+            assert_eq!(room.lock().written_on(Some(&volume)), 30 * MIB);
+        }
     }
 }

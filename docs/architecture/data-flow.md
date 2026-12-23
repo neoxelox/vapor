@@ -563,12 +563,12 @@ goes on at the normal pace.
    the reserve together, and a claim on another volume counts for
    none of them. A folder whose volume the system cannot say can be on
    any volume: its claim counts on each one, and each claim counts for
-   it. The room is read with no lock held, so a volume whose
-   server is away makes one download wait and not all. A reading can be
-   older than the bytes that the other downloads wrote while it was
-   taken, so a new one fits only when it also fits beside those bytes.
-   When they alone say that it does not fit, the room is read again, up
-   to 3 times (`DEVICE_ROOM_READS`), and then the download waits.
+   it. The room is read with no lock held, so a volume whose server is
+   away makes one download wait and not all. A reading can be older
+   than the bytes that the other downloads wrote while it was taken, so
+   a new one fits only when it also fits beside those bytes. When they
+   alone say that it does not fit, the room is read again, 3 times in
+   all (`DEVICE_ROOM_READS`), and then the download waits.
 4. A download that does not fit waits. No try is spent, its work
    permit goes back, and the next downloads go on. Its queue row
    records the wait (`waits for room on this device: …`). A wait is no
@@ -621,7 +621,10 @@ goes on at the normal pace.
 
 The room is what a write gets now. Finder can show more, because it
 counts space that macOS frees later: purgeable caches, local
-snapshots, and files that iCloud can remove.
+snapshots, and files that iCloud can remove. A file system that gives a
+file its blocks only when the data goes to the disk can show, for a
+moment, more room than there is: it does not count yet what a download
+wrote and did not flush. The reserve holds that.
 
 A download that does not fit takes room from Vapor's trash on its
 volume first: the trash of every profile in the trash folder of the
@@ -631,6 +634,10 @@ the folder of another install.
 Whole days go, by the UTC day of each discard, oldest first, and only
 the fewest that make the download fit with its reserve. When all of
 them together do not make it fit, nothing goes and the download waits.
+Nothing goes either when only bytes in doubt keep the download away:
+what the others wrote while the room was read, which the reading may
+count already, or a claim on a volume that the system cannot say. That
+proves no shortage, and the download waits.
 An entry that a discard of the daemon still fills does not count, nor
 does an entry with no item whose folder changed in the last hour, so a
 discard that runs keeps its entry; a link in the trash is not
