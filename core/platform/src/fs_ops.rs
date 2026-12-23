@@ -23,9 +23,61 @@ use std::path::{Path, PathBuf};
 /// plain rename follows. A file that another program makes under the
 /// name in that instant is replaced. A folder that holds something
 /// never is, and neither is what another thread or process of Vapor
-/// moves there with this function. No call of macOS closes the gap on
+/// moves there with this function, unless another program replaces the
+/// folder in that instant. No call of macOS closes the gap on
 /// these filesystems.
+///
+/// On such a disk a rename waits for another one of Vapor into the same
+/// folder, for a second at most, because the tick thread renames too.
+/// [`atomic_noclobber_rename_on_a_worker`] waits longer.
 pub fn atomic_noclobber_rename(from: &Path, to: &Path) -> io::Result<()> {
+    rename_within(from, to, std::time::Duration::from_secs(1))
+}
+
+/// [`atomic_noclobber_rename`] for a worker with many others next to it:
+/// uploads of small files into one folder of a slow card, or deletions
+/// that go to one folder of the trash, reach their renames together.
+pub fn atomic_noclobber_rename_on_a_worker(from: &Path, to: &Path) -> io::Result<()> {
+    rename_within(from, to, std::time::Duration::from_secs(30))
+}
+
+/// Runs `action`, which removes temp files in `folder` and then the
+/// folder, while no move of [`atomic_noclobber_rename`] goes into it. A
+/// move on a disk that needs it relies on a temp file in the folder: the
+/// staged file of an upload, or an empty one that holds the folder. The
+/// error is [`io::ErrorKind::WouldBlock`] when a move runs there for
+/// longer than a second.
+pub fn while_no_move_goes_into<T>(
+    folder: &Path,
+    action: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    while_no_move_goes_into_impl(folder, action)
+}
+
+#[cfg(target_os = "macos")]
+fn while_no_move_goes_into_impl<T>(
+    folder: &Path,
+    action: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    // On a share, and in a folder that this process may not open, no move
+    // relies on a file in the folder.
+    let is_refused = std::fs::File::open(folder)
+        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
+    if is_refused || !is_on_a_disk_of_this_device(folder) {
+        return action();
+    }
+    alone_in(folder, std::time::Duration::from_secs(1), action)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn while_no_move_goes_into_impl<T>(
+    _folder: &Path,
+    action: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    action()
+}
+
+fn rename_within(from: &Path, to: &Path, longest_wait: std::time::Duration) -> io::Result<()> {
     // A folder cannot go into itself. Refused here, before a fallback
     // that claims the new name could make a folder inside the old one.
     if to != from && to.starts_with(from) {
@@ -34,7 +86,7 @@ pub fn atomic_noclobber_rename(from: &Path, to: &Path) -> io::Result<()> {
             "the new path is inside the old one",
         ));
     }
-    atomic_noclobber_rename_impl(from, to)
+    atomic_noclobber_rename_impl(from, to, longest_wait)
 }
 
 /// Whether `error` of [`atomic_noclobber_rename`] says that the volume has
@@ -405,21 +457,20 @@ fn with_owner_write_impl<T>(_path: &Path, action: impl FnOnce() -> T) -> T {
 /// `renamex_np(RENAME_EXCL)` on APFS and HFS+, and a plain rename on a
 /// disk of this device that does not know the call.
 #[cfg(target_os = "macos")]
-fn atomic_noclobber_rename_impl(from: &Path, to: &Path) -> io::Result<()> {
-    let folder = folder_of(to);
+fn atomic_noclobber_rename_impl(
+    from: &Path,
+    to: &Path,
+    longest_wait: std::time::Duration,
+) -> io::Result<()> {
     noclobber_or_plain(
-        folder,
-        LONGEST_WAIT_FOR_A_FOLDER,
+        from,
+        to,
+        longest_wait,
         || rename_exclusively(from, to),
-        || is_on_a_disk_of_this_device(folder),
+        || is_on_a_disk_of_this_device(folder_of(to)),
         || std::fs::rename(from, to),
     )
 }
-
-/// How long a rename waits for another one of Vapor into the same
-/// folder. The other one holds the folder for two calls.
-#[cfg(target_os = "macos")]
-const LONGEST_WAIT_FOR_A_FOLDER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `exclusive`, and `plain` when the volume does not know that call.
 ///
@@ -435,11 +486,17 @@ const LONGEST_WAIT_FOR_A_FOLDER: std::time::Duration = std::time::Duration::from
 /// folder is locked, and `exclusive` looks at the name again under the
 /// lock.
 ///
+/// A file of Vapor holds the folder meanwhile. When a folder is removed
+/// in the moment of a rename into it, exFAT answers that the rename
+/// worked, and the file is gone. The same holds for a rename into an
+/// open folder, so both calls go by path.
+///
 /// A network share keeps the error. Another device can write there at
 /// the same moment, and what the client knows about a name can be old.
 #[cfg(target_os = "macos")]
 fn noclobber_or_plain(
-    folder: &Path,
+    from: &Path,
+    to: &Path,
     longest_wait: std::time::Duration,
     exclusive: impl Fn() -> io::Result<()>,
     is_on_a_disk_of_this_device: impl FnOnce() -> bool,
@@ -448,42 +505,162 @@ fn noclobber_or_plain(
     let lacks_the_call = |error: &io::Error| error.raw_os_error() == Some(libc::ENOTSUP);
     match exclusive() {
         Err(error) if lacks_the_call(&error) && is_on_a_disk_of_this_device() => {
-            alone_in(folder, longest_wait, || match exclusive() {
-                Err(error) if lacks_the_call(&error) => plain(),
-                answer => answer,
+            let folder = folder_of(to);
+            alone_in(folder, longest_wait, || {
+                // The file itself holds the folder when it is there.
+                let _hold = if folder_of(from) == folder {
+                    None
+                } else {
+                    Some(Hold::on(folder)?)
+                };
+                match exclusive() {
+                    Err(error) if lacks_the_call(&error) => plain(),
+                    answer => answer,
+                }
             })
         }
         answer => answer,
     }
 }
 
-/// Runs `rename` while no other thread and no other process of Vapor
-/// runs one in `folder`. When the folder stays locked for longer than
-/// `longest_wait`, by another program for example, `rename` does not run
-/// and the error is [`io::ErrorKind::WouldBlock`], which a later try can
-/// pass.
+/// An empty file that keeps a folder in place: no call removes a folder
+/// that holds something. It goes when this is dropped. One that a stop
+/// leaves is a temp file like the others.
 #[cfg(target_os = "macos")]
-fn alone_in(
+struct Hold(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Hold {
+    fn on(folder: &Path) -> io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let hold = loop {
+            let path = folder.join(format!(
+                "{}{}-{}",
+                vapor_shared::constants::provider::HOLD_FILE_PREFIX,
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match std::fs::File::create_new(&path) {
+                Ok(_) => break Self(path),
+                // Left by a process that had this number before.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        };
+        // A file that is made in the moment in which its folder goes is
+        // lost in the same way, and the answer is no error either.
+        std::fs::symlink_metadata(&hold.0)?;
+        Ok(hold)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Runs `action` while no other thread and no other process of Vapor
+/// runs one in the folder at `folder`. When it stays locked for longer
+/// than `longest_wait`, by another program for example, `action` does
+/// not run and the error is [`io::ErrorKind::WouldBlock`].
+///
+/// The lock is on an open folder, and another one can take its path
+/// before the lock is there. That one has a lock of its own, so the
+/// folder is opened again.
+#[cfg(target_os = "macos")]
+fn alone_in<T>(
     folder: &Path,
     longest_wait: std::time::Duration,
-    rename: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    let folder = std::fs::File::open(folder)?;
+    action: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     let start = std::time::Instant::now();
+    let open_the_folder = || {
+        let open = std::fs::File::open(folder);
+        #[cfg(test)]
+        tell_the_test(Moment::Opened);
+        open
+    };
+    let mut open = open_the_folder()?;
+    let mut waits = 0;
     loop {
-        match folder.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < longest_wait => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        match open.try_lock() {
+            Ok(()) => match is_at(&open, folder) {
+                Ok(true) => break,
+                Ok(false) => {
+                    let _ = open.unlock();
+                    open = open_the_folder()?;
+                }
+                Err(error) => {
+                    let _ = open.unlock();
+                    return Err(error);
+                }
+            },
+            // The folder that another program locks can be moved away
+            // meanwhile, and the one at the path is free.
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if waits % 20 == 19 && !is_at(&open, folder)? {
+                    open = open_the_folder()?;
+                }
             }
-            Err(error) => return Err(error.into()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
+        if start.elapsed() >= longest_wait {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        #[cfg(test)]
+        tell_the_test(Moment::Waits);
+        // A move holds the folder for some milliseconds. Many that wait
+        // together ask less often.
+        std::thread::sleep(std::time::Duration::from_millis(if waits < 20 {
+            1
+        } else {
+            5
+        }));
+        waits += 1;
     }
-    let answer = rename();
+    let answer = action();
     // A child that this process starts holds a copy of the open folder
     // until its exec, so only an explicit unlock frees the lock at once.
-    let _ = folder.unlock();
+    let _ = open.unlock();
     answer
+}
+
+/// Whether `open` is the folder at `path`. FAT32 can give a folder the
+/// number of one that was removed, so the times of their making count
+/// too.
+#[cfg(target_os = "macos")]
+fn is_at(open: &std::fs::File, path: &Path) -> io::Result<bool> {
+    let (open, there) = (open.metadata()?, std::fs::metadata(path)?);
+    Ok(node_of_metadata(&open) == node_of_metadata(&there)
+        && open.created().ok() == there.created().ok())
+}
+
+/// A moment in [`alone_in`] at which a test acts as another program.
+#[cfg(all(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Moment {
+    Opened,
+    Waits,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+type AtAMoment = Box<dyn FnMut(Moment)>;
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static AT_A_MOMENT: std::cell::RefCell<Option<AtAMoment>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn tell_the_test(moment: Moment) {
+    AT_A_MOMENT.with(|hook| {
+        if let Some(hook) = &mut *hook.borrow_mut() {
+            hook(moment);
+        }
+    });
 }
 
 /// Whether the volume of `folder` is local, as the system says. A volume
@@ -536,7 +713,11 @@ fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
 /// the fallback is watch-safe there).
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn atomic_noclobber_rename_impl(from: &Path, to: &Path) -> io::Result<()> {
+fn atomic_noclobber_rename_impl(
+    from: &Path,
+    to: &Path,
+    _longest_wait: std::time::Duration,
+) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -567,7 +748,11 @@ fn atomic_noclobber_rename_impl(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn atomic_noclobber_rename_impl(from: &Path, to: &Path) -> io::Result<()> {
+fn atomic_noclobber_rename_impl(
+    from: &Path,
+    to: &Path,
+    _longest_wait: std::time::Duration,
+) -> io::Result<()> {
     link_based_noclobber(from, to)
 }
 
@@ -919,7 +1104,8 @@ mod tests {
             };
             let renamed = std::cell::Cell::new(false);
             let answer = noclobber_or_plain(
-                dir.path(),
+                &dir.path().join("staged"),
+                &dir.path().join("report.txt"),
                 std::time::Duration::ZERO,
                 || answer(exclusive),
                 || local,
@@ -955,7 +1141,11 @@ mod tests {
         }
     }
 
-    /// `renamex_np(RENAME_EXCL)` as exFAT and FAT32 answer it.
+    /// A wait that only a hang outlasts.
+    #[cfg(target_os = "macos")]
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// `RENAME_EXCL` as exFAT and FAT32 answer it.
     #[cfg(target_os = "macos")]
     fn as_a_card_answers(to: &Path) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(if to.exists() {
@@ -972,30 +1162,36 @@ mod tests {
     fn of_two_renames_to_one_free_name_on_a_card_the_second_is_refused() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let to = dir.path().join("report.txt");
+        let sources = ["one", "two"].map(|name| {
+            let from = dir.path().join(name);
+            std::fs::write(&from, name).expect("source");
+            (name, from)
+        });
         let both_heard = std::sync::Barrier::new(2);
         let answers = std::thread::scope(|scope| {
-            let renames = ["one", "two"].map(|name| {
-                let (from, to, both_heard) = (dir.path().join(name), &to, &both_heard);
-                std::fs::write(&from, name).expect("source");
-                scope.spawn(move || {
-                    let calls = std::cell::Cell::new(0);
-                    let answer = noclobber_or_plain(
-                        folder_of(to),
-                        LONGEST_WAIT_FOR_A_FOLDER,
-                        || {
-                            let answer = as_a_card_answers(to);
-                            if calls.replace(calls.get() + 1) == 0 {
-                                both_heard.wait();
-                            }
-                            answer
-                        },
-                        || true,
-                        || std::fs::rename(&from, to),
-                    );
-                    (name, from, answer.map_err(|error| error.kind()))
+            sources
+                .map(|(name, from)| {
+                    let (to, both_heard) = (&to, &both_heard);
+                    scope.spawn(move || {
+                        let heard = std::cell::Cell::new(false);
+                        let answer = noclobber_or_plain(
+                            &from,
+                            to,
+                            PATIENCE,
+                            || {
+                                let answer = as_a_card_answers(to);
+                                if !heard.replace(true) {
+                                    both_heard.wait();
+                                }
+                                answer
+                            },
+                            || true,
+                            || std::fs::rename(&from, to),
+                        );
+                        (name, from, answer.map_err(|error| error.kind()))
+                    })
                 })
-            });
-            renames.map(|rename| rename.join().expect("rename"))
+                .map(|rename| rename.join().expect("rename"))
         });
         let ([
             (won, _, Ok(())),
@@ -1026,10 +1222,11 @@ mod tests {
             is_locked
         };
         let held = std::cell::Cell::new(None);
-        let rename = || {
+        let rename = |longest_wait| {
             noclobber_or_plain(
-                dir.path(),
-                std::time::Duration::ZERO,
+                &dir.path().join("staged"),
+                &to,
+                longest_wait,
                 || as_a_card_answers(&to),
                 || true,
                 || {
@@ -1038,17 +1235,121 @@ mod tests {
                 },
             )
         };
-        rename().expect("rename");
+        rename(std::time::Duration::ZERO).expect("rename");
         assert_eq!(held.take(), Some(true));
         assert!(!is_locked(), "the folder is free after the rename");
 
         let other = std::fs::File::open(dir.path()).expect("folder");
         other.lock().expect("lock of another program");
-        let error = rename().expect_err("the folder is locked");
+        let error = rename(std::time::Duration::ZERO).expect_err("the folder is locked");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(held.take(), None, "no rename without the lock");
-        other.unlock().expect("unlock");
-        rename().expect("rename after the wait");
+
+        AT_A_MOMENT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |moment| {
+                if moment == Moment::Waits {
+                    other.unlock().expect("unlock");
+                }
+            }));
+        });
+        rename(PATIENCE).expect("rename after the wait");
+        assert_eq!(held.take(), Some(true));
+    }
+
+    /// Another folder takes the path before the lock is there: the
+    /// rename locks that one, as each other rename to the path does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plain_rename_locks_the_folder_that_is_at_the_path() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (folder, moved) = (dir.path().join("docs"), dir.path().join("moved"));
+        std::fs::create_dir(&folder).expect("folder");
+        let is_locked = |path: &Path| {
+            let folder = std::fs::File::open(path).expect("folder");
+            folder.try_lock().is_err()
+        };
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        AT_A_MOMENT.with(|hook| {
+            let (folder, moved, opened) = (folder.clone(), moved.clone(), opened.clone());
+            *hook.borrow_mut() = Some(Box::new(move |moment| {
+                if moment == Moment::Opened && opened.replace(opened.get() + 1) == 0 {
+                    std::fs::rename(&folder, &moved).expect("the folder moves");
+                    std::fs::create_dir(&folder).expect("another folder");
+                }
+            }));
+        });
+        let held = std::cell::Cell::new(None);
+        noclobber_or_plain(
+            &folder.join("staged"),
+            &folder.join("report.txt"),
+            PATIENCE,
+            || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+            || true,
+            || {
+                held.set(Some((is_locked(&folder), is_locked(&moved))));
+                Ok(())
+            },
+        )
+        .expect("rename");
+        assert_eq!(held.take(), Some((true, false)));
+        assert_eq!(opened.get(), 2);
+    }
+
+    /// The folder goes before the lock is there: the rename says so, and
+    /// it does not run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plain_rename_into_a_folder_that_was_removed_does_not_run() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let folder = dir.path().join("docs");
+        std::fs::create_dir(&folder).expect("folder");
+        AT_A_MOMENT.with(|hook| {
+            let folder = folder.clone();
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                let _ = std::fs::remove_dir(&folder);
+            }));
+        });
+        let error = noclobber_or_plain(
+            &folder.join("staged"),
+            &folder.join("report.txt"),
+            PATIENCE,
+            || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+            || true,
+            || panic!("a rename into a folder that is gone"),
+        )
+        .expect_err("no folder");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// Nothing removes the folder while a file goes into it, and the file
+    /// that sees to it is gone after the move, also after one that fails.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_folder_of_a_plain_rename_cannot_go_while_a_file_goes_into_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let folder = dir.path().join("docs");
+        std::fs::create_dir(&folder).expect("folder");
+        for answer in [None, Some(libc::EIO)] {
+            let removal = std::cell::Cell::new(None);
+            let renamed = noclobber_or_plain(
+                &dir.path().join("staged"),
+                &folder.join("report.txt"),
+                PATIENCE,
+                || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+                || true,
+                || {
+                    removal.set(Some(std::fs::remove_dir(&folder).map_err(|e| e.kind())));
+                    answer.map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code)))
+                },
+            );
+            assert_eq!(renamed.err().and_then(|e| e.raw_os_error()), answer);
+            assert_eq!(
+                removal.take(),
+                Some(Err(io::ErrorKind::DirectoryNotEmpty)),
+                "the folder went during the rename"
+            );
+            assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -3203,14 +3504,18 @@ mod volume_tests {
 
         impl RealDisk {
             fn attached_at(image: &Path, at: &Path) -> Self {
+                Self::with(image, at, "APFS", "16m")
+            }
+
+            fn with(image: &Path, at: &Path, filesystem: &str, size: &str) -> Self {
                 assert_eq!(
                     vapor_virtual_mac::refusal(),
                     None,
                     "attaches disk images: runs in a virtual machine only"
                 );
                 let made = Command::new("hdiutil")
-                    .args(["create", "-quiet", "-size", "16m", "-fs", "APFS"])
-                    .args(["-volname", "vapor-test"])
+                    .args(["create", "-quiet", "-size", size, "-fs", filesystem])
+                    .args(["-volname", "VAPORTEST"])
                     .arg(image)
                     .status()
                     .expect("hdiutil");
@@ -3255,6 +3560,51 @@ mod volume_tests {
             fn drop(&mut self) {
                 self.detach();
                 let _ = std::fs::remove_file(&self.image);
+            }
+        }
+
+        /// Another thread makes and removes the folder all the time. Each
+        /// move into it either lands or leaves its file where it was.
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_move_into_a_folder_that_goes_loses_no_file_on_a_card() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            for filesystem in ["ExFAT", "MS-DOS FAT32"] {
+                let temp = tempfile::TempDir::new().expect("temp");
+                let at = temp.path().join("card");
+                std::fs::create_dir(&at).expect("mount point");
+                let _disk = RealDisk::with(&temp.path().join("card.dmg"), &at, filesystem, "64m");
+                let folder = at.join("docs");
+                let stop = AtomicBool::new(false);
+                let (mut landed, mut stayed) = (0, 0);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            let _ = std::fs::create_dir(&folder);
+                            // Time for a move to find the folder.
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            let _ = std::fs::remove_dir(&folder);
+                        }
+                    });
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    let mut lost = None;
+                    while lost.is_none() && std::time::Instant::now() < end {
+                        let (from, to) = (at.join("staged"), folder.join("report.txt"));
+                        std::fs::write(&from, "the file").expect("source");
+                        let answer = atomic_noclobber_rename(&from, &to);
+                        match (&answer, to.exists(), from.exists()) {
+                            (Ok(()), true, false) => landed += 1,
+                            (Err(_), false, true) => stayed += 1,
+                            found => lost = Some(format!("{found:?}")),
+                        }
+                        let _ = std::fs::remove_file(&to);
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    assert_eq!(lost, None, "{filesystem}: a file is gone");
+                });
+                println!("{filesystem}: {landed} moves landed, {stayed} stayed");
+                assert!(landed > 0 && stayed > 0, "{filesystem}: no race");
             }
         }
 

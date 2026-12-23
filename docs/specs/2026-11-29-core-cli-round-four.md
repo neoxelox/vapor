@@ -478,6 +478,23 @@ What follows from it (coordinator, 2026-12-23):
 - A folder that synced before and that a rule hides from now on stays on
   both sides.
 
+### A disk with no safe rename, 2026-12-24
+
+A new name comes with a rename that refuses a taken one. exFAT and FAT32,
+the filesystems of most cards and sticks, do not know that call on macOS.
+So no new file went up to a cloud folder there, and no removed file left
+it. The system says at least that the name is free, and then a plain
+rename can follow. Between the two calls another program can make a file
+under the name.
+
+| # | Decision |
+|---|---|
+| D70 | On an exFAT or FAT32 disk of this device, a plain rename follows right after the system said that the name is free. A file that another program makes under the name in that instant is replaced, and no trace of it stays. The owner accepts this limit (owner, 2026-12-24). A folder that holds something is never replaced. Two moves of Vapor through that rename do not meet there, because each one locks the folder first, unless another program replaces the folder between their steps. A network share is not covered, because another device writes there. |
+
+An empty file that claims the name first was looked at and not taken. The
+claim and the rename over it are two steps too, and a stop between them
+leaves an empty file under a name of the user.
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -1089,6 +1106,8 @@ D63 is built 2026-12-23.
   the folders of the other profiles in each of three ways, and two
   paths that are equal as text can be two accounts. It is left as an
   idea in the backlog of `docs/tasks/core.md`.
+
+D70 is built 2026-12-24.
 
 D64 is built as the coordinator approved it on 2026-12-23. Built
 2026-12-23.

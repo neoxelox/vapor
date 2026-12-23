@@ -300,6 +300,14 @@ pub(super) fn put_back_into(
         let child = child?;
         let source = child.path();
         let name = child.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(constants::provider::HOLD_FILE_PREFIX))
+        {
+            // A stop in a move into this entry left it.
+            fs::remove_file(&source)?;
+            continue;
+        }
         let target = to.join(&name);
         if fs::symlink_metadata(&target).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         {

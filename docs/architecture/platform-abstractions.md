@@ -353,7 +353,7 @@ both exist; side-files are hidden from provider enumeration).
 A file or a folder gets its name with a rename that refuses a taken one
 (`fs_ops::atomic_noclobber_rename`): the last step of an upload into a
 cloud folder on a disk, the trash, a conflict copy, a rename that comes
-from the cloud. macOS has the call `renamex_np(RENAME_EXCL)`, and not
+from the cloud. macOS has the flag `RENAME_EXCL` for it, and not
 every filesystem knows it. Measured in a guest with macOS 27.2:
 
 | Volume | Name taken | Name free |
@@ -363,13 +363,21 @@ every filesystem knows it. Measured in a guest with macOS 27.2:
 | SMB, NFS | refused (`EEXIST`) | `ENOTSUP`, and Vapor stops there |
 
 The kernel looks at the name before it asks the filesystem, so
-`ENOTSUP` says that the name is free. On a disk of this device a plain
-rename follows at once. Two moves of Vapor cannot replace each other
-there, from two threads or from the CLI and the daemon: a move locks the
-folder (`flock`), asks for the name again, and then renames. When
-another program keeps the folder locked for 5 seconds, the move fails
-and is tried again later. One gap stays: a file that another program
-makes under that name in that instant is replaced. It matters most when
+`ENOTSUP` says that the name is free, or that only its capitals change.
+On a disk of this device a plain rename follows at once. Two moves
+through this function do not replace each other there, from two threads
+or from the CLI and the daemon: a move locks the folder (`flock`), makes
+sure that it is still the one at its path, asks for the name again, and
+then renames. When the folder stays locked, the move fails with
+`WouldBlock` after one second. An upload and a move into the trash of a
+cloud folder wait 30 seconds, because they run on workers with many
+others next to them. No caller loses a file then: it tries again,
+downloads the file in place of a rename, waits for the next start, or
+tells the user that the command failed.
+
+One gap stays: a file that another program makes under that name in that
+instant is replaced. The same holds for two moves of Vapor when another
+program replaces the folder between their steps. It matters most when
 Vapor puts a file back at its name (a deletion that stopped, a restore
 from the trash): the file that is replaced is then the newer one. It
 does not matter for the trash and for conflict copies, whose names Vapor
@@ -380,6 +388,37 @@ An empty file that claims the name first would not close the gap. The
 claim and the rename over it are two steps as well, exFAT and FAT32 give
 an empty file no number that stays, and a stop between the steps leaves
 an empty file under a name of the user.
+
+A move into another folder first puts an empty hidden file there
+(`.vapor-tmp-hold-`), and removes it after the move. It keeps the folder
+in place, because no call removes a folder that holds something. Without
+it exFAT loses files. When a folder is removed in the moment of a rename
+into it, exFAT answers that the rename worked, and the file is nowhere.
+In a guest that happened in 38 of the 48 moves that said so, while
+another thread made and removed the folder. A rename into an open folder
+that was removed does the same each time, so the move goes by path. APFS
+and FAT32 refuse both.
+
+A move inside one folder needs no such file, because the file that moves
+holds the folder. Only a cleanup that removes temp files and then the
+folder can take both, so the removal of a cloud folder locks the folder
+first, as a move does (`fs_ops::while_no_move_goes_into`).
+
+A stop in that moment leaves the hidden file. It is a temp file like
+each other one of Vapor: no walk, no watcher, and no listing of any
+device takes it for a file of the user. A walk or a listing that meets
+it after 24 hours removes it, the removal of its cloud folder takes it
+at once, and one in the trash goes with its day. A folder on this device
+that the cloud removed stays as an empty folder when such a file was in
+it at that time.
+
+One case stays: a removal of the folder with all that it holds. A
+program can do that (`rm -rf`, the Finder), and so can Vapor when it
+takes room from the cloud trash, or when a `pull-only` mirror with the
+trash off removes a folder. The hidden file goes too then, and the file
+that goes into that folder in the same moment can go with it. In the two
+cases of Vapor it is a file that was deleted already, or one that the
+cloud still has.
 
 The number of a file on its volume (`fs_ops::node_of_metadata`) does not
 name the file. A volume can give the number of a removed file to a new

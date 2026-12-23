@@ -723,7 +723,6 @@ fn trash_entry_of(cli: &Cli, id: &str, location: &str, name: &str) -> Option<Str
 fn sync_root_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
     const EDIT_HERE: &str = "the edit of this device\n";
     const EDIT_IN_THE_CLOUD: &str = "an edit in the cloud folder\n";
-    let mut cards = Vec::new();
     let mut profiles = Vec::new();
     for (kind, fs) in [("exfat", ImageFs::ExFat), ("fat32", ImageFs::Fat32)] {
         let card = DiskImage::create(&ctx.sandbox.root, kind, 64, fs)?;
@@ -744,7 +743,7 @@ fn sync_root_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
                 cloud,
             });
         }
-        cards.push(card);
+        ctx.keep_alive(Box::new(card));
     }
     let entries: Vec<serde_json::Value> = profiles
         .iter()
@@ -899,9 +898,6 @@ fn sync_root_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.set_oracle(crate::scenario::OracleMode::Skip(
         "profiles use their own roots; compared explicitly above".to_string(),
     ));
-    for card in cards {
-        ctx.keep_alive(Box::new(card));
-    }
     Ok(())
 }
 

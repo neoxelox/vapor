@@ -2348,8 +2348,13 @@ impl Provider for FilesystemProvider {
                 // listings, so the engine can never delete them itself,
                 // and a directory holding nothing else is empty as far as
                 // the user is concerned.
-                reap_internal_files(&resolved);
-                match fs::remove_dir(&resolved) {
+                // With the folder locked: a move into it can rely on one
+                // of these files.
+                let removed = fs_ops::while_no_move_goes_into(&resolved, || {
+                    reap_internal_files(&resolved);
+                    fs::remove_dir(&resolved)
+                });
+                match removed {
                     Ok(()) => Ok(DeleteOutcome::Removed),
                     // All that is left in the folder is a disk that is
                     // mounted in it. No listing shows the disk, so the
@@ -2578,7 +2583,9 @@ fn place_in_trash(source: &Path, destination: &Path) -> io::Result<()> {
         // the cloud root. A file on another volume is on a disk that
         // was mounted inside the cloud folder after the scope check,
         // and such a file is not removed.
-        .and_then(|()| vapor_platform::fs_ops::atomic_noclobber_rename(source, destination));
+        .and_then(|()| {
+            vapor_platform::fs_ops::atomic_noclobber_rename_on_a_worker(source, destination)
+        });
     match placed {
         Err(error)
             if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(source).is_ok() =>
@@ -3458,7 +3465,10 @@ impl FilesystemUploadSession {
     /// `rm` that never propagated).
     fn commit(&mut self) -> Result<(), ProviderError> {
         if self.require_absent {
-            match vapor_platform::fs_ops::atomic_noclobber_rename(&self.temp_path, &self.target) {
+            match vapor_platform::fs_ops::atomic_noclobber_rename_on_a_worker(
+                &self.temp_path,
+                &self.target,
+            ) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let _ = fs::remove_file(&self.temp_path);
@@ -4828,6 +4838,31 @@ mod tests {
             )
             .expect_err("no such file");
         assert_eq!(gone.kind, vapor_shared::ProviderErrorKind::NotFound);
+    }
+
+    /// The cleanup before the removal of a folder waits for a move into
+    /// it, which can rely on a temp file there. Afterwards it takes the
+    /// file that a stop left.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_that_a_move_goes_into_is_not_removed_in_that_moment() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let provider = provider_at(dir.path());
+        let folder = dir.path().join("docs");
+        fs::create_dir(&folder).expect("folder");
+        let left = folder.join(format!("{}1", constants::provider::HOLD_FILE_PREFIX));
+        fs::write(&left, b"").expect("temp file");
+        let remove = || provider.delete(&RemotePath::new("docs").expect("path"), "op", None);
+
+        let moves = fs::File::open(&folder).expect("open folder");
+        moves.lock().expect("the lock of a move");
+        let error = remove().expect_err("a move goes into the folder");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert!(left.exists());
+
+        moves.unlock().expect("the move ends");
+        remove().expect("removed");
+        assert!(!folder.exists());
     }
 
     #[test]
