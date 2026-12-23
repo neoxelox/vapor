@@ -972,7 +972,13 @@ delete keeps the usual rule (refused, and the newer remote content
 downloaded, when the remote changed since the last sync). A directory
 delete that still finds children waits while any of them has queued
 work, and keeps the directory once the children that remain exist
-locally again, which is what stops an expansion loop. A subfolder counts
+locally again or stay in the cloud, which is what stops an expansion
+loop. An entry that a rule hides, and that the index does not know as
+synced, stays while the folder of its hidden name is on this device. When
+that folder is gone too, `two-way` still keeps each hidden file with the
+folders that hold it, and a `push-only` mirror removes the folder whole.
+The expansion and the deletion of the entry ask the same function, so
+neither waits for the other. A subfolder counts
 by the files that it holds: the index has no row for each folder that
 this device synced (a folder that a move made has none until a scan
 sees it), so an empty folder is no evidence of another device. That is

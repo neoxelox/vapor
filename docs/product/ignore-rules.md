@@ -19,8 +19,11 @@ here.
   hides that folder. With the rule `build/` and a folder `build` in the
   cloud, a new file `build` on this device does not go up. Vapor tells
   you in `vapor decisions`. Rename the file, or change the rule: the
-  question goes with the next scan. Vapor never touches the hidden
-  folder.
+  question goes with the next scan. The question and its answer leave the
+  hidden folder as it is.
+- When you remove a folder on this device, a hidden file that the cloud
+  holds in it stays there, with its folder. A `push-only` mirror removes
+  the folder with all that is in it.
 - A rename to a name that the rules hide is a removal, also when only
   the capitals change, and the file stays here under its new name. A
   rename from such a name is a new file. Each does what a removal or a

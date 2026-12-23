@@ -1166,6 +1166,28 @@ fn a_removal_under_other_capitals_of_the_folder_waits() {
     assert!(device.cloud_file("work/project/notes.txt").is_some());
 }
 
+/// The same, with rules that are known and hide a file of the project under
+/// each spelling. The hidden file in the cloud goes with the other spelling,
+/// and the removal comes to its end.
+#[test]
+fn a_removal_under_other_capitals_takes_the_hidden_file_and_ends() {
+    let mut device = Device::synced_on(SyncMode::PushOnly, PROJECT, true);
+    device.write(".vaporignore", b"*.env\n");
+    device.start();
+    device.converge();
+    device
+        .cloud
+        .rename_with_no_feed_entry("work/project", "work/PROJECT");
+    device.scan_that_does_not_end();
+    device.converge();
+    assert_eq!(
+        names_in(&device.cloud.root.join("work")),
+        vec!["plan.txt", "project"]
+    );
+    assert!(device.cloud_file("work/project/notes.txt").is_some());
+    assert!(device.cloud_file("work/project/config.env").is_none());
+}
+
 /// Two folders with names that differ in capitals only are two folders
 /// on a volume that keeps them apart. The wait of one is no wait of the
 /// other.
