@@ -21,6 +21,7 @@ const OPEN_LOGIN_ITEMS: &str = "id=notice.open-login-item-settings";
 /// literal, because a test looks for each such literal in the app.
 const SYSTEM_SETTINGS: &str = "com.apple.systempreferences";
 const LOGIN_ITEMS: &str = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
+const ANOTHER_PAGE: &str = "x-apple.systempreferences:com.apple.Displays-Settings.extension";
 const VAPOR_SWITCH: &str = concat!("id=", "background-switch-Vapor");
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -123,6 +124,10 @@ fn login_item_switched_off(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("the-overview-says-so")?;
 
     // The page is still open from the switch, and the button opens it.
+    // macOS can open System Settings on the page it showed last, so that
+    // is another one.
+    ctx.guest.sh_ok(&format!("open '{ANOTHER_PAGE}'"))?;
+    system_settings(ctx).wait_gone(VAPOR_SWITCH, None)?;
     ctx.guest.sh_ok("pkill -x 'System Settings'; true")?;
     wait_until(PROCESS_TIMEOUT, "System Settings to end", || {
         !ctx.process_runs("System Settings")
@@ -146,12 +151,14 @@ fn login_item_switched_off(ctx: &mut Ctx) -> Result<(), Failure> {
     let ended = wait_until(READ_TIMEOUT, "macOS to end the app", || {
         !ctx.process_runs("Vapor")
     });
-    ctx.note(match ended {
-        Ok(()) => "with no window open, macOS ended the app at the switch",
-        Err(_) => "with no window open, the app still ran after the switch",
-    });
     ctx.shot("switched-off-with-no-window")?;
     syncs(ctx, "without-the-app.txt")?;
-    ctx.launch_app()?;
+    if ended.is_ok() {
+        ctx.note("with no window open, macOS ended the app at the switch");
+        ctx.launch_app()?;
+    } else {
+        ctx.note("with no window open, the app still ran after the switch");
+        ctx.restart_app()?;
+    }
     expect_menu_notice(ctx, "the-next-start-says-so")
 }

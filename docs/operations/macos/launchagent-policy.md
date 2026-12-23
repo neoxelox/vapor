@@ -238,8 +238,9 @@ nothing else:
   This is no trust check. Whoever can write the bundle already runs at
   the next login.
 - The app waits while a window or its menu is open, a sign-in waits for
-  the browser, or "Uninstall Vapor…" asks or runs. A window counts from
-  the click that asks for it. An action that was clicked ends first,
+  the browser, "Uninstall Vapor…" asks or runs, or the start of the
+  daemon waits for the repair of `vapor.json`, which the new app would
+  not do. A window counts from the click that asks for it. An action that was clicked ends first,
   also a restore that goes on after its window closed.
 - Quit Vapor wins over an update that waits. In the tenths of a second
   in which the new app already starts, Quit Vapor does nothing: it would
@@ -323,7 +324,8 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
   window open goes on. Both jobs and the setting stay as they are, so
   sync goes on. The app shows the hint with the way back at a read of
   the daemon or at its next start, and the hint goes once Vapor is on
-  again. Seen on macOS 27 (Tier VM `V151`).
+  again. Tier VM `V151` sees what happens at the switch on macOS 27. No
+  scenario logs in with Vapor switched off.
 
 Every install of the account uses the same two labels, so a command
 first checks whose job it is. The definition names its runtime

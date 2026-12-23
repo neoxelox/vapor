@@ -106,6 +106,10 @@ private struct Hold: CustomTestStringConvertible {
         await app.settle()
       },
       end: { $0.viewModel.dismissUninstall() }),
+    Hold(
+      testDescription: "the start of the daemon waits for the repair of vapor.json",
+      begin: { await $0.startWithABrokenFile() },
+      end: { $0.repairTheFile() }),
   ]
 }
 
@@ -366,6 +370,23 @@ private final class UpdateFixture {
     for queue in viewModel.actionQueues {
       await app.settle(queue)
     }
+  }
+
+  /// The CLI refuses the start that opening the app asks for.
+  func startWithABrokenFile() async {
+    controller.failures["bootstrap"] = RecordingServiceController.Failure()
+    controller.healths = [.stoppedExpected]
+    controller.statuses = [nil]
+    try? app.writeConfiguration("{")
+    viewModel.bootstrapDaemonLifecycleIfNeeded()
+    await app.settle()
+    await app.settle()
+  }
+
+  func repairTheFile() {
+    controller.failures = [:]
+    try? app.writeConfiguration("{}")
+    viewModel.healthMonitor.readNow()
   }
 
   /// Answers the one question of the daemon.

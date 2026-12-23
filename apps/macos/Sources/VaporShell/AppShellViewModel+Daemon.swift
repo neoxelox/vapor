@@ -20,8 +20,39 @@ extension AppShellViewModel {
       // Whatever became of the start, the app follows the daemon from
       // here: the read that ends this action is the first one.
       self.healthMonitor.start()
-      if case .success(let result) = outcome {
+      switch outcome {
+      case .success(let result):
         self.show(result)
+      case .failure:
+        self.keepTheStartForTheRepair()
+      }
+    }
+  }
+
+  /// The CLI registers no job while it cannot read `vapor.json`. With no
+  /// daemon that runs, the start that the user asked for by opening the
+  /// app still has to happen, and the repair of the file does it. With one
+  /// that runs there is nothing to start, and one that stops later was
+  /// stopped by the user.
+  private func keepTheStartForTheRepair() {
+    // The repair can come before the app learns that the start failed.
+    let hadIssue = state.hasConfigurationIssue
+    readChangedConfiguration()
+    guard hadIssue || state.hasConfigurationIssue, mayUseTheRuntimeDirectory else {
+      return
+    }
+    let manager = daemonLifecycleManager
+    lifecycleQueue.async { [weak self] in
+      let runs = (try? manager.daemonStatus()) != nil
+      DispatchQueue.main.async {
+        guard let self, !runs, self.mayUseTheRuntimeDirectory else {
+          return
+        }
+        if self.state.hasConfigurationIssue {
+          self.startWaitsForTheRepair = true
+        } else {
+          self.startSync()
+        }
       }
     }
   }
@@ -77,6 +108,7 @@ extension AppShellViewModel {
       metadata: ["result": String(describing: result)]
     )
     bootstrapFoundNoProfile = result == .notSetUp
+    startWaitsForTheRepair = false
     reportPausedStart(result, of: .bootstrap)
   }
 
@@ -92,7 +124,11 @@ extension AppShellViewModel {
   /// Shows what one read of the daemon found. The Rust core owns
   /// detection and restart policy; the app only reflects the answer.
   func apply(_ reading: DaemonReading) {
-    readChangedConfiguration()
+    // This read began before the app knew of the repair. Another one
+    // follows, and that one shows the state.
+    guard !readChangedConfiguration() else {
+      return
+    }
     let status = reading.status
     state.crashLoopPaused = reading.service.health == .crashLoopPaused
     // A toggle that runs shows what the user asked for; a read that
@@ -147,6 +183,7 @@ extension AppShellViewModel {
       return
     }
     clearFailure(of: .bootstrap)
+    startWaitsForTheRepair = false
     // A daemon that answered all the time is the one that the restart
     // was to replace.
     if !state.daemonIsReachable {
@@ -165,23 +202,27 @@ extension AppShellViewModel {
   }
 
   /// A daemon that could not be read keeps the state it last had. The
-  /// app that never had one says why instead of checking for ever.
-  func applyFailedReading(_ error: any Error) {
+  /// app that never had one says why instead of checking for ever, after
+  /// the last of the reads that follow each other.
+  func applyFailedReading(_ error: any Error, isFollowedUp: Bool = false) {
     // The CLI refuses a file that does not parse, so this can be the read
     // that finds it broken, or repaired. After a repair another read of
     // the daemon follows.
     guard !readChangedConfiguration() else {
       return
     }
+    if state.hasConfigurationIssue {
+      state.showConfigurationIssueWithNoAnswer()
+    }
+    guard !isFollowedUp else {
+      return
+    }
     readActivity()
     readDiagnosticsAfterFailedReading()
     readOpenQuestions()
     readTrash()
-    guard !state.hasConfigurationIssue else {
-      state.showConfigurationIssueWithNoAnswer()
-      return
-    }
-    guard state.syncState == .checking, !state.daemonIsReachable else {
+    guard !state.hasConfigurationIssue, state.syncState == .checking, !state.daemonIsReachable
+    else {
       return
     }
     state.syncState = .error

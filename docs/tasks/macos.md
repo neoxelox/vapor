@@ -102,15 +102,16 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       owner whether it is a leg of `./scripts/release.sh` next to the
       Drive leg of Tier E2E (`./scripts/e2e.sh --provider gdrive`).
 - [ ] MT-13 The test by hand of what no guest can show. It is one of
-      the last tasks of the Mac app: the owner does it one time, on his
-      own Mac, when almost all of the other tasks are done, so that he
-      tests the most complete version (owner, 2026-12-23). An agent
-      gives him the installer and the steps, and writes down the
-      result.
+      the last tasks of the Mac app: the owner does it one time, on a
+      Mac of their own, when almost all of the other tasks are done, so
+      that the test covers the most complete version (owner,
+      2026-12-23). An agent gives the installer and the steps, and
+      writes down the result.
       1. A local folder in Documents, one in Desktop, and one in
          Downloads: what macOS asks for each, and what Vapor shows
          after a "no". A guest has System Integrity Protection off, and
-         macOS asks nothing there.
+         macOS asks nothing there. Optional, when an external disk is at
+         hand: the same two questions for a local folder on it.
       2. A sign-in in the browser with the real consent page of Google
          and the test account. The suite has no Internet, and Google
          checks for a person.

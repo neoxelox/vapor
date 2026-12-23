@@ -122,8 +122,13 @@ public struct VaporConfiguration: Codable, Equatable, Sendable {
   /// The rules an editor text holds: one per line, trimmed, blank
   /// lines dropped.
   public static func rules(fromEditorText text: String) -> [String] {
-    text
-      .split(whereSeparator: \.isNewline)
+    trimmed(text.split(whereSeparator: \.isNewline).map(String.init))
+  }
+
+  /// The rules of a list as the daemon reads them: trimmed, and none
+  /// that is blank. Two lists that give the same here are the same rules.
+  public static func trimmed(_ rules: [String]) -> [String] {
+    rules
       .map { $0.trimmingCharacters(in: .whitespaces) }
       .filter { !$0.isEmpty }
   }
@@ -254,12 +259,21 @@ public enum VaporConfigurationStoreError: Error, CustomStringConvertible {
 
 public struct VaporConfigurationLoadIssue: Equatable, Sendable {
   public let configPath: String
+  /// For the log, in English.
   public let reason: String
+  /// The same for the user. `nil` when the words are those of macOS.
+  public var sentence: CatalogSentence?
 }
 
 public struct VaporConfigurationLoadResult: Equatable, Sendable {
   public let configuration: VaporConfiguration
   public let issue: VaporConfigurationLoadIssue?
+
+  /// No part of the file could be used, so `configuration` holds the
+  /// defaults and nothing of the user.
+  public var isUnreadable: Bool {
+    issue != nil && configuration.invalidKeys.isEmpty
+  }
 }
 
 public final class VaporConfigurationStore {
@@ -268,8 +282,13 @@ public final class VaporConfigurationStore {
   private let logger: StructuredLogger
   private let encoder = JSONEncoder()
   private let decoder = JSONDecoder()
-  /// The file as the last read found it, `nil` before the first one.
-  private var lastRead: FileVersion?
+  private enum LastRead: Equatable {
+    case never
+    case of(FileVersion)
+    /// The file did not open, which can end with no change of the file.
+    case failed(reason: String)
+  }
+  private var lastRead = LastRead.never
 
   public init(
     fileManager: FileManager = .default,
@@ -288,10 +307,18 @@ public final class VaporConfigurationStore {
   }
 
   /// Whether the file changed since this store read it: a user or a
-  /// command wrote it, or the store itself did. It costs one look at the
-  /// file and reads nothing.
+  /// command wrote it, or the store itself did. A read that could not
+  /// open the file counts as none. It costs one look at the file and
+  /// reads nothing.
   public var hasChangedSinceTheLastRead: Bool {
-    lastRead.map { $0 != FileVersion(of: configurationURL) } ?? false
+    switch lastRead {
+    case .never:
+      return false
+    case .of(let version):
+      return version != FileVersion(of: configurationURL)
+    case .failed:
+      return true
+    }
   }
 
   private var configurationURL: URL {
@@ -300,9 +327,10 @@ public final class VaporConfigurationStore {
 
   public func loadResult() -> VaporConfigurationLoadResult {
     let configurationURL = configurationURL
+    let readBefore = lastRead
     // Before the read: a change that comes while it runs shows as another
     // version later.
-    lastRead = FileVersion(of: configurationURL)
+    lastRead = .of(FileVersion(of: configurationURL))
 
     // A read writes nothing. A value in the file wins over a default,
     // so a default that is written down would hide the better one of a
@@ -328,44 +356,47 @@ public final class VaporConfigurationStore {
           configuration: configuration,
           issue: VaporConfigurationLoadIssue(
             configPath: configurationURL.path,
-            reason: "ignoring invalid \(keys); using the default"
+            reason: "ignoring invalid \(keys); using the default",
+            sentence: CatalogSentence("config_issue_invalid_keys_format", keys)
           )
         )
       }
       return VaporConfigurationLoadResult(configuration: configuration, issue: nil)
     } catch {
-      logger.error(
-        "Failed to load vapor configuration; preserving existing file and using in-memory defaults",
-        metadata: [
-          "config_path": configurationURL.path,
-          "error": Self.reason(for: error),
-        ]
-      )
-      return VaporConfigurationLoadResult(
-        configuration: VaporConfiguration(),
-        issue: VaporConfigurationLoadIssue(
-          configPath: configurationURL.path,
-          reason: Self.reason(for: error)
+      let reason = Self.reason(for: error)
+      if !(error is DecodingError) {
+        lastRead = .failed(reason: reason)
+      }
+      // A file that does not open is read again and again.
+      if lastRead != readBefore {
+        logger.error(
+          "Failed to load vapor configuration; preserving the file and using none of it",
+          metadata: ["config_path": configurationURL.path, "error": reason]
         )
-      )
+      }
+      var issue = VaporConfigurationLoadIssue(configPath: configurationURL.path, reason: reason)
+      if case DecodingError.typeMismatch = error {
+        issue.sentence = CatalogSentence("config_issue_not_an_object")
+      }
+      return VaporConfigurationLoadResult(configuration: VaporConfiguration(), issue: issue)
     }
   }
 
   /// What is wrong with the file, for the user who repairs it. A
   /// `DecodingError` describes itself with its Swift type, and the parser
-  /// gives the place in the text in the error under it.
+  /// gives the place in the text in the error under it. A value of the
+  /// wrong type is no error of the file, except for the whole of it.
   private static func reason(for error: any Error) -> String {
-    let context: DecodingError.Context
     switch error {
-    case DecodingError.dataCorrupted(let found), DecodingError.keyNotFound(_, let found),
-      DecodingError.typeMismatch(_, let found), DecodingError.valueNotFound(_, let found):
-      context = found
+    case DecodingError.typeMismatch:
+      return "the file is not a JSON object"
+    case DecodingError.dataCorrupted(let context):
+      let detail =
+        (context.underlyingError as NSError?)?.userInfo[NSDebugDescriptionErrorKey] as? String
+      return [context.debugDescription, detail].compactMap(\.self).joined(separator: " ")
     default:
       return error.localizedDescription
     }
-    let detail =
-      (context.underlyingError as NSError?)?.userInfo[NSDebugDescriptionErrorKey] as? String
-    return [context.debugDescription, detail].compactMap(\.self).joined(separator: " ")
   }
 
   /// Writes `keys` from `configuration` onto `vapor.json` as it is now,

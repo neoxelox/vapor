@@ -136,7 +136,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   private let clock: () -> TimeInterval
   private let schedule: Scheduler
   private let onReading: @Sendable (DaemonReading, Int) -> Void
-  private let onFailure: @Sendable (any Error) -> Void
+  private let onFailure: @Sendable (any Error, Bool) -> Void
   private let logger: StructuredLogger
   private let requests = Mutex(0)
   /// On `queue` only, as is everything below.
@@ -159,11 +159,12 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   private var wasTicking = false
 
   /// `onReading` gets `lastRequest` as it was when the read began.
+  /// `onFailure` gets whether another read follows the failed one.
   public convenience init(
     manager: DaemonLifecycleManager,
     configurationURL: URL,
     onReading: @escaping @Sendable (DaemonReading, Int) -> Void,
-    onFailure: @escaping @Sendable (any Error) -> Void
+    onFailure: @escaping @Sendable (any Error, Bool) -> Void
   ) {
     let profileReader = SyncProfileReader(
       configurationURL: configurationURL, list: manager.profiles)
@@ -188,7 +189,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     readProfiles: @escaping () -> [SyncProfile]? = { nil },
     logger: StructuredLogger = StructuredLogger(component: "daemon-health"),
     onReading: @escaping @Sendable (DaemonReading, Int) -> Void,
-    onFailure: @escaping @Sendable (any Error) -> Void
+    onFailure: @escaping @Sendable (any Error, Bool) -> Void
   ) {
     self.manager = manager
     self.interval = interval
@@ -309,8 +310,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
 
   /// One read, which serves every open request. A request ends when the
   /// read shows what it waits for, or when its time is over. A read that
-  /// failed (the CLI could not be spawned) is logged and never fatal; it
-  /// is reported when no other read follows.
+  /// failed (the CLI could not be spawned) is logged and never fatal.
   private func read() {
     guard !isPaused else {
       return
@@ -340,9 +340,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
         "Daemon health check failed",
         metadata: ["error": String(describing: error)]
       )
-      if open.isEmpty {
-        onFailure(error)
-      }
+      onFailure(error, !open.isEmpty)
     }
     // The next tick counts from this read, so the two never run one
     // right after the other.

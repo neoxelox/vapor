@@ -1,12 +1,15 @@
-//! Sync now, from the Overview and from the menu: each click asks the
+//! Sync Now, from the Overview and from the menu: each click asks the
 //! daemon for one scan of everything, and the Activity pane says that
 //! the user asked.
+
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
+use vapor_shared::constants::reconcile_state;
 use vapor_shared::constants::timeline::KIND_RECONCILE;
 
 use crate::scenario::{
@@ -21,12 +24,13 @@ use crate::ui::Node;
 /// start of what it says when a scan of everything ended.
 const REQUESTED: &str = "reconcile requested by the user";
 const COMPLETED: &str = "reconcile completed for ";
+const QUIET: Duration = Duration::from_secs(5);
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "V150",
         name: "sync-now",
-        proves: "Sync now on the Overview and Sync now in the menu each ask the daemon for one scan of everything: the timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and the Activity pane lists both requests",
+        proves: "Sync Now on the Overview and Sync Now in the menu each ask the daemon for one scan of everything: the timeline gets one request of the user for each click and a scan that ended after it, the button is on again, and the Activity pane lists both requests",
         guest: GuestKind::Shared(Start::Profile),
         run: sync_now,
     }]
@@ -74,22 +78,50 @@ fn wait_scan(ctx: &Ctx, requested: usize, click: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Waits until no scan has run or waited for [`QUIET`]. A daemon that
+/// starts queues a second scan about a second after the first one, and a
+/// scan that ends after a click would count as the one of the click.
+fn wait_no_scan(ctx: &Ctx) -> Result<(), Failure> {
+    let mut quiet_since: Option<Instant> = None;
+    let mut last = None;
+    wait_until(
+        STATUS_TIMEOUT,
+        &format!("no scan to run or wait for {} s", QUIET.as_secs()),
+        || {
+            last = ctx.status().map(|status| status["reconcile"].clone());
+            let quiet = last
+                .as_ref()
+                .is_some_and(|scan| scan["state"] == reconcile_state::IDLE);
+            if !quiet {
+                quiet_since = None;
+                return false;
+            }
+            quiet_since.get_or_insert_with(Instant::now).elapsed() >= QUIET
+        },
+    )
+    .map_err(|failure| {
+        let last = last.unwrap_or_default();
+        Failure::new(format!("{failure}; the daemon says {last} of its scans"))
+    })
+}
+
 fn wait_button(ctx: &Ctx) -> Result<Node, Failure> {
     ctx.app().wait(
         OVERVIEW_SYNC_NOW,
         Some(MAIN_WINDOW),
         STATUS_TIMEOUT,
-        "Sync now on the Overview to be on",
+        "Sync Now on the Overview to be on",
         Node::is_enabled,
     )
 }
 
 fn sync_now(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
-    // The scan at the start of the daemon is nobody's click.
+    // The scans at the start of the daemon are nobody's click.
     wait_until(STATUS_TIMEOUT, "the scan at the start to end", || {
         scans(ctx).is_some_and(|(_, ended)| ended > 0)
     })?;
+    wait_no_scan(ctx)?;
     ensure!(
         scans(ctx).is_some_and(|(requested, _)| requested == 0),
         "the timeline has a request of the user before the first click"
@@ -98,12 +130,13 @@ fn sync_now(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     wait_button(ctx)?;
     ctx.app().click(OVERVIEW_SYNC_NOW, Some(MAIN_WINDOW))?;
-    wait_scan(ctx, 1, "Sync now on the Overview")?;
+    wait_scan(ctx, 1, "Sync Now on the Overview")?;
     wait_button(ctx)?;
     ctx.shot("after-the-button")?;
 
+    wait_no_scan(ctx)?;
     ctx.click_menu_item(MENU_SYNC_NOW)?;
-    wait_scan(ctx, 2, "Sync now in the menu")?;
+    wait_scan(ctx, 2, "Sync Now in the menu")?;
 
     open_activity(ctx)?;
     let mut last = None;

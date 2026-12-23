@@ -11,7 +11,7 @@ use std::time::Duration;
 use vapor_e2e::wait::{hold_for, wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_platform::secrets::LOCKED_LOGIN_KEYCHAIN;
-use vapor_shared::constants::{auth, env};
+use vapor_shared::constants::{auth, env, folders};
 
 use super::keychain::{
     FAKE_CLIENT_ID, FAKE_CLIENT_SECRET, GUEST_PASSWORD, LOGIN_KEYCHAIN, restart_daemon,
@@ -58,7 +58,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V146",
             name: "sign-in-and-out-in-settings",
-            proves: "in the Profiles tab of Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in; while Drive cannot be reached the account row says so and still offers Sign out; with Drive there it names the account, and Sign out asks first, signs the profile out, and offers Sign in again",
+            proves: "in the Profiles tab of Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in; while Drive cannot be reached the account row says so and still offers Sign Out; with Drive there it names the account, and Sign Out asks first, signs the profile out, and offers Sign In again",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_in_and_out_in_settings,
         },
@@ -77,6 +77,10 @@ const QUESTION: &str = "role=AXSheet";
 const CONFIRM: &str = "id=settings.profile.confirm";
 /// The address of the account that `google.py drive` gives.
 const ACCOUNT_ADDRESS: &str = "vapor-vm@example.com";
+/// How long the account row takes at most: the look into the cloud up to
+/// its own limit, and then the app with the answer.
+const ACCOUNT_TIMEOUT: Duration =
+    Duration::from_secs(folders::LOOK_TIMEOUT_SECONDS + READ_TIMEOUT.as_secs());
 
 /// A profile of a scenario: its id, and its name in the app.
 type Profile = (&'static str, &'static str);
@@ -446,9 +450,10 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
             Some(PROFILES_TAB),
             READ_TIMEOUT,
             "the reason of the refused sign-in under its button",
-            |node| node.text().starts_with(&refused),
+            // The code that Google gives for a person who says no.
+            |node| node.text().starts_with(&refused) && node.text().contains("access_denied"),
         )?;
-        ctx.note(format!("under Sign in: {}", reason.text()));
+        ctx.note(format!("under Sign In: {}", reason.text()));
         ensure!(
             sign_in_state(ctx, HOME.0)? == auth::STATE_SIGNED_OUT,
             "a refused sign-in signed the profile in"
@@ -467,13 +472,16 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
         );
         open_profiles_tab(ctx)?;
         let unread = filled(ctx, "profiles_settings_account_failed_format", "")?;
-        let row = wait_account(ctx, &unread, |text| text.starts_with(&unread))?;
+        let row = wait_account(ctx, &format!("{unread}<a reason>"), |text| {
+            text.strip_prefix(&unread)
+                .is_some_and(|reason| !reason.trim().is_empty())
+        })?;
         ctx.note(format!("with no Drive: {}", row.text()));
         ctx.app().wait(
             SIGN_OUT,
             Some(PROFILES_TAB),
             READ_TIMEOUT,
-            "Sign out next to an account that cannot be read",
+            "Sign Out next to an account that cannot be read",
             Node::is_enabled,
         )?;
         ctx.shot("drive-cannot-be-reached")?;
@@ -507,7 +515,7 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
         let state = sign_in_state(ctx, HOME.0)?;
         ensure!(
             state == auth::STATE_SIGNED_OUT,
-            "after Sign out, `auth status` says {state}"
+            "after Sign Out, `auth status` says {state}"
         );
         ctx.shot("signed-out-again")
     });
@@ -554,19 +562,18 @@ fn close_settings(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().wait_gone(PROFILES_TAB, None)
 }
 
-/// Presses Sign in in the Profiles tab and waits for the browser.
+/// Presses Sign In in the Profiles tab and waits for the browser.
 fn press_settings_sign_in(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().click(SIGN_IN, Some(PROFILES_TAB))?;
     wait_for_the_front(ctx, SAFARI)
 }
 
-/// Waits until the account row says what `accept` takes. A look into
-/// the cloud can take a while.
+/// Waits until the account row says what `accept` takes.
 fn wait_account(ctx: &Ctx, what: &str, accept: impl Fn(&str) -> bool) -> Result<Node, Failure> {
     ctx.app().wait(
         ACCOUNT,
         Some(PROFILES_TAB),
-        STATUS_TIMEOUT,
+        ACCOUNT_TIMEOUT,
         &format!("the account row to say \"{what}\""),
         |node| accept(node.text()),
     )

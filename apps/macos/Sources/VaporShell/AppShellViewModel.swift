@@ -57,6 +57,9 @@ public final class AppShellViewModel: ObservableObject {
     }
   }
   var configuration: VaporConfiguration
+  /// The rules that the text in each editor of ignore rules began from.
+  var preIgnoreRulesBase: [String] = []
+  var postIgnoreRulesBase: [String] = []
   var localization: VaporLocalizedCatalog
   let logger = StructuredLogger(component: "app-shell")
   let lifecycleQueue = DispatchQueue(label: "sh.arn.vapor.lifecycle", qos: .utility)
@@ -109,6 +112,15 @@ public final class AppShellViewModel: ObservableObject {
   /// The start of the app registered nothing because no profile existed.
   /// The read that finds the first one starts the daemon.
   var bootstrapFoundNoProfile = false
+  /// The start of the app could not start the daemon because of
+  /// `vapor.json`, and none ran. The repair of the file does that start.
+  var startWaitsForTheRepair = false {
+    didSet {
+      if oldValue, !startWaitsForTheRepair {
+        goOnWithUpdate()
+      }
+    }
+  }
   /// Changes of the start-at-login setting that have not ended.
   var autoLaunchChangesInProgress = 0
   /// The main queue keeps the readings in their order, so an older one
@@ -120,8 +132,10 @@ public final class AppShellViewModel: ObservableObject {
     onReading: { [weak self] reading, request in
       DispatchQueue.main.async { self?.take(reading, request: request) }
     },
-    onFailure: { [weak self] error in
-      DispatchQueue.main.async { self?.applyFailedReading(error) }
+    onFailure: { [weak self] error, isFollowedUp in
+      DispatchQueue.main.async {
+        self?.applyFailedReading(error, isFollowedUp: isFollowedUp)
+      }
     }
   )
 
@@ -169,12 +183,11 @@ public final class AppShellViewModel: ObservableObject {
     // the daemon spawns the `vapor` CLI, so the state stays `Checking`
     // until the read after the bootstrap reports back.
     showConfiguration()
+    // What the file names, until the daemon says which provider it runs.
+    state.providerName = VaporConstants.Provider.displayName(
+      forKind: self.configuration.providerKind)
     state.vaporDirectoryPath = self.configurationStore.resolveVaporDirectoryURL().path
-    state.configurationIssuePath = resolvedConfigurationLoadIssue?.configPath
-    state.configurationIssueReason = resolvedConfigurationLoadIssue?.reason
-    if resolvedConfigurationLoadIssue != nil {
-      state.syncState = .error
-    }
+    show(resolvedConfigurationLoadIssue)
 
     if let resolvedConfigurationLoadIssue {
       logger.error(
@@ -274,9 +287,7 @@ public final class AppShellViewModel: ObservableObject {
   }
 
   public var hasPendingIgnoreRuleChanges: Bool {
-    VaporConfiguration.rules(fromEditorText: state.preIgnoreRules) != configuration.preIgnoreRules
-      || VaporConfiguration.rules(fromEditorText: state.postIgnoreRules)
-        != configuration.postIgnoreRules
+    Self.ignoreRuleLists.contains(where: hasUnsavedRules)
   }
 
   public func localized(_ key: String) -> String {

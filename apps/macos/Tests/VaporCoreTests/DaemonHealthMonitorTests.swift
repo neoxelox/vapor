@@ -182,7 +182,7 @@ func aRequestStaysOpenForItsWholeTimeWhileOthersComeAndGo() throws {
 }
 
 @Test
-func aFailedReadIsReportedOnceAfterTheLastTry() {
+func aFailedReadSaysWhetherAnotherOneFollows() {
   let reads = MonitorFixture()
   reads.controller.failure = RecordingServiceController.Failure()
 
@@ -190,8 +190,9 @@ func aFailedReadIsReportedOnceAfterTheLastTry() {
   reads.drain()
 
   #expect(reads.readings.isEmpty)
-  #expect(reads.failures == 1)
-  #expect(reads.controller.operations.count == 1 + VaporConstants.Daemon.followUpReadsMax)
+  let followUps = VaporConstants.Daemon.followUpReadsMax
+  #expect(reads.failures == Array(repeating: true, count: followUps) + [false])
+  #expect(reads.controller.operations.count == 1 + followUps)
 }
 
 @Test
@@ -206,7 +207,7 @@ func theTimerReadsWithNoRequest() async {
     clock: { 0 },
     schedule: { _, _ in },
     onReading: { reading, _ in continuation.yield(reading) },
-    onFailure: { _ in }
+    onFailure: { _, _ in }
   )
 
   monitor.start()
@@ -364,7 +365,8 @@ private final class MonitorFixture: @unchecked Sendable {
   private(set) var times: [TimeInterval] = []
   /// When the requests of a test got a reading, by the time of each.
   var servedAt: [TimeInterval: [TimeInterval]] = [:]
-  private(set) var failures = 0
+  /// Whether another read followed, for each read that failed.
+  private(set) var failures: [Bool] = []
   private var waiting: [(due: TimeInterval, read: @Sendable () -> Void)] = []
 
   private(set) lazy var manager = DaemonLifecycleManager(
@@ -382,7 +384,7 @@ private final class MonitorFixture: @unchecked Sendable {
       readings.append(reading)
       times.append(now)
     },
-    onFailure: { [unowned self] _ in failures += 1 }
+    onFailure: { [unowned self] _, isFollowedUp in failures.append(isFollowedUp) }
   )
 
   /// Runs what is on the queue, and each read that waits for its delay,

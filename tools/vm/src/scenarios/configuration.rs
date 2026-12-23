@@ -14,9 +14,9 @@ use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::timeline::KIND_CONFIG;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_SETTINGS, OVERVIEW_STATUS,
-    PROCESS_TIMEOUT, READ_TIMEOUT, SETTINGS_UNINSTALL, SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT,
-    Scenario, SettingsTab, Start, UNINSTALL_CANCEL,
+    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_QUIT, MENU_SETTINGS,
+    NOTICE_ACTION_FAILURE, OVERVIEW_STATUS, PROCESS_TIMEOUT, READ_TIMEOUT, SETTINGS_UNINSTALL,
+    SETTINGS_USE_GITIGNORE, STATUS_TIMEOUT, Scenario, SettingsTab, Start, UNINSTALL_CANCEL,
 };
 use crate::scenarios::menu::{daemon_process, expect_status};
 use crate::scenarios::settings::choose;
@@ -40,14 +40,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V147",
             name: "configuration-issue",
-            proves: "a vapor.json that stops parsing while the app runs, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu, and no profile keeps its old state; the app leaves the file as it is, and the last control of General stays in reach; when the user repairs the file by hand the box and the state go with no new start, and Settings shows the rules of the file; a value of the wrong type is named, and a change of that setting ends the box too",
+            proves: "a vapor.json that stops parsing while the app runs, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu, and no profile keeps its old state; the app leaves the file as it is, and the last control of General stays in reach; when the user repairs the file by hand the box and the state go with no new start of the app, and the daemon that the broken file kept from its start runs, and Settings shows the rules of the file; a value of the wrong type is named, and a change of that setting ends the box too",
             guest: GuestKind::Shared(Start::Profile),
             run: configuration_issue,
         },
         Scenario {
             id: "V148",
             name: "ignore-rules",
-            proves: "rules that the user writes in both editors of Ignore rules reach vapor.json with Save and the daemon with no restart: a new file that a baseline rule names stays out of the cloud folder, and one that an override rule takes back syncs; with .vaporignore patterns off, a file that a .vaporignore kept out syncs",
+            proves: "rules that the user writes in both editors of Ignore Rules reach vapor.json with Save and the daemon with no restart: a new file that a baseline rule names stays out of the cloud folder, and one that an override rule takes back syncs; with .vaporignore patterns off, a file that a .vaporignore kept out syncs; when the same list changed in the file since the edit began, the first Save writes nothing and says so, and the second one replaces it",
             guest: GuestKind::Shared(Start::Profile),
             run: ignore_rules,
         },
@@ -94,7 +94,7 @@ fn open_settings(ctx: &Ctx, tab: SettingsTab) -> Result<(), Failure> {
     ctx.settings_tab(tab)
 }
 
-/// Waits until Save in Ignore rules is on, as after a change, or off, as
+/// Waits until Save in Ignore Rules is on, as after a change, or off, as
 /// with nothing to save.
 fn wait_save(ctx: &Ctx, on: bool) -> Result<(), Failure> {
     ctx.app()
@@ -185,10 +185,47 @@ fn expect_no_issue(ctx: &mut Ctx, step: &str) -> Result<(), Failure> {
     ctx.shot(step)
 }
 
+/// The app says in General that its start of the daemon failed, and the
+/// guest has no daemon. So one that runs later is of the repair.
+fn expect_no_start(ctx: &mut Ctx) -> Result<(), Failure> {
+    let failed = ctx.copy.get("action_failed_bootstrap_format")?;
+    let failed = failed.split("%@").next().unwrap_or_default().to_string();
+    open_settings(ctx, SettingsTab::General)?;
+    ctx.app().wait(
+        NOTICE_ACTION_FAILURE,
+        Some(GENERAL_TAB),
+        READ_TIMEOUT,
+        &format!("General to say \"{failed}\" with a reason"),
+        |node| {
+            node.text()
+                .strip_prefix(&failed)
+                .is_some_and(|reason| !reason.trim().is_empty())
+        },
+    )?;
+    ctx.shot("the-start-failed")?;
+    let daemons = ctx.guest.sh_ok("pgrep -x vapord; true")?;
+    ensure!(
+        daemons.trim().is_empty() && ctx.status().is_none(),
+        "a daemon runs before the repair: process {daemons}"
+    );
+    Ok(())
+}
+
 fn configuration_issue(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
     let mut whole: Value = serde_json::from_str(&file(ctx)?)?;
     whole[KEY_PRE_IGNORE_RULES] = json!(["by-hand/"]);
+    // What the broken file has to take away shows first.
+    let profile = format!("id=overview.profile-state.{DEFAULT_PROFILE_ID}");
+    ctx.open_main_window()?;
+    for state in [OVERVIEW_STATUS, profile.as_str()] {
+        ctx.wait_text(
+            state,
+            Some(MAIN_WINDOW),
+            "sync_state_idle_label",
+            STATUS_TIMEOUT,
+        )?;
+    }
 
     // The file breaks while the app runs. The CLI refuses it too, so the
     // app has no answer for a profile, and what it knew is old.
@@ -196,23 +233,31 @@ fn configuration_issue(ctx: &mut Ctx) -> Result<(), Failure> {
     let says_json = |reason: &str| reason.contains("not valid JSON");
     expect_issue(ctx, "what is wrong", says_json, "breaks-while-open")?;
     ctx.wait_text(
-        &format!("id=overview.profile-state.{DEFAULT_PROFILE_ID}"),
+        &profile,
         Some(MAIN_WINDOW),
         "sync_state_checking_label",
         READ_TIMEOUT,
     )?;
     expect_status(ctx, "sync_state_error_label", "", "breaks-while-open-menu")?;
-    ctx.close_menu()?;
-    ctx.restart_app()?;
+    // Quit stops the daemon, and the CLI starts none for a broken file. So
+    // the repair has to do the start that opening the app asked for.
+    ctx.click_menu_item(MENU_QUIT)?;
+    wait_until(PROCESS_TIMEOUT, "the app and the daemon to end", || {
+        !ctx.process_runs("Vapor") && !ctx.process_runs("vapord")
+    })?;
+    ctx.launch_app()?;
     expect_issue(ctx, "what is wrong", says_json, "cut-off")?;
     let kept = file(ctx)?;
     ensure!(
         kept == CUT_OFF,
         "the app changed a file that it cannot read: {kept}"
     );
+    expect_no_start(ctx)?;
 
     write_by_hand(ctx, &whole.to_string())?;
     expect_no_issue(ctx, "repaired-by-hand")?;
+    ctx.wait_service_running()?;
+    ctx.app().wait_gone(NOTICE_ACTION_FAILURE, None)?;
     // The defaults were on the screen until now, and a Save would write
     // them over the rules of the file.
     open_settings(ctx, SettingsTab::IgnoreRules)?;
@@ -305,6 +350,22 @@ fn wait_in_cloud(ctx: &Ctx, name: &str) -> Result<(), Failure> {
     )
 }
 
+/// Waits until the last full scan left out `count` paths.
+fn wait_left_out(ctx: &Ctx, count: u64) -> Result<(), Failure> {
+    wait_until(
+        STATUS_TIMEOUT,
+        &format!("a full scan to leave out {count} path(s)"),
+        || {
+            ctx.status().is_some_and(|status| {
+                status["profiles"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row["id"] == DEFAULT_PROFILE_ID && row["ignoredPaths"] == count)
+                })
+            })
+        },
+    )
+}
+
 /// The rule that keeps `name` out, as `vapor ignored` gives it.
 fn rule_of(ctx: &Ctx, name: &str) -> Option<String> {
     let listed = ctx
@@ -362,18 +423,7 @@ fn ignore_rules(ctx: &mut Ctx) -> Result<(), Failure> {
     // A full scan looks at every file again, so what it leaves out is
     // out, and not only late.
     ctx.vapor_ok("reconcile")?;
-    wait_until(
-        STATUS_TIMEOUT,
-        "a full scan to leave out the two files of the rules",
-        || {
-            ctx.status().is_some_and(|status| {
-                status["profiles"].as_array().is_some_and(|rows| {
-                    rows.iter()
-                        .any(|row| row["id"] == DEFAULT_PROFILE_ID && row["ignoredPaths"] == 2)
-                })
-            })
-        },
-    )?;
+    wait_left_out(ctx, 2)?;
     for name in ["other.draft", "a.skip"] {
         ensure!(
             !in_cloud(ctx, name),
@@ -384,16 +434,51 @@ fn ignore_rules(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().click(USE_VAPORIGNORE, Some(IGNORE_RULES_TAB))?;
     wait_setting(ctx, KEY_USE_VAPORIGNORE, &json!(false))?;
     wait_in_cloud(ctx, "a.skip")?;
+    wait_left_out(ctx, 1)?;
     ensure!(
         !in_cloud(ctx, "other.draft"),
         "`other.draft` is in the cloud folder, and the rule of the user still names it"
     );
+    ctx.shot("vaporignore-off")?;
+    save_over_a_hand_edit(ctx)?;
     ensure!(
         daemon.is_some() && daemon_process(ctx) == daemon,
         "the daemon was {daemon:?} before the changes and is {:?} now",
         daemon_process(ctx)
     );
-    ctx.shot("vaporignore-off")
+    Ok(())
+}
+
+/// The user edits a list here, and the same list in the file. The first
+/// Save writes nothing and says why, and the second one replaces it.
+fn save_over_a_hand_edit(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.app()
+        .set_text(PRE_RULES, Some(IGNORE_RULES_TAB), "*.mine")?;
+    let mut edited: Value = serde_json::from_str(&file(ctx)?)?;
+    let by_hand = json!(["*.draft", "*.hand"]);
+    edited[KEY_PRE_IGNORE_RULES] = by_hand.clone();
+    write_by_hand(ctx, &edited.to_string())?;
+
+    wait_save(ctx, true)?;
+    ctx.app().click(SAVE_RULES, Some(IGNORE_RULES_TAB))?;
+    ctx.wait_text(
+        NOTICE_ACTION_FAILURE,
+        Some(IGNORE_RULES_TAB),
+        "failure_reason_ignore_rules_changed",
+        READ_TIMEOUT,
+    )?;
+    let kept = setting(ctx, KEY_PRE_IGNORE_RULES)?;
+    ensure!(
+        kept == by_hand,
+        "the first Save wrote {kept} over the rules of the file"
+    );
+    ctx.shot("save-asks-once")?;
+
+    wait_save(ctx, true)?;
+    ctx.app().click(SAVE_RULES, Some(IGNORE_RULES_TAB))?;
+    wait_setting(ctx, KEY_PRE_IGNORE_RULES, &json!(["*.mine"]))?;
+    wait_save(ctx, false)?;
+    ctx.app().wait_gone(NOTICE_ACTION_FAILURE, None)
 }
 
 // -- V149 -------------------------------------------------------------

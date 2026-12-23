@@ -358,8 +358,9 @@ plain alert, because a sign-in brings back what it removes.
 
 A control of General, Ignore Rules, or Trash writes one field of its
 group of `vapor.json`, under the lock of the file, and keeps every other
-field. The daemon takes each of them live. The window reads the three
-groups again from the file each time it opens.
+field. The daemon takes each of them live. When the window opens, the
+app reads the file again if it changed since the last read, as it does
+with each read of the daemon.
 
 While "Uninstall Vapor…" runs its command, the whole window is off, and
 no read or change of a tab starts the CLI or writes a file: also not one

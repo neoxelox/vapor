@@ -3,8 +3,8 @@ import VaporCore
 import VaporShell
 
 /// Shown on the Overview and in Settings while `vapor.json` cannot be
-/// read: which file was kept, why, and that the defaults are in use.
-/// Empty otherwise.
+/// read: which file was kept, why, and that Settings may show something
+/// else. Empty otherwise.
 struct ConfigurationIssueSection: View {
   @ObservedObject var viewModel: AppShellViewModel
 
@@ -19,7 +19,7 @@ struct ConfigurationIssueSection: View {
           .font(.caption)
           .foregroundStyle(.secondary)
           .accessibilityIdentifier(AccessibilityID.Overview.configurationIssueReason)
-        Text(viewModel.localized("config_issue_using_defaults"))
+        Text(viewModel.localized("config_issue_settings_differ"))
           .font(.caption)
           .foregroundStyle(.secondary)
       }

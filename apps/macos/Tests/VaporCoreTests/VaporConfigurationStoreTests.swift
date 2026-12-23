@@ -16,8 +16,11 @@ func theReasonOfAFileThatDoesNotParseSaysWhereInWords() throws {
 
   for text in ["{\n  \"useGitignore\": tru", "{\n  \"language\": \"en\",,\n}", "[]"] {
     try Data(text.utf8).write(to: configurationURL)
-    let reason = try #require(store.loadResult().issue?.reason)
-    #expect(!reason.contains("DecodingError") && !reason.contains("NSCocoaErrorDomain"))
+    let issue = try #require(store.loadResult().issue)
+    let reason = issue.reason
+    #expect(
+      !["DecodingError", "NSCocoaErrorDomain", "Dictionary<"].contains(where: reason.contains))
+    #expect((issue.sentence?.key == "config_issue_not_an_object") == (text == "[]"))
     if text.contains(",,") {
       #expect(reason.contains("Unexpected character ',' around line"))
     }
@@ -39,16 +42,43 @@ func aFileHasChangedOnlyAfterSomebodyWroteItSinceTheLastRead() throws {
 
   _ = store.loadResult()
   #expect(!store.hasChangedSinceTheLastRead, "there is still no file")
-  // A write in place, one that takes the place of the file, and the end
-  // of the file.
+  // A new file, a write in place, one that takes the place of the file,
+  // and the end of the file.
   try Data("{}".utf8).write(to: configurationURL)
   #expect(store.hasChangedSinceTheLastRead)
   _ = store.loadResult()
   #expect(!store.hasChangedSinceTheLastRead)
+  func fileNumber() throws -> Int? {
+    try FileManager.default.attributesOfItem(atPath: configurationURL.path)[.systemFileNumber]
+      as? Int
+  }
+  let number = try #require(try fileNumber())
+  try Data("[]".utf8).write(to: configurationURL)
+  #expect(try fileNumber() == number, "the same file, and of the same size")
+  #expect(store.hasChangedSinceTheLastRead)
+  _ = store.loadResult()
   try Data(#"{"language": "en"}"#.utf8).write(to: configurationURL, options: .atomic)
   #expect(store.hasChangedSinceTheLastRead)
   _ = store.loadResult()
   try FileManager.default.removeItem(at: configurationURL)
+  #expect(store.hasChangedSinceTheLastRead)
+}
+
+/// The file is there and does not open, which can end with no change of
+/// the file.
+@Test
+func aReadThatCouldNotOpenTheFileIsTriedAgain() throws {
+  let rootURL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-config-tests")
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  // A folder in the place of the file has a version and does not open.
+  let configurationURL = VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL)
+  try FileManager.default.createDirectory(at: configurationURL, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: rootURL) }
+  let store = VaporConfigurationStore(environment: ["VAPOR_DIR": rootURL.path])
+
+  let result = store.loadResult()
+  #expect(result.isUnreadable)
   #expect(store.hasChangedSinceTheLastRead)
 }
 

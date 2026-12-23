@@ -55,14 +55,16 @@ extension AppShellViewModel {
   }
 
   /// Logs what did not work at the level that it has: INFO for a profile
-  /// that is gone already, which needs nothing more, WARNING for what the
+  /// that is gone already, which needs nothing more, and for a question
+  /// to the user, WARNING for what the
   /// user can need to act on (no sign-in, no route to the cloud, a cloud
   /// that does not answer), and ERROR for each other failure.
   func log(_ message: String, _ error: any Error, metadata: [String: String] = [:]) {
     var metadata = metadata
     metadata["error"] = String(describing: error)
     switch error {
-    case VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _):
+    case is IgnoreRulesChanged,
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _):
       logger.info(message, metadata: metadata)
     case VaporCLIServiceError.refused(_, VaporConstants.Profile.accountSignInRequired?, _),
       VaporCLIServiceError.refused(_, VaporConstants.Profile.accountUnreachable?, _),
