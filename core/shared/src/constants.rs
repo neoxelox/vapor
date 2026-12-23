@@ -1836,6 +1836,11 @@ pub mod engine {
     /// The most of a volume, in percent of its size, that the reserve
     /// takes, so that a small volume still takes downloads.
     pub const DEVICE_ROOM_RESERVE_PERCENT: u64 = 5;
+    /// How often one check of a download reads the room at the most. It
+    /// reads again when only the bytes that the other downloads wrote
+    /// during the read say that the download does not fit: the reading
+    /// can count them already.
+    pub const DEVICE_ROOM_READS: u32 = 3;
     /// How long the trash of a volume gives no room after a take from
     /// it that freed none, as when a local snapshot keeps the blocks of
     /// the removed files. Takes that repeat would empty the trash and

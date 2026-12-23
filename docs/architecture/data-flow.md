@@ -561,9 +561,14 @@ goes on at the normal pace.
    beside them. The claims of every profile of the daemon count
    together on each volume, so two profiles on one volume never take
    the reserve together, and a claim on another volume counts for
-   none of them. The room is read with no lock held, so the bytes that
-   the other downloads write during that one read are the most that a
-   check can miss.
+   none of them. A folder whose volume the system cannot say can be on
+   any volume: its claim counts on each one, and each claim counts for
+   it. The room is read with no lock held, so a volume whose
+   server is away makes one download wait and not all. A reading can be
+   older than the bytes that the other downloads wrote while it was
+   taken, so a new one fits only when it also fits beside those bytes.
+   When they alone say that it does not fit, the room is read again, up
+   to 3 times (`DEVICE_ROOM_READS`), and then the download waits.
 4. A download that does not fit waits. No try is spent, its work
    permit goes back, and the next downloads go on. Its queue row
    records the wait (`waits for room on this device: …`). A wait is no

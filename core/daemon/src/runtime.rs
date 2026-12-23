@@ -13579,10 +13579,38 @@ mod tests {
         trees: Vec<PathBuf>,
         capacity: std::sync::atomic::AtomicU64,
         others: std::sync::atomic::AtomicU64,
-        /// While armed, the next reading waits until the test releases
-        /// it: a download that read the size of its file and has not
-        /// read the room yet.
+        /// While armed, the next reading is taken and then waits until
+        /// the test releases it: a download that read the room and has
+        /// not claimed it yet.
         held_reading: CallHold,
+    }
+
+    impl FixtureVolume {
+        /// The bytes of the files in the trees. A landing renames its
+        /// file while a worker walks the tree, and one walk can miss the
+        /// file under both names. A disk never does, so a walk counts
+        /// only when the next one sees the same files.
+        fn used_by_the_trees(&self) -> u64 {
+            let walk = || -> Vec<LocalTreeState> {
+                self.trees
+                    .iter()
+                    .map(|tree| local_tree_state(tree))
+                    .collect()
+            };
+            let mut seen = walk();
+            loop {
+                let again = walk();
+                if again == seen {
+                    break;
+                }
+                seen = again;
+            }
+            seen.iter()
+                .flat_map(|tree| tree.values())
+                .filter(|(is_dir, _, _)| !is_dir)
+                .map(|(_, size, _)| size)
+                .sum()
+        }
     }
 
     impl vapor_platform::VolumeSpace for FixtureVolume {
@@ -13590,20 +13618,15 @@ mod tests {
             &self,
             _path: &std::path::Path,
         ) -> std::io::Result<vapor_platform::VolumeSpaceReading> {
-            self.held_reading.wait_if_armed();
-            let tree: u64 = self
-                .trees
-                .iter()
-                .flat_map(|tree| local_tree_state(tree).into_values())
-                .filter(|(is_dir, _, _)| !is_dir)
-                .map(|(_, size, _)| size)
-                .sum();
             let capacity = self.capacity.load(std::sync::atomic::Ordering::SeqCst);
-            let used = tree + self.others.load(std::sync::atomic::Ordering::SeqCst);
-            Ok(vapor_platform::VolumeSpaceReading {
+            let used =
+                self.used_by_the_trees() + self.others.load(std::sync::atomic::Ordering::SeqCst);
+            let reading = vapor_platform::VolumeSpaceReading {
                 available_bytes: capacity.saturating_sub(used),
                 capacity_bytes: capacity,
-            })
+            };
+            self.held_reading.wait_if_armed();
+            Ok(reading)
         }
     }
 
@@ -30202,6 +30225,42 @@ mod tests {
         );
     }
 
+    /// How many of the two files of 40 000 bytes are on this device.
+    fn landed_of_two(fixture: &BidirectionalFixture) -> usize {
+        ["first.bin", "second.bin"]
+            .into_iter()
+            .filter(|name| landed_size(fixture, name) == Some(40_000))
+            .count()
+    }
+
+    fn says_that_downloads_wait(fixture: &BidirectionalFixture) -> bool {
+        fixture
+            .runtime
+            .app()
+            .snapshot()
+            .reason
+            .starts_with("downloads wait: ")
+    }
+
+    /// What a test about the room on this device says when it fails:
+    /// each file of the local tree with its size, the state, the queue,
+    /// and the used room. It takes no reading: one that a test holds
+    /// would not come back.
+    fn room_state(fixture: &BidirectionalFixture, volume: &FixtureVolume) -> String {
+        let files: Vec<(PathBuf, u64)> = local_tree_state(&fixture.watch_root)
+            .into_iter()
+            .map(|(path, (_, size, _))| (path, size))
+            .collect();
+        format!(
+            "files: {files:?}\nstate: {:?}\nqueue: {:?}\nused by the files: {}, by others: {:?}, of {:?}",
+            fixture.runtime.app().snapshot(),
+            fixture.runtime.state_db().list_queue_intents(8),
+            volume.used_by_the_trees(),
+            volume.others,
+            volume.capacity,
+        )
+    }
+
     #[test]
     fn two_downloads_that_fit_alone_but_not_together_never_take_the_reserve() {
         let mut fixture = BidirectionalFixture::new();
@@ -30216,21 +30275,13 @@ mod tests {
         fixture.runtime.enable_transfer_workers(Some(waker));
         emit_cloud_file(&fixture, "first.bin", 40_000);
         emit_cloud_file(&fixture, "second.bin", 40_000);
-        let landed = |fixture: &BidirectionalFixture| {
-            ["first.bin", "second.bin"]
-                .into_iter()
-                .filter(|name| landed_size(fixture, name) == Some(40_000))
-                .count()
-        };
-        assert!(fixture.tick_until(1_000, |fixture| {
-            landed(fixture) == 1
-                && fixture
-                    .runtime
-                    .app()
-                    .snapshot()
-                    .reason
-                    .starts_with("downloads wait: ")
-        }));
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                landed_of_two(fixture) == 1 && says_that_downloads_wait(fixture)
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
         let reading = vapor_platform::VolumeSpace::reading(volume.as_ref(), &fixture.watch_root)
             .expect("room");
         assert!(
@@ -30241,10 +30292,45 @@ mod tests {
 
         // The other program gives its room back: the second lands too.
         volume.others.store(0, std::sync::atomic::Ordering::SeqCst);
-        assert!(fixture.tick_until(1_000, |fixture| landed(fixture) == 2));
-        assert!(fixture.tick_until(1_000, |fixture| {
-            fixture.runtime.app().snapshot().run_state == RunState::Running
-        }));
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                landed_of_two(fixture) == 2
+                    && fixture.runtime.app().snapshot().run_state == RunState::Running
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+    }
+
+    /// The first download comes down whole after the second one read
+    /// the room and before the second one claims it.
+    #[test]
+    fn a_download_that_lands_while_another_reads_the_room_leaves_that_one_waiting() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // As above: one file of 40 000 bytes fits, and two do not.
+        let volume = fixture.with_device_room(100_000, 40_000);
+        let _release = ReleaseOnDrop(&volume.held_reading);
+        let waker = fixture.runtime.tick_waker.clone();
+        fixture.runtime.enable_transfer_workers(Some(waker));
+        volume.held_reading.arm();
+        emit_cloud_file(&fixture, "first.bin", 40_000);
+        emit_cloud_file(&fixture, "second.bin", 40_000);
+        assert!(
+            fixture.tick_until(100, |fixture| {
+                volume.held_reading.is_holding() && landed_of_two(fixture) == 1
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+
+        volume.held_reading.release();
+        assert!(
+            fixture.tick_until(100, says_that_downloads_wait),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+        assert_eq!(landed_of_two(&fixture), 1);
     }
 
     /// The step and the due time of the wait of the download of
