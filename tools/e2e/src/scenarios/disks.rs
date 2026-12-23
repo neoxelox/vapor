@@ -90,6 +90,19 @@ pub fn scenarios() -> Vec<Scenario> {
             run: purge_reaches_the_trash_on_a_disk,
         },
         Scenario {
+            id: "S255",
+            name: "two-names-here-and-one-in-the-cloud",
+            proves: "a case-sensitive local folder that holds a.txt and A.txt, and two folders whose names differ only in capitals, with a cloud folder that folds case: the first of each two syncs and goes on syncing, the second opens one unsyncable-name decision and no upload is tried again; another name on this device closes the question and the file or the folder syncs, with no restart",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::DiskImage,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: two_names_here_and_one_in_the_cloud,
+        },
+        Scenario {
             id: "S166",
             name: "upload-takes-room-from-the-cloud-trash",
             proves: "an upload that the volume of a cloud folder on a disk cannot hold takes the room of the oldest day of the trash of that cloud folder and lands with no wait, and the daemon log and vapor timeline --json say how many days and bytes went",
@@ -316,6 +329,82 @@ fn local_root_on_a_read_only_card(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.keep_alive(Box::new(card));
     ctx.keep_alive(Box::new(other));
+    Ok(())
+}
+
+fn two_names_here_and_one_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::{open_decisions, wait_for_a_taken_name};
+    let mut home = ctx.primary.clone();
+    let disk = DiskImage::create(
+        &ctx.sandbox.root,
+        "sensitive",
+        64,
+        ImageFs::ApfsCaseSensitive,
+    )?;
+    home.local = disk.mount_point.join("sync");
+    write_file(&home.local.join("a.txt"), "the first file\n")?;
+    write_file(&home.local.join("Docs/one.txt"), "the first folder\n")?;
+    ctx.register_home(home.clone());
+    ctx.allow_warning("cannot be synced");
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    for name in ["a.txt", "Docs/one.txt"] {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    write_file(&home.local.join("A.txt"), "the second file\n")?;
+    for name in ["docs/two.txt", "docs/three.txt"] {
+        write_file(&home.local.join(name), "the second folder\n")?;
+    }
+    ensure!(
+        crate::scenarios::structure::stored_names(&home.local)
+            == ["A.txt", "Docs", "a.txt", "docs"],
+        "the disk keeps the names apart: {:?}",
+        crate::scenarios::structure::stored_names(&home.local)
+    );
+    wait_for_a_taken_name(ctx, &home.local.join("A.txt"), "a.txt")?;
+    wait_for_a_taken_name(ctx, &home.local.join("docs"), "Docs")?;
+
+    // The first of the two goes on, and the second stays out of it.
+    write_file(&home.local.join("a.txt"), "the first file, changed\n")?;
+    ctx.wait_same_content(
+        &home.local.join("a.txt"),
+        &home.cloud.join("a.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        crate::scenarios::structure::stored_names(&home.cloud) == ["Docs", "a.txt"]
+            && crate::scenarios::structure::stored_names(&home.cloud.join("Docs")) == ["one.txt"],
+        "the second name reached the cloud: {:?}",
+        crate::scenarios::structure::stored_names(&home.cloud)
+    );
+    let cli = ctx.cli();
+    ensure!(
+        open_decisions(&cli)?.len() == 2,
+        "one question for each name"
+    );
+
+    // Other names: both sync, and both questions close.
+    fs::rename(home.local.join("A.txt"), home.local.join("b.txt"))?;
+    fs::rename(home.local.join("docs"), home.local.join("papers"))?;
+    for name in ["b.txt", "papers/two.txt", "papers/three.txt"] {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.wait_until(CONVERGE_TIMEOUT, "both questions to close", || {
+        open_decisions(&cli).is_ok_and(|open| open.is_empty())
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(disk));
     Ok(())
 }
 

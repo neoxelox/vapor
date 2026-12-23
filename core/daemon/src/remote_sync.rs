@@ -921,8 +921,39 @@ impl RemotePoller {
                 // The open questions about a file against a folder, read
                 // once, for a page with a change that can end one.
                 let mut questions = None;
+                // The names here that the user was asked about because
+                // the cloud folder holds another spelling of them, read
+                // once, for a page with an entry that left its name.
+                let mut names_taken = None;
                 while let Some(change) = changes.pop_front() {
                     let change = &change;
+                    // The spelling that takes the place of a name can be
+                    // one that a rule hides, so every change that takes
+                    // a name away is looked at.
+                    let left = match &change.kind {
+                        RemoteChangeKind::Removed => Some(&change.path),
+                        RemoteChangeKind::Moved { from, .. } => Some(from),
+                        RemoteChangeKind::CreatedOrModified | RemoteChangeKind::FolderMoved => None,
+                    };
+                    if let Some(left) = left {
+                        let names_taken = match &mut names_taken {
+                            Some(names) => names,
+                            None => names_taken.insert(crate::unsyncable::taken_names(state_db)?),
+                        };
+                        for folder in
+                            crate::unsyncable::freed_by(names_taken, &left.to_local(local_root))
+                        {
+                            crate::logging::info(
+                                "A name that the user is asked about can be free; walking it",
+                                &[("path", folder.display().to_string())],
+                            );
+                            moved_folders.push(MovedFolder {
+                                folder: folder.clone(),
+                                event_time: change.observed_at,
+                                id: None,
+                            });
+                        }
+                    }
                     if let RemoteChangeKind::Moved { from, entry_kind } = &change.kind {
                         // What this page said so far is in the queue
                         // before a move is settled: the rename on this

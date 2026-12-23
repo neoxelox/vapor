@@ -251,6 +251,18 @@ pub fn scenarios() -> Vec<Scenario> {
             run: old_local_root_respelled,
         },
         Scenario {
+            id: "S254",
+            name: "name-taken-by-a-hidden-cloud-folder",
+            proves: "a folder here whose name the cloud folder holds under other capitals, as a folder that an ignore rule hides, opens one unsyncable-name decision that names both, whatever it holds; nothing lands in the hidden folder and no upload is tried again; when the folder in the cloud gets another name, the question closes and both folders sync, with no restart",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: name_taken_by_a_hidden_cloud_folder,
+        },
+        Scenario {
             id: "S46",
             name: "type-mismatch-decision",
             proves: "a name that is a file here and a folder in the cloud opens a type-mismatch decision and touches nothing; keep-both moves the file to a conflict name and brings the folder down",
@@ -3020,6 +3032,103 @@ fn unsyncable_name_decision(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ensure!(skipped.is_file(), "the skipped file stays on this device");
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// The one open question of `kind` at `path`: it names `stored`, the
+/// name in the cloud folder, and has one answer.
+pub(crate) fn wait_for_a_taken_name(
+    ctx: &Ctx,
+    path: &Path,
+    stored: &str,
+) -> Result<serde_json::Value, Failure> {
+    let cli = ctx.cli();
+    let at_the_path = || -> Option<Vec<serde_json::Value>> {
+        Some(
+            open_decisions(&cli)
+                .ok()?
+                .into_iter()
+                .filter(|decision| {
+                    decision["path"]
+                        .as_str()
+                        .is_some_and(|at| Path::new(at).starts_with(path))
+                })
+                .collect(),
+        )
+    };
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        &format!("the question about {}", path.display()),
+        || at_the_path().is_some_and(|open| !open.is_empty()),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let open = at_the_path().unwrap_or_default();
+    ensure!(open.len() == 1, "one question for the name: {open:?}");
+    let question = open[0].clone();
+    ensure!(
+        question["kind"] == "unsyncable-name"
+            && question["path"].as_str().map(Path::new) == Some(path)
+            && question["question"]
+                .as_str()
+                .is_some_and(|text| text.contains(&format!("the cloud folder has \"{stored}\""))),
+        "the question names the two: {question}"
+    );
+    ensure!(
+        question["options"]
+            .as_array()
+            .is_some_and(|options| options.len() == 1 && options[0]["key"] == "skip"),
+        "the one answer is skip: {question}"
+    );
+    Ok(question)
+}
+
+fn name_taken_by_a_hidden_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.allow_warning("cannot be synced");
+    write_file(&home.local.join(".vaporignore"), "Photos/\n")?;
+    write_file(&home.local.join("Photos/here.txt"), "out of sync here\n")?;
+    write_file(&home.cloud.join("Photos/there.txt"), "out of sync there\n")?;
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&home.cloud.join(".vaporignore"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let photos = home.local.join("photos");
+    fs::rename(home.local.join("Photos"), &photos)?;
+    write_file(&photos.join("new.txt"), "new here\n")?;
+    let question = wait_for_a_taken_name(ctx, &photos, "Photos")?;
+    let hidden = home.cloud.join("Photos");
+    ensure!(
+        crate::scenarios::structure::stored_names(&hidden) == ["there.txt"],
+        "a file landed in the hidden folder: {:?}",
+        crate::scenarios::structure::stored_names(&hidden)
+    );
+    // One more file asks nothing new, and waits for nothing.
+    write_file(&photos.join("later.txt"), "later here\n")?;
+    std::thread::sleep(Duration::from_secs(5));
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    let open = open_decisions(&cli)?;
+    ensure!(open == [question], "the question stays as it was: {open:?}");
+
+    // The hidden folder gets a name of its own: both sync.
+    fs::rename(&hidden, home.cloud.join("Pictures"))?;
+    for name in ["here.txt", "new.txt", "later.txt"] {
+        ctx.wait_same_content(
+            &photos.join(name),
+            &home.cloud.join("photos").join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.wait_exists(&home.local.join("Pictures/there.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let open = open_decisions(&cli)?;
+    ensure!(open.is_empty(), "the name is free: {open:?}");
+    ensure!(
+        crate::scenarios::structure::stored_names(&home.cloud).contains(&"photos".to_string()),
+        "the cloud folder has the name of this device: {:?}",
+        crate::scenarios::structure::stored_names(&home.cloud)
+    );
     Ok(())
 }
 

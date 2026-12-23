@@ -1187,6 +1187,11 @@ pub struct DaemonRuntime {
     /// inside: no marker file). What the slice found stays with the walk
     /// until a worker read the root.
     walk_in_doubt: Option<Option<(u64, u128)>>,
+    /// The names here that the cloud folder refused as taken, until a
+    /// walk of each one says whether the user is asked. In memory: after
+    /// a start the scan sends the files again, and the cloud folder
+    /// refuses them again.
+    names_taken: std::collections::BTreeMap<PathBuf, crate::unsyncable::TakenHere>,
     /// The folders that the whole-scope walk under way did not compare
     /// (it could not read or list them, or their rules were not in
     /// force), over all of its slices.
@@ -1454,9 +1459,9 @@ pub struct DaemonRuntime {
     /// folder goes without it, and the scan at start compares the folder
     /// that holds it.
     walks_with_holder_pass: std::collections::BTreeSet<PathBuf>,
-    /// The folder of the walk in memory, when a poll asked for its walk
-    /// after the walk listed it, and whether that walk starts with the
-    /// holder pass. The request joined the queue row of the walk, which
+    /// The folder of the walk in memory, when a poll, an event, or an
+    /// upload asked for its walk after the walk listed it, and whether
+    /// that walk starts with the holder pass. The request joined the queue row of the walk, which
     /// ends with it, so the folder is walked once more after it.
     walk_once_more: Option<(PathBuf, bool)>,
     /// A whole-scope reconcile was asked for while a whole-scope walk
@@ -2186,6 +2191,7 @@ impl DaemonRuntime {
                         let links_in_the_way = walker.take_links_in_the_way();
                         let mismatches_gone = walker.take_type_mismatches_gone();
                         let unsyncable = walker.take_unsyncable_names();
+                        let name_verdicts = walker.take_name_verdicts();
                         self.stale_temp_folders
                             .extend(walker.take_stale_temp_folders());
                         let whole_scope = walker.is_whole_scope();
@@ -2323,6 +2329,9 @@ impl DaemonRuntime {
                                 &[("decision_id", id.to_string())],
                             );
                         }
+                        for (path, verdict) in name_verdicts {
+                            self.take_name_verdict(&path, verdict, now)?;
+                        }
                         // Each slice of a walk asks about the names it
                         // met. Which questions to withdraw is known only
                         // when the whole scope was walked: a slice saw a
@@ -2383,7 +2392,7 @@ impl DaemonRuntime {
                                     crate::safeguards::IntentSource::Fresh,
                                 )?;
                                 logging::info(
-                                    "The cloud named a folder again while its walk was under way; walking it once more",
+                                    "A folder was named again while its walk was under way; walking it once more",
                                     &[("folder", folder.display().to_string())],
                                 );
                             }
@@ -2399,6 +2408,9 @@ impl DaemonRuntime {
                             }
                             if self.sync_scope.local_root.as_ref() == Some(&completed_root) {
                                 self.reconcile_unsyncable_names(&seen, true, now)?;
+                                // What the scan compared and no upload
+                                // met again is settled.
+                                self.names_taken.retain(|_, here| !here.compared);
                                 self.settle_cloud_dirs_set_aside(set_aside_listed, now)?;
                                 let not_compared =
                                     std::mem::take(&mut self.dirs_not_compared_by_walk);
@@ -2635,6 +2647,7 @@ impl DaemonRuntime {
         self.end_device_full_wait_if_over(now)?;
         self.clear_cloud_full_if_over(now)?;
         self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
+        self.walk_names_taken(executor_report.names_taken, now)?;
         self.tell_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now);
         for met in &executor_report.files_against_folders {
             self.open_type_mismatch_decision(&met.name, &met.shown, met.kept_by_a_deletion, now)?;
@@ -3662,6 +3675,7 @@ impl DaemonRuntime {
             last_whole_scope_scan_at: None,
             unsyncable_seen_by_walk: Vec::new(),
             walk_in_doubt: None,
+            names_taken: std::collections::BTreeMap::new(),
             dirs_not_compared_by_walk: Vec::new(),
             local_root_unreadable: None,
             local_root_unreadable_this_walk: false,
@@ -7824,6 +7838,9 @@ impl DaemonRuntime {
         // The open questions about a file against a folder, read once,
         // for a tick with events.
         let mut questions: Option<Vec<crate::type_mismatch::OpenQuestion>> = None;
+        // The names that the user was asked about because the cloud
+        // folder holds another spelling of them, read the same way.
+        let mut names_taken = None;
         for mut event in stabilized {
             // A folder above the path holds an ignore file that the
             // rules in force were not read from. The check asks for the
@@ -7950,6 +7967,34 @@ impl DaemonRuntime {
                 accepted += 1;
                 continue;
             }
+            let names_taken = names_taken.get_or_insert_with(|| {
+                crate::unsyncable::taken_names(&self.state_db).unwrap_or_else(|error| {
+                    logging::warning(
+                        "Could not read the questions about names that the cloud folder holds under another spelling",
+                        &[("error", error.to_string())],
+                    );
+                    Default::default()
+                })
+            });
+            let freed: Vec<PathBuf> = crate::unsyncable::freed_by(names_taken, &event.path)
+                .cloned()
+                .collect();
+            if !freed.is_empty() && !crate::name_collision::exactly_present(&event.path) {
+                // One of the two names left this device: a walk of the
+                // name says whether the question about it ends.
+                for name in freed {
+                    logging::info(
+                        "A name that the user is asked about can be free; walking it",
+                        &[("path", name.display().to_string())],
+                    );
+                    self.give_a_holder_pass(&name);
+                    self.scheduler.upsert_intent(
+                        name,
+                        PendingIntentKind::ReconcileSubtree,
+                        event.last_observed_at,
+                    );
+                }
+            }
             let questions = questions.get_or_insert_with(|| self.open_type_questions());
             if let Some(folder) =
                 crate::type_mismatch::walk_for_local_change(questions, &event.path, || {
@@ -8054,6 +8099,15 @@ impl DaemonRuntime {
         // Past the bound, a walk goes without its holder pass.
         if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
             self.walks_with_holder_pass.insert(folder.to_path_buf());
+        }
+        // The walk under way takes the pass and the request with it when
+        // it ends, and it compared the name before either came.
+        if self
+            .reconcile_walker
+            .as_ref()
+            .is_some_and(|walk| walk.subtree_root() == folder)
+        {
+            self.walk_once_more = Some((folder.to_path_buf(), true));
         }
     }
 
@@ -8389,6 +8443,75 @@ impl DaemonRuntime {
         }
     }
 
+    /// Walks each name that the cloud folder refused because it holds
+    /// another spelling of it: the name is compared in the folder that
+    /// holds it, then the folder is walked when the name is one.
+    fn walk_names_taken(
+        &mut self,
+        names: Vec<(PathBuf, String)>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        for (name, stored) in names {
+            if !self.names_taken.contains_key(&name) {
+                logging::info(
+                    "The cloud folder holds another spelling of a name here and cannot hold both; comparing the name",
+                    &[
+                        ("path", name.display().to_string()),
+                        ("stored", stored.clone()),
+                    ],
+                );
+            }
+            self.names_taken
+                .entry(name.clone())
+                .or_insert(crate::unsyncable::TakenHere {
+                    stored,
+                    compared: false,
+                });
+            self.give_a_holder_pass(&name);
+            self.state_db.enqueue_intents_coalesced(
+                &[(name, PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Takes what a walk found of a name that the cloud folder refused
+    /// as taken. The question about a name that is free closes.
+    fn take_name_verdict(
+        &mut self,
+        path: &Path,
+        verdict: crate::unsyncable::NameVerdict,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::unsyncable::{DECISION_KIND, NameVerdict};
+        match verdict {
+            // The question holds the name from now on.
+            NameVerdict::Taken => {
+                self.names_taken.remove(path);
+            }
+            NameVerdict::Compared => {
+                if let Some(here) = self.names_taken.get_mut(path) {
+                    here.compared = true;
+                }
+            }
+            NameVerdict::Free => {
+                self.names_taken.remove(path);
+                if let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(path))? {
+                    self.withdraw_decision(open.id, now)?;
+                    logging::info(
+                        "Closed a question about a name that the cloud folder held under another spelling: the name waits for no place there",
+                        &[
+                            ("path", path.display().to_string()),
+                            ("decision_id", open.id.to_string()),
+                        ],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Asks once about each name the walk could not carry, and after a
     /// whole-scope walk withdraws the questions whose name is gone (the
     /// user renamed or removed the file). A name the user chose to
@@ -8401,13 +8524,28 @@ impl DaemonRuntime {
     ) -> Result<(), DaemonRuntimeError> {
         use crate::unsyncable::{DECISION_KIND, OPTION_SKIP, options, question};
         for name in found {
-            if self
+            if let Some(open) = self
                 .state_db
                 .open_decision(DECISION_KIND, Some(&name.shown_path))?
-                .is_some()
-                || self
-                    .state_db
-                    .decision_answered(DECISION_KIND, &name.shown_path, OPTION_SKIP)?
+            {
+                // The entry in the place of the name can get another
+                // spelling: the question names the one of now.
+                let question = question(name);
+                if open.question != question {
+                    self.state_db.update_open_decision(
+                        open.id,
+                        &question,
+                        &options(),
+                        &name.evidence(),
+                        now,
+                    )?;
+                    self.decision_changes += 1;
+                }
+                continue;
+            }
+            if self
+                .state_db
+                .decision_answered(DECISION_KIND, &name.shown_path, OPTION_SKIP)?
             {
                 continue;
             }
@@ -8417,10 +8555,7 @@ impl DaemonRuntime {
                 Some(&name.shown_path),
                 &question(name),
                 &options(),
-                &serde_json::json!({
-                    "reason": name.reason,
-                    "side": if name.in_the_cloud { "cloud" } else { "local" },
-                }),
+                &name.evidence(),
                 now,
             )?;
             logging::warning(
@@ -8987,7 +9122,7 @@ impl DaemonRuntime {
                     continue;
                 }
                 (crate::unsyncable::DECISION_KIND, crate::unsyncable::OPTION_SKIP) => {
-                    "skipped: the file stays on this device only".to_string()
+                    "skipped: Vapor asks no more about this name".to_string()
                 }
                 (crate::cloud_only_files::DECISION_KIND, crate::cloud_only_files::OPTION_KEEP) => {
                     match self.keep_cloud_only_files(&decision, now) {
@@ -10887,9 +11022,17 @@ impl DaemonRuntime {
                         .state_db
                         .sync_index_has_unhidden_rows_under(&running_root)?,
                 };
-            if starts_above || self.walks_with_holder_pass.contains(&running_root) {
+            // Nor does a walk that starts inside a folder judge the name
+            // of the folder, when the cloud refused it as taken.
+            let mut names_taken = crate::unsyncable::taken_names(&self.state_db)?;
+            names_taken.extend(self.names_taken.clone());
+            if starts_above
+                || names_taken.contains_key(&running_root)
+                || self.walks_with_holder_pass.contains(&running_root)
+            {
                 walker = walker.with_holder_pass();
             }
+            walker = walker.with_names_taken(names_taken);
             if running_root == scope_root && !self.cloud_dirs_set_aside.is_empty() {
                 walker = walker.with_cloud_dirs_set_aside(self.cloud_dirs_set_aside.clone());
             }
@@ -22560,6 +22703,17 @@ mod tests {
         asked
     }
 
+    /// The listing that the walk waits for is in, so the next slice
+    /// compares what is at the local root with it.
+    fn the_listing_lands(fixture: &mut BidirectionalFixture) {
+        fixture
+            .runtime
+            .reconcile_walker
+            .as_mut()
+            .expect("a walk runs")
+            .wait_for_the_listings();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_walk_that_read_another_folder_at_the_local_root_changes_no_question() {
@@ -22573,6 +22727,7 @@ mod tests {
                 std::fs::write(fixture.watch_root.join("c\\d.txt"), b"own").expect("a name");
             }
             hold.set(false);
+            the_listing_lands(&mut fixture);
             crate::test_wait::until("the hold", || {
                 fixture.tick(1);
                 fixture
@@ -22621,6 +22776,7 @@ mod tests {
         let away = local_root_leaves(&mut fixture);
         crate::root_identity::another_folder_at(&fixture.watch_root);
         hold.set(false);
+        the_listing_lands(&mut fixture);
         crate::test_wait::until("the slice that read the other folder", || {
             fixture.tick(1);
             fixture.runtime.walk_in_doubt.is_some()
@@ -22667,6 +22823,7 @@ mod tests {
         fixture.root_check_just_ran();
         touch_marker(&fixture.watch_root);
         listings.set(false);
+        the_listing_lands(&mut fixture);
         crate::test_wait::until("the slice in doubt", || {
             fixture.tick(1);
             fixture.runtime.walk_in_doubt.is_some()
@@ -24403,6 +24560,234 @@ mod tests {
             (1, now + Duration::from_secs(waits[0])),
             "the end of a pause"
         );
+    }
+
+    /// The questions about names that cannot sync, open ones and ones
+    /// that are over.
+    fn name_questions(fixture: &BidirectionalFixture) -> Vec<crate::state_db::DecisionRecord> {
+        fixture
+            .runtime
+            .state_db()
+            .decisions(true)
+            .expect("decisions")
+            .into_iter()
+            .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+            .collect()
+    }
+
+    /// The rule `Photos/` keeps a folder on each side out of sync, and
+    /// the user gave the folder here the name `photos`. The cloud folder
+    /// folds case, so it holds `Photos` in the place of that name.
+    /// `None` on a volume that keeps the two names apart.
+    fn a_folder_whose_name_a_hidden_cloud_folder_holds() -> Option<BidirectionalFixture> {
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        if !crate::name_collision::folds_case_at(&fixture.cloud_root) {
+            return None;
+        }
+        fixture.tick(6_000);
+        std::fs::write(fixture.watch_root.join(".vaporignore"), "Photos/\n").expect("rule");
+        fixture
+            .runtime
+            .path_filter
+            .clone()
+            .expect("the fixture has a path filter")
+            .request_reload();
+        for (root, file) in [
+            (&fixture.watch_root, "here.jpg"),
+            (&fixture.cloud_root, "there.jpg"),
+        ] {
+            std::fs::create_dir(root.join("Photos")).expect("folder");
+            std::fs::write(root.join("Photos").join(file), b"out of sync").expect("file");
+        }
+        fixture.converge(24);
+        assert_eq!(name_questions(&fixture), Vec::new());
+        let photos = fixture.watch_root.join("photos");
+        std::fs::rename(fixture.watch_root.join("Photos"), &photos).expect("other capitals");
+        for file in ["one.jpg", "two.jpg"] {
+            std::fs::write(photos.join(file), b"new here").expect("file");
+        }
+        Some(fixture)
+    }
+
+    /// Ticks for four minutes. After that nothing waits, and nothing
+    /// failed for good.
+    fn settle(fixture: &mut BidirectionalFixture) {
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+        assert_eq!(
+            fixture.runtime.state_db().failed_depth().expect("failed"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_folder_whose_name_a_hidden_cloud_folder_holds_is_one_question() {
+        let Some(mut fixture) = a_folder_whose_name_a_hidden_cloud_folder_holds() else {
+            return;
+        };
+        settle(&mut fixture);
+        let photos = fixture.watch_root.join("photos");
+        let asked = name_questions(&fixture);
+        assert_eq!(asked.len(), 1, "one question for the folder: {asked:?}");
+        assert!(asked[0].is_open());
+        assert_eq!(asked[0].path.as_deref(), Some(photos.as_path()));
+        assert_eq!(asked[0].evidence["takenBy"], "Photos");
+        assert_eq!(
+            names_in(&fixture.cloud_root.join("Photos")),
+            vec!["there.jpg"],
+            "nothing lands in the hidden folder"
+        );
+
+        // A new file in the folder, and a scan of everything, ask
+        // nothing new.
+        std::fs::write(photos.join("three.jpg"), b"new here").expect("file");
+        settle(&mut fixture);
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("scan");
+        settle(&mut fixture);
+        assert_eq!(name_questions(&fixture), asked);
+        assert!(names_in(&fixture.cloud_root).contains(&"Photos".to_string()));
+    }
+
+    /// A walk of the folder is under way when the cloud folder refuses
+    /// the first file, and it goes on for longer than that. The walk
+    /// that judges the name runs after it all the same.
+    #[test]
+    fn a_long_walk_of_a_folder_does_not_hide_that_its_name_is_taken() {
+        let Some(mut fixture) = a_folder_whose_name_a_hidden_cloud_folder_holds() else {
+            return;
+        };
+        let photos = fixture.watch_root.join("photos");
+        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+            std::fs::create_dir(photos.join(format!("{number}"))).expect("folder");
+        }
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db_mut()
+            .enqueue_intent(&photos, PendingIntentKind::ReconcileSubtree, now)
+            .expect("a walk of the folder");
+        settle(&mut fixture);
+        let asked = name_questions(&fixture);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].path.as_deref(), Some(photos.as_path()));
+    }
+
+    #[test]
+    fn a_name_that_is_free_again_ends_its_question_and_syncs() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Frees {
+            CloudRename,
+            CloudRenameAfterASkip,
+            LocalRename,
+        }
+        for frees in [
+            Frees::CloudRename,
+            Frees::CloudRenameAfterASkip,
+            Frees::LocalRename,
+        ] {
+            let Some(mut fixture) = a_folder_whose_name_a_hidden_cloud_folder_holds() else {
+                return;
+            };
+            settle(&mut fixture);
+            let asked = name_questions(&fixture);
+            assert_eq!(asked.len(), 1, "{frees:?}: {asked:?}");
+            if frees == Frees::CloudRenameAfterASkip {
+                fixture
+                    .runtime
+                    .state_db_mut()
+                    .resolve_decision(
+                        asked[0].id,
+                        crate::unsyncable::OPTION_SKIP,
+                        timestamp_ms(fixture.now_ms),
+                    )
+                    .expect("skip");
+                settle(&mut fixture);
+                assert!(!fixture.cloud_root.join("photos/one.jpg").exists());
+            }
+            let synced_as = if frees == Frees::LocalRename {
+                std::fs::rename(
+                    fixture.watch_root.join("photos"),
+                    fixture.watch_root.join("snaps"),
+                )
+                .expect("another name here");
+                // The watcher reports the folder that left, too.
+                fixture.record_local_event(
+                    &fixture.watch_root.join("photos"),
+                    FsEventKind::Renamed,
+                    fixture.now_ms,
+                );
+                "snaps"
+            } else {
+                let photos = fixture.cloud_root.join("Photos");
+                std::fs::rename(&photos, fixture.cloud_root.join("Pictures"))
+                    .expect("another name there");
+                fixture
+                    .feed
+                    .emit_removed(&photos, timestamp_ms(fixture.now_ms));
+                "photos"
+            };
+            settle(&mut fixture);
+
+            let folder = fixture.cloud_root.join(synced_as);
+            assert!(
+                names_in(&fixture.cloud_root).contains(&synced_as.to_string()),
+                "{frees:?}: {:?}",
+                names_in(&fixture.cloud_root)
+            );
+            assert_eq!(
+                names_in(&folder),
+                vec!["here.jpg", "one.jpg", "two.jpg"],
+                "{frees:?}"
+            );
+            let after = name_questions(&fixture);
+            assert_eq!(after.len(), 1, "{frees:?}: {after:?}");
+            assert_eq!(
+                after[0].choice.as_deref(),
+                Some(if frees == Frees::CloudRenameAfterASkip {
+                    crate::unsyncable::OPTION_SKIP
+                } else {
+                    "withdrawn"
+                }),
+                "{frees:?}"
+            );
+        }
+    }
+
+    /// Another device gave the folder other capitals in the cloud, and
+    /// this one sends a new file into it before it knows. The provider
+    /// refuses the name in the same words, and no question may come of
+    /// it: the walk gives the folder here the capitals of the cloud.
+    #[test]
+    fn new_capitals_in_the_cloud_are_no_name_that_is_taken() {
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        if !crate::name_collision::folds_case_at(&fixture.cloud_root) {
+            return;
+        }
+        fixture.tick(6_000);
+        std::fs::create_dir(fixture.watch_root.join("docs")).expect("folder");
+        std::fs::write(fixture.watch_root.join("docs/kept.txt"), b"kept").expect("file");
+        fixture.converge(24);
+        assert!(fixture.cloud_root.join("docs/kept.txt").is_file());
+
+        // The feed says nothing of it.
+        std::fs::rename(
+            fixture.cloud_root.join("docs"),
+            fixture.cloud_root.join("Docs"),
+        )
+        .expect("other capitals");
+        std::fs::write(fixture.watch_root.join("docs/new.txt"), b"new").expect("file");
+        settle(&mut fixture);
+
+        assert_eq!(name_questions(&fixture), Vec::new());
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            assert!(names_in(root).contains(&"Docs".to_string()));
+            assert_eq!(names_in(&root.join("Docs")), vec!["kept.txt", "new.txt"]);
+        }
     }
 
     #[cfg(unix)]

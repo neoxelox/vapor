@@ -238,6 +238,11 @@ pub enum ProviderErrorKind {
     /// or another place. Nothing is made and nothing is written: the
     /// write waits, with no try spent, for news of the folder.
     FolderGone,
+    /// The cloud folder holds an entry whose name it cannot tell from
+    /// the one that a write asks for (`Photos` for `photos`, on a disk
+    /// that folds case). Nothing is written. It is not the name of the
+    /// write that is wrong, and no retry helps while both names stay.
+    NameTaken,
     /// Anything that will keep failing no matter how often we retry.
     Permanent,
 }
@@ -256,6 +261,7 @@ impl ProviderErrorKind {
             Self::DeviceFull => "device_full",
             Self::SourceChanged => "source_changed",
             Self::FolderGone => "folder_gone",
+            Self::NameTaken => "name_taken",
             Self::Permanent => "permanent",
         }
     }
@@ -280,7 +286,7 @@ impl ProviderErrorKind {
             // spent; a caller that only has the retry class retries.
             Self::StorageFull | Self::DeviceFull => RetryFailureKind::Transient,
             Self::SourceChanged => RetryFailureKind::Transient,
-            Self::FolderGone => RetryFailureKind::Transient,
+            Self::FolderGone | Self::NameTaken => RetryFailureKind::Transient,
             Self::NotFound | Self::Permanent => RetryFailureKind::Permanent,
         }
     }

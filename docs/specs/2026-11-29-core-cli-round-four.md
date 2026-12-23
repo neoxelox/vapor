@@ -401,6 +401,18 @@ What follows from it (coordinator, 2026-12-23):
   rule hid the new name too, it can be one rename.
 - A hidden folder that left the cloud goes up again with all its files.
 
+### Round 17, 2026-12-23
+
+A cloud folder on a disk that folds case holds `Photos` or `photos`, not
+both. A name of this device can have no place there, and each upload
+into it was tried again without end. The owner decided the question for
+two local names already (D60 of `2026-11-14-full-review.md`): it reuses
+`unsyncable-name`, the file stays on this device, and a rename fixes it.
+
+| # | Decision |
+|---|---|
+| D64 | That question covers each name that the cloud folder holds under other capitals: two names on this device, and one name here against a folder in the cloud that an ignore rule hides. It names both, and a folder is one question with all that it holds. It has the one answer `skip`, and its label is "Skip This Name; Stop Asking" for each question of the kind, because the name can be of a folder. When one of the two names goes, the question closes and the name syncs, also after `skip`. No upload is tried again meanwhile (coordinator, 2026-12-23). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -973,6 +985,19 @@ D63 is built 2026-12-23.
   the folders of the other profiles in each of three ways, and two
   paths that are equal as text can be two accounts. It is left as an
   idea in the backlog of `docs/tasks/core.md`.
+
+D64 is built as the coordinator approved it on 2026-12-23. Built
+2026-12-23.
+
+- The provider names the first name on the way that is taken, so every
+  file of a folder names the folder.
+- A walk decides whether the user is asked, not the refusal: another
+  device that gave the folder other capitals a moment ago causes the
+  same refusal, and that is a rename.
+- An upload waits, with no try spent, only while this device is about to
+  take the other name away. It looks again after 2 seconds, then after
+  twice as long each time, up to 5 minutes. These are design values of
+  the build.
 
 ## Verification
 

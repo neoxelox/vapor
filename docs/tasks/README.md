@@ -78,8 +78,6 @@ Status: open. The review (`docs/specs/2026-11-14-full-review.md`)
 fixed what it found, and left a short list that is not built and a
 list of choices that wait for the owner.
 
-- Engine: `core.md` E-7. The owner put E-7 off: no shipping setup
-  reaches it.
 - Providers: `core.md` P-5. The owner decided P-5 for now
   (2026-11-29): the Google client stays in Testing. The verification
   path is decided again before other people use Vapor.

@@ -6,16 +6,31 @@
 //! it in a name). In the cloud it is whatever the provider's listing
 //! reports as no sync path: the same two in a cloud folder on a drive,
 //! a `/` in a Google Drive name.
+//!
+//! A name can also be taken: the cloud folder folds case, holds the
+//! entry under other capitals, and cannot hold both (`photos` here, with
+//! a `Photos` in the cloud that an ignore rule hides, or with a second
+//! folder `Photos` on a device that keeps the two apart). The provider
+//! refuses the upload, and a walk of the name decides: it has both
+//! listings, so it tells a taken name from a rename that another device
+//! made a moment before. The name of a folder is one question, whatever
+//! the folder holds.
+//!
 //! Nothing is at stake but the user's awareness, so the question
 //! has one answer, `skip`, which stops the asking; the fix is a rename,
 //! after which the walk finds the name gone and withdraws the
 //! question. Design: `docs/architecture/data-flow.md` §Decisions.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::state_db::DecisionOption;
+use crate::state_db::{DecisionOption, DurableStateDb, StateDbError};
 
 pub use vapor_shared::constants::decision::{KIND_UNSYNCABLE_NAME as DECISION_KIND, OPTION_SKIP};
+
+/// The key of the evidence that holds the name in the cloud folder that
+/// takes the place of the name here.
+pub const TAKEN_BY: &str = "takenBy";
 
 /// A name the walk could not carry, with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +42,33 @@ pub struct UnsyncableName {
     pub reason: String,
     /// The name is in the cloud folder, not on this device.
     pub in_the_cloud: bool,
+    /// The name that the cloud folder holds in the place of this one,
+    /// when it cannot tell the two apart.
+    pub taken_by: Option<String>,
+}
+
+/// A name here that the cloud folder holds under another spelling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakenHere {
+    /// The name that the cloud folder holds.
+    pub stored: String,
+    /// The comparison of the two sides had its turn: what the index
+    /// knows under the name here was settled, and the name is still
+    /// taken. Before that, the rows can say that the cloud gave the
+    /// entry other capitals a moment ago.
+    pub compared: bool,
+}
+
+/// What a walk says of a name that was refused as taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameVerdict {
+    /// Both names are there, and neither goes by itself.
+    Taken,
+    /// One of the two names is gone, or goes now.
+    Free,
+    /// The index has rows under the name here, so the walk compared it
+    /// as any other name.
+    Compared,
 }
 
 impl UnsyncableName {
@@ -37,6 +79,28 @@ impl UnsyncableName {
             reason: "its name has a backslash in it, which the sync path model cannot carry"
                 .to_string(),
             in_the_cloud: false,
+            taken_by: None,
+        }
+    }
+
+    /// A name here in whose place the cloud folder holds `stored`.
+    pub fn taken(path: &Path, stored: &str) -> Self {
+        let only_capitals = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_lowercase() == stored.to_lowercase());
+        let which = if only_capitals {
+            "that differ only in capitals"
+        } else {
+            "that it reads as one"
+        };
+        Self {
+            shown_path: path.to_path_buf(),
+            reason: format!(
+                "the cloud folder has \"{stored}\", and it cannot hold two names {which}"
+            ),
+            in_the_cloud: false,
+            taken_by: Some(stored.to_string()),
         }
     }
 
@@ -52,6 +116,7 @@ impl UnsyncableName {
             shown_path: local_directory.join(name.name.replace('/', "\u{2215}")),
             reason: name.reason.clone(),
             in_the_cloud: true,
+            taken_by: None,
         }
     }
 
@@ -61,8 +126,58 @@ impl UnsyncableName {
             reason: "its name is not valid UTF-8, which the sync path model cannot carry"
                 .to_string(),
             in_the_cloud: false,
+            taken_by: None,
         }
     }
+
+    /// What the question keeps of the name.
+    pub fn evidence(&self) -> serde_json::Value {
+        let mut evidence = serde_json::json!({
+            "reason": self.reason,
+            "side": if self.in_the_cloud { "cloud" } else { "local" },
+        });
+        if let Some(stored) = &self.taken_by {
+            evidence[TAKEN_BY] = stored.as_str().into();
+        }
+        evidence
+    }
+}
+
+/// The names here that the user was asked about because the cloud folder
+/// holds another spelling of them. Also the ones that the user chose to
+/// skip: that ends the asking, and the name syncs once it is free. Such
+/// a name can have synced since, so what the index knows under it is
+/// compared first, each time.
+pub fn taken_names(
+    state_db: &DurableStateDb,
+) -> Result<BTreeMap<PathBuf, TakenHere>, StateDbError> {
+    Ok(state_db
+        .decision_paths_with(DECISION_KIND, TAKEN_BY, OPTION_SKIP)?
+        .into_iter()
+        .map(|(path, stored, answered)| {
+            (
+                path,
+                TakenHere {
+                    stored,
+                    compared: !answered,
+                },
+            )
+        })
+        .collect())
+}
+
+/// The names of `taken` that can be free after the entry at `path` left,
+/// on either side: `path` is one of the two names, or a folder above.
+pub fn freed_by<'a>(
+    taken: &'a BTreeMap<PathBuf, TakenHere>,
+    path: &'a Path,
+) -> impl Iterator<Item = &'a PathBuf> {
+    taken
+        .iter()
+        .filter(move |(name, here)| {
+            name.starts_with(path) || name.with_file_name(&here.stored).starts_with(path)
+        })
+        .map(|(name, _)| name)
 }
 
 pub fn question(name: &UnsyncableName) -> String {
@@ -77,6 +192,14 @@ pub fn question(name: &UnsyncableName) -> String {
             name.reason
         );
     }
+    if let Some(stored) = &name.taken_by {
+        return format!(
+            "{} cannot be synced: {}. It stays on this device only. Rename it here, or rename \
+             \"{stored}\" in the cloud, and it syncs; choose skip to stop being asked about it.",
+            name.shown_path.display(),
+            name.reason
+        );
+    }
     format!(
         "{} cannot be synced: {}. It stays on this device only. Rename it and it syncs; choose \
          skip to stop being asked about it.",
@@ -88,6 +211,113 @@ pub fn question(name: &UnsyncableName) -> String {
 pub fn options() -> [DecisionOption; 1] {
     [DecisionOption {
         key: OPTION_SKIP.to_string(),
-        label: "Skip This File; Stop Asking".to_string(),
+        label: "Skip This Name; Stop Asking".to_string(),
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_question_about_a_taken_name_names_both_and_what_tells_them_apart() {
+        for (name, stored, apart) in [
+            ("photos", "Photos", "two names that differ only in capitals"),
+            ("stra\u{df}e", "STRASSE", "two names that it reads as one"),
+        ] {
+            let path = Path::new("/home/sam/Sync").join(name);
+            let taken = UnsyncableName::taken(&path, stored);
+            let asked = question(&taken);
+            for part in [
+                path.display().to_string(),
+                format!("the cloud folder has \"{stored}\""),
+                apart.to_string(),
+                format!("rename \"{stored}\" in the cloud"),
+            ] {
+                assert!(asked.contains(&part), "{part:?} is not in {asked:?}");
+            }
+            assert_eq!(taken.evidence()["takenBy"], stored);
+        }
+    }
+
+    /// A name that the user skipped can have synced since, so a walk
+    /// compares its rows first. The answer is about one cloud folder:
+    /// another one can hold both names.
+    #[test]
+    fn a_skip_of_a_taken_name_lasts_as_long_as_its_cloud_folder() {
+        let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        let temp = tempfile::TempDir::new().expect("temp");
+        let mut db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
+        let root = Path::new("/home/sam/Sync");
+        let (taken, backslash) = (root.join("photos"), root.join("a\\b.txt"));
+        let mut ask = |name: UnsyncableName| {
+            db.create_decision(
+                DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&name.shown_path),
+                &question(&name),
+                &options(),
+                &name.evidence(),
+                at(0),
+            )
+            .expect("question")
+        };
+        let ids = [
+            ask(UnsyncableName::taken(&taken, "Photos")),
+            ask(UnsyncableName::backslash(&backslash)),
+        ];
+        let compared = |db: &DurableStateDb| -> Vec<(PathBuf, bool)> {
+            taken_names(db)
+                .expect("read")
+                .into_iter()
+                .map(|(path, here)| (path, here.compared))
+                .collect()
+        };
+        assert_eq!(compared(&db), vec![(taken.clone(), true)], "an open one");
+
+        for id in ids {
+            db.resolve_decision(id, OPTION_SKIP, at(1)).expect("skip");
+            db.mark_decision_applied(id, at(1)).expect("applied");
+        }
+        assert_eq!(compared(&db), vec![(taken.clone(), false)], "a skipped one");
+
+        db.withdraw_path_questions(at(2))
+            .expect("another cloud folder");
+        assert_eq!(compared(&db), vec![]);
+        let skipped = |path: &Path| {
+            db.decision_answered(DECISION_KIND, path, OPTION_SKIP)
+                .expect("read")
+        };
+        assert!(!skipped(&taken), "the user is asked again there");
+        assert!(skipped(&backslash), "no cloud folder can hold that name");
+    }
+
+    /// The change that frees a name is at one of the two names, or at a
+    /// folder above them, and at nothing under them.
+    #[test]
+    fn a_change_frees_the_names_that_it_can_end() {
+        let root = Path::new("/home/sam/Sync");
+        let taken = BTreeMap::from([(
+            root.join("work/photos"),
+            TakenHere {
+                stored: "Photos".to_string(),
+                compared: true,
+            },
+        )]);
+        for (change, frees) in [
+            ("work/photos", true),
+            ("work/Photos", true),
+            ("work", true),
+            ("work/photos/a.txt", false),
+            ("work/Photos/a.txt", false),
+            ("work/PHOTOS", false),
+            ("other", false),
+        ] {
+            assert_eq!(
+                freed_by(&taken, &root.join(change)).count(),
+                usize::from(frees),
+                "{change}"
+            );
+        }
+    }
 }
