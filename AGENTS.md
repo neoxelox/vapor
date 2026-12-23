@@ -110,7 +110,9 @@ the owner: §10.1.
   - Restarts nothing. The supervisor job that every install registers
     is the one thing that restarts a crashed daemon, with the app open
     or closed; a surface only reads the state (`vapor service status`)
-    (owner, 2026-11-21).
+    (owner, 2026-11-21). The one exception: after an update replaced
+    its bundle, the app starts itself again, and only itself. It still
+    restarts no daemon (owner, 2026-12-23).
 - Future apps (`apps/windows`, `apps/linux`) consume the same `core/*`
   stack; no business logic in UI code.
 
@@ -127,6 +129,7 @@ Do not move heavy compute into an app process or the fs-watch callback path.
   - keep daemon runtime active
 - Reopen flow (`Open Vapor` from menubar) must focus the existing main window when already open, or restore it when closed, without restarting the daemon.
 - Full shutdown (`Quit Vapor` from menubar) must execute daemon stop/shutdown path and then terminate the app process.
+- After an update the app that runs starts the installed app, menubar-first, and then ends (owner, 2026-12-23). That end is not Quit: it stops no daemon, and the new app starts none. It waits while a window of Vapor is open.
 - Never couple window-close behavior to daemon termination.
 
 ## 2.2) Naming conventions

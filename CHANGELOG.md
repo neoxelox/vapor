@@ -11,6 +11,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Added
 
+- After an install of another version, the Mac app that is open starts itself again as that version within seconds, in the menu bar, once no window of Vapor is open. Sync goes on. The version that runs has to know this already, so it works from the update after this one.
 - "Uninstall Vapor…" in the Settings of the Mac app removes Vapor as `vapor uninstall` does, after one question. A removal also takes Vapor off "Open at Login" in System Settings.
 - The Diagnostics pane of the Mac app shows, for the selected profile, each file that cannot sync with the reason and Try Again Now, the pace and the limits, the work that waits and why, and the ignored paths. `vapor blocked` lists the files that cannot sync in a terminal.
 - `vapor status --json` counts the requests that each profile sent to its cloud since Vapor started, by kind, with the answers that were a rate limit or another failure.

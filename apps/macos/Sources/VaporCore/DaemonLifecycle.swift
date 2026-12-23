@@ -824,6 +824,14 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     }
   }
 
+  /// Reads the login item that an earlier start of the app registered,
+  /// and changes nothing.
+  public func takeLoginItemAsItIs() {
+    stateQueue.sync {
+      loginItemOutcome = loginItemController?.currentOutcome() ?? .unavailable
+    }
+  }
+
   /// Registers the login item again, after a removal that changed
   /// nothing.
   public func restoreLoginItem() {

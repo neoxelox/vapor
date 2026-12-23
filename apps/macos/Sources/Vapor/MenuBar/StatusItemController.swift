@@ -22,6 +22,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
   ]
 
   let menu = NSMenu()
+  private(set) var isMenuOpen = false
   private let viewModel: AppShellViewModel
   private let icons: MenuBarIconSet?
   private let statusItem: NSStatusItem?
@@ -62,7 +63,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
   }
 
   func menuWillOpen(_ menu: NSMenu) {
+    isMenuOpen = true
     viewModel.refresh()
+  }
+
+  func menuDidClose(_ menu: NSMenu) {
+    isMenuOpen = false
+    // The item that was clicked acts first: it can open a window.
+    DispatchQueue.main.async { [viewModel] in viewModel.goOnWithUpdate() }
   }
 
   @objc private func choose(_ sender: NSMenuItem) {

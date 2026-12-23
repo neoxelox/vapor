@@ -12,6 +12,9 @@ public enum VaporConstants {
   }
 
   public enum Runtime {
+    /// Mirrors `core/shared/src/constants.rs::install::MACOS_BUNDLE_ID`
+    /// per AGENTS.md §8.6.
+    public static let bundleIdentifier = "sh.arn.vapor"
     public static let logsDirectoryName = "logs"
     public static let stateDirectoryName = "state"
     public static let configurationFileName = "vapor.json"
@@ -633,5 +636,19 @@ public enum VaporConstants {
     /// macOS shows no banner for a post at the moment that the user
     /// allows notifications, and one some seconds later.
     public static let firstPostDelaySeconds: TimeInterval = 3
+  }
+
+  /// The start of the app again after an install replaced its bundle.
+  /// Only the app does it, so nothing in the Rust core mirrors these.
+  public enum Update {
+    /// macOS tells the app about all the files that changed in this time
+    /// at once. A bundle that was replaced as a whole comes with no wait.
+    public static let bundleChangeLatencySeconds: TimeInterval = 5
+    /// The argument of a build that the build before it started, with
+    /// the process id of that one after it.
+    public static let startedAfterUpdateFlag = "--after-update"
+    /// How long the new app waits for the end of the old one before it
+    /// shows its menu bar item all the same.
+    public static let oldAppEndSeconds: TimeInterval = 10
   }
 }

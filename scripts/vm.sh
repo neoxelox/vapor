@@ -36,8 +36,8 @@
 # --video  --skip-build  --json <path>  --wait <seconds>
 # --previous <installer>
 #
-# `--previous` gives the installer of an older build, for the scenario
-# of an update and its rollback. Without it that scenario is a skip.
+# `--previous` gives the installer of an older build, for the scenarios
+# of an update and its rollback. Without it those scenarios are a skip.
 #
 # A Mac has two places for guests, and every checkout shares them. A
 # run or a `--guest` that finds its place taken waits in a queue;

@@ -1,14 +1,14 @@
 //! An update of the install and its rollback: the installer of an
 //! older build, the installer of this build over it, and the older one
 //! again over that one. Each install keeps one set of jobs, one login
-//! item, the command, the settings, and the synced files, and the next
-//! start of the app runs the build that is installed.
+//! item, the command, the settings, and the synced files, and the app
+//! that runs starts itself again as the build that is installed.
 
 use std::fs;
 use std::time::Duration;
 
 use serde_json::Value;
-use vapor_e2e::wait::wait_until;
+use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::install as names;
 use vapor_shared::constants::runtime::{
@@ -19,20 +19,56 @@ use vapor_shared::constants::service::{
 };
 
 use super::app::CLOSE_BUTTON;
+use super::menu;
+use super::uninstall::settings_window;
 use crate::scenario::{
     APP_PATH, CLI_PATH, CLOUD_ROOT, Ctx, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT, MAIN_WINDOW,
-    MENU_QUIT, PROCESS_TIMEOUT, SIDEBAR_DIAGNOSTICS, Scenario,
+    MENU_QUIT, MENU_SETTINGS, MENU_STATE_ACTION, PROCESS_TIMEOUT, SETTINGS_UNINSTALL,
+    SIDEBAR_DIAGNOSTICS, Scenario,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
-    vec![Scenario {
-        id: "V143",
-        name: "update-and-rollback",
-        proves: "an install of this build over an older one, and of the older one over this one, each leave the two jobs of Vapor from their two files and no other, running the installed build with the app still open, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing; after Quit and an open, one process of the app runs the installed build",
-        guest: GuestKind::Update,
-        run: update_and_rollback,
-    }]
+    vec![
+        Scenario {
+            id: "V143",
+            name: "update-and-rollback",
+            proves: "an install of this build over an older one, and of the older one over this one, each make the app that runs start itself again as the installed build, with no quit, no open, and no window, and leave the two jobs of Vapor from their two files and no other, running the installed build, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing; the same holds after Quit and an open",
+            guest: GuestKind::Update,
+            run: update_and_rollback,
+        },
+        Scenario {
+            id: "V153",
+            name: "update-waits-for-window",
+            proves: "with the main window or Settings open, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes",
+            guest: GuestKind::Update,
+            run: update_waits_for_window,
+        },
+        Scenario {
+            id: "V154",
+            name: "update-keeps-sync-stopped",
+            proves: "after `vapor service stop`, an install makes the app start itself again and starts no daemon, and Start sync then runs the installed build; an app that is moved away and back stays the process that it was",
+            guest: GuestKind::Update,
+            run: update_keeps_sync_stopped,
+        },
+    ]
 }
+
+/// How long the app takes to start itself again after an install. macOS
+/// tells it about the change of its bundle some seconds later.
+const APP_UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longer than the app waits for macOS to report a change of its bundle.
+const APP_STAYS: Duration = Duration::from_secs(12);
+
+/// Longer than one tick of the supervisor, which starts a daemon that
+/// is meant to run.
+const DAEMON_STAYS_DOWN: Duration = Duration::from_secs(HEALTH_TICK_INTERVAL_SECONDS + 10);
+
+/// What the app logs when it starts the installed build, and when it
+/// waits for its user first.
+const STARTS_ITSELF_LINE: &str = "starting the installed build";
+const WAITS_LINE: &str = "the app starts again when it is not in use";
+const LAUNCHED_LINE: &str = "Vapor app launched";
 
 /// How long an install takes to reach the daemon while the app is
 /// open. The supervisor looks at its own binary once in each health
@@ -83,11 +119,7 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("older")?;
 
     for (step, back) in [("update", false), ("rollback", true)] {
-        let (from, to) = if back {
-            (&newer, &older)
-        } else {
-            (&older, &newer)
-        };
+        let to = if back { &older } else { &newer };
         let apps = app_processes(ctx)?;
         let set_aside_before = set_aside(ctx, None)?;
         let set_aside_of_schema = set_aside(ctx, Some(schema))?;
@@ -99,26 +131,13 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
         } else {
             ctx.install()?;
         }
+        started_itself_again(ctx, step, &apps)?;
+        // Before a click changes the screen.
+        ctx.shot(&format!("{step}-app-started-itself"))?;
         wait_daemon_build(ctx, to)?;
         installed_as(ctx, step, to)?;
-        let now = app_processes(ctx)?;
-        if !now.is_empty() && now == apps {
-            ctx.note(format!(
-                "after the {step}, the app that runs is the process from before the install ({from})"
-            ));
-        } else {
-            ctx.note(format!(
-                "after the {step}, the processes of the app are {now:?}; before the install they were {apps:?}"
-            ));
-        }
-        match shown_build(ctx) {
-            Ok(shown) => ctx.note(format!(
-                "after the {step}, Diagnostics of the open app shows `{shown}`; the installed build is {to}"
-            )),
-            Err(failure) => ctx.note(format!(
-                "after the {step}, Diagnostics of the open app could not be read: {failure}"
-            )),
-        }
+        shows_build(ctx, step, to)?;
+        let itself = app_processes(ctx)?;
         configuration_kept(ctx, step, &configuration)?;
         keeps_syncing(ctx, step, &mut files)?;
 
@@ -168,16 +187,12 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
             reopened.len()
         );
         ensure!(
-            !apps.contains(&reopened[0]),
-            "after the {step} and a quit, the app process from before the install still runs"
+            !itself.contains(&reopened[0]),
+            "after the {step} and a quit, the app process from before the quit still runs"
         );
-        let shown = shown_build(ctx)?;
-        ensure!(
-            names_build(&shown, to),
-            "after the {step} and an open, Diagnostics shows `{shown}`; the installed build is {to}"
-        );
-        wait_daemon_build(ctx, to)?;
         let again = format!("{step}-open-again");
+        shows_build(ctx, &again, to)?;
+        wait_daemon_build(ctx, to)?;
         installed_as(ctx, &again, to)?;
         configuration_kept(ctx, &again, &configuration)?;
         keeps_syncing(ctx, &again, &mut files)?;
@@ -190,11 +205,179 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+fn update_waits_for_window(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (older, newer) = older_build_runs(ctx)?;
+
+    ctx.open_main_window()?;
+    let apps = app_processes(ctx)?;
+    let waits = app_log_lines(ctx, WAITS_LINE)?;
+    ctx.install()?;
+    waits_for_its_window(ctx, "main window", &apps, waits, MAIN_WINDOW)?;
+    ctx.shot("main-window-open")?;
+    ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+    started_itself_again(ctx, "close of the main window", &apps)?;
+    shows_build(ctx, "close of the main window", &newer)?;
+    ctx.shot("main-window-closed")?;
+
+    // Settings alone gives the app no Dock icon.
+    ctx.click_menu_item(MENU_SETTINGS)?;
+    ctx.app().wait_for(SETTINGS_UNINSTALL, None)?;
+    let settings = settings_window(ctx)?;
+    let apps = app_processes(ctx)?;
+    let waits = app_log_lines(ctx, WAITS_LINE)?;
+    ctx.install_previous()?;
+    waits_for_its_window(ctx, "Settings", &apps, waits, &settings)?;
+    ctx.shot("settings-open")?;
+    ctx.app().click(CLOSE_BUTTON, Some(&settings))?;
+    started_itself_again(ctx, "close of Settings", &apps)?;
+    shows_build(ctx, "close of Settings", &older)
+}
+
+fn update_keeps_sync_stopped(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (_, newer) = older_build_runs(ctx)?;
+    ctx.vapor_ok("service stop")?;
+    wait_until(PROCESS_TIMEOUT, "the daemon to stop", || {
+        !ctx.process_runs("vapord")
+    })?;
+
+    let apps = app_processes(ctx)?;
+    ctx.install()?;
+    started_itself_again(ctx, "update", &apps)?;
+    hold_for(
+        DAEMON_STAYS_DOWN,
+        "no daemon runs after the update, because the user stopped it",
+        || !ctx.process_runs("vapord"),
+    )?;
+    let reason = ctx.copy.get("sync_state_stopped_detail")?.to_string();
+    menu::expect_status(ctx, "sync_state_stopped_label", &reason, "stopped")?;
+    ctx.close_menu()?;
+
+    // A move by hand is no install.
+    let apps = app_processes(ctx)?;
+    let aside = "/Applications/Vapor aside.app";
+    ctx.guest
+        .sh_ok(&format!("sudo mv '{APP_PATH}' '{aside}'"))?;
+    let stays = hold_for(
+        APP_STAYS,
+        "the app that was moved away to stay the one process",
+        || app_processes(ctx).is_ok_and(|now| now == apps),
+    );
+    ctx.guest
+        .sh_ok(&format!("sudo mv '{aside}' '{APP_PATH}'"))?;
+    stays?;
+    hold_for(
+        APP_STAYS,
+        "the app that was moved back to stay the one process",
+        || app_processes(ctx).is_ok_and(|now| now == apps),
+    )?;
+
+    ctx.click_menu_item(MENU_STATE_ACTION)?;
+    wait_daemon_build(ctx, &newer)
+}
+
+/// The older build with one profile, its app, and its daemon. Gives the
+/// versions of the older build and of this one.
+fn older_build_runs(ctx: &mut Ctx) -> Result<(String, String), Failure> {
+    ctx.install_previous()?;
+    let older = app_version(ctx)?;
+    let newer = ctx.build.version.clone();
+    ensure!(
+        older != newer,
+        "the older installer holds this build, {newer}, so nothing would be updated"
+    );
+    ctx.set_profile()?;
+    ctx.launch_app()?;
+    ctx.wait_service_running()?;
+    wait_daemon_build(ctx, &older)?;
+    Ok((older, newer))
+}
+
+// -- The app that starts itself again -----------------------------------
+
+/// Waits until one process of the app runs that is none of `before`,
+/// with its menu bar item and no window. Notes how long the menu bar
+/// had no item of Vapor, from the log of the app.
+fn started_itself_again(ctx: &mut Ctx, step: &str, before: &[u32]) -> Result<(), Failure> {
+    ensure!(
+        before.len() == 1,
+        "before the {step}, the app runs as {before:?}, expected one process"
+    );
+    let mut now = Vec::new();
+    wait_until(
+        APP_UPDATE_TIMEOUT,
+        &format!("the app to start itself again after the {step}"),
+        || {
+            now = app_processes(ctx).unwrap_or_default();
+            now.len() == 1 && now != before
+        },
+    )
+    .map_err(|failure| Failure::new(format!("{failure}; it runs as {now:?}, before {before:?}")))?;
+    ctx.wait_menu_bar_item()?;
+    let windows: Vec<String> = ctx
+        .app()
+        .tree()?
+        .iter()
+        .filter(|node| node.role == "AXWindow")
+        .map(|node| node.title.clone().unwrap_or_default())
+        .collect();
+    ensure!(
+        windows.is_empty(),
+        "after the {step}, the app that started itself shows the windows {windows:?}"
+    );
+
+    let log = ctx.app_log()?;
+    let at = |line: Option<&str>| -> Option<u64> { line?.split_whitespace().next()?.parse().ok() };
+    let old = at(log
+        .lines()
+        .rev()
+        .find(|line| line.contains(STARTS_ITSELF_LINE)));
+    let new = at(log.lines().rev().find(|line| line.contains(LAUNCHED_LINE)));
+    match (old, new) {
+        (Some(old), Some(new)) if new >= old => ctx.note(format!(
+            "after the {step}, the new app launched {} ms after the old one asked for it",
+            new - old
+        )),
+        _ => ctx.note(format!(
+            "after the {step}, the log of the app does not say when it started itself"
+        )),
+    }
+    Ok(())
+}
+
+/// The app says in its log that the installed build waits, and then it
+/// stays the process that it was, with its window.
+fn waits_for_its_window(
+    ctx: &Ctx,
+    what: &str,
+    before: &[u32],
+    lines: usize,
+    window: &str,
+) -> Result<(), Failure> {
+    wait_until(
+        APP_UPDATE_TIMEOUT,
+        &format!("the app to find the installed build with the {what} open"),
+        || app_log_lines(ctx, WAITS_LINE).is_ok_and(|now| now > lines),
+    )?;
+    hold_for(
+        APP_STAYS,
+        &format!("the app to stay one process with the {what} open"),
+        || app_processes(ctx).is_ok_and(|now| now == before) && ctx.app().exists(window, None),
+    )
+}
+
+fn app_log_lines(ctx: &Ctx, text: &str) -> Result<usize, Failure> {
+    Ok(ctx
+        .app_log()?
+        .lines()
+        .filter(|line| line.contains(text))
+        .count())
+}
+
 // -- What an install leaves ---------------------------------------------
 
-/// What an install of `version` leaves, whichever build of the app is
-/// open: the app, one set of jobs that runs that build, the command,
-/// and one login item.
+/// What an install of `version` leaves: the app, one set of jobs that
+/// runs that build with no crash counted, the command, and one login
+/// item.
 fn installed_as(ctx: &Ctx, step: &str, version: &str) -> Result<(), Failure> {
     let app = app_version(ctx)?;
     ensure!(
@@ -213,6 +396,10 @@ fn installed_as(ctx: &Ctx, step: &str, version: &str) -> Result<(), Failure> {
     ensure!(
         service["status"] == STATUS_RUNNING && service["supervisorInstalled"] == true,
         "after the {step}, `vapor service status` gives {service}"
+    );
+    ensure!(
+        service["crashLoop"]["consecutiveCrashes"] == 0,
+        "after the {step}, `vapor service status` counts a crash: {service}"
     );
     let link = ctx.guest.sh_ok(&format!("readlink '{CLI_PATH}'"))?;
     ensure!(
@@ -413,6 +600,16 @@ fn app_processes(ctx: &Ctx) -> Result<Vec<u32>, Failure> {
         .lines()
         .filter_map(|line| line.trim().parse().ok())
         .collect())
+}
+
+/// Diagnostics of the app names the build `version`.
+fn shows_build(ctx: &Ctx, step: &str, version: &str) -> Result<(), Failure> {
+    let shown = shown_build(ctx)?;
+    ensure!(
+        names_build(&shown, version),
+        "after the {step}, Diagnostics shows `{shown}`; the installed build is {version}"
+    );
+    Ok(())
 }
 
 /// The build that Diagnostics of the open app shows, which is the code

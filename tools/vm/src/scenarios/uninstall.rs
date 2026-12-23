@@ -729,7 +729,7 @@ fn uninstall_in_settings_partly(ctx: &mut Ctx) -> Result<(), Failure> {
 
 /// The window that shows "Uninstall Vapor…", as a selector of its title,
 /// which macOS gives it.
-fn settings_window(ctx: &Ctx) -> Result<String, Failure> {
+pub(super) fn settings_window(ctx: &Ctx) -> Result<String, Failure> {
     let nodes = ctx.app().tree()?;
     let id = SETTINGS_UNINSTALL.trim_start_matches("id=");
     let title = nodes

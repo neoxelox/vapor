@@ -85,21 +85,6 @@ Exit gate:
       that `vapor uninstall` removes that app from a terminal that has
       no permission for App Management. macOS protects a notarized app
       with it, and whether it stops root is not known.
-- [ ] M5-8 An install does not end the app that runs. Tier VM `V143`
-      installs a build over another one with the app open. The daemon
-      and the CLI are the installed build within about a minute,
-      through the supervisor, but the app process keeps the code of
-      the build before until the user quits it or logs out, and that
-      app drives the new CLI. The options:
-      1. `must-close` in the distribution of the installer: the
-         Installer asks the user to quit Vapor first, and Quit also
-         stops the daemon, so sync stops until Vapor opens again.
-      2. The app sees its own bundle replaced, as the supervisor sees
-         its binary, and starts itself again. The daemon goes on.
-      3. No change.
-      The owner decides. Until then `V143` notes the build that the
-      open app shows, and asserts the installed build only after Quit
-      and an open.
 
 Exit gate:
 

@@ -81,7 +81,7 @@ passes() {
 the_first_installer_passes() {
   gate first "$TEST_ROOT/gh:$PATH" true "" '[[]]'
   passes ""
-  [[ "$said" == *"Tier VM skipped its scenario of an update"* ]] || fail "the skip has no name: $said"
+  [[ "$said" == *"Tier VM skipped its scenarios of an update"* ]] || fail "the skip has no name: $said"
 }
 
 an_installer_that_the_gate_lacks_stops_it() {

@@ -24,8 +24,8 @@ surface produced by `core/platform/service::macos`.
   developer. macOS honours it when the app and the job's program carry
   a signature of one team. An unsigned build carries the key and shows
   no difference. A job file of an older version gets the key at the
-  next install, which the app runs at each of its starts; a daemon
-  that runs is restarted one time for it.
+  next install, which the app runs at each of its starts but the one
+  after an update; a daemon that runs is restarted one time for it.
 
 ### Execution policy
 
@@ -221,11 +221,43 @@ supervisor sees that its own binary was replaced and ends itself;
 launchd starts the new one, which stops a daemon of the old build and
 starts the new daemon. So the CLI, the daemon, and the supervisor run
 the same version within about a minute of an install, with no step by
-the user. The app that runs keeps the build before until the user quits
-it. Tier VM `V143` installs a build over an older one and rolls back,
-with the app open, and checks after each install that the two job
+the user. Tier VM `V143` installs a build over an older one and rolls
+back, with the app open, and checks after each install that the two job
 files, the two jobs, and the login item are one set
 (`docs/development/vm-verification.md`, "An update and its rollback").
+
+The app that runs starts itself again after an install. It restarts
+nothing else:
+
+- macOS tells the app when a file of its bundle changes (one FSEvents
+  stream on the path of the bundle, no timer). The app then compares
+  the code hash of the bundle with the one it read at its start.
+- Another hash with a valid seal is another build that is complete: the
+  seal names every file, so a bundle that the Installer still writes
+  does not pass. The app also asks for the identifier `sh.arn.vapor`.
+  This is no trust check. Whoever can write the bundle already runs at
+  the next login.
+- The app waits while a window or its menu is open, a sign-in waits for
+  the browser, or "Uninstall Vapor…" asks or runs.
+- It opens the bundle as a new instance with the argument
+  `--after-update <process id>`, and ends when macOS has started it.
+  The new app waits for that process to end, up to 10 seconds, before
+  it reads or shows anything. When the start fails, the old app goes on
+  and tries again at the next change of the bundle.
+- It is not Quit, so no daemon stops. The new app also runs no `vapor
+  service bootstrap`, which every other start of the app does: the
+  supervisor brings the new daemon, and a daemon that the user stopped
+  stays stopped. The price: the two job files get the definition of
+  the new build at the next ordinary start of the app, at login or
+  after Quit. Until then the new daemon and the new supervisor run
+  under the old definition, so a build that changes a job definition
+  must still work under the one before.
+
+With no profile yet, the app starts the daemon when a terminal adds the
+first one, as after every other start.
+
+A bundle that is moved away, removed, or replaced by the same build
+starts nothing.
 
 The `--full` e2e run installs both jobs, kills the daemon, and asserts
 the supervisor alone brings it back.

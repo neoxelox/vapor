@@ -2,13 +2,15 @@ import AppKit
 import VaporCore
 import VaporShell
 
-/// What SwiftUI has no scene for: the menu bar item and the alerts of
-/// "Uninstall Vapor…", which live as long as the app does.
+/// What SwiftUI has no scene for: the menu bar item, the alerts of
+/// "Uninstall Vapor…", and the start after an update, which live as long
+/// as the app does.
 @MainActor
 final class VaporAppDelegate: NSObject, NSApplicationDelegate {
   var viewModel: AppShellViewModel?
   private var statusItemController: StatusItemController?
   private var uninstallAlerts: UninstallAlerts?
+  private var updateRestart: UpdateRestart?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     guard let viewModel else {
@@ -28,6 +30,11 @@ final class VaporAppDelegate: NSObject, NSApplicationDelegate {
       viewModel: viewModel, icons: icons,
       statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength))
     uninstallAlerts = UninstallAlerts(viewModel: viewModel)
+    if let build = VaporMain.build {
+      updateRestart = UpdateRestart(viewModel: viewModel, build: build) {
+        [weak statusItemController] in statusItemController?.isMenuOpen == true
+      }
+    }
   }
 
   /// A start of Vapor while it runs, from Finder or Spotlight, opens the
