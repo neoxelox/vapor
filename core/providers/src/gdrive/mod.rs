@@ -7754,10 +7754,12 @@ fn unparsable(what: &str, error: &serde_json::Error) -> ProviderError {
 }
 
 /// `head`, and the reason code of Drive after it when it is one: a word
-/// of letters, as `insufficientFilePermissions` is.
+/// of 64 letters at most, as `insufficientFilePermissions` is.
 fn with_reason(head: &str, reason: Option<&str>) -> String {
     match reason {
-        Some(code) if !code.is_empty() && code.chars().all(|c| c.is_ascii_alphabetic()) => {
+        Some(code)
+            if (1..=64).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
             format!("{head}: {code}")
         }
         _ => head.to_string(),

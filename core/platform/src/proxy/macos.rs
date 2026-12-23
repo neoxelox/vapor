@@ -302,6 +302,13 @@ extern "C" fn release_slot(info: *const c_void) {
     unsafe { Arc::decrement_strong_count(info as *const Slot) };
 }
 
+/// The name that the system gives `error`: its domain and its number.
+/// Its description can quote the script, which a server of the network
+/// wrote.
+fn named(error: &CFError) -> String {
+    format!("the error {} of {}", error.code(), error.domain())
+}
+
 extern "C" fn answered(client: *mut c_void, proxies: CFArrayRef, error: CFErrorRef) {
     // SAFETY: `client` is the slot the context named, held alive by
     // the count of CFNetwork for the time of the callback.
@@ -309,7 +316,7 @@ extern "C" fn answered(client: *mut c_void, proxies: CFArrayRef, error: CFErrorR
     let answer = if !error.is_null() {
         // SAFETY: a non-null error that the callback lends.
         let error = unsafe { CFError::wrap_under_get_rule(error) };
-        ScriptAnswer::Failed(error.description().to_string())
+        ScriptAnswer::Failed(named(&error))
     } else if proxies.is_null() {
         ScriptAnswer::Failed("the script gave no list".to_string())
     } else {
@@ -466,5 +473,28 @@ mod tests {
         let slot: Slot = Mutex::new(None);
         let answer = wait_for_answer(&slot, Duration::from_secs(60), Instant::now, |_| false);
         assert!(matches!(answer, ScriptAnswer::Failed(_)), "{answer:?}");
+    }
+
+    /// The description of an error of the system can quote the script.
+    #[test]
+    fn a_failure_of_the_system_is_named_by_its_domain_and_number() {
+        use core_foundation::error::{CFErrorCreate, kCFErrorLocalizedDescriptionKey};
+        // SAFETY: the key is a constant string of the system.
+        let key = unsafe { CFString::wrap_under_get_rule(kCFErrorLocalizedDescriptionKey) };
+        let quoted = CFString::new("the text of the script");
+        let details = CFDictionary::from_CFType_pairs(&[(key, quoted)]);
+        let domain = CFString::new("kCFErrorDomainCFNetwork");
+        // SAFETY: the domain and the details live for the call, which
+        // retains them, and the caller owns the error that comes back.
+        let error = unsafe {
+            CFError::wrap_under_create_rule(CFErrorCreate(
+                std::ptr::null(),
+                domain.as_concrete_TypeRef(),
+                308,
+                details.as_concrete_TypeRef(),
+            ))
+        };
+        assert_eq!(error.description().to_string(), "the text of the script");
+        assert_eq!(named(&error), "the error 308 of kCFErrorDomainCFNetwork");
     }
 }
