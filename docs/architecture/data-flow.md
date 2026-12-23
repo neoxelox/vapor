@@ -197,7 +197,10 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    cloud object of such a row by a move. When one side put a folder in the
    place of the file, or the other way round, the user is asked. A removal
    that comes under the rule marks the row itself, so it does not matter
-   whether a scan came before the end of the rule. A rule can hide one kind
+   whether a scan came before the end of the rule. The ids of a hidden
+   folder and of the folders in it go with the mark. The feed reports a
+   removal of such a folder while nobody listens, and with the old id a file
+   in it would wait for that report when the rule goes. A rule can hide one kind
    only: `build/` hides a folder, here or in the cloud, and the row of the
    file `build` stays evidence. Google Drive can hold both under one name,
    and its listing shows one of them. The other one did not leave the cloud
@@ -990,7 +993,13 @@ delete keeps the usual rule (refused, and the newer remote content
 downloaded, when the remote changed since the last sync). A directory
 delete that still finds children waits while any of them has queued
 work, and keeps the directory once the children that remain exist
-locally again, which is what stops an expansion loop. A subfolder counts
+locally again or stay in the cloud, which is what stops an expansion
+loop. An entry that a rule hides, and that the index does not know as
+synced, stays while the folder of its hidden name is on this device. When
+that folder is gone too, `two-way` still keeps each hidden file with the
+folders that hold it, and a `push-only` mirror removes the folder whole.
+The expansion and the deletion of the entry ask the same function, so
+neither waits for the other. A subfolder counts
 by the files that it holds: the index has no row for each folder that
 this device synced (a folder that a move made has none until a scan
 sees it), so an empty folder is no evidence of another device. That is
@@ -2684,10 +2693,19 @@ say which reading is right. The rules:
   the cloud folder holds under other capitals, and cannot hold twice, is
   the third case: the question names both, and is one question for a
   folder with all that it holds (§Directory and symlink semantics). It
-  closes at the walk of the name, with no wait for a whole scan. The question
+  closes at the walk of the name, with no wait for a whole scan. The fourth
+  case is a file here whose name a cloud folder has that an ignore rule
+  hides (`build/` and a file `build`). The upload cannot take the name,
+  and no answer may touch a folder that the user hid. The scan queues no
+  upload for such a file, and a save of it asks the cloud one time and
+  walks nothing. A removal of the file here leaves the folder alone, in
+  `push-only` too. A `type-mismatch` question that was open when the rule
+  came ends at that scan, and an answer to it moves and removes nothing. The
+  question
   says on which side the file is. Nothing waits for the answer: the
   file stays on its side only and the
-  question is the user's notice. A rename fixes it, after which the
+  question is the user's notice. A rename fixes it (or, for a hidden
+  folder, another rule), after which the
   next whole-scope walk finds the name gone and withdraws the
   question (a walk decides that when it has seen the whole scope, not
   after each slice of it). A question under a folder that the walk did

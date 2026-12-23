@@ -9365,3 +9365,50 @@ fn a_folder_deletion_whose_look_is_out_does_not_expand_after_the_question_opens_
         0
     );
 }
+
+/// A rule hides a synced folder, and the cloud loses the folder in that
+/// time. The feed says so while nobody listens, and it never says it again.
+/// When the rule goes, the files go up with no wait for that word. A folder
+/// that both sides still have gets its id back.
+#[test]
+fn a_hidden_folder_that_left_the_cloud_goes_up_with_no_wait_for_news() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("media/deep/b.txt", b"synced"), ("music/c.txt", b"synced")],
+    );
+    device.start();
+    device.converge();
+    let filter = device.runtime().path_filter.clone().expect("a filter");
+    let id_of = |device: &Device, folder: &str| {
+        let folder = device.local(folder);
+        let state_db = device.runtime().state_db();
+        state_db.synced_folder_id(&folder).expect("id")
+    };
+    let known = id_of(&device, "music");
+    assert!(known.is_some());
+
+    let rules = device.local(".vaporignore");
+    std::fs::write(&rules, "media/\nmusic/\n").expect("rules");
+    filter.request_reload();
+    device.converge();
+    assert!(filter.should_ignore_kind(&device.local("media"), true));
+    device.cloud.remove_folder("media");
+    device.converge();
+
+    std::fs::write(&rules, "").expect("rules");
+    filter.request_reload();
+    let the_rule_goes = device.now_ms;
+    device.converge();
+    let took = Duration::from_millis(device.now_ms - the_rule_goes);
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("media/deep/b.txt")).expect("in the cloud again"),
+        b"synced"
+    );
+    assert!(device.local("media/deep/b.txt").is_file());
+    assert!(
+        took < crate::folder_waits::LONGEST,
+        "the file went up after {took:?}"
+    );
+    device.scan();
+    assert_eq!(id_of(&device, "music"), known, "the id is back");
+}

@@ -16,6 +16,9 @@
 //! made a moment before. The name of a folder is one question, whatever
 //! the folder holds.
 //!
+//! A file here has no name in the cloud either when a cloud folder that
+//! an ignore rule hides has that very name.
+//!
 //! Nothing is at stake but the user's awareness, so the question
 //! has one answer, `skip`, which stops the asking; the fix is a rename,
 //! after which the walk finds the name gone and withdraws the
@@ -120,6 +123,17 @@ impl UnsyncableName {
         }
     }
 
+    /// A file here whose name a folder in the cloud has, and an ignore
+    /// rule hides that folder.
+    pub fn taken_by_a_hidden_folder(path: &Path) -> Self {
+        Self {
+            shown_path: path.to_path_buf(),
+            reason: "the cloud has a folder of this name, which an ignore rule hides".to_string(),
+            in_the_cloud: false,
+            taken_by: None,
+        }
+    }
+
     pub fn not_utf8(path: &Path) -> Self {
         Self {
             shown_path: PathBuf::from(path.to_string_lossy().into_owned()),
@@ -180,6 +194,13 @@ pub fn freed_by<'a>(
         .map(|(name, _)| name)
 }
 
+/// Whether the user is asked about the name at `path`, or answered that
+/// they want to hear no more of it.
+pub fn was_told(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
+    Ok(state_db.open_decision(DECISION_KIND, Some(path))?.is_some()
+        || state_db.decision_answered(DECISION_KIND, path, OPTION_SKIP)?)
+}
+
 pub fn question(name: &UnsyncableName) -> String {
     if name.in_the_cloud {
         return format!(
@@ -201,7 +222,7 @@ pub fn question(name: &UnsyncableName) -> String {
         );
     }
     format!(
-        "{} cannot be synced: {}. It stays on this device only. Rename it and it syncs; choose \
+        "{} cannot be synced: {}. It does not go to the cloud. Rename it and it syncs; choose \
          skip to stop being asked about it.",
         name.shown_path.display(),
         name.reason

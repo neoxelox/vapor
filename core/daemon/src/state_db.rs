@@ -3005,6 +3005,11 @@ impl DurableStateDb {
     /// file which is gone from here was not removed here: the row stays
     /// evidence for a removal in the cloud. Where a rule hides the file
     /// too, the rule decides.
+    ///
+    /// The ids of the folders that a rule hides go. The changes feed says
+    /// what became of such a folder while nobody listens, and work under a
+    /// known folder that left the cloud waits for that word. A walk writes
+    /// the id again when the folder is on both sides with no rule on it.
     pub fn mark_hidden_rows(
         &mut self,
         path: &Path,
@@ -3031,6 +3036,13 @@ impl DurableStateDb {
                 by == HiddenBy::IgnoreRule
             ],
         )?;
+        if under && by == HiddenBy::IgnoreRule {
+            transaction.execute(
+                "DELETE FROM sync_folders
+                 WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)",
+                params![path_text, lower, upper],
+            )?;
+        }
         let mut records = match under {
             true => upload_records_under(&transaction, &lower, &upper)?,
             false => Vec::new(),

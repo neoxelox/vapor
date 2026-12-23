@@ -1534,6 +1534,18 @@ impl ReconcileWalker {
             .cloud_folder_holds_what_is_left_out(local_path)
     }
 
+    /// The user hears of the file at `local_path`, whose name a cloud
+    /// folder has that a rule hides. This is the reason that counts, also
+    /// when the listing named the file for another one.
+    fn name_is_taken_by_a_hidden_folder(&mut self, local_path: &Path) {
+        self.unsyncable_names
+            .retain(|name| name.shown_path != local_path);
+        self.unsyncable_names
+            .push(crate::unsyncable::UnsyncableName::taken_by_a_hidden_folder(
+                local_path,
+            ));
+    }
+
     /// The entries on this device that an ignore rule hid from this
     /// walk so far; the count starts again from zero.
     pub fn take_ignored_local_entries(&mut self) -> u64 {
@@ -2064,6 +2076,9 @@ impl ReconcileWalker {
         let mut pairs: BTreeMap<String, EntryPair> = BTreeMap::new();
         // Names that an ignore rule kept out of this comparison.
         let mut hidden: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // The cloud folders among them: a file here cannot go up under
+        // such a name.
+        let mut hidden_cloud_folders: BTreeSet<String> = BTreeSet::new();
         // The local names that are on another volume than the root, as
         // this folder tells two names apart: folded where its volume
         // folds them. The cloud entry of such a name is left out with
@@ -2419,7 +2434,11 @@ impl ReconcileWalker {
             // Remote entries are judged by the local path they would
             // converge onto, so one rule set governs both directions.
             let is_folder = entry.kind == vapor_providers::RemoteEntryKind::Directory;
-            if self.ignores(&directory.join(&name), is_folder)
+            let is_ignored = self.ignores(&directory.join(&name), is_folder);
+            if is_ignored && is_folder {
+                hidden_cloud_folders.insert(name.clone());
+            }
+            if is_ignored
                 || (!on_another_volume.is_empty()
                     && on_another_volume.contains(&as_this_folder_reads(&name)))
             {
@@ -2590,7 +2609,8 @@ impl ReconcileWalker {
         // a name left out of the cloud listing or of this pass, an
         // alias, a file set aside) keeps its question, and so does a
         // question asked after the cloud listing was read: the listing
-        // can be older than what the question is about.
+        // can be older than what the question is about. A file here whose
+        // name a hidden cloud folder has gets a question of its own.
         for (id, path) in state_db.open_decisions_under(
             crate::type_mismatch::DECISION_KIND,
             directory,
@@ -2606,8 +2626,10 @@ impl ReconcileWalker {
             };
             let wanted = as_this_folder_reads(name);
             let is_wanted = |other: &String| as_this_folder_reads(other) == wanted;
+            let has_a_question_of_its_own = hidden_cloud_folders.iter().any(is_wanted)
+                && sides.get(&wanted).is_some_and(|found| found.file_here);
             if self.outside_the_pass(directory, name)
-                || hidden.iter().any(is_wanted)
+                || (hidden.iter().any(is_wanted) && !has_a_question_of_its_own)
                 || left_out.iter().any(is_wanted)
                 || skipped_aliases.iter().any(is_wanted)
                 || set_aside_names.contains(&wanted)
@@ -2644,13 +2666,24 @@ impl ReconcileWalker {
             if skipped_aliases.contains(&name) {
                 continue;
             }
+            let local_path = directory.join(&name);
+            // A cloud folder that a rule hides has the name of this file.
+            // An upload cannot take the name, and no answer of the user
+            // may touch a folder that they hid: they are told, and can
+            // rename the file or change the rule.
+            let has_no_name_in_the_cloud = sync_mode.allows_local_to_remote()
+                && pair.remote.is_none()
+                && pair.local.as_ref().is_some_and(|local| !local.is_dir)
+                && hidden_cloud_folders.contains(&name);
             // The cloud holds two objects of the name, and the one that the
             // listing shows is hidden by a rule. That says nothing about
             // the other one, so what is here is neither removed nor sent.
             if pair.remote.is_none() && hidden.contains(&name) && shown_in_part.contains(&name) {
+                if has_no_name_in_the_cloud {
+                    self.name_is_taken_by_a_hidden_folder(&local_path);
+                }
                 continue;
             }
-            let local_path = directory.join(&name);
             // A folder here that has unknown ignore rules, or holds a
             // folder that does, is entered and nothing else: a removal
             // or a file at its name would take along what a rule may
@@ -2914,6 +2947,8 @@ impl ReconcileWalker {
                             // The executor's own guard still gets its
                             // say.
                             batch.push((local_path, PendingIntentKind::ApplyRemoteDelete, now));
+                        } else if has_no_name_in_the_cloud {
+                            self.name_is_taken_by_a_hidden_folder(&local_path);
                         } else {
                             batch.push((local_path, PendingIntentKind::Upload, now));
                         }
@@ -7517,6 +7552,26 @@ mod tests {
             walker.take_type_mismatches_gone(),
             Vec::<i64>::new(),
             "ignored"
+        );
+
+        // Not so for a file here whose name a hidden cloud folder has: the
+        // walk tells that the file cannot go up.
+        let mut fixture = Fixture::new();
+        let name = fixture.local_root.join("build");
+        put(&name, Some(false));
+        put(&fixture.cloud_root.join("build"), Some(true));
+        let id = ask(&mut fixture, &name);
+        let filter = Arc::new(
+            crate::fs_events::SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ),
+        );
+        let mut walker = walk_and_keep(&mut fixture, SyncMode::TwoWay, Some(filter));
+        assert_eq!(
+            walker.take_type_mismatches_gone(),
+            vec![id],
+            "a hidden cloud folder"
         );
 
         let mut fixture = Fixture::new();
