@@ -223,6 +223,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Tooling / CI
 
+- The unit tests take less time: a test build optimizes the crates that compile the ignore rules, which each test of the daemon makes again. The builds that ship are as before.
 - Lint checks the dependencies (`cargo deny`: advisories, licenses, sources). Its first run found advisories in rustls, rustls-webpki, webpki-roots, and the SQLite that rusqlite bundles; all four are updated.
 - A release goes through a pull request: `scripts/version.sh` commits it on a branch of its own, the gate tests that commit, and `scripts/version.sh tag` tags the commit of the merge. Release preflight refuses a tag on any other commit.
 - Tier 1 is faster, on Windows most of all: the script tests run their cases side by side, and the timed run no longer compiles the daemon again. A checkout with no `.git/packed-refs`, which is what CI makes, compiled it at every cargo call.

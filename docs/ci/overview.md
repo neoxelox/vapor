@@ -301,7 +301,11 @@ and the repository enforces `sha_pinning_required`:
   keys (`cargo-lint-`, `spm-lint-`, and the same for `test` and
   `build`), so the three do not overwrite each other inside one
   release run. The lint key also carries the cargo-deny version,
-  because the cache holds that binary. The SwiftPM key follows
+  because the cache holds that binary. The Rust keys follow
+  `Cargo.lock`, and in `lint.yml` and `test.yml` the root `Cargo.toml`
+  too: it holds the profile of the test builds. GitHub writes an entry
+  one time for each key, so with the old key a changed profile would
+  compile its crates again in every run. The SwiftPM key follows
   `apps/macos/Package.swift`. The `package` job of `release.yml` has
   no build cache: a job that signs builds from a clean tree.
 - `actions/upload-artifact` v4.6.2 for the Tier E2E report, the soak
