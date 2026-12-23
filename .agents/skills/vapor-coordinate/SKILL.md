@@ -266,17 +266,17 @@ What you do to keep a stage short. What the worker does is in
   main clone. Start it when the PRs are open, not when the first one is
   green: two PRs that pass alone can break each other with no conflict
   (a new field that a test of the other one does not give, a check that
-  refuses a new file of the other one), and the fix then costs no second
-  round of CI:
+  refuses a new file of the other one). The fix then goes into the push
+  of the review fixes, with no round of CI of its own:
   1. Run `git fetch origin`, and note the SHA of `origin/main`.
   2. Run `git switch --detach <main SHA>`. Start from `main` itself,
      never from the head of a PR from before its squash: a merge with
      such a commit takes an old merge base and shows conflicts that
      are not real.
-  3. For each PR that is ready, in the merge order (the line under the
+  3. For each open PR of the run, in the merge order (the line under the
      status table), run `git merge --no-edit <head SHA>`. Note each
      head, and the tree of each merge (`git rev-parse 'HEAD^{tree}'`).
-     A PR whose last checks still run can be in the run.
+     A PR whose checks or review still run can be in the run.
   4. Run `./scripts/lint.sh` and `./scripts/test.sh` on the result,
      and by name each Tier E2E scenario that the merged PRs add or
      change (`./scripts/e2e.sh --only Sxx`).
@@ -655,7 +655,8 @@ worker's claim is not evidence. Check it.
   the other stages, and correct it early. Ask for it for every stage
   that touches a rule of `AGENTS.md` §3 to §5.
 - **Scope.** A worker that needs a file outside its list must ask you
-  first. You decide, and you tell the owner of that file.
+  first. You decide, and you tell the owner of that file. The one
+  exception is the false line under `docs/` in the Coordination block.
 - **Check every PR when it opens:**
   - read the diff against the brief, the spec, and the contracts list;
   - check that the local ladder that `vapor-validate` asks for really

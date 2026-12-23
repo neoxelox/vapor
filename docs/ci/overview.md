@@ -85,7 +85,8 @@ Three things about when a run exists, and what it tests:
   touches code, and a red run can come from an earlier pull request.
 - A run of a pull request tests the merge with the `main` of the moment
   of its push. A later merge that makes a job shorter or repairs a test
-  reaches it with the next push only.
+  does not reach that run. It reaches the pull request at its next change
+  of code ("A push with the same code").
 
 ## What a job runs for a change
 
