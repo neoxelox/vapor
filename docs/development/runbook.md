@@ -33,8 +33,54 @@
 - Performance gate (the property tests at 4 000 cases each, one release-profile soak cell with SLO assertions, then the latency suite): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`; `--budgets <class>` gates the latency figures with the budgets of a class of host, `--rounds <n>` measures budgets, `--only <groups>` runs a part of the latency suite alone, `--supervisor` adds a case that installs a real service and is refused unless the host is a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`); see `docs/performance/acceptance-budgets-and-benchmark-harness.md`)
 - Fuzz targets of the parsers: `./scripts/fuzz.sh --stable` on any host (`proptest` edits the corpus, 4 000 cases for each target; `--cases <n>`, `--target <name>`); `./scripts/fuzz.sh` runs `cargo-fuzz` (`--seconds <n>`), which needs a pinned nightly toolchain that the script installs only on a GitHub-hosted runner (`--install`), so the perf gate runs it; see `docs/architecture/testing-strategy.md` (Fuzz tests)
 - Soak verification (Tier S): `./scripts/soak.sh` (`--duration`, `--seed`, `--mode`, `--load`, `--faults`, `--throttle`, `--release`, `--provider gdrive` with `--drive-prefix` for the Google Drive test account, `--status`, `--verify`; see `docs/development/soak-testing.md`)
-- Verification of the installed Mac app in a macOS virtual machine (Tier VM): `./scripts/vm.sh` (`--only Vxx`, `--keep`, `--video`, `--skip-build`, `--json`, `--list`, `--guest`, `--guest-stop`, `--setup`, `--clean`; needs Tart; see `docs/development/vm-verification.md`)
+- Verification of the installed Mac app in a macOS virtual machine (Tier VM): `./scripts/vm.sh` (`--only Vxx`, `--keep`, `--video`, `--skip-build`, `--json`, `--build-only`, `--list`, `--guest`, `--guest-stop`, `--setup`, `--clean`; needs Tart; see `docs/development/vm-verification.md`)
 - End-to-end verification of the real binaries in disposable sandboxes: `./scripts/e2e.sh` (`--only Sxx`, `--keep`, `--skip-build`, `--json`, `--list`, `--sandbox`, `--sandbox-stop`; see `docs/development/e2e-verification.md`). On a contributor's Mac the scenarios that attach a disk image skip: `./scripts/vm.sh --e2e` runs them in a macOS guest
+
+## Heavy jobs take turns
+
+Heavy jobs run in two lanes. One build job runs next to one guest run,
+and a script that takes both lanes runs alone:
+
+| Lane | Scripts |
+|---|---|
+| build | `lint.sh`, `test.sh`, `build.sh`, `fuzz.sh`, the scripts per stack, `package.sh`, the pre-commit hook |
+| guest | `vm.sh`, for the run; it builds first, as a job of the build lane |
+| both | `e2e.sh`, `soak.sh`, `perf.sh`, `release.sh` |
+
+The scripts hold the rule for every checkout of the user
+(`scripts/heavy.sh`). A job whose lane is taken waits:
+
+```
+[heavy] waits for test.sh in vapor (pid 4711): one build job next to one guest run on this machine
+[heavy] starts after 74 s
+```
+
+- Both lines go to stderr, so the output of a script stays its own.
+- Ctrl-C ends a call that waits, and leaves nothing behind.
+- The jobs get their turn in the order in which they asked. A job that
+  needs both lanes keeps none while it waits: while an older job is
+  before it in one lane, a younger one can use the other. When it is the
+  oldest one, nothing passes it.
+- A script that a heavy job starts belongs to that job and does not wait.
+- The lock is one of the kernel on two files in the user's temporary
+  directory (`vapor-heavy-guest-<uid>.lock` and
+  `vapor-heavy-build-<uid>.lock`, on Linux in `/tmp`). It is free when
+  its process ends, also after a crash. The jobs that wait have a ticket
+  in the directory `vapor-heavy-queue-<uid>` next to them, locked in the
+  same way. A file that is there blocks nothing, so there is nothing to
+  clean up.
+- What does not wait: the format scripts, `lint.sh docs`,
+  `soak.sh --status` and `--verify`, and the commands that stop
+  something (`vm.sh --guest-stop`, `vm.sh --clean`,
+  `e2e.sh --sandbox-stop`). A manual guest and a manual sandbox stay up
+  after their command, and only their build and their start are a job.
+- After a `kill -9` of the script that has the lock, its compiler or its
+  harness can still run. End it too: the next job does not wait for it.
+- A raw `cargo` or `swift` command takes no lock. Use the scripts.
+- Windows has no lock: the bash of Git for Windows has no program for it.
+
+The number of lanes is one constant in `scripts/heavy.sh`. With 1, every
+job runs alone, whatever its lane.
 
 ## Stack helpers
 
@@ -87,12 +133,19 @@ before a commit lands:
    the catalog does not hold.
 2. `./scripts/test.sh`: Tier 1 test suite for both stacks.
 
-Any failure aborts the commit. The hook does no release build and no
+The hook is one build job, so a commit waits for the build job that runs
+(see "Heavy jobs take turns"). Any failure aborts the commit. The hook does
+no release build and no
 e2e run: e2e is the contributor's step when the change needs it
 (`AGENTS.md` §8.4), and CI builds what ships from a fresh checkout.
 
 Operational notes:
 
+- A commit that waits prints the `[heavy] waits for ...` line and goes on
+  by itself. Ctrl-C ends the wait: git makes no commit, and the changes
+  stay staged. `git cherry-pick --continue` and `git merge --continue`
+  run the hook and wait the same way. `git rebase --continue` runs no
+  `pre-commit` hook, so it runs no checks either.
 - The hook lives at `.git/hooks/pre-commit` and is per-clone (git does
   not track hooks). Re-run `./scripts/hooks.sh` after a fresh clone or
   after switching machines.
@@ -109,7 +162,8 @@ Operational notes:
   `--no-verify` only with the project owner's explicit approval (see
   the commit policy in `AGENTS.md` §10).
 - An installed hook is a copy. Run `./scripts/hooks.sh` again after
-  `scripts/hooks.sh` changes.
+  `scripts/hooks.sh` changes. A hook from before the rule for heavy jobs
+  takes no lock for itself: lint and Tier 1 take it one after the other.
 
 ## Notes
 

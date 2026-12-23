@@ -30,6 +30,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export VAPOR_ENV="dev"
 
+# The loop below uses the arguments up, and the job gets them again.
+arguments=("$@")
 previous=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,6 +55,12 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# The whole gate is one job: its legs measure times, and none of them
+# waits for the job of another checkout.
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+vapor_heavy_script "guest build" "${BASH_SOURCE[0]}" ${arguments[@]+"${arguments[@]}"}
 
 step() {
   echo

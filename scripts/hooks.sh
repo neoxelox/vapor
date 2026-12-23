@@ -61,6 +61,15 @@ cat >"$PRE_COMMIT_HOOK" <<'HOOK'
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+# Every worktree of the clone runs this hook. A branch from before that
+# file has no lock to take.
+if [[ -f "$REPO_ROOT/scripts/heavy.sh" ]]; then
+  # shellcheck source=scripts/heavy.sh
+  source "$REPO_ROOT/scripts/heavy.sh"
+  vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
+fi
+
 cd "$REPO_ROOT"
 
 echo "Linting source files..."

@@ -50,6 +50,8 @@ gate() {
   local tree="$TEST_ROOT/$1" leg
   mkdir -p "$tree/scripts"
   cp "$ROOT_DIR/scripts/release.sh" "$ROOT_DIR/scripts/rollback.sh" "$tree/scripts/"
+  # The legs of this tree do nothing, so the gate is no heavy job here.
+  echo 'vapor_heavy_script() { :; }' >"$tree/scripts/heavy.sh"
   for leg in e2e format lint test soak perf vm; do
     cat >"$tree/scripts/$leg.sh" <<LEG
 #!/usr/bin/env bash

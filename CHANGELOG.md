@@ -245,6 +245,7 @@ in its pull request and in the documents under `docs/`.
 - The contributor rules name no personal or work provider instance of T3 Code. An agent uses the provider instances that the owner enabled.
 - The contributor rules and skills hold the lessons of the first coordinated project: what passes on a Mac and fails on Windows or Linux, how code that removes files is written and reviewed, in which order pull requests merge, and how the work pauses and goes on.
 - A test that never ends fails its CI job after 10 minutes, where it held the job for 45: the tests compile in a step of their own, and the step that runs them has the limit.
+- Heavy jobs take turns on a contributor's machine: one build job runs next to one guest run, and an end-to-end run, a soak, or the release gate runs alone. The scripts take a lock for all checkouts, and a job that waits says for which one. Run `./scripts/hooks.sh` again, so that the pre-commit hook takes the lock too.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

@@ -75,11 +75,19 @@ if [[ "$subcommand" != "run" ]]; then
   skip_build=1
 fi
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+# `--status` and `--verify` wait for no job: a person reads the status of
+# a soak while that soak runs.
+if [[ "$subcommand" == "run" ]]; then
+  vapor_heavy_script "guest build" "${BASH_SOURCE[0]}" "$@"
+fi
+
 # The driver links the provider crate, which takes the Google Drive
 # OAuth client from the build environment. Neither the driver nor the
 # binaries under test are built with one: a run gets it at run time.
 if [[ "$skip_build" -eq 0 || ! -x "$SOAK_BIN" ]]; then
-  env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+  vapor_heavy build env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
     cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-soak
 fi
 

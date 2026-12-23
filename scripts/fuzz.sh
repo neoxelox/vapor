@@ -70,6 +70,8 @@ needs_value() {
   fi
 }
 
+# The loop below uses the arguments up, and the job gets them again.
+arguments=("$@")
 mode="libfuzzer"
 seconds="$GATE_SECONDS"
 cases="$STABLE_CASES"
@@ -111,6 +113,9 @@ has_cargo_fuzz() {
     && [[ "$(cargo-fuzz --version 2>/dev/null)" == "cargo-fuzz $CARGO_FUZZ_VERSION" ]]
 }
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+
 if [[ "$mode" == "install" ]]; then
   # Only a runner that is thrown away after the job gets a toolchain
   # from this script. GitHub sets RUNNER_ENVIRONMENT to github-hosted on
@@ -122,11 +127,19 @@ if [[ "$mode" == "install" ]]; then
   fi
   rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
   if ! has_cargo_fuzz; then
-    cargo install cargo-fuzz --version "=$CARGO_FUZZ_VERSION" --locked
+    vapor_heavy build cargo install cargo-fuzz --version "=$CARGO_FUZZ_VERSION" --locked
   fi
   echo "[fuzz] $FUZZ_TOOLCHAIN and cargo-fuzz $CARGO_FUZZ_VERSION are installed"
   exit 0
 fi
+
+if [[ "$mode" == "libfuzzer" ]] && { ! has_fuzz_toolchain || ! has_cargo_fuzz; }; then
+  echo "[fuzz] cargo-fuzz needs the toolchain $FUZZ_TOOLCHAIN and cargo-fuzz $CARGO_FUZZ_VERSION; this host lacks one of them, and this script installs neither here."
+  echo "[fuzz] The perf gate runs this leg on a GitHub-hosted runner (perf.yml). On this host, run the bounded run on stable: ./scripts/fuzz.sh --stable"
+  exit 3
+fi
+
+vapor_heavy_script build "${BASH_SOURCE[0]}" ${arguments[@]+"${arguments[@]}"}
 
 if [[ "$mode" == "stable" ]]; then
   filters=()
@@ -138,12 +151,6 @@ if [[ "$mode" == "stable" ]]; then
     -p vapor-fuzz --test mutate --release -- --ignored --exact --nocapture \
     --test-threads=1 "${filters[@]}"
   exit 0
-fi
-
-if ! has_fuzz_toolchain || ! has_cargo_fuzz; then
-  echo "[fuzz] cargo-fuzz needs the toolchain $FUZZ_TOOLCHAIN and cargo-fuzz $CARGO_FUZZ_VERSION; this host lacks one of them, and this script installs neither here."
-  echo "[fuzz] The perf gate runs this leg on a GitHub-hosted runner (perf.yml). On this host, run the bounded run on stable: ./scripts/fuzz.sh --stable"
-  exit 3
 fi
 
 # The crate is outside the workspace. The workspace's lock makes it

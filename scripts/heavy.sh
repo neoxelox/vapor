@@ -1,0 +1,381 @@
+# shellcheck shell=bash
+# Sourced by every script that compiles, tests, or drives a guest. On a
+# contributor's machine one build job runs next to one guest run, and a
+# job that takes both lanes runs alone (AGENTS.md §8.4). This file holds
+# that rule: a job takes the lock of each of its lanes, runs, and gives
+# them back. The next job of a lane waits, whatever checkout it runs in.
+#
+#   vapor_heavy_script <lanes> "${BASH_SOURCE[0]}" "$@"
+#       The rest of the script is a heavy job.
+#   vapor_heavy <lanes> <command> [<argument>...]
+#       The command is one. It is a program, not a shell function.
+#   vapor_heavy_exec <lanes> <command> [<argument>...]
+#       The same, and the script ends with it, as after `exec`.
+#
+# <lanes> is "build", "guest", or both: "guest build".
+#
+# The lock is the one of the kernel on a file (flock), in the temporary
+# directory that the system gives the user. It is free when the process
+# that took it ends, also after a kill, so a file that stays behind
+# blocks nothing. The jobs get their turn in the order in which they
+# asked. The kernel does not keep that order, so a job that waits has a
+# ticket. What this file says goes to stderr: the output of a script is
+# its own.
+#
+# A script that a heavy job starts is a part of that job and does not
+# wait. It knows that from its parents, never from a variable, so no
+# environment turns the rule off.
+
+# How many lanes there are. With 2, one build job runs next to one guest
+# run, and a job that names both lanes runs alone. With 1, a job of any
+# kind runs alone.
+VAPOR_HEAVY_LANES=2
+
+VAPOR_HEAVY_SYSTEM="$(uname -s 2>/dev/null || echo unknown)"
+VAPOR_HEAVY_CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Status 70, so that a fault inside a subshell is no answer to a question.
+vapor_heavy_fail() {
+  echo "[heavy] $1" >&2
+  exit 70
+}
+
+# The lock is for the machine of a person. The bash of Git for Windows
+# has no program that locks a file.
+vapor_heavy_has_a_lock() {
+  case "$VAPOR_HEAVY_SYSTEM" in
+    Darwin) return 0 ;;
+    Linux)
+      command -v flock >/dev/null 2>&1 && return 0
+      echo "[heavy] this host has no flock, so nothing keeps a second heavy job away" >&2
+      ;;
+  esac
+  return 1
+}
+
+# The locks that a job with the lanes $1 needs, in one order, whatever the
+# call says. With one lane, every job needs both, so a checkout with
+# another number of lanes still keeps the rule.
+vapor_heavy_order() {
+  local lane
+  for lane in $1; do
+    case "$lane" in
+      guest | build) ;;
+      *) vapor_heavy_fail "no lane is named $lane" ;;
+    esac
+  done
+  for lane in guest build; do
+    if [[ "$VAPOR_HEAVY_LANES" -eq 1 || " $1 " == *" $lane "* ]]; then
+      echo "$lane"
+    fi
+  done
+}
+
+# The same directory for every process of the user, whatever its TMPDIR
+# says. Tier VM keeps its lock file there too.
+vapor_heavy_directory() {
+  if [[ "$VAPOR_HEAVY_SYSTEM" == "Darwin" ]]; then
+    getconf DARWIN_USER_TEMP_DIR
+  else
+    echo /tmp
+  fi
+}
+
+vapor_heavy_file() {
+  local directory
+  directory="$(vapor_heavy_directory)"
+  echo "${directory%/}/vapor-heavy-$1-$(id -u).lock"
+}
+
+vapor_heavy_queue() {
+  local directory
+  directory="$(vapor_heavy_directory)"
+  echo "${directory%/}/vapor-heavy-queue-$(id -u)"
+}
+
+# When the process $1 started. With its number this names one process: a
+# number is used again after a process ended.
+vapor_heavy_born() {
+  if [[ "$VAPOR_HEAVY_SYSTEM" == "Darwin" ]]; then
+    LC_ALL=C ps -o lstart= -p "$1" | awk '{ $1 = $1; print }'
+  else
+    # In clock ticks since the start of the system. `ps` gives a time of
+    # the day, which can change by a second from one call to the next.
+    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $20 }'
+  fi
+}
+
+# Whether the process $1 is this shell or a parent of it, at any depth.
+vapor_heavy_is_above() {
+  local me
+  # `$$` is the number of the script also in a subshell of it, and two
+  # subshells of one script are two jobs.
+  me="$(exec /bin/sh -c 'echo "$PPID"')"
+  ps -axo pid=,ppid= | awk -v me="$me" -v wanted="$1" '
+    { parent[$1] = $2 }
+    END {
+      if (!(me in parent)) exit 2
+      for (pid = me; pid > 1 && !(pid in seen); pid = parent[pid]) {
+        if (pid == wanted) exit 0
+        seen[pid] = 1
+      }
+      exit 1
+    }'
+}
+
+# Takes the lock on the descriptor $1. Status 1 says that another process
+# has it.
+vapor_heavy_try() {
+  local status=0 taken=1
+  if [[ "$VAPOR_HEAVY_SYSTEM" == "Darwin" ]]; then
+    taken=75
+    /usr/bin/lockf -s -t 0 "$1" || status=$?
+  else
+    flock -n "$1" || status=$?
+  fi
+  case "$status" in
+    0) return 0 ;;
+    "$taken") return 1 ;;
+    *) vapor_heavy_fail "cannot lock (status $status)" ;;
+  esac
+}
+
+# Whether a parent of this shell holds the lane $1. The file names the
+# process that took the lock last. That is a parent only when the number
+# and the start of the process agree, and the lock counts only when it is
+# taken now: the file can still name a process that ended, and between
+# the moment in which a job takes the lock and the one in which it writes
+# its number, it names the job before.
+vapor_heavy_held_above() {
+  local file pid born status=0
+  file="$(vapor_heavy_file "$1")"
+  [[ -s "$file" ]] || return 1
+  IFS=$'\t' read -r pid born _ <"$file" || return 1
+  [[ "$pid" =~ ^[0-9]+$ && -n "$born" ]] || return 1
+  vapor_heavy_is_above "$pid" || status=$?
+  case "$status" in
+    0) ;;
+    1) return 1 ;;
+    # Without an answer this script could wait for its own parent.
+    *) vapor_heavy_fail "cannot read the list of processes" ;;
+  esac
+  [[ "$(vapor_heavy_born "$pid")" == "$born" ]] || return 1
+  status=0
+  (exec 7<"$file" && vapor_heavy_try 7) || status=$?
+  case "$status" in
+    0) return 1 ;;
+    1) return 0 ;;
+    *) exit "$status" ;;
+  esac
+}
+
+# The rule, for the line that a person reads.
+vapor_heavy_rule() {
+  if [[ "$VAPOR_HEAVY_LANES" -eq 1 ]]; then
+    echo "one heavy job at a time on this machine"
+  else
+    echo "one build job next to one guest run on this machine"
+  fi
+}
+
+# The lock of the guests is on the descriptor 8 of this shell, and the one
+# of the builds on 9.
+vapor_heavy_open() {
+  local file
+  file="$(vapor_heavy_file "$1")"
+  (umask 077 && : >>"$file") || vapor_heavy_fail "cannot write $file"
+  if [[ "$1" == "guest" ]]; then exec 8<>"$file"; else exec 9<>"$file"; fi
+}
+
+# Waits for the turn of the job with the lanes in the arguments, and takes
+# their locks on the descriptors that it has from the shell. A lock stays
+# with them when this program ends.
+#
+# Each job that waits has a ticket: a file with a number and its lanes,
+# which it keeps locked. A ticket that nobody locks is one of a job that
+# ended. Who reads or changes the tickets has the lock of the file "gate".
+#
+# A job waits for each older one that needs a lane of its own. There is
+# one exception. An older job for both lanes that still waits behind
+# another one for its other lane lets it pass, so no lane stands idle for
+# a queue. The job for both lanes gets its turn all the same: nothing
+# passes it when it is the oldest one.
+VAPOR_HEAVY_TURN='
+import fcntl, os, signal, sys, time
+queue, rule, files, wanted = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+shell, asked, said = os.getppid(), time.time(), False
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+def take(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+def numbers():
+    return sorted(name for name in os.listdir(queue) if name.isdigit())
+
+def is_next():
+    older = []
+    for number in numbers():
+        if number == mine:
+            return True
+        with open(os.path.join(queue, number), "r+") as other:
+            if take(other):
+                os.unlink(other.name)
+                continue
+            lanes = set(other.read().split())
+        behind = any(job & (lanes - set(wanted)) for job in older)
+        if lanes & set(wanted) and not behind:
+            return False
+        older.append(lanes)
+
+def take_all():
+    locks = [{"guest": 8, "build": 9}[lane] for lane in wanted]
+    if all([take(lock) for lock in locks]):
+        return True
+    for lock in locks:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
+
+def holder():
+    for lane in wanted:
+        try:
+            with open(files % lane) as record:
+                pid, _, name, checkout = record.read().strip().split("\t")
+            os.kill(int(pid), 0)
+            return "%s in %s (pid %s)" % (name, checkout, pid)
+        except (OSError, ValueError):
+            pass
+    return "another heavy job"
+
+os.makedirs(queue, mode=0o700, exist_ok=True)
+gate = open(os.path.join(queue, "gate"), "a")
+fcntl.flock(gate, fcntl.LOCK_EX)
+mine = "%012d" % (int((numbers() or ["0"])[-1]) + 1)
+ticket = open(os.path.join(queue, mine), "x")
+take(ticket)
+ticket.write(" ".join(wanted))
+ticket.flush()
+while not (is_next() and take_all()):
+    fcntl.flock(gate, fcntl.LOCK_UN)
+    if not said:
+        said = True
+        print("[heavy] waits for %s: %s" % (holder(), rule), file=sys.stderr, flush=True)
+    time.sleep(0.1)
+    if os.getppid() != shell:
+        sys.exit("[heavy] the script that waited ended")
+    fcntl.flock(gate, fcntl.LOCK_EX)
+os.unlink(ticket.name)
+if said:
+    print("[heavy] starts after %d s" % (time.time() - asked), file=sys.stderr)
+'
+
+# Takes the lanes of $1 that no parent holds, and waits for them. A job
+# that needs both keeps none while it waits, so no two jobs wait for each
+# other. VAPOR_HEAVY_TAKEN has the files of the locks.
+vapor_heavy_take() {
+  local order lane file me wanted=()
+  VAPOR_HEAVY_TAKEN=()
+  order="$(vapor_heavy_order "$1")" || exit $?
+  for lane in $order; do
+    if vapor_heavy_held_above "$lane"; then
+      continue
+    fi
+    if [[ "$lane" == "guest" ]] && vapor_heavy_held_above build; then
+      vapor_heavy_fail "${0##*/} asks for the lane of the guests inside a job that has only the one of the builds: name both lanes where that job starts"
+    fi
+    vapor_heavy_open "$lane"
+    wanted+=("$lane")
+  done
+  [[ ${#wanted[@]} -gt 0 ]] || return 0
+
+  python3 -I -c "$VAPOR_HEAVY_TURN" "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "${wanted[@]}" \
+    || exit $?
+
+  # A script that this job starts looks for this record, and without it
+  # that script would wait for this job.
+  me="$(exec /bin/sh -c 'echo "$PPID"')"
+  for lane in "${wanted[@]}"; do
+    file="$(vapor_heavy_file "$lane")"
+    printf '%s\t%s\t%s\t%s\n' "$me" "$(vapor_heavy_born "$me")" "${0##*/}" "${VAPOR_HEAVY_CHECKOUT##*/}" >"$file" \
+      || vapor_heavy_fail "cannot write $file"
+    VAPOR_HEAVY_TAKEN+=("$file")
+  done
+}
+
+vapor_heavy() {
+  local lanes="$1" file status=0
+  shift
+  if ! vapor_heavy_has_a_lock; then
+    "$@"
+    return
+  fi
+  vapor_heavy_take "$lanes"
+
+  # The job gets no descriptor of a lock. What it leaves behind (a daemon
+  # of a sandbox, a manual guest, a compiler server) keeps no lock.
+  "$@" 8<&- 9<&- || status=$?
+
+  for file in ${VAPOR_HEAVY_TAKEN[@]+"${VAPOR_HEAVY_TAKEN[@]}"}; do
+    : >"$file"
+  done
+  exec 8<&- 9<&-
+  return "$status"
+}
+
+# The parent of a job that takes the place of its shell. It has the number of the process
+# that took the lock, and it keeps the lock until the job ended. A shell
+# cannot be this parent: it does not pass a signal on, and the harnesses
+# clean up after one. A Ctrl-C reaches the job from the terminal. Python
+# gives a child no descriptor but the first three.
+VAPOR_HEAVY_PARENT='
+import signal, subprocess, sys
+job, early = None, []
+def pass_on(number, frame):
+    if job is None:
+        early.append(number)
+    else:
+        job.send_signal(number)
+signal.signal(signal.SIGTERM, pass_on)
+signal.signal(signal.SIGHUP, pass_on)
+signal.signal(signal.SIGINT, lambda number, frame: None)
+job = subprocess.Popen(sys.argv[1:], close_fds=True)
+for number in early:
+    job.send_signal(number)
+status = job.wait()
+sys.exit(status if status >= 0 else 128 - status)
+'
+
+# Whether this shell needs no lock for the lanes $1: its parents hold
+# them, or this host has none.
+vapor_heavy_is_inside() {
+  local order lane
+  vapor_heavy_has_a_lock || return 0
+  order="$(vapor_heavy_order "$1")" || exit $?
+  for lane in $order; do
+    vapor_heavy_held_above "$lane" || return 1
+  done
+}
+
+vapor_heavy_exec() {
+  local lanes="$1"
+  shift
+  if vapor_heavy_is_inside "$lanes"; then
+    exec "$@"
+  fi
+  vapor_heavy_take "$lanes"
+  exec python3 -I -c "$VAPOR_HEAVY_PARENT" "$@"
+}
+
+# The script starts again from its top as the job, so it calls this
+# before it does anything that must not happen two times. In that second
+# run a parent holds the lanes, and the call returns.
+vapor_heavy_script() {
+  local lanes="$1" script="$2"
+  shift 2
+  if ! vapor_heavy_is_inside "$lanes"; then
+    vapor_heavy_exec "$lanes" "$BASH" "$script" "$@"
+  fi
+}

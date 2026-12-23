@@ -75,11 +75,23 @@ for arg in "$@"; do
   previous="$arg"
 done
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+case "$subcommand" in
+  # The harness that is there stops a sandbox. A person who stops one
+  # does not wait for the job of another checkout.
+  sandbox-stop) skip_harness_build=1 ;;
+  # These read, or wait for a person in the browser. Only the build of
+  # the harness is a job.
+  list | providers | drive-check | drive-sign-in) ;;
+  *) vapor_heavy_script "guest build" "${BASH_SOURCE[0]}" "$@" ;;
+esac
+
 # The harness links the provider crate, which takes the Google Drive
 # OAuth client from the build environment. Neither the harness nor the
 # binaries under test are built with one: a run gets it at run time.
 if [[ "$skip_harness_build" -eq 0 || ! -x "$E2E_BIN" ]]; then
-  env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+  vapor_heavy build env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
     cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-e2e
 fi
 

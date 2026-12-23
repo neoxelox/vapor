@@ -25,6 +25,10 @@ case "$MODE" in
     ;;
 esac
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
+
 if [[ ! -d "$SWIFT_DIR" ]]; then
   echo "[swift-test] apps/macos not found. Skipping Swift tests."
   exit 0

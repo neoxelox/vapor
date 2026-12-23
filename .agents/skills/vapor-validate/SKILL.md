@@ -20,6 +20,15 @@ relies on.
 ./scripts/vm.sh       # Tier VM: the installer and the app in a macOS virtual machine (see below)
 ```
 
+Heavy jobs take turns on the machine, whatever checkout they come from
+(`AGENTS.md` §8.4). `lint`, `test`, and the pre-commit hook are build
+jobs, and one runs at a time. A guest run (`vm.sh`) can run next to it.
+`e2e.sh` runs alone. The scripts take the locks for that.
+`[heavy] waits for ...` is not a hang: another job runs, and the line
+names it. Run a long one
+in the background and do not start it again. Never start `cargo` or
+`swift` by hand to get past the wait.
+
 `format` first because `lint` fails on unformatted code. Run all of them
 again after the last edit; a green run from before an edit proves
 nothing. A rebase is not an edit of yours: `vapor-pr` step 2 says what

@@ -10,6 +10,10 @@ if [[ "$MODE" != "build" && "$MODE" != "package" ]]; then
   exit 1
 fi
 
+# shellcheck source=scripts/heavy.sh
+source "$ROOT_DIR/scripts/heavy.sh"
+vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
+
 export VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}"
 if [[ "$MODE" == "package" ]]; then
   export VAPOR_ENV="${VAPOR_ENV:-prod}"

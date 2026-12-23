@@ -90,7 +90,9 @@ the checkmark of an item as its `mark`.
    guests: two for each recipe, also of an earlier recipe. Only the
    user can read the list: it names checkout paths. The directory is
    the one that macOS gives the user (`getconf DARWIN_USER_TEMP_DIR`),
-   so a shell with another `TMPDIR` uses the same two files.
+   so a shell with another `TMPDIR` uses the same two files. The lock
+   files of the rule for heavy jobs are in that directory too
+   (`docs/development/runbook.md`, "Heavy jobs take turns").
 9. **No script of the repository runs Homebrew.** The contributor
    installs Tart by hand.
 
@@ -148,6 +150,7 @@ sees what changed.
 ./scripts/vm.sh                    # build the installer, run every scenario
 ./scripts/vm.sh --only V02,V11     # by id or name
 ./scripts/vm.sh --skip-build       # reuse dist/ and the debug binaries
+./scripts/vm.sh --build-only       # build what a run needs, and start no guest
 ./scripts/vm.sh --keep             # leave the guest of a failed scenario running
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10

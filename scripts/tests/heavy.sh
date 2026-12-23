@@ -1,0 +1,786 @@
+#!/usr/bin/env bash
+# The rule for heavy jobs (scripts/heavy.sh): the locks, the lanes, and
+# the scripts that take them. A case that depends on the number of lanes
+# sets it, so the cases hold for one lane and for two. Nothing here builds or runs
+# anything heavy. A job is a small script that says in a log when it
+# starts and ends, and that ends when the case makes a file.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
+
+# A commit runs this test, and git tells its hook which repository it is
+# in. With those variables the git commands of the case of the hook would
+# act on that repository. The names are the ones of version.sh.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null || true) \
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX GIT_CONFIG_PARAMETERS \
+  GIT_CONFIG_COUNT
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+# Runs a command each moment until it succeeds.
+until_ok() {
+  local tries
+  for ((tries = 0; tries < 400; tries++)); do
+    if "$@" 2>/dev/null; then return 0; fi
+    sleep 0.05
+  done
+  fail "not after 20 s: $*"
+}
+
+has() { grep -qF -- "$2" "$1"; }
+
+# A directory for the case, with its own locks, and the two scripts that
+# the jobs are made of. Sets `here`.
+prepare() {
+  here="$TEST_ROOT/$1"
+  mkdir -p "$here/scripts" "$here/locks"
+  : >"$here/log"
+  cp "$ROOT_DIR/scripts/heavy.sh" "$here/scripts/"
+
+  # job.sh <lanes> <command>...: a script that is a job, as lint.sh is.
+  cat >"$here/scripts/job.sh" <<'JOB'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/heavy.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/of-the-test.sh"
+vapor_heavy_script "$1" "${BASH_SOURCE[0]}" "$@"
+shift
+exec "$@"
+JOB
+
+  # step.sh <lanes> <command>...: a script with one command that is a job.
+  cat >"$here/scripts/step.sh" <<'STEP'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/heavy.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/of-the-test.sh"
+vapor_heavy "$@"
+STEP
+
+  # last.sh <lanes> <command>...: a script that ends with a job.
+  cat >"$here/scripts/last.sh" <<'LAST'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/heavy.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/of-the-test.sh"
+vapor_heavy_exec "$@"
+LAST
+
+  # The locks of the case, and the number of lanes when the case sets it.
+  cat >"$here/scripts/of-the-test.sh" <<OF
+vapor_heavy_directory() { echo "$here/locks"; }
+[[ -z "\${LANES_OF_THE_CASE:-}" ]] || VAPOR_HEAVY_LANES="\$LANES_OF_THE_CASE"
+OF
+
+  # work.sh <name>: runs until the case makes the file <name>.go.
+  cat >"$here/work.sh" <<WORK
+#!/usr/bin/env bash
+echo "\$1 starts" >>"$here/log"
+for ((tries = 0; tries < 400; tries++)); do
+  [[ ! -e "$here/\$1.go" ]] || break
+  sleep 0.05
+done
+echo "\$1 ends" >>"$here/log"
+echo "output of \$1"
+WORK
+  chmod +x "$here/work.sh" "$here"/scripts/*.sh
+}
+
+# start <name> <lanes> [<command>...]: a job in the background, its
+# streams in <name>.out and <name>.err. Sets `started`.
+start() {
+  local name="$1" lanes="$2"
+  shift 2
+  [[ $# -gt 0 ]] || set -- "$here/work.sh" "$name"
+  "$BASH" "$here/scripts/job.sh" "$lanes" "$@" >"$here/$name.out" 2>"$here/$name.err" &
+  started=$!
+}
+
+runs() { until_ok has "$here/log" "$1 starts"; }
+waits() { until_ok has "$here/$1.err" "[heavy] waits for ${2:-}"; }
+let_go() { : >"$here/$1.go"; }
+log_is() { [[ "$(tr '\n' ',' <"$here/log")" == "$1" ]] || fail "the log is: $(tr '\n' ',' <"$here/log")"; }
+
+# Two jobs of any kind, in one lane.
+case_two_jobs_run_one_after_the_other() {
+  local first second
+  prepare one-after-the-other
+  export LANES_OF_THE_CASE=1
+  start first build; first=$started
+  runs first
+  start second guest; second=$started
+  waits second "job.sh in one-after-the-other (pid $first): one heavy job at a time"
+  log_is "first starts,"
+  let_go first
+  wait "$first"
+  let_go second
+  wait "$second"
+  log_is "first starts,first ends,second starts,second ends,"
+  # What the rule says is not in the output of the job.
+  [[ "$(cat "$here/second.out")" == "output of second" ]] || fail "output: $(cat "$here/second.out")"
+  grep -qE '^\[heavy\] starts after [0-9]+ s$' "$here/second.err" || fail "no line at the start: $(cat "$here/second.err")"
+  # A job that did not wait says nothing.
+  [[ ! -s "$here/first.err" ]] || fail "the first job said: $(cat "$here/first.err")"
+}
+
+# A script that a job starts, also through other programs, is in the job.
+case_a_nested_call_does_not_wait() {
+  local lanes outer inner
+  prepare nested
+  for lanes in 1 2; do
+    for outer in "guest build" build; do
+      export LANES_OF_THE_CASE=$lanes
+      inner="$("$BASH" "$here/scripts/job.sh" "$outer" python3 -I -c '
+import subprocess, sys
+sys.exit(subprocess.run(["/bin/sh", "-c", "\"$0\" \"$@\"; exit $?"] + sys.argv[1:]).returncode)
+' "$BASH" "$here/scripts/step.sh" build "$BASH" "$here/scripts/job.sh" build \
+        "$BASH" "$here/scripts/last.sh" build echo inside 2>&1)" ||
+        fail "status $? with $lanes lanes in '$outer': $inner"
+      [[ "$inner" == inside ]] || fail "with $lanes lanes in '$outer': $inner"
+    done
+  done
+}
+
+# The system frees the lock of a process that was killed, also while what
+# that process started still runs.
+case_a_killed_holder_frees_the_lock() {
+  local first second
+  prepare killed
+  start first build; first=$started
+  runs first
+  start second build; second=$started
+  waits second
+  kill -KILL "$first"
+  runs second
+  log_is "first starts,second starts,"
+  let_go second
+  wait "$second"
+  let_go first
+}
+
+case_what_a_job_leaves_behind_keeps_no_lock() {
+  local next
+  prepare left-behind
+  "$BASH" "$here/scripts/job.sh" build /bin/sh -c "'$here/work.sh' daemon >/dev/null 2>&1 &"
+  "$BASH" "$here/scripts/step.sh" build /bin/sh -c "'$here/work.sh' server >/dev/null 2>&1 &"
+  runs daemon
+  runs server
+  let_go next
+  start next "guest build"; next=$started
+  wait "$next"
+  [[ ! -s "$here/next.err" ]] || fail "the next job said: $(cat "$here/next.err")"
+  ! has "$here/log" "daemon ends" || fail "the process that was left behind ended"
+  let_go daemon
+  let_go server
+}
+
+case_the_status_of_the_job_comes_back() {
+  local script status
+  prepare status
+  for script in job step last; do
+    status=0
+    "$BASH" "$here/scripts/$script.sh" build /bin/sh -c 'exit 7' || status=$?
+    [[ "$status" == 7 ]] || fail "$script.sh gives $status for 7"
+    status=0
+    "$BASH" "$here/scripts/$script.sh" build /bin/sh -c 'kill -TERM $$' || status=$?
+    [[ "$status" == 143 ]] || fail "$script.sh gives $status for a job that a TERM ended"
+  done
+}
+
+# Becomes the command, as a terminal starts it: in a process group of its
+# own, and with the signal of Ctrl-C on. A case runs in the background,
+# where a shell turns that signal off. Call it with `&`.
+as_from_a_terminal() {
+  exec python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.setpgid(0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+}
+
+case_ctrl_c_ends_a_call_that_waits() {
+  local first second status=0
+  prepare ctrl-c
+  start first build; first=$started
+  runs first
+  as_from_a_terminal "$BASH" "$here/scripts/job.sh" build "$here/work.sh" second 2>"$here/second.err" &
+  second=$!
+  waits second
+  kill -INT -- "-$second"
+  wait "$second" || status=$?
+  [[ "$status" == 130 ]] || fail "status $status"
+  until_ok no_process_in "$second"
+  log_is "first starts,"
+  let_go first
+  wait "$first"
+  log_is "first starts,first ends,"
+}
+
+# The harnesses end their guests and daemons after a TERM.
+case_a_term_reaches_the_job() {
+  local job status=0
+  prepare term
+  cat >"$here/cleans.sh" <<CLEANS
+trap 'echo "cleaned" >>"$here/log"; exit 9' TERM
+echo "job starts" >>"$here/log"
+for ((tries = 0; tries < 400; tries++)); do sleep 0.05; done
+CLEANS
+  start job build "$BASH" "$here/cleans.sh"; job=$started
+  runs job
+  kill -TERM "$job"
+  wait "$job" || status=$?
+  [[ "$status" == 9 ]] || fail "status $status"
+  log_is "job starts,cleaned,"
+}
+
+# Holds the lock $1 as a job does in the moment before it wrote its
+# number: the file has what the case put there.
+hold_without_a_record() {
+  cat >"$here/stranger.sh" <<STRANGER
+source "$here/scripts/heavy.sh"
+exec 9<>"\$1"
+vapor_heavy_try 9
+echo "stranger starts" >>"$here/log"
+for ((tries = 0; tries < 400; tries++)); do
+  [[ ! -e "$here/stranger.go" ]] || break
+  sleep 0.05
+done
+STRANGER
+  "$BASH" "$here/stranger.sh" "$1" &
+  stranger=$!
+  runs stranger
+}
+
+# The record of a process, as heavy.sh writes it.
+record_of() {
+  bash -c 'source "$1/scripts/heavy.sh"; printf "%s\t%s\tjob.sh\there\n" "$2" "$(vapor_heavy_born "$2")"' _ "$here" "$1"
+}
+
+# A call passes only a lock that a parent holds now. The number of a
+# process that ended is given to another one, which can be a parent of
+# the call.
+case_a_record_of_another_process_lets_nobody_pass() {
+  local me dead file stranger index call
+  local records=() calls=()
+  prepare records
+  me="$(exec /bin/sh -c 'echo "$PPID"')"
+  sleep 0 & dead=$!
+  wait "$dead"
+  file="$(bash -c 'source "$1/scripts/heavy.sh"; source "$1/scripts/of-the-test.sh"; vapor_heavy_file guest' _ "$here")"
+  records=(
+    ""
+    "$(printf '%s\tThu Jan 1 00:00:00 1970\tjob.sh\there' "$me")"
+    "$(printf '%s\t\tjob.sh\there' "$me")"
+    "$(printf '%s\tThu Jan 1 00:00:00 1970\tjob.sh\there' "$dead")"
+    "not a record"
+  )
+  : >"$file"
+  hold_without_a_record "$file"
+  for index in "${!records[@]}"; do
+    printf '%s\n' "${records[$index]}" >"$file"
+    start "call$index" guest echo passed; calls+=("$started")
+    waits "call$index"
+    [[ ! -s "$here/call$index.out" ]] || fail "passed with the record '${records[$index]}'"
+  done
+  let_go stranger
+  wait "$stranger"
+  for call in "${calls[@]}"; do wait "$call"; done
+}
+
+# The record names a parent, as after a job of the same script, and the
+# lock is free: the call takes it and does not run without it.
+case_a_free_lock_is_taken_also_under_its_last_holder() {
+  local me file first second
+  prepare free
+  me="$(exec /bin/sh -c 'echo "$PPID"')"
+  file="$(bash -c 'source "$1/scripts/heavy.sh"; source "$1/scripts/of-the-test.sh"; vapor_heavy_file guest; vapor_heavy_file build' _ "$here")"
+  while read -r lock; do record_of "$me" >"$lock"; done <<<"$file"
+  start first build; first=$started
+  runs first
+  start second build; second=$started
+  waits second "job.sh in free (pid $first)"
+  let_go first
+  let_go second
+  wait "$first"
+  wait "$second"
+}
+
+# `$$` is the same number in both, and none is the parent of the other.
+case_two_subshells_of_one_script_are_two_jobs() {
+  local both
+  prepare subshells
+  cat >"$here/scripts/both.sh" <<BOTH
+set -euo pipefail
+source "$here/scripts/heavy.sh"
+source "$here/scripts/of-the-test.sh"
+(vapor_heavy build "$here/work.sh" first) 2>"$here/first.err" &
+until grep -q "first starts" "$here/log"; do sleep 0.05; done
+(vapor_heavy build "$here/work.sh" second) 2>"$here/second.err" &
+wait
+BOTH
+  "$BASH" "$here/scripts/both.sh" >/dev/null &
+  both=$!
+  waits second
+  log_is "first starts,"
+  let_go first
+  let_go second
+  wait "$both"
+  log_is "first starts,first ends,second starts,second ends,"
+}
+
+# Two lanes: a build runs next to a guest run, and a job with both lanes
+# runs alone.
+case_with_two_lanes_a_build_runs_next_to_a_guest() {
+  local build guest both
+  prepare two-lanes
+  export LANES_OF_THE_CASE=2
+  start build build; build=$started
+  runs build
+  start guest guest; guest=$started
+  runs guest
+  start again build; again=$started
+  waits again "job.sh in two-lanes (pid $build): one build job next to one guest run"
+  start both "build guest"; both=$started
+  waits both "job.sh in two-lanes (pid $guest)"
+  log_is "build starts,guest starts,"
+  let_go again
+  let_go both
+  let_go build
+  wait "$build"
+  wait "$again"
+  # The job that waits for the lane of the guests holds no other one,
+  # whatever order its lanes have in the call.
+  log_is "build starts,guest starts,build ends,again starts,again ends,"
+  let_go guest
+  wait "$guest"
+  wait "$both"
+  log_is "build starts,guest starts,build ends,again starts,again ends,guest ends,both starts,both ends,"
+}
+
+# The oldest job starts first, whatever the kernel does with its lock.
+case_the_jobs_start_in_the_order_in_which_they_asked() {
+  local lanes name expected jobs
+  for lanes in 1 2; do
+    prepare "order-$lanes"
+    export LANES_OF_THE_CASE=$lanes
+    start first build; jobs=("$started")
+    runs first
+    expected="first starts,first ends,"
+    for name in a b c d; do
+      let_go "$name"
+      start "$name" build; jobs+=("$started")
+      waits "$name"
+      expected+="$name starts,$name ends,"
+    done
+    let_go first
+    for name in "${jobs[@]}"; do wait "$name"; done
+    log_is "$expected"
+  done
+}
+
+# A job for both lanes keeps none while it waits. While an older job is
+# before it in the other lane, a younger one can use the lane that is
+# free. When it is the oldest one, nothing passes it.
+case_a_job_for_both_lanes_keeps_none_and_gets_its_turn() {
+  local first second both guest late
+  prepare both-lanes
+  export LANES_OF_THE_CASE=2
+  start first build; first=$started
+  runs first
+  start second build; second=$started
+  waits second
+  start both "guest build"; both=$started
+  waits both
+  start guest guest; guest=$started
+  runs guest
+  let_go first
+  wait "$first"
+  runs second
+  let_go guest
+  wait "$guest"
+  start late guest; late=$started
+  waits late
+  log_is "first starts,guest starts,first ends,second starts,guest ends,"
+  let_go second
+  wait "$second"
+  runs both
+  let_go both
+  let_go late
+  wait "$both"
+  wait "$late"
+  log_is "first starts,guest starts,first ends,second starts,guest ends,second ends,both starts,both ends,late starts,late ends,"
+}
+
+# The ticket of a job that was killed while it waited blocks nobody.
+case_a_killed_job_that_waited_blocks_nobody() {
+  local first second third
+  prepare killed-in-the-queue
+  start first build; first=$started
+  runs first
+  start second build; second=$started
+  waits second
+  start third build; third=$started
+  waits third
+  kill -KILL "$second"
+  let_go first
+  wait "$first"
+  runs third
+  let_go third
+  wait "$third"
+  log_is "first starts,first ends,third starts,third ends,"
+  until_ok no_ticket_in "$here/locks"
+}
+
+no_ticket_in() { [[ -z "$(find "$1" -path '*-queue-*' -name '[0-9]*')" ]]; }
+
+# Jobs for both lanes that come at one moment all end, one at a time.
+case_jobs_for_both_lanes_do_not_block_each_other() {
+  local name jobs=()
+  prepare crowd
+  export LANES_OF_THE_CASE=2
+  for name in a b c d e f; do
+    let_go "$name"
+    start "$name" "guest build"; jobs+=("$started")
+  done
+  for name in "${jobs[@]}"; do wait "$name"; done
+  [[ "$(wc -l <"$here/log" | tr -d ' ')" == 12 ]] || fail "not every job ran: $(cat "$here/log")"
+  awk 'NR % 2 { name = $1; if ($2 != "starts") exit 1; next } $1 != name || $2 != "ends" { exit 1 }' "$here/log" ||
+    fail "two jobs ran at one time: $(cat "$here/log")"
+}
+
+# A job that has the lane of the builds cannot ask for the one of the
+# guests: a job that has the other one could wait for it.
+case_the_order_of_the_lanes_cannot_be_turned() {
+  local said status=0
+  prepare turned
+  export LANES_OF_THE_CASE=2
+  said="$("$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/job.sh" guest echo passed 2>&1)" || status=$?
+  [[ "$status" == 70 ]] || fail "status $status: $said"
+  [[ "$said" == *"name both lanes"* && "$said" != *passed* ]] || fail "$said"
+  # The other way round there is no such pair.
+  said="$("$BASH" "$here/scripts/job.sh" guest "$BASH" "$here/scripts/step.sh" build echo passed 2>&1)"
+  [[ "$said" == passed ]] || fail "$said"
+  status=0
+  said="$("$BASH" "$here/scripts/job.sh" biuld echo passed 2>&1)" || status=$?
+  [[ "$status" == 70 && "$said" != *passed* ]] || fail "a lane that does not exist gives $status: $said"
+}
+
+# A checkout with one lane and one with two, as while the number changes.
+case_checkouts_with_another_number_of_lanes_keep_the_rule() {
+  local old new
+  prepare mixed
+  LANES_OF_THE_CASE=1 start old build; old=$started
+  runs old
+  LANES_OF_THE_CASE=2 start new guest; new=$started
+  waits new
+  let_go old
+  let_go new
+  wait "$old"
+  wait "$new"
+  log_is "old starts,old ends,new starts,new ends,"
+}
+
+case_no_variable_turns_the_rule_off() {
+  local first second
+  prepare variables
+  # The number of lanes is a number in the file, and no variable gives it.
+  grep -qE '^VAPOR_HEAVY_LANES=[12]$' "$ROOT_DIR/scripts/heavy.sh" || fail "the number of lanes is no plain number"
+  start first build; first=$started
+  runs first
+  VAPOR_HEAVY_LANES=9 VAPOR_HEAVY_SYSTEM=none VAPOR_HEAVY_CHECKOUT=x VAPOR_HEAVY_TAKEN=x \
+    start second build; second=$started
+  waits second
+  let_go first
+  let_go second
+  wait "$first"
+  wait "$second"
+}
+
+# Runs a script of the repository in a tree where heavy.sh only says what
+# it was asked. Sets `said`.
+entry() {
+  local script="$1"
+  shift
+  mkdir -p "$here/$(dirname "$script")"
+  cp "$ROOT_DIR/$script" "$here/$script"
+  said="$(cd "$here" && CARGO_TARGET_DIR="$here/target" "$BASH" "$here/$script" "$@" 2>&1)" || true
+}
+
+is_a_job() { [[ "$said" == "job in $1:$2" ]] || fail "expected 'job in $1:$2', and it said: $said"; }
+
+# Each entry point is a job in its lanes, and the job gets the arguments
+# of the script: some of them read their options with `shift` before.
+case_the_entry_points_are_jobs_with_their_arguments() {
+  local script
+  prepare entries
+  cat >"$here/scripts/heavy.sh" <<'STAND_IN'
+vapor_heavy_script() {
+  printf 'job in %s:' "$1"
+  shift 2
+  [[ $# -eq 0 ]] || printf '<%s>' "$@"
+  exit 0
+}
+vapor_heavy() { echo "a build in $1"; exit 0; }
+vapor_heavy_exec() {
+  printf ', then in %s:' "$1"
+  shift 4
+  printf '<%s>' "$@"
+  exit 0
+}
+STAND_IN
+  mkdir -p "$here/target/debug"
+  for script in soak e2e vm; do
+    printf '#!/bin/sh\necho "harness: $*"\n' >"$here/target/debug/vapor-$script"
+    chmod +x "$here/target/debug/vapor-$script"
+  done
+  : >"$here/the last.pkg"
+  # The text checks read the sources of the Mac app, which are not here.
+  printf '#!/bin/sh\n' >"$here/scripts/titles.sh"
+  chmod +x "$here/scripts/titles.sh"
+
+  entry scripts/lint.sh; is_a_job build ""
+  entry scripts/lint.sh docs
+  [[ "$said" == *"text checks passed"* && "$said" != *job* ]] || fail "lint.sh docs: $said"
+  entry scripts/test.sh; is_a_job build ""
+  entry scripts/build.sh package; is_a_job build "<package>"
+  entry scripts/rust/build.sh; is_a_job build ""
+  entry scripts/rust/lint.sh; is_a_job build ""
+  entry scripts/rust/test.sh run; is_a_job build "<run>"
+  entry scripts/swift/build.sh package; is_a_job build "<package>"
+  entry scripts/swift/test.sh build; is_a_job build "<build>"
+  entry apps/macos/scripts/package.sh; is_a_job build ""
+  entry scripts/fuzz.sh --stable --cases 5; is_a_job build "<--stable><--cases><5>"
+  entry scripts/perf.sh --rounds 2 --only changes; is_a_job "guest build" "<--rounds><2><--only><changes>"
+  entry scripts/release.sh --previous "$here/the last.pkg"
+  is_a_job "guest build" "<--previous><$here/the last.pkg>"
+  entry scripts/e2e.sh --only S01 --keep; is_a_job "guest build" "<--only><S01><--keep>"
+  entry scripts/e2e.sh --sandbox; is_a_job "guest build" "<--sandbox>"
+  entry scripts/e2e.sh -- run; is_a_job "guest build" "<--><run>"
+  entry scripts/e2e.sh --list
+  [[ "$said" == "a build in build" ]] || fail "e2e.sh --list: $said"
+  entry scripts/e2e.sh --sandbox-stop
+  [[ "$said" == "harness: "*sandbox-stop ]] || fail "e2e.sh --sandbox-stop: $said"
+  entry scripts/soak.sh --duration 1m; is_a_job "guest build" "<--duration><1m>"
+  entry scripts/soak.sh --status status.json
+  [[ "$said" == "harness: "*"status status.json" ]] || fail "soak.sh --status: $said"
+  if [[ "$(uname -sm)" == "Darwin arm64" ]]; then
+    # The builds are over before the run asks for the lane of the guests.
+    entry scripts/vm.sh --only V01
+    is_a_job build "<--build-only><--only><V01>, then in guest:<run><--only><V01>"
+    entry scripts/vm.sh --e2e; is_a_job build "<--build-only><--e2e>, then in guest:<e2e>"
+    entry scripts/vm.sh --guest --internet
+    is_a_job build "<--build-only><--guest><--internet>, then in guest:<guest><--internet>"
+    entry scripts/vm.sh --setup; is_a_job build "<--build-only><--setup>, then in guest:<setup>"
+    entry scripts/vm.sh --build-only --e2e; is_a_job build "<--build-only><--e2e>"
+    entry scripts/vm.sh --guest-stop
+    [[ "$said" == *"guest-stop" && "$said" != *build* ]] || fail "vm.sh --guest-stop: $said"
+  fi
+}
+
+# The text of the hook that scripts/hooks.sh installs.
+text_of_the_hook() {
+  awk "/^HOOK\$/ { exit } on { print } /<<'HOOK'\$/ { on = 1 }" "$ROOT_DIR/scripts/hooks.sh"
+}
+
+# The hook, run by hand.
+case_the_hook_is_a_job() {
+  local said
+  prepare hook
+  git init --quiet "$here"
+  text_of_the_hook >"$here/pre-commit"
+  has "$here/pre-commit" "vapor_heavy_script build" || fail "the hook takes no lock"
+  printf 'echo "lint in the hook"\n' >"$here/scripts/lint.sh"
+  printf 'echo "test in the hook"\n' >"$here/scripts/test.sh"
+  chmod +x "$here"/scripts/*.sh
+  # A branch from before heavy.sh.
+  mv "$here/scripts/heavy.sh" "$here/heavy.sh"
+  said="$(cd "$here" && "$BASH" pre-commit 2>&1)" || fail "status $?: $said"
+  [[ "$said" == *"lint in the hook"*"test in the hook"* ]] || fail "$said"
+
+  printf 'vapor_heavy_script() { echo "job in $1"; exit 0; }\n' >"$here/scripts/heavy.sh"
+  said="$(cd "$here" && "$BASH" pre-commit 2>&1)" || fail "status $?: $said"
+  [[ "$said" == "job in build" ]] || fail "$said"
+}
+
+# A repository of the case with the hook in it, and with stand-ins for
+# lint and the tests. The branches `main` and `side` change one line.
+prepare_commits() {
+  prepare "$1"
+  export GIT_EDITOR=true GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+  export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+  cat "$here/scripts/of-the-test.sh" >>"$here/scripts/heavy.sh"
+  printf '#!/bin/sh\necho "lint" >>"%s"\n' "$here/log" >"$here/scripts/lint.sh"
+  printf '#!/bin/sh\necho "tests" >>"%s"\n' "$here/log" >"$here/scripts/test.sh"
+  chmod +x "$here"/scripts/*.sh
+  git init --quiet --initial-branch=main "$here"
+  cd "$here"
+  commit_line base
+  git checkout --quiet -b side
+  commit_line side
+  git checkout --quiet main
+  commit_line main
+  text_of_the_hook >.git/hooks/pre-commit
+  chmod +x .git/hooks/pre-commit
+}
+
+commit_line() {
+  echo "$1" >line
+  git add line
+  git commit --quiet -m "$1"
+}
+
+# Runs git while another job has the lane, and lets it go on when git
+# waits or ended. Lint and the tests must not start before.
+git_beside_a_job() {
+  local first call
+  : >"$here/log"
+  rm -f "$here/first.go"
+  start first build; first=$started
+  runs first
+  git "$@" >"$here/git.out" 2>&1 &
+  call=$!
+  until_ok waits_or_ended "$call"
+  log_is "first starts,"
+  let_go first
+  wait "$first"
+  wait "$call" || fail "git $* gives $?: $(cat "$here/git.out")"
+}
+
+waits_or_ended() { has "$here/git.out" "[heavy] waits for" || ! kill -0 "$1"; }
+the_hook_waited() {
+  has "$here/git.out" "[heavy] waits for job.sh" || fail "$1 did not wait: $(cat "$here/git.out")"
+  log_is "first starts,first ends,lint,tests,"
+}
+last_is() { [[ "$(git log -1 --format=%s)" == "$1" ]] || fail "the last commit is $(git log -1 --format=%s)"; }
+
+# Not only `git commit` makes a commit: git runs the hook also when it
+# goes on after a conflict.
+case_each_commit_with_the_hook_waits() {
+  local command
+  prepare_commits commits
+  echo plain >line
+  git_beside_a_job commit -am plain
+  the_hook_waited "a commit"
+  last_is plain
+
+  for command in cherry-pick merge; do
+    ! git "$command" side >/dev/null 2>&1 || fail "$command has no conflict"
+    echo "$command" >line
+    git add line
+    git_beside_a_job "$command" --continue
+    the_hook_waited "$command --continue"
+    git reset --quiet --hard HEAD~1
+  done
+
+  # git runs no such hook when a rebase goes on, so no lint and no test
+  # starts. A git that runs it has to wait as above.
+  git checkout --quiet side
+  ! git rebase main >/dev/null 2>&1 || fail "the rebase has no conflict"
+  echo rebase >line
+  git add line
+  git_beside_a_job rebase --continue
+  last_is side
+  [[ ! -d .git/rebase-merge ]] || fail "the rebase is not over"
+}
+
+# Ctrl-C ends the wait of a commit, and the change is still staged.
+case_ctrl_c_ends_a_commit_that_waits() {
+  local first commit status=0
+  prepare_commits interrupted
+  start first build; first=$started
+  runs first
+  echo mine >line
+  git add line
+  as_from_a_terminal git commit -m mine 2>"$here/commit.err" &
+  commit=$!
+  waits commit
+  kill -INT -- "-$commit"
+  wait "$commit" || status=$?
+  [[ "$status" == 130 ]] || fail "status $status"
+  until_ok no_process_in "$commit"
+  last_is main
+  [[ "$(git diff --cached --name-only)" == line ]] || fail "the change is not staged"
+  [[ ! -e .git/index.lock ]] || fail "the index is still locked"
+  let_go first
+  wait "$first"
+  git commit --quiet -m mine 2>/dev/null
+  last_is mine
+}
+
+no_process_in() { ! ps -axo pgid= | grep -qw "$1"; }
+
+# Every shell script that compiles, tests, or runs a crate does it as a
+# job: the whole script is one, or the command is. A script that is not
+# has its reason here.
+may_build_without_the_lock() {
+  case "$1" in
+    # It runs in a macOS guest, which has a machine of its own.
+    tools/vm/workloads/disks.sh) return 0 ;;
+    # The cases of this test hold no build.
+    scripts/tests/*) return 0 ;;
+  esac
+  return 1
+}
+
+# The builds of the script $1 that no lock covers.
+builds_without_the_lock() {
+  # A call at the start of a line makes the rest of the script a job.
+  sed -e ':again' -e '/\\$/ { N; s/\\\n/ /; b again' -e '}' "$1" | awk -v script="$1" '
+    /^vapor_heavy_script / { exit }
+    /^[ \t]*(#|echo |printf )/ { next }
+    /(^|[ \t(;&|])(cargo|swift)([ \t]+"?\+[^ \t]+)?[ \t]+(build|test|run|clippy|bench|check|doc|fuzz|install)([ \t;&|)]|$)/ {
+      if ($0 !~ /vapor_heavy (build|guest|"guest build") /) print script ": " $0
+    }'
+}
+
+case_no_script_builds_without_the_lock() {
+  local file found
+  # The search finds a build in each form that the scripts use.
+  prepare reads
+  printf '%s\n' 'env -u A \' '  cargo build -p x' 'vapor_heavy build \' '  cargo build -p y' \
+    'if swift test; then' 'cargo "+$T" fuzz run' '# cargo test' 'cargo tree' >"$here/sample.sh"
+  found="$(builds_without_the_lock "$here/sample.sh" | wc -l | tr -d ' ')"
+  [[ "$found" == 3 ]] || fail "$found of 3 builds found: $(builds_without_the_lock "$here/sample.sh")"
+
+  found=""
+  while read -r file; do
+    may_build_without_the_lock "$file" && continue
+    found+="$(cd "$ROOT_DIR" && builds_without_the_lock "$file")"
+  done < <(cd "$ROOT_DIR" && git ls-files '*.sh')
+  [[ -z "$found" ]] || fail "a build with no lock (scripts/heavy.sh): $found"
+}
+
+cases=(
+  case_two_jobs_run_one_after_the_other
+  case_a_nested_call_does_not_wait
+  case_a_killed_holder_frees_the_lock
+  case_what_a_job_leaves_behind_keeps_no_lock
+  case_the_status_of_the_job_comes_back
+  case_ctrl_c_ends_a_call_that_waits
+  case_a_term_reaches_the_job
+  case_a_record_of_another_process_lets_nobody_pass
+  case_a_free_lock_is_taken_also_under_its_last_holder
+  case_two_subshells_of_one_script_are_two_jobs
+  case_with_two_lanes_a_build_runs_next_to_a_guest
+  case_the_jobs_start_in_the_order_in_which_they_asked
+  case_a_job_for_both_lanes_keeps_none_and_gets_its_turn
+  case_a_killed_job_that_waited_blocks_nobody
+  case_jobs_for_both_lanes_do_not_block_each_other
+  case_the_order_of_the_lanes_cannot_be_turned
+  case_checkouts_with_another_number_of_lanes_keep_the_rule
+  case_no_variable_turns_the_rule_off
+  case_the_entry_points_are_jobs_with_their_arguments
+  case_the_hook_is_a_job
+  case_each_commit_with_the_hook_waits
+  case_ctrl_c_ends_a_commit_that_waits
+  case_no_script_builds_without_the_lock
+)
+run_cases heavy "$TEST_ROOT" "${cases[@]}"
+echo "[heavy-test] OK"
