@@ -99,7 +99,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Fixed
 
-- Two downloads at the same moment no longer use up the space that Vapor keeps free on this device. That could happen when one file came down while Vapor checked the space for the other one.
+- Two downloads at the same moment no longer use up the space that Vapor keeps free on this device. That could happen when one file came down while Vapor checked the space for the other one. And Vapor's trash gives its oldest days only for space that the disk lacks, never for what a running download only plans to use.
 - The Mac app follows `vapor.json` while it runs. A file that breaks shows as an error with the reason in words, and no longer as the state from before. A repair by hand ends that with no new start, and Settings shows the rules that you edited in the file. Save asks before it replaces rules that changed there while you edited them. The language picker shows the language in use when `vapor.json` names one that Vapor does not have.
 - A one-way mode never empties the other side because its own folder does not exist. With a typing error in the path, or a disk that is away, Vapor made an empty folder and mirrored it. Now the setup names the missing folder, and the profile waits for it and asks before it syncs.
 - A one-way mode asks one more time before it starts from an empty folder. A yes from before did not count for that: another profile, or a disk that was away, could leave an empty folder there, and the mirror removed every file on the other side. The question says so now. A confirmation is also for one provider, and a restore from the trash no longer makes a missing folder that a mirror copies from.

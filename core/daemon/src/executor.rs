@@ -154,7 +154,7 @@ pub struct StagedExecutorReport {
     /// user and reads the room until it holds the payload. The size is
     /// `None` when only writes found no room: a read of the room cannot
     /// tell when those fit.
-    pub device_full: Option<(String, Option<u64>)>,
+    pub device_full: Option<FoundNoRoom>,
     /// Provider calls that failed because the cloud sync root itself is
     /// gone. The runtime reacts by blocking admission and re-ensuring
     /// the root (self-healing), so these intents retry rather than fail.
@@ -3890,14 +3890,7 @@ impl StagedExecutor {
                 ProviderJobOutcome::NoRoom(no_room) => {
                     app.release_work(permit);
                     let message = no_room.describe(&shown_in_root(env, &plan.local_path));
-                    wait_for_device_room(
-                        state_db,
-                        &intent,
-                        message,
-                        no_room.size.unwrap_or(0),
-                        now,
-                        report,
-                    )?;
+                    wait_for_device_room(state_db, &intent, message, no_room, now, report)?;
                     Ok(None)
                 }
                 ProviderJobOutcome::TransferFailed { error, .. }
@@ -13022,15 +13015,26 @@ fn gives_way_to_a_queued_twin(
     Ok(true)
 }
 
+/// The downloads that found no room on this device during one advance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoundNoRoom {
+    pub message: String,
+    /// The smallest payload; `None` when only writes found no room.
+    pub size: Option<u64>,
+    /// Each of them gets its room from the trash once the downloads that
+    /// run end, so the user has nothing to do.
+    pub trash_gives_later: bool,
+}
+
 /// A download that this device has no room for waits in the queue with
 /// no try spent, and does not count as blocked: nothing is wrong with
-/// the file. `size` is its payload; the runtime reads the room until it
-/// holds the smallest one that waits.
+/// the file. The runtime reads the room until it holds the smallest one
+/// that waits.
 fn wait_for_device_room(
     state_db: &mut DurableStateDb,
     intent: &DurableIntentRecord,
     message: String,
-    size: u64,
+    no_room: crate::device_room::NoRoom,
     now: SystemTime,
     report: &mut StagedExecutorReport,
 ) -> Result<(), StateDbError> {
@@ -13046,12 +13050,31 @@ fn wait_for_device_room(
             vapor_shared::logging::sanitize_diagnostic_text(&message)
         )),
     )?;
-    if report
-        .device_full
-        .as_ref()
-        .is_none_or(|(_, smallest)| smallest.is_none_or(|smallest| size < smallest))
-    {
-        report.device_full = Some((message, Some(size)));
+    let size = no_room.size.unwrap_or(0);
+    let found = FoundNoRoom {
+        message,
+        size: Some(size),
+        trash_gives_later: no_room.trash_gives_later,
+    };
+    match &mut report.device_full {
+        None => report.device_full = Some(found),
+        Some(shown) => {
+            // The user reads of one that the trash gives no room, when
+            // there is one, and then of the smallest.
+            let smaller = shown.size.is_none_or(|smallest| size < smallest);
+            let names_it = match (shown.trash_gives_later, found.trash_gives_later) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => smaller,
+            };
+            if names_it {
+                shown.message = found.message;
+            }
+            if smaller {
+                shown.size = found.size;
+            }
+            shown.trash_gives_later &= found.trash_gives_later;
+        }
     }
     report.retried += 1;
     Ok(())
@@ -13089,8 +13112,18 @@ fn wait_after_a_write_with_no_room(
             vapor_shared::logging::sanitize_diagnostic_text(&message)
         )),
     )?;
-    if report.device_full.is_none() {
-        report.device_full = Some((message, None));
+    match &mut report.device_full {
+        None => {
+            report.device_full = Some(FoundNoRoom {
+                message,
+                ..FoundNoRoom::default()
+            });
+        }
+        Some(shown) if shown.trash_gives_later => {
+            shown.message = message;
+            shown.trash_gives_later = false;
+        }
+        Some(_) => {}
     }
     report.retried += 1;
     Ok(())

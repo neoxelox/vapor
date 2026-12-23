@@ -604,7 +604,10 @@ goes on at the normal pace.
    free, and <reserve> stays free`. `vapor diagnostics` gives the
    reason on each waiting item. A waiting download is not a blocked
    file. The start of the wait logs one WARNING and one `device-full`
-   timeline entry.
+   timeline entry. A wait that needs nothing of the user does none of
+   this: when the trash gives the room once the downloads that run now
+   end, the reason says so in the place of the free room, and the run
+   state stays `running`.
 8. While a download that did not fit waits, a worker reads the room of
    the local folder at each check of the roots, each 15 seconds. A
    local folder that is gone reads no room: the volume of a folder
@@ -634,10 +637,13 @@ the folder of another install.
 Whole days go, by the UTC day of each discard, oldest first, and only
 the fewest that make the download fit with its reserve. When all of
 them together do not make it fit, nothing goes and the download waits.
-Nothing goes either when only bytes in doubt keep the download away:
-what the others wrote while the room was read, which the reading may
-count already, or a claim on a volume that the system cannot say. That
-proves no shortage, and the download waits.
+The reading of the disk alone says how many days go: the size and the
+reserve, less the free bytes. What the other downloads still have to
+write can only make the download wait. A claim can be larger than what
+comes, and the bytes of a step that runs count on the disk and in the
+claim. So days go only when the download then starts at once, also
+beside the others. When the days would not be enough for that, and the
+whole trash is, the download waits until the others end.
 An entry that a discard of the daemon still fills does not count, nor
 does an entry with no item whose folder changed in the last hour, so a
 discard that runs keeps its entry; a link in the trash is not
@@ -654,11 +660,10 @@ for, as when a local snapshot of APFS keeps the blocks of the removed
 files, the trash of that volume gives no room for 24 hours
 (`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
 room came back, and that another download used first, starts no such
-pause. The room is what the volume has free less what the other
-downloads on it still have to write: what they write during a take
-lowers the free bytes and their claims alike. A take that could remove
-nothing says that instead of days and bytes. The trash of the OS
-(`trash.useSystem`) is never touched.
+pause: what the downloads wrote meanwhile counts as room that came, and
+their claims do not count. A take that could remove nothing says that
+instead of days and bytes. The trash of the OS (`trash.useSystem`) is
+never touched.
 
 ## Room in a cloud folder on a disk
 
