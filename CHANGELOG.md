@@ -128,6 +128,7 @@ in its pull request and in the documents under `docs/`.
 - While the device is critically hot and Vapor pauses, a finished download no longer reads the file that it replaces on this device. It waits, and lands when Vapor goes on. A download that ends as you remove or change its profile leaves no hidden copy of the file in the folder.
 - Google Drive: a file that nobody removed is no longer removed on this device when Google Drive leaves its trash mark on it. Vapor takes the file out of the Drive trash, and in `pull-only` it leaves the file as it is on both sides.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
+- A question about a file, such as which version of a conflict stays, no longer closes while the disk of the sync folder is away or another folder is in its place. It waits in the list, and you answer it when the disk is back.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
 - A file that you replace while its upload or download runs no longer leaves "uploads wait" or "downloads wait" in the status for 15 minutes after the new version lands, when the old version found no room.
 - A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.

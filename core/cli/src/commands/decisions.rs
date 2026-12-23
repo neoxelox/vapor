@@ -146,7 +146,7 @@ pub fn list_decisions(load: &VaporConfigLoadResult, include_closed: bool) -> Dec
                     records
                         .into_iter()
                         .filter(|record| {
-                            !is_settled_conflict(profile.scope.local_root.as_deref(), record)
+                            !is_settled_conflict(&db, profile.scope.local_root.as_deref(), record)
                         })
                         .map(|record| to_json(&profile.id, trashes, record)),
                 ),
@@ -163,12 +163,24 @@ pub fn list_decisions(load: &VaporConfigLoadResult, include_closed: bool) -> Dec
 
 /// An open conflict question with no copy left (resolved in the Finder
 /// while the daemon was stopped). The daemon closes it on its next
-/// pass; until then a listing does not show it.
-fn is_settled_conflict(local_root: Option<&Path>, record: &DecisionRecord) -> bool {
+/// pass; until then a listing does not show it. In a folder that is not
+/// the adopted one (a disk that left, another one in its place) no copy
+/// is found either, and that settles nothing: the question is listed.
+fn is_settled_conflict(
+    db: &DurableStateDb,
+    local_root: Option<&Path>,
+    record: &DecisionRecord,
+) -> bool {
     record.kind == constants::decision::KIND_CONFLICT
         && record.is_open()
         && match record.path.as_deref() {
-            Some(path) => matches!(Conflict::find_in(local_root, path), Ok(None)),
+            Some(path) => {
+                matches!(Conflict::find_in(local_root, path), Ok(None))
+                    && local_root.is_none_or(|root| {
+                        AdoptedLocalRoot::recorded(db, root)
+                            .is_ok_and(|adopted| adopted.is_none_or(|adopted| adopted.is_there()))
+                    })
+            }
             None => true,
         }
 }
@@ -349,20 +361,34 @@ pub(crate) fn answer_conflict(
 ) -> Result<(), Refusal> {
     let id = current.id;
     let original = current.path.clone().unwrap_or_default();
-    let versions_now = || {
-        if !root_is_there() {
-            return Err(failed(format!(
-                "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
-            )));
+    let in_the_adopted_root = || {
+        if root_is_there() {
+            return Ok(());
         }
-        Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
+        Err(failed(format!(
+            "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
+        )))
+    };
+    let enabled = trash.settings().enabled;
+    // The versions, and the question about them. The root is looked at
+    // again after both were read: a disk that leaves in that time takes
+    // the versions with it, and none was settled or changed.
+    let versions_now = || {
+        in_the_adopted_root()?;
+        let found = Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
             failed(format!(
                 "cannot list the folder of {}: {error}; the question stays open",
                 original.display()
             ))
-        })
+        })?;
+        let asked = found.map(|found| {
+            let question = conflict::question(&found, device_id, enabled);
+            (found, question)
+        });
+        in_the_adopted_root()?;
+        Ok(asked)
     };
-    let Some(found) = versions_now()? else {
+    let Some((_, fresh)) = versions_now()? else {
         db.withdraw_decision(id, now).map_err(refused)?;
         return Err(Refusal {
             code: codes::REFUSAL_QUESTION_CLOSED,
@@ -373,8 +399,6 @@ pub(crate) fn answer_conflict(
             ),
         });
     };
-    let enabled = trash.settings().enabled;
-    let asks_now = |found: &Conflict| conflict::question(found, device_id, enabled);
     let keys = |options: &[DecisionOption]| {
         options
             .iter()
@@ -392,7 +416,6 @@ pub(crate) fn answer_conflict(
             original.display()
         ),
     };
-    let fresh = asks_now(&found);
     if !is_current(&fresh) {
         db.update_open_decision(id, &fresh.question, &fresh.options, &fresh.evidence, now)
             .map_err(refused)?;
@@ -404,7 +427,7 @@ pub(crate) fn answer_conflict(
     // change in that wait. So the versions are read again, and the files
     // move right after.
     let outcome = match versions_now() {
-        Ok(Some(found)) if is_current(&asks_now(&found)) => {
+        Ok(Some((found, asked))) if is_current(&asked) => {
             conflict::keep(&found, choice, |path, recorded| {
                 trash
                     .discard_recorded_as(
@@ -427,8 +450,7 @@ pub(crate) fn answer_conflict(
     };
     if let Err(refusal) = outcome {
         db.reopen_decision(id, now).map_err(refused)?;
-        if let Ok(Some(found)) = Conflict::find_in(trash.sync_root(), &original) {
-            let asked = asks_now(&found);
+        if let Ok(Some((_, asked))) = versions_now() {
             db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence, now)
                 .map_err(refused)?;
         }
@@ -704,6 +726,121 @@ mod tests {
             assert!(setup.original.with_file_name(THEIRS).exists());
             assert!(setup.trash.list().is_empty());
             assert!(record(&setup).is_open());
+        }
+
+        /// Another folder takes the path of the local folder, and the
+        /// adopted one waits in the returned place.
+        fn another_folder_takes_the_path(original: &Path) -> PathBuf {
+            let root = original.parent().expect("the local folder");
+            let away = root.with_file_name("away");
+            fs::rename(root, &away).expect("the disk leaves");
+            fs::create_dir(root).expect("another folder");
+            away
+        }
+
+        /// The disk leaves while the answer looks at its versions, or
+        /// after the answer was recorded: before a look at the root, or
+        /// right after one that passed, so that the folder is read next.
+        /// The other folder at the path holds no version, or versions of
+        /// its own.
+        #[test]
+        fn a_disk_that_leaves_during_an_answer_changes_no_question() {
+            for (leaves_at, seen) in [
+                (1, false),
+                (2, true),
+                (2, false),
+                (3, true),
+                (3, false),
+                (4, true),
+            ] {
+                for versions_of_its_own in [false, true] {
+                    let case = format!(
+                        "look {leaves_at} sees it: {seen}, own versions: {versions_of_its_own}"
+                    );
+                    let mut setup = setup();
+                    let current = record(&setup);
+                    let original = setup.original.clone();
+                    let looks = std::cell::Cell::new(0);
+                    let away = std::cell::RefCell::new(None);
+                    let look = || {
+                        looks.set(looks.get() + 1);
+                        if looks.get() == leaves_at {
+                            // The files went while the folder was read:
+                            // what the look before this one found is of
+                            // no folder of the profile.
+                            *away.borrow_mut() = Some(another_folder_takes_the_path(&original));
+                            if versions_of_its_own {
+                                fs::write(&original, b"own").expect("own file");
+                                fs::write(
+                                    original.with_file_name(
+                                        "report~conflict-third-mac-1750000000456.md",
+                                    ),
+                                    b"own copy",
+                                )
+                                .expect("own copy");
+                            }
+                        }
+                        looks.get() < leaves_at || (looks.get() == leaves_at && !seen)
+                    };
+                    let error = answer_conflict(
+                        &mut setup.db,
+                        &current,
+                        THEIRS,
+                        "this-mac",
+                        &setup.trash,
+                        &look,
+                        SystemTime::now(),
+                    )
+                    .expect_err("another folder is at the path");
+                    assert!(
+                        error.message.contains(LOCAL_ROOT_NOT_ADOPTED),
+                        "{case}: {error:?}"
+                    );
+                    let after = record(&setup);
+                    assert!(after.is_open(), "{case}");
+                    assert_eq!(after.options, current.options, "{case}");
+                    assert_eq!(after.evidence, current.evidence, "{case}");
+                    let away = away.into_inner().expect("the disk left");
+                    assert!(away.join("report.md").exists(), "{case}");
+                    assert!(away.join(THEIRS).exists(), "{case}");
+                    assert!(setup.trash.list().is_empty(), "{case}");
+                }
+            }
+        }
+
+        /// A listing leaves out a conflict that the user settled by hand
+        /// while the daemon was stopped. With another folder at the path
+        /// the versions are not found either, and the question is there.
+        #[test]
+        fn a_listing_leaves_out_a_conflict_only_when_the_adopted_folder_says_so() {
+            let mut setup = setup();
+            let root = setup
+                .original
+                .parent()
+                .expect("the local folder")
+                .to_path_buf();
+            let marker =
+                vapor_providers::root_marker::write_marker(&root, "this-mac", SystemTime::now())
+                    .expect("the marker");
+            vapor_daemon::root_identity::record_identity(
+                &mut setup.db,
+                vapor_daemon::root_identity::RootSide::Local,
+                &marker.root_id,
+                SystemTime::now(),
+            )
+            .expect("adopted");
+            let hidden =
+                |setup: &Setup| is_settled_conflict(&setup.db, Some(&root), &record(setup));
+            assert!(!hidden(&setup), "the copy is there");
+
+            let away = another_folder_takes_the_path(&setup.original);
+            assert!(!hidden(&setup), "another folder is at the path");
+            fs::remove_dir(&root).expect("no folder");
+            assert!(!hidden(&setup), "no folder is at the path");
+
+            fs::rename(&away, &root).expect("the disk is back");
+            fs::remove_file(root.join(THEIRS)).expect("settled by hand");
+            assert!(hidden(&setup));
         }
 
         #[test]

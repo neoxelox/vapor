@@ -2241,6 +2241,17 @@ impl StagedExecutor {
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
+            // The plan read what has the name on this device. In another
+            // folder at the path of the local root that is no entry of
+            // the profile, and nothing about it is a question.
+            PlanOutcome::Unsyncable(_)
+            | PlanOutcome::FileAgainstFolder(_)
+            | PlanOutcome::LinkInTheWay(_)
+                if local_root_is_in_doubt(env, state_db) =>
+            {
+                self.hold_for_local_root(state_db, &intent, now, report)?;
+                Ok(None)
+            }
             PlanOutcome::Unsyncable(name) => {
                 report.unsyncable_names.push(name);
                 self.complete(state_db, &intent, report)?;
@@ -2429,6 +2440,15 @@ impl StagedExecutor {
                 // surface root-unavailability before it is lost.
                 if probe_saw_cloud_root_unavailable(&probe) {
                     report.cloud_root_unavailable += 1;
+                }
+                // The plan goes on with what is at the names on this
+                // device, and writes by it: it queues work, and forgets
+                // rows. The cloud was asked for a while, and another
+                // folder can be at the path of the root since then.
+                if local_root_is_in_doubt(env, state_db) {
+                    app.release_work(permit);
+                    self.hold_for_local_root(state_db, &intent, now, report)?;
+                    return Ok(None);
                 }
                 // The rules can be others since the cloud was asked.
                 if !is_on_another_volume(env, &intent.path) && !may_start(env, &intent) {
@@ -6803,6 +6823,14 @@ fn plan_intent(
                     .any(|name| name.as_os_str().to_string_lossy().contains('\\'))
             }) =>
             {
+                // An event can be about an entry that went since, or
+                // about one of another folder that had the path of the
+                // local root for a while.
+                if entry_here(Some(local_root), &intent.path)
+                    .is_err_and(|error| nothing_is_there(&error))
+                {
+                    return PlanOutcome::Noop("nothing here has the name that cannot sync");
+                }
                 return PlanOutcome::Unsyncable(crate::unsyncable::UnsyncableName::backslash(
                     &intent.path,
                 ));
@@ -13271,6 +13299,7 @@ mod tests {
                 total.local_root_suspect |= report.local_root_suspect;
                 total.kept_cloud_folders.extend(report.kept_cloud_folders);
                 total.links_in_the_way.extend(report.links_in_the_way);
+                total.unsyncable_names.extend(report.unsyncable_names);
                 total
                     .files_against_folders
                     .extend(report.files_against_folders);
@@ -20869,6 +20898,15 @@ mod tests {
         at: MeddleAt,
         copies: &'static [&'static str],
     ) -> Fixture {
+        fixture_with_a_change_of_its_local_root(at, move |root| swap_the_local_root(root, copies))
+    }
+
+    /// A fixture with an adopted local root that `change` gets while the
+    /// provider is in the call `at`.
+    fn fixture_with_a_change_of_its_local_root(
+        at: MeddleAt,
+        change: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> Fixture {
         let local_root: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::default();
         let seen = local_root.clone();
         let mut fixture = Fixture::with_provider(move |cloud_root| {
@@ -20877,7 +20915,7 @@ mod tests {
                 at,
                 meddle: Arc::new(move || {
                     if let Some(root) = seen.lock().expect("root").as_ref() {
-                        swap_the_local_root(root, copies);
+                        change(root);
                     }
                 }),
                 identity_refusal: Arc::default(),
@@ -20945,6 +20983,133 @@ mod tests {
                 "{case}: the file of the adopted root is where it was"
             );
             assert_waits_for_the_local_root(&fixture, &report, &case);
+        }
+    }
+
+    /// The user removed a file here, and the cloud is asked what it holds
+    /// at the name. The answer comes back to another folder at the path
+    /// of the root, where the name, or the folder above it, is an entry
+    /// that asks the user in the adopted root.
+    #[test]
+    fn a_deletion_asks_nothing_about_a_local_root_that_was_swapped_while_the_cloud_was_asked() {
+        type Entry = fn(&Path);
+        let entries: &[(&str, Entry)] = &[
+            ("a file", |path| {
+                std::fs::write(path, b"own").expect("a file");
+            }),
+            #[cfg(unix)]
+            ("a link", |path| {
+                std::os::unix::fs::symlink("elsewhere", path).expect("a link");
+            }),
+        ];
+        for &(case, make) in entries {
+            for swapped in [false, true] {
+                let mut fixture =
+                    fixture_with_a_change_of_its_local_root(MeddleAt::CloudAsked, move |root| {
+                        if swapped {
+                            swap_the_local_root(root, &[]);
+                        }
+                        let top = root.join("Top");
+                        if std::fs::symlink_metadata(&top).is_err() {
+                            make(&top);
+                        }
+                    });
+                std::fs::create_dir_all(fixture.cloud_root.join("Top")).expect("cloud folder");
+                std::fs::write(fixture.cloud_root.join("Top/a.txt"), b"changed elsewhere")
+                    .expect("cloud file");
+                let gone = fixture.local_root.join("Top/a.txt");
+                fixture
+                    .state_db
+                    .set_sync_index(
+                        &gone,
+                        &hash_hex_of_bytes(b"synced body"),
+                        11,
+                        None,
+                        None,
+                        "op-past",
+                        timestamp_ms(0),
+                    )
+                    .expect("seed sync index");
+                let deletion = fixture.enqueue_and_lease(&gone, PendingIntentKind::Delete);
+                let deletion_id = deletion.id;
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, deletion, timestamp_ms(0));
+
+                let report = fixture.run_to_quiescence(8);
+
+                let case = format!("{case}, swapped: {swapped}");
+                let asks = report.files_against_folders.len() + report.links_in_the_way.len();
+                assert_eq!(asks, usize::from(!swapped), "{case}");
+                assert_eq!(report.local_root_suspect, swapped, "{case}");
+                if swapped {
+                    assert!(
+                        fixture.state_db.sync_index(&gone).expect("row").is_some(),
+                        "{case}: the row is the evidence for the next try"
+                    );
+                    assert_eq!(
+                        fixture.state_db.queued_kinds_at(&gone).expect("queue"),
+                        vec![PendingIntentKind::Delete],
+                        "{case}: the plan queued no work by the other folder"
+                    );
+                }
+                let waits = fixture
+                    .state_db
+                    .intent_record(deletion_id)
+                    .expect("read")
+                    .and_then(|record| record.last_error);
+                assert_eq!(
+                    waits.as_deref(),
+                    swapped.then_some(crate::root_identity::LOCAL_ROOT_NOT_ADOPTED),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The plan of an upload asks about a name with no look at the cloud.
+    /// In another folder at the path of the root it waits too.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_cannot_sync_is_not_asked_about_in_a_local_root_that_was_swapped() {
+        let mut fixture = Fixture::new();
+        fixture.adopt_local_root();
+        let path = fixture.local_root.join("a\\b.txt");
+        std::fs::write(&path, b"x").expect("a name");
+        let upload = fixture.enqueue_and_lease(&path, PendingIntentKind::Upload);
+        swap_the_local_root(&fixture.local_root, &["a\\b.txt"]);
+        fixture
+            .executor
+            .try_start(&mut fixture.app, upload, timestamp_ms(0));
+
+        let report = fixture.run_to_quiescence(4);
+
+        assert_eq!(report.unsyncable_names, Vec::new());
+        assert_waits_for_the_local_root(&fixture, &report, "a name");
+    }
+
+    /// A name that cannot sync is a question about an entry of this
+    /// device. With no entry at the path (it was one of another folder
+    /// that had the path of the root for a while) there is nothing to
+    /// ask about.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_cannot_sync_is_asked_about_only_while_it_is_there() {
+        for there in [true, false] {
+            let mut fixture = Fixture::new();
+            let path = fixture.local_root.join("a\\b.txt");
+            if there {
+                std::fs::write(&path, b"x").expect("a name");
+            }
+            let upload = fixture.enqueue_and_lease(&path, PendingIntentKind::Upload);
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0));
+
+            let report = fixture.run_to_quiescence(4);
+
+            assert_eq!(report.unsyncable_names.len(), usize::from(there), "{there}");
+            assert_eq!(report.completed, 1, "{there}");
         }
     }
 

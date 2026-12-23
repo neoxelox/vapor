@@ -103,8 +103,12 @@ none is left, whoever removed them.
   decision. When a version arrives or goes (a third device's copy lands,
   one copy is deleted by hand), the decision is rewritten in place and
   keeps its id. When no copy is left, it is withdrawn. A folder that
-  cannot be listed (an unplugged drive) leaves its questions as they
-  are. Finding the candidates is a read of the sync index (two partial
+  cannot be listed leaves its questions as they are. So does a local
+  root that is away: with no folder or another one at its path, the
+  versions are on the disk that left, and no question opens, closes,
+  or changes until the adopted folder is back (`data-flow.md` §Root
+  identity). The cloud root has no part in this: the versions are files
+  of this device. Finding the candidates is a read of the sync index (two partial
   indexes over the marker cover the indexed and the still-queued
   copies); each conflicted file then costs one listing of its folder.
   The pass does not run while the throttle is `Suspended`.
@@ -140,7 +144,9 @@ option also has a `loss`, which says whether the versions not kept go to
 the trash or are gone for good (`data-flow.md` §Decisions). The list
 reads the profile state databases directly, so it works with the daemon
 stopped; a conflict with no copy left is left out until the daemon
-withdraws it. The `--json` shape is locked in
+withdraws it. That holds only for the adopted local folder: with
+another folder at its path, or none, the list keeps the question. The
+`--json` shape is locked in
 `core/cli/src/commands/decisions.rs`.
 
 ### 3. Resolve
@@ -159,7 +165,11 @@ copies from the cloud and from the other devices. The command:
    ones the question lists, sizes and modification times included; the
    question is rewritten and the user looks again. With `--json` this
    refusal has the stable code `versions-changed`
-   (`core/cli/README.md`), so an app says it in its own words;
+   (`core/cli/README.md`), so an app says it in its own words. It
+   refuses too, with the reason, while the folder at the path of the
+   local root is not the adopted one, and looks at that before and
+   after it lists the versions: nothing moves, and the question stays
+   as it is;
 2. claims the answer, which only succeeds while the question is still
    open, so two answers cannot both apply. The claim can wait for a
    write of the daemon, so the command then lists the versions once

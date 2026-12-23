@@ -2658,7 +2658,8 @@ say which reading is right. The rules:
   file name; the versions not kept go to the trash. Nothing waits for
   the answer, the files are the record, the decision is rewritten in place when a
   version arrives or goes, and it closes when no copy is left however
-  they went. `vapor decisions resolve` applies a conflict answer itself,
+  they went, but not while the local root is away (§Root identity).
+  `vapor decisions resolve` applies a conflict answer itself,
   since it is local file operations (`conflict-resolution.md`). Further
   kinds land with the feature that needs them and are listed here.
 
@@ -3079,6 +3080,31 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the mark: the evidence of a question shows the record, and a mark can
   name a card of the user. A full card does not wait for room at the
   first contact, because its mark tells it from another card.
+- **The questions about paths.** What is at a path says something about
+  the profile only in the folder that the profile adopted. While the
+  local root is missing, replaced, unknown, or not looked at yet after a
+  start, the open questions stay as they are, and the list shows them.
+  An answer waits for the root, and an answer to a `conflict`, which the
+  command applies itself, is refused with the reason. A root can also be
+  swapped between two checks. So the daemon looks at the root again
+  after it read the versions of a conflict, after each slice of a walk,
+  before the plan of an intent goes on with an answer of the cloud, and
+  before an intent asks what a name is. When the folder is not the
+  adopted one, the read counts for nothing: the question stays, the walk
+  starts again later, and the intent waits. A slice that ends while the
+  marker file is one that no worker read yet stays with its walk until a
+  worker read it. When it is the marker of the profile, which a program
+  only wrote again, the slice counts and the walk goes on from its place.
+  When the root is back, one look at the conflicts and the scan of the
+  return bring the questions into line with the disk.
+  One gap is left. A cloud listing does not say which folder it is of, so
+  a walk that runs while the cloud folder is swapped, before a check sees
+  that, can close a question about a file against a folder or about a
+  name. No file moves. When a check saw the swap, the scan of the return
+  asks again, under a new number. When the folder is back before a check,
+  the next scan of everything does, at the latest a day later. A local
+  folder that leaves and is back within one slice of a walk, half a
+  second, has the same gap.
 - **A local root that nothing tells from another folder.** Some folders
   take no marker, and have no creation time and no volume mark: the top
   folder of a read-only or full FAT disk with no serial number, and

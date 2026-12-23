@@ -1182,6 +1182,11 @@ pub struct DaemonRuntime {
     /// The names that cannot be synced which the whole-scope walk
     /// under way has met so far, over all of its slices.
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
+    /// The size and the time of the marker file when a slice of the walk
+    /// in memory ended in a local root that nothing vouched for (`None`
+    /// inside: no marker file). What the slice found stays with the walk
+    /// until a worker read the root.
+    walk_in_doubt: Option<Option<(u64, u128)>>,
     /// The folders that the whole-scope walk under way did not compare
     /// (it could not read or list them, or their rules were not in
     /// force), over all of its slices.
@@ -2092,6 +2097,7 @@ impl DaemonRuntime {
             match self.process_reconcile_walk(now) {
                 Err(walk_error) => {
                     use crate::reconcile_walk::WalkError;
+                    let mut reason = "reconcile comparison walk failed; will retry";
                     let listing_failed = match &walk_error {
                         WalkError::Provider(provider_error)
                             if provider_error.kind
@@ -2112,6 +2118,14 @@ impl DaemonRuntime {
                             None
                         }
                         WalkError::Provider(provider_error) => Some(provider_error.clone()),
+                        WalkError::RootInDoubt => {
+                            reason = "another folder was at the path of the local root";
+                            logging::info(
+                                "Stopped a reconcile walk and dropped what it saw: another folder was at the path of the local root",
+                                &[("profile_id", self.profile_id.clone())],
+                            );
+                            None
+                        }
                         WalkError::StateDb(_) => {
                             logging::warning(
                                 "Reconcile comparison walk failed; yielding and retrying later",
@@ -2140,7 +2154,7 @@ impl DaemonRuntime {
                         None => self.requeue_runtime_intent(
                             reconcile_intent_id,
                             now + blocked_intent_requeue_delay(),
-                            "reconcile comparison walk failed; will retry",
+                            reason,
                         )?,
                     }
                     self.running_reconcile_intent_id = None;
@@ -2151,7 +2165,9 @@ impl DaemonRuntime {
                     // as any slice does: what the slice found is taken in
                     // first, and the scan then waits for its retry.
                     let mut stop = None;
-                    if let Some(walker) = self.reconcile_walker.as_mut() {
+                    if self.walk_in_doubt.is_none()
+                        && let Some(walker) = self.reconcile_walker.as_mut()
+                    {
                         stop = walker.take_stop();
                         let (mirror_reverts, mirror_deletes) = walker.take_mirror_deltas();
                         report.mirror_reverts += mirror_reverts;
@@ -2835,7 +2851,10 @@ impl DaemonRuntime {
     /// versions changed is rewritten in place, and a question with no
     /// copy left (resolved in the Finder, on another device, or through
     /// `vapor decisions resolve`) closes. Runs on its own cadence, and
-    /// not while the throttle is `Suspended`.
+    /// not while the throttle is `Suspended`. While the profile waits
+    /// for its local folder, the versions are on the folder that is
+    /// away: each question stays as it is, and the first tick after the
+    /// wait looks again.
     fn sync_conflict_decisions(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
         let now_inst = self.clock.now();
         let interval = Duration::from_secs(constants::conflict::DECISION_SYNC_SECONDS);
@@ -2843,7 +2862,10 @@ impl DaemonRuntime {
             .last_conflict_sync_inst
             .map(|last| now_inst.saturating_duration_since(last) >= interval)
             .unwrap_or(true);
-        if !due || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended {
+        if !due
+            || self.waits_for_the_local_root()
+            || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended
+        {
             return Ok(());
         }
         self.last_conflict_sync_inst = Some(now_inst);
@@ -2867,16 +2889,14 @@ impl DaemonRuntime {
             let Some(original) = decision.path.clone() else {
                 continue;
             };
-            let conflict = match crate::conflict::Conflict::find_in(
-                self.sync_scope.local_root.as_deref(),
-                &original,
-            ) {
+            let conflict = match self.conflict_over(&original, trash_enabled) {
                 Ok(found) => found,
                 Err(error) => {
-                    // Cannot look (an unplugged drive): the question
-                    // stands until the folder can be read again.
+                    // Cannot look (an unplugged drive, another one in
+                    // its place): the question stands until the folder
+                    // can be read again.
                     logging::debug(
-                        "Cannot list a conflicted file's folder; leaving its question as it is",
+                        "Cannot look for the versions of a conflicted file; leaving its question as it is",
                         &[
                             ("decision_id", decision.id.to_string()),
                             ("error", error.to_string()),
@@ -2886,7 +2906,7 @@ impl DaemonRuntime {
                     continue;
                 }
             };
-            let Some(conflict) = conflict else {
+            let Some((conflict, fresh)) = conflict else {
                 self.withdraw_decision(decision.id, now)?;
                 logging::info(
                     "Closed a conflict question: no copy is left",
@@ -2894,7 +2914,6 @@ impl DaemonRuntime {
                 );
                 continue;
             };
-            let fresh = crate::conflict::question(&conflict, &self.device_id, trash_enabled);
             if fresh.options != decision.options
                 || fresh.question != decision.question
                 || fresh.evidence != decision.evidence
@@ -2937,9 +2956,7 @@ impl DaemonRuntime {
                     continue;
                 }
             }
-            let Ok(Some(conflict)) =
-                crate::conflict::Conflict::find_in(self.sync_scope.local_root.as_deref(), original)
-            else {
+            let Ok(Some((conflict, asking))) = self.conflict_over(original, trash_enabled) else {
                 continue;
             };
             // With no file under the original name, only a copy that
@@ -2955,7 +2972,6 @@ impl DaemonRuntime {
             }) {
                 continue;
             }
-            let asking = crate::conflict::question(&conflict, &self.device_id, trash_enabled);
             opened.push(self.state_db.create_decision(
                 constants::decision::KIND_CONFLICT,
                 crate::state_db::DecisionScope::Path,
@@ -2977,6 +2993,29 @@ impl DaemonRuntime {
             self.announce_decisions(&opened, now);
         }
         Ok(())
+    }
+
+    /// The conflict over `original` as the adopted local folder has it,
+    /// with the question about it. The root is looked at after both were
+    /// read, so a disk that left before or during that is an error, never
+    /// "no copy left" or a version that changed.
+    fn conflict_over(
+        &self,
+        original: &Path,
+        trash_enabled: bool,
+    ) -> std::io::Result<Option<(crate::conflict::Conflict, crate::conflict::ConflictQuestion)>>
+    {
+        let root = self.sync_scope.local_root.as_deref();
+        let found = crate::conflict::Conflict::find_in(root, original)?.map(|conflict| {
+            let question = crate::conflict::question(&conflict, &self.device_id, trash_enabled);
+            (conflict, question)
+        });
+        if root
+            .is_some_and(|root| !crate::root_identity::local_root_is_adopted(&self.state_db, root))
+        {
+            return Err(crate::root_identity::not_the_adopted_root());
+        }
+        Ok(found)
     }
 
     /// Drops managed-trash entries past their retention, and the days
@@ -3614,6 +3653,7 @@ impl DaemonRuntime {
             last_stale_lease_sweep_inst: None,
             last_whole_scope_scan_at: None,
             unsyncable_seen_by_walk: Vec::new(),
+            walk_in_doubt: None,
             dirs_not_compared_by_walk: Vec::new(),
             local_root_unreadable: None,
             local_root_unreadable_this_walk: false,
@@ -4616,17 +4656,32 @@ impl DaemonRuntime {
         (self.mirror_revert_count, self.mirror_delete_count)
     }
 
+    /// Whether the profile waits for the local folder that it adopted:
+    /// none or another one is at the path, no check looked since the
+    /// start, the path leads elsewhere, or nothing tells the folder that
+    /// is there from another one.
+    fn waits_for_the_local_root(&self) -> bool {
+        self.root_holds
+            .of(crate::root_identity::RootSide::Local)
+            .is_some()
+            || self.first_local_check_pending
+            || self.local_root_elsewhere.is_some()
+            || self.local_root_unknown.is_some()
+    }
+
+    /// [`Self::waits_for_the_local_root`], or the cloud root is held.
+    fn waits_for_a_root(&self) -> bool {
+        self.waits_for_the_local_root() || self.root_holds.any().is_some()
+    }
+
     /// Whether the tick releases and leases no new work: the user
     /// paused, a root is held, not checked yet, or not ready, or another
     /// wait of the profile stands.
     fn admits_no_work(&self) -> bool {
         self.app.snapshot().run_state == RunState::Paused
             || !self.cloud_root_ready
-            || self.root_holds.any().is_some()
+            || self.waits_for_a_root()
             || self.cloud_root_in_question
-            || self.first_local_check_pending
-            || self.local_root_elsewhere.is_some()
-            || self.local_root_unknown.is_some()
             || self.local_root_rules_unknown.is_some()
             || self.cloud_ancestry_unjudged
             || self.neighbour_wait.is_some()
@@ -8806,12 +8861,7 @@ impl DaemonRuntime {
             // adopted one, and an answer about a path would act on it.
             // The answer waits: for the root that comes back, or for the
             // answer about the root, which closes it.
-            if decision.scope == crate::state_db::DecisionScope::Path
-                && (self.root_holds.any().is_some()
-                    || self.first_local_check_pending
-                    || self.local_root_elsewhere.is_some()
-                    || self.local_root_unknown.is_some())
-            {
+            if decision.scope == crate::state_db::DecisionScope::Path && self.waits_for_a_root() {
                 continue;
             }
             // The answer would move or remove what an ignore rule may
@@ -10750,11 +10800,33 @@ impl DaemonRuntime {
         let Some(running_root) = self.app.running_reconcile_root() else {
             return Ok(true);
         };
+        // A listing that is on its way can be of another folder at the
+        // path of the cloud root. The walk does no step behind a hold:
+        // its slice ends, and the return of the root starts it again.
+        if self.waits_for_a_root() {
+            return Ok(false);
+        }
         let needs_new_walker = self
             .reconcile_walker
             .as_ref()
             .map(|walker| walker.subtree_root() != running_root.as_path())
             .unwrap_or(true);
+        if !needs_new_walker && let Some(marker) = self.walk_in_doubt {
+            if !crate::root_identity::local_root_is_adopted(&self.state_db, &scope_root) {
+                // The look that says what the slice read is on its way.
+                return Ok(false);
+            }
+            if marker.is_none() || marker != crate::root_identity::marker_stamp(&scope_root) {
+                // Another folder was at the path, and the adopted one is
+                // back before a check saw that.
+                return Err(crate::reconcile_walk::WalkError::RootInDoubt);
+            }
+            // A worker read the marker file of that moment, and it is the
+            // one of the profile: a program only wrote it again. The walk
+            // goes on from its place, or a scan would start from nothing
+            // each time.
+            self.walk_in_doubt = None;
+        }
         if needs_new_walker {
             // A whole-scope walk after a reattached or re-created root
             // merges the two sides and propagates no deletion.
@@ -10774,6 +10846,7 @@ impl DaemonRuntime {
             // A new walk starts its own list of the names it meets. A
             // scan that stopped and kept its place loses that place.
             self.scan_that_stopped = None;
+            self.walk_in_doubt = None;
             self.unsyncable_seen_by_walk.clear();
             self.other_volume_seen_by_walk.clear();
             self.dirs_not_compared_by_walk.clear();
@@ -10850,6 +10923,16 @@ impl DaemonRuntime {
             .note_cloud_sizes(walker.take_download_sizes());
         for (folder, listed_at) in walker.take_found_in_the_cloud() {
             self.folder_waits.seen_since(&folder, listed_at);
+        }
+        // The slice read what is at the path of the local root. With
+        // another folder there, a name that it did not find is not gone,
+        // and one that it found is none of the profile. A worker looks at
+        // the root now, and the slice counts when it was the adopted one.
+        if done.is_ok() && !crate::root_identity::local_root_is_adopted(&self.state_db, &scope_root)
+        {
+            self.walk_in_doubt = Some(crate::root_identity::marker_stamp(&scope_root));
+            self.last_root_check_inst = None;
+            return Ok(false);
         }
         done
     }
@@ -11251,6 +11334,7 @@ impl DaemonRuntime {
     /// with it.
     fn forget_the_walk(&mut self) {
         self.reconcile_walker = None;
+        self.walk_in_doubt = None;
         self.scan_that_stopped = None;
         self.walk_intent_id = None;
         self.walk_once_more = None;
@@ -22165,6 +22249,533 @@ mod tests {
         std::fs::remove_file(&third).expect("resolve by hand");
         fixture.tick(6_000);
         assert!(conflict_questions(&fixture).is_empty());
+    }
+
+    /// The local folder leaves its path (a disk that is unplugged), and
+    /// no periodic check of the roots saw it yet. Returns where it is.
+    fn local_root_leaves(fixture: &mut BidirectionalFixture) -> PathBuf {
+        fixture.root_check_just_ran();
+        let away = fixture._temp.path().join("away");
+        std::fs::rename(&fixture.watch_root, &away).expect("the local folder leaves");
+        away
+    }
+
+    /// The local folder is back at its path, in the place of whatever
+    /// was there meanwhile.
+    fn local_root_returns(fixture: &BidirectionalFixture, away: &Path) {
+        if fixture.watch_root.exists() {
+            std::fs::remove_dir_all(&fixture.watch_root).expect("the other folder leaves");
+        }
+        std::fs::rename(away, &fixture.watch_root).expect("the local folder is back");
+    }
+
+    /// `report.md` and one copy of it, both synced, and the question
+    /// about them.
+    fn synced_conflict(
+        fixture: &mut BidirectionalFixture,
+    ) -> (PathBuf, PathBuf, crate::state_db::DecisionRecord) {
+        fixture.tick(6_000);
+        let original = fixture.write_local("report.md", b"the cloud's version");
+        let copy = fixture.write_local(
+            "report~conflict-other-mac-1750000000123.md",
+            b"the other mac's version",
+        );
+        fixture.converge(12);
+        fixture.tick(6_000);
+        let mut asked = conflict_questions(fixture);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        (original, copy, asked.remove(0))
+    }
+
+    #[test]
+    fn a_conflict_question_stays_as_it_is_while_the_local_root_is_away() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum There {
+            Nothing,
+            AnEmptyFolder,
+            AFolderWithVersionsOfItsOwn,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum OnTheDiskThatIsAway {
+            NothingChanges,
+            AVersionCame,
+            TheCopyWent,
+        }
+        for there in [
+            There::Nothing,
+            There::AnEmptyFolder,
+            There::AFolderWithVersionsOfItsOwn,
+        ] {
+            for meanwhile in [
+                OnTheDiskThatIsAway::NothingChanges,
+                OnTheDiskThatIsAway::AVersionCame,
+                OnTheDiskThatIsAway::TheCopyWent,
+            ] {
+                for restarted in [false, true] {
+                    if restarted && there == There::Nothing {
+                        // The daemon parks a profile that starts with no
+                        // local folder, and no runtime looks at it.
+                        continue;
+                    }
+                    let case = format!("{there:?}, {meanwhile:?}, restarted: {restarted}");
+                    let mut fixture = BidirectionalFixture::new();
+                    let (_, copy, asked) = synced_conflict(&mut fixture);
+                    // A copy that is in the index and not on this device
+                    // is no question here. The other folder has one.
+                    let plan_copy = "plan~conflict-other-mac-1750000000789.md";
+                    fixture
+                        .runtime
+                        .state_db
+                        .set_sync_index(
+                            &fixture.watch_root.join(plan_copy),
+                            "hash",
+                            4,
+                            None,
+                            None,
+                            "op",
+                            timestamp_ms(fixture.now_ms),
+                        )
+                        .expect("a row");
+
+                    let away = local_root_leaves(&mut fixture);
+                    if there != There::Nothing {
+                        crate::root_identity::another_folder_at(&fixture.watch_root);
+                    }
+                    if there == There::AFolderWithVersionsOfItsOwn {
+                        for name in [
+                            "report.md",
+                            "report~conflict-third-mac-1750000000456.md",
+                            "plan.md",
+                            plan_copy,
+                        ] {
+                            std::fs::write(fixture.watch_root.join(name), b"own")
+                                .expect("a file of the other folder");
+                        }
+                    }
+                    if restarted {
+                        fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+                    }
+                    // Before a check of the roots, and behind the hold.
+                    for step in [250, 6_000, 6_000, 6_000, 6_000, 6_000] {
+                        fixture.tick(step);
+                        assert_eq!(
+                            conflict_questions(&fixture),
+                            std::slice::from_ref(&asked),
+                            "{case}: after {step} ms"
+                        );
+                    }
+                    assert!(
+                        fixture
+                            .runtime
+                            .root_holds
+                            .of(crate::root_identity::RootSide::Local)
+                            .is_some(),
+                        "{case}: the profile holds"
+                    );
+
+                    match meanwhile {
+                        OnTheDiskThatIsAway::NothingChanges => {}
+                        OnTheDiskThatIsAway::AVersionCame => {
+                            std::fs::write(
+                                away.join("report~conflict-third-mac-1750000000456.md"),
+                                b"the third mac's version",
+                            )
+                            .expect("a version comes");
+                        }
+                        OnTheDiskThatIsAway::TheCopyWent => {
+                            std::fs::remove_file(away.join(copy.file_name().expect("name")))
+                                .expect("resolved by hand");
+                        }
+                    }
+                    local_root_returns(&fixture, &away);
+                    // The check that finds the folder lets the look go.
+                    fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
+                    let now = conflict_questions(&fixture);
+                    match meanwhile {
+                        OnTheDiskThatIsAway::NothingChanges => {
+                            assert_eq!(now, std::slice::from_ref(&asked), "{case}");
+                        }
+                        OnTheDiskThatIsAway::AVersionCame => {
+                            assert_eq!(now.len(), 1, "{case}: {now:?}");
+                            assert_eq!(now[0].id, asked.id, "{case}: the number stays");
+                            assert_eq!(now[0].options.len(), 3, "{case}: {now:?}");
+                        }
+                        OnTheDiskThatIsAway::TheCopyWent => {
+                            assert!(now.is_empty(), "{case}: {now:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each doubt about the local root that is no look at the marker: the
+    /// adopted folder is at the path, and the profile does not know it
+    /// yet, or its path leads to another folder now.
+    #[test]
+    fn a_conflict_question_waits_for_each_doubt_about_the_local_root() {
+        type Doubt = fn(&mut DaemonRuntime, bool);
+        let doubts: [(&str, Doubt); 4] = [
+            ("not looked at yet", |runtime, doubt| {
+                runtime.first_local_check_pending = doubt;
+            }),
+            ("elsewhere", |runtime, doubt| {
+                runtime.local_root_elsewhere = doubt.then(|| PathBuf::from("/another/folder"));
+            }),
+            ("nothing tells it from another one", |runtime, doubt| {
+                runtime.local_root_unknown = doubt.then(|| crate::root_identity::UnknownRoot {
+                    reason: "a read-only card".to_string(),
+                    full: false,
+                });
+            }),
+            ("held", |runtime, doubt| {
+                if doubt {
+                    runtime.root_holds.set(RootHold {
+                        side: crate::root_identity::RootSide::Local,
+                        reason: "missing".to_string(),
+                        decision_id: None,
+                        missing: true,
+                        found: Default::default(),
+                        merging: None,
+                    });
+                } else {
+                    runtime
+                        .root_holds
+                        .clear(crate::root_identity::RootSide::Local);
+                }
+            }),
+        ];
+        for (case, set) in doubts {
+            let mut fixture = BidirectionalFixture::new();
+            let (_, copy, asked) = synced_conflict(&mut fixture);
+            fixture.root_check_just_ran();
+            set(&mut fixture.runtime, true);
+            std::fs::remove_file(&copy).expect("resolved by hand");
+            fixture.tick(6_000);
+            assert_eq!(
+                conflict_questions(&fixture),
+                std::slice::from_ref(&asked),
+                "{case}"
+            );
+            set(&mut fixture.runtime, false);
+            fixture.tick(250);
+            assert!(conflict_questions(&fixture).is_empty(), "{case}");
+        }
+    }
+
+    /// What is at the path of the cloud root says nothing about the
+    /// versions on this device: the user settles a conflict by hand while
+    /// the cloud folder is away, and its question closes.
+    #[test]
+    fn a_conflict_question_closes_while_only_the_cloud_root_is_away() {
+        let mut fixture = BidirectionalFixture::new();
+        let (_, copy, _) = synced_conflict(&mut fixture);
+        std::fs::rename(&fixture.cloud_root, fixture._temp.path().join("away"))
+            .expect("the cloud folder leaves");
+        for _ in 0..6 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            fixture
+                .runtime
+                .root_holds
+                .of(crate::root_identity::RootSide::Cloud)
+                .is_some()
+        );
+        assert_eq!(conflict_questions(&fixture).len(), 1);
+        std::fs::remove_file(&copy).expect("resolved by hand");
+        fixture.tick(6_000);
+        assert!(conflict_questions(&fixture).is_empty());
+    }
+
+    /// The open questions about paths, the ones about the roots left out.
+    fn path_questions(fixture: &BidirectionalFixture) -> Vec<crate::state_db::DecisionRecord> {
+        fixture
+            .runtime
+            .state_db()
+            .decisions(false)
+            .expect("decisions")
+            .into_iter()
+            .filter(|decision| decision.scope == crate::state_db::DecisionScope::Path)
+            .collect()
+    }
+
+    /// A profile that asks about `Top`, a file here and a folder in the
+    /// cloud, and about a name that cannot sync, with a whole-scope walk
+    /// that waits for the cloud. A walk that ends with no such file here
+    /// closes both. A name with a backslash is no file name on Windows.
+    #[cfg(unix)]
+    fn a_walk_that_waits_for_the_cloud(
+        fixture: &mut BidirectionalFixture,
+        hold: &ListingHold,
+    ) -> Vec<crate::state_db::DecisionRecord> {
+        fixture.tick(6_000);
+        std::fs::write(fixture.watch_root.join("Top"), b"a file here").expect("file here");
+        std::fs::create_dir_all(fixture.cloud_root.join("Top")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("Top/new.txt"), b"in the cloud")
+            .expect("cloud file");
+        std::fs::write(fixture.watch_root.join("a\\b.txt"), b"no sync path").expect("a name");
+        let scan = |fixture: &mut BidirectionalFixture| {
+            fixture
+                .runtime
+                .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+                .expect("schedule a scan");
+        };
+        scan(fixture);
+        fixture.converge(20);
+        let asked = path_questions(fixture);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+
+        fixture.runtime.enable_transfer_workers(None);
+        hold.set(true);
+        scan(fixture);
+        crate::test_wait::until("the start of the walk", || {
+            if fixture.runtime.running_reconcile_intent_id.is_some() {
+                return true;
+            }
+            fixture.tick(250);
+            false
+        });
+        // The slice ends by the clock, so it stands almost still from
+        // here: what the test releases lands in this slice.
+        crate::test_wait::until("the first listing is asked for", || {
+            fixture.tick(1);
+            fixture
+                .runtime
+                .reconcile_walker
+                .as_ref()
+                .is_some_and(|walker| walker.waits_for_a_listing())
+        });
+        asked
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_that_read_another_folder_at_the_local_root_changes_no_question() {
+        for a_name_of_its_own in [false, true] {
+            let (mut fixture, hold) = BidirectionalFixture::new_with_listing_hold();
+            let asked = a_walk_that_waits_for_the_cloud(&mut fixture, &hold);
+            let away = local_root_leaves(&mut fixture);
+            crate::root_identity::another_folder_at(&fixture.watch_root);
+            if a_name_of_its_own {
+                // A question that the walk would open.
+                std::fs::write(fixture.watch_root.join("c\\d.txt"), b"own").expect("a name");
+            }
+            hold.set(false);
+            crate::test_wait::until("the hold", || {
+                fixture.tick(1);
+                fixture
+                    .runtime
+                    .tick_waker
+                    .wait_timeout(Duration::from_millis(5));
+                assert_eq!(path_questions(&fixture), asked, "{a_name_of_its_own}");
+                fixture
+                    .runtime
+                    .root_holds
+                    .of(crate::root_identity::RootSide::Local)
+                    .is_some()
+            });
+            assert!(
+                fixture.runtime.walk_in_doubt.is_some(),
+                "a slice read the other folder"
+            );
+            for _ in 0..4 {
+                fixture.tick(6_000);
+            }
+            assert_eq!(path_questions(&fixture), asked, "{a_name_of_its_own}");
+
+            // The folder is back with the file gone from it: the scan of
+            // the return closes the question about it, and only that one.
+            std::fs::remove_file(away.join("Top")).expect("the file goes");
+            local_root_returns(&fixture, &away);
+            crate::test_wait::until("the scan of the return", || {
+                fixture.tick(6_000);
+                path_questions(&fixture).len() == 1
+            });
+            assert_eq!(
+                path_questions(&fixture)[0].kind,
+                crate::unsyncable::DECISION_KIND
+            );
+        }
+    }
+
+    /// Another folder is at the path for one slice of a walk only, and
+    /// the adopted one is back before a check saw the swap. No hold and
+    /// no return of a root follow, so the walk itself starts again.
+    #[cfg(unix)]
+    #[test]
+    fn a_slice_that_read_another_folder_is_dropped_when_the_adopted_one_is_back() {
+        let (mut fixture, hold) = BidirectionalFixture::new_with_listing_hold();
+        let asked = a_walk_that_waits_for_the_cloud(&mut fixture, &hold);
+        let away = local_root_leaves(&mut fixture);
+        crate::root_identity::another_folder_at(&fixture.watch_root);
+        hold.set(false);
+        crate::test_wait::until("the slice that read the other folder", || {
+            fixture.tick(1);
+            fixture.runtime.walk_in_doubt.is_some()
+        });
+        local_root_returns(&fixture, &away);
+        crate::test_wait::until("the end of the scan", || {
+            fixture.tick(1_000);
+            assert_eq!(path_questions(&fixture), asked);
+            assert!(fixture.runtime.root_holds.any().is_none());
+            fixture.runtime.reconcile_walker.is_none()
+                && fixture.runtime.running_reconcile_intent_id.is_none()
+                && fixture.runtime.state_db().queue_depth().expect("depth") == 0
+        });
+    }
+
+    /// A program writes the marker file of the adopted folder again, with
+    /// the same content, while a scan runs. No worker read that file yet,
+    /// so the slice is in doubt. The scan keeps its place all the same:
+    /// one that started again each time would never end.
+    #[test]
+    fn a_marker_that_was_only_written_again_costs_a_scan_no_place() {
+        let (mut fixture, calls, listings) =
+            BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        fixture.tick(6_000);
+        std::fs::write(fixture.watch_root.join("Top"), b"a file here").expect("file here");
+        std::fs::create_dir_all(fixture.cloud_root.join("Top")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("Top/new.txt"), b"in the cloud")
+            .expect("cloud file");
+        fixture.on_workers(&calls);
+        listings.set(true);
+        let listed = RootCalls::count(&calls.root_listings);
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("schedule a scan");
+        crate::test_wait::until("the first listing is asked for", || {
+            fixture.tick(1);
+            fixture
+                .runtime
+                .reconcile_walker
+                .as_ref()
+                .is_some_and(|walker| walker.waits_for_a_listing())
+        });
+        fixture.root_check_just_ran();
+        touch_marker(&fixture.watch_root);
+        listings.set(false);
+        crate::test_wait::until("the slice in doubt", || {
+            fixture.tick(1);
+            fixture.runtime.walk_in_doubt.is_some()
+        });
+        assert_eq!(path_questions(&fixture), Vec::new(), "nothing counts yet");
+        crate::test_wait::until("the end of the scan", || {
+            fixture.tick(100);
+            fixture.runtime.reconcile_walker.is_none()
+                && fixture.runtime.running_reconcile_intent_id.is_none()
+        });
+        assert_eq!(
+            RootCalls::count(&calls.root_listings),
+            listed + 1,
+            "the scan started again"
+        );
+        let asked = path_questions(&fixture);
+        assert_eq!(asked.len(), 1, "what the slice found counts: {asked:?}");
+        assert_eq!(asked[0].kind, crate::type_mismatch::DECISION_KIND);
+    }
+
+    /// An answer about a path waits behind a hold of either root, also
+    /// one that touches no file.
+    #[test]
+    fn an_answer_about_a_path_waits_while_the_cloud_root_is_held() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let name = crate::unsyncable::UnsyncableName::backslash(&fixture.watch_root.join("a name"));
+        let id = fixture
+            .runtime
+            .state_db_mut()
+            .create_decision(
+                crate::unsyncable::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&name.shown_path),
+                &crate::unsyncable::question(&name),
+                &crate::unsyncable::options(),
+                &serde_json::json!({}),
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("question");
+        let away = fixture._temp.path().join("away");
+        std::fs::rename(&fixture.cloud_root, &away).expect("the cloud folder leaves");
+        for _ in 0..6 {
+            fixture.tick(6_000);
+        }
+        assert!(fixture.runtime.root_holds.any().is_some());
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(
+                id,
+                crate::unsyncable::OPTION_SKIP,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("answer");
+        let applied = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db()
+                .decision(id)
+                .expect("read")
+                .is_some_and(|decision| decision.applied_at.is_some())
+        };
+        for _ in 0..4 {
+            fixture.tick(6_000);
+        }
+        assert!(!applied(&fixture), "the answer did not wait");
+        std::fs::rename(&away, &fixture.cloud_root).expect("the cloud folder is back");
+        assert!(fixture.tick_until(6_000, applied));
+    }
+
+    /// A check finds another cloud folder at the path in the middle of a
+    /// slice of a walk, and the walk waits for a listing, which is of
+    /// that folder then: `Top` is no folder there.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_behind_a_hold_of_the_cloud_root_changes_no_question() {
+        let (mut fixture, hold) = BidirectionalFixture::new_with_listing_hold();
+        let asked = a_walk_that_waits_for_the_cloud(&mut fixture, &hold);
+        let away = fixture._temp.path().join("away");
+        std::fs::rename(&fixture.cloud_root, &away).expect("the cloud folder leaves");
+        std::fs::create_dir(&fixture.cloud_root).expect("another cloud folder");
+        // The slice ends by the clock, so the clock stands almost still.
+        fixture.runtime.last_root_check_inst = None;
+        fixture.runtime.last_cloud_root_attempt_inst = None;
+        crate::test_wait::until("the hold", || {
+            fixture.tick(1);
+            fixture.runtime.root_holds.any().is_some()
+        });
+        assert!(
+            fixture.runtime.running_reconcile_intent_id.is_some(),
+            "the hold came in the middle of a slice"
+        );
+        hold.set(false);
+        for _ in 0..100 {
+            fixture.tick(1);
+            fixture
+                .runtime
+                .tick_waker
+                .wait_timeout(Duration::from_millis(5));
+            assert_eq!(path_questions(&fixture), asked);
+        }
+        fixture.tick(6_000);
+        assert!(
+            fixture.runtime.running_reconcile_intent_id.is_none(),
+            "the walk gives its place to the other profiles"
+        );
+
+        // The adopted cloud folder is back: a new scan compares it, and
+        // the listing of the other folder counts for nothing.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("the other folder leaves");
+        std::fs::rename(&away, &fixture.cloud_root).expect("the cloud folder is back");
+        crate::test_wait::until("the scan of the return", || {
+            fixture.tick(6_000);
+            assert_eq!(path_questions(&fixture), asked);
+            fixture.runtime.root_holds.any().is_none()
+                && fixture.runtime.reconcile_walker.is_none()
+                && fixture.runtime.running_reconcile_intent_id.is_none()
+                && fixture.runtime.state_db().queue_depth().expect("depth") == 0
+        });
     }
 
     /// A command that died between the two renames of its answer, on a

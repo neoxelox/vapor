@@ -53,6 +53,9 @@ use crate::volumes::DiskSide;
 pub enum WalkError {
     Provider(ProviderError),
     StateDb(StateDbError),
+    /// Another folder was at the path of the local root, so what the
+    /// walk saw is no statement about the profile.
+    RootInDoubt,
 }
 
 /// The walk stopped at a listing that failed for the provider, not for
