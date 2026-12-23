@@ -186,6 +186,7 @@ Everything of a run is under `.vapor/vm/run-<id>/`, which
 | `report.json` | Each scenario with its verdict, its reasons, its notes, and the load of the Mac. |
 | `<scenario>/NN-<step>.png` | A screenshot of the guest's screen at a named step. |
 | `<scenario>/scenario.mov` | With `--video` only: a video of the scenario. A scenario that restarts the guest has `scenario-2.mov` for the time after the restart. |
+| `<scenario>/scenario.mov.txt` | What the screen recorder of macOS printed, when it ended, and its exit status. |
 | `<scenario>/controls.json` | Every control of the app, written at a failure. |
 | `<scenario>/logs/`, `status.txt`, `launchd.txt` | The daemon's logs and state from the guest. |
 | `<guest>.tart.log` | What Tart printed for a guest. |
@@ -194,6 +195,14 @@ A run records no video unless it gets `--video`. Most scenarios show a
 screen that does not move, and the screenshots say everything about
 it. Ask for a video when the change itself moves: a window that opens,
 a transition, a state that changes while you look.
+
+A scenario whose recording ended before the scenario did is a `FAIL`,
+and the reason names the recorder, the file, the time, and the exit
+status. It is no fault of Vapor. macOS can end a recording by itself,
+with exit status 0 and no word about it, as it does when a guest runs
+low on disk space (see "The disk of a guest" below). A video can be
+shorter than its scenario and still be whole: it leaves out the time at
+its end in which the screen did not move.
 
 The harness closes the notifications of macOS before a screenshot, so
 they do not cover the app. The scenario that asserts a notification
@@ -219,12 +228,25 @@ app during that start can write a WARNING line.
 
 - **The prepared guests.** `--setup`, or the first run that needs one,
   makes them, one for each place: a clone of the image with an identity
-  of its own that booted once, accepted the screen capture question of
-  macOS, and was saved to disk. A scenario never runs in one. A
+  of its own and a larger disk that booted two times, accepted the
+  screen capture question of macOS, and was saved to disk. A scenario
+  never runs in one. A
   prepared guest is made in the place that it is for, after a wait for
   that place, so it never runs next to two other guests. Until it is
   done it has the name of a guest of its checkout, and
   `--guest-stop` removes what a killed process left of it.
+- **The disk of a guest** is 60 GB, with about 23 GB free. The disk of
+  the image is 50 GB and has 7.5 GB free. macOS calls a disk with less
+  than 10 GiB free a low one, and frees space until about 15 GB are
+  free. The last stage of that work stops every recording of the
+  screen. It starts at a boot, and a guest that is saved in the middle
+  of it goes on with it in each clone. So the harness makes the disk
+  larger, removes the recovery partition that is in the way, gives the
+  space to the main volume, and boots the guest again before it saves
+  it. macOS checks the volume before it grows, and that check can fail
+  on a file that changes meanwhile. The harness tries it three times
+  and prints each error. A guest whose disk did not grow is never saved,
+  and the run fails.
 - **The screen capture question.** macOS asks whether the guest agent
   may capture the screen with no picker, and keeps the answer for a
   month. The question comes late in a guest that has just booted: 12 s
@@ -238,9 +260,16 @@ app during that start can write a WARNING line.
   `--setup`. The name of a prepared guest holds the digest of the image
   and a number for the way in which the harness makes it
   (`PREPARED_RECIPE` in `tools/vm/src/runner.rs`). With a new number
-  the next run makes new ones. The earlier ones stay, because a
-  checkout that is not up to date uses them, and `--clean` removes all
-  of them.
+  the next run makes new ones. It prints "preparing" with the name of
+  the guest and takes two to three minutes more for each of the two.
+  That is no fault, and it happens one time on a Mac: every checkout
+  with the same number clones the same prepared guests. The earlier
+  ones stay, because a
+  checkout that is not up to date uses them. When no checkout needs them
+  any more, `./scripts/vm.sh --clean` removes all prepared guests, and
+  the next run makes the current ones again. Each one takes about 5 GB
+  on the host. Most of that is the saved memory of the guest, and the
+  rest of its disk is shared with the image.
 - **No two guests share a machine identifier.** Apple documents
   undefined behaviour in the guest for two that run at one time with
   one identifier. Tart copies the identifier into a clone and starts

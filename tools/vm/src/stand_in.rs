@@ -2,7 +2,7 @@
 //! moves only when the harness waits. No test starts a guest, and none
 //! waits for real.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -11,7 +11,9 @@ use std::process::{ExitStatus, Output};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::guest::guest_results;
 use crate::host::{Clock, Host, Printed, Running};
+use crate::scenario::RECORDER_ENDED;
 use crate::tart::{self, Vm};
 
 /// How long a call that works takes.
@@ -63,11 +65,15 @@ pub struct Call {
 
 struct Run {
     log: PathBuf,
+    /// The host directory that the guest writes its evidence to.
+    results: PathBuf,
     since: Duration,
     restores: bool,
     start: Start,
     restored: bool,
     ended: Option<ExitStatus>,
+    /// The file for what the recorder prints, while one runs.
+    recorder: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -88,6 +94,17 @@ struct State {
     /// How long after its start a guest shows the screen capture
     /// question of macOS.
     asks_after: Duration,
+    /// What `diskutil` prints for the next tries to grow the disk of a
+    /// guest, each a failure, and the guests whose disk grew.
+    grow_errors: VecDeque<&'static str>,
+    grown: BTreeSet<String>,
+    /// The free space of a guest whose disk grew, in bytes, when it is
+    /// not the usual one.
+    free: Option<u64>,
+    /// Whether macOS ends each recording right after its start, and the
+    /// exit status of a recorder that was stopped.
+    ends_recordings: bool,
+    recorder_status: u8,
     hangs: Option<&'static str>,
     calls: Vec<Call>,
     most_running: usize,
@@ -160,6 +177,26 @@ impl Mac {
     /// long after its start.
     pub fn ask_after(&self, time: Duration) {
         self.state().asks_after = time;
+    }
+
+    /// Lets the next tries to grow the disk of a guest fail, in turn.
+    pub fn refuse_to_grow(&self, errors: &[&'static str]) {
+        self.state().grow_errors.extend(errors);
+    }
+
+    /// Lets macOS end each recording of a guest right after its start.
+    pub fn end_recordings(&self) {
+        self.state().ends_recordings = true;
+    }
+
+    /// Gives a guest whose disk grew this many free bytes.
+    pub fn leave_free(&self, bytes: u64) {
+        self.state().free = Some(bytes);
+    }
+
+    /// Lets each recorder that is stopped end with this exit status.
+    pub fn fail_recordings(&self, status: u8) {
+        self.state().recorder_status = status;
     }
 
     /// Lets nobody read the log of macOS from now on.
@@ -265,6 +302,11 @@ impl Mac {
             identifiers,
             disk_is_full,
             asks_after,
+            grow_errors,
+            grown,
+            free,
+            ends_recordings,
+            recorder_status,
             ..
         } = &mut *state;
         let find = |vms: &[Vm], name: &str| {
@@ -319,6 +361,7 @@ impl Mac {
                     return Err("the VM runs");
                 }
                 vms.retain(|vm| vm.name != *name);
+                grown.remove(*name);
                 Ok(String::new())
             }
             [verb @ ("stop" | "suspend"), name, ..] => {
@@ -339,7 +382,7 @@ impl Mac {
                 Ok(String::new())
             }
             ["exec", name, command @ ..] => {
-                let run = runs.get(*name).ok_or("the VM does not run")?;
+                let run = runs.get_mut(*name).ok_or("the VM does not run")?;
                 let answers = run.ended.is_none()
                     && run.start == Start::Works
                     && (run.restored || (!run.restores && now >= run.since + BOOTED_AFTER));
@@ -347,7 +390,44 @@ impl Mac {
                     return Err("the guest does not answer");
                 }
                 let command = command.join(" ");
-                Ok(if command.contains("allow-screen-capture") {
+                let ended =
+                    |status: u8| format!("{RECORDER_ENDED} 08:47:51 with exit status {status}\n");
+                Ok(if command.contains("resizeContainer") {
+                    if let Some(error) = grow_errors.pop_front() {
+                        return Err(error);
+                    }
+                    grown.insert((*name).to_string());
+                    String::new()
+                } else if command.contains("APFSContainerFree") {
+                    let free = if grown.contains(*name) {
+                        free.unwrap_or(22_700_000_000)
+                    } else {
+                        7_500_000_000
+                    };
+                    format!("{free}\n")
+                } else if command.contains("kern.boottime") {
+                    format!("{:?}\n", run.since)
+                } else if command.contains("shutdown -r") {
+                    (run.since, run.restores, run.restored) = (now, false, false);
+                    String::new()
+                } else if command.contains("screencapture -x -v") {
+                    let log = command
+                        .split_once(&format!(">'{}/", guest_results()))
+                        .and_then(|(_, file)| file.split_once('\''))
+                        .map(|(file, _)| run.results.join(file))
+                        .ok_or("the recorder prints to no file of the evidence")?;
+                    if *ends_recordings {
+                        print(&log, &ended(0));
+                    } else {
+                        run.recorder = Some(log);
+                    }
+                    String::new()
+                } else if command.contains("pkill -INT -x screencapture") {
+                    if let Some(log) = run.recorder.take() {
+                        print(&log, &ended(*recorder_status));
+                    }
+                    String::new()
+                } else if command.contains("allow-screen-capture") {
                     format!(r#"{{"pressed":{}}}"#, now - run.since >= *asks_after)
                 } else if command.contains("permissions") {
                     r#"{"accessibility":true,"screenCapture":true,"postEvent":true}"#.to_string()
@@ -452,11 +532,17 @@ impl Host for Mac {
             name.clone(),
             Run {
                 log: log.to_path_buf(),
+                results: arguments
+                    .iter()
+                    .find_map(|argument| argument.strip_prefix("results:"))
+                    .map(PathBuf::from)
+                    .expect("a guest gets a directory for its evidence"),
                 since,
                 restores,
                 start,
                 restored: false,
                 ended: None,
+                recorder: None,
             },
         );
         drop(state);

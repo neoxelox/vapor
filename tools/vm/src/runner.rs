@@ -325,7 +325,12 @@ const PREPARE_PREFIX: &str = "prepare-";
 /// name, so a change to what [`ensure_prepared`] does gets a new number:
 /// this harness then makes new prepared guests, and a checkout with an
 /// older harness keeps its own.
-const PREPARED_RECIPE: u32 = 4;
+const PREPARED_RECIPE: u32 = 5;
+
+/// How many bytes a prepared guest must have free. macOS starts to free
+/// space when less than 10 GiB are left and stops near 15 GB; the rest
+/// is for what a scenario writes.
+const LEAST_FREE: u64 = 20_000_000_000;
 
 /// How long macOS can take to show the screen capture question. It took
 /// 12 s in a guest that had just booted on a quiet host, and a loaded
@@ -371,8 +376,9 @@ fn find_prepared<P: Processes>(places: &Places<Tart, P>, place: Place) -> Result
 
 /// Makes the prepared guest of the claim's place when there is none. A
 /// prepared guest is a clone of the image with a machine identifier of
-/// its own that booted once, accepted the screen capture question of
-/// macOS, and was saved to disk. A clone of it starts in seconds.
+/// its own that got a larger disk, booted again, accepted the screen
+/// capture question of macOS, and was saved to disk. A clone of it
+/// starts in seconds.
 ///
 /// It is made in the place that it is for, after a wait for that place,
 /// so it never runs next to two other guests. Until it is done it has
@@ -396,13 +402,13 @@ fn ensure_prepared<P: Processes>(claim: &Claim<'_, Tart, P>, paths: &Paths) -> R
         return Ok(());
     }
     println!("[vm] preparing `{prepared}`, a guest that runs are cloned from (one time)");
-    let guest = start_clone(claim, &tart::image(), &name, || {
+    let mut guest = start_clone(claim, &tart::image(), &name, || {
         tart.configure(&name).inspect_err(|_| {
             let _ = tart.delete(&name);
         })?;
         Guest::start(tart, &name, &paths.stage, &results, Session::Run)
     })?;
-    if let Err(failure) = prepare(tart, &guest) {
+    if let Err(failure) = prepare(tart, &mut guest) {
         let _ = places.locked(|| guest.destroy());
         return Err(failure);
     }
@@ -414,7 +420,7 @@ fn ensure_prepared<P: Processes>(claim: &Claim<'_, Tart, P>, paths: &Paths) -> R
     })
 }
 
-fn prepare(tart: &Tart, guest: &Guest) -> Result<(), Failure> {
+fn prepare(tart: &Tart, guest: &mut Guest) -> Result<(), Failure> {
     let permissions = guest.sh_ok(&format!("'{}/{DRIVER}' permissions", guest_stage()))?;
     let permissions: serde_json::Value = serde_json::from_str(&permissions)?;
     for permission in ["accessibility", "screenCapture", "postEvent"] {
@@ -423,6 +429,17 @@ fn prepare(tart: &Tart, guest: &Guest) -> Result<(), Failure> {
             "the guest image does not grant `{permission}` to commands of its guest agent"
         );
     }
+    // The first boot found a low disk, and macOS frees space since then.
+    // A guest that is saved in the middle of that work goes on with it
+    // in each clone, so the work must end here: a boot with enough free
+    // space starts none.
+    guest.grow_disk()?;
+    guest.reboot()?;
+    let free = guest.free_space()?;
+    ensure!(
+        free >= LEAST_FREE,
+        "the guest has {free} bytes free after its disk grew, and a prepared guest needs {LEAST_FREE}"
+    );
     // The image turns the screen saver and the screen lock off for one
     // host, and a guest with an identifier of its own is another host.
     guest.sh_ok("defaults -currentHost write com.apple.screensaver idleTime 0")?;
@@ -642,7 +659,8 @@ fn not_run(
 }
 
 /// Runs one scenario in `guest`, with a video when the run asked for
-/// one and, on a failure, a screenshot and the list of controls.
+/// one and, on a failure, a screenshot and the list of controls. A video
+/// that is not whole is a failure too: a person asked for it.
 fn run_scenario(
     scenario: &Scenario,
     guest: &mut Guest,
@@ -694,6 +712,10 @@ fn run_scenario(
     }
     ctx.collect_logs();
     ctx.stop_video();
+    if !ctx.lost_videos.is_empty() {
+        result.verdict = Verdict::Fail;
+        result.reasons.append(&mut ctx.lost_videos);
+    }
     result.notes = std::mem::take(&mut ctx.notes);
     result.seconds = started.elapsed().as_secs_f64();
     println!("[vm] {}", result.line());
@@ -1568,6 +1590,133 @@ mod tests_on_a_stand_in {
         );
         assert_eq!(desk.mac.vms(), made, "half a guest stays in the store");
         assert!(!desk.mac.is_locked());
+    }
+
+    /// Where the first command with `part` in it is among the calls that
+    /// run a command in a guest.
+    fn position(mac: &Mac, part: &str) -> Option<usize> {
+        mac.calls("exec").iter().position(|call| {
+            call.arguments
+                .iter()
+                .any(|argument| argument.contains(part))
+        })
+    }
+
+    #[test]
+    fn a_prepared_guest_got_a_larger_disk_and_a_new_boot_before_its_save() {
+        let desk = Desk::new();
+        let (places, paths) = (desk.places(1), desk.paths(1));
+        // The check of the volume fails two times, and the third try is
+        // the last one.
+        desk.mac.refuse_to_grow(&["Error: one", "Error: two"]);
+        ensure_prepared(&places.ask(Place::Fresh).expect("asks"), &paths).expect("it is made");
+
+        let mac = &desk.mac;
+        let set = &mac.calls("set")[0].arguments;
+        assert!(set.windows(2).any(|pair| pair == ["--disk-size", "60"]));
+        let grown = position(mac, "resizeContainer").expect("the disk grows");
+        let booted = position(mac, "shutdown -r").expect("the guest boots again");
+        let looked = position(mac, "APFSContainerFree").expect("the free space is read");
+        let asked = position(mac, "allow-screen-capture").expect("the question is answered");
+        assert!(grown < booted && booted < looked && looked < asked);
+        assert_eq!(
+            mac.vms(),
+            [(prepared_name(Place::Fresh), "suspended".to_string())]
+        );
+        assert!(!mac.is_locked());
+    }
+
+    #[test]
+    fn a_guest_whose_disk_did_not_grow_is_never_the_prepared_one() {
+        let desk = Desk::new();
+        let (places, paths) = (desk.places(1), desk.paths(1));
+        desk.mac
+            .refuse_to_grow(&["Error: one", "Error: two", "Error: three"]);
+        let claim = places.ask(Place::Fresh).expect("asks");
+        let failure = ensure_prepared(&claim, &paths).expect_err("the disk stays small");
+        assert!(
+            failure.message.contains("did not grow in 3 tries")
+                && failure.message.contains("Error: three"),
+            "{failure}"
+        );
+        assert!(desk.mac.calls("suspend").is_empty());
+        assert_eq!(desk.mac.vms(), [], "half a guest stays in the store");
+        assert!(!desk.mac.is_locked());
+
+        // It grew, and too little of it is free.
+        desk.mac.leave_free(14_000_000_000);
+        let claim = places.ask(Place::Shared).expect("asks");
+        let failure = ensure_prepared(&claim, &paths).expect_err("the disk is too full");
+        assert!(
+            failure.message.contains("has 14000000000 bytes free"),
+            "{failure}"
+        );
+        assert!(desk.mac.calls("suspend").is_empty());
+        assert_eq!(desk.mac.vms(), [], "half a guest stays in the store");
+        assert!(!desk.mac.is_locked());
+    }
+
+    /// The result of a scenario that does nothing, in a run with
+    /// `--video` or with no video.
+    fn run_nothing(desk: &Desk, video: bool) -> ScenarioResult {
+        let scenario = Scenario {
+            id: "V00",
+            name: "nothing",
+            proves: "nothing",
+            guest: GuestKind::Fresh,
+            run: |_| Ok(()),
+        };
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let copy = Copy::load(&repo_root).expect("the catalog loads");
+        let build = Build::load(&repo_root).expect("the version reads");
+        let places = desk.places(1);
+        let claim = places.ask(Place::Fresh).expect("asks");
+        let mut guest = start_guest(&claim, GUEST, &desk.paths(1), desk.results(), Session::Run)
+            .expect("the guest starts");
+        run_scenario(&scenario, &mut guest, &copy, &build, video)
+    }
+
+    #[test]
+    fn a_scenario_whose_recording_ended_early_fails_and_names_the_recorder() {
+        let desk = Desk::with_prepared_guests();
+        desk.mac.end_recordings();
+        let result = run_nothing(&desk, true);
+        assert_eq!(result.verdict, Verdict::Fail);
+        let [reason] = &result.reasons[..] else {
+            panic!("one reason, not {:?}", result.reasons);
+        };
+        for part in [
+            "the screen recorder of macOS ended before the scenario did",
+            "scenario.mov",
+            "08:47:51",
+            "exit status 0",
+        ] {
+            assert!(reason.contains(part), "`{part}` is not in: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_scenario_whose_recorder_failed_at_its_stop_fails_too() {
+        let desk = Desk::with_prepared_guests();
+        desk.mac.fail_recordings(1);
+        let result = run_nothing(&desk, true);
+        assert_eq!(result.verdict, Verdict::Fail);
+        assert!(
+            result.reasons[0].contains("failed at its stop")
+                && result.reasons[0].contains("exit status 1"),
+            "{:?}",
+            result.reasons
+        );
+    }
+
+    #[test]
+    fn a_recording_that_lasts_until_its_stop_leaves_the_verdict_alone() {
+        for video in [true, false] {
+            let desk = Desk::with_prepared_guests();
+            let result = run_nothing(&desk, video);
+            assert_eq!(result.verdict, Verdict::Pass, "{:?}", result.reasons);
+            assert_eq!(position(&desk.mac, "screencapture -x -v").is_some(), video);
+        }
     }
 
     #[test]

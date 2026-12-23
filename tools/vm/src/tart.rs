@@ -32,6 +32,12 @@ pub const MAX_MACOS_GUESTS: usize = 2;
 /// The screen of a guest, so screenshots have one size on every host.
 pub const DISPLAY: &str = "1440x900";
 
+/// The size of a guest's disk, in GB. The disk of the image is 50 GB
+/// and has 7.5 GB free, which macOS takes for a low disk (see
+/// [`Guest::grow_disk`](crate::guest::Guest::grow_disk)). The file on
+/// the host grows only with what a guest writes.
+const DISK_SIZE: &str = "60";
+
 /// How long a call of Tart gets. Most of them run under the lock that
 /// every checkout on the Mac shares, so one that hangs must end. Each
 /// of these answers in about a second on an idle Mac.
@@ -268,13 +274,13 @@ impl Tart {
         }
     }
 
-    /// Gives a VM that never ran the display of the tier, and a
-    /// network address and a machine identifier of its own. A clone
-    /// keeps both from its source. For two macOS guests that run at one
-    /// time with one machine identifier, Apple documents undefined
-    /// behaviour, and Tart starts them with no word about it. A VM that
-    /// was saved to disk must keep what it has, because its saved state
-    /// is for that machine.
+    /// Gives a VM that never ran the display and the disk size of the
+    /// tier, and a network address and a machine identifier of its own.
+    /// A clone keeps both from its source. For two macOS guests that
+    /// run at one time with one machine identifier, Apple documents
+    /// undefined behaviour, and Tart starts them with no word about it.
+    /// A VM that was saved to disk must keep what it has, because its
+    /// saved state is for that machine.
     pub fn configure(&self, name: &str) -> Result<(), Failure> {
         ours(name)?;
         self.call_ok(
@@ -283,10 +289,12 @@ impl Tart {
                 name,
                 "--display",
                 DISPLAY,
+                "--disk-size",
+                DISK_SIZE,
                 "--random-mac",
                 "--random-serial",
             ],
-            "set the display and the identity of a VM",
+            "set the display, the disk size, and the identity of a VM",
             ANSWER_LIMIT,
         )
         .map(drop)
