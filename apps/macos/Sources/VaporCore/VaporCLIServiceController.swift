@@ -16,6 +16,8 @@ public struct VaporCLIResult: Equatable, Sendable {
 /// Seam for spawning the bundled `vapor` CLI. Tests substitute a fake
 /// that returns canned JSON; production uses `ProcessVaporCLIRunner`.
 public protocol VaporCLIRunning {
+  /// Blocks its thread until the command ends, so a caller runs it on a
+  /// dispatch queue and never in a task of Swift concurrency.
   func run(arguments: [String]) throws -> VaporCLIResult
   /// The same, with `input` on the standard input of the command, for a
   /// command that reads its request there (`--stdin`), and with a bound
@@ -90,11 +92,17 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
     let outputBox = DataBox()
     let errorBox = DataBox()
     let drains = DispatchGroup()
-    let drainQueue = DispatchQueue(label: "sh.arn.vapor.cli-drain", attributes: .concurrent)
+    // A serial queue for each stream: it gets a thread of its own also
+    // while every thread of the Swift pool is blocked. A concurrent queue
+    // gets none then, and commands that run on that pool would wait
+    // for each other without end.
+    func onItsOwnThread(_ stream: String, _ work: @escaping @Sendable () -> Void) {
+      DispatchQueue(label: "sh.arn.vapor.cli-\(stream)").async(group: drains, execute: work)
+    }
     let outputHandle = outputPipe.fileHandleForReading
     let errorHandle = errorPipe.fileHandleForReading
-    drainQueue.async(group: drains) { outputBox.data = outputHandle.readDataToEndOfFile() }
-    drainQueue.async(group: drains) { errorBox.data = errorHandle.readDataToEndOfFile() }
+    onItsOwnThread("output") { outputBox.data = outputHandle.readDataToEndOfFile() }
+    onItsOwnThread("error") { errorBox.data = errorHandle.readDataToEndOfFile() }
 
     let exited = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in exited.signal() }
@@ -118,7 +126,7 @@ public struct ProcessVaporCLIRunner: VaporCLIRunning {
       // happened.
       let inputHandle = inputPipe.fileHandleForWriting
       _ = fcntl(inputHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
-      drainQueue.async(group: drains) {
+      onItsOwnThread("input") {
         try? inputHandle.write(contentsOf: input)
         try? inputHandle.close()
       }

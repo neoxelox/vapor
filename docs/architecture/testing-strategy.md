@@ -638,6 +638,12 @@ value", the test is not worth writing.
 8. **Named by behavior, not by function.**
    `debounce_coalesces_events_within_quiet_window` >
    `test_debounce_1`.
+9. **No blocked pool (Swift).** A test never blocks a thread of the
+   Swift concurrency pool: no command, no semaphore, and no read of a
+   pipe there. The pool has one thread for each core, so a few such
+   tests stop the whole run on a CI runner and pass on a dev machine.
+   A test that starts a command runs it through `onAThreadOfItsOwn`
+   (`VaporCLIServiceControllerTests.swift`).
 
 ## Flaky-test policy
 
