@@ -105,11 +105,30 @@ jobs:
         shell: bash
         run: ./scripts/swift/test.sh build
 
+      # The compile has a step of its own, so the limit of "Run tests"
+      # counts the tests alone: a cold cache compiles for longer than
+      # the tests run. The step has the environment of "Run tests", so
+      # that step finds nothing to compile.
+      - name: Compile the tests
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          fi
+          ./scripts/rust/test.sh build
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            ./scripts/swift/test.sh build
+          fi
+
       # On Windows the temporary folders of the tests move from the
       # system drive to the drive of the workspace (docs/ci/overview.md).
+      # A test that never ends fails this step after 10 minutes; the job
+      # has 45.
       - name: Run tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
+        timeout-minutes: 10
         env:
           VAPOR_TEST_MAX_SECONDS: "300"
         run: |
