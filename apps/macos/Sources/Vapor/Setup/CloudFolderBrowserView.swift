@@ -5,8 +5,8 @@ import VaporCore
 import VaporShell
 
 /// The folders of a cloud, one level at a time. A click on a folder
-/// opens it; "Use this folder" chooses the level that is open, and "New
-/// folder…" a folder in it that does not exist yet. Nothing here makes a
+/// opens it; "Use This Folder" chooses the level that is open, and "New
+/// Folder…" a folder in it that does not exist yet. Nothing here makes a
 /// folder.
 struct CloudFolderBrowserView: View {
   @ObservedObject var viewModel: AppShellViewModel

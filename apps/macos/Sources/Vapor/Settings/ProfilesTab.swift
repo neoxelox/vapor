@@ -112,7 +112,8 @@ struct ProfilesTab: View {
   private func confirmLabel(of question: ProfilesPane.Question) -> String {
     switch question {
     case .mode(_, let mode):
-      return viewModel.localized("profiles_settings_confirm_mode_format", mode)
+      return viewModel.localized(
+        "profiles_settings_confirm_mode_format", viewModel.modeTitle(mode))
     case .signOut:
       return viewModel.localized("profiles_settings_sign_out_confirm")
     case .remove:
@@ -433,12 +434,9 @@ private struct ProfileModeRows: View {
 
   var body: some View {
     Picker(viewModel.localized("profiles_settings_mode"), selection: modeBinding) {
-      Text(viewModel.localized("profiles_settings_mode_two_way"))
-        .tag(VaporConstants.SyncModes.twoWay)
-      Text(viewModel.localized("profiles_settings_mode_pull_only"))
-        .tag(VaporConstants.SyncModes.pullOnly)
-      Text(viewModel.localized("profiles_settings_mode_push_only"))
-        .tag(VaporConstants.SyncModes.pushOnly)
+      ForEach(VaporConstants.SyncModes.all, id: \.self) { mode in
+        Text(viewModel.modeTitle(mode)).tag(mode)
+      }
     }
     .accessibilityIdentifier(AccessibilityID.Settings.mode)
     if viewModel.profilesPane.confirmations[profile.id] != nil {
@@ -447,7 +445,10 @@ private struct ProfileModeRows: View {
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityIdentifier(AccessibilityID.Settings.modeWaits)
         HStack {
-          Button(viewModel.localized("profiles_settings_enable_mode_format", profile.syncMode)) {
+          Button(
+            viewModel.localized(
+              "profiles_settings_enable_mode_format", viewModel.modeTitle(profile.syncMode))
+          ) {
             viewModel.askModeConfirmation(of: profile)
           }
           .accessibilityIdentifier(AccessibilityID.Settings.enableMode)

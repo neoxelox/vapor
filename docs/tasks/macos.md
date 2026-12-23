@@ -24,8 +24,8 @@ What already ships: the app reads the daemon at its start, after each
 action, and on the health tick, and gives each profile and the whole
 install a state with the reason of the daemon
 (`apps/macos/README.md` §The states). The menu of the menu bar item
-says the worst state, and offers its one action, Pause sync and Resume
-sync, Sync now, and Start Vapor at login. Every action drives the CLI
+says the worst state, and offers its one action, Pause Sync and Resume
+Sync, Sync Now, and Start Vapor at Login. Every action drives the CLI
 and shows its reason when it fails. The menu bar mark has a sign while
 sync is in progress and while sync does not run, and it has a sign and
 the brand colour while something waits for the user. A notification of
@@ -114,7 +114,7 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 - [ ] MT-2 Tier VM scenarios that the first version does not have
       (`docs/development/vm-verification.md`): the consent of Sign In
       in the browser, the configuration issue box, the ignore rules
-      editor and the language picker of Settings, the action Sync now,
+      editor and the language picker of Settings, the action Sync Now,
       and the login item approval hint.
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest

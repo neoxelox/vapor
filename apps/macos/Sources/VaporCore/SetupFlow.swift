@@ -1,7 +1,7 @@
 import Foundation
 
 /// The setup of a profile, screen by screen: the first run of the app,
-/// and "Add profile". It has the steps of `vapor init` in the same
+/// and "Add Profile". It has the steps of `vapor init` in the same
 /// order, and it writes nothing before Start. This type holds what the
 /// user chose and what the CLI answered; the shell runs the commands.
 public struct SetupFlow: Equatable, Sendable {

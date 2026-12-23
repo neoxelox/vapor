@@ -133,7 +133,7 @@ extension VaporCLIServiceController {
       profileId: report.profiles.first?.id, question: report.question?.openQuestion)
   }
 
-  /// Start of "Add profile": the running daemon takes the profile with
+  /// Start of "Add Profile": the running daemon takes the profile with
   /// no restart.
   public func add(_ profile: NewProfile) throws -> AddedProfile {
     let arguments = ["profiles", "add", "--stdin", "--json"]

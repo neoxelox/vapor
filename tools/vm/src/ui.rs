@@ -542,14 +542,14 @@ mod tests {
             r#"[
               {"depth":2,"role":"AXStaticText","id":"overview.status","value":"Idle · filesystem","frame":[509,368,91,19]},
               {"depth":2,"role":"AXCheckBox","id":"overview.autolaunch","desc":"Start Vapor at login","value":"1","enabled":true},
-              {"depth":3,"role":"AXMenuItem","title":"Sync now","enabled":false,"frame":[0,900,0,0]}
+              {"depth":3,"role":"AXMenuItem","title":"Sync Now","enabled":false,"frame":[0,900,0,0]}
             ]"#,
         )
         .expect("the driver output parses");
         assert_eq!(nodes[0].text(), "Idle · filesystem");
         assert!(nodes[0].is_on_screen());
         assert!(nodes[1].is_on() && nodes[1].is_enabled());
-        assert_eq!(nodes[2].text(), "Sync now");
+        assert_eq!(nodes[2].text(), "Sync Now");
         assert!(!nodes[2].is_enabled() && !nodes[2].is_on_screen());
     }
 

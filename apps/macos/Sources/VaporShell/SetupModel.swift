@@ -45,7 +45,7 @@ public final class SetupModel: ObservableObject {
   private let mayRun: () -> Bool
   private var hasEnded = false
   /// After the end, the profile and the cloud of the sign-in that a
-  /// profile takes. In "Add profile" a sign-in that ends later under any
+  /// profile takes. In "Add Profile" a sign-in that ends later under any
   /// other one goes.
   private var kept: (profile: String?, provider: String?)?
   /// How long a check that the removal of Vapor holds back waits before
@@ -136,7 +136,7 @@ public final class SetupModel: ObservableObject {
   }
 
   /// Cancel, and the close button of the window. Each sign-in that this
-  /// "Add profile" stored goes: no profile comes for it. One of a first
+  /// "Add Profile" stored goes: no profile comes for it. One of a first
   /// run stays, and the next setup goes on at the folders with it, as
   /// does one that waited before the setup opened.
   public func cancel() {
@@ -163,7 +163,7 @@ public final class SetupModel: ObservableObject {
 
   /// Removes the sign-ins of `profiles`, which no profile uses. Not
   /// while Vapor is removed: a removal that worked removes them itself,
-  /// and after one that changed nothing the next "Add profile" with
+  /// and after one that changed nothing the next "Add Profile" with
   /// such an id goes on at the folders with it.
   private func signOut(_ profiles: Set<String>) {
     guard !profiles.isEmpty, mayRun() else {
@@ -252,7 +252,7 @@ public final class SetupModel: ObservableObject {
   }
 
   /// Opens the consent page in the browser. A second press ends the
-  /// first one, as "Open the browser again".
+  /// first one, as "Open the Browser Again".
   public func signIn() {
     guard let provider = flow.providerId else {
       return

@@ -550,7 +550,7 @@ mod tests {
         }
     }
 
-    /// "Add profile" names the profile first, and its id comes from the
+    /// "Add Profile" names the profile first, and its id comes from the
     /// name: the sign-in and the folder list of the next steps go by it.
     #[test]
     fn a_name_with_no_id_gives_the_id_that_the_new_profile_gets() {

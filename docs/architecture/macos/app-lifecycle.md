@@ -42,7 +42,7 @@
   - Primary configuration and diagnostics UI.
   - Dock-visible while the window is open.
 - **Setup window** (`Window` single-instance scene, `setup-window`)
-  - The setup of a profile: the first one, and "Add profile…".
+  - The setup of a profile: the first one, and "Add Profile…".
   - Dock-visible while it is open, as the main window.
 - **Menubar component** (`NSStatusItem` with a native `NSMenu`)
   - Always-on quick status and control surface while the app process is
@@ -163,7 +163,7 @@ to Notification Center.
   (`VaporConstants.Notification.firstPostDelaySeconds`) and reads again.
 - Each profile and kind has one entry in Notification Center, which a
   new post replaces. A read that finds new things of several profiles or
-  kinds gives one notification, "Vapor needs you", with a count of each.
+  kinds gives one notification, "Vapor Needs You", with a count of each.
   A group that it names loses its own entry. That entry changes with
   what it names: when one of those things ends
   or its count changes, it shows the new counts, and with one thing left
@@ -204,8 +204,8 @@ One read is `vapor service status --json` and, when the daemon runs,
 - **At the start of the app**, once its launchd job is registered.
   Until the first answer the menu and the Overview show `Checking`,
   with no provider, because nothing is known yet.
-- **After each action** that the app starts: Sync now, Pause sync,
-  Resume sync, Start sync, Restart sync, Sign In, the start-at-login
+- **After each action** that the app starts: Sync Now, Pause Sync,
+  Resume Sync, Start Sync, Restart Sync, Sign In, the start-at-login
   toggle, and the acknowledge action of a crash loop.
 - **When the menu or the main window opens**, so that a person who
   looks sees the state of now.
@@ -318,11 +318,11 @@ when a read shows that what failed has happened after all:
 | Failed action | The read that ends its message |
 |---|---|
 | the start of the daemon with the app | a daemon answers |
-| Restart sync | a daemon answers again after a read with no answer |
+| Restart Sync | a daemon answers again after a read with no answer |
 | Start Vapor at login | the setting changed |
-| Acknowledge and resume | the pause is over |
-| Sync now | a scan runs |
-| Pause sync, Resume sync | the profile is paused, or is not paused any more |
+| Acknowledge and Resume | the pause is over |
+| Sync Now | a scan runs |
+| Pause Sync, Resume Sync | the profile is paused, or is not paused any more |
 | Sign In | that profile no longer waits for a sign-in |
 
 Each profile has its own Sign In, and more than one can fail. So that
@@ -348,14 +348,14 @@ The Settings window is the `Settings` scene of SwiftUI: one window with
 a toolbar of four tabs, each a grouped form, as the settings of a Mac
 app are. General holds start at login, the language, the limits of the
 device, the background service, and, at its end, "Uninstall Vapor…".
-Ignore rules and Trash hold their
+Ignore Rules and Trash hold their
 groups of `vapor.json`. Profiles has a list of the profiles on the left
 and the selected one on the right. An action with no undo, the removal
 of a profile and the confirmation of a one-way mode, asks first in an
 alert whose button has the destructive style. A sign-out asks in a
 plain alert, because a sign-in brings back what it removes.
 
-A control of General, Ignore rules, or Trash writes one field of its
+A control of General, Ignore Rules, or Trash writes one field of its
 group of `vapor.json`, under the lock of the file, and keeps every other
 field. The daemon takes each of them live. The window reads the three
 groups again from the file each time it opens.
@@ -385,7 +385,7 @@ folder that macOS keeps Vapor out of goes through with the words of the
 setup: macOS asks for access when sync starts. The
 change itself is `vapor profiles set` with the path on stdin. A one-way
 profile then waits for its confirmation with no alert: the question
-about the folder in Decisions comes first. "Add profile…" under the
+about the folder in Decisions comes first. "Add Profile…" under the
 list opens the setup of a profile.
 
 The Profiles tab reads more than a read of the daemon gives:

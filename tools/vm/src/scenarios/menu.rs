@@ -32,7 +32,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V47",
             name: "menu-folder-not-found",
-            proves: "a local folder that is gone shows in the menu as its own state, with the start of the daemon's question under it, and Show the question opens the window at that question in the Decisions pane",
+            proves: "a local folder that is gone shows in the menu as its own state, with the start of the daemon's question under it, and Show the Question opens the window at that question in the Decisions pane",
             guest: GuestKind::Shared(Start::Profile),
             run: folder_not_found,
         },
@@ -53,21 +53,21 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V50",
             name: "menu-pause-and-resume",
-            proves: "Pause sync holds a new file back and becomes Resume sync, which sends the file to the cloud folder and becomes Pause sync again",
+            proves: "Pause Sync holds a new file back and becomes Resume Sync, which sends the file to the cloud folder and becomes Pause Sync again",
             guest: GuestKind::Shared(Start::Profile),
             run: pause_and_resume,
         },
         Scenario {
             id: "V51",
             name: "menu-start-at-login",
-            proves: "the checkmark of Start Vapor at login follows the setting, after a click on the item and after a change from a terminal",
+            proves: "the checkmark of Start Vapor at Login follows the setting, after a click on the item and after a change from a terminal",
             guest: GuestKind::Shared(Start::Profile),
             run: start_at_login,
         },
         Scenario {
             id: "V52",
             name: "diagnostics-restart",
-            proves: "Restart sync on the Diagnostics page replaces the daemon process, and the menu has no such item",
+            proves: "Restart Sync on the Diagnostics page replaces the daemon process, and the menu has no such item",
             guest: GuestKind::Shared(Start::Profile),
             run: restart_from_diagnostics,
         },
@@ -81,7 +81,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V54",
             name: "menu-start-sync",
-            proves: "a daemon that was stopped from a terminal shows in the menu as Stopped, and Start sync starts it again",
+            proves: "a daemon that was stopped from a terminal shows in the menu as Stopped, and Start Sync starts it again",
             guest: GuestKind::Shared(Start::Profile),
             run: start_sync,
         },
@@ -102,7 +102,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V57",
             name: "menu-failed-click",
-            proves: "a click on Pause sync that the daemon does not answer shows why under that item of the menu, in a row that has room for it, and the item stays on for another try",
+            proves: "a click on Pause Sync that the daemon does not answer shows why under that item of the menu, in a row that has room for it, and the item stays on for another try",
             guest: GuestKind::Shared(Start::Profile),
             run: failed_click,
         },
@@ -435,7 +435,7 @@ fn pause_and_resume(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.close_menu()
 }
 
-/// Waits for the checkmark of Start Vapor at login to be there or not.
+/// Waits for the checkmark of Start Vapor at Login to be there or not.
 fn expect_checkmark(ctx: &Ctx, shown: bool) -> Result<(), Failure> {
     ctx.open_menu()?;
     wait_until(
@@ -468,7 +468,7 @@ fn expect_setting(ctx: &Ctx, value: &str) -> Result<(), Failure> {
 
 fn start_at_login(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
-    let title = ctx.copy.get("settings_start_at_login")?.to_string();
+    let title = ctx.copy.get("menubar_start_at_login")?.to_string();
     expect_item(ctx, MENU_START_AT_LOGIN, &title)?;
     expect_checkmark(ctx, true)?;
     ctx.shot("on")?;
@@ -789,7 +789,7 @@ fn failed_click_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     let node = wait_item(
         ctx,
         MENU_PAUSE,
-        &format!("the menu to say \"{lead}…\" under Pause sync"),
+        &format!("the menu to say \"{lead}…\" under Pause Sync"),
         |node| node.text().contains(&lead) && !node.text().ends_with(&lead),
     )?;
     ctx.note(format!("the item says: {}", node.text()));
@@ -803,7 +803,7 @@ fn failed_click_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     let row = wait_item(
         ctx,
         MENU_PAUSE,
-        &format!("the row of Pause sync to be higher than one line ({one_line} points)"),
+        &format!("the row of Pause Sync to be higher than one line ({one_line} points)"),
         |node| height(node) > one_line,
     )?;
     ctx.note(format!("its row is {} points high", height(&row)));

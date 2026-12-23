@@ -27514,7 +27514,7 @@ mod tests {
         owed.store(0, std::sync::atomic::Ordering::SeqCst);
         assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_none()));
 
-        // Sync now tries the copy at once, long before the 15 minutes
+        // Sync Now tries the copy at once, long before the 15 minutes
         // of the next automatic try are over.
         owed.store(1, std::sync::atomic::Ordering::SeqCst);
         assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_some()));

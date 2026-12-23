@@ -1,7 +1,7 @@
 import Foundation
 import VaporCore
 
-/// The setup of a profile: the first run, and "Add profile". One window,
+/// The setup of a profile: the first run, and "Add Profile". One window,
 /// one setup at a time.
 extension AppShellViewModel {
   /// The way to the setup, for every entry: the menu, the Overview, the

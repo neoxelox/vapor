@@ -58,7 +58,7 @@ extension AppShellViewModel {
       .openVapor: .init(title: localized("menubar_open_vapor")),
       .settings: .init(title: localized("menubar_settings")),
       .startAtLogin: .init(
-        title: localized("settings_start_at_login"),
+        title: localized("menubar_start_at_login"),
         detail: action == .turnOnStartAtLogin ? nil : failureSentence(of: [.startAtLogin]),
         hint: state.autoLaunchEnabled ? localized("start_at_login_off_hint") : nil,
         isChecked: state.autoLaunchEnabled),

@@ -49,7 +49,7 @@ Available now:
 - 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall`, or Uninstall Vapor… in Settings, takes Vapor off a Mac again, and leaves your folders alone.
 - 🚪 **First-run setup.** The first start of the Mac app opens a short setup: the cloud, the sign-in, the two folders, and start at login. Nothing lands on your Mac until you press Start, and the same window adds another profile.
 - 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.
-- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add profile… in the Mac app, or `vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on. Its Settings rename a profile, turn it off, switch its mode, move it to other folders, sign it out, or remove it.
+- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add Profile… in the Mac app, or `vapor profiles add`). The window of the Mac app shows each one with its state, and can pause one while the rest go on. Its Settings rename a profile, turn it off, switch its mode, move it to other folders, sign it out, or remove it.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
 - 💽 **Room-aware downloads.** A download that your disk has no room for waits, the rest go on, and it lands by itself once you free space. Finder can show more free space than Vapor counts, because it includes space that macOS frees later.
 - 🪶 **Adaptive throttle.** Sync slows down on battery or while you work, and pauses only if the device overheats.
@@ -60,7 +60,7 @@ Available now:
 - ♻️ **Live settings.** Ceilings, ignore rules, which profiles run, and the folders and direction of each one apply while Vapor runs, with no restart.
 - 🚀 **Always on.** It starts at login, restarts after a crash with or without the app open, and stops retrying when something is really broken.
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
-- ⏯️ **Pause, resume, Sync now.** Changes wait while paused, and Sync now compares both folders right away.
+- ⏯️ **Pause, resume, Sync Now.** Changes wait while paused, and Sync Now compares both folders right away.
 - 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
 - 🩺 **Diagnostics.** The Mac app shows the pace of each profile and why, the limits it keeps to, the work that waits and the reason, and what your ignore rules hold back. Each file that cannot sync is listed with the cause, and Try Again Now retries them at once. `vapor blocked` gives the same list in a terminal.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.

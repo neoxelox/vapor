@@ -336,7 +336,7 @@ public enum NotificationPlanner {
           group, copy.text("notification_conflict_title"),
           copy.formatted("notification_conflict_body_format", file))
       }
-      let title = copy.formatted("attention_decisions_format", Int64(questions.count))
+      let title = copy.formatted("notification_questions_title_format", Int64(questions.count))
       guard let file else {
         return make(group, title, copy.text("notification_questions_body"))
       }

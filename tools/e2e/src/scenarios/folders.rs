@@ -231,7 +231,7 @@ fn folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(), Failu
     Ok(())
 }
 
-/// "Add profile" asks for a name first; the sign-in and the folder
+/// "Add Profile" asks for a name first; the sign-in and the folder
 /// list of the next steps go by the id that the profile gets.
 fn a_new_profile_gets_its_id_from_its_name(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.skip_oracle("no daemon runs, and no file is in the folders");

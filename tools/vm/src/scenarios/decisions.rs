@@ -82,7 +82,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V82",
             name: "questions-not-read",
-            proves: "for a profile whose records do not open, and for a vapor.json that cannot be read, the pane says that the questions could not be read, never that there is none, with the reason of the CLI for the file, and Try again reads them once they can be",
+            proves: "for a profile whose records do not open, and for a vapor.json that cannot be read, the pane says that the questions could not be read, never that there is none, with the reason of the CLI for the file, and Try Again reads them once they can be",
             guest: GuestKind::Shared(Start::Profile),
             run: questions_not_read,
         },

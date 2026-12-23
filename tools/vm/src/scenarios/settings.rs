@@ -49,6 +49,7 @@ const REMOVED: &str = "id=settings.profile.removed";
 /// What the Profiles tab asks, which macOS puts over the window.
 const QUESTION: &str = "role=AXSheet";
 const CONFIRM: &str = "id=settings.profile.confirm";
+const ENABLE_MODE: &str = "id=settings.profile.enable-mode";
 const CANCEL: &str = "id=settings.profile.cancel";
 /// The folder panel of macOS, a sheet on the window too.
 const FOLDER_PANEL: &str = "role=AXSheet";
@@ -69,7 +70,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V130",
             name: "settings-tabs",
-            proves: "Settings has four tabs, General, Profiles, Ignore rules, and Trash, and each shows its own controls; Profiles lists the profile, with its name",
+            proves: "Settings has four tabs, General, Profiles, Ignore Rules, and Trash, and each shows its own controls; Profiles lists the profile, with its name",
             guest: GuestKind::Shared(Start::Profile),
             run: settings_tabs,
         },
@@ -104,7 +105,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V135",
             name: "profile-mode-cancel",
-            proves: "a one-way mode asks with the words of the daemon; Cancel keeps the profile waiting and the tab says so; Use two-way ends the question and the profile runs",
+            proves: "a one-way mode asks with the words of the daemon; Cancel keeps the profile waiting and the tab says so; Use Two-Way ends the question and the profile runs",
             guest: GuestKind::Shared(Start::Profile),
             run: profile_mode_cancel,
         },
@@ -132,21 +133,21 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V139",
             name: "profile-remove",
-            proves: "Remove profile asks first and Cancel keeps the profile; Remove takes it out of vapor.json and of the list, keeps the files of both folders, and names the trash folders that still hold files of the profile",
+            proves: "Remove Profile asks first and Cancel keeps the profile; Remove takes it out of vapor.json and of the list, keeps the files of both folders, and names the trash folders that still hold files of the profile",
             guest: GuestKind::Shared(Start::Profile),
             run: profile_remove,
         },
         Scenario {
             id: "V140",
             name: "profile-removal-waits",
-            proves: "a removal that cannot delete the sync state stays in the list of profiles with what it waits for; once nothing is in its way, Try again ends it",
+            proves: "a removal that cannot delete the sync state stays in the list of profiles with what it waits for; once nothing is in its way, Try Again ends it",
             guest: GuestKind::Shared(Start::Profile),
             run: profile_removal_waits,
         },
         Scenario {
             id: "V141",
             name: "profile-account",
-            proves: "a profile whose cloud folder is on a disk has no account; a Google Drive profile with no sign-in says so and offers Sign in; Add profile… opens the setup, and its Cancel leaves the entry and the sign-in state of that profile as they were",
+            proves: "a profile whose cloud folder is on a disk has no account; a Google Drive profile with no sign-in says so and offers Sign In; Add Profile… opens the setup, and its Cancel leaves the entry and the sign-in state of that profile as they were",
             // The app gets a client of Google Drive when it starts, and
             // no shared guest keeps it.
             guest: GuestKind::Fresh,
@@ -280,6 +281,19 @@ fn wait_question(ctx: &Ctx, title: &str) -> Result<(), Failure> {
             READ_TIMEOUT,
             &format!("the question \"{title}\""),
             Node::is_on_screen,
+        )
+        .map(drop)
+}
+
+/// Waits for a button with `title`.
+fn wait_button(ctx: &Ctx, button: &str, inside: Option<&str>, title: &str) -> Result<(), Failure> {
+    ctx.app()
+        .wait(
+            button,
+            inside,
+            READ_TIMEOUT,
+            &format!("`{button}` to be named \"{title}\""),
+            |node| node.text() == title,
         )
         .map(drop)
 }
@@ -577,6 +591,12 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().exists(&format!("value={words}"), Some(QUESTION)),
         "the question does not say what the daemon says: \"{words}\""
     );
+    let enable = format(
+        ctx,
+        "profiles_settings_confirm_mode_format",
+        &[pull_only.as_str()],
+    )?;
+    wait_button(ctx, CONFIRM, Some(QUESTION), &enable)?;
     ctx.shot("the-question")?;
 
     answer(ctx, CANCEL)?;
@@ -596,6 +616,12 @@ fn profile_mode_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
         mode_question(ctx, DEFAULT)?.is_some(),
         "Cancel answered the question of the daemon"
     );
+    let enable = format(
+        ctx,
+        "profiles_settings_enable_mode_format",
+        &[pull_only.as_str()],
+    )?;
+    wait_button(ctx, ENABLE_MODE, None, &enable)?;
     ctx.shot("waits")?;
 
     ctx.app().click(USE_TWO_WAY, None)?;
