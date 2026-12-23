@@ -370,7 +370,7 @@ file, so it holds the profile instead of failing work
   --browser` from the bundled CLI. When that command fails, its reason
   shows under the button, such as a login keychain
   that is locked.
-- **Sign In again.** The button stays active while the browser has the
+- **Sign In Again.** The button stays active while the browser has the
   consent page. A press ends the command that waits and starts a new
   one, with a new page. The page of the ended command then leads to a
   refused connection, and only the newest page signs in. Each command
