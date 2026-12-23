@@ -27,8 +27,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
-use vapor_platform::virtual_mac;
-
 pub const PROGRAM: &str = "vapor-inspecting-proxy";
 
 /// The longest head of a `CONNECT` request that it reads.
@@ -42,7 +40,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Fails unless this machine is a virtual Mac.
 pub fn check_machine() -> Result<(), String> {
-    match virtual_mac::refusal() {
+    match vapor_virtual_mac::refusal() {
         None => Ok(()),
         Some(reason) => Err(format!(
             "{PROGRAM} sees the traffic of a test account in clear, so it runs only \

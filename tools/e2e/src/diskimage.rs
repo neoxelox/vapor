@@ -11,8 +11,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use vapor_platform::virtual_mac;
-
 use crate::Failure;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,7 +69,7 @@ impl DiskImage {
 
     /// The rule behind [`Self::blocker`], which starts no `hdiutil`.
     fn refusal() -> Option<String> {
-        virtual_mac::refusal().map(|reason| {
+        vapor_virtual_mac::refusal().map(|reason| {
             format!("a disk image is attached in a virtual machine only, and {reason}")
         })
     }
@@ -239,7 +237,7 @@ mod tests {
 
     #[test]
     fn a_machine_that_is_no_virtual_mac_makes_no_disk_image() {
-        if virtual_mac::refusal().is_none() {
+        if vapor_virtual_mac::refusal().is_none() {
             // A CI runner is a virtual Mac: the scenarios attach there.
             return;
         }

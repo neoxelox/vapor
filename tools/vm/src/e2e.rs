@@ -66,14 +66,17 @@ pub fn run(options: &E2eOptions) -> Result<bool, Failure> {
     let paths = Paths::new(&options.repo_root)?;
     runner::check_host()?;
     runner::check_image()?;
-    runner::stage_driver(&paths)?;
-    runner::stage_e2e(&paths)?;
+    // Not in the stage: it can hold a copy of an earlier build.
     for name in BINARIES {
+        let binary = paths.target_debug().join(name);
         ensure!(
-            paths.stage.join("e2e").join(name).is_file(),
-            "the stage has no `{name}`; ./scripts/vm.sh --e2e builds it"
+            binary.is_file(),
+            "{} does not exist; ./scripts/vm.sh --e2e builds it without --skip-build",
+            binary.display()
         );
     }
+    runner::stage_driver(&paths)?;
+    runner::stage_e2e(&paths)?;
 
     let places = runner::tart_places(&paths, options.wait)?;
     let claim = places.ask(Place::Fresh)?;
@@ -122,15 +125,16 @@ pub fn run(options: &E2eOptions) -> Result<bool, Failure> {
     for problem in &problems {
         println!("[vm]   {problem}");
     }
+    let green = problems.is_empty() && no_guest_left;
     println!(
         "[vm] {}: {} of {} scenario(s) of Tier E2E passed in the guest, in {:.0}s; report: {}",
-        if problems.is_empty() { "OK" } else { "RED" },
+        if green { "OK" } else { "RED" },
         report.summary.passed,
         ids.len(),
         report.summary.seconds,
         dir.join(REPORT).display()
     );
-    Ok(problems.is_empty() && no_guest_left)
+    Ok(green)
 }
 
 /// Why a run in a guest is not green. A scenario that was skipped there

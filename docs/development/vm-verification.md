@@ -152,6 +152,7 @@ sees what changed.
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143
+./scripts/vm.sh --e2e              # the scenarios of Tier E2E that attach a disk image
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
 ./scripts/vm.sh --list             # the catalog
 ./scripts/vm.sh --clean            # delete this checkout's guests, and the prepared guests
@@ -162,6 +163,10 @@ sees what changed.
 The harness reads the options before the script builds the installer,
 so an option that it does not know ends the run at once and builds
 nothing.
+
+`--e2e` runs scenarios of Tier E2E in one fresh guest and none of this
+tier, and it builds no installer (`e2e-verification.md`, "Scenarios that
+run in a guest").
 
 The run prints one line for each scenario and ends with the path of
 `report.json`. The exit code is 0 for a green run, 1 when a scenario
@@ -893,7 +898,7 @@ refuses to run unless the kernel reports a hypervisor
 (`kern.hv_vmm_present` is 1) and the hardware is a virtual Mac
 (`hw.model` starts with `VirtualMac`). Each tool and test that changes
 the machine that it runs on has this one check
-(`core/platform/src/virtual_mac.rs`). The program reads these two values before
+(`tools/virtual-mac/src/lib.rs`). The program reads these two values before
 anything reaches launchd or the app, a read included, and the copy that
 runs as a job passes the same check. A contributor's Mac reads 0 and a
 model such as `Mac14,9`, so a run by hand ends with a refusal that

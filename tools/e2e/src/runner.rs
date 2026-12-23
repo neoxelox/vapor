@@ -244,6 +244,18 @@ pub fn select(all: &[Scenario], only: &[String]) -> Result<Vec<Scenario>, Failur
     Ok(selected)
 }
 
+/// Ends a run with `--full` on a machine that cannot take it, before the
+/// first scenario. As a skip, a CI runner that is no longer known as a
+/// virtual Mac would lose its scenarios and stay green.
+fn check_full(host: &Host) -> Result<(), Failure> {
+    match &host.launchd_blocker {
+        Some(reason) if host.full && !host.launchd => {
+            Err(Failure::new(format!("--full refused: {reason}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Runs the suite and returns the report. The process exit code is the
 /// caller's decision (`report.is_green()`).
 pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
@@ -260,12 +272,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
         refuse_built_in_oauth_client(&paths.cli_bin, &run_root)?;
     }
     let host = Host::detect(&run_root, options.full, options.provider);
-    if options.full
-        && !host.launchd
-        && let Some(reason) = &host.launchd_blocker
-    {
-        return Err(Failure::new(format!("--full refused: {reason}")));
-    }
+    check_full(&host)?;
     // After the build, so a build that fails makes no folder in the
     // account.
     let drive = match options.provider {
@@ -740,4 +747,29 @@ pub fn discover_repo_root() -> Result<PathBuf, Failure> {
     Err(Failure::new(
         "cannot find the repository root; pass --repo-root",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_with_full_ends_on_a_machine_that_cannot_take_it() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let host = |full: bool, blocker: Option<&str>| Host {
+            full,
+            launchd: blocker.is_none(),
+            launchd_blocker: blocker.map(str::to_string),
+            ..Host::detect(directory.path(), false, Provider::Filesystem)
+        };
+        let failure = check_full(&host(true, Some("this Mac is not a virtual Mac")))
+            .expect_err("the run ends");
+        assert_eq!(
+            failure.message,
+            "--full refused: this Mac is not a virtual Mac"
+        );
+        assert!(check_full(&host(true, None)).is_ok());
+        // Without `--full` the round-trip is a skip by name.
+        assert!(check_full(&host(false, Some("run with --full to include it"))).is_ok());
+    }
 }

@@ -797,8 +797,8 @@ fn blocked_in_store(
     }
 
     // Apple's limit counts every macOS guest, also one that is not of
-    // the tier. A guest of the tier runs macOS; for another VM Tart is
-    // asked.
+    // the tier. A guest of the tier runs macOS; for another VM its files
+    // say it.
     let running: Vec<&Vm> = vms
         .iter()
         .filter(|vm| vm.is_running() && (vm.is_ours() || macos(&vm.name)))

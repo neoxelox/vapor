@@ -1378,6 +1378,7 @@ dependencies = [
  "vapor-platform",
  "vapor-providers",
  "vapor-shared",
+ "vapor-virtual-mac",
 ]
 
 [[package]]
@@ -1396,6 +1397,7 @@ dependencies = [
  "vapor-platform",
  "vapor-providers",
  "vapor-shared",
+ "vapor-virtual-mac",
 ]
 
 [[package]]
@@ -1450,6 +1452,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "vapor-shared",
+ "vapor-virtual-mac",
  "xattr",
 ]
 
@@ -1498,6 +1501,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-virtual-mac"
+version = "0.2.0-alpha.3"
+
+[[package]]
 name = "vapor-vm"
 version = "0.2.0-alpha.3"
 dependencies = [
@@ -1512,6 +1519,7 @@ dependencies = [
  "vapor-e2e",
  "vapor-platform",
  "vapor-shared",
+ "vapor-virtual-mac",
  "webpki-roots 0.26.11",
 ]
 

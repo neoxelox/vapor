@@ -25,6 +25,7 @@ pub struct StoreFiles {
 impl StoreFiles {
     pub fn of_this_user() -> Self {
         let home = std::env::var_os(HOME_ENV)
+            .filter(|home| !home.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::home_dir().map(|home| home.join(".tart")))
             .unwrap_or_default();

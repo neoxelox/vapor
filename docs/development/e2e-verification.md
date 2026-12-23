@@ -266,7 +266,7 @@ A scenario is chosen by its need and not by a list, so a new one with
 **How the harness knows.** A virtual Mac reads 1 for
 `kern.hv_vmm_present`, and its `hw.model` starts with `VirtualMac`. A
 contributor's Mac reads 0 and a model such as `Mac14,9`. The check is
-one function (`core/platform/src/virtual_mac.rs`), and the soak driver,
+one function (`tools/virtual-mac/src/lib.rs`), and the soak driver,
 Tier VM, and the tests named `in_a_guest` use it too. No option and no
 variable changes the answer. The helper that attaches an image asks as
 well, so a scenario that forgets its need fails and attaches nothing.

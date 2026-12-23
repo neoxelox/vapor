@@ -86,7 +86,7 @@ impl Paths {
         format!("{VM_PREFIX}{}-{rest}", self.checkout)
     }
 
-    fn target_debug(&self) -> PathBuf {
+    pub(crate) fn target_debug(&self) -> PathBuf {
         std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| self.repo_root.join("target"))

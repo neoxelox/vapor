@@ -7,7 +7,9 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   Tier E2E harness (`./scripts/e2e.sh`) on every OS job; the macOS job
   passes `--full` (the launchd round-trip on a disposable runner) and
   runs the scenarios that attach a disk image, which no contributor's
-  Mac runs. Every job uploads the harness's JSON report as the
+  Mac runs. With `--full` the harness ends with an error on a Mac that it
+  does not know as a virtual one, so a runner that changes makes the job
+  red. Every job uploads the harness's JSON report as the
   `e2e-report-<os>` artifact. Scenarios whose needs the host cannot
   meet skip by name: the Linux job runs the daemon scenarios (not the
   launchd round-trip or the disk-image ones), the Windows job runs the
@@ -56,7 +58,11 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   `macos-latest` and `ubuntu-latest`, each uploading its report,
   status, op log, model, and daemon log as the `soak-<os>-<cell>`
   artifact. The disk-full cell is macOS-only (its image comes from
-  `hdiutil`). `release.yml` calls it through `workflow_call`;
+  `hdiutil`). Each cell runs with `--no-skip`. The cells that a runner
+  cannot run are excluded from the matrix, so a skip means that a runner
+  changed, for example that the driver no longer knows it as a virtual
+  Mac, and the gate must not pass with a cell that did not run.
+  `release.yml` calls it through `workflow_call`;
   `workflow_dispatch` takes a duration and a seed for a run by hand.
 - `release.yml`: the tag-driven pipeline: preflight, the four gates,
   one `package (<platform>)` job per shipping platform under that

@@ -25,9 +25,9 @@ form; the runbook wins on any disagreement.
 4. `./scripts/release.sh` green on the release commit, on its branch,
    before the push: the immutable releases setting of the repository,
    the installer of the last release, the format check, lint, Tier 1,
-   the e2e suite once per provider, one soak cell of 30 minutes against
-   Google Drive, the latency cases against Google Drive, and the Tier VM
-   suite.
+   the e2e suite once per provider, the e2e scenarios with a disk image
+   in a guest, one soak cell of 30 minutes against Google Drive, the
+   latency cases against Google Drive, and the Tier VM suite.
    The setting comes first and needs the `gh` sign-in of an admin. When
    it is off, stop and tell the owner: only the owner asks for a change
    of a setting. When a published release holds an installer, the gate

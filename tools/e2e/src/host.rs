@@ -112,7 +112,7 @@ impl Host {
     /// filesystem the sandbox lives on) with the run's flags.
     pub fn detect(sandbox_root: &Path, full: bool, provider: Provider) -> Self {
         let unix = cfg!(unix);
-        let (launchd, launchd_blocker) = detect_launchd(full);
+        let (launchd, launchd_blocker) = detect_launchd(full, vapor_virtual_mac::refusal());
         Self {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -289,13 +289,15 @@ fn probe_case_insensitive(root: &Path) -> bool {
     insensitive
 }
 
-fn detect_launchd(full: bool) -> (bool, Option<String>) {
+/// Whether the launchd round-trip can run here, and what is in its way.
+/// `refusal` says why this machine is no virtual Mac.
+fn detect_launchd(full: bool, refusal: Option<String>) -> (bool, Option<String>) {
     if !full {
         return (false, Some("run with --full to include it".to_string()));
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(reason) = vapor_platform::virtual_mac::refusal() {
+        if let Some(reason) = refusal {
             return (
                 false,
                 Some(format!(
@@ -348,6 +350,7 @@ fn detect_launchd(full: bool) -> (bool, Option<String>) {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = refusal;
         (
             false,
             Some("the service round-trip drives launchd; this host has none".to_string()),
@@ -393,13 +396,12 @@ mod tests {
 
     #[test]
     fn a_mac_that_is_not_virtual_refuses_full_before_it_asks_launchd() {
-        if vapor_platform::virtual_mac::refusal().is_none() {
-            // A CI runner is a virtual Mac and runs with `--full`.
-            return;
-        }
-        let (usable, blocker) = detect_launchd(true);
+        let (usable, blocker) = detect_launchd(true, Some("this is a real Mac".to_string()));
         assert!(!usable);
         let blocker = blocker.expect("a reason");
-        assert!(blocker.contains("in a virtual machine only"), "{blocker}");
+        assert!(
+            blocker.contains("in a virtual machine only") && blocker.contains("a real Mac"),
+            "{blocker}"
+        );
     }
 }

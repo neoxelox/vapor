@@ -19,8 +19,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 vapor-e2e = { path = "../e2e" }
-vapor-platform = { path = "../../core/platform", features = ["virtual-mac"] }
+vapor-platform = { path = "../../core/platform" }
 vapor-shared = { path = "../../core/shared" }
+vapor-virtual-mac = { path = "../virtual-mac" }
 webpki-roots = "=0.26.11"
 
 [target.'cfg(unix)'.dependencies]

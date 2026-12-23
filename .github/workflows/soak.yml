@@ -108,7 +108,9 @@ jobs:
           if [[ "$seed" == "0" ]]; then
             seed="$GITHUB_RUN_NUMBER"
           fi
-          ./scripts/soak.sh --duration "$DURATION" --seed "$seed" --release --keep \
+          # No cell of this matrix may skip: the ones that a runner cannot
+          # run are excluded above. A skip would be a gate that ran nothing.
+          ./scripts/soak.sh --duration "$DURATION" --seed "$seed" --release --keep --no-skip \
             ${{ matrix.args }}
 
       - name: Upload soak artifacts

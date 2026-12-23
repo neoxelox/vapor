@@ -5385,7 +5385,7 @@ mod tests {
         impl RealDisk {
             fn made(image: &Path) -> Self {
                 assert_eq!(
-                    vapor_platform::virtual_mac::refusal(),
+                    vapor_virtual_mac::refusal(),
                     None,
                     "attaches disk images: runs in a virtual machine only"
                 );

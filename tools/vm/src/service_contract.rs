@@ -27,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use vapor_platform::service::contract::{
     Job, JobProcess, LABEL_PREFIX, STDERR_LINE, STDOUT_LINE, ServiceHost, Verdict,
 };
-use vapor_platform::virtual_mac;
 use vapor_platform::{NativeServiceInstaller, ServiceDescriptor, ServiceInstaller, ServiceStatus};
 
 /// The name of the program, as the harness stages it.
@@ -55,7 +54,7 @@ const STDERR_FILE: &str = "stderr.log";
 /// Fails unless this machine is a virtual Mac. Reads two values of the
 /// kernel and nothing of the service manager.
 pub fn check_machine() -> Result<(), String> {
-    match virtual_mac::refusal() {
+    match vapor_virtual_mac::refusal() {
         None => Ok(()),
         Some(reason) => Err(format!(
             "{PROGRAM} changes the jobs and the app of the machine that it runs on, \

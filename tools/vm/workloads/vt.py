@@ -31,7 +31,7 @@ OUT = os.environ.get("VT_OUT", "/Volumes/My Shared Files/results/out")
 # The workloads kill the daemon, move sync roots, attach disk images,
 # and answer questions: on a machine with a real install that is damage,
 # so nothing here runs outside a guest. A guest is a virtual Mac by the
-# rule of `core/platform/src/virtual_mac.rs`, with the read-only share
+# rule of `tools/virtual-mac/src/lib.rs`, with the read-only share
 # that only a guest of Tier VM has.
 GUEST_STAGE = "/Volumes/My Shared Files/stage"
 

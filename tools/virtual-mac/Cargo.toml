@@ -1,0 +1,15 @@
+[package]
+name = "vapor-virtual-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Development code, never shipped: tells a virtual Mac from the Mac of a
+# person, for the harnesses and the tests that change the machine that
+# they run on. It has no feature, because a workspace build joins the
+# features of all its crates. A crate of the product uses it under
+# `[dev-dependencies]` only, and `scripts/rust/build.sh` checks that.
+
+[lib]
+path = "src/lib.rs"

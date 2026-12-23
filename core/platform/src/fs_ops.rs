@@ -2832,7 +2832,7 @@ mod volume_tests {
         impl RealDisk {
             fn attached_at(image: &Path, at: &Path) -> Self {
                 assert_eq!(
-                    crate::virtual_mac::refusal(),
+                    vapor_virtual_mac::refusal(),
                     None,
                     "attaches disk images: runs in a virtual machine only"
                 );
