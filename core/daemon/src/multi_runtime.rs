@@ -5115,6 +5115,73 @@ mod tests {
         assert!(local_root.join("kept.txt").is_file(), "the sides merge");
     }
 
+    /// The local path is a link to a disk that the profile holds for, and
+    /// the daemon starts while the disk is away. The path leads nowhere
+    /// then, which is no other path: another disk that comes there is
+    /// asked about, and a mirror that the user confirmed for the first
+    /// one never runs over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_disk_that_is_away_is_no_other_path_for_a_profile_that_holds() {
+        use vapor_shared::constants::state;
+        let (temp, clock, local_root) = synced_profile_in(SyncMode::PullOnly);
+        let home = vapor_shared::paths::canonicalize(local_root.parent().expect("home"))
+            .expect("canonical");
+        let disk = home.join("disk");
+        std::fs::remove_dir_all(&local_root).expect("no folder at the path");
+        std::os::unix::fs::symlink(&disk, &local_root).expect("a link to the disk");
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let now = clock.now_system();
+        db.set_state(state::LOCAL_ROOT_IDENTITY_KEY, "", now)
+            .expect("no identity");
+        db.delete_state(state::LOCAL_ROOT_MARKER_KEY)
+            .expect("no marker");
+        db.set_state(
+            state::LOCAL_ROOT_PATH_KEY,
+            disk.to_str().expect("text"),
+            now,
+        )
+        .expect("the disk that the profile holds for");
+        crate::one_way::acknowledge(
+            &mut db,
+            SyncMode::PullOnly,
+            &disk,
+            &temp.path().join("cloud").to_string_lossy(),
+            now,
+        )
+        .expect("confirmed for that disk");
+        drop(db);
+
+        let mut multi = start_one_profile(&temp, &clock, SyncMode::PullOnly);
+        let ticks = |multi: &mut MultiProfileRuntime| {
+            for _ in 0..12 {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                multi.tick_all(clock.now_system());
+            }
+        };
+        ticks(&mut multi);
+        std::fs::create_dir(&disk).expect("another disk");
+        std::fs::write(disk.join("theirs.txt"), b"theirs").expect("its file");
+        ticks(&mut multi);
+        assert!(
+            disk.join("theirs.txt").is_file(),
+            "the mirror ran over another disk"
+        );
+        let runtime = multi.runtime_for("default").expect("composed");
+        assert!(
+            runtime
+                .state_db()
+                .decisions(false)
+                .expect("decisions")
+                .iter()
+                .any(|decision| decision.kind == crate::root_identity::DECISION_KIND),
+            "the profile asks about the folder: {:?}",
+            runtime.app().snapshot().reason
+        );
+    }
+
     /// A `recreate` answer whose folder takes no marker, and that nothing
     /// tells from another one, waits with the cause in the status.
     #[test]

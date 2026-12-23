@@ -443,9 +443,19 @@ fn read_only_local_root_holds(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
-    // Read-only again, the card is known by its marker.
+    // Read-only again, the card is known by its marker. A file that the
+    // user put on it before goes up from the read-only card: the pause
+    // keeps it off the cloud until then.
+    cli.ok(&["pause"])?;
+    write_file(&home.local.join("later.txt"), "later\n")?;
     card.disconnect();
     card.connect_read_only()?;
+    cli.ok(&["resume"])?;
+    ctx.wait_same_content(
+        &home.local.join("later.txt"),
+        &home.cloud.join("later.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
     wait::hold_for(
         PAST_A_ROOT_CHECK,
         "the cloud keeps the files of the card",

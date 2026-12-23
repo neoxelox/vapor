@@ -2969,7 +2969,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   - **Another path.** The profile adopted nothing at the path before,
     so another folder that the user gives it is a first contact, with
     no question. What the state database holds about the path before
-    goes when the profile is composed.
+    goes when the profile is composed, with a confirmation of a one-way
+    mode for that path. A path that leads nowhere is no other path,
+    because the disk can be away behind a link: the hold stands, and
+    the profile asks `root-missing`.
 
   A root that an older build adopted with no marker and no record of
   its folder has the same state. When its folder has a creation time or
@@ -3058,7 +3061,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the decision, and ingest keeps capturing intent durably. A profile
   of the daemon leases nothing before the first look at its local
   root (the status reads "checking the local folder"), unless the
-  marker is the one that a worker read before (below). A marker that cannot be
+  marker is the one that a worker read before (below). A look that cannot
+  say which folder is there does not end that wait for a profile that
+  adopted no folder yet: the guards have nothing to compare. A marker that cannot be
   read (a folder the OS has not let Vapor into) counts as a root that
   cannot be reached, not as a replaced one. A root that is held for
   either question is checked again at the same pace. An event that the

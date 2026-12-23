@@ -165,6 +165,24 @@ pub fn end_acknowledgement(
     state_db.withdraw_questions_of_kind(DECISION_KIND, now)
 }
 
+/// Ends the acknowledgement ([`end_acknowledgement`]) when it is for
+/// another local root than `local_root`.
+pub fn end_acknowledgement_of_another_root(
+    state_db: &mut DurableStateDb,
+    local_root: &Path,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let is_for_this_root = state_db
+        .state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?
+        .is_some_and(|entry| {
+            entry.value.split('\n').nth(1) == Some(local_root.display().to_string().as_str())
+        });
+    if !is_for_this_root {
+        end_acknowledgement(state_db, now)?;
+    }
+    Ok(())
+}
+
 /// The question, in the words every surface shows. It says which side
 /// is made to match which, what is overwritten, what is removed, and
 /// what has no undo.

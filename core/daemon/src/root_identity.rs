@@ -667,9 +667,12 @@ pub fn local_root_is_unknown(state_db: &DurableStateDb) -> Result<bool, StateDbE
 /// for a local root at another path ([`local_root_is_unknown`]). It
 /// adopted no folder there, and the user chose this one in its place, so
 /// nothing is asked about it. What the profile holds about the files of
-/// the path before goes in the same write, so the folder at this one
-/// never meets it. The confirmation of a one-way mode names the path
-/// that it was given for, so one for this path stays.
+/// the path before goes in the same write, with the confirmation of a
+/// one-way mode for that path. One for this path stays.
+///
+/// Only a path that leads to another folder now is another path. One
+/// that leads nowhere can be the same one with its disk away, through a
+/// link or in other capitals: the hold stands, and the root is missing.
 pub fn leave_an_unknown_local_root(
     state_db: &mut DurableStateDb,
     root: &Path,
@@ -678,16 +681,16 @@ pub fn leave_an_unknown_local_root(
     let Some(place) = recorded_place(state_db, RootSide::Local)? else {
         return Ok(());
     };
-    let place = Path::new(&place);
-    let is_the_place = same_local_folder(place, root)
-        || vapor_shared::paths::canonicalize(root).is_ok_and(|resolved| resolved == place);
-    if is_the_place || !local_root_is_unknown(state_db)? {
+    let Ok(chosen) = vapor_shared::paths::canonicalize(root) else {
+        return Ok(());
+    };
+    if chosen == Path::new(&place) || !local_root_is_unknown(state_db)? {
         return Ok(());
     }
     state_db.in_one_write(|state_db| {
         state_db.delete_state(RootSide::Local.state_key())?;
         state_db.forget_the_local_folder(now)?;
-        Ok(())
+        crate::one_way::end_acknowledgement_of_another_root(state_db, &chosen, now)
     })
 }
 
@@ -2616,13 +2619,24 @@ mod tests {
         settle_local_path(&mut state_db, &held, at(1)).expect("place");
         seed_index_and_queue(&mut state_db, &held.join("a.txt"));
 
-        // The same path, with its disk away, is no other folder.
-        leave_an_unknown_local_root(&mut state_db, &held, at(2)).expect("the same path");
-        assert!(local_root_is_unknown(&state_db).expect("read"));
-        assert_eq!(state_db.sync_index_count().expect("count"), 1);
-
-        // What the profile holds about the path before goes at once.
+        // The same path, and one that leads nowhere, are no other
+        // folder: the disk of the profile can be away.
         let mode = vapor_shared::SyncMode::PushOnly;
+        crate::one_way::acknowledge(&mut state_db, mode, &held, "/cloud", at(2)).expect("confirm");
+        for path in [&held, &parent.join("nowhere")] {
+            leave_an_unknown_local_root(&mut state_db, path, at(2)).expect("no other folder");
+            assert!(local_root_is_unknown(&state_db).expect("read"));
+            assert_eq!(state_db.sync_index_count().expect("count"), 1);
+        }
+
+        // Another folder. What the profile holds about the path before
+        // goes at once, with the confirmation for it: the path can be
+        // set back while another disk is there.
+        leave_an_unknown_local_root(&mut state_db, &chosen, at(2)).expect("another path");
+        assert!(!crate::one_way::acknowledged(&state_db, mode, &held, "/cloud").expect("read"));
+
+        // The user confirmed the mirror for the chosen folder already.
+        record_identity(&mut state_db, RootSide::Local, "", at(2)).expect("record");
         crate::one_way::acknowledge(&mut state_db, mode, &chosen, "/cloud", at(2))
             .expect("confirm");
         leave_an_unknown_local_root(&mut state_db, &chosen, at(2)).expect("another path");

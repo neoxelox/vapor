@@ -6437,10 +6437,14 @@ impl DaemonRuntime {
             // about which folder this is. The guards hold every lease on
             // the root until a read works, and status says why.
             RootStatus::Unreachable(reason) => {
-                // Only a look that reads the folder says whether an
-                // unknown root has its marker now. Until one does, the
-                // start goes on.
-                if first_check && crate::root_identity::local_root_is_unknown(&self.state_db)? {
+                // A profile that adopted no folder yet has nothing that
+                // the guards could compare. Only a look that reads the
+                // folder adopts one, and until then the start goes on.
+                if first_check
+                    && (crate::root_identity::recorded_identity(&self.state_db, RootSide::Local)?
+                        .is_none()
+                        || crate::root_identity::local_root_is_unknown(&self.state_db)?)
+                {
                     self.first_local_check_pending = true;
                 }
                 if self.local_root_in_doubt.as_ref() != Some(&reason) {
@@ -8367,7 +8371,8 @@ impl DaemonRuntime {
             if decision.scope == crate::state_db::DecisionScope::Path
                 && (self.root_holds.any().is_some()
                     || self.first_local_check_pending
-                    || self.local_root_elsewhere.is_some())
+                    || self.local_root_elsewhere.is_some()
+                    || self.local_root_unknown.is_some())
             {
                 continue;
             }
@@ -20765,6 +20770,64 @@ mod tests {
         assert!(applied, "the cloud fills the disk");
         assert!(!waits(&fixture), "the answer is applied");
         assert!(fixture.cloud_root.join("kept.txt").is_file());
+        assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
+    }
+
+    /// The first look of a first contact that cannot tell which folder is
+    /// at the path adopts none, and nothing is leased until a look does.
+    #[test]
+    fn a_first_contact_leases_nothing_until_a_look_adopts_the_folder() {
+        use crate::root_identity::{AFTER_MARKER_READ, DiskHooks};
+        let _hooks = DiskHooks;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let state_db = fixture.runtime.state_db_mut();
+        for key in [
+            constants::state::LOCAL_ROOT_IDENTITY_KEY,
+            constants::state::LOCAL_ROOT_MARKER_KEY,
+            constants::state::LOCAL_ROOT_PATH_KEY,
+        ] {
+            state_db.delete_state(key).expect("never adopted");
+        }
+        std::fs::remove_file(vapor_providers::root_marker::marker_path(
+            &fixture.watch_root,
+        ))
+        .expect("no marker");
+        let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+        fixture
+            .runtime
+            .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("the scan of the start");
+        // Another disk takes the path while the look adopts the folder.
+        let path = fixture.watch_root.clone();
+        let other = fixture._temp.path().join("other");
+        AFTER_MARKER_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&path, &other).expect("the folder leaves");
+                std::fs::create_dir(&path).expect("another disk");
+                std::fs::write(path.join("theirs.txt"), b"theirs").expect("its file");
+            }));
+        });
+        // Inside the interval of the root checks: one look only.
+        for _ in 0..12 {
+            fixture.tick(1_000);
+        }
+        assert_eq!(
+            fixture.runtime.app.snapshot().run_state,
+            RunState::Error,
+            "{:?}",
+            fixture.runtime.app.snapshot().reason
+        );
+        assert!(
+            !fixture.cloud_root.join("theirs.txt").exists(),
+            "a folder that no look adopted synced"
+        );
+
+        // The next look adopts the folder that is there.
+        let synced = fixture.tick_until(6_000, |fixture| {
+            fixture.cloud_root.join("theirs.txt").is_file()
+        });
+        assert!(synced);
         assert_eq!(fixture.runtime.app.snapshot().run_state, RunState::Running);
     }
 
