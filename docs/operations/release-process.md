@@ -292,6 +292,11 @@ tests is the tree that merges, and the tag step checks it.
      It reads the immutable releases setting first, with the `gh`
      sign-in of the maintainer, and stops when the setting is off or
      cannot be read ("Immutable releases", above).
+     Without `--previous` it then looks for the last published release
+     that holds `Vapor-macos-arm64.pkg`, a prerelease included
+     (`./scripts/rollback.sh --last`). When there is one, the gate stops
+     and prints the two commands that get the installer and start the
+     gate with it. It stops too when GitHub does not answer.
      It then asks Google whether the sign-in of the dedicated test
      account is good (`./scripts/e2e.sh --drive-check`), then runs the
      format check (it changes no file), `lint`, `test`, and the e2e
@@ -322,8 +327,8 @@ tests is the tree that merges, and the tag step checks it.
      Drive mode").
      Then the latency cases run against a folder of the same account
      (`./scripts/perf.sh --provider gdrive`): one change at a time, in
-     each direction. Their figures gate nothing yet, and a case that
-     fails fails the gate
+     each direction. A case that fails, or a figure over its budget of
+     `maintainer-mac-gdrive`, fails the gate
      (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
      The gate runs both Drive legs with `--no-skip`: a host that cannot
      run the soak cell or the latency cases fails the gate, where a run
@@ -334,12 +339,12 @@ tests is the tree that merges, and the tag step checks it.
      (`docs/development/vm-verification.md`), and a missing leg fails
      the gate here too.
      Its scenario of an update installs this release over the last
-     one and rolls back. Before the gate, download
-     `Vapor-macos-arm64.pkg` of the last release that has one, and
-     run `./scripts/release.sh --previous <that file>`. Without it
-     that scenario is a skip, and the last line of the gate names the
-     skip. No release has shipped an installer yet, so the first one
-     has none to give.
+     one and rolls back, so it needs the installer of the last release:
+     `./scripts/release.sh --previous <that file>`. Keep that file out
+     of `dist/`, where this leg builds the installer of this release
+     under the same name. While no published release holds an
+     installer, the scenario is a skip, and the last line of the gate
+     names it. No release has shipped an installer yet.
    - If the gate finds a bug, stop the release. Switch to `main` and
      delete the release branch. Fix the bug in a pull request. When
      that pull request is merged, update `main` and start again at
@@ -522,7 +527,7 @@ see a release that a person deleted. So the rules are:
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, `format`, `lint`, `test`, e2e for every provider, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, `format`, `lint`, `test`, e2e for every provider, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.

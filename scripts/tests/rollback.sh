@@ -43,15 +43,20 @@ INSTALLER_SHA="aaaa000000000000000000000000000000000000000000000000000000000000"
 OTHER_SHA="bbbb000000000000000000000000000000000000000000000000000000000000"
 
 # release <tag> <draft> <id of Checksums.txt, or -> [<asset> <sha256>]...
+# `day` is the day of January on which it was published. A draft has no
+# such time. A tag with a suffix is a prerelease.
 release() {
-  local tag="$1" draft="$2" checksums="$3" assets=""
+  local tag="$1" draft="$2" checksums="$3" assets="" prerelease=false published_at="\"2026-01-${day:-01}T00:00:00Z\""
   shift 3
+  [[ "$draft" == false ]] || published_at=null
+  [[ "$tag" != *-* ]] || prerelease=true
   [[ "$checksums" == "-" ]] || assets="{\"id\": $checksums, \"name\": \"Checksums.txt\", \"digest\": \"sha256:cccc\"}"
   while (($# > 0)); do
     assets+="${assets:+, }{\"id\": 900, \"name\": \"$1\", \"digest\": \"sha256:$2\"}"
     shift 2
   done
-  printf '{"tag_name": "%s", "draft": %s, "assets": [%s]}' "$tag" "$draft" "$assets"
+  printf '{"tag_name": "%s", "draft": %s, "prerelease": %s, "published_at": %s, "assets": [%s]}' \
+    "$tag" "$draft" "$prerelease" "$published_at" "$assets"
 }
 
 # check <files of the case> [<argument>]...
@@ -139,6 +144,34 @@ one_draft_is_checked() {
   expect 2 "usage:"
 }
 
+# The output is the tag alone, because the release gate reads it.
+the_last_release_with_an_asset_is_named() {
+  local files
+  files="$(github last)"
+  # The newest publish is a prerelease on the second page, and its tag
+  # sorts as text below an older one. The release after it has no
+  # installer, and the draft is not out.
+  echo "[[$(release v0.12.0 true 1 Vapor-macos-arm64.pkg "$INSTALLER_SHA"), \
+    $(day=02 release v0.9.0 false 1 Vapor-macos-arm64.pkg "$INSTALLER_SHA")], \
+    [$(day=03 release v0.10.0-rc.1 false 1 Vapor-macos-arm64.pkg "$INSTALLER_SHA"), \
+    $(day=04 release v0.11.0 false 1 Vapor-macos.zip "$OTHER_SHA"), \
+    $(day=01 release v0.8.0 false 1 Vapor-macos-arm64.pkg "$INSTALLER_SHA")]]" >"$files/releases.json"
+  check "$files" --last Vapor-macos-arm64.pkg
+  [[ "$status" == 0 && "$said" == v0.10.0-rc.1 ]] || fail "exit $status, expected v0.10.0-rc.1 alone: $said"
+
+  # No published release holds the asset.
+  echo "[[$(release v0.5.0 true 1 Vapor-macos-arm64.pkg "$INSTALLER_SHA"), \
+    $(release v0.4.0 false 1 Vapor-macos.zip "$OTHER_SHA")]]" >"$files/releases.json"
+  check "$files" --last Vapor-macos-arm64.pkg
+  [[ "$status" == 0 && -z "$said" ]] || fail "exit $status, expected no output: $said"
+
+  rm "$files/releases.json"
+  check "$files" --last Vapor-macos-arm64.pkg
+  expect 1 "cannot read the list of releases from GitHub: HTTP 404"
+  check "$files" --last
+  expect 2 "usage:"
+}
+
 an_unreadable_github_fails() {
   local files
   files="$(github unreadable)"
@@ -155,6 +188,7 @@ run_cases rollback-test "$TEST_ROOT" \
   complete_releases_pass \
   damaged_releases_fail \
   one_draft_is_checked \
+  the_last_release_with_an_asset_is_named \
   an_unreadable_github_fails
 
 echo "[rollback-test] OK"

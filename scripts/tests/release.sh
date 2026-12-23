@@ -9,16 +9,26 @@ explain_failures
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
-# A `gh` that knows one request, the read of the setting, and gives the
-# answer of the case. It refuses each other request, so a gate that
-# changes the setting fails every case.
+# A `gh` that knows two requests, the read of the setting and the read
+# of the releases, and gives the answers of the case. It refuses each
+# other request, so a gate that changes something fails every case.
 mkdir -p "$TEST_ROOT/gh"
 cat >"$TEST_ROOT/gh/gh" <<'GH'
 #!/usr/bin/env bash
-[[ "$*" == "api repos/{owner}/{repo}/immutable-releases --jq .enabled" ]] ||
-  { echo "not the read of the setting: $*" >&2; exit 1; }
-echo "$FAKE_ANSWER"
-[[ -z "$FAKE_ERROR" ]] || { echo "$FAKE_ERROR" >&2; exit 1; }
+case "$*" in
+  "api repos/{owner}/{repo}/immutable-releases --jq .enabled")
+    echo "$FAKE_ANSWER"
+    [[ -z "$FAKE_ERROR" ]] || { echo "$FAKE_ERROR" >&2; exit 1; }
+    ;;
+  "api --paginate --slurp repos/{owner}/{repo}/releases?per_page=100")
+    [[ -n "$FAKE_RELEASES" ]] || { echo "gh: HTTP 503" >&2; exit 1; }
+    echo "$FAKE_RELEASES"
+    ;;
+  *)
+    echo "not a read of the gate: $*" >&2
+    exit 1
+    ;;
+esac
 GH
 chmod +x "$TEST_ROOT/gh/gh"
 
@@ -28,13 +38,18 @@ for tool in bash dirname; do
   ln -s "$(command -v "$tool")" "$TEST_ROOT/no-gh/$tool"
 done
 
-# gate <case> <PATH> [<answer of gh>] [<error of gh>]
+# The releases of a repository with one published release, which holds
+# an installer.
+ONE_INSTALLER='[[{"tag_name": "v0.2.0", "draft": false, "published_at": "2026-01-01T00:00:00Z", "assets": [{"name": "Vapor-macos-arm64.pkg"}]}]]'
+
+# gate <case> <PATH> [<setting>] [<error of its read>] [<releases>] [<option of the gate>]...
 # Runs the gate that ships, in a tree where each leg only writes its
-# name down. Sets `said`, `status`, and `legs`.
+# name down. With no releases GitHub does not answer that read. Sets
+# `said`, `status`, and `legs`.
 gate() {
   local tree="$TEST_ROOT/$1" leg
   mkdir -p "$tree/scripts"
-  cp "$ROOT_DIR/scripts/release.sh" "$tree/scripts/release.sh"
+  cp "$ROOT_DIR/scripts/release.sh" "$ROOT_DIR/scripts/rollback.sh" "$tree/scripts/"
   for leg in e2e format lint test soak perf vm; do
     cat >"$tree/scripts/$leg.sh" <<LEG
 #!/usr/bin/env bash
@@ -44,7 +59,8 @@ LEG
     chmod +x "$tree/scripts/$leg.sh"
   done
   : >"$tree/legs"
-  said="$(PATH="$2" FAKE_ANSWER="${3:-}" FAKE_ERROR="${4:-}" "$BASH" "$tree/scripts/release.sh" 2>&1)" && status=0 || status=$?
+  said="$(PATH="$2" FAKE_ANSWER="${3:-}" FAKE_ERROR="${4:-}" FAKE_RELEASES="${5:-}" \
+    "$BASH" "$tree/scripts/release.sh" "${@:6}" 2>&1)" && status=0 || status=$?
   legs="$(<"$tree/legs")"
 }
 
@@ -54,10 +70,38 @@ refuses() {
   [[ -z "$legs" ]] || fail "a leg ran after the refusal: $legs"
 }
 
-the_setting_on_passes() {
-  gate on "$TEST_ROOT/gh:$PATH" true
+# passes <options of the Tier VM leg>
+passes() {
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
-  [[ "$legs" == "e2e --drive-check"*$'\n'"vm "* ]] || fail "expected the legs from the first to the last: $legs"
+  [[ "$legs" == "e2e --drive-check"*$'\n'"vm $1" ]] || fail "expected the legs from the first to 'vm $1': $legs"
+}
+
+# The setting is on, and no release has an installer yet.
+the_first_installer_passes() {
+  gate first "$TEST_ROOT/gh:$PATH" true "" '[[]]'
+  passes ""
+  [[ "$said" == *"Tier VM skipped its scenario of an update"* ]] || fail "the skip has no name: $said"
+}
+
+an_installer_that_the_gate_lacks_stops_it() {
+  gate lacks "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
+  refuses "gh release download v0.2.0 --pattern Vapor-macos-arm64.pkg --dir .context/previous --clobber"
+  refuses "./scripts/release.sh --previous .context/previous/Vapor-macos-arm64.pkg"
+}
+
+# The gate has the file, so it does not read the releases.
+the_installer_of_the_last_release_reaches_tier_vm() {
+  local installer="$TEST_ROOT/Vapor-macos-arm64.pkg"
+  : >"$installer"
+  gate has "$TEST_ROOT/gh:$PATH" true "" "" --previous "$installer"
+  passes "--previous $installer"
+  [[ "$said" != *"skipped"* ]] || fail "nothing was skipped: $said"
+}
+
+unreadable_releases_stop_the_gate() {
+  gate unreadable "$TEST_ROOT/gh:$PATH" true
+  refuses "gh: HTTP 503"
+  refuses "cannot read whether a published release holds an installer"
 }
 
 the_setting_off_stops_the_gate() {
@@ -86,7 +130,10 @@ no_gh_stops_the_gate() {
 }
 
 run_cases release-test "$TEST_ROOT" \
-  the_setting_on_passes \
+  the_first_installer_passes \
+  an_installer_that_the_gate_lacks_stops_it \
+  the_installer_of_the_last_release_reaches_tier_vm \
+  unreadable_releases_stop_the_gate \
   the_setting_off_stops_the_gate \
   a_404_stops_the_gate \
   no_sign_in_stops_the_gate \
