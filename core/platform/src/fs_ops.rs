@@ -29,6 +29,22 @@ pub fn atomic_noclobber_rename(from: &Path, to: &Path) -> io::Result<()> {
     atomic_noclobber_rename_impl(from, to)
 }
 
+/// Whether `error` of [`atomic_noclobber_rename`] says that the volume has
+/// no such rename. macOS gives that for exFAT, FAT32, SMB, and NFS, and
+/// only when the name is free: a taken one gives
+/// [`io::ErrorKind::AlreadyExists`] there too. The other systems give a
+/// file its new name as a hard link then, and a volume with no hard links
+/// either refuses the rename.
+#[cfg(target_os = "macos")]
+pub fn volume_has_no_noclobber_rename(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ENOTSUP)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn volume_has_no_noclobber_rename(_error: &io::Error) -> bool {
+    false
+}
+
 /// Atomically exchanges the files at `a` and `b`: after the call each
 /// name holds what the other held, and no moment exists at which
 /// either name is empty. A writer that replaces a file this way has

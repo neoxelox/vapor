@@ -3703,6 +3703,56 @@ fn a_new_name_that_is_taken_in_the_cloud_is_merged_file_by_file() {
     }
 }
 
+/// The user gives a synced folder other capitals, and a new file in it.
+/// The first move of the folder fails, and a stop can follow. The move
+/// comes again: the cloud folder has the new name with all its files, no
+/// synced file is sent again, and nobody is asked.
+#[test]
+fn a_folder_with_other_capitals_whose_first_move_fails_goes_at_a_later_try() {
+    for stops in [false, true] {
+        let mut device = Device::synced_on(SyncMode::TwoWay, PHOTOS, true);
+        device.start();
+        device.converge();
+        let before = device.cloud.traffic();
+        device.cloud.book().next_move = Some(MoveFault::NotMade);
+        std::fs::rename(device.local("Photos"), device.local("photos")).expect("other capitals");
+        std::fs::write(device.local("photos/new.jpg"), b"a new photo").expect("new file");
+        for _ in 0..40 {
+            if device.cloud.book().next_move.is_none() {
+                break;
+            }
+            device.tick(1_000);
+        }
+        assert!(device.cloud.book().next_move.is_none(), "a move failed");
+        if stops {
+            device.stop();
+            device.start();
+        }
+        device.converge();
+
+        let files = assert_both_sides_agree(&device);
+        assert_eq!(
+            files
+                .iter()
+                .map(|(file, _)| file.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "photos/2026/b.jpg",
+                "photos/a.jpg",
+                "photos/new.jpg",
+                "report.txt"
+            ],
+            "stops: {stops}"
+        );
+        assert_eq!(
+            traffic_since(&device, &before),
+            (1, 0, 0, one_move("Photos", "photos")),
+            "stops: {stops}"
+        );
+        assert_eq!(open_questions(&device), Vec::new(), "stops: {stops}");
+    }
+}
+
 /// The intents that wait or are in work, as (kind, path).
 fn queued(device: &Device) -> Vec<(PendingIntentKind, PathBuf)> {
     device

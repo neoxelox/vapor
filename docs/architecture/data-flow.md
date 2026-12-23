@@ -1223,6 +1223,23 @@ from the refusal alone.
   comparison like any other. A name that is still taken then opens one
   `unsyncable-name` question, and the walk leaves it out: no file under
   it is tried again.
+- A move gives no folder on its way another name. What goes into a
+  folder says nothing about the name of the folder, so the provider
+  refuses the move as it refuses the upload, and what a rule hides in the
+  folder stays hidden. It asks again at the last step, so a folder that
+  another device makes in between keeps its name too. The one way to
+  another name is the move of the folder itself. The engine makes it when
+  the index shows that this device renamed the folder: by the spelling,
+  where the volume folds case, and by the files in the folder, where it
+  does not. A folder that shows no such proof goes file by file. Its files
+  wait until the old folder left the cloud, and then go up. A deletion
+  does not wait for an upload that waits for it, and an upload that waits
+  with no deletion in the queue asks for a walk. When a hidden file keeps
+  the old cloud folder, the rows of the files that neither side has go, so
+  the wait ends with a question. Other capitals of a folder go to the
+  cloud before a move into it that the cloud is owed. One limit: a folder in
+  which a rule hides every file, and that gets other capitals here as a
+  synced file moves in, keeps the capitals of the cloud.
 - The question closes, and the files go up, when one of the two names
   goes: a change on this device or in the changes feed that takes one of
   them away asks for the walk of the name, also when a rule hides it.

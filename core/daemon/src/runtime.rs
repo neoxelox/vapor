@@ -25287,26 +25287,72 @@ mod tests {
 
     /// A walk of the folder is under way when the cloud folder refuses
     /// the first file, and it goes on for longer than that. The walk
-    /// that judges the name runs after it all the same.
+    /// that judges the name runs after it all the same, also with no
+    /// place left in the list of the walks that start above their folder.
     #[test]
     fn a_long_walk_of_a_folder_does_not_hide_that_its_name_is_taken() {
-        let Some(mut fixture) = a_folder_whose_name_a_hidden_cloud_folder_holds() else {
-            return;
-        };
-        let photos = fixture.watch_root.join("photos");
-        for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
-            std::fs::create_dir(photos.join(format!("{number}"))).expect("folder");
+        for no_place_is_left in [false, true] {
+            let Some(mut fixture) = a_folder_whose_name_a_hidden_cloud_folder_holds() else {
+                return;
+            };
+            if no_place_is_left {
+                fixture.runtime.walks_with_holder_pass = (0..HOLDER_PASSES_KEPT)
+                    .map(|number| PathBuf::from(format!("/elsewhere/{number}")))
+                    .collect();
+            }
+            let photos = fixture.watch_root.join("photos");
+            for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+                std::fs::create_dir(photos.join(format!("{number}"))).expect("folder");
+            }
+            let now = timestamp_ms(fixture.now_ms);
+            fixture
+                .runtime
+                .state_db_mut()
+                .enqueue_intent(&photos, PendingIntentKind::ReconcileSubtree, now)
+                .expect("a walk of the folder");
+            settle(&mut fixture);
+            let asked = name_questions(&fixture);
+            assert_eq!(asked.len(), 1, "{no_place_is_left}: {asked:?}");
+            assert_eq!(asked[0].path.as_deref(), Some(photos.as_path()));
         }
-        let now = timestamp_ms(fixture.now_ms);
-        fixture
-            .runtime
-            .state_db_mut()
-            .enqueue_intent(&photos, PendingIntentKind::ReconcileSubtree, now)
-            .expect("a walk of the folder");
-        settle(&mut fixture);
-        let asked = name_questions(&fixture);
-        assert_eq!(asked.len(), 1, "{asked:?}");
-        assert_eq!(asked[0].path.as_deref(), Some(photos.as_path()));
+    }
+
+    /// The request for the walk that judges a refused name can come
+    /// while a walk of the folder waits between two slices. It joins the
+    /// queue row of that walk, and the row ends with the walk.
+    #[test]
+    fn a_name_that_is_refused_during_a_walk_of_its_folder_is_judged() {
+        let mut came_during_a_walk = 0;
+        for ticks in 1..6 {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.tick(6_000);
+            let docs = fixture.watch_root.join("docs");
+            for number in 0..4 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+                std::fs::create_dir_all(docs.join(format!("{number}"))).expect("folder");
+            }
+            std::fs::create_dir(fixture.cloud_root.join("other")).expect("folder there");
+            let now = timestamp_ms(fixture.now_ms);
+            fixture
+                .runtime
+                .state_db_mut()
+                .enqueue_intent(&docs, PendingIntentKind::ReconcileSubtree, now)
+                .expect("a walk of the folder");
+            for _ in 0..ticks {
+                fixture.tick(6_000);
+            }
+            came_during_a_walk += usize::from(fixture.runtime.reconcile_walker.is_some());
+            let now = timestamp_ms(fixture.now_ms);
+            fixture
+                .runtime
+                .walk_names_taken(vec![(docs, "other".to_string())], now)
+                .expect("a walk of the name");
+            settle(&mut fixture);
+            assert!(
+                fixture.runtime.names_taken.is_empty(),
+                "after {ticks} ticks, nothing judged the name"
+            );
+        }
+        assert!(came_during_a_walk > 0, "no request came during a walk");
     }
 
     #[test]

@@ -1953,6 +1953,9 @@ pub mod engine {
     /// again.
     pub const NAME_TAKEN_WAIT_SECONDS: u64 = 2;
     pub const NAME_TAKEN_WAIT_LONGEST_SECONDS: u64 = 300;
+    /// How often such an upload looks before it asks for a walk, when no
+    /// deletion of the other name is in the queue.
+    pub const NAME_TAKEN_WAITS_BEFORE_A_WALK: u32 = 3;
     /// The stored reason of work under a folder that the cloud no
     /// longer has at its path, while the changes feed has not said what
     /// became of the folder. A write there would make a second folder

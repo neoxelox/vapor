@@ -103,6 +103,19 @@ pub fn scenarios() -> Vec<Scenario> {
             run: two_names_here_and_one_in_the_cloud,
         },
         Scenario {
+            id: "S268",
+            name: "move-into-a-name-that-the-cloud-folder-has",
+            proves: "with a case-sensitive local folder and a cloud folder that folds case, a synced file and a synced folder that move into photos here give the cloud folder Photos, which an ignore rule hides, no other name: it keeps its capitals and its files, and the hidden file does not come to this device; a synced file and a synced folder that move from Docs to docs, with both here, do not rename Docs in the cloud, and the file that stays in Docs stays on both sides; a folder renamed from Work to work gives the cloud folder its new name, also with a file from outside in it; a file of Notes that goes to notes, as Notes becomes Archive, renames nothing, and a file that is removed with Plans, as another one goes to plans, does not come back; none of the three asks anything; one unsyncable-name decision for each of photos and docs names both spellings, and what moved syncs once one of the two has another name, with no restart; a folder that gets other capitals and new content while Vapor is off, whose cloud folder a hidden file keeps, asks too, and does not wait without end",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::DiskImage,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: move_into_a_name_that_the_cloud_folder_has,
+        },
+        Scenario {
             id: "S166",
             name: "upload-takes-room-from-the-cloud-trash",
             proves: "an upload that the volume of a cloud folder on a disk cannot hold takes the room of the oldest day of the trash of that cloud folder and lands with no wait, and the daemon log and vapor timeline --json say how many days and bytes went",
@@ -411,6 +424,198 @@ fn two_names_here_and_one_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(CONVERGE_TIMEOUT, "both questions to close", || {
         open_decisions(&cli).is_ok_and(|open| open.is_empty())
     })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(disk));
+    Ok(())
+}
+
+fn move_into_a_name_that_the_cloud_folder_has(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::{open_decisions, wait_for_a_taken_name};
+    use crate::scenarios::structure::stored_names;
+    let mut home = ctx.primary.clone();
+    let disk = DiskImage::create(
+        &ctx.sandbox.root,
+        "sensitive",
+        64,
+        ImageFs::ApfsCaseSensitive,
+    )?;
+    home.local = disk.mount_point.join("sync");
+    write_file(&home.local.join(".vaporignore"), "Photos/\n*.hidden\n")?;
+    let synced = [
+        "notes.txt",
+        "Trip/plan.txt",
+        "Docs/stays.txt",
+        "Docs/moves.txt",
+        "Docs/Plans/plan.txt",
+        "todo.txt",
+        "Work/report.txt",
+        "Notes/one.txt",
+        "Notes/two.txt",
+        "Notes/three.txt",
+        "Plans/keep.txt",
+        "Plans/gone-for-good.txt",
+        "Bills/may.txt",
+        "Bills/june.txt",
+    ];
+    for name in synced {
+        write_file(&home.local.join(name), format!("the content of {name}\n"))?;
+    }
+    write_file(&home.cloud.join("Photos/there.txt"), "out of sync there\n")?;
+    ctx.register_home(home.clone());
+    ctx.allow_warning("cannot be synced");
+    ctx.configure_scope(&home)?;
+    let first = ctx.start_daemon()?;
+    for name in synced {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let (photos, docs) = (home.local.join("photos"), home.local.join("docs"));
+    fs::create_dir(&photos)?;
+    fs::create_dir(&docs)?;
+    fs::rename(home.local.join("notes.txt"), photos.join("notes.txt"))?;
+    fs::rename(home.local.join("Trip"), photos.join("Trip"))?;
+    fs::rename(home.local.join("Docs/moves.txt"), docs.join("moves.txt"))?;
+    fs::rename(home.local.join("Docs/Plans"), docs.join("Plans"))?;
+    // This folder is renamed, so the cloud folder takes the new name.
+    fs::rename(home.local.join("Work"), home.local.join("work"))?;
+    fs::rename(
+        home.local.join("todo.txt"),
+        home.local.join("work/todo.txt"),
+    )?;
+    // This one gets another name, and one of its files goes into a new
+    // folder that has the old name in other capitals.
+    fs::rename(home.local.join("Notes"), home.local.join("Archive"))?;
+    fs::create_dir(home.local.join("notes"))?;
+    fs::rename(
+        home.local.join("Archive/one.txt"),
+        home.local.join("notes/one.txt"),
+    )?;
+    // And this one is removed after one of its files left it.
+    fs::create_dir(home.local.join("plans"))?;
+    fs::rename(
+        home.local.join("Plans/keep.txt"),
+        home.local.join("plans/keep.txt"),
+    )?;
+    fs::remove_dir_all(home.local.join("Plans"))?;
+    for name in ["notes.txt", "Trip/plan.txt"] {
+        ctx.wait_absent(&home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    // Work can wait without end behind a folder that lost its name, so
+    // the names are looked at first.
+    let settled = ctx.settle(CONVERGE_TIMEOUT);
+    ensure!(
+        !photos.join("there.txt").exists(),
+        "a file that a rule hides in the cloud came to this device"
+    );
+    let names = stored_names(&home.cloud);
+    ensure!(
+        names.contains(&"Photos".to_string()) && names.contains(&"Docs".to_string()),
+        "a cloud folder lost its name: {names:?}"
+    );
+    settled?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "what moved to leave Docs in the cloud",
+        || {
+            ["Docs/moves.txt", "Docs/Plans/plan.txt"]
+                .iter()
+                .all(|name| !home.cloud.join(name).exists())
+        },
+    )?;
+    ensure!(
+        home.cloud.join("Docs/stays.txt").is_file(),
+        "the file that stayed left the cloud"
+    );
+    ensure!(
+        stored_names(&home.cloud.join("Photos")) == ["there.txt"],
+        "something moved into the hidden folder: {:?}",
+        stored_names(&home.cloud.join("Photos"))
+    );
+    ensure!(
+        home.local.join("Docs/stays.txt").is_file(),
+        "the file that stayed left this device"
+    );
+    wait_for_a_taken_name(ctx, &photos, "Photos")?;
+    wait_for_a_taken_name(ctx, &docs, "Docs")?;
+    let holds = |folder: &str, files: &[&str]| {
+        stored_names(&home.cloud).contains(&folder.to_string())
+            && stored_names(&home.cloud.join(folder)) == files
+    };
+    for (folder, files) in [
+        ("work", ["report.txt", "todo.txt"].as_slice()),
+        ("Archive", ["three.txt", "two.txt"].as_slice()),
+        ("notes", ["one.txt"].as_slice()),
+        ("plans", ["keep.txt"].as_slice()),
+    ] {
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            &format!("{folder} to hold {files:?} and no other file in the cloud"),
+            || holds(folder, files),
+        )?;
+    }
+    ensure!(
+        stored_names(&home.local.join("plans")) == ["keep.txt"],
+        "a removed file came back: {:?}",
+        stored_names(&home.local.join("plans"))
+    );
+    ensure!(
+        open_decisions(&ctx.cli())?.len() == 2,
+        "the folders that the user renamed ask nothing"
+    );
+
+    // One of the two names goes, on each side one: what moved syncs.
+    fs::rename(home.cloud.join("Photos"), home.cloud.join("Pictures"))?;
+    fs::rename(&docs, home.local.join("papers"))?;
+    for name in [
+        "photos/notes.txt",
+        "photos/Trip/plan.txt",
+        "papers/moves.txt",
+        "papers/Plans/plan.txt",
+    ] {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.wait_exists(&home.local.join("Pictures/there.txt"), CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    ctx.wait_until(CONVERGE_TIMEOUT, "both questions to close", || {
+        open_decisions(&cli).is_ok_and(|open| open.is_empty())
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // While Vapor is off, a folder gets other capitals and new content
+    // here, and in the cloud one of its files goes and a hidden one comes.
+    // The hidden file keeps the cloud folder, so the user is asked.
+    ctx.stop_daemon(first)?;
+    let bills = home.local.join("bills");
+    fs::rename(home.local.join("Bills"), &bills)?;
+    for name in ["may.txt", "june.txt"] {
+        write_file(&bills.join(name), format!("the new content of {name}\n"))?;
+    }
+    fs::remove_file(home.cloud.join("Bills/june.txt"))?;
+    write_file(&home.cloud.join("Bills/own.hidden"), "stays there\n")?;
+    ctx.start_daemon()?;
+    wait_for_a_taken_name(ctx, &bills, "Bills")?;
+    ensure!(
+        home.cloud.join("Bills/own.hidden").is_file(),
+        "the hidden file left the cloud"
+    );
+    fs::rename(home.cloud.join("Bills"), home.cloud.join("Old"))?;
+    fs::remove_file(home.cloud.join("Old/own.hidden"))?;
+    for name in ["may.txt", "june.txt"] {
+        ctx.wait_same_content(
+            &bills.join(name),
+            &home.cloud.join("bills").join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.keep_alive(Box::new(disk));
     Ok(())

@@ -824,6 +824,18 @@ impl DurableStateDb {
         count_intents(&self.connection, Some(STATE_LEASED))
     }
 
+    /// The paths whose work waits in the queue for `reason`.
+    pub fn queued_paths_that_wait_for(&self, reason: &str) -> Result<Vec<PathBuf>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM queue_intents WHERE state = ? AND last_error = ?",
+        )?;
+        let rows = statement.query_map(
+            params![STATE_PENDING, sanitize_persisted_error(reason)],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|row| Ok(path_from_text(row?))).collect()
+    }
+
     /// Paths of the queued intents (pending or leased) of `kind`.
     pub fn queued_paths_of_kind(
         &self,
