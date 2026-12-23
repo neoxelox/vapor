@@ -227,9 +227,9 @@ What you do to keep a stage short. What the worker does is in
   "ready". At "ready", read only what changed since that head. After a
   rebase, compare the patch before and after it (`git range-diff`).
 - GitHub gives the repository a small number of macOS runners at a
-  time (five on 2026-12-05), and each push takes three of them. In a
-  fleet, the macOS queue is the longest wait, so each worker puts
-  every fix of a round into one push.
+  time (five on 2026-12-05), and each push of code takes three of
+  them. In a fleet, the macOS queue is the longest wait, so each worker
+  puts every fix of a round into one push.
 
 ## The order and the test of a merge
 
@@ -386,7 +386,7 @@ t3_thread_launch({
   approval card of the plan. With no limit, three workers build. Each
   worker builds the workspace in its own checkout and runs the
   validation ladder on the same machine, every push to an open PR
-  starts nine CI jobs, and all the workers use the usage of one
+  starts the nine jobs of CI, and all the workers use the usage of one
   account.
 
 **Research** whose result only you need: `delegate_task({task,
@@ -482,8 +482,8 @@ Include:
    time. The long runs that the stage needs (Tier VM, a soak, `perf`,
    a check with the Google Drive test account) start after the PR
    opens, next to CI and the review. The request covers this one PR
-   and the pushes of its branch. Every push to an open PR starts nine
-   CI jobs, so put every fix that is ready into one push. Do not
+   and the pushes of its branch. Every push to an open PR starts the
+   nine jobs of CI, so put every fix that is ready into one push. Do not
    merge." For a stage that builds on the head of another PR, add:
    "Start with `git fetch origin && git reset --hard <that head>`.
    Open no PR before that PR merges. When I tell you that it merged,

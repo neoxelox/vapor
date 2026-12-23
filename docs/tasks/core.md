@@ -695,11 +695,10 @@ is not counted as open work (`README.md`).
       before the count covered new objects and listings: one run, and
       the cause is not proven. Found by the review of the pull request
       for small files, 2026-12-07.
-- [ ] P-66 Run the script tests of `scope.sh` and `version.sh` on
-      Windows again. Until then nothing checks under Git for Windows
-      that `scope.sh` gives the right mode and record for each kind of
-      change, or that `version.sh` bumps, checks, and refuses
-      correctly; macOS and Linux check both.
+- [ ] P-66 Run the script tests of `version.sh` on Windows again. Until
+      then nothing checks under Git for Windows that it bumps, checks,
+      and refuses correctly; macOS and Linux check it. CI runs
+      `scope.sh` on Ubuntu only, so its tests need no Windows.
       - Proven: the bash of Git for Windows ran the body of one `$( )`
         of `scope-test` twice at the same time, and both runs failed
         on a pipe that nobody read. In the source of its runtime,
@@ -710,7 +709,7 @@ is not counted as open work (`README.md`).
         0 of 1001 runs on the same runner with no cargo run before
         them. So the first thing to try is the script tests before
         cargo.
-      - The two tests come back with a fix of the runtime, or with a
+      - The test comes back with a fix of the runtime, or with a
         way around that is proven. Found by a red `test` job on
         Windows, 2026-12-11.
 - [ ] P-67 Forget the rows under a file that took the name of a synced
