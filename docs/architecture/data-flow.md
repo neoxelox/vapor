@@ -193,8 +193,20 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    the end of the rule takes the mark off a file that both sides have. A
    file that its listing of the cloud folder does not show loses the row,
    and goes up as a new file. Until that scan, a removal that the feed
-   reports takes no file whose row has the mark. The rows of files that a
-   mounted disk covers get the same mark, and the same holds for them.
+   reports takes no file whose row has the mark, and no new file takes the
+   cloud object of such a row by a move. When one side put a folder in the
+   place of the file, or the other way round, the user is asked. A removal
+   that comes under the rule marks the row itself, so it does not matter
+   whether a scan came before the end of the rule. A rule can hide one kind
+   only: `build/` hides a folder, here or in the cloud, and the row of the
+   file `build` stays evidence. Google Drive can hold both under one name,
+   and its listing shows one of them. The other one did not leave the cloud
+   then: the walk removes nothing and sends nothing under a name that the
+   listing shows in part. The rows of files that a mounted disk covers get
+   the same mark, and the same holds for them. A limit: Google Drive can hide an
+   object that nobody removed. When that is so at the end of the rule, the
+   file goes up as a second object, and the first one stays in the trash of
+   Drive.
 3. Loop prevention filters self-originated writes.
 4. Apply pipeline writes local changes and records conflict outcomes. A
    deletion leaves no tombstone: the sync index row of the path is the

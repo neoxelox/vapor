@@ -46,7 +46,7 @@ use crate::fs_events::SharedEventPathFilter;
 use crate::local_hash::{SetAsideFile, SetAsideVerdict};
 use crate::path_filter::{UnknownRules, ignore_file_state};
 use crate::provider_jobs::{ProviderCall, ProviderCallMode};
-use crate::state_db::{DurableStateDb, StateDbError};
+use crate::state_db::{DurableStateDb, HiddenRows, StateDbError};
 use crate::volumes::DiskSide;
 
 #[derive(Debug)]
@@ -137,6 +137,9 @@ struct CloudFolder {
     /// The cloud folder holds two names that differ in case only as
     /// one name (`LeftOut::folds_names`).
     left_out_folds_names: bool,
+    /// The names under which the folder holds more than the listing shows:
+    /// Google Drive permits two objects of one name.
+    shown_in_part: Vec<String>,
     /// The order ticket of the moment the listing was asked for.
     listed: u64,
 }
@@ -1339,7 +1342,9 @@ impl ReconcileWalker {
         // row says what this device did to it from now on. When this
         // listing shows no file of the name in the cloud, the cloud lost
         // it while it was out of sight. For the sync it is a new file, so
-        // its row goes, and the comparison below sends it. The rules
+        // its row goes, and the comparison below sends it. Where one side
+        // has a folder of the name by now, the row goes too: which of the
+        // two stays is for the user. The rules
         // judge the names of a folder that the disk spells in another
         // way only under that spelling, which this walk does not list:
         // there the marks stay, and keep their rows from being evidence.
@@ -1360,7 +1365,12 @@ impl ReconcileWalker {
                 continue;
             };
             let path = directory.join(&name);
-            if pair.remote.is_some() || left_out.contains(&name) {
+            let is_a_file_on_both_sides = pair.local.as_ref().is_some_and(|local| !local.is_dir)
+                && pair
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| remote.kind == RemoteEntryKind::File);
+            if is_a_file_on_both_sides || left_out.contains(&name) {
                 state_db.clear_sync_index_hidden(&path)?;
             } else {
                 state_db.remove_sync_index_of_file(&path)?;
@@ -1383,7 +1393,22 @@ impl ReconcileWalker {
                 continue;
             }
             if hidden.contains(&name) {
-                state_db.mark_sync_index_hidden(&directory.join(&name), listed_at)?;
+                // A rule can hide one kind only: `build/` hides a folder in
+                // the cloud and not the file of that name here. The rows of
+                // the entry that this walk compares stay evidence.
+                let compares_a_folder = pairs.get(&name).map(|pair| {
+                    pair.local.as_ref().is_some_and(|local| local.is_dir)
+                        || pair
+                            .remote
+                            .as_ref()
+                            .is_some_and(|remote| remote.kind == RemoteEntryKind::Directory)
+                });
+                let rows = match compares_a_folder {
+                    None => HiddenRows::AtAndUnder,
+                    Some(true) => HiddenRows::At,
+                    Some(false) => HiddenRows::Under,
+                };
+                state_db.mark_hidden_rows(&directory.join(&name), rows, listed_at)?;
                 continue;
             }
             // The rows of a name that the provider leaves out stay as
@@ -1601,6 +1626,11 @@ impl ReconcileWalker {
                     entries: listing.entries,
                     left_out_folds_names: left_out.folds_names,
                     left_out: left_out.names,
+                    shown_in_part: listing
+                        .unsyncable
+                        .into_iter()
+                        .map(|name| name.name)
+                        .collect(),
                     listed: requested_ticket,
                 },
                 requested_at,
@@ -1844,6 +1874,7 @@ impl ReconcileWalker {
             entries: remote_entries,
             left_out: left_out_in_the_cloud,
             left_out_folds_names,
+            shown_in_part,
             listed: listing_ticket,
         } = cloud;
         let mut pairs: BTreeMap<String, EntryPair> = BTreeMap::new();
@@ -2189,6 +2220,10 @@ impl ReconcileWalker {
         // local copy, not with the name it cannot have here.
         let aliases: BTreeMap<String, String> =
             state_db.name_aliases_in(directory)?.into_iter().collect();
+        let shown_in_part: BTreeSet<String> = shown_in_part
+            .into_iter()
+            .map(|name| aliases.get(&name).cloned().unwrap_or(name))
+            .collect();
         for entry in remote_entries {
             let Some(name) = entry.path.file_name().map(ToOwned::to_owned) else {
                 continue;
@@ -2415,6 +2450,12 @@ impl ReconcileWalker {
             if skipped_aliases.contains(&name) {
                 continue;
             }
+            // The cloud holds two objects of the name, and the one that the
+            // listing shows is hidden by a rule. That says nothing about
+            // the other one, so what is here is neither removed nor sent.
+            if pair.remote.is_none() && hidden.contains(&name) && shown_in_part.contains(&name) {
+                continue;
+            }
             let local_path = directory.join(&name);
             // A folder here that has unknown ignore rules, or holds a
             // folder that does, is entered and nothing else: a removal
@@ -2542,11 +2583,21 @@ impl ReconcileWalker {
                             }
                         }
                         SyncMode::TwoWay => {
-                            let swap = if self.merge_without_deletions {
-                                None
-                            } else {
-                                swap_made_by_one_side(state_db, &local_path, &local, &remote)?
-                            };
+                            // The cloud can hold the synced entry too, next
+                            // to an object of the other kind: no side
+                            // swapped anything then.
+                            let swap =
+                                if self.merge_without_deletions || shown_in_part.contains(&name) {
+                                    None
+                                } else {
+                                    swap_made_by_one_side(
+                                        state_db,
+                                        &local_path,
+                                        &local,
+                                        &remote,
+                                        &|file| self.ignores(file, false),
+                                    )?
+                                };
                             // While the user is asked about the name,
                             // the walk decides nothing for it.
                             let swap = match swap {
@@ -3054,15 +3105,19 @@ fn swap_made_by_one_side(
     local_path: &Path,
     local: &LocalEntry,
     remote: &RemoteEntry,
+    is_hidden: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<OneSidedSwap>, WalkError> {
-    let file_row = state_db.sync_index(local_path)?;
+    let file_row = match state_db.sync_index_was_hidden(local_path)? {
+        true => None,
+        false => state_db.sync_index(local_path)?,
+    };
     let folder_was_synced = state_db.sync_index_has_unhidden_rows_under(local_path)?;
     Ok(match (local.is_dir, file_row, folder_was_synced) {
         // A folder here, a file in the cloud.
         (true, Some(row), false) if row.matches_remote(remote.size_bytes, remote.modified_at) => {
             Some(OneSidedSwap::FolderHereOverSyncedFile)
         }
-        (true, None, true) => local_folder_as_synced(state_db, local_path)?
+        (true, None, true) => local_folder_as_synced(state_db, local_path, is_hidden)?
             .map(OneSidedSwap::FileInCloudOverSyncedFolder),
         // A file here, a folder in the cloud.
         (false, Some(row), false) if row.matches_local(local.size_bytes, local.modified_at) => {
@@ -3075,14 +3130,18 @@ fn swap_made_by_one_side(
 
 /// The files under `folder`, when each one is exactly what the index
 /// recorded and the folder holds no other file. `None` when any file
-/// changed, is new, or cannot be read: the folder then holds something
-/// that a removal would lose.
+/// changed, is new, is or was out of sight, or cannot be read: the folder
+/// then holds something that a removal would lose.
 fn local_folder_as_synced(
     state_db: &DurableStateDb,
     folder: &Path,
+    is_hidden: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<Vec<PathBuf>>, WalkError> {
     let rows = state_db.sync_index_rows_under(folder)?;
     for row in &rows {
+        if is_hidden(&row.path) || state_db.sync_index_was_hidden(&row.path)? {
+            return Ok(None);
+        }
         let unchanged = fs::symlink_metadata(&row.path).is_ok_and(|metadata| {
             metadata.is_file() && row.matches_local(metadata.len(), metadata.modified().ok())
         });
@@ -5179,6 +5238,27 @@ mod tests {
                 Vec::new()
             })
         }
+        /// Of two entries of one name the listing gives the first, and
+        /// names the other one, as Google Drive does.
+        fn enumerate_with_unsyncable(
+            &self,
+            directory: &RemotePath,
+        ) -> Result<vapor_providers::RemoteListing, ProviderError> {
+            let mut listing = vapor_providers::RemoteListing::default();
+            for entry in self.enumerate(directory)? {
+                if listing.entries.iter().all(|shown| shown.path != entry.path) {
+                    listing.entries.push(entry);
+                } else {
+                    listing
+                        .unsyncable
+                        .push(vapor_providers::UnsyncableRemoteName {
+                            name: entry.path.file_name().expect("name").to_string(),
+                            reason: "a second entry has this name".to_string(),
+                        });
+                }
+            }
+            Ok(listing)
+        }
         fn stat(&self, _: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
             Ok(None)
         }
@@ -5432,8 +5512,26 @@ mod tests {
         entries: Vec<RemoteEntry>,
         mode: SyncMode,
     ) -> ReconcileWalker {
+        walk_listing_under_rules(fixture, entries, mode, &[])
+    }
+
+    fn walk_listing_under_rules(
+        fixture: &mut Fixture,
+        entries: Vec<RemoteEntry>,
+        mode: SyncMode,
+        rules: &[&str],
+    ) -> ReconcileWalker {
         let provider: Arc<dyn Provider> = Arc::new(ListingProvider { entries });
-        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+        let filter = (!rules.is_empty()).then(|| {
+            Arc::new(SharedEventPathFilter::with_ignore_files_read(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions {
+                    post_user_rules: rules.iter().map(|rule| rule.to_string()).collect(),
+                    ..Default::default()
+                },
+            ))
+        });
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, filter);
         for _ in 0..64 {
             if walker
                 .process(
@@ -7237,6 +7335,7 @@ mod tests {
                         entries: Vec::new(),
                         left_out: vec!["docs".to_string()],
                         left_out_folds_names: true,
+                        shown_in_part: Vec::new(),
                         listed: 0,
                     },
                     ts(0),
@@ -7614,6 +7713,43 @@ mod tests {
             fixture.state_db.sync_index(&row).expect("row").is_some(),
             folds
         );
+    }
+
+    /// Google Drive holds a file and a folder of one name, and its listing
+    /// shows one of them. The synced one of the two did not leave the
+    /// cloud, whether a rule hides the one that is shown or not: nothing is
+    /// removed here.
+    #[test]
+    fn a_synced_entry_behind_another_object_of_its_name_did_not_leave_the_cloud() {
+        let folder = |name: &str| RemoteEntry {
+            kind: RemoteEntryKind::Directory,
+            ..remote_file(name, 0)
+        };
+        for rules in [&["build/"][..], &[]] {
+            let mut fixture = Fixture::new();
+            let file = seed_synced(&mut fixture, "build", b"a script", None);
+            let mut walker = walk_listing_under_rules(
+                &mut fixture,
+                vec![folder("build"), remote_file("build", 8)],
+                SyncMode::TwoWay,
+                rules,
+            );
+            assert_eq!(fixture.queued_kinds(), vec![], "{rules:?}");
+            assert!(!fixture.state_db.sync_index_was_hidden(&file).expect("mark"));
+            // Of two that a rule does not touch, the user is asked.
+            let asked = walker.take_type_mismatches().len();
+            assert_eq!(asked, usize::from(rules.is_empty()), "{rules:?}");
+        }
+
+        let mut fixture = Fixture::new();
+        seed_synced(&mut fixture, "photos/a.jpg", b"a photo", None);
+        let mut walker = walk_listing(
+            &mut fixture,
+            vec![remote_file("photos", 3), folder("photos")],
+            SyncMode::TwoWay,
+        );
+        assert_eq!(fixture.queued_kinds(), vec![]);
+        assert_eq!(walker.take_type_mismatches().len(), 1);
     }
 
     /// A cloud whose root lists the folder `docs`, and whose listing of

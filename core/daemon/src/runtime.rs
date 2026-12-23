@@ -27331,6 +27331,113 @@ mod tests {
         assert!(!fixture.cloud_root.join("a.secret").exists());
     }
 
+    /// The names that the open questions about a file against a folder are
+    /// about.
+    fn asked_about_a_type(runtime: &DaemonRuntime) -> Vec<String> {
+        let decisions = runtime.state_db().decisions(false).expect("decisions");
+        decisions
+            .into_iter()
+            .filter(|decision| decision.kind == crate::type_mismatch::DECISION_KIND)
+            .filter_map(|decision| decision.path)
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// Under a rule, one side puts a folder where the synced file was. When
+    /// the rule goes, no row says which of the two was the change: neither
+    /// side loses anything, and the user is asked.
+    #[test]
+    fn a_file_that_became_a_folder_under_an_ignore_rule_is_a_question_when_the_rule_goes() {
+        for folder_in_the_cloud in [true, false] {
+            let fixture = offline_fixture_with_synced("notes", b"synced");
+            let rules = fixture.watch_root.join(".vaporignore");
+            std::fs::write(&rules, "notes\n").expect("rule");
+            drop(fixture.run(&[]));
+            let (changed, other) = match folder_in_the_cloud {
+                true => (&fixture.cloud_root, &fixture.watch_root),
+                false => (&fixture.watch_root, &fixture.cloud_root),
+            };
+            std::fs::remove_file(changed.join("notes")).expect("the file goes");
+            std::fs::create_dir(changed.join("notes")).expect("a folder comes");
+            std::fs::write(changed.join("notes/page.txt"), b"a page").expect("its file");
+            drop(fixture.run(&[]));
+
+            std::fs::remove_file(&rules).expect("rule gone");
+            let runtime = fixture.run(&[]);
+            let case = format!("folder in the cloud: {folder_in_the_cloud}");
+            assert_eq!(
+                std::fs::read(other.join("notes")).expect("the file stays"),
+                b"synced",
+                "{case}"
+            );
+            assert!(changed.join("notes/page.txt").is_file(), "{case}");
+            assert_eq!(asked_about_a_type(&runtime), ["notes"], "{case}");
+        }
+    }
+
+    /// The cloud puts a file where a synced folder was, and a rule hides one
+    /// file of that folder here. The folder holds something that is out of
+    /// sight, so it does not leave: the user is asked first, also when no
+    /// scan saw the rule before.
+    #[test]
+    fn a_folder_with_a_hidden_file_that_the_cloud_replaced_is_a_question() {
+        for a_scan_saw_the_rule in [true, false] {
+            let fixture = OfflineFixture::new();
+            std::fs::create_dir(fixture.watch_root.join("photos")).expect("folder");
+            for name in ["photos/a.secret", "photos/b.txt"] {
+                std::fs::write(fixture.watch_root.join(name), b"synced").expect("seed");
+            }
+            drop(fixture.run(&[]));
+            std::fs::write(fixture.watch_root.join(".vaporignore"), "*.secret\n").expect("rule");
+            if a_scan_saw_the_rule {
+                drop(fixture.run(&[]));
+            }
+            std::fs::remove_dir_all(fixture.cloud_root.join("photos")).expect("the folder goes");
+            std::fs::write(fixture.cloud_root.join("photos"), b"a file").expect("a file comes");
+
+            let runtime = fixture.run(&[]);
+            for name in ["photos/a.secret", "photos/b.txt"] {
+                assert!(fixture.watch_root.join(name).is_file(), "{name}");
+            }
+            assert_eq!(
+                asked_about_a_type(&runtime),
+                ["photos"],
+                "a scan saw the rule: {a_scan_saw_the_rule}"
+            );
+        }
+    }
+
+    /// The rule `build/` hides folders only, so the file `build` syncs.
+    /// The cloud loses it, and has a folder of that name now, which the rule
+    /// hides. The removal of the file is made here, and the scans end.
+    #[test]
+    fn a_rule_for_folders_hides_no_file_whose_name_a_cloud_folder_took() {
+        let fixture = offline_fixture_with_synced("build", b"a script");
+        std::fs::remove_file(fixture.cloud_root.join("build")).expect("the file goes");
+        std::fs::create_dir(fixture.cloud_root.join("build")).expect("a folder comes");
+        std::fs::write(fixture.cloud_root.join("build/out.o"), b"object").expect("its file");
+
+        let runtime = fixture.run(&[]);
+        assert!(!fixture.watch_root.join("build").exists());
+        assert_eq!(runtime.state_db().queue_depth().expect("depth"), 0);
+        assert!(fixture.cloud_root.join("build/out.o").is_file());
+    }
+
+    /// The same on this device: the folder that took the name of the file
+    /// is hidden, and the removal of the file reaches the cloud.
+    #[test]
+    fn a_rule_for_folders_hides_no_removal_of_a_file_whose_name_a_folder_here_took() {
+        let fixture = offline_fixture_with_synced("build", b"a script");
+        std::fs::remove_file(fixture.watch_root.join("build")).expect("the file goes");
+        std::fs::create_dir(fixture.watch_root.join("build")).expect("a folder comes");
+        std::fs::write(fixture.watch_root.join("build/out.o"), b"object").expect("its file");
+
+        let runtime = fixture.run(&[]);
+        assert!(names_in(&fixture.cloud_root).is_empty());
+        assert_eq!(runtime.state_db().queue_depth().expect("depth"), 0);
+        assert!(fixture.watch_root.join("build/out.o").is_file());
+    }
+
     #[test]
     fn a_new_file_removed_under_an_ignore_rule_stays_in_the_cloud_after_an_unrecorded_upload() {
         // The first upload of a new file landed and the daemon stopped

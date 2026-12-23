@@ -2260,6 +2260,16 @@ impl MoveCandidateBy {
     }
 }
 
+/// The rows that [`DurableStateDb::mark_hidden_rows`] marks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HiddenRows {
+    /// The row of the path, which is the row of a file.
+    At,
+    /// The rows of the files under the path.
+    Under,
+    AtAndUnder,
+}
+
 /// Per-path last-synced state. One row per path that has
 /// completed a transfer in either direction; the conflict machinery
 /// compares current local/remote state against it to distinguish
@@ -2903,17 +2913,42 @@ impl DurableStateDb {
         path: &Path,
         at: SystemTime,
     ) -> Result<usize, StateDbError> {
+        self.mark_hidden_rows(path, HiddenRows::AtAndUnder, at)
+    }
+
+    /// [`Self::mark_sync_index_hidden`] for a part of these rows: a rule
+    /// can hide the folder of a name and not the file, and the other way
+    /// round.
+    pub fn mark_hidden_rows(
+        &mut self,
+        path: &Path,
+        rows: HiddenRows,
+        at: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        let (its_own, under) = (rows != HiddenRows::Under, rows != HiddenRows::At);
         let (lower, upper) = rows_under_bounds(path)?;
         let path_text = path_to_text(path)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let marked = transaction.execute(
             "UPDATE sync_index SET hidden_since_ms = ?1
              WHERE hidden_since_ms IS NULL
-               AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))",
-            params![system_time_to_millis(at)?, path_text, lower, upper],
+               AND ((?5 AND path_text = ?2) OR (?6 AND path_text >= ?3 AND path_text < ?4))",
+            params![
+                system_time_to_millis(at)?,
+                path_text,
+                lower,
+                upper,
+                its_own,
+                under
+            ],
         )?;
-        let mut records = upload_records_under(&transaction, &lower, &upper)?;
-        records.extend(upload_record_of(&transaction, &path_text)?);
+        let mut records = match under {
+            true => upload_records_under(&transaction, &lower, &upper)?,
+            false => Vec::new(),
+        };
+        if its_own {
+            records.extend(upload_record_of(&transaction, &path_text)?);
+        }
         delete_upload_records(&transaction, &records)?;
         transaction.commit()?;
         Ok(marked)

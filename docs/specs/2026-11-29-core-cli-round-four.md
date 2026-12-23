@@ -368,7 +368,8 @@ What follows from it (coordinator, 2026-12-23):
   rule goes here.
 - A file that got another name in the cloud under the rule is two files
   after it: the new name comes down, and the old one goes up. Vapor does
-  not compare them, also where the provider has an id for the object.
+  not compare them. Where the provider has an id for the object, and the
+  rule hid the new name too, it can be one rename.
 - A hidden folder that left the cloud goes up again with all its files.
 
 ## Design

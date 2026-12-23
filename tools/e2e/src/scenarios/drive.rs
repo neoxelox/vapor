@@ -342,6 +342,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(cloud_removal_under_an_ignore_rule(ctx)),
         },
+        Scenario {
+            id: "S267",
+            name: "drive-a-folder-takes-the-name-of-a-synced-file",
+            proves: "with Google Drive, a synced file stays on this device when an older folder gets its name in the cloud, whether an ignore rule hides that folder or not, and it syncs again when the folder goes",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_takes_the_name_of_a_synced_file(ctx)),
+        },
     ]
 }
 
@@ -755,6 +763,80 @@ fn cloud_removal_under_an_ignore_rule(ctx: &mut Ctx) -> Result<(), Failure> {
             file_holds(&local, &document(name)),
             "{name}: other content than before the rule"
         );
+    }
+    ctx.settle(TO_THE_CLOUD)
+}
+
+fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    // Of two objects of one name, the name stands for the older one.
+    const BEFORE_THE_FILES: &str = "2020-01-02T03:04:05.000Z";
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    // The rules that Vapor starts with hide a folder `build`.
+    let names = ["build", "notes"];
+    for name in names {
+        let mark = ctx.mark();
+        let content = document(name);
+        write_file(&home.local.join(name), &content)?;
+        local_change_reaches_the_cloud(ctx, &cloud, &mark, name, Some(&content), "a new file")?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+
+    ctx.allow_warning("Two files in the cloud folder share one name");
+    ctx.allow_warning("has a name that cannot be synced");
+    ctx.allow_warning("type mismatch");
+    let drive = ctx.drive()?;
+    let cloud_root = home.cloud.to_string_lossy().into_owned();
+    let root_id = drive
+        .folder_id(&cloud_root)?
+        .ok_or_else(|| Failure::new("the cloud folder of the scenario has no id"))?;
+    let mut folders = Vec::new();
+    for name in names {
+        folders.push(drive.make_folder_of_another_device(&root_id, name, BEFORE_THE_FILES)?);
+    }
+    let cli = ctx.cli_for(&home);
+    cli.reconcile()?;
+    wait_for_the_cloud(
+        FROM_THE_CLOUD,
+        "a question about each name that two objects have",
+        || {
+            Ok(open_decisions(&cli)?
+                .iter()
+                .filter(|decision| decision["kind"] == constants::decision::KIND_UNSYNCABLE_NAME)
+                .count()
+                == names.len())
+        },
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    wait::hold_for(
+        Duration::from_secs(20),
+        "the files stay on this device",
+        || names.iter().all(|name| home.local.join(name).is_file()),
+    )?;
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a file that is still in the cloud went to the trash of this device"
+    );
+
+    // A side of its own: the first one knows each name as the file.
+    let other = drive.cloud_side(&cloud_root, &ctx.sandbox.root.join("folders-side"))?;
+    for (name, id) in names.iter().zip(&folders) {
+        other.remove(name)?;
+        ensure!(
+            drive.object_state(id)?.is_none_or(|state| state.trashed),
+            "{name}: the removal took another object than the folder"
+        );
+    }
+    cli.reconcile()?;
+    wait_for_the_cloud(FROM_THE_CLOUD, "no question when the folders left", || {
+        Ok(open_decisions(&cli)?.is_empty())
+    })?;
+    for name in names {
+        let mark = ctx.mark();
+        let content = document(&format!("{name}, edited"));
+        write_file(&home.local.join(name), &content)?;
+        local_change_reaches_the_cloud(ctx, &cloud, &mark, name, Some(&content), "an edit")?;
     }
     ctx.settle(TO_THE_CLOUD)
 }

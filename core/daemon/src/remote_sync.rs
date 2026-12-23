@@ -995,6 +995,14 @@ impl RemotePoller {
                         // that is removed, as every other name does.
                         cloud_removed |= change.kind == RemoteChangeKind::Removed;
                         report.ignored_changes += 1;
+                        // The rule can go before a scan marks the row,
+                        // and the row would then read as a removal to
+                        // finish.
+                        if change.kind == RemoteChangeKind::Removed
+                            && path_filter.is_some_and(|filter| filter.should_ignore(&local_target))
+                        {
+                            state_db.mark_sync_index_hidden(&local_target, now)?;
+                        }
                         continue;
                     }
                     // Enqueue with the change's *observed* time, not the
@@ -2241,6 +2249,37 @@ mod tests {
             sizes.could_be(&fixture.local_root.join("other.txt"), 4),
             "a size that nothing said can be any size"
         );
+    }
+
+    /// The feed says that a synced file left the cloud while a rule hides it
+    /// here. The change is dropped, and the row gets the mark at once: the
+    /// rule can go before the next scan.
+    #[test]
+    fn a_removal_of_a_hidden_file_marks_its_row() {
+        let mut fixture = Fixture::new();
+        let file = fixture.local_root.join("app.secret");
+        std::fs::write(&file, b"synced").expect("file here");
+        fixture
+            .state_db
+            .set_sync_index(&file, "hash", 6, None, None, "op", ts(0))
+            .expect("row");
+        fixture.path_filter = Some(Arc::new(SharedEventPathFilter::new(
+            &fixture.local_root,
+            crate::path_filter::EventPathFilterOptions {
+                post_user_rules: vec!["*.secret".to_string()],
+                ..Default::default()
+            },
+        )));
+        fixture.poll(ts(0)); // baseline
+        fixture.feed.emit(
+            fixture.cloud_root.join("app.secret"),
+            WatchEventKind::Removed,
+            ts(10),
+        );
+
+        let report = fixture.poll(ts(20));
+        assert_eq!((report.ignored_changes, report.enqueued_intents), (1, 0));
+        assert!(fixture.state_db.sync_index_was_hidden(&file).expect("mark"));
     }
 
     #[test]
