@@ -423,7 +423,7 @@ pub struct ExecutionEnv<'a> {
     /// queues by itself (the upload of a file that a removal kept)
     /// asks them first: an ignored name never syncs. `None` in a
     /// fixture with no rules.
-    pub path_filter: Option<&'a crate::fs_events::SharedEventPathFilter>,
+    pub path_filter: Option<&'a Arc<crate::fs_events::SharedEventPathFilter>>,
     /// Which paths are on the volume of the local root. An intent for
     /// a path on another volume (a disk mounted inside the root) does
     /// nothing. `None` in a fixture with no runtime around it.
@@ -988,6 +988,10 @@ enum PlanOutcome {
     /// profile adopted. The intent goes back to the queue, and the
     /// runtime checks the root at once.
     LocalRootSuspect,
+    /// The intent is about to move, rename, or remove something in a
+    /// folder whose ignore rules became unknown, or to remove a folder that
+    /// holds one. Nothing changed, and the intent goes back to the queue.
+    RulesNotKnown,
     /// A keep-both conflict was detected and resolved during planning:
     /// the local loser moved to its conflict-copy path, the follow-up
     /// intents are durably enqueued, and the original intent completes.
@@ -1611,7 +1615,7 @@ impl StagedExecutor {
             {
                 app.release_work(permit);
             }
-            wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+            wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
             report.retried += 1;
             return Ok(None);
         }
@@ -1629,7 +1633,7 @@ impl StagedExecutor {
                     && let Some(unknown) = unknown_rules_that_hold(env, &intent)
                 {
                     app.release_work(permit);
-                    wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                    wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
                     report.retried += 1;
                     return Ok(None);
                 }
@@ -1663,7 +1667,7 @@ impl StagedExecutor {
                     && respelling_to_carry(app, state_db, env, &intent, &path_here).is_none()
                 {
                     app.release_work(permit);
-                    wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                    wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
                     report.retried += 1;
                     return Ok(None);
                 }
@@ -1684,7 +1688,7 @@ impl StagedExecutor {
                         .find_map(|place| filter.unknown_rules_above(place))
                     }) {
                         app.release_work(permit);
-                        wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                        wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
                         report.retried += 1;
                         return Ok(None);
                     }
@@ -1912,7 +1916,18 @@ impl StagedExecutor {
                     let folder_known = folder_to_keep(state_db, env, &respelling.new, Some(&to))?;
                     self.jobs.dispatch(
                         intent.id,
-                        job_context(app, env, &self.clock, &self.root_identity),
+                        context_of_a_change(
+                            app,
+                            env,
+                            &self.clock,
+                            &self.root_identity,
+                            &intent,
+                            &[
+                                Some(&respelling.old),
+                                Some(&respelling.new),
+                                respelling.owed_from.as_deref(),
+                            ],
+                        ),
                         ProviderJobKind::Move {
                             from,
                             to: to.clone(),
@@ -2276,6 +2291,10 @@ impl StagedExecutor {
                 self.hold_for_local_root(state_db, &intent, now, report)?;
                 Ok(None)
             }
+            PlanOutcome::RulesNotKnown => {
+                put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
+                Ok(None)
+            }
             PlanOutcome::ConflictResolved => {
                 report.conflict_paths.push(intent.path.clone());
                 self.complete(state_db, &intent, report)?;
@@ -2340,6 +2359,29 @@ impl StagedExecutor {
         } = execution;
         // Also for a job that stopped: what it removed is gone.
         stage.record_what_a_worker_removed(env.tags, env.local_echoes, state_db, now);
+        if matches!(outcome, ProviderJobOutcome::RulesNotKnown) {
+            match stage {
+                ActiveStage::UploadRunning { permit, plan } => {
+                    app.release_work(permit);
+                    if intent.kind != PendingIntentKind::Delete {
+                        forget_upload_try(state_db, &plan.local_path, &plan.op_id);
+                    }
+                }
+                ActiveStage::MoveRunning { permit, .. }
+                | ActiveStage::DownloadRunning { permit, .. } => {
+                    app.release_work(permit);
+                }
+                ActiveStage::RespellRunning {
+                    permit, respelling, ..
+                } => {
+                    app.release_work(permit);
+                    self.respells_running.remove(&respelling.old);
+                }
+                _ => {}
+            }
+            put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
+            return Ok(None);
+        }
         match stage {
             ActiveStage::HashRunning { permit, plan } => self.apply_hash_outcome(
                 app,
@@ -2376,7 +2418,7 @@ impl StagedExecutor {
                     && let Some(unknown) = unknown_rules_that_hold(env, &intent)
                 {
                     app.release_work(permit);
-                    wait_for_unknown_rules(state_db, &intent, &unknown, now)?;
+                    wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
                     report.retried += 1;
                     return Ok(None);
                 }
@@ -3102,6 +3144,10 @@ impl StagedExecutor {
                 }
                 ProviderJobOutcome::LocalWork(Err(LocalWorkError::NotTheAdoptedRoot)) => {
                     self.hold_for_local_root(state_db, &intent, now, report)?;
+                    Ok(None)
+                }
+                ProviderJobOutcome::LocalWork(Err(LocalWorkError::RulesNotKnown)) => {
+                    put_back_until_the_rules_are_known(state_db, env, &intent, now, report)?;
                     Ok(None)
                 }
                 // What stays at the path is planned again from its
@@ -3918,6 +3964,10 @@ impl StagedExecutor {
                 self.hold_for_local_root(state_db, intent, now, report)?;
                 return Ok(None);
             }
+            PlanOutcome::RulesNotKnown => {
+                put_back_until_the_rules_are_known(state_db, env, intent, now, report)?;
+                return Ok(None);
+            }
             PlanOutcome::Noop(_) => {}
             PlanOutcome::Fail { failure, message } => {
                 self.resolve_failure(app, state_db, intent, failure, &message, now, report)?;
@@ -4321,6 +4371,12 @@ impl StagedExecutor {
         now_inst: Instant,
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
+        // The hash took its time since the plan.
+        if let Some(unknown) = unknown_rules_that_hold(env, &intent) {
+            wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
+            report.retried += 1;
+            return Ok(None);
+        }
         if waits_for_its_folder(state_db, env, &intent, now, report)? {
             return Ok(None);
         }
@@ -4388,7 +4444,7 @@ impl StagedExecutor {
         if intent.kind == PendingIntentKind::Delete {
             self.jobs.dispatch(
                 intent.id,
-                job_context(app, env, &self.clock, &self.root_identity),
+                context_of_a_change(app, env, &self.clock, &self.root_identity, &intent, &[]),
                 ProviderJobKind::RemoteDelete {
                     remote_path: plan.remote_path.clone(),
                     op_id: plan.op_id.clone(),
@@ -4525,7 +4581,14 @@ impl StagedExecutor {
                 folder_to_keep(state_db, env, &plan.local_path, Some(&plan.remote_path))?;
             self.jobs.dispatch(
                 intent.id,
-                job_context(app, env, &self.clock, &self.root_identity),
+                context_of_a_change(
+                    app,
+                    env,
+                    &self.clock,
+                    &self.root_identity,
+                    &intent,
+                    &[Some(&source.path), from_here.as_deref()],
+                ),
                 ProviderJobKind::Move {
                     from: from.clone(),
                     to: plan.remote_path.clone(),
@@ -4658,6 +4721,16 @@ impl StagedExecutor {
         let at = self.clock.now_system();
         let os_files = (kind.what == DiscardOf::OsFilesOfAFolder).then(RemovedByWorker::default);
         let removed = os_files.clone();
+        // The worker can get to it later, and a copy takes its time: it
+        // asks for the rules before each step that moves or removes.
+        let rules_are_unknown = {
+            let (filter, path, kind) = (env.path_filter.cloned(), path.clone(), intent.kind);
+            move || {
+                filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.unknown_rules_for(&path, kind).is_some())
+            }
+        };
         self.jobs.dispatch(
             intent.id,
             job_context(app, env, &self.clock, &self.root_identity),
@@ -4670,6 +4743,7 @@ impl StagedExecutor {
                     adopted.as_ref(),
                     local_root.as_deref(),
                     &removed,
+                    &rules_are_unknown,
                 ),
                 None => discard_on_worker(
                     trash.as_deref(),
@@ -4679,6 +4753,7 @@ impl StagedExecutor {
                     at,
                     adopted.as_ref(),
                     local_root.as_deref(),
+                    &rules_are_unknown,
                 ),
             })),
         );
@@ -4709,6 +4784,12 @@ impl StagedExecutor {
     ) -> Result<Option<ActiveExecution>, StateDbError> {
         // The look at the object, or the move that the cloud refused,
         // took its time since the gate let the upload go.
+        if let Some(unknown) = unknown_rules_that_hold(env, &intent) {
+            app.release_work(permit);
+            wait_for_unknown_rules(state_db, env, &intent, &unknown, now)?;
+            report.retried += 1;
+            return Ok(None);
+        }
         if waits_for_its_folder(state_db, env, &intent, now, report)? {
             app.release_work(permit);
             return Ok(None);
@@ -4784,7 +4865,7 @@ impl StagedExecutor {
         };
         self.jobs.dispatch(
             intent.id,
-            job_context(app, env, &self.clock, &self.root_identity),
+            context_of_a_change(app, env, &self.clock, &self.root_identity, &intent, &[]),
             ProviderJobKind::Upload(request),
         );
         Ok(Some(ActiveExecution {
@@ -4871,7 +4952,7 @@ impl StagedExecutor {
             .expect("download plans always carry a staging path");
         self.jobs.dispatch(
             intent.id,
-            job_context(app, env, &self.clock, &self.root_identity),
+            context_of_a_change(app, env, &self.clock, &self.root_identity, &intent, &[]),
             ProviderJobKind::Download {
                 request: DownloadRequest {
                     remote_path: plan.remote_path.clone(),
@@ -6292,12 +6373,25 @@ fn unknown_rules_that_hold(
 
 /// Puts back work that waits for the ignore rules of a folder. The end of
 /// the wait makes it due, so the time is only a fallback. It is no try.
+///
+/// The local root itself holds the whole profile, and the state of the
+/// profile gives the reason. No row waits for it, so the work keeps no
+/// mark, and it is due when the profile goes on.
 fn wait_for_unknown_rules(
     state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
     unknown: &crate::path_filter::UnknownRules,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
+    if env.local_root == Some(unknown.folder.as_path()) {
+        state_db.requeue_leased(
+            intent.id,
+            now + Duration::from_millis(constants::engine::IGNORE_RULES_WAIT_MILLIS),
+            Some(constants::engine::IGNORE_RULES_WAIT_REASON),
+        )?;
+        return Ok(());
+    }
     state_db.requeue_leased(
         intent.id,
         now + Duration::from_secs(constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS),
@@ -6306,11 +6400,33 @@ fn wait_for_unknown_rules(
     Ok(())
 }
 
+/// Puts back an intent whose last step was refused, because the ignore
+/// rules of a folder that it would change something in are not known. When
+/// they are known again by now, or when the folder is not that of its own
+/// path, it is planned again at once, and the planner gives the reason.
+fn put_back_until_the_rules_are_known(
+    state_db: &mut DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<(), StateDbError> {
+    match unknown_rules_that_hold(env, intent) {
+        Some(unknown) => wait_for_unknown_rules(state_db, env, intent, &unknown, now)?,
+        None => {
+            state_db.requeue_leased(intent.id, now, None)?;
+        }
+    }
+    report.retried += 1;
+    Ok(())
+}
+
 /// The folder with unknown ignore rules that can be, or hold, the folder
-/// that the deletion `intent` is about, under another name: it is in a
-/// folder that is new to the index, next to the one that left. Nothing in
-/// it goes up while its rules are unknown, so the deletion would leave
-/// the cloud with no copy of what the user only gave another name.
+/// that the deletion `intent` is about, under another name or in another
+/// place: it is in a folder that is new to the index, and that is next to
+/// the one that left or has its name. Nothing in it goes up while its
+/// rules are unknown, so the deletion would leave the cloud with no copy
+/// of what the user only renamed or moved.
 fn removal_that_may_be_a_rename(
     state_db: &DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -6342,18 +6458,17 @@ fn removal_that_may_be_a_rename(
         return Ok(None);
     }
     for unknown in unknown {
-        let Some(name) = unknown
+        for new in unknown
             .folder
-            .strip_prefix(beside)
-            .ok()
-            .and_then(|below| below.components().next())
-        else {
-            continue;
-        };
-        let new = beside.join(name);
-        if !state_db.sync_index_has_rows_under(&new)? && state_db.synced_folder_id(&new)?.is_none()
+            .ancestors()
+            .take_while(|folder| *folder != root && folder.starts_with(root))
+            .filter(|new| new.parent() == Some(beside) || new.file_name() == gone.file_name())
         {
-            return Ok(Some(unknown));
+            if !state_db.sync_index_has_rows_under(new)?
+                && state_db.synced_folder_id(new)?.is_none()
+            {
+                return Ok(Some(unknown));
+            }
         }
     }
     Ok(None)
@@ -8160,10 +8275,7 @@ fn compare_folder_of_a_type_clash(
 /// has the name, or a file has the name of a folder above it ("not a
 /// directory" on Unix, "not found" on Windows).
 fn nothing_is_there(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    )
+    crate::path_filter::nothing_is_there(error)
 }
 
 /// The file, or the link, here that stands at the name of a folder
@@ -8850,8 +8962,12 @@ fn continue_plan_download(
     if let Some(remote) = remote_entry
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
         && !crate::name_collision::exactly_present(&plan.local_path)
-        && let Some(candidate) =
-            local_move_candidate(state_db, env.path_filter, &plan.local_path, remote)
+        && let Some(candidate) = local_move_candidate(
+            state_db,
+            env.path_filter.map(Arc::as_ref),
+            &plan.local_path,
+            remote,
+        )
         && let Some(old_name) = remote_path_of(state_db, env.local_root, &candidate.entry.path)
     {
         // The object is a moved one only when the candidate's own
@@ -9377,6 +9493,19 @@ fn apply_local_move(
     // profile.
     if local_root_is_in_doubt(env, state_db) {
         return PlanOutcome::LocalRootSuspect;
+    }
+    // The ignore rules can have become unknown in that time. No file of a
+    // folder with such rules moves out of it ([`local_move_candidate`]):
+    // the download brings the object. Nothing comes into one either.
+    let rules_are_unknown_above = |path: &Path| {
+        env.path_filter
+            .is_some_and(|filter| filter.unknown_rules_above(path).is_some())
+    };
+    if rules_are_unknown_above(&plan.local_path) {
+        return PlanOutcome::RulesNotKnown;
+    }
+    if rules_are_unknown_above(&source.path) {
+        return PlanOutcome::Download(plan);
     }
     // Links are no part of the sync, and the cloud was asked since the
     // paths were checked. With a link above the new path the rename
@@ -10196,6 +10325,11 @@ impl StagedExecutor {
         intent: &DurableIntentRecord,
         now: SystemTime,
     ) -> PlanOutcome {
+        // The conflict name is a change in the folder. The file can hold
+        // what a rule hides, and no rule may hide the new name.
+        if unknown_rules_that_hold(env, intent).is_some() {
+            return PlanOutcome::RulesNotKnown;
+        }
         match entry_here(env.local_root, &intent.path) {
             // The user put a link in the place of the local loser: it is
             // no version of the file, so it keeps its name, and the user
@@ -11197,6 +11331,9 @@ impl StagedExecutor {
                 self.complete(state_db, intent, report)
             }
             PlanOutcome::Noop(_) => self.complete(state_db, intent, report),
+            PlanOutcome::RulesNotKnown => {
+                put_back_until_the_rules_are_known(state_db, env, intent, now, report)
+            }
             PlanOutcome::Fail { failure, message } => {
                 self.resolve_failure(app, state_db, intent, failure, &message, now, report)
             }
@@ -11276,6 +11413,11 @@ impl RemovedByWorker {
 /// missing or is another item, and neither is the one that the planner
 /// judged: nothing moves, and the removal waits for the root.
 /// `local_root` is its path, also for a root with no identity.
+///
+/// `rules_are_unknown` says that the item is in a folder whose ignore
+/// rules became unknown, or holds one. It is asked with the root, and
+/// nothing moves then either.
+#[allow(clippy::too_many_arguments)]
 fn discard_on_worker(
     trash: Option<&crate::trash::LocalTrash>,
     path: &Path,
@@ -11284,10 +11426,13 @@ fn discard_on_worker(
     at: SystemTime,
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
     local_root: Option<&Path>,
+    rules_are_unknown: &dyn Fn() -> bool,
 ) -> Result<(), LocalWorkError> {
-    let root_is_there = || root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there);
-    if !root_is_there() {
-        return Err(LocalWorkError::NotTheAdoptedRoot);
+    let may_go_on = || {
+        root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there) && !rules_are_unknown()
+    };
+    if !may_go_on() {
+        return Err(why_a_worker_stopped(rules_are_unknown));
     }
     a_link_took_a_folder_above(local_root, path)?;
     let (done, failed) = match trash {
@@ -11298,14 +11443,27 @@ fn discard_on_worker(
             )));
         }
         Some(trash) => (
-            trash.discard(path, reason, at, &root_is_there).map(|_| ()),
+            trash.discard(path, reason, at, &may_go_on).map(|_| ()),
             "cannot move to the trash",
         ),
         // No trash: the removal itself, which never enters a disk
         // mounted in the folder.
         None => (fs_ops::remove_on_one_volume(path), "cannot remove"),
     };
-    discard_outcome(done, failed, path)
+    discard_outcome(done, failed, path).map_err(|error| match error {
+        LocalWorkError::NotTheAdoptedRoot => why_a_worker_stopped(rules_are_unknown),
+        error => error,
+    })
+}
+
+/// Why a worker stopped before a step that moves or removes: the trash
+/// knows one such answer, and there are two causes.
+fn why_a_worker_stopped(rules_are_unknown: &dyn Fn() -> bool) -> LocalWorkError {
+    if rules_are_unknown() {
+        LocalWorkError::RulesNotKnown
+    } else {
+        LocalWorkError::NotTheAdoptedRoot
+    }
 }
 
 /// Stops a discard on a worker when a folder above `path` became a link
@@ -11375,8 +11533,10 @@ fn discard_outcome(
 /// a folder of another volume) stops the walk: nothing more moves in
 /// it, and the removal is planned again. So the worker removes only a
 /// file with the name of an OS file that it copied, and only a folder
-/// that is empty. `root` is checked as [`discard_on_worker`] checks it.
-/// Each removal goes into `removed` when it is made.
+/// that is empty. `root` and `rules_are_unknown` are asked as
+/// [`discard_on_worker`] asks them. Each removal goes into `removed` when
+/// it is made.
+#[allow(clippy::too_many_arguments)]
 fn discard_os_files_on_worker(
     trash: Option<&crate::trash::LocalTrash>,
     path: &Path,
@@ -11385,10 +11545,13 @@ fn discard_os_files_on_worker(
     root: Option<&crate::root_identity::AdoptedLocalRoot>,
     local_root: Option<&Path>,
     removed: &RemovedByWorker,
+    rules_are_unknown: &dyn Fn() -> bool,
 ) -> Result<(), LocalWorkError> {
-    let root_is_there = || root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there);
-    if !root_is_there() {
-        return Err(LocalWorkError::NotTheAdoptedRoot);
+    let may_go_on = || {
+        root.is_none_or(crate::root_identity::AdoptedLocalRoot::is_there) && !rules_are_unknown()
+    };
+    if !may_go_on() {
+        return Err(why_a_worker_stopped(rules_are_unknown));
     }
     a_link_took_a_folder_above(local_root, path)?;
     let Some(above) = path.parent() else {
@@ -11408,11 +11571,14 @@ fn discard_os_files_on_worker(
         volume: &volume,
         reason,
         at,
-        root_is_there: &root_is_there,
+        may_go_on: &may_go_on,
         local_root,
         removed,
     };
-    walk.discard(path)
+    walk.discard(path).map_err(|error| match error {
+        LocalWorkError::NotTheAdoptedRoot => why_a_worker_stopped(rules_are_unknown),
+        error => error,
+    })
 }
 
 /// One walk of [`discard_os_files_on_worker`].
@@ -11423,7 +11589,7 @@ struct OsFileWalk<'a> {
     volume: &'a fs_ops::VolumeId,
     reason: &'a str,
     at: SystemTime,
-    root_is_there: &'a dyn Fn() -> bool,
+    may_go_on: &'a dyn Fn() -> bool,
     local_root: Option<&'a Path>,
     removed: &'a RemovedByWorker,
 }
@@ -11499,12 +11665,12 @@ impl OsFileWalk<'_> {
             let (done, failed) = match self.trash {
                 Some(trash) => (
                     trash
-                        .discard(&file, self.reason, self.at, self.root_is_there)
+                        .discard(&file, self.reason, self.at, self.may_go_on)
                         .map(|_| ()),
                     "cannot move to the trash",
                 ),
                 None => (
-                    if (self.root_is_there)() {
+                    if (self.may_go_on)() {
                         a_link_took_a_folder_above(self.local_root, &file)?;
                         fs_ops::remove_on_one_volume(&file)
                     } else {
@@ -11516,7 +11682,7 @@ impl OsFileWalk<'_> {
             discard_outcome(done, failed, &file)?;
             self.removed.add(&file);
         }
-        if !(self.root_is_there)() {
+        if !(self.may_go_on)() {
             return Err(LocalWorkError::NotTheAdoptedRoot);
         }
         // The copies above took time.
@@ -11641,6 +11807,15 @@ fn apply_remote_delete_locally(
     // folder now, the path is missing or names another item.
     if local_root_is_in_doubt(env, state_db) {
         return PlanOutcome::LocalRootSuspect;
+    }
+    // The same for the ignore rules: with rules that nobody knows, the
+    // path can hold what the user hid.
+    if env.path_filter.is_some_and(|filter| {
+        filter
+            .unknown_rules_for(path, PendingIntentKind::ApplyRemoteDelete)
+            .is_some()
+    }) {
+        return PlanOutcome::RulesNotKnown;
     }
     match entry_here(env.local_root, path) {
         Err(error) if nothing_is_there(&error) => PlanOutcome::Noop("local file already gone"),
@@ -12527,6 +12702,40 @@ fn job_context(
         root_identity: root_identity.clone(),
         device_room: env.device_room.cloned(),
         profile_id: env.profile_id.to_string(),
+        rules_are_unknown: None,
+    }
+}
+
+/// [`job_context`] for a job that starts a transfer, a move, or a removal
+/// for `intent`. The worker can get to it later, so it asks for the ignore
+/// rules again, as the last step before the change: those of the path of
+/// the intent, and of the folder above each of `places`, the other paths
+/// of this device that the job takes something from or puts something at.
+fn context_of_a_change(
+    app: &DaemonApp,
+    env: &ExecutionEnv<'_>,
+    clock: &Arc<dyn Clock>,
+    root_identity: &Arc<crate::provider_jobs::RootIdentityReads>,
+    intent: &DurableIntentRecord,
+    places: &[Option<&Path>],
+) -> JobContext {
+    let filter = env.path_filter.cloned();
+    let (path, kind) = (intent.path.clone(), intent.kind);
+    let places: Vec<PathBuf> = places
+        .iter()
+        .flatten()
+        .map(|place| place.to_path_buf())
+        .collect();
+    JobContext {
+        rules_are_unknown: Some(Box::new(move || {
+            filter.as_ref().is_some_and(|filter| {
+                filter.unknown_rules_for(&path, kind).is_some()
+                    || places
+                        .iter()
+                        .any(|place| filter.unknown_rules_above(place).is_some())
+            })
+        })),
+        ..job_context(app, env, clock, root_identity)
     }
 }
 
@@ -13007,7 +13216,7 @@ mod tests {
                 cloud_sizes: &self.cloud_sizes,
                 feed_reads: self.feed_reads,
                 syncing_since: self.syncing_since,
-                path_filter: self.path_filter.as_deref(),
+                path_filter: self.path_filter.as_ref(),
                 volumes: self.volumes.as_ref(),
                 synced_files: &mut self.synced_files,
             };
@@ -13111,7 +13320,7 @@ mod tests {
                     cloud_sizes: &self.cloud_sizes,
                     feed_reads: self.feed_reads,
                     syncing_since: self.syncing_since,
-                    path_filter: self.path_filter.as_deref(),
+                    path_filter: self.path_filter.as_ref(),
                     volumes: self.volumes.as_ref(),
                     synced_files: &mut self.synced_files,
                 };
@@ -17295,7 +17504,7 @@ mod tests {
                 volume,
                 reason: "test",
                 at: SystemTime::UNIX_EPOCH,
-                root_is_there: &|| root_is_there,
+                may_go_on: &|| root_is_there,
                 local_root: path.starts_with(&root).then_some(root.as_path()),
                 removed: &removed,
             };
@@ -18566,15 +18775,23 @@ mod tests {
         let at = SystemTime::UNIX_EPOCH;
 
         let file = root.join("Docs/a.txt");
-        let stays = discard_on_worker(None, &file, None, "test", at, None, Some(&root));
+        let stays = discard_on_worker(None, &file, None, "test", at, None, Some(&root), &|| false);
         assert!(
             matches!(stays, Err(LocalWorkError::ChangedWhileCopied(_))),
             "{stays:?}"
         );
         let removed = RemovedByWorker::default();
         let views = root.join("Docs/views");
-        let stays =
-            discard_os_files_on_worker(None, &views, "test", at, None, Some(&root), &removed);
+        let stays = discard_os_files_on_worker(
+            None,
+            &views,
+            "test",
+            at,
+            None,
+            Some(&root),
+            &removed,
+            &|| false,
+        );
         assert!(
             matches!(stays, Err(LocalWorkError::ChangedWhileCopied(_))),
             "{stays:?}"
@@ -18609,7 +18826,7 @@ mod tests {
                 volume: &volume,
                 reason: "test",
                 at: SystemTime::UNIX_EPOCH,
-                root_is_there: &root_is_there,
+                may_go_on: &root_is_there,
                 local_root: Some(&root),
                 removed: &removed,
             };
@@ -18858,7 +19075,8 @@ mod tests {
                 "test",
                 at,
                 None,
-                None
+                None,
+                &|| false
             ),
             Err(LocalWorkError::OnAnotherVolume)
         );
@@ -18876,6 +19094,7 @@ mod tests {
                 at,
                 None,
                 None,
+                &|| false
             ),
             Err(LocalWorkError::Failed(_))
         ));
@@ -18888,6 +19107,7 @@ mod tests {
                 at,
                 None,
                 None,
+                &|| false
             ),
             Err(LocalWorkError::ChangedWhileCopied(_))
         ));
@@ -18902,7 +19122,8 @@ mod tests {
                 "test",
                 at,
                 None,
-                None
+                None,
+                &|| false
             ),
             Ok(())
         );
@@ -18915,7 +19136,8 @@ mod tests {
                 "test",
                 at,
                 None,
-                None
+                None,
+                &|| false
             ),
             Ok(()),
             "gone: nothing is left to discard"
@@ -18951,7 +19173,9 @@ mod tests {
         };
         let at = SystemTime::UNIX_EPOCH;
 
-        let waits = discard_on_worker(Some(&trash), &folder, None, "test", at, None, None);
+        let waits = discard_on_worker(Some(&trash), &folder, None, "test", at, None, None, &|| {
+            false
+        });
         drop(hook);
         assert!(
             matches!(waits, Err(LocalWorkError::ChangedWhileCopied(_))),
@@ -18959,7 +19183,9 @@ mod tests {
         );
         assert!(folder.join("a.txt").is_file());
         assert_eq!(
-            discard_on_worker(Some(&trash), &folder, None, "test", at, None, None),
+            discard_on_worker(Some(&trash), &folder, None, "test", at, None, None, &|| {
+                false
+            }),
             Ok(())
         );
         assert!(!folder.exists());
@@ -20719,7 +20945,8 @@ mod tests {
                 "test",
                 at,
                 Some(&adopted),
-                None
+                None,
+                &|| false
             ),
             Err(LocalWorkError::NotTheAdoptedRoot)
         );
@@ -20735,6 +20962,7 @@ mod tests {
                 at,
                 Some(&adopted),
                 None,
+                &|| false
             ),
             Err(LocalWorkError::NotTheAdoptedRoot)
         );
@@ -20750,7 +20978,8 @@ mod tests {
                 "test",
                 at,
                 Some(&adopted),
-                None
+                None,
+                &|| false
             ),
             Ok(())
         );
@@ -26980,6 +27209,760 @@ mod tests {
                 assert_eq!(fixture.executor.snapshot().active_total, 0, "{case}");
             }
         }
+    }
+
+    /// Takes the permissions of `rules` away and has the filter of
+    /// `fixture` read the tree again. `false` when permissions do not
+    /// stop the user that runs the tests.
+    #[cfg(unix)]
+    fn lock_the_rules(fixture: &Fixture, rules: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(rules, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        let filter = fixture.path_filter.clone().expect("filter");
+        filter.request_reload();
+        assert!(filter.rebuild_if_requested());
+        std::fs::read(rules).is_err()
+    }
+
+    /// Whether the row of `intent` waits for the ignore rules of its
+    /// folder, with no try spent.
+    #[cfg(unix)]
+    fn waits_for_unknown_rules_of_its_folder(
+        fixture: &Fixture,
+        intent: &DurableIntentRecord,
+    ) -> bool {
+        let queued = fixture.state_db.list_queue_intents(8).expect("queue");
+        queued.iter().any(|row| {
+            row.id == intent.id
+                && row.tries() == intent.tries()
+                && row
+                    .last_error
+                    .as_deref()
+                    .is_some_and(crate::state_db::is_unknown_rules_mark)
+        })
+    }
+
+    /// Keeps the one worker of `fixture` busy until the test sends to the
+    /// answer. A job that comes later waits behind it.
+    #[cfg(unix)]
+    fn keep_the_worker_busy(fixture: &mut Fixture) -> std::sync::mpsc::Sender<()> {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let context = JobContext {
+            provider: fixture.app.provider_arc(),
+            bandwidth: fixture.bandwidth.clone(),
+            clock: fixture.clock.clone(),
+            root_identity: fixture.executor.root_identity.clone(),
+            device_room: None,
+            profile_id: fixture.profile_id.to_string(),
+            rules_are_unknown: None,
+        };
+        // No intent has this id, so nothing takes the answer of the job.
+        fixture.executor.jobs.dispatch(
+            i64::MAX,
+            context,
+            ProviderJobKind::LocalWork(Box::new(move || {
+                let _ = gate.recv();
+                Ok(())
+            })),
+        );
+        open
+    }
+
+    /// Whether the execution of `intent` is in a stage that `wanted`
+    /// takes.
+    #[cfg(unix)]
+    fn is_in_stage(
+        fixture: &Fixture,
+        intent: &DurableIntentRecord,
+        wanted: fn(&ActiveStage) -> bool,
+    ) -> bool {
+        fixture
+            .executor
+            .active
+            .get(&intent.id)
+            .is_some_and(|execution| wanted(&execution.stage))
+    }
+
+    /// The rules of the folder become unknown while a worker reads the
+    /// file of an upload. The hash is no transfer: the upload does not
+    /// start after it.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_does_not_start_when_the_rules_became_unknown_during_its_hash() {
+        let mut fixture = Fixture::new();
+        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+        let project = fixture.local_root.join("project");
+        std::fs::create_dir_all(&project).expect("folder");
+        std::fs::write(project.join(".gitignore"), "*.env\n").expect("rules");
+        std::fs::write(project.join("a.txt"), b"new here").expect("file");
+        keep_vapor_files_out(&mut fixture);
+        let mut slots = Vec::new();
+        for class in [WorkClass::SmallHash, WorkClass::Hash] {
+            while let Ok(permit) = fixture.app.try_acquire_work(class) {
+                slots.push(permit);
+            }
+        }
+        let upload = fixture.enqueue_and_lease(&project.join("a.txt"), PendingIntentKind::Upload);
+        start(&mut fixture, upload.clone());
+        fixture.run_on_worker_threads_until(|fixture| {
+            is_in_stage(fixture, &upload, |stage| {
+                matches!(stage, ActiveStage::WaitingForHash { .. })
+            })
+        });
+        let gate = keep_the_worker_busy(&mut fixture);
+        for permit in slots {
+            fixture.app.release_work(permit);
+        }
+        fixture.run_on_worker_threads_until(|fixture| {
+            is_in_stage(fixture, &upload, |stage| {
+                matches!(stage, ActiveStage::HashRunning { .. })
+            })
+        });
+
+        let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
+        gate.send(()).expect("the worker goes on");
+        fixture.run_on_worker_threads();
+        if !locked {
+            return;
+        }
+        assert!(!fixture.cloud_root.join("project/a.txt").exists());
+        assert!(waits_for_unknown_rules_of_its_folder(&fixture, &upload));
+    }
+
+    /// The cloud lost the folder, and a `pull-only` mirror gives its
+    /// removal to a worker. The rules of the folder become unknown before
+    /// the worker gets to it. Nothing goes: it can hold what a rule hides.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_waits_for_a_worker_stops_when_the_rules_became_unknown() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        fixture.adopt_local_root();
+        fixture.adopt_cloud_root();
+        fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+        let project = fixture.local_root.join("project");
+        std::fs::create_dir_all(&project).expect("folder");
+        std::fs::write(project.join(".gitignore"), "*.env\n").expect("rules");
+        std::fs::write(project.join("secret.env"), b"hidden").expect("file");
+        keep_vapor_files_out(&mut fixture);
+        seed_synced_index(&mut fixture, &project.join("a.txt"), b"synced");
+        std::fs::write(project.join("a.txt"), b"synced").expect("file");
+
+        let removal = fixture.enqueue_and_lease(&project, PendingIntentKind::ApplyRemoteDelete);
+        // The question to the cloud waits behind the first gate, and the
+        // removal behind the second one.
+        let first = keep_the_worker_busy(&mut fixture);
+        start(&mut fixture, removal.clone());
+        fixture.run_on_worker_threads_until(|fixture| {
+            is_in_stage(fixture, &removal, |stage| {
+                matches!(stage, ActiveStage::PlannerProbe { .. })
+            })
+        });
+        let second = keep_the_worker_busy(&mut fixture);
+        first.send(()).expect("the worker goes on");
+        fixture.run_on_worker_threads_until(|fixture| {
+            is_in_stage(fixture, &removal, |stage| {
+                matches!(stage, ActiveStage::DiscardRunning { .. })
+            })
+        });
+        let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
+        second.send(()).expect("the worker goes on");
+        fixture.run_on_worker_threads();
+        if !locked {
+            return;
+        }
+        assert_eq!(names_in(&project), [".gitignore", "a.txt", "secret.env"]);
+        assert!(waits_for_unknown_rules_of_its_folder(&fixture, &removal));
+    }
+
+    /// Each kind of work was sent to a worker, and has not started: the
+    /// one worker is busy. Then the rules of its folder become unknown.
+    /// The worker asks as the last step, starts nothing, and the work goes
+    /// back to the queue.
+    #[cfg(unix)]
+    #[test]
+    fn work_that_waits_for_a_worker_starts_nothing_when_the_rules_became_unknown() {
+        for (kind, case) in [
+            (PendingIntentKind::Upload, "an upload"),
+            (PendingIntentKind::Download, "a download"),
+            (PendingIntentKind::Delete, "a removal in the cloud"),
+            (PendingIntentKind::Rename, "a move in the cloud"),
+        ] {
+            let mut fixture = Fixture::new();
+            let project = fixture.local_root.join("project");
+            std::fs::create_dir_all(&project).expect("folder");
+            std::fs::write(project.join(".gitignore"), "*.env\n").expect("rules");
+            keep_vapor_files_out(&mut fixture);
+            let (file, moved) = (project.join("a.txt"), project.join("moved.txt"));
+            std::fs::write(&file, b"synced").expect("file");
+            std::fs::create_dir_all(fixture.cloud_root.join("project")).expect("folder");
+            let first = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+            run_alone(&mut fixture, first);
+            let object = fixture.cloud_root.join("project/a.txt");
+            let path = match kind {
+                PendingIntentKind::Upload => {
+                    std::fs::write(&file, b"changed here").expect(case);
+                    &file
+                }
+                PendingIntentKind::Download => {
+                    std::fs::write(&object, b"changed there").expect(case);
+                    &file
+                }
+                PendingIntentKind::Delete => {
+                    std::fs::remove_file(&file).expect(case);
+                    &file
+                }
+                _ => {
+                    std::fs::rename(&file, &moved).expect(case);
+                    &moved
+                }
+            };
+            let state = |fixture: &Fixture| {
+                let cloud = fixture.cloud_root.join("project");
+                (
+                    names_in(&project),
+                    std::fs::read(path).ok(),
+                    names_in(&cloud),
+                    std::fs::read(cloud.join("a.txt")).ok(),
+                )
+            };
+            let before = state(&fixture);
+
+            // With no free slot the plan is made and each question asked. The
+            // job that makes the change comes when a slot is free.
+            let mut slots = Vec::new();
+            for class in [
+                WorkClass::SmallUpload,
+                WorkClass::Upload,
+                WorkClass::SmallDownload,
+                WorkClass::Download,
+            ] {
+                while let Ok(permit) = fixture.app.try_acquire_work(class) {
+                    slots.push(permit);
+                }
+            }
+            let intent = fixture.enqueue_and_lease(path, kind);
+            start(&mut fixture, intent.clone());
+            for _ in 0..4 {
+                fixture.tick_at(fixture_now(), |_| {});
+            }
+            assert!(
+                is_in_stage(&fixture, &intent, |stage| matches!(
+                    stage,
+                    ActiveStage::WaitingForUpload { .. } | ActiveStage::WaitingForDownload { .. }
+                )),
+                "{case} waits for a slot"
+            );
+            fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::threaded(1, None);
+            let gate = keep_the_worker_busy(&mut fixture);
+            for permit in slots {
+                fixture.app.release_work(permit);
+            }
+            fixture.tick_at(fixture_now(), |_| {});
+            let sent = |fixture: &Fixture| {
+                is_in_stage(fixture, &intent, |stage| {
+                    matches!(
+                        stage,
+                        ActiveStage::UploadRunning { .. }
+                            | ActiveStage::DownloadRunning { .. }
+                            | ActiveStage::MoveRunning { .. }
+                    )
+                })
+            };
+            assert!(sent(&fixture), "{case} is sent to the worker");
+
+            let locked = lock_the_rules(&fixture, &project.join(".gitignore"));
+            gate.send(()).expect("the worker goes on");
+            fixture.run_on_worker_threads();
+            if !locked {
+                return;
+            }
+            assert_eq!(state(&fixture), before, "{case}");
+            assert!(
+                waits_for_unknown_rules_of_its_folder(&fixture, &intent),
+                "{case}"
+            );
+        }
+    }
+
+    /// The last steps that change a file or a folder on this device, each
+    /// called with no question before it. With the rules of the folder not
+    /// known, each one refuses. A new function that moves, renames, or
+    /// removes something in the local root belongs in this list.
+    #[cfg(unix)]
+    #[test]
+    fn each_last_step_on_this_device_asks_for_the_rules() {
+        let mut fixture = Fixture::new();
+        let project = fixture.local_root.join("project");
+        std::fs::create_dir_all(project.join("sub")).expect("folder");
+        std::fs::create_dir_all(fixture.local_root.join("other")).expect("folder");
+        let rules = project.join(".gitignore");
+        std::fs::write(&rules, "*.env\n").expect("rules");
+        std::fs::write(project.join("a.txt"), b"synced").expect("file");
+        std::fs::write(fixture.local_root.join("other/b.txt"), b"synced").expect("file");
+        keep_vapor_files_out(&mut fixture);
+        if !lock_the_rules(&fixture, &rules) {
+            return;
+        }
+        let tree = |fixture: &Fixture| {
+            ["", "project", "project/sub", "other"]
+                .map(|folder| names_in(&fixture.local_root.join(folder)))
+        };
+        let before = tree(&fixture);
+        let conflict = fixture.enqueue_and_lease(&project.join("a.txt"), PendingIntentKind::Upload);
+        let row = |path: PathBuf| crate::state_db::SyncIndexEntry {
+            content_hash: hash_hex_of_bytes(b"synced"),
+            size_bytes: 6,
+            local_modified_at: std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .ok(),
+            remote_modified_at: None,
+            last_op_id: "op-past".to_string(),
+            updated_at: timestamp_ms(0),
+            remote_id: None,
+            path,
+        };
+        let object = vapor_providers::RemoteEntry {
+            path: RemotePath::new("moved.txt").expect("path"),
+            kind: vapor_providers::RemoteEntryKind::File,
+            size_bytes: 6,
+            modified_at: SystemTime::UNIX_EPOCH,
+            content_hash: None,
+            op_id: None,
+            id: None,
+        };
+        let filter = fixture.path_filter.clone().expect("filter");
+        let root = fixture.local_root.clone();
+        for sync_mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            let mut env = ExecutionEnv {
+                local_root: Some(&root),
+                cloud_root: None,
+                sync_mode,
+                device_id: "testdev",
+                profile_id: "default",
+                hash_algorithm: vapor_providers::HashAlgorithm::Sha256,
+                bandwidth: &fixture.bandwidth,
+                move_hints: &mut MoveHints::default(),
+                tags: &fixture.tags,
+                local_echoes: &mut fixture.local_echoes,
+                remote_echoes: &mut fixture.remote_echoes,
+                trash: None,
+                device_room: None,
+                local_changes_pending: false,
+                walk_running: false,
+                spelling_waits: &crate::spelling_waits::SpellingWaits::default(),
+                folder_waits: &mut crate::folder_waits::FolderWaits::default(),
+                downloads_waiting_for_a_folder: &mut std::collections::HashMap::new(),
+                cloud_removals_settle_in: None,
+                cloud_removals_taken: &std::collections::HashMap::new(),
+                cloud_sizes: &crate::remote_sync::CloudSizes::default(),
+                feed_reads: crate::remote_sync::FeedReads::default(),
+                syncing_since: timestamp_ms(0),
+                path_filter: Some(&filter),
+                volumes: None,
+                synced_files: &mut Vec::new(),
+            };
+            let now = fixture_now();
+            for removed in ["project/a.txt", "project/sub", "project"] {
+                let outcome = apply_remote_delete_locally(
+                    &mut env,
+                    &mut fixture.state_db,
+                    &root.join(removed),
+                    &LocalHashes::default(),
+                    LinkInTheRemoval::Stays,
+                    now,
+                );
+                assert!(
+                    matches!(outcome, PlanOutcome::RulesNotKnown),
+                    "the removal of {removed} in {sync_mode:?}"
+                );
+            }
+            let outcome = fixture.executor.resolve_upload_conflict(
+                &mut env,
+                &mut fixture.state_db,
+                &conflict,
+                now,
+            );
+            assert!(
+                matches!(outcome, PlanOutcome::RulesNotKnown),
+                "a conflict name in {sync_mode:?}"
+            );
+            // Out of the folder: the download brings the object, and the
+            // file here stays. Into it: nothing.
+            for (from, to) in [
+                ("project/a.txt", "other/moved.txt"),
+                ("other/b.txt", "project/moved.txt"),
+            ] {
+                let plan = TransferPlan {
+                    remote_path: RemotePath::new(to).expect("path"),
+                    op_id: "testdev-op1-a0-t0".to_string(),
+                    local_path: root.join(to),
+                    staging_path: Some(root.join("staged")),
+                    content_hash: None,
+                    precondition: RemotePrecondition::None,
+                    verify_remote_before_upload: false,
+                    last_synced_hash: None,
+                    remote_gone_since_sync: false,
+                    remote_unchanged_since_sync: false,
+                    hashed_local_state: None,
+                    remote_op_id: None,
+                    remote_size: None,
+                    nothing_to_fetch: false,
+                    seen_object: None,
+                    reverts_the_cloud: false,
+                    a_guard_failed: false,
+                    delete_only: None,
+                    probed_at: None,
+                    is_folder: false,
+                };
+                let outcome = apply_local_move(
+                    &mut env,
+                    &mut fixture.state_db,
+                    plan,
+                    &row(root.join(from)),
+                    &object,
+                    now,
+                );
+                assert!(
+                    matches!(
+                        outcome,
+                        PlanOutcome::Download(_) | PlanOutcome::RulesNotKnown
+                    ),
+                    "a move from {from} to {to} in {sync_mode:?}"
+                );
+            }
+            let renamed = crate::remote_move::DeviceRenames {
+                state_db: &mut fixture.state_db,
+                renamed: &mut Vec::new(),
+                tags: None,
+                local_root: &root,
+                sync_mode,
+                now,
+                volumes: None,
+                path_filter: Some(&filter),
+            }
+            .rename(
+                &root.join("project/a.txt"),
+                &root.join("other/moved.txt"),
+                &root.join("project/a.txt"),
+                false,
+            )
+            .expect("no database error");
+            assert!(
+                matches!(renamed, Err(crate::remote_move::NotRenamed::Refused(_))),
+                "a rename as the cloud did in {sync_mode:?}"
+            );
+        }
+        assert_eq!(tree(&fixture), before);
+    }
+
+    /// The rules become unknown while a worker copies to a trash on
+    /// another volume: it asks again before each step that removes.
+    #[test]
+    fn a_worker_asks_for_the_rules_before_each_step() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let folder = temp.path().join("folder");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join("a.txt"), b"a").expect("file");
+        let trash = crate::trash::LocalTrash::new(
+            "default",
+            temp.path().join("trash"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        for unknown_from_look in [1, 2] {
+            let looks = std::cell::Cell::new(0);
+            let rules_are_unknown = || {
+                looks.set(looks.get() + 1);
+                looks.get() >= unknown_from_look
+            };
+            let answer = discard_on_worker(
+                Some(&trash),
+                &folder,
+                None,
+                "test",
+                SystemTime::UNIX_EPOCH,
+                None,
+                None,
+                &rules_are_unknown,
+            );
+            assert_eq!(
+                answer,
+                Err(LocalWorkError::RulesNotKnown),
+                "from look {unknown_from_look}"
+            );
+            assert!(
+                folder.join("a.txt").is_file(),
+                "from look {unknown_from_look}"
+            );
+        }
+    }
+
+    /// A `pull-only` mirror asks the cloud for a file that only this
+    /// device has. The rules of its folder become unknown while the cloud
+    /// answers that it has none, at each question. The file stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_removes_no_file_when_the_rules_became_unknown_before_the_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for asked_before in 0.. {
+            type Lock = Box<dyn FnOnce() + Send>;
+            let asked = Arc::new(AtomicUsize::new(0));
+            let lock: Arc<std::sync::Mutex<Option<Lock>>> = Arc::default();
+            let (counted, taken) = (asked.clone(), lock.clone());
+            let mut fixture = Fixture::with_provider(|cloud_root| {
+                Box::new(MeddlingProvider {
+                    inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                    at: MeddleAt::CloudAsked,
+                    meddle: Arc::new(move || {
+                        if counted.fetch_add(1, Ordering::SeqCst) == asked_before
+                            && let Some(lock) = taken.lock().expect("lock").take()
+                        {
+                            lock();
+                        }
+                    }),
+                    identity_refusal: Arc::default(),
+                })
+            });
+            fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+            fixture.adopt_local_root();
+            fixture.adopt_cloud_root();
+            asked.store(0, Ordering::SeqCst);
+            let project = fixture.local_root.join("project");
+            std::fs::create_dir_all(&project).expect("folder");
+            std::fs::create_dir_all(fixture.cloud_root.join("project")).expect("folder");
+            let rules = project.join(".gitignore");
+            std::fs::write(&rules, "*.env\n").expect("rules");
+            keep_vapor_files_out(&mut fixture);
+            let here = project.join("only-here.txt");
+            std::fs::write(&here, b"only here").expect("file");
+            let (filter, locked) = (fixture.path_filter.clone().expect("filter"), rules.clone());
+            *lock.lock().expect("lock") = Some(Box::new(move || {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                    .expect("lock");
+                filter.request_reload();
+                assert!(filter.rebuild_if_requested());
+            }));
+            let download = fixture.enqueue_and_lease(&here, PendingIntentKind::Download);
+            start(&mut fixture, download.clone());
+            fixture.run_to_quiescence(16);
+
+            if asked.load(Ordering::SeqCst) <= asked_before {
+                assert!(asked_before > 0, "the cloud is asked");
+                assert!(
+                    !here.exists(),
+                    "with known rules the mirror removes the file"
+                );
+                break;
+            }
+            if std::fs::read(&rules).is_ok() {
+                // Permissions do not stop this user.
+                return;
+            }
+            assert_eq!(
+                std::fs::read(&here).ok().as_deref(),
+                Some(&b"only here"[..]),
+                "after {asked_before} questions"
+            );
+            assert!(
+                waits_for_unknown_rules_of_its_folder(&fixture, &download),
+                "after {asked_before} questions"
+            );
+        }
+    }
+
+    /// Both sides changed a file, or the cloud removed it meanwhile. The
+    /// rules of its folder become unknown while the cloud is asked for the
+    /// hash of its object, at each such question. Nothing goes up, and the
+    /// file here gets no conflict name.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_does_not_start_when_the_rules_became_unknown_during_its_last_look() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for the_object_leaves in [false, true] {
+            for hashes_before in 0.. {
+                type Lock = Box<dyn FnOnce() + Send>;
+                let hashes = Arc::new(AtomicUsize::new(0));
+                let lock: Arc<std::sync::Mutex<Option<Lock>>> = Arc::default();
+                let (counted, taken) = (hashes.clone(), lock.clone());
+                let mut fixture = Fixture::with_provider(|cloud_root| {
+                    Box::new(MeddlingProvider {
+                        inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                        at: MeddleAt::Hash,
+                        meddle: Arc::new(move || {
+                            if counted.fetch_add(1, Ordering::SeqCst) == hashes_before
+                                && let Some(lock) = taken.lock().expect("lock").take()
+                            {
+                                lock();
+                            }
+                        }),
+                        identity_refusal: Arc::default(),
+                    })
+                });
+                let project = fixture.local_root.join("project");
+                std::fs::create_dir_all(&project).expect("folder");
+                std::fs::create_dir_all(fixture.cloud_root.join("project")).expect("folder");
+                let rules = project.join(".gitignore");
+                std::fs::write(&rules, "*.env\n").expect("rules");
+                keep_vapor_files_out(&mut fixture);
+                let (here, there) = (
+                    project.join("a.txt"),
+                    fixture.cloud_root.join("project/a.txt"),
+                );
+                seed_synced_index(&mut fixture, &here, b"synced");
+                std::fs::write(&here, b"edited here").expect("local");
+                std::fs::write(&there, b"edited elsewhere").expect("cloud");
+                let (filter, object) =
+                    (fixture.path_filter.clone().expect("filter"), there.clone());
+                *lock.lock().expect("lock") = Some(Box::new(move || {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o000))
+                        .expect("lock");
+                    filter.request_reload();
+                    assert!(filter.rebuild_if_requested());
+                    if the_object_leaves {
+                        std::fs::remove_file(&object).expect("the object leaves");
+                    }
+                }));
+
+                let upload = fixture.enqueue_and_lease(&here, PendingIntentKind::Upload);
+                start(&mut fixture, upload.clone());
+                fixture.run_to_quiescence(16);
+
+                if hashes.load(Ordering::SeqCst) <= hashes_before {
+                    assert!(hashes_before > 0, "the cloud file is read");
+                    break;
+                }
+                if std::fs::read(project.join(".gitignore")).is_ok() {
+                    // Permissions do not stop this user.
+                    return;
+                }
+                let case = format!("after {hashes_before} hashes, leaves: {the_object_leaves}");
+                assert_eq!(names_in(&project), [".gitignore", "a.txt"], "{case}");
+                assert_eq!(
+                    std::fs::read(&here).expect("here"),
+                    b"edited here",
+                    "{case}"
+                );
+                assert_eq!(
+                    std::fs::read(&there).ok().as_deref(),
+                    (!the_object_leaves).then_some(&b"edited elsewhere"[..]),
+                    "{case}"
+                );
+                assert!(
+                    waits_for_unknown_rules_of_its_folder(&fixture, &upload),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The cloud moved a file out of the folder, and the device asks the
+    /// cloud if the new object is that file. The rules of the folder
+    /// become unknown meanwhile. The file here stays: it can hold an edit
+    /// that a rule hides, and at its new place the edit would go up.
+    #[cfg(unix)]
+    #[test]
+    fn no_file_moves_out_of_a_folder_whose_rules_became_unknown_during_the_check() {
+        type Lock = Box<dyn FnOnce() + Send>;
+        let lock: Arc<std::sync::Mutex<Option<Lock>>> = Arc::default();
+        let taken = lock.clone();
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(MeddlingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                at: MeddleAt::Hash,
+                meddle: Arc::new(move || {
+                    if let Some(lock) = taken.lock().expect("lock").take() {
+                        lock();
+                    }
+                }),
+                identity_refusal: Arc::default(),
+            })
+        });
+        let project = fixture.local_root.join("project");
+        std::fs::create_dir_all(&project).expect("folder");
+        let rules = project.join(".gitignore");
+        std::fs::write(&rules, "*.env\n").expect("rules");
+        keep_vapor_files_out(&mut fixture);
+        let body = b"the synced body of the file";
+        let source = project.join("old-name.txt");
+        std::fs::write(&source, body).expect("seed local");
+        let object = fixture.cloud_root.join("new-name.txt");
+        std::fs::write(&object, body).expect("seed cloud");
+        let modified_at = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        fixture
+            .state_db
+            .set_sync_index(
+                &source,
+                &hash_hex_of_bytes(body),
+                body.len() as u64,
+                modified_at(&source),
+                modified_at(&object),
+                "op-past",
+                timestamp_ms(0),
+            )
+            .expect("seed sync index");
+        let (filter, locked) = (fixture.path_filter.clone().expect("filter"), rules.clone());
+        *lock.lock().expect("lock") = Some(Box::new(move || {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("lock");
+            filter.request_reload();
+            assert!(filter.rebuild_if_requested());
+        }));
+        let target = fixture.local_root.join("new-name.txt");
+        let download = fixture.enqueue_and_lease(&target, PendingIntentKind::Download);
+        start(&mut fixture, download);
+        let report = fixture.run_to_quiescence(24);
+
+        assert!(
+            lock.lock().expect("lock").is_none(),
+            "the check asked for the hash"
+        );
+        if std::fs::read(&rules).is_ok() {
+            // Permissions do not stop this user.
+            return;
+        }
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&source).expect("stays"), body);
+        assert_eq!(std::fs::read(&target).expect("comes down"), body);
+    }
+
+    /// The ignore file at the top of the local folder holds the profile.
+    /// Work that waited for a slot goes back with no mark of its own: the
+    /// state of the profile says why, and no file counts as blocked.
+    #[cfg(unix)]
+    #[test]
+    fn planned_work_goes_back_unmarked_when_the_top_folder_holds_the_profile() {
+        let mut fixture = Fixture::new();
+        let rules = fixture.local_root.join(".gitignore");
+        std::fs::write(&rules, "*.env\n").expect("rules");
+        keep_vapor_files_out(&mut fixture);
+        let file = fixture.local_root.join("a.txt");
+        std::fs::write(&file, b"new here").expect("file");
+        while fixture.app.try_acquire_work(WorkClass::SmallHash).is_ok() {}
+        while fixture.app.try_acquire_work(WorkClass::Hash).is_ok() {}
+        let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        for _ in 0..3 {
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        assert_eq!(fixture.executor.snapshot().waiting_for_hash, 1);
+        if !lock_the_rules(&fixture, &rules) {
+            return;
+        }
+        fixture.run_to_quiescence(4);
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 1);
+        assert_eq!(fixture.state_db.blocked_depth().expect("depth"), 0);
+        assert!(!fixture.cloud_root.join("a.txt").exists());
     }
 
     #[test]

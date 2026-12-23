@@ -188,9 +188,20 @@ pub fn render(report: &BlockedReport) -> String {
     };
     let mut lines = Vec::new();
     if report.blocked > 0 {
+        // The reason of one that waits for a repair says what ends the
+        // wait: no later try does.
+        let all_tried_again = report
+            .entries
+            .iter()
+            .all(|entry| entry.kind != KIND_BLOCKED || entry.next_attempt_ms.is_some());
         lines.push(format!(
-            "{} file(s) cannot sync for now. Vapor tries each one again later:",
-            report.blocked
+            "{} file(s) cannot sync for now{}:",
+            report.blocked,
+            if all_tried_again {
+                ". Vapor tries each one again later"
+            } else {
+                ""
+            }
         ));
         lines.extend(
             report
@@ -367,12 +378,17 @@ mod tests {
         })
         .expect("list");
         assert_eq!((report.blocked, report.entries.len()), (1, 1));
+        // The database writes a path with the separators of the OS.
+        assert_eq!(report.entries[0].path, Path::new("/h/top"));
         assert_eq!(report.entries[0].next_attempt_ms, None);
         let json = serde_json::to_value(&report.entries[0]).expect("json");
         assert!(json.get("nextAttemptMs").is_none(), "{json}");
         let text = render(&report);
         assert!(
-            text.ends_with(&format!("\n  /h/top (reconcile): {reason}")),
+            text.ends_with(&format!(
+                "1 file(s) cannot sync for now:\n  {} (reconcile): {reason}",
+                report.entries[0].path.display()
+            )),
             "{text}"
         );
     }

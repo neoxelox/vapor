@@ -582,7 +582,7 @@ mod tests {
         let text = render(&report);
         assert!(
             text.contains(&format!(
-                "[default] Vapor cannot read the ignore file {}: it is a link to nothing;",
+                "[{FIRST}] Vapor cannot read the ignore file {}: it is a link to nothing;",
                 rules.display()
             )),
             "{text}"
@@ -627,9 +627,9 @@ mod tests {
             assert_eq!(named, [locked.as_path()]);
             let text = render(&report);
             assert!(
-                text.starts_with(
-                    "No ignored file or folder was found, but Vapor does not know every rule:\n[default] Vapor cannot list the folder "
-                ),
+                text.starts_with(&format!(
+                    "No ignored file or folder was found, but Vapor does not know every rule:\n[{FIRST}] Vapor cannot list the folder "
+                )),
                 "{text}"
             );
         }

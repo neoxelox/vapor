@@ -777,7 +777,10 @@ mod tests {
                 for name in ["secret", "plans", "june", "ju", "a b", "my "] {
                     assert!(!redacted.contains(name), "{name} is in: {redacted}");
                 }
-                assert!(redacted.contains("<local-root:default>/p-"), "{redacted}");
+                assert!(
+                    redacted.contains(&format!("<local-root:{FIRST}>/p-")),
+                    "{redacted}"
+                );
                 assert!(redacted.contains(": permission denied; it"), "{redacted}");
             }
             let kept = document["blockedFiles"][0]["reason"].to_string();

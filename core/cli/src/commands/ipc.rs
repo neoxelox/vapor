@@ -191,9 +191,18 @@ pub fn render_status(status: &StatusResponse) -> String {
         status.failed,
     );
     if status.blocked > 0 {
+        let all_tried_again = status
+            .blocked_files
+            .iter()
+            .all(|file| file.next_attempt_ms.is_some());
         rendered.push_str(&format!(
-            "\nBlocked: {} file(s) cannot sync for now; each one is tried again later",
-            status.blocked
+            "\nBlocked: {} file(s) cannot sync for now{}",
+            status.blocked,
+            if all_tried_again {
+                "; each one is tried again later"
+            } else {
+                ""
+            }
         ));
         let now_ms = super::when::now_ms();
         for file in &status.blocked_files {

@@ -369,6 +369,15 @@ impl DeviceRenames<'_> {
         if !is_at(here, is_folder) {
             return refused("the old path is not on this device");
         }
+        // It can hold an edit that a rule hides, and at its new place the
+        // edit would go to the cloud. The last step asks, whatever paired
+        // the two.
+        if self
+            .path_filter
+            .is_some_and(|filter| filter.unknown_rules_above(here).is_some())
+        {
+            return refused("the ignore rules of its old folder are not known");
+        }
         // A change of capitals only, on a volume that folds them: the
         // new path resolves to the entry itself.
         let same_entry = crate::name_collision::colliding_local_path(to).as_deref() == Some(here);
@@ -448,7 +457,7 @@ impl DeviceRenames<'_> {
             return refused(&format!("the rename failed: {error}"));
         }
         if is_folder && let Some(filter) = self.path_filter {
-            filter.note_own_rename(here);
+            filter.note_own_rename(here, to);
         }
         if !is_folder && let Some(tags) = self.tags {
             let _ = tags.relocate_side_file(here, to);

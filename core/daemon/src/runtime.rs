@@ -21,7 +21,9 @@ use crate::fs_events::{
 use crate::ipc_service::{DaemonStatusSnapshot, StatusPublisher};
 use crate::logging;
 use crate::metrics::{MetricsSampler, StaticMetricsSampler};
-use crate::path_filter::{EventPathFilterOptions, UnknownRules, ignore_file_state};
+use crate::path_filter::{
+    EventPathFilterOptions, UnknownRules, has_another_spelling, ignore_file_state,
+};
 use crate::remote_sync::{RemotePollReport, RemotePoller};
 use crate::scheduler::KeyedSupersedingScheduler;
 use crate::self_write_cache::SelfWriteCache;
@@ -2032,7 +2034,7 @@ impl DaemonRuntime {
                 cloud_sizes: self.remote_poller.cloud_sizes(),
                 feed_reads: self.remote_poller.feed_reads(),
                 syncing_since,
-                path_filter: self.path_filter.as_deref(),
+                path_filter: self.path_filter.as_ref(),
                 volumes: self.volumes.as_ref(),
                 synced_files: &mut self.synced_files,
             };
@@ -2464,7 +2466,7 @@ impl DaemonRuntime {
                 cloud_sizes: self.remote_poller.cloud_sizes(),
                 feed_reads: self.remote_poller.feed_reads(),
                 syncing_since,
-                path_filter: self.path_filter.as_deref(),
+                path_filter: self.path_filter.as_ref(),
                 volumes: self.volumes.as_ref(),
                 synced_files: &mut self.synced_files,
             };
@@ -2654,12 +2656,12 @@ impl DaemonRuntime {
         }
         let generation = path_filter.rules_generation();
         if generation != self.seen_rules_generation {
-            self.seen_rules_generation = generation;
             logging::info(
                 "The ignore rules changed; a whole-scope reconcile syncs what they freed",
                 &[],
             );
             self.enqueue_whole_scope_reconcile(now)?;
+            self.seen_rules_generation = generation;
         }
         Ok(())
     }
@@ -2691,17 +2693,18 @@ impl DaemonRuntime {
             .iter()
             .find(|unknown| self.sync_scope.local_root.as_ref() == Some(&unknown.folder))
             .map(root_rules_reason);
-        let over = self
-            .state_db
-            .end_waits_for_unknown_rules(now, |path, kind| {
+        let root = self.sync_scope.local_root.clone();
+        // One write: a wait that ended with no walk after it, or a walk
+        // with no wait, would be found by nothing.
+        let over = self.state_db.in_one_write(|db| {
+            let over = db.end_waits_for_unknown_rules(now, |path, kind| {
                 // A folder that has other capitals now has a walk under
                 // its new name.
                 let has_another_name = || {
                     kind == PendingIntentKind::ReconcileSubtree
-                        && matches!(
-                            crate::name_collision::local_spelling(path),
-                            crate::name_collision::LocalSpelling::Other(_)
-                        )
+                        && root
+                            .as_deref()
+                            .is_some_and(|root| has_another_spelling(root, path))
                 };
                 if root_waits.is_some() || has_another_name() {
                     return None;
@@ -2710,10 +2713,24 @@ impl DaemonRuntime {
                     .unknown_rules_for(path, kind)
                     .map(|unknown| unknown.reason())
             })?;
-        for (folder, kind) in &over {
-            if *kind == PendingIntentKind::ReconcileSubtree {
-                self.walk_from_a_folder_that_is_there(folder, now)?;
+            for (folder, kind) in &over {
+                if *kind == PendingIntentKind::ReconcileSubtree {
+                    walk_from_a_folder_that_is_there(db, root.as_deref(), folder, now)?;
+                }
             }
+            if root_waits.is_none() {
+                queue_walks_that_wait_for_rules(db, &unknown, now)?;
+            }
+            Ok(over)
+        })?;
+        self.end_a_walk_of_a_folder_that_waits(path_filter, now)?;
+        if !over.is_empty() || (root_waits.is_none() && self.local_root_rules_unknown.is_some()) {
+            // An answer can have failed at the folder before its wait
+            // began.
+            self.wake_answers(
+                |_| true,
+                "The ignore rules of a folder are known; trying the answers that failed again",
+            );
         }
         if root_waits.is_none() {
             if !over.is_empty() {
@@ -2722,7 +2739,6 @@ impl DaemonRuntime {
                     &[("intents", over.len().to_string())],
                 );
             }
-            queue_walks_that_wait_for_rules(&mut self.state_db, &unknown, now)?;
             if self.local_root_rules_unknown.is_some() {
                 self.enqueue_whole_scope_reconcile(now)?;
             }
@@ -2734,48 +2750,43 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// A walk of `folder` is due. When the folder left this device while
-    /// its walk waited, or has other capitals now, the walk of the
-    /// nearest folder above it that is here takes its place: a walk of
-    /// the folder itself would read each file in it as removed, one by
-    /// one, and miss a folder that only got another name.
-    fn walk_from_a_folder_that_is_there(
+    /// Ends the walk in memory when the rules of its folder are not known,
+    /// also one that runs. It would skip each folder that is left and then
+    /// end as a walk that compared everything: a scan of the whole tree
+    /// withdraws questions and drops the record that it merges with no
+    /// deletion on that word. Its row goes back to the queue, or gives way
+    /// to the walk that waits. That one starts from the beginning when the
+    /// rules are known, and the walks of the other folders wait for no
+    /// place that the old one holds.
+    fn end_a_walk_of_a_folder_that_waits(
         &mut self,
-        folder: &Path,
+        path_filter: &crate::fs_events::SharedEventPathFilter,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        let is_here = |folder: &Path| {
-            !std::fs::symlink_metadata(folder)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                && !matches!(
-                    crate::name_collision::local_spelling(folder),
-                    crate::name_collision::LocalSpelling::Other(_)
-                )
+        let walked = match self.running_reconcile_intent_id {
+            Some(_) => self.app.running_reconcile_root(),
+            None => self
+                .reconcile_walker
+                .as_ref()
+                .map(|walker| walker.subtree_root().to_path_buf()),
         };
-        let Some(root) = self.sync_scope.local_root.clone() else {
-            return Ok(());
-        };
-        if is_here(folder) {
+        if !walked.is_some_and(|folder| path_filter.unknown_rules_at_or_above(&folder).is_some()) {
             return Ok(());
         }
-        let Some(above) = folder
-            .ancestors()
-            .skip(1)
-            .take_while(|above| above.starts_with(&root))
-            .find(|above| is_here(above))
-        else {
-            return Ok(());
-        };
-        self.state_db.enqueue_intents_coalesced(
-            &[(
-                above.to_path_buf(),
-                PendingIntentKind::ReconcileSubtree,
-                now,
-            )],
-            crate::safeguards::IntentSource::ReconcileBacklog,
-        )?;
-        self.state_db
-            .discard_queued_of_kind_at(folder, PendingIntentKind::ReconcileSubtree)?;
+        self.forget_the_walk();
+        if let Some(intent_id) = self.running_reconcile_intent_id.take() {
+            // Only the queue row says when the scan runs again.
+            if let Some(root) = self.app.abort_reconcile(&mut self.scheduler, now) {
+                self.scheduler.discard_pending(&root);
+            }
+            if !self.state_db.hand_over_leased_to_queued(intent_id)? {
+                self.requeue_runtime_intent(
+                    intent_id,
+                    now + blocked_intent_requeue_delay(),
+                    constants::engine::IGNORE_RULES_WAIT_REASON,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -8006,8 +8017,9 @@ impl DaemonRuntime {
     /// one after a root came back): the next start then owes it too.
     /// Not while events wait for the ignore rules, which the last flush
     /// leaves in memory, and not while a scan that was put off, a
-    /// folder or an event that waits for its rules, or a scan after a
-    /// root check exists only here.
+    /// folder or an event that waits for its rules, the scan that follows
+    /// a hold for the rules of the local root, or a scan after a root
+    /// check exists only here.
     fn nothing_is_in_memory_only(&self) -> bool {
         let rules_are_read_again = self
             .path_filter
@@ -8025,6 +8037,7 @@ impl DaemonRuntime {
             && self.folders_waiting_for_rules.is_empty()
             && self.events_waiting_for_rules.is_empty()
             && self.walks_waiting_for_rules.is_empty()
+            && self.local_root_rules_unknown.is_none()
             && !self.reconcile_after_root_check
     }
 
@@ -8267,6 +8280,8 @@ impl DaemonRuntime {
                 let cloud_root = self.sync_scope.cloud_root.clone();
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let stopped = stop.clone();
+                let filter = self.path_filter.clone();
+                let answered = path.clone();
                 #[cfg(test)]
                 let hook = self.before_each_unlisted_object.clone();
                 let call = crate::provider_jobs::ProviderCall::start(
@@ -8279,6 +8294,11 @@ impl DaemonRuntime {
                                 hook();
                             }
                             !stopped.load(std::sync::atomic::Ordering::SeqCst)
+                                && !filter.as_ref().is_some_and(|filter| {
+                                    filter
+                                        .unknown_rules_for(&answered, PendingIntentKind::Delete)
+                                        .is_some()
+                                })
                         };
                         let removal = provider.remove_unlisted(&named, &objects, &go_on)?;
                         // The worker logs what it removed: the runtime can
@@ -8558,16 +8578,30 @@ impl DaemonRuntime {
                 continue;
             }
             // The answer would move or remove what an ignore rule may
-            // hide. It waits until the rules are known.
+            // hide. It waits until the rules are known, and for a read
+            // of them that is not over.
             if decision.scope == crate::state_db::DecisionScope::Path
                 && let Some(path) = decision.path.as_deref()
-                && self.path_filter.as_ref().is_some_and(|filter| {
-                    filter
-                        .unknown_rules_for(path, PendingIntentKind::Delete)
-                        .is_some()
-                })
+                && let Some(filter) = &self.path_filter
             {
-                continue;
+                if filter
+                    .unknown_rules_for(path, PendingIntentKind::Delete)
+                    .is_some()
+                {
+                    // A worker that removes files from the cloud for this
+                    // answer stops before the next file. The answer goes
+                    // on with the files that are left.
+                    if matches!(
+                        self.cloud_only_removals.get(&decision.id),
+                        Some(CloudOnlyRemoval::Moving(_))
+                    ) {
+                        self.stop_cloud_only_removals(|id| id != decision.id);
+                    }
+                    continue;
+                }
+                if filter.rebuild_pending() {
+                    continue;
+                }
             }
             // The roots were checked some seconds ago, and the answer
             // moves or removes at its path now. With another folder at
@@ -9480,21 +9514,29 @@ impl DaemonRuntime {
                 match trash.discard_without_copy(path, constants::trash::REASON_CLOUD_DELETE, now) {
                     Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                         let item = path.to_path_buf();
+                        let filter = self.path_filter.clone();
                         let mut call = crate::provider_jobs::ProviderCall::start(
                             &self.provider_call_mode,
                             "trash-move",
                             move || {
-                                let root_is_there = || {
+                                // The copy takes its time: the ignore
+                                // rules can become unknown meanwhile, and
+                                // the answer then waits as well.
+                                let may_go_on = || {
                                     adopted.as_ref().is_none_or(
                                         crate::root_identity::AdoptedLocalRoot::is_there,
-                                    )
+                                    ) && !filter.as_ref().is_some_and(|filter| {
+                                        filter
+                                            .unknown_rules_for(&item, PendingIntentKind::Delete)
+                                            .is_some()
+                                    })
                                 };
                                 trash
                                     .discard(
                                         &item,
                                         constants::trash::REASON_CLOUD_DELETE,
                                         now,
-                                        &root_is_there,
+                                        &may_go_on,
                                     )
                                     .map(|_| ())
                             },
@@ -9515,9 +9557,10 @@ impl DaemonRuntime {
             Ok(()) => Ok(true),
             // A try before this one moved it.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            // The worker found another folder at the local root, and
-            // moved nothing. The answer waits for the root, as it does
-            // when the look of the tick finds that folder.
+            // The worker found another folder at the local root, or ignore
+            // rules that nobody knows, and moved nothing. The answer waits
+            // for the root, as it does when the look of the tick finds that
+            // folder, or for the rules.
             Err(error) if crate::root_identity::is_not_the_adopted_root(&error) => {
                 self.last_root_check_inst = None;
                 Ok(false)
@@ -10196,8 +10239,25 @@ impl DaemonRuntime {
                             .as_ref()
                             .and_then(|filter| filter.unknown_rules_for(&intent.path, intent.kind))
                     {
-                        self.state_db.complete_leased(intent.id)?;
-                        queue_walks_that_wait_for_rules(&mut self.state_db, &[unknown], now)?;
+                        if self.walk_intent_id == Some(intent.id) {
+                            self.forget_the_walk();
+                        }
+                        // Another walk of this batch can have queued the
+                        // walk that waits already.
+                        if intent.path == unknown.folder
+                            && !self.state_db.hand_over_leased_to_queued(intent.id)?
+                        {
+                            self.requeue_runtime_intent(
+                                intent.id,
+                                now + unknown_rules_retry_delay(),
+                                &unknown.reason(),
+                            )?;
+                        } else if intent.path != unknown.folder {
+                            self.state_db.in_one_write(|db| {
+                                db.complete_leased(intent.id)?;
+                                queue_walks_that_wait_for_rules(db, &[unknown], now)
+                            })?;
+                        }
                         report.requeued_intents += 1;
                         continue;
                     }
@@ -11005,6 +11065,54 @@ impl DaemonRuntime {
     }
 }
 
+/// A walk of `folder` is due. When the folder left this device while its
+/// walk waited, or has other capitals now, the walk of the nearest folder
+/// above it that is here takes its place: a walk of the folder itself
+/// would read each file in it as removed, one by one, and miss a folder
+/// that only got another name.
+fn walk_from_a_folder_that_is_there(
+    state_db: &mut DurableStateDb,
+    root: Option<&Path>,
+    folder: &Path,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    let is_here = |folder: &Path| {
+        !std::fs::symlink_metadata(folder)
+            .is_err_and(|error| crate::path_filter::nothing_is_there(&error))
+            && !has_another_spelling(root, folder)
+    };
+    if is_here(folder) {
+        return Ok(());
+    }
+    let Some(above) = folder
+        .ancestors()
+        .skip(1)
+        .take_while(|above| above.starts_with(root))
+        .find(|above| is_here(above))
+    else {
+        return Ok(());
+    };
+    state_db.enqueue_intents_coalesced(
+        &[(
+            above.to_path_buf(),
+            PendingIntentKind::ReconcileSubtree,
+            now,
+        )],
+        crate::safeguards::IntentSource::ReconcileBacklog,
+    )?;
+    state_db.discard_queued_of_kind_at(folder, PendingIntentKind::ReconcileSubtree)?;
+    Ok(())
+}
+
+/// When the walk of a folder with unknown ignore rules is due with no
+/// end of its wait: a fallback only.
+fn unknown_rules_retry_delay() -> Duration {
+    Duration::from_secs(constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS)
+}
+
 /// Keeps the walk of each folder with unknown ignore rules in the queue,
 /// with the reason that the status gives.
 fn queue_walks_that_wait_for_rules(
@@ -11012,7 +11120,7 @@ fn queue_walks_that_wait_for_rules(
     unknown: &[UnknownRules],
     now: SystemTime,
 ) -> Result<(), StateDbError> {
-    let at = now + Duration::from_secs(constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS);
+    let at = now + unknown_rules_retry_delay();
     for unknown in unknown {
         // A name that is not UTF-8 never syncs, and the queue holds none.
         if unknown.folder.to_str().is_some() {
@@ -29793,6 +29901,43 @@ mod tests {
         assert!(!odd[0].exists(), "the first file went");
         assert!(odd[1].exists(), "the second waits");
         (fixture, odd, question, hold)
+    }
+
+    /// The rules of the folder become unknown while a worker removes the
+    /// files of a `remove` answer from the cloud. It stops before the next
+    /// file, and the answer goes on when the rules are known.
+    #[cfg(unix)]
+    #[test]
+    fn a_remove_answer_stops_when_the_rules_of_its_folder_become_unknown() {
+        let (mut fixture, odd, _question, hold) = a_remove_answer_held_before_its_second_file();
+        let rules = fixture.watch_root.join("plans/.gitignore");
+        std::os::unix::fs::symlink("gone", &rules).expect("a link to nothing");
+        let filter = fixture.runtime.path_filter.clone().expect("filter");
+        filter.request_reload();
+        crate::test_wait::until("the read of the rules", || {
+            fixture.tick(100);
+            filter
+                .unknown_rules_above(&fixture.watch_root.join("plans/x"))
+                .is_some()
+        });
+        fixture.tick(100);
+        assert!(
+            fixture.runtime.cloud_only_removals.is_empty(),
+            "the worker is told to stop"
+        );
+        hold.release();
+        crate::test_wait::until("the end of the worker", || {
+            fixture.tick(100);
+            fixture.runtime.stopped_removals.is_empty()
+        });
+        assert!(odd[1].exists(), "the second file stays");
+
+        std::fs::remove_file(&rules).expect("the link");
+        filter.request_reload();
+        crate::test_wait::until("the rest of the answer", || {
+            fixture.tick(6_000);
+            !odd[1].exists()
+        });
     }
 
     /// Whether `file` is in the trash of the cloud folder of `fixture`.

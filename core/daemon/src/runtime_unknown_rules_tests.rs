@@ -627,6 +627,10 @@ fn unread_rules_at_the_top_stop_the_profile_and_give_the_reason() {
         "nothing else syncs, so no one file is the one that cannot"
     );
     assert!(device.local("work/plan.txt").is_file());
+    assert!(
+        !device.runtime().nothing_is_in_memory_only(),
+        "the scan that finds the dropped changes is owed"
+    );
     // Work of before the wait stays in the queue, and says why.
     let (queued, now) = (device.local("other/new.txt"), timestamp_ms(device.now_ms));
     device
@@ -642,8 +646,13 @@ fn unread_rules_at_the_top_stop_the_profile_and_give_the_reason() {
     let work = device
         .runtime()
         .work_items("default", 8, timestamp_ms(device.now_ms));
-    assert_eq!(work.len(), 1, "{work:?}");
-    assert_eq!((&work[0].reason, work[0].attempts), (&state.reason, 0));
+    // The scan that ran when the wait began waits too.
+    assert_eq!(work.len(), 2, "{work:?}");
+    assert!(
+        work.iter()
+            .all(|item| item.reason == state.reason && item.attempts == 0),
+        "{work:?}"
+    );
     assert!(device.cloud_file("other/new.txt").is_none());
 
     drop(lock);
@@ -798,6 +807,204 @@ fn a_removal_right_after_a_rename_in_the_cloud_waits() {
     }
 }
 
+/// One page of the feed renames the folder above the project, and then
+/// moves a file out of the project. The file here holds what the user hid.
+/// The second change names it by the new path of the project, which waits
+/// already.
+#[test]
+fn a_cloud_move_out_right_after_a_rename_takes_no_local_file_along() {
+    for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+        let Some((mut device, _lock)) = device_with_unread_rules(mode) else {
+            return;
+        };
+        device.cloud.rename("work", "office");
+        device
+            .cloud
+            .rename("office/project/config.env", "other/config.env");
+        device.some_minutes_pass();
+        for name in ["config.env", "secret.env"] {
+            assert_eq!(
+                std::fs::read(device.local(&format!("office/project/{name}"))).ok(),
+                Some(SECRET.to_vec()),
+                "{mode:?}: {name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(device.local("other/config.env")).expect("comes down"),
+            b"synced before the rule",
+            "{mode:?}"
+        );
+        let leaked = files_under(&device.cloud.root)
+            .into_iter()
+            .any(|name| device.cloud_file(&name).as_deref() == Some(SECRET));
+        assert!(!leaked, "{mode:?}");
+    }
+}
+
+/// The user moves the project to another folder. Nothing in it goes up
+/// yet, so the removal of its old place waits: the cloud keeps its copies.
+#[test]
+fn a_move_of_the_folder_to_another_place_removes_no_cloud_copy() {
+    let Some((mut device, lock)) = device_with_unread_rules(SyncMode::TwoWay) else {
+        return;
+    };
+    std::fs::rename(device.local("work/project"), device.local("other/project")).expect("move");
+    device.some_minutes_pass();
+    for name in ["notes.txt", "README.md", "src/main.rs"] {
+        assert!(
+            device.cloud_file(&format!("work/project/{name}")).is_some(),
+            "{name}"
+        );
+    }
+
+    // The guard knows the old path of the file.
+    std::mem::forget(lock);
+    std::fs::set_permissions(
+        device.local("other/project/.gitignore"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .expect("repair");
+    device.an_ignore_file_is_reported();
+    device.converge();
+    assert!(device.cloud_file("other/project/notes.txt").is_some());
+    assert!(device.cloud_file("other/project/secret.env").is_none());
+    assert!(device.cloud_file("work/project/notes.txt").is_none());
+    assert_eq!(device.cannot_sync(), vec![]);
+}
+
+/// A walk of the project stopped between two steps when the wait starts.
+/// It ends: the walk that waits starts from the beginning later, and the
+/// walks of the other folders do not wait behind it.
+#[test]
+fn a_walk_that_stopped_in_the_folder_starts_again_after_the_wait() {
+    let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+    // Rules that hide nothing: no scan of everything follows a change of
+    // them, so nothing else finds what the walk leaves out.
+    device.write("work/project/.gitignore", b"# no rule yet\n");
+    // More folders than one step of a walk compares.
+    for number in 0..2 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+        device.write(&format!("work/project/many/{number:03}/a.txt"), b"a");
+    }
+    device.start();
+    device.converge();
+    device.queue_a_walk_after_a_storm("work/project");
+    crate::test_wait::until("a walk between two steps", || {
+        // A walk stops when it used its time.
+        device.tick(2 * constants::engine::RECONCILE_SLICE_MILLIS);
+        let runtime = device.runtime();
+        runtime.reconcile_walker.is_some() && runtime.running_reconcile_intent_id.is_none()
+    });
+    let Some(lock) = NoPermission::on(device.local("work/project/.gitignore")) else {
+        return;
+    };
+    device.an_ignore_file_is_reported();
+    device.tick(10);
+    assert!(device.runtime().reconcile_walker.is_none(), "the walk ends");
+
+    // What the walk compared already changes now, and so does another
+    // folder that only a scan finds.
+    device.write("work/project/notes.txt", b"the notes, edited");
+    device.some_minutes_pass();
+    std::fs::write(device.cloud.root.join("other/quiet.txt"), b"no feed entry").expect("cloud");
+    device.scan_that_does_not_end();
+    assert!(device.local("other/quiet.txt").is_file(), "other walks run");
+
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+    assert_eq!(
+        device.cloud_file("work/project/notes.txt").as_deref(),
+        Some(&b"the notes, edited"[..])
+    );
+}
+
+/// A scan of everything runs when the ignore file at the top becomes
+/// unreadable. It ends as a scan that did not compare everything: what it
+/// guards stays, and the scan after the wait has it.
+#[test]
+fn a_scan_that_the_hold_of_the_profile_ends_does_not_count_as_done() {
+    let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+    device.write(".vaporignore", b"# no rule yet\n");
+    // More folders than one step of a walk compares.
+    for number in 0..2 * constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE {
+        device.write(&format!("many/{number:03}/a.txt"), b"a");
+    }
+    device.start();
+    device.converge();
+    let now = timestamp_ms(device.now_ms);
+    let runtime = &mut device.running().runtime;
+    runtime
+        .state_db_mut()
+        .set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)
+        .expect("the record of an answer about a root");
+    runtime
+        .enqueue_whole_scope_reconcile(now)
+        .expect("queue a scan");
+    crate::test_wait::until("a scan between two steps", || {
+        device.tick(10);
+        device.runtime().reconcile_walker.is_some()
+    });
+    let Some(lock) = NoPermission::on(device.local(".vaporignore")) else {
+        return;
+    };
+    device.an_ignore_file_is_reported();
+    device.some_minutes_pass();
+    let merges = |device: &Device| {
+        device
+            .runtime()
+            .state_db()
+            .state(constants::state::MERGE_WITHOUT_DELETIONS_KEY)
+            .expect("read")
+            .is_some()
+    };
+    assert!(merges(&device), "no scan compared everything");
+    assert!(device.runtime().reconcile_walker.is_none());
+
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+    assert!(!merges(&device), "the scan after the wait did");
+}
+
+/// Two walks are due at the same time: one of a folder in the project,
+/// and the one of the project that waits. One row is left.
+#[test]
+fn two_walks_that_are_due_together_leave_one_row() {
+    let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+    device.write("work/project/.gitignore", b"*.env\n");
+    device.start();
+    device.converge();
+    // Due before the walk that waits, so it is taken up first.
+    let (folder, later) = (
+        device.local("work/project/src"),
+        timestamp_ms(device.now_ms + 600_000),
+    );
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(
+            &[(folder, PendingIntentKind::ReconcileSubtree, later)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("queue");
+    let Some(lock) = NoPermission::on(device.local("work/project/.gitignore")) else {
+        return;
+    };
+    device.an_ignore_file_is_reported();
+    device.some_minutes_pass();
+    device.tick(3_000_000);
+    device.some_minutes_pass();
+    assert_eq!(
+        device.cannot_sync(),
+        device.waits_for_the_rules_of("work/project")
+    );
+    assert_eq!(device.runtime().state_db().queue_depth().expect("depth"), 1);
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+}
+
 /// The cloud gives the project, or the folder above it, other capitals.
 /// The rename on this device takes the wait along: the folder has one
 /// row, under its new name, and nothing of it is removed.
@@ -935,6 +1142,16 @@ fn an_answer_about_a_name_of_the_folder_waits() {
             "{clash}"
         );
 
+        // A try before the wait failed at the folder, and the next one is
+        // hours away. The end of the wait brings it forward.
+        let next_attempt = timestamp_ms(device.now_ms + 36_000_000);
+        device.running().runtime.decision_retries.insert(
+            question.id,
+            DecisionRetry {
+                next_attempt,
+                ..DecisionRetry::default()
+            },
+        );
         drop(lock);
         device.an_ignore_file_is_reported();
         device.converge();
@@ -1034,6 +1251,120 @@ fn a_failed_write_at_the_start_of_the_wait_loses_no_change() {
     assert_eq!(
         device.cloud_file("work/project/notes.txt").as_deref(),
         Some(&b"the notes, edited"[..])
+    );
+}
+
+impl Device {
+    /// A tick in which the state database refuses to queue any new walk,
+    /// and whether the tick got through.
+    fn tick_that_queues_no_walk(&mut self, advance_ms: u64) -> bool {
+        let state_db = self.running().runtime.state_db_mut();
+        state_db.fail_writes("INSERT", "queue_intents", "NEW.kind = 'reconcile_subtree'");
+        self.now_ms += advance_ms;
+        let now = timestamp_ms(self.now_ms);
+        let running = self.running();
+        running.clock.advance(Duration::from_millis(advance_ms));
+        let outcome = running
+            .runtime
+            .tick_with_inputs(now, ThrottleInputs::default());
+        self.running().runtime.state_db_mut().clear_write_faults();
+        outcome.is_ok()
+    }
+}
+
+/// The walk that waits is due, and the database takes no new row. The row
+/// of the walk goes on as it is: with none, nothing would find what
+/// changed in the folder.
+#[test]
+fn a_walk_that_is_due_and_still_waits_keeps_its_row() {
+    let Some((mut device, lock)) = device_with_unread_rules(SyncMode::TwoWay) else {
+        return;
+    };
+    device.write("work/project/notes.txt", b"the notes, edited");
+    device.some_minutes_pass();
+    assert!(device.tick_that_queues_no_walk(1_000_000));
+    assert_eq!(
+        device.cannot_sync(),
+        device.waits_for_the_rules_of("work/project")
+    );
+    drop(lock);
+    device.an_ignore_file_is_reported();
+    device.converge();
+    assert_eq!(
+        device.cloud_file("work/project/notes.txt").as_deref(),
+        Some(&b"the notes, edited"[..])
+    );
+}
+
+/// The folder left this device, and the database refuses the walk of the
+/// folder above it that takes the place of its own. No wait is over then:
+/// a walk of the folder itself would read each file in it as removed.
+#[test]
+fn a_failed_write_at_the_end_of_the_wait_ends_no_wait() {
+    let Some((mut device, lock)) = device_with_unread_rules(SyncMode::TwoWay) else {
+        return;
+    };
+    let waits = device.waits_for_the_rules_of("work/project");
+    let outside = device.temp.path().join("moved-out");
+    std::fs::rename(device.local("work/project"), &outside).expect("move out");
+    std::mem::forget(lock);
+    device.an_ignore_file_is_reported();
+    assert!(
+        !device.tick_that_queues_no_walk(6_000),
+        "the write is refused"
+    );
+    assert_eq!(device.cannot_sync(), waits);
+
+    device.converge();
+    assert_eq!(device.cannot_sync(), vec![]);
+    assert!(device.cloud_file("work/project/notes.txt").is_none());
+}
+
+/// The rules are read again, and that read is not over. An answer waits
+/// for it, as every other piece of work does: a rule that nobody can read
+/// may come out of it.
+#[test]
+fn an_answer_waits_while_the_rules_are_read_again() {
+    let mut device = Device::synced(SyncMode::TwoWay, PROJECT);
+    device.write("work/project/.gitignore", b"*.env\n");
+    device.write("work/project/secret.env", SECRET);
+    device.start();
+    device.converge();
+    std::fs::remove_dir_all(device.cloud.root.join("work")).expect("cloud folder");
+    device.cloud.book().forget("work");
+    device.write("work/new-here.txt", b"new here");
+    device.cloud.create("work", b"a file there");
+    device.scan_that_does_not_end();
+    let question = open_questions(&device).pop().expect("the question");
+    let Some(_lock) = NoPermission::on(device.local("work/project/.gitignore")) else {
+        return;
+    };
+    // The read runs on a worker, as in the daemon. It fails, and runs
+    // again after a minute.
+    let filter = device.runtime().path_filter.clone().expect("filter");
+    device.running().runtime.provider_call_mode =
+        crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
+    filter.fail_the_next_rebuild();
+    device.an_ignore_file_is_reported();
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(question.id, crate::type_mismatch::OPTION_PREFER_CLOUD, now)
+        .expect("answer");
+    crate::test_wait::until("the failed read", || {
+        device.tick(10);
+        filter.waits_for_a_retry()
+    });
+    for _ in 0..3 {
+        device.tick(1_000);
+    }
+    assert!(filter.waits_for_a_retry(), "the read is not over");
+    assert!(device.trash_is_empty());
+    assert_eq!(
+        std::fs::read(device.local("work/project/secret.env")).expect("stays"),
+        SECRET
     );
 }
 

@@ -161,7 +161,7 @@ side. The other folders sync.
   it too, because its list is not complete then.
 - To end the wait, let Vapor read the file, or remove the file. Vapor
   finds it within a minute, and at once on `vapor reconcile` or Sync
-  now. What changed in the folder syncs then, by the rules.
+  Now. What changed in the folder syncs then, by the rules.
 - A link that leads to no file holds its folder the same way.
 - A folder that Vapor cannot list waits too, because it can hold an
   ignore file that nobody sees.

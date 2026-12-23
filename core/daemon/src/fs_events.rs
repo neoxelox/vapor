@@ -181,6 +181,10 @@ pub struct SharedEventPathFilter {
     last_failure: std::sync::Mutex<Option<String>>,
     /// The look at what stopped a read of the rules of a folder.
     unknown_rules_look: std::sync::Mutex<UnknownRulesLook>,
+    /// The folders that the daemon renamed while a read of the ignore
+    /// files runs, each with its old and its new path. That read can find
+    /// a folder with unknown rules at the old one.
+    renamed_during_a_read: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
     /// The answers of [`Self::holds_the_rules_above`] for folders, until
     /// [`Self::forget_folder_answers`], a reload that is asked for, or a
     /// rebuild that lands.
@@ -254,6 +258,7 @@ impl SharedEventPathFilter {
             retry_at: std::sync::Mutex::new(None),
             last_failure: std::sync::Mutex::new(None),
             unknown_rules_look: std::sync::Mutex::new(UnknownRulesLook::default()),
+            renamed_during_a_read: std::sync::Mutex::new(Vec::new()),
             folder_answers: std::sync::Mutex::new(FolderAnswers::default()),
             #[cfg(test)]
             fail_next_rebuild: AtomicBool::new(false),
@@ -362,7 +367,7 @@ impl SharedEventPathFilter {
             .collect();
         found.into_iter().find(|unknown| {
             let gone = fs::symlink_metadata(&unknown.folder)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                .is_err_and(|error| crate::path_filter::nothing_is_there(&error));
             if gone {
                 self.request_reload();
             }
@@ -370,12 +375,32 @@ impl SharedEventPathFilter {
         })
     }
 
-    /// The daemon gave the entry at `old_path` another path, and the
-    /// watcher reports that as an echo. A folder whose ignore rules are
-    /// not known went along: its path here is the old one until the
-    /// ignore files are read again, and work waits for that read.
-    pub(crate) fn note_own_rename(&self, old_path: &Path) {
-        if !self.rules().unknown_rules_at_or_under(old_path).is_empty() {
+    /// The daemon gave the folder at `old_path` the path `new_path`, and
+    /// the watcher reports that as an echo. A folder whose ignore rules
+    /// are not known went along: it waits under its new path from now on,
+    /// for the next change of the same page of the feed too. The ignore
+    /// files are read again, because the rules name the old path.
+    pub(crate) fn note_own_rename(&self, old_path: &Path, new_path: &Path) {
+        let a_read_runs = self
+            .rebuild
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if a_read_runs {
+            self.renamed_during_a_read
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((old_path.to_path_buf(), new_path.to_path_buf()));
+        }
+        if !self.rules().has_unknown_rules() {
+            return;
+        }
+        let moved = self
+            .filter
+            .write()
+            .expect("SharedEventPathFilter lock poisoned")
+            .move_unknown_rules(old_path, new_path);
+        if moved {
             self.request_reload();
         }
     }
@@ -719,8 +744,21 @@ impl SharedEventPathFilter {
             return;
         };
         *rebuild = None;
+        let renamed_meanwhile = std::mem::take(
+            &mut *self
+                .renamed_during_a_read
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
         let rebuilt = match outcome {
-            Ok(rebuilt) => rebuilt,
+            Ok(mut rebuilt) => {
+                for (old_path, new_path) in renamed_meanwhile {
+                    if rebuilt.move_unknown_rules(&old_path, &new_path) {
+                        self.request_reload();
+                    }
+                }
+                rebuilt
+            }
             Err(panic) => {
                 let metadata = [
                     ("watch_root", self.watch_root.display().to_string()),

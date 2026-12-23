@@ -239,6 +239,11 @@ pub(crate) struct JobContext {
     /// The profile of the jobs, which the room that the trash gives is
     /// told for.
     pub profile_id: String,
+    /// Whether the ignore rules became unknown of a folder that the job
+    /// would change something in. The worker asks right before a transfer,
+    /// a move, or a removal starts, whatever was asked before it was
+    /// sent. `None` for a job that starts none of them.
+    pub rules_are_unknown: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 /// The reads of the cloud root's identity that the workers of one pool
@@ -541,6 +546,10 @@ pub(crate) enum LocalWorkError {
     /// The folder at the local root is not the one that the profile
     /// adopted: nothing moved, and the work waits for the root.
     NotTheAdoptedRoot,
+    /// The ignore rules of a folder that it would remove, or that holds
+    /// what it would remove, became unknown before the worker got to it:
+    /// the work waits until they are known.
+    RulesNotKnown,
     /// What it removes changed since the planner judged it, or a part
     /// of what it moves by a copy (all of it, or a link or a name that
     /// the trash cannot make) came, changed, or stays at its path: the
@@ -616,6 +625,10 @@ pub(crate) enum ProviderJobOutcome {
         error: ProviderError,
         phase: TransferPhase,
     },
+    /// The job started nothing: the ignore rules of a folder that it would
+    /// change something in are not known
+    /// ([`JobContext::rules_are_unknown`]).
+    RulesNotKnown,
     /// The job's generation was invalidated by `abort_in_flight`; any
     /// session was aborted worker-side. Harvest drops these.
     Cancelled,
@@ -1088,6 +1101,28 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             folders_made_for_nothing: Vec::new(),
             generation,
         };
+    }
+    // The last step before a change. Work that did not ask for the ignore
+    // rules in time ends here and is put back.
+    if matches!(
+        kind,
+        ProviderJobKind::Upload(_)
+            | ProviderJobKind::Download { .. }
+            | ProviderJobKind::Move { .. }
+            | ProviderJobKind::RemoteDelete { .. }
+    ) {
+        debug_assert!(
+            context.rules_are_unknown.is_some(),
+            "a job that changes something names the paths that it changes"
+        );
+        if context.rules_are_unknown.as_ref().is_some_and(|ask| ask()) {
+            return CompletedJob {
+                intent_id,
+                outcome: ProviderJobOutcome::RulesNotKnown,
+                folders_made_for_nothing: Vec::new(),
+                generation,
+            };
+        }
     }
     // A job of an older generation is dropped at the harvest, so it
     // reads nothing either.
@@ -2149,6 +2184,85 @@ mod tests {
             root_identity: Arc::default(),
             device_room: None,
             profile_id: String::new(),
+            rules_are_unknown: Some(Box::new(|| false)),
+        }
+    }
+
+    /// The worker is the last step before a change in the cloud, and
+    /// before a download starts. With the ignore rules of the folder not
+    /// known, none of them starts, whatever was asked before.
+    #[test]
+    fn no_job_starts_a_change_while_the_ignore_rules_are_not_known() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let (local, cloud) = (temp.path().join("local"), temp.path().join("cloud"));
+        for root in [&local, &cloud] {
+            std::fs::create_dir(root).expect("folder");
+            std::fs::write(root.join("a.txt"), b"synced").expect("file");
+        }
+        std::fs::write(local.join("new.txt"), b"new here").expect("file");
+        let names = |root: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(root)
+                .expect("list")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let provider: Arc<dyn Provider> =
+            Arc::new(vapor_providers::FilesystemProvider::with_root(&cloud).expect("provider"));
+        let before = (names(&local), names(&cloud));
+        let at = |name: &str| RemotePath::root().join(name).expect("path");
+        let changes = [
+            ProviderJobKind::Upload(UploadRequest {
+                folder_known: None,
+                local_source: local.join("new.txt"),
+                planned_hash: vapor_providers::PlannedHash::new(
+                    vapor_providers::filesystem::hash_hex_of_bytes(b"new here"),
+                )
+                .expect("a hash"),
+                remote_path: at("new.txt"),
+                op_id: "op-up".to_string(),
+                precondition: vapor_providers::RemotePrecondition::None,
+            }),
+            ProviderJobKind::RemoteDelete {
+                remote_path: at("a.txt"),
+                op_id: "op-delete".to_string(),
+                seen: None,
+            },
+            ProviderJobKind::Move {
+                from: at("a.txt"),
+                to: at("b.txt"),
+                op_id: "op-move".to_string(),
+                cloud_root_if_missing: None,
+                source: MoveSource::NoId,
+                folder_known: None,
+            },
+            ProviderJobKind::Download {
+                request: DownloadRequest {
+                    remote_path: at("a.txt"),
+                    destination: local.join("staged"),
+                },
+                local_root: Some(local.clone()),
+                make_folder: None,
+                size: None,
+                displaced: None,
+                cloud_root_if_missing: None,
+            },
+        ];
+        for (number, change) in changes.into_iter().enumerate() {
+            let mut pool = ProviderJobPool::inline();
+            let context = JobContext {
+                rules_are_unknown: Some(Box::new(|| true)),
+                ..context(provider.clone())
+            };
+            pool.dispatch(7, context, change);
+            let completed = pool.harvest();
+            assert!(
+                matches!(completed[0].outcome, ProviderJobOutcome::RulesNotKnown),
+                "change {number}"
+            );
+            assert_eq!((names(&local), names(&cloud)), before, "change {number}");
         }
     }
 

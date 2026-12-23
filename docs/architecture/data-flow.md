@@ -2715,9 +2715,10 @@ everything below it, until the rules are known. A folder on this device
 that cannot be listed waits the same way: it can hold an ignore file
 that nobody sees. A kind of ignore file that is turned off
 (`useGitignore`, `useVaporignore`) is never read and holds nothing.
-Vapor looks for no ignore file in `.git`, so no rule there is unknown.
-A `.git` that cannot be listed gives its reason in the same way, and a
-mirror can still move it to the trash with the folder above it.
+Vapor looks for no ignore file in `.git` and in the folders that hold
+built files or packages (`build`, `node_modules`), so no rule there is
+unknown. Such a folder that cannot be listed gives its reason in the same
+way, and a mirror can still move it to the trash with the folder above it.
 
 While a folder waits:
 
@@ -2725,25 +2726,39 @@ While a folder waits:
   either side and in every sync mode, and no scan enters it or asks the
   cloud for it.
 - Work that is in the queue for such a path stays there. The planner
-  puts it back with the reason and spends no try. So does work that was
-  planned before and did not start, also when the cloud was asked and
-  its answer comes now. A transfer that runs goes to its end.
+  puts it back with the reason and spends no try. The same holds for
+  work that was planned before and whose transfer did not start: while
+  it waits for a slot, while its file is hashed, and while the cloud is
+  asked. A worker that moves a folder to the trash, or removes the files
+  of an answer from the cloud, asks before each step and stops. A
+  transfer that runs goes to its end, and so does the work that a
+  provider owes for a write of before the wait: it moves or puts back
+  objects that were in the cloud already.
 - An answer to a question about a path below the folder, at it, or above
-  it is carried out when the rules are known.
+  it is carried out when the rules are known. It also waits while the
+  rules are read again. The answer to a conflict is another case:
+  `vapor decisions resolve` keeps the version that the user names and
+  moves the others to the trash on this device at once. What follows
+  from it for the cloud waits like any change in the folder.
 - A watcher event or a change in the cloud below the folder becomes no
   work of its own. One walk of the folder is in the queue and stands for
   all of them. It is durable, so a restart loses nothing. A removal here
   of a file that the rules hide is no removal from sync, and only the
   walk can tell, when it has the rules.
 - The folder is not removed, and neither is a folder above it. Such a
-  removal waits as a whole. A path that names the folder by other
-  capitals is the folder, where the disk says so.
+  removal waits as a whole. A path that spells the folder in another way
+  is the folder, where the disk says so.
 - The name of the folder belongs to the folder above it, whose rules are
   known. A rename of the folder, or of one above it, goes to the other
   side as one move, sends no content, and takes the wait along. When too
   many files changed for the index to prove such a rename here, the
   removal of the old name waits too: the new one is next to it, is new
-  to the index, and sends nothing yet.
+  to the index, and sends nothing yet. A folder that the user moves to
+  another place keeps its name, and the removal of its old place waits
+  the same way. The cost: when you remove a folder while a new folder
+  with the same name waits somewhere else in the sync folder, the cloud
+  keeps the removed one until Vapor can read the ignore file of the new
+  one.
 - An entry that the cloud moves out of the folder is not renamed on this
   device. The file here can hold an edit that a rule hides, and at its
   new place the edit would go to the cloud. The entry comes down as a
@@ -2771,6 +2786,19 @@ profile): its state is `error` with the reason, no item counts as
 blocked, and a scan of the whole tree follows when the hold ends. The
 daemon log has one WARNING when a folder starts to wait and one INFO
 line when it ends.
+
+The wait is asked for in two places. Each way in asks early: it gives the
+status its reason, and spends no work. The last step before a change asks
+again, right next to the change, because an early question can be old and
+a new way in can miss it. In the cloud the last step is one function:
+the worker that starts an upload, a download, a move, or a removal
+(`run_job`). On this device it is the check that also asks whether the
+local root is still the adopted one: before a removal, a conflict name, a
+move by content, and a rename as the cloud did, and in the worker that
+moves something to the trash. A last step that is refused changes
+nothing, and its work goes back to the queue. A new function that changes
+something in the local root needs both checks, and a place in the test
+`each_last_step_on_this_device_asks_for_the_rules`.
 
 The wait ends with a reload that can read the file, or finds none. The
 watcher reports a repair in most cases, and the report asks for the
