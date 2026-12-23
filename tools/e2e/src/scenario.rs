@@ -621,38 +621,15 @@ impl Ctx {
         quiet: Duration,
         timeout: Duration,
     ) -> Result<(), Failure> {
-        let db = self.db_for(home);
-        let timeout = timeout.mul_f64(f64::from(wait::deadline_scale_percent()) / 100.0);
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            ensure!(
-                !remaining.is_zero(),
-                "home '{}' did not settle within {}s (queue {:?}, enqueued {:?})",
-                home.label,
-                timeout.as_secs(),
-                db.pending_intents(),
-                db.enqueue_high_water()
-            );
-            wait::wait_until(
-                remaining,
-                &format!("durable queue of home '{}' to drain", home.label),
-                || db.queue_drained(),
-            )?;
-            let high_water = db.enqueue_high_water();
-            let quiet_deadline = std::time::Instant::now() + quiet;
-            let mut still_quiet = true;
-            while std::time::Instant::now() < quiet_deadline {
-                std::thread::sleep(wait::POLL_INTERVAL);
-                if db.enqueue_high_water() != high_water || !db.queue_drained() {
-                    still_quiet = false;
-                    break;
-                }
-            }
-            if still_quiet {
-                return Ok(());
-            }
-        }
+        let whose = format!("home '{}'", home.label);
+        settle_queue(&self.db_for(home), &whose, quiet, timeout)
+    }
+
+    /// [`Self::settle`] for the profile `id` of the primary home, where
+    /// `vapor.json` has a `profiles` list.
+    pub fn settle_profile(&self, id: &str, timeout: Duration) -> Result<(), Failure> {
+        let db = StateDb::at(&self.primary.profile_state_db(id));
+        settle_queue(&db, &format!("profile '{id}'"), SETTLE_QUIET, timeout)
     }
 
     /// Waits until the file exists (any kind).
@@ -1012,6 +989,46 @@ fn compare_with_the_cloud(
                 }),
         );
     Ok(report)
+}
+
+/// Waits until the queue of `db`, which is of `whose`, is empty and stays
+/// empty for `quiet`.
+fn settle_queue(
+    db: &StateDb,
+    whose: &str,
+    quiet: Duration,
+    timeout: Duration,
+) -> Result<(), Failure> {
+    let timeout = timeout.mul_f64(f64::from(wait::deadline_scale_percent()) / 100.0);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "{whose} did not settle within {}s (queue {:?}, enqueued {:?})",
+            timeout.as_secs(),
+            db.pending_intents(),
+            db.enqueue_high_water()
+        );
+        wait::wait_until(
+            remaining,
+            &format!("durable queue of {whose} to drain"),
+            || db.queue_drained(),
+        )?;
+        let high_water = db.enqueue_high_water();
+        let quiet_deadline = std::time::Instant::now() + quiet;
+        let mut still_quiet = true;
+        while std::time::Instant::now() < quiet_deadline {
+            std::thread::sleep(wait::POLL_INTERVAL);
+            if db.enqueue_high_water() != high_water || !db.queue_drained() {
+                still_quiet = false;
+                break;
+            }
+        }
+        if still_quiet {
+            return Ok(());
+        }
+    }
 }
 
 /// Writes `bytes` to `path`, creating parent directories.

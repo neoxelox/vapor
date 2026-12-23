@@ -11,7 +11,9 @@ use vapor_shared::constants;
 use crate::cli::Cli;
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
-use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
+use crate::scenario::{
+    CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copies, read_string, write_file,
+};
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -162,6 +164,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: held_local_root_ejected,
+        },
+        Scenario {
+            id: "S271",
+            name: "sync-root-on-a-card",
+            proves: "with the cloud folder on an exFAT and on a FAT32 card, and with the local folder on each, all in one daemon: a new, a changed, a renamed, and a removed file, and a folder renamed on either side, reach the other side; a restore puts a removed file back from the trash of either side; an edit on both sides keeps both versions; no file is blocked. The `._` files that macOS writes on a card are not compared",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: sync_root_on_a_card,
         },
         Scenario {
             id: "S253",
@@ -684,6 +694,214 @@ fn local_root_on_a_full_card(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.keep_alive(Box::new(card));
     ctx.keep_alive(Box::new(other));
+    Ok(())
+}
+
+/// A profile with one of its two folders on a card.
+struct OnACard {
+    id: String,
+    local: PathBuf,
+    cloud: PathBuf,
+}
+
+/// The entry of the trash at `location` for the file `name` of the
+/// profile `id`.
+fn trash_entry_of(cli: &Cli, id: &str, location: &str, name: &str) -> Option<String> {
+    cli.json(&["trash", "list", "--location", location, "--json"])
+        .ok()?["entries"]
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry["profileId"] == id
+                && entry["originalPath"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path).ends_with(name))
+        })
+        .and_then(|entry| entry["id"].as_str().map(str::to_string))
+}
+
+fn sync_root_on_a_card(ctx: &mut Ctx) -> Result<(), Failure> {
+    const EDIT_HERE: &str = "the edit of this device\n";
+    const EDIT_IN_THE_CLOUD: &str = "an edit in the cloud folder\n";
+    let mut cards = Vec::new();
+    let mut profiles = Vec::new();
+    for (kind, fs) in [("exfat", ImageFs::ExFat), ("fat32", ImageFs::Fat32)] {
+        let card = DiskImage::create(&ctx.sandbox.root, kind, 64, fs)?;
+        for side in ["cloud", "local"] {
+            let here = ctx
+                .sandbox
+                .root
+                .join(format!("{side}-on-{kind}-other-side"));
+            let on_the_card = card.mount_point.join(side);
+            let (local, cloud) = if side == "cloud" {
+                (here, on_the_card)
+            } else {
+                (on_the_card, here)
+            };
+            profiles.push(OnACard {
+                id: format!("{side}-on-{kind}"),
+                local,
+                cloud,
+            });
+        }
+        cards.push(card);
+    }
+    let entries: Vec<serde_json::Value> = profiles
+        .iter()
+        .map(|profile| {
+            serde_json::json!({
+                "id": profile.id,
+                "localRoot": profile.local.to_string_lossy(),
+                "cloudRoot": profile.cloud.to_string_lossy(),
+            })
+        })
+        .collect();
+    let cli = ctx.cli();
+    cli.config_set("profiles", &serde_json::Value::from(entries).to_string())?;
+    let first = ctx.start_daemon()?;
+
+    // Each step is made in every profile before the first wait.
+    let in_each = |step: &dyn Fn(&OnACard) -> Result<(), Failure>| -> Result<(), Failure> {
+        profiles.iter().try_for_each(|profile| {
+            step(profile).map_err(|failure| Failure::new(format!("{}: {failure}", profile.id)))
+        })
+    };
+    in_each(&|p| {
+        write_file(&p.local.join("changed.txt"), "one\n")?;
+        write_file(&p.local.join("removed.txt"), "removed here\n")?;
+        write_file(&p.local.join("docs/in.txt"), "in a folder\n")?;
+        write_file(&p.local.join("album/photo.txt"), "a photo\n")
+    })?;
+    in_each(&|p| {
+        for name in [
+            "changed.txt",
+            "removed.txt",
+            "docs/in.txt",
+            "album/photo.txt",
+        ] {
+            ctx.wait_same_content(&p.local.join(name), &p.cloud.join(name), CONVERGE_TIMEOUT)?;
+        }
+        Ok(())
+    })?;
+    in_each(&|p| ctx.settle_profile(&p.id, CONVERGE_TIMEOUT))?;
+
+    // A change, a new name of a file, and a new name of a folder on
+    // either side.
+    in_each(&|p| {
+        write_file(&p.local.join("changed.txt"), "two, and longer\n")?;
+        fs::rename(p.local.join("docs"), p.local.join("papers"))?;
+        fs::rename(p.cloud.join("album"), p.cloud.join("pictures"))?;
+        Ok(())
+    })?;
+    in_each(&|p| {
+        ctx.wait_same_content(
+            &p.local.join("changed.txt"),
+            &p.cloud.join("changed.txt"),
+            CONVERGE_TIMEOUT,
+        )?;
+        ctx.wait_exists(&p.cloud.join("papers/in.txt"), CONVERGE_TIMEOUT)?;
+        ctx.wait_absent(&p.cloud.join("docs"), CONVERGE_TIMEOUT)?;
+        ctx.wait_exists(&p.local.join("pictures/photo.txt"), CONVERGE_TIMEOUT)?;
+        ctx.wait_absent(&p.local.join("album"), CONVERGE_TIMEOUT)
+    })?;
+    in_each(&|p| ctx.settle_profile(&p.id, CONVERGE_TIMEOUT))?;
+    in_each(&|p| {
+        fs::rename(p.local.join("changed.txt"), p.local.join("renamed.txt"))?;
+        fs::remove_file(p.local.join("removed.txt"))?;
+        fs::remove_file(p.cloud.join("pictures/photo.txt"))?;
+        Ok(())
+    })?;
+    in_each(&|p| {
+        ctx.wait_exists(&p.cloud.join("renamed.txt"), CONVERGE_TIMEOUT)?;
+        ctx.wait_absent(&p.cloud.join("changed.txt"), CONVERGE_TIMEOUT)?;
+        ctx.wait_absent(&p.cloud.join("removed.txt"), CONVERGE_TIMEOUT)?;
+        ctx.wait_absent(&p.local.join("pictures/photo.txt"), CONVERGE_TIMEOUT)
+    })?;
+
+    // Each side kept what the other one removed.
+    in_each(&|p| {
+        for (location, name, back) in [
+            ("cloud", "removed.txt", p.local.join("removed.txt")),
+            ("device", "photo.txt", p.cloud.join("pictures/photo.txt")),
+        ] {
+            let entry = || trash_entry_of(&cli, &p.id, location, name);
+            ctx.wait_until(CONVERGE_TIMEOUT, "the trash to list the file", || {
+                entry().is_some()
+            })?;
+            let entry = entry().ok_or_else(|| Failure::new(format!("{name} left the trash")))?;
+            cli.json(&[
+                "trash",
+                "restore",
+                &entry,
+                "--profile",
+                &p.id,
+                "--location",
+                location,
+                "--json",
+            ])?;
+            ctx.wait_exists(&back, CONVERGE_TIMEOUT)?;
+        }
+        Ok(())
+    })?;
+    in_each(&|p| ctx.settle_profile(&p.id, CONVERGE_TIMEOUT))?;
+
+    // An edit on both sides while no daemon runs.
+    ctx.stop_daemon(first)?;
+    in_each(&|p| {
+        write_file(&p.local.join("renamed.txt"), "the edit of this device\n")?;
+        write_file(
+            &p.cloud.join("renamed.txt"),
+            "an edit in the cloud folder\n",
+        )
+    })?;
+    ctx.start_daemon()?;
+    in_each(&|p| {
+        for root in [&p.local, &p.cloud] {
+            // The name and one conflict name, each with a version of its
+            // own.
+            let versions = || {
+                let mut found: Vec<String> = conflict_copies(root, "renamed")
+                    .chain([root.join("renamed.txt")])
+                    .filter_map(|path| read_string(&path).ok())
+                    .collect();
+                found.sort();
+                found
+            };
+            ctx.wait_until(
+                CONVERGE_TIMEOUT,
+                &format!("both versions in {}", root.display()),
+                || versions() == [EDIT_IN_THE_CLOUD, EDIT_HERE],
+            )?;
+        }
+        Ok(())
+    })?;
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    in_each(&|p| ctx.settle_profile(&p.id, CONVERGE_TIMEOUT))?;
+
+    in_each(&|p| {
+        let blocked = cli.json(&["blocked", "--profile", &p.id, "--json"])?;
+        ensure!(
+            blocked["blocked"] == 0 && blocked["failed"] == 0,
+            "a file cannot sync: {blocked}"
+        );
+        // A card keeps no mode: each file on it reads as executable. It
+        // keeps no extended attributes either: macOS writes the ones of
+        // Vapor into a `._` file next to each file, which is no file of
+        // the user.
+        let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+            extra_ignore_rules: vec![format!("{}*", constants::filtering::APPLE_DOUBLE_PREFIX)],
+            compare_mode: false,
+        })?;
+        let report = oracle.compare(&p.local, &p.cloud)?;
+        ensure!(report.is_clean(), "{}", report.summary(10));
+        Ok(())
+    })?;
+    ctx.set_oracle(crate::scenario::OracleMode::Skip(
+        "profiles use their own roots; compared explicitly above".to_string(),
+    ));
+    for card in cards {
+        ctx.keep_alive(Box::new(card));
+    }
     Ok(())
 }
 

@@ -17,6 +17,14 @@ use std::path::{Path, PathBuf};
 /// uploaded files (observed live: a cloud-side `rm` of an uploaded
 /// file produced zero FSEvents deliveries). A real rename keeps the
 /// node's event tracking bound to the destination path.
+///
+/// One gap stays, on a disk of a Mac whose filesystem has no such call
+/// (exFAT, FAT32). The system says there that the name is free, and a
+/// plain rename follows. A file that another program makes under the
+/// name in that instant is replaced. A folder that holds something
+/// never is, and neither is what another thread or process of Vapor
+/// moves there with this function. No call of macOS closes the gap on
+/// these filesystems.
 pub fn atomic_noclobber_rename(from: &Path, to: &Path) -> io::Result<()> {
     // A folder cannot go into itself. Refused here, before a fallback
     // that claims the new name could make a folder inside the old one.
@@ -394,11 +402,115 @@ fn with_owner_write_impl<T>(_path: &Path, action: impl FnOnce() -> T) -> T {
     action()
 }
 
-/// `renamex_np(RENAME_EXCL)`: atomic no-clobber rename, native since
-/// macOS 10.12 on APFS/HFS+.
+/// `renamex_np(RENAME_EXCL)` on APFS and HFS+, and a plain rename on a
+/// disk of this device that does not know the call.
+#[cfg(target_os = "macos")]
+fn atomic_noclobber_rename_impl(from: &Path, to: &Path) -> io::Result<()> {
+    let folder = folder_of(to);
+    noclobber_or_plain(
+        folder,
+        LONGEST_WAIT_FOR_A_FOLDER,
+        || rename_exclusively(from, to),
+        || is_on_a_disk_of_this_device(folder),
+        || std::fs::rename(from, to),
+    )
+}
+
+/// How long a rename waits for another one of Vapor into the same
+/// folder. The other one holds the folder for two calls.
+#[cfg(target_os = "macos")]
+const LONGEST_WAIT_FOR_A_FOLDER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `exclusive`, and `plain` when the volume does not know that call.
+///
+/// The kernel looks at the new name before it asks the filesystem, so
+/// `ENOTSUP` says that the name is free, or that it is the same entry in
+/// other capitals: a taken one gives `EEXIST` on every volume. A name
+/// claimed with an empty file would close no more of the gap, because
+/// the claim and the rename over it are two steps too, and a stop
+/// between them leaves an empty file under a name of the user.
+///
+/// Two renames of Vapor to one free name would both get that answer, and
+/// the second plain rename would replace the file of the first. So the
+/// folder is locked, and `exclusive` looks at the name again under the
+/// lock.
+///
+/// A network share keeps the error. Another device can write there at
+/// the same moment, and what the client knows about a name can be old.
+#[cfg(target_os = "macos")]
+fn noclobber_or_plain(
+    folder: &Path,
+    longest_wait: std::time::Duration,
+    exclusive: impl Fn() -> io::Result<()>,
+    is_on_a_disk_of_this_device: impl FnOnce() -> bool,
+    plain: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let lacks_the_call = |error: &io::Error| error.raw_os_error() == Some(libc::ENOTSUP);
+    match exclusive() {
+        Err(error) if lacks_the_call(&error) && is_on_a_disk_of_this_device() => {
+            alone_in(folder, longest_wait, || match exclusive() {
+                Err(error) if lacks_the_call(&error) => plain(),
+                answer => answer,
+            })
+        }
+        answer => answer,
+    }
+}
+
+/// Runs `rename` while no other thread and no other process of Vapor
+/// runs one in `folder`. When the folder stays locked for longer than
+/// `longest_wait`, by another program for example, `rename` does not run
+/// and the error is [`io::ErrorKind::WouldBlock`], which a later try can
+/// pass.
+#[cfg(target_os = "macos")]
+fn alone_in(
+    folder: &Path,
+    longest_wait: std::time::Duration,
+    rename: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let folder = std::fs::File::open(folder)?;
+    let start = std::time::Instant::now();
+    loop {
+        match folder.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < longest_wait => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let answer = rename();
+    // A child that this process starts holds a copy of the open folder
+    // until its exec, so only an explicit unlock frees the lock at once.
+    let _ = folder.unlock();
+    answer
+}
+
+/// Whether the volume of `folder` is local, as the system says. A volume
+/// that cannot be asked is not.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn atomic_noclobber_rename_impl(from: &Path, to: &Path) -> io::Result<()> {
+fn is_on_a_disk_of_this_device(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `folder` is a NUL-terminated buffer that lives for the
+    // call, and `volume` has room for one `statfs`, which the call fills
+    // when it returns 0.
+    if unsafe { libc::statfs(folder.as_ptr(), volume.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: the call returned 0, so it wrote the whole struct.
+    let volume = unsafe { volume.assume_init() };
+    volume.f_flags & libc::MNT_LOCAL as u32 != 0
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -792,6 +904,159 @@ mod tests {
             from.exists(),
             "the staged file stays for the caller to clean up"
         );
+    }
+
+    /// The plain rename can replace a file, so it follows only when the
+    /// system said that the name is free and that the volume lacks the
+    /// other call, and only where no other device writes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plain_rename_follows_only_on_a_disk_of_this_device_that_lacks_the_call() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let run = |exclusive: Option<i32>, local: bool, plain: Option<i32>| {
+            let answer = |error: Option<i32>| {
+                error.map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code)))
+            };
+            let renamed = std::cell::Cell::new(false);
+            let answer = noclobber_or_plain(
+                dir.path(),
+                std::time::Duration::ZERO,
+                || answer(exclusive),
+                || local,
+                || {
+                    renamed.set(true);
+                    answer(plain)
+                },
+            );
+            (
+                answer.err().and_then(|error| error.raw_os_error()),
+                renamed.get(),
+            )
+        };
+        assert_eq!(run(None, true, None), (None, false));
+        assert_eq!(run(Some(libc::ENOTSUP), true, None), (None, true));
+        assert_eq!(
+            run(Some(libc::ENOTSUP), true, Some(libc::EIO)),
+            (Some(libc::EIO), true)
+        );
+        assert_eq!(
+            run(Some(libc::ENOTSUP), false, None),
+            (Some(libc::ENOTSUP), false),
+            "another device can write to a share"
+        );
+        for refused in [
+            libc::EEXIST,
+            libc::ENOENT,
+            libc::EXDEV,
+            libc::EINVAL,
+            libc::EIO,
+        ] {
+            assert_eq!(run(Some(refused), true, None), (Some(refused), false));
+        }
+    }
+
+    /// `renamex_np(RENAME_EXCL)` as exFAT and FAT32 answer it.
+    #[cfg(target_os = "macos")]
+    fn as_a_card_answers(to: &Path) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(if to.exists() {
+            libc::EEXIST
+        } else {
+            libc::ENOTSUP
+        }))
+    }
+
+    /// Two renames of Vapor hear at the same moment that one name is
+    /// free: one gets it, and the file of the other stays at its place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn of_two_renames_to_one_free_name_on_a_card_the_second_is_refused() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let to = dir.path().join("report.txt");
+        let both_heard = std::sync::Barrier::new(2);
+        let answers = std::thread::scope(|scope| {
+            let renames = ["one", "two"].map(|name| {
+                let (from, to, both_heard) = (dir.path().join(name), &to, &both_heard);
+                std::fs::write(&from, name).expect("source");
+                scope.spawn(move || {
+                    let calls = std::cell::Cell::new(0);
+                    let answer = noclobber_or_plain(
+                        folder_of(to),
+                        LONGEST_WAIT_FOR_A_FOLDER,
+                        || {
+                            let answer = as_a_card_answers(to);
+                            if calls.replace(calls.get() + 1) == 0 {
+                                both_heard.wait();
+                            }
+                            answer
+                        },
+                        || true,
+                        || std::fs::rename(&from, to),
+                    );
+                    (name, from, answer.map_err(|error| error.kind()))
+                })
+            });
+            renames.map(|rename| rename.join().expect("rename"))
+        });
+        let ([
+            (won, _, Ok(())),
+            (lost, kept, Err(io::ErrorKind::AlreadyExists)),
+        ]
+        | [
+            (lost, kept, Err(io::ErrorKind::AlreadyExists)),
+            (won, _, Ok(())),
+        ]) = &answers
+        else {
+            panic!("one rename gets the name and the other is refused: {answers:?}");
+        };
+        assert_eq!(std::fs::read_to_string(&to).expect("winner"), *won);
+        assert_eq!(std::fs::read_to_string(kept).expect("loser"), *lost);
+    }
+
+    /// The lock is on the folder itself, so a second process of Vapor
+    /// meets it too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plain_rename_holds_the_folder_and_does_not_wait_for_it_without_end() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let to = dir.path().join("report.txt");
+        let is_locked = || {
+            let folder = std::fs::File::open(dir.path()).expect("folder");
+            let is_locked = folder.try_lock().is_err();
+            let _ = folder.unlock();
+            is_locked
+        };
+        let held = std::cell::Cell::new(None);
+        let rename = || {
+            noclobber_or_plain(
+                dir.path(),
+                std::time::Duration::ZERO,
+                || as_a_card_answers(&to),
+                || true,
+                || {
+                    held.set(Some(is_locked()));
+                    Ok(())
+                },
+            )
+        };
+        rename().expect("rename");
+        assert_eq!(held.take(), Some(true));
+        assert!(!is_locked(), "the folder is free after the rename");
+
+        let other = std::fs::File::open(dir.path()).expect("folder");
+        other.lock().expect("lock of another program");
+        let error = rename().expect_err("the folder is locked");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(held.take(), None, "no rename without the lock");
+        other.unlock().expect("unlock");
+        rename().expect("rename after the wait");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_disk_of_a_temp_folder_is_one_of_this_device() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        assert!(is_on_a_disk_of_this_device(dir.path()));
+        assert!(!is_on_a_disk_of_this_device(&dir.path().join("gone")));
     }
 }
 

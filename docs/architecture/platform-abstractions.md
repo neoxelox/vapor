@@ -350,6 +350,37 @@ real, and `OpIdTagStore` in `core/providers` layers the atomic
 `{path}.vapor-meta.json` side-file fallback (xattr wins on read when
 both exist; side-files are hidden from provider enumeration).
 
+A file or a folder gets its name with a rename that refuses a taken one
+(`fs_ops::atomic_noclobber_rename`): the last step of an upload into a
+cloud folder on a disk, the trash, a conflict copy, a rename that comes
+from the cloud. macOS has the call `renamex_np(RENAME_EXCL)`, and not
+every filesystem knows it. Measured in a guest with macOS 27.2:
+
+| Volume | Name taken | Name free |
+|---|---|---|
+| APFS, HFS+ | refused (`EEXIST`) | one call renames |
+| exFAT, FAT32 | refused (`EEXIST`) | `ENOTSUP`, then a plain rename |
+| SMB, NFS | refused (`EEXIST`) | `ENOTSUP`, and Vapor stops there |
+
+The kernel looks at the name before it asks the filesystem, so
+`ENOTSUP` says that the name is free. On a disk of this device a plain
+rename follows at once. Two moves of Vapor cannot replace each other
+there, from two threads or from the CLI and the daemon: a move locks the
+folder (`flock`), asks for the name again, and then renames. When
+another program keeps the folder locked for 5 seconds, the move fails
+and is tried again later. One gap stays: a file that another program
+makes under that name in that instant is replaced. It matters most when
+Vapor puts a file back at its name (a deletion that stopped, a restore
+from the trash): the file that is replaced is then the newer one. It
+does not matter for the trash and for conflict copies, whose names Vapor
+picks. A folder that holds something is never replaced, because no
+rename takes the place of one.
+
+An empty file that claims the name first would not close the gap. The
+claim and the rename over it are two steps as well, exFAT and FAT32 give
+an empty file no number that stays, and a stop between the steps leaves
+an empty file under a name of the user.
+
 The number of a file on its volume (`fs_ops::node_of_metadata`) does not
 name the file. A volume can give the number of a removed file to a new
 one, as ext4 does, and Windows gives none. Compare the size and the
