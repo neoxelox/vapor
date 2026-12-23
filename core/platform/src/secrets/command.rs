@@ -526,6 +526,10 @@ pub(super) mod tests {
     fn a_program_that_does_not_answer_in_time_is_ended_with_what_it_started() {
         let temp = tempfile::TempDir::new().expect("temp");
         let (store, child, started) = started_program(temp.path(), "wait");
+        assert!(
+            !is_gone(started),
+            "the process that the program started does not run"
+        );
         let error = out_of_time(&store, child);
         assert!(error.contains("did not answer within 1 s"), "{error}");
         assert!(
@@ -573,14 +577,15 @@ pub(super) mod tests {
 
     /// A store with a time limit, and its program, which has started a
     /// process that sleeps and goes on with `then`. The third value is
-    /// the pid of that process. The limit counts from the wait and not
+    /// the pid of that process, which sleeps for longer than the waits
+    /// of a test together. The limit counts from the wait and not
     /// from the start, because macOS can take seconds to start a new
     /// script on a busy machine.
     fn started_program(dir: &Path, then: &str) -> (CommandSecretStore, Child, u32) {
         let pid_file = dir.join("started.pid");
         let store = CommandSecretStore::with_command(&shell_script(
             &dir.join("starts.sh"),
-            &format!("sleep 120 &\necho $! > \"{}\"\n{then}", pid_file.display()),
+            &format!("sleep 300 &\necho $! > \"{}\"\n{then}", pid_file.display()),
         ))
         .with_time_limit(Duration::from_secs(1));
         let child = store
