@@ -29,7 +29,7 @@ runs again after one.
 
 | Change | Tiers |
 |---|---|
-| Docs only, `assets/locales` only | `./scripts/lint.sh docs`, the text checks of `lint`: the locale catalogs parse, and no tracked file holds an em dash |
+| Docs only, `assets/locales` only | `./scripts/lint.sh docs`, the text checks of `lint`: the locale catalogs parse, the titles of the Mac app are in title case, and no tracked file holds an em dash |
 | Tests only | `format`, `lint`, `test` |
 | Anything under `core/*` or `scripts/*` that a user could observe through the daemon or CLI, including startup, shutdown, IPC, schema, config and build changes to the shipping binaries | `format`, `lint`, `test`, `e2e` |
 | `apps/macos`, the packaging scripts, or the installer | `format`, `lint`, `test`, `vm`; hand the owner the screenshots of the run and a list of what to judge, since an agent verifies behaviour and never the look |
@@ -131,6 +131,9 @@ account) can start after the PR opens, next to CI and the review
   an advisory that does not apply goes into `deny.toml` `ignore` with
   the reason, never silently. The check reads the advisory database
   from the network.
+- A title found by lint: write it as the message says. When a short
+  word is a part of a new verb, as in "Sign In", add the verb to the
+  list in `scripts/titles.sh` that the message names.
 - An em dash found by lint: rewrite the sentence with a comma, a
   colon, or two sentences.
 - Clippy: fix the lint, do not `allow` it; `#[allow]` needs a comment

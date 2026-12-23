@@ -238,8 +238,18 @@ pub fn question(mode: SyncMode, local_root: &Path, cloud_root: &str) -> String {
 pub fn options(mode: SyncMode) -> [DecisionOption; 1] {
     [DecisionOption {
         key: OPTION_ENABLE.to_string(),
-        label: format!("Enable {} for these two folders", mode.as_config_value()),
+        label: format!("Enable {} for These Two Folders", mode_title(mode)),
     }]
+}
+
+/// A mode in the label of an answer, which has the capitals of a title.
+/// A sentence names the mode as `vapor.json` does.
+pub fn mode_title(mode: SyncMode) -> &'static str {
+    match mode {
+        SyncMode::TwoWay => "Two-Way",
+        SyncMode::PullOnly => "Pull-Only",
+        SyncMode::PushOnly => "Push-Only",
+    }
 }
 
 #[cfg(test)]

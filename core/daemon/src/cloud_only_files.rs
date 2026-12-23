@@ -236,23 +236,23 @@ fn counted(files: usize, folders: usize) -> String {
 pub fn options(objects: &[UnlistedObject], here: Here) -> [DecisionOption; 2] {
     let folders = objects.iter().filter(|object| object.folder).count();
     let what = match (objects.len() - folders, folders) {
-        (1, 0) => "this file",
-        (_, 0) => "these files",
-        (0, 1) => "this folder with all it holds",
-        (0, _) => "these folders with all they hold",
-        _ => "these files and folders",
+        (1, 0) => "This File",
+        (_, 0) => "These Files",
+        (0, 1) => "This Folder with All It Holds",
+        (0, _) => "These Folders with All They Hold",
+        _ => "These Files and Folders",
     };
     [
         DecisionOption {
             key: OPTION_REMOVE.to_string(),
             label: match here {
-                Here::SomethingElse => format!("Remove {what} from the cloud"),
-                _ => format!("Remove {what} from the cloud, and remove the folder"),
+                Here::SomethingElse => format!("Remove {what} from the Cloud"),
+                _ => format!("Remove {what} from the Cloud, and Remove the Folder"),
             },
         },
         DecisionOption {
             key: OPTION_KEEP.to_string(),
-            label: format!("Keep the folder and {what} in the cloud"),
+            label: format!("Keep the Folder and {what} in the Cloud"),
         },
     ]
 }
@@ -432,7 +432,7 @@ mod tests {
         assert!(!one.contains("folder among"), "{one}");
         assert_eq!(
             options(&many[..1], Here::TheFolder)[0].label,
-            "Remove this file from the cloud, and remove the folder"
+            "Remove This File from the Cloud, and Remove the Folder"
         );
     }
 
@@ -449,11 +449,11 @@ mod tests {
         let [remove, keep] = options(&both, Here::TheFolder);
         assert_eq!(
             remove.label,
-            "Remove these files and folders from the cloud, and remove the folder"
+            "Remove These Files and Folders from the Cloud, and Remove the Folder"
         );
         assert_eq!(
             keep.label,
-            "Keep the folder and these files and folders in the cloud"
+            "Keep the Folder and These Files and Folders in the Cloud"
         );
 
         let one = question(Path::new("/home/ana/Plans"), &both[1..], Here::TheFolder);
@@ -469,7 +469,7 @@ mod tests {
         let [remove, _] = options(&both[1..], Here::TheFolder);
         assert_eq!(
             remove.label,
-            "Remove this folder with all it holds from the cloud, and remove the folder"
+            "Remove This Folder with All It Holds from the Cloud, and Remove the Folder"
         );
     }
 
@@ -529,7 +529,7 @@ mod tests {
         assert!(!taken.contains("back on this device"), "{taken}");
         assert!(!taken.contains("takes its place"), "{taken}");
         let [remove, keep] = options(&objects, Here::SomethingElse);
-        assert_eq!(remove.label, "Remove this file from the cloud");
-        assert_eq!(keep.label, "Keep the folder and this file in the cloud");
+        assert_eq!(remove.label, "Remove This File from the Cloud");
+        assert_eq!(keep.label, "Keep the Folder and This File in the Cloud");
     }
 }

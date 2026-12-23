@@ -77,7 +77,13 @@ git, so `.git`-as-a-file layouts work). The hook runs two steps
 before a commit lands:
 
 1. `./scripts/lint.sh`: Rust + Swift lint, the dependency check, the
-   format check, the locale catalogs, and the em dash check.
+   format check, the locale catalogs, the titles of the Mac app, and
+   the em dash check. The check of the titles (`scripts/titles.sh`)
+   finds the texts of buttons, menu items, tabs, windows, sections, and
+   notifications in the Swift sources, and fails on one that is not in
+   title case. It does not see a label or a sentence in title case, the
+   title of a sheet, a control that is made in a new way, or a text that
+   the catalog does not hold.
 2. `./scripts/test.sh`: Tier 1 test suite for both stacks.
 
 Any failure aborts the commit. The hook does no release build and no

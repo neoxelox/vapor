@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::decision::{KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH};
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
@@ -92,6 +93,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "an answer about files that changed after the question is refused with the reason at its row and moves nothing, the row shows the versions there are now, the reason goes with a question that closes by itself, the next answer about the new versions works, an answer that loses more than the pane shows is refused and asks first from then on, and the reason of an answer whose question is gone shows in a window that keeps its size, all with the daemon stopped",
             guest: GuestKind::Shared(Start::Profile),
             run: refused_answer,
+        },
+        Scenario {
+            id: "V157",
+            name: "type-mismatch-answers",
+            proves: "a name that is a folder on this Mac and a file in the cloud asks in the Decisions pane; each of its three answers, which are among the longest that the daemon has, is a button with the words of the CLI and is whole inside the window; Keep Both brings the file down and keeps the folder under a conflict name",
+            guest: GuestKind::Shared(Start::Profile),
+            run: type_mismatch_answers,
         },
     ]
 }
@@ -730,4 +738,68 @@ fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
         "the reason changed the size of the window from {size:?} to {with_the_reason:?}"
     );
     Ok(())
+}
+
+fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
+    const NAME: &str = "plans";
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.restart_daemon_on_neutral_inputs()?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT, "paused")?;
+    ctx.guest.sh_ok(&format!(
+        "mkdir ~/{LOCAL_ROOT}/{NAME} && echo 'a page' > ~/{LOCAL_ROOT}/{NAME}/page.txt \
+         && echo 'one file' > ~/{CLOUD_ROOT}/{NAME}"
+    ))?;
+    ctx.vapor_ok("resume")?;
+    ctx.vapor_ok("reconcile")?;
+    let question = wait_question(ctx, DEFAULT, KIND_TYPE_MISMATCH)?;
+
+    open_decisions(ctx)?;
+    wait_row(ctx, &question)?;
+    let options = question["options"].as_array().cloned().unwrap_or_default();
+    ensure!(
+        options.len() == 3,
+        "the question must have three answers: {question}"
+    );
+    let window = area(&ctx.app().wait_for(MAIN_WINDOW, None)?)?;
+    for option in &options {
+        let (key, label) = (field(option, "key")?, field(option, "label")?);
+        let button = ctx.app().wait(
+            &format!("{}.{key}", part("option", &question)),
+            Some(MAIN_WINDOW),
+            READ_TIMEOUT,
+            &format!("the button to say \"{label}\""),
+            |node| node.is_on_screen() && node.text() == label,
+        )?;
+        let answer = area(&button)?;
+        ensure!(
+            (0..2).all(|side| {
+                answer[side] >= window[side]
+                    && answer[side] + answer[side + 2] <= window[side] + window[side + 2]
+            }),
+            "the answer \"{label}\" runs out of the window: {answer:?} in {window:?}"
+        );
+    }
+    ctx.shot("the-longest-answers")?;
+
+    expect_loss(&question, OPTION_KEEP_BOTH, "none")?;
+    click_answer(ctx, &question, OPTION_KEEP_BOTH)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the file at the name, and the folder under a conflict name",
+        || {
+            ctx.guest.succeeds(&format!(
+                "test \"$(cat ~/{LOCAL_ROOT}/{NAME} ~/{CLOUD_ROOT}/{NAME})\" = \"$(printf 'one file\\none file')\" \
+                 && test \"$(cat ~/{LOCAL_ROOT}/{NAME}~conflict-*/page.txt)\" = 'a page'"
+            ))
+        },
+    )
+}
+
+/// The area of a control on the screen.
+fn area(node: &Node) -> Result<[i64; 4], Failure> {
+    node.frame
+        .ok_or_else(|| Failure::new(format!("`{}` has no area", node.text())))
 }

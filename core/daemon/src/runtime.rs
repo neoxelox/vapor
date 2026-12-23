@@ -5687,7 +5687,7 @@ impl DaemonRuntime {
         found: crate::root_identity::FoundFolder,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        use crate::root_identity::{DECISION_KIND, OPTION_REATTACH, question};
+        use crate::root_identity::{DECISION_KIND, question, replaced_options};
         if self.root_holds.of(side).is_some_and(|hold| {
             !hold.missing && hold.merging.is_none() && hold.found.is_still(&found)
         }) {
@@ -5698,18 +5698,7 @@ impl DaemonRuntime {
         self.withdraw_root_decisions(side, crate::root_identity::MISSING_DECISION_KIND, now)?;
         let root = self.root_text(side);
         let mode = self.sync_scope.sync_mode;
-        let options = [crate::state_db::DecisionOption {
-            key: OPTION_REATTACH.to_string(),
-            label: match mode {
-                vapor_shared::SyncMode::TwoWay => {
-                    "Reattach this folder and merge, deleting nothing".to_string()
-                }
-                mode => format!(
-                    "Reattach this folder, then confirm {} again",
-                    mode.as_config_value()
-                ),
-            },
-        }];
+        let options = replaced_options(mode);
         let decision_id = self.root_question(
             DECISION_KIND,
             side,

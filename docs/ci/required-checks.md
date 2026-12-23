@@ -218,7 +218,8 @@ For performance-sensitive changes, run `./scripts/perf.sh` after the
 PR opens, next to CI and the review (the `vapor-pr` skill, step 3).
 
 `./scripts/lint.sh` includes the format check, the dependency check
-(`cargo deny`), the locale catalog check, and the em dash check. CI
+(`cargo deny`), the locale catalog check, the check of the titles of
+the Mac app, and the em dash check. CI
 also builds every binary in `build.yml`; `./scripts/build.sh` does the
 same locally.
 

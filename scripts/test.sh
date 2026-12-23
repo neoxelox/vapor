@@ -52,8 +52,10 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
 esac
 # The installer's script and the checks of a package build are a macOS
 # matter: they need codesign and pkgbuild, and the links of the script
-# mean nothing to the filesystem of a Windows runner.
+# mean nothing to the filesystem of a Windows runner. The check of the
+# titles reads the sources of the Mac app.
 if [[ "$is_macos" == true ]]; then
+  bash "$ROOT_DIR/scripts/tests/titles.sh"
   bash "$ROOT_DIR/scripts/tests/installer.sh"
   bash "$ROOT_DIR/scripts/tests/package.sh"
 fi

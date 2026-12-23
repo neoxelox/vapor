@@ -131,12 +131,15 @@ fn holds_only(evidence: &Value, kept: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state_db::DecisionOption;
     use std::collections::BTreeSet;
     use std::path::Path;
     use vapor_shared::SyncMode;
     use vapor_shared::constants::provider::{FILESYSTEM, GDRIVE};
 
     const COPY: &str = "report~conflict-other-mac-1750000000123.md";
+    const MINE: &str = "report~conflict-this-mac-1750000000456.md";
+    const REPLACED: &str = "report~conflict-replaced-1750000000789.md";
 
     /// The profile `photos` with its cloud at `provider`, and `trash` as
     /// the group of that name.
@@ -284,50 +287,160 @@ mod tests {
         }
     }
 
-    /// A question that offers one more option needs a rule for it: with
-    /// none, every surface asks for a confirmation that it may not need.
-    /// A question about a replaced root has its one option where it asks,
-    /// and the options of a conflict are file names, so they are not here.
-    #[test]
-    fn every_option_in_a_fixed_list_has_a_row() {
-        use crate::root_identity::{RootSide, missing_options};
-        let object = vapor_providers::UnlistedObject {
+    /// The options of each kind of question, in every form that they
+    /// have.
+    fn offered() -> Vec<(&'static str, Vec<DecisionOption>)> {
+        use crate::cloud_only_files::Here;
+        use crate::root_identity::{RootSide, missing_options, replaced_options};
+        let mut offered = vec![(KIND_UNSYNCABLE_NAME, crate::unsyncable::options().to_vec())];
+        for side in [RootSide::Local, RootSide::Cloud] {
+            offered.push((KIND_ROOT_MISSING, missing_options(side, SyncMode::TwoWay)));
+        }
+        for mode in [SyncMode::TwoWay, SyncMode::PullOnly, SyncMode::PushOnly] {
+            offered.push((KIND_ROOT_REPLACED, replaced_options(mode).to_vec()));
+        }
+        for mode in [SyncMode::PullOnly, SyncMode::PushOnly] {
+            offered.push((KIND_ONE_WAY_MODE, crate::one_way::options(mode).to_vec()));
+        }
+        for one in [true, false] {
+            offered.push((
+                KIND_TYPE_MISMATCH,
+                crate::type_mismatch::options(one).to_vec(),
+            ));
+            for other in [true, false] {
+                offered.push((
+                    KIND_TYPE_MISMATCH,
+                    crate::type_mismatch::options_about_a_link(one, other).to_vec(),
+                ));
+            }
+        }
+        let object = |folder| vapor_providers::UnlistedObject {
             id: "id-1".to_string(),
             name: "Budget".to_string(),
             modified_at_ms: 1,
             size: None,
-            folder: false,
+            folder,
         };
-        let offered = [
-            (
-                KIND_ROOT_MISSING,
-                missing_options(RootSide::Local, SyncMode::TwoWay),
-            ),
-            (
-                KIND_TYPE_MISMATCH,
-                crate::type_mismatch::options(true).to_vec(),
-            ),
-            (
-                KIND_TYPE_MISMATCH,
-                crate::type_mismatch::options_about_a_link(true, true).to_vec(),
-            ),
-            (KIND_UNSYNCABLE_NAME, crate::unsyncable::options().to_vec()),
-            (
-                KIND_ONE_WAY_MODE,
-                crate::one_way::options(SyncMode::PullOnly).to_vec(),
-            ),
-            (
-                KIND_CLOUD_ONLY_FILES,
-                crate::cloud_only_files::options(
-                    &[object],
-                    crate::cloud_only_files::Here::at(Path::new("/home/sam/gone")),
-                )
-                .to_vec(),
-            ),
+        for folders in [
+            &[false][..],
+            &[false, false],
+            &[true],
+            &[true, true],
+            &[false, true],
+        ] {
+            let objects: Vec<_> = folders.iter().map(|folder| object(*folder)).collect();
+            for here in [Here::TheFolder, Here::YourFile, Here::SomethingElse] {
+                offered.push((
+                    KIND_CLOUD_ONLY_FILES,
+                    crate::cloud_only_files::options(&objects, here).to_vec(),
+                ));
+            }
+        }
+        let at = |name: &str| Path::new("/home/sam/Photos").join(name);
+        for clash in [None, Some(at("report.md"))] {
+            let conflict = crate::conflict::Conflict {
+                original: at("report.md"),
+                clash,
+                versions: ["report.md", MINE, COPY, REPLACED].map(at).to_vec(),
+            };
+            offered.push((
+                KIND_CONFLICT,
+                crate::conflict::question(&conflict, "this-mac", true).options,
+            ));
+        }
+        offered
+    }
+
+    /// `label` with the capitals of a title, by the entry
+    /// "capitalization" of the Apple Style Guide. The words of `names`
+    /// are files and devices, and stay as they are.
+    fn as_a_title(label: &str, names: &[&str]) -> String {
+        const LOWERCASE: [&str; 25] = [
+            "a", "an", "the", "and", "but", "or", "nor", "for", "yet", "so", "as", "to", "at",
+            "by", "from", "in", "into", "of", "off", "on", "onto", "out", "over", "up", "with",
         ];
+        let words: Vec<_> = label.split(' ').collect();
+        let capital = |word: &str| {
+            let mut letters = word.chars();
+            letters.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(letters).collect()
+            })
+        };
+        let title = |(at, word): (usize, &&str)| {
+            let bare = word
+                .trim_matches(|letter: char| !letter.is_alphanumeric())
+                .to_lowercase();
+            if names.contains(word) {
+                (*word).to_string()
+            } else if at != 0 && at != words.len() - 1 && LOWERCASE.contains(&bare.as_str()) {
+                word.to_lowercase()
+            } else if bare == "re-create" {
+                // "Re" is a prefix, and no word that takes a capital.
+                "Re-create".to_string()
+            } else {
+                word.split('-').map(capital).collect::<Vec<_>>().join("-")
+            }
+        };
+        words
+            .iter()
+            .enumerate()
+            .map(title)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The Mac app shows each label as a button, and `vapor decisions`
+    /// prints the same words.
+    #[test]
+    fn every_answer_has_the_capitals_of_a_title() {
+        let names = ["report.md", "other-mac"];
+        let wrong: BTreeSet<_> = offered()
+            .into_iter()
+            .flat_map(|(kind, options)| options.into_iter().map(move |option| (kind, option)))
+            .filter(|(_, option)| option.label != as_a_title(&option.label, &names))
+            .map(|(kind, option)| format!("{kind}: {}", option.label))
+            .collect();
+        assert!(wrong.is_empty(), "not in title case: {wrong:#?}");
+    }
+
+    /// A kind that is not in [`offered`] would miss the checks of its
+    /// labels and of its losses.
+    #[test]
+    fn every_kind_of_question_is_offered_here() {
+        let constants = include_str!("../../shared/src/constants.rs");
+        let kinds: BTreeSet<_> = constants
+            .lines()
+            .skip_while(|line| *line != "pub mod decision {")
+            .take_while(|line| *line != "}")
+            .filter_map(|line| line.trim().strip_prefix("pub const KIND_"))
+            .map(|constant| {
+                constant
+                    .split('"')
+                    .nth(1)
+                    .expect("a value on the same line")
+            })
+            .collect();
+        assert!(kinds.contains(KIND_CONFLICT), "{kinds:?}");
+        assert_eq!(
+            offered()
+                .iter()
+                .map(|(kind, _)| *kind)
+                .collect::<BTreeSet<_>>(),
+            kinds
+        );
+    }
+
+    /// A question that offers one more option needs a rule for it: with
+    /// none, every surface asks for a confirmation that it may not need.
+    /// The options of a conflict are file names, so they are not here.
+    #[test]
+    fn every_option_in_a_fixed_list_has_a_row() {
         let with_a_row: BTreeSet<_> = rows().iter().map(|row| (row.kind, row.option)).collect();
-        for (kind, options) in offered {
+        for (kind, options) in offered() {
             assert!(!options.is_empty(), "{kind}");
+            if kind == KIND_CONFLICT {
+                continue;
+            }
             for option in options {
                 assert!(
                     with_a_row.contains(&(kind, option.key.as_str())),
