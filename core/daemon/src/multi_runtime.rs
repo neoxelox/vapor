@@ -9797,6 +9797,104 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_was_the_local_root_takes_other_capitals_in_the_cloud_after_a_move_to_its_parent()
+     {
+        use crate::clock::Clock as _;
+        // With transfer workers the runtime before ends on a thread of
+        // its own, after its workers, as in the daemon.
+        for workers in [false, true] {
+            let mut profile = ChangingProfile::with_one_synced_file("Vapor/Work", "cloud-a");
+            if workers {
+                profile.multi.enable_transfer_workers();
+            }
+            // After 400 ticks the clock stands still, and the ticks go on
+            // for 30 seconds of real time: each call that a worker ends
+            // wakes the next tick, so a number of ticks is over in less
+            // time than one slow worker takes.
+            let tick_until =
+                |profile: &mut ChangingProfile, done: &dyn Fn(&ChangingProfile) -> bool| {
+                    let end = Instant::now() + Duration::from_secs(30);
+                    let mut ticked = 0;
+                    while ticked < 400 || Instant::now() < end {
+                        if done(profile) {
+                            return true;
+                        }
+                        if ticked < 400 {
+                            profile.tick();
+                        } else {
+                            profile.multi.tick_all(profile.clock.now_system());
+                        }
+                        profile
+                            .multi
+                            .tick_waker
+                            .wait_timeout(Duration::from_millis(5));
+                        ticked += 1;
+                    }
+                    done(profile)
+                };
+            profile.set_folders("Vapor", "cloud-b");
+            assert!(
+                tick_until(&mut profile, &|profile| profile
+                    .asks("root-replaced (local)")),
+                "workers: {workers}, questions: {:?}",
+                profile.open_questions()
+            );
+            profile.answer("root-replaced", "reattach");
+            assert!(
+                tick_until(&mut profile, &|profile| {
+                    profile.runs()
+                        && profile.path("cloud-b/Work/first.txt").is_file()
+                        && profile
+                            .database()
+                            .sync_index(&profile.indexed("Vapor", "Work/first.txt"))
+                            .expect("index")
+                            .is_some()
+                }),
+                "workers: {workers}, questions: {:?}",
+                profile.open_questions()
+            );
+
+            // The folder of the root before is a folder of the root now:
+            // other capitals of its name go to the cloud as a rename.
+            std::fs::rename(profile.path("Vapor/Work"), profile.path("Vapor/work"))
+                .expect("respell");
+            let old_root = profile.indexed("Vapor", "Work");
+            if old_root.exists() {
+                assert_eq!(
+                    vapor_shared::paths::stored_spelling(&old_root),
+                    vapor_shared::paths::StoredSpelling::Other(profile.indexed("Vapor", "work")),
+                    "workers: {workers}"
+                );
+            }
+            let control = Arc::new(RuntimeControl::new());
+            profile.multi.attach_control(control.clone());
+            control.request_reconcile();
+            let names = |folder: PathBuf| -> Vec<String> {
+                let mut names: Vec<String> = std::fs::read_dir(folder)
+                    .expect("folder")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.starts_with('.'))
+                    .filter(|name| {
+                        !vapor_providers::tags::OpIdTagStore::is_side_file(Path::new(name))
+                    })
+                    .collect();
+                names.sort();
+                names
+            };
+            assert!(
+                tick_until(&mut profile, &|profile| names(profile.path("cloud-b"))
+                    == ["work"]),
+                "workers: {workers}, cloud: {:?}, questions: {:?}",
+                names(profile.path("cloud-b")),
+                profile.open_questions()
+            );
+            assert_eq!(names(profile.path("cloud-b/work")), ["first.txt"]);
+            assert_eq!(profile.database().failed_depth().expect("failed"), 0);
+        }
+    }
+
+    #[test]
     fn the_cloud_trash_of_a_disabled_profile_loses_the_days_past_the_retention() {
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
