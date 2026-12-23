@@ -5484,7 +5484,6 @@ impl StagedExecutor {
         now: SystemTime,
         report: &mut StagedExecutorReport,
     ) -> Result<(), StateDbError> {
-        use crate::unsyncable::{DECISION_KIND, OPTION_SKIP};
         let Some(root) = env.local_root else {
             return self.complete(state_db, intent, report);
         };
@@ -5528,11 +5527,9 @@ impl StagedExecutor {
             report.retried += 1;
             return Ok(());
         }
-        let asked = state_db
-            .open_decision(DECISION_KIND, Some(&name))?
-            .is_some()
-            || state_db.decision_answered(DECISION_KIND, &name, OPTION_SKIP)?;
-        if !asked && !report.names_taken.iter().any(|(known, _)| *known == name) {
+        if !crate::unsyncable::was_told(state_db, &name)?
+            && !report.names_taken.iter().any(|(known, _)| *known == name)
+        {
             report.names_taken.push((name, taken.stored.clone()));
         }
         self.complete(state_db, intent, report)
@@ -6691,6 +6688,37 @@ fn removal_that_may_be_a_rename(
     Ok(None)
 }
 
+/// Whether the cloud entry at `path` is not what left this device: a rule
+/// hides an entry of this kind and name, and the index knows none that
+/// synced. What left here was of the other kind, or was out of sync too. The
+/// entry stays in each mode, a mirror included. A mirror that removes a whole
+/// folder takes along what a rule hides in it, so this holds only while the
+/// folder of `path` is on this device: the removal of that folder would find
+/// an entry that stays again and again.
+fn is_another_entry_that_a_rule_hides(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+    is_folder: bool,
+) -> Result<bool, StateDbError> {
+    let is_hidden_by_its_own_name = env
+        .path_filter
+        .is_some_and(|filter| filter.should_ignore_kind(path, is_folder))
+        && path.parent().is_some_and(|folder| {
+            entry_here(env.local_root, folder).is_ok_and(|metadata| metadata.is_dir())
+        });
+    if !is_hidden_by_its_own_name {
+        return Ok(false);
+    }
+    let synced = if is_folder {
+        crate::folder_waits::index_knows(state_db, path)?
+    } else {
+        state_db.upload_record(path)?.is_some()
+            || (state_db.sync_index(path)?.is_some() && !state_db.sync_index_was_hidden(path)?)
+    };
+    Ok(!synced)
+}
+
 /// Whether an ignore rule hides the folder `folder`, a disk that is
 /// mounted inside the local root holds it, or a link is on the way to
 /// it. Such a folder takes part in no move of a folder in the cloud.
@@ -7558,7 +7586,22 @@ fn continue_plan_delete(
             }
             plan.delete_only = Some(Box::new(remote_entry.clone()));
         }
-        if remote_entry.kind == vapor_providers::RemoteEntryKind::Directory {
+        let is_folder = remote_entry.kind == vapor_providers::RemoteEntryKind::Directory;
+        match is_another_entry_that_a_rule_hides(env, state_db, &plan.local_path, is_folder) {
+            Ok(true) => {
+                return PlanOutcome::Noop(
+                    "the cloud entry of this name is one that an ignore rule hides",
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the index before a delete: {error}"),
+                };
+            }
+        }
+        if is_folder {
             plan.is_folder = true;
             return continue_plan_directory_delete(state_db, env, intent, plan, probe, now);
         }
@@ -8449,7 +8492,9 @@ fn continue_plan_upload(
 /// both sides made the name. Asking for the walk now, in place of a
 /// retry that fails for good, is what makes the answer come in seconds
 /// and not at the next daily scan. While the user is asked about the
-/// name, the answer decides, and a save on either side walks nothing.
+/// name, the answer decides, and a save on either side walks nothing. The
+/// same for a file that was found to have no name in the cloud: a scan
+/// that finds the name free sends it.
 fn compare_folder_of_a_type_clash(
     state_db: &mut DurableStateDb,
     local_path: &Path,
@@ -8463,6 +8508,21 @@ fn compare_folder_of_a_type_clash(
             );
         }
         Ok(None) => {}
+        Err(error) => {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot read the open questions: {error}"),
+            };
+        }
+    }
+    match crate::unsyncable::was_told(state_db, local_path) {
+        Ok(true) => {
+            return PlanOutcome::Noop(
+                "the user was told that this name cannot go to the cloud; a scan sends the file \
+                 when it can",
+            );
+        }
+        Ok(false) => {}
         Err(error) => {
             return PlanOutcome::Fail {
                 failure: RetryFailureKind::Transient,
@@ -31108,6 +31168,65 @@ mod tests {
             "the folder left the cloud with all that it held"
         );
         assert_eq!(stored_names_in(&new), vec!["f00.txt", "f01.txt"]);
+    }
+
+    /// Something left this device, and a rule hides what the cloud has under
+    /// its name: a folder where a file was, or a file where a folder was. It
+    /// is another entry, so it stays, in a mirror too.
+    #[test]
+    fn a_deletion_leaves_the_entry_that_a_rule_hides_under_its_name() {
+        use vapor_shared::SyncMode::{PushOnly, TwoWay};
+        let cases: [(&[&str], &str); 2] = [
+            (&["notes/"], "notes/a.txt"),
+            (&["notes", "!notes/"], "notes"),
+        ];
+        for mode in [TwoWay, PushOnly] {
+            for (rules, file) in cases {
+                let case = format!("{mode:?}, {rules:?}");
+                let mut fixture = Fixture::new();
+                fixture.sync_mode = mode;
+                hide(&mut fixture, rules);
+                let kept = fixture.cloud_root.join(file);
+                std::fs::create_dir_all(kept.parent().expect("folder")).expect("cloud folder");
+                std::fs::write(&kept, b"out of sync").expect("cloud file");
+                let gone = fixture.local_root.join("notes");
+                fixture
+                    .state_db
+                    .enqueue_intent(&gone, PendingIntentKind::Delete, timestamp_ms(0))
+                    .expect("the removal that the watcher reports");
+
+                run_the_queue_to_its_end(&mut fixture);
+
+                assert_eq!(
+                    std::fs::read(&kept).ok().as_deref(),
+                    Some(&b"out of sync"[..]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A `push-only` mirror removes a folder with all that the cloud holds in
+    /// it, also what a rule hides, and the removal comes to its end.
+    #[test]
+    fn a_mirror_removes_a_folder_with_the_hidden_folder_in_it() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+        hide(&mut fixture, &["build/", "*.log"]);
+        let cloud = fixture.cloud_root.join("photos");
+        std::fs::create_dir_all(cloud.join("build/deep")).expect("cloud folders");
+        for file in ["a.txt", "today.log", "build/out.o", "build/deep/in.o"] {
+            std::fs::write(cloud.join(file), b"in the cloud").expect("cloud file");
+        }
+        let gone = fixture.local_root.join("photos");
+        fixture
+            .state_db
+            .enqueue_intent(&gone, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal that the watcher reports");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        assert_eq!(stored_names_in(&fixture.cloud_root), Vec::<String>::new());
     }
 
     /// The cloud removes a synced file of a folder that this device gave

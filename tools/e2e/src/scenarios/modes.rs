@@ -300,6 +300,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: unsyncable_cloud_name_decision,
         },
         Scenario {
+            id: "S266",
+            name: "file-with-the-name-of-a-hidden-cloud-folder",
+            proves: "a file here whose name a cloud folder has that an ignore rule hides opens an unsyncable-name decision, and the daemon comes to rest: a new file, and one that synced before the folder came; the hidden folder stays as it is, and under another name the file syncs and the question is withdrawn",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: file_with_the_name_of_a_hidden_cloud_folder,
+        },
+        Scenario {
             id: "S177",
             name: "cloud-only-files-decision",
             proves: "a folder removed on this device whose cloud folder holds a file and a folder that do not sync stays in the cloud with them and comes back here empty, with one cloud-only-files decision that names the file, and the folder as a folder that goes with all it holds; a second removal opens no second question; a removal that finds one more such file opens a new question with every file, and an answer to the old one fails and moves nothing; remove moves all to the trash of the cloud folder and the folder leaves both sides",
@@ -3300,6 +3308,80 @@ fn unsyncable_cloud_name_decision(ctx: &mut Ctx) -> Result<(), Failure> {
         || open_questions().is_some_and(|open| open.is_empty()),
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn file_with_the_name_of_a_hidden_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.allow_warning("cannot be synced");
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let open_names = || -> Result<usize, Failure> {
+        Ok(open_decisions(&cli)?
+            .iter()
+            .filter(|decision| decision["kind"] == "unsyncable-name")
+            .count())
+    };
+    // `dist` syncs as a file. Another device puts a folder in its place
+    // while this device changes it. The rules that Vapor starts with
+    // hide a folder of that name, and a folder `build`.
+    let (dist, build) = (home.local.join("dist"), home.local.join("build"));
+    write_file(&dist, "a list\n")?;
+    ctx.wait_same_content(&dist, &home.cloud.join("dist"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    cli.pause()?;
+    fs::remove_file(home.cloud.join("dist"))?;
+    let hidden = [
+        home.cloud.join("dist/app.js"),
+        home.cloud.join("build/out.o"),
+    ];
+    for file in &hidden {
+        write_file(file, "made by a build\n")?;
+    }
+    write_file(&dist, "a list, changed here\n")?;
+    cli.resume()?;
+    write_file(&build, "a script\n")?;
+
+    wait::wait_until(
+        CONVERGE_TIMEOUT,
+        "a question about each of the two files",
+        || open_names().is_ok_and(|open| open == 2),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let db = ctx.db_for(&home);
+    let work_so_far = db.enqueue_high_water();
+    wait::hold_for(
+        Duration::from_secs(10),
+        "no upload and no scan for a file that has no name in the cloud",
+        || db.enqueue_high_water() == work_so_far && open_names().is_ok_and(|open| open == 2),
+    )?;
+    ensure!(
+        read_string(&dist)? == "a list, changed here\n" && read_string(&build)? == "a script\n",
+        "a file with the name of a hidden cloud folder changed on this device"
+    );
+
+    for (file, name) in [(&dist, "dist.txt"), (&build, "build.sh")] {
+        let renamed = home.local.join(name);
+        fs::rename(file, &renamed)?;
+        ctx.wait_same_content(&renamed, &home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    cli.reconcile()?;
+    wait::wait_until(
+        CONVERGE_TIMEOUT,
+        "no question about a name that is free",
+        || open_names().is_ok_and(|open| open == 0),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for file in &hidden {
+        ensure!(
+            read_string(file)? == "made by a build\n",
+            "a hidden folder of the cloud changed: {}",
+            file.display()
+        );
+    }
+    // The two hidden folders are in the cloud only, by the rules.
+    ctx.oracle_ignore("dist/");
+    ctx.oracle_ignore("build/");
     Ok(())
 }
 

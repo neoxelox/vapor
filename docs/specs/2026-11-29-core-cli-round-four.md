@@ -429,6 +429,20 @@ two local names already (D60 of `2026-11-14-full-review.md`): it reuses
 |---|---|
 | D64 | That question covers each name that the cloud folder holds under other capitals: two names on this device, and one name here against a folder in the cloud that an ignore rule hides. It names both, and a folder is one question with all that it holds. It has the one answer `skip`, and its label is "Skip This Name; Stop Asking" for each question of the kind, because the name can be of a folder. When one of the two names goes, the question closes and the name syncs, also after `skip`. No upload is tried again meanwhile (coordinator, 2026-12-23). |
 
+### A file with the name of a hidden cloud folder, 2026-12-23
+
+The cloud holds a folder `build/`, and an ignore rule hides it here. The
+user makes a file `build` on this device. The upload found a folder in
+the cloud and asked for a scan. The scan did not see the hidden folder
+and queued the upload again. The two followed each other with no pause,
+the file never went up, and nothing told the user. The rules that Vapor
+starts with hide `build/`, `dist/`, `out/`, `target/`, and `vendor/`, so
+each of these names could cause it.
+
+| # | Decision |
+|---|---|
+| D67 | A file whose name a hidden cloud folder has is a question, as a file against a folder is (owner, 2026-11-25). It is the `unsyncable-name` question that exists, with its one answer `skip`. The question names the hidden folder as the reason. No answer removes, renames, or shows that folder: the user hid it. The file does not go up until the user renames it, the rule changes, or the folder leaves the cloud, and the question then goes by itself with the next scan (coordinator, 2026-12-23). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

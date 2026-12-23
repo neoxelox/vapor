@@ -2664,10 +2664,19 @@ say which reading is right. The rules:
   the cloud folder holds under other capitals, and cannot hold twice, is
   the third case: the question names both, and is one question for a
   folder with all that it holds (§Directory and symlink semantics). It
-  closes at the walk of the name, with no wait for a whole scan. The question
+  closes at the walk of the name, with no wait for a whole scan. The fourth
+  case is a file here whose name a cloud folder has that an ignore rule
+  hides (`build/` and a file `build`). The upload cannot take the name,
+  and no answer may touch a folder that the user hid. The scan queues no
+  upload for such a file, and a save of it asks the cloud one time and
+  walks nothing. A removal of the file here leaves the folder alone, in
+  `push-only` too. A `type-mismatch` question that was open when the rule
+  came ends at that scan, and an answer to it moves and removes nothing. The
+  question
   says on which side the file is. Nothing waits for the answer: the
   file stays on its side only and the
-  question is the user's notice. A rename fixes it, after which the
+  question is the user's notice. A rename fixes it (or, for a hidden
+  folder, another rule), after which the
   next whole-scope walk finds the name gone and withdraws the
   question (a walk decides that when it has seen the whole scope, not
   after each slice of it). A question under a folder that the walk did

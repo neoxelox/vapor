@@ -34,6 +34,13 @@ accumulates drift is not a faithful mirror. It is also a deliberate,
 opt-in departure from Vapor's default data-preservation posture, so it
 carries the safety requirements in §Safety.
 
+A mirror removes only what it knows as synced, or what is extra and not
+hidden. An entry on the other side that an ignore rule hides stays, in each
+mode: also when something else of its name leaves this side, and when the
+user answers a question about that name. The one exception is a folder that
+the mirror removes. It goes with all that it holds, and a hidden entry in it
+goes along.
+
 ### `pull-only` (cloud authoritative)
 
 The local side is a read-only replica of the cloud folder. On the local

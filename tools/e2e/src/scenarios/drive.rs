@@ -828,6 +828,24 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
         trash_entries(ctx, &home)? == 0,
         "a file that is still in the cloud went to the trash of this device"
     );
+    // The folder `build` is hidden: that is the reason that the user
+    // hears, and an edit of the file ends with it.
+    write_file(
+        &home.local.join("build"),
+        document("build, while the folder is there"),
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ensure!(
+        open_decisions(&cli)?.iter().any(|decision| {
+            decision["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("build"))
+                && decision["question"]
+                    .as_str()
+                    .is_some_and(|question| question.contains("which an ignore rule hides"))
+        }),
+        "the question does not name the hidden folder"
+    );
 
     // A side of its own: the first one knows each name as the file.
     let other = drive.cloud_side(&cloud_root, &ctx.sandbox.root.join("folders-side"))?;
