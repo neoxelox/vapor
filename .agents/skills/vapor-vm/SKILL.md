@@ -81,6 +81,7 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ./scripts/vm.sh --json out.json    # the report somewhere else
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --previous <installer>  # an older installer, for the update scenarios
+./scripts/vm.sh --drive            # the app against Google Drive, with the test account
 ./scripts/vm.sh --e2e              # each scenario of Tier E2E with a disk image, in one guest
 ./scripts/vm.sh --e2e --only S95   # one of them; it builds no installer
 ```
@@ -102,6 +103,18 @@ one from before that exists fails them. While no
 release has an installer, build a stand-in as
 `docs/development/vm-verification.md` ("An update and its rollback")
 says, and never commit its `VERSION`.
+
+`--drive` runs `V160` to `V163` against the real Google Drive and no
+other scenario. Run it with no question to the owner when a change
+touches what the app shows or does with a Google Drive profile. It needs
+the OAuth client and the sign-in of the dedicated test account in `.env`
+(`vapor-e2e`, Google Drive mode). That sign-in ends after 7 days, and
+only a person can renew it (`./scripts/e2e.sh --drive-sign-in`). The
+pictures of `V162` show the address of the account, and the picture of a
+failure or a video can: never put one with the address into a pull
+request. After a `kill -9` the guest stays with the sign-in in it: delete
+it at once with `--guest-stop`. The rest is in
+`docs/development/vm-verification.md`, "Google Drive".
 
 With `--keep` the guest of a failed scenario stays up, as the tier
 started it: no window and no route to the Internet. The run prints its
@@ -226,9 +239,8 @@ with `--window` too, say that the window is up, and let the owner sign
 in. When the owner has stored the token of the test account, pipe it
 to `vapor auth login --token -` instead. Without the option a guest is
 offline. That is a default and not a ban: a run that tests what needs
-the Internet starts its guest with it, as a manual guest or as a run
-of the harness (`AGENTS.md` §9.9). No scenario of the suite asks for
-the Internet yet, so today every run of the suite is offline.
+the Internet starts its guest with it, as a manual guest or with
+`--drive` (`AGENTS.md` §9.9). A run of the suite is always offline.
 
 ## Reporting a UI change
 
@@ -298,8 +310,8 @@ the measurements, under "The pace of the daemon in a guest".
 - On real inputs the daemon in a guest is often at the pace of
   `Throttled`, so the scenario of the idle pace gives it neutral
   inputs.
-- No scenario of the suite asks for the Internet yet: no Google
-  sign-in in a scenario.
+- No scenario signs in on the page of Google: the scenarios of
+  `--drive` get the sign-in from the CLI.
 - Gatekeeper and System Integrity Protection are off in the image, and
   a local build is signed ad hoc, so the trust chain is not tested.
 - One macOS: the newest that Tart has an image for.

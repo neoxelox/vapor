@@ -5,15 +5,16 @@
 # tree that merges. The immutable releases setting of the repository
 # and the last release with an installer (both read with the
 # maintainer's gh), format, lint, the Tier 1 suite, the e2e suite once
-# per provider the harness knows, the e2e scenarios that attach a disk
-# image in a macOS guest, one soak cell of 30 minutes against Google
-# Drive, the latency cases against Google Drive, and the Tier VM suite,
-# which installs the release's installer in a macOS guest. The
-# Google Drive legs need the dedicated test account: its sign-in
-# (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth client
-# (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET), exported or in
-# .env. They never run in CI and never against a personal account. The
-# two legs in a guest need Tart and the guest image (./scripts/vm.sh --setup).
+# per provider the harness knows, the app against Google Drive in a
+# macOS guest, the e2e scenarios that attach a disk image in a macOS
+# guest, one soak cell of 30 minutes against Google Drive, the latency
+# cases against Google Drive, and the Tier VM suite, which installs the
+# release's installer in a macOS guest. The Google Drive legs need the
+# dedicated test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the
+# OAuth client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET),
+# exported or in .env. They never run in CI and never against a personal
+# account. The three legs in a guest need Tart and the guest image
+# (./scripts/vm.sh --setup).
 # A missing leg fails the gate: a release is not good to go until every
 # provider and the installed app have run.
 #
@@ -126,7 +127,12 @@ for provider in $providers; do
   "$ROOT_DIR/scripts/e2e.sh" --provider "$provider"
 done
 
-# The legs above skip these by name: no Mac of a contributor attaches a
+# The installed app with the account of the leg above: the setup, sync in
+# both directions, a sign-out, and a sign-in that Google refuses.
+step "vm --drive (the app against Google Drive, in a guest)"
+"$ROOT_DIR/scripts/vm.sh" --drive
+
+# The e2e legs skip these by name: no Mac of a contributor attaches a
 # disk image for a test. A skip in the guest fails the gate.
 step "e2e in a guest (each scenario that attaches a disk image)"
 "$ROOT_DIR/scripts/vm.sh" --e2e
@@ -153,7 +159,7 @@ step "vm (Tier VM)"
 "$ROOT_DIR/scripts/vm.sh" ${previous[@]+"${previous[@]}"}
 
 echo
-echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, and Tier VM"
+echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, and Tier VM"
 if [[ ${#previous[@]} -eq 0 ]]; then
   echo "[release] Tier VM skipped its scenarios of an update: no published release holds an installer yet"
 fi

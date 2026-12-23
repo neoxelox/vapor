@@ -681,9 +681,9 @@ fn without_secrets(
 }
 
 /// Searches `place` for secrets and removes each file that holds one,
-/// so no secret stays under `.vapor/e2e/`. Returns one line for each
+/// so no secret stays in what a run leaves. Returns one line for each
 /// finding, with the path relative to `base`.
-fn remove_leaks(place: &Path, base: &Path, guard: &SecretGuard) -> Vec<String> {
+pub fn remove_leaks(place: &Path, base: &Path, guard: &SecretGuard) -> Vec<String> {
     guard
         .scan_tree(place)
         .into_iter()
@@ -710,11 +710,12 @@ fn remove_leaks(place: &Path, base: &Path, guard: &SecretGuard) -> Vec<String> {
 }
 
 /// A Google Drive run made a folder in an account, and it has to move
-/// it to the trash also when a person stops the run. So the first
-/// SIGINT or SIGTERM only asks every wait to end; the scenarios stop
-/// their daemons and the run cleans up. A second signal ends the
-/// process at once.
-pub(crate) fn stop_on_a_signal() {
+/// it to the trash also when a person stops the run or closes its
+/// terminal. So the first SIGINT, SIGTERM, or SIGHUP only asks every wait
+/// to end; the scenarios stop their daemons and the run cleans up. A
+/// second signal ends the process at once. A SIGHUP that `nohup` turned
+/// off stays off.
+pub fn stop_on_a_signal() {
     #[cfg(unix)]
     {
         extern "C" fn on_signal(signal: libc::c_int) {
@@ -731,6 +732,9 @@ pub(crate) fn stop_on_a_signal() {
         unsafe {
             libc::signal(libc::SIGINT, handler);
             libc::signal(libc::SIGTERM, handler);
+            if libc::signal(libc::SIGHUP, handler) == libc::SIG_IGN {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
         }
     }
 }

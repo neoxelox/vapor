@@ -40,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use vapor_e2e::Failure;
+use vapor_e2e::wait::stop_requested;
 
 use crate::host::{self, Printed, ThisMac};
 use crate::tart::{MAX_MACOS_GUESTS, Store, VM_PREFIX, Vm};
@@ -955,6 +956,11 @@ impl<S: Store, P: Processes> Claim<'_, S, P> {
         let mut patience = Patience::new(self.places.wait);
         let mut said: Option<String> = None;
         loop {
+            if stop_requested() {
+                return Err(Failure::new(format!(
+                    "{NO_PLACE} `{name}`: the run was stopped while it waited"
+                )));
+            }
             let blocker = match self.places.look(self.place, self.asked)? {
                 Ok(locked) => return Ok(locked),
                 Err(blocker) => blocker,

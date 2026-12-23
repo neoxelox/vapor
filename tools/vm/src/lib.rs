@@ -11,6 +11,7 @@
 //!
 //! Process doc: `docs/development/vm-verification.md`.
 
+pub mod account;
 pub mod app_contract;
 pub mod e2e;
 pub mod guest;

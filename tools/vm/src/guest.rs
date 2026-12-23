@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use vapor_e2e::wait::stop_requested;
 use vapor_e2e::{Failure, ensure};
 
 use crate::host::Running;
@@ -73,12 +74,33 @@ pub fn guest_results() -> String {
 pub enum Session {
     /// A guest of a run: it has no window, and it ends with the run.
     Run,
+    /// The same with a route to the Internet, for the scenarios that
+    /// run against a real cloud provider.
+    RunWithInternet,
     /// A guest for a person. It has no time limit: it stays up until
     /// someone stops it, also after the harness and the process that
     /// started the harness are gone. With `window`, Tart shows its
     /// screen on the host. With `internet`, it has a route to the
     /// Internet, to test what needs it, such as a real cloud provider.
     Manual { window: bool, internet: bool },
+}
+
+/// `script` with the `PATH` of a guest.
+fn with_path(script: &str) -> String {
+    format!("export PATH={GUEST_PATH}; {script}")
+}
+
+/// What a script printed, or the failure of one that ended with a
+/// non-zero status.
+fn succeeded(script: &str, output: &Output) -> Result<String, Failure> {
+    ensure!(
+        output.status.success(),
+        "in the guest, `{script}` ended with {}: {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub struct Guest {
@@ -154,6 +176,7 @@ impl Guest {
         ];
         let (window, internet, detached) = match self.session {
             Session::Run => (false, false, false),
+            Session::RunWithInternet => (false, true, false),
             Session::Manual { window, internet } => (window, internet, true),
         };
         self.child = Some(
@@ -184,6 +207,9 @@ impl Guest {
         });
         if let Some(status) = exited {
             return Err(self.ended_early(status));
+        }
+        if stop_requested() {
+            return over;
         }
         if over.is_err() {
             println!(
@@ -279,23 +305,27 @@ impl Guest {
     /// Like [`Guest::sh`], for a script that needs more or less time
     /// than a command gets by default.
     pub fn sh_within(&self, script: &str, timeout: Duration) -> Result<Output, Failure> {
-        let script = format!("export PATH={GUEST_PATH}; {script}");
         self.tart
-            .exec(&self.name, &["/bin/sh", "-c", &script], timeout)
+            .exec(&self.name, &["/bin/sh", "-c", &with_path(script)], timeout)
     }
 
     /// Like [`Guest::sh`], but a non-zero exit is a failure that quotes
     /// the script's output. Returns standard output.
     pub fn sh_ok(&self, script: &str) -> Result<String, Failure> {
-        let output = self.sh(script)?;
-        ensure!(
-            output.status.success(),
-            "in the guest, `{script}` ended with {}: {} {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout).trim(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        succeeded(script, &self.sh(script)?)
+    }
+
+    /// Like [`Guest::sh_ok`], for a script that reads `input` from its
+    /// standard input. A secret goes into a guest this way only. The
+    /// failure quotes the script and what it printed, never the input.
+    pub fn sh_with_input(&self, script: &str, input: &str) -> Result<String, Failure> {
+        let output = self.tart.exec_with_input(
+            &self.name,
+            &["/bin/sh", "-c", &with_path(script)],
+            input,
+            COMMAND_TIMEOUT,
+        )?;
+        succeeded(script, &output)
     }
 
     /// Whether `script` exits with zero in the guest.

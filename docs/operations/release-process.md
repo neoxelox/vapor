@@ -311,6 +311,9 @@ tests is the tree that merges, and the tag step checks it.
      takes it from the environment at run time. Each sandbox gets a
      secret store of its own in the memory of the harness
      (`docs/development/e2e-verification.md`, "Google Drive mode").
+     Then the installed app runs against the same account in a macOS
+     guest (`./scripts/vm.sh --drive`,
+     `docs/development/vm-verification.md`, "Google Drive").
      Then the scenarios that attach a disk image run in a macOS guest
      (`./scripts/vm.sh --e2e`), because the e2e legs before it skip them
      on a contributor's Mac. A scenario that is skipped in the guest
@@ -533,7 +536,7 @@ see a release that a person deleted. So the rules are:
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, `format`, `lint`, `test`, e2e for every provider, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the Google Drive latency cases, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.

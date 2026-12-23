@@ -120,13 +120,13 @@ const BACK: &str = "id=setup.back";
 const NAME: &str = "id=setup.name";
 const SIGN_IN: &str = "id=setup.sign-in";
 const SIGN_IN_STATE: &str = "id=setup.sign-in-state";
-const LOCAL_PATH: &str = "id=setup.local-path";
+pub(super) const LOCAL_PATH: &str = "id=setup.local-path";
 const CHOOSE_LOCAL: &str = "id=setup.choose-local";
-const LOCAL_RESULT: &str = "id=setup.local-result";
+pub(super) const LOCAL_RESULT: &str = "id=setup.local-result";
 const CHECK_CLOUD_AGAIN: &str = "id=setup.check-cloud-again";
 pub(super) const CLOUD_PATH: &str = "id=setup.cloud-path";
 pub(super) const CLOUD_RESULT: &str = "id=setup.cloud-result";
-const ADVANCED: &str = "id=setup.advanced";
+pub(super) const ADVANCED: &str = "id=setup.advanced";
 const SUMMARY_MODE: &str = "id=setup.summary-mode";
 const START_AT_LOGIN: &str = "id=setup.start-at-login";
 const USE_TWO_WAY: &str = "id=setup.use-two-way";
@@ -220,7 +220,7 @@ pub(super) fn wait_window(ctx: &Ctx) -> Result<Node, Failure> {
 }
 
 /// Opens the setup from the menu, as on an install with no profile.
-fn open_from_the_menu(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn open_from_the_menu(ctx: &Ctx) -> Result<(), Failure> {
     ctx.click_menu_item(MENU_STATE_ACTION)?;
     wait_window(ctx).map(drop)
 }
@@ -251,7 +251,7 @@ pub(super) fn set_folder(
     wait_shows(ctx, result_field, result).map(drop)
 }
 
-fn is_new(ctx: &Ctx, path: &str) -> Result<String, Failure> {
+pub(super) fn is_new(ctx: &Ctx, path: &str) -> Result<String, Failure> {
     text(ctx, "setup_folder_new_format", &[path])
 }
 
@@ -281,7 +281,7 @@ fn nothing_set_up(ctx: &Ctx) -> Result<(), Failure> {
 
 /// Presses Start, or Add Profile, and waits until the setup window
 /// went and the main window shows.
-fn start(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn start(ctx: &Ctx) -> Result<(), Failure> {
     go_on(ctx)?;
     wait_until(
         START_TIMEOUT,
@@ -300,7 +300,7 @@ fn start(ctx: &Ctx) -> Result<(), Failure> {
 }
 
 /// The profiles that `vapor profiles list --json` names.
-fn profiles(ctx: &Ctx) -> Result<Vec<Value>, Failure> {
+pub(super) fn profiles(ctx: &Ctx) -> Result<Vec<Value>, Failure> {
     let list: Value = serde_json::from_str(&ctx.vapor_ok("profiles list --json")?)?;
     Ok(list["profiles"].as_array().cloned().unwrap_or_default())
 }

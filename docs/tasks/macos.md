@@ -91,16 +91,6 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 `docs/architecture/testing-strategy.md`. macOS-specific scope lives in
 `docs/plans/macos.md §7.1`.
 
-- [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
-      guest can have the Internet (`./scripts/vm.sh --guest
-      --internet`), and a run of the suite cannot. A Google Drive leg
-      needs the dedicated test account and a folder of its own for
-      each run. The sign-in no longer needs a person each time: the
-      token of the account is in the gitignored `.env` as
-      `VAPOR_E2E_GDRIVE_TOKEN` (`docs/development/e2e-verification.md`), and `vapor auth login
-      --token -` takes it inside a guest. Decide with the
-      owner whether it is a leg of `./scripts/release.sh` next to the
-      Drive leg of Tier E2E (`./scripts/e2e.sh --provider gdrive`).
 - [ ] MT-13 The test by hand of what no guest can show. It is one of
       the last tasks of the Mac app: the owner does it one time, on a
       Mac of their own, when almost all of the other tasks are done, so

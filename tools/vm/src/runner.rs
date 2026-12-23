@@ -16,9 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vapor_e2e::report::Verdict;
-use vapor_e2e::wait::wait_until;
+use vapor_e2e::wait::{stop_requested, wait_until};
 use vapor_e2e::{Failure, ensure};
 
+use crate::account::TestAccount;
 use crate::e2e;
 use crate::guest::{Guest, Session, guest_results, guest_stage};
 use crate::host::Load;
@@ -109,6 +110,8 @@ pub struct RunOptions {
     pub wait: Duration,
     /// The installer of an older build, for the scenarios of an update.
     pub previous: Option<PathBuf>,
+    /// Run the scenarios against Google Drive, and no other.
+    pub drive: bool,
 }
 
 /// Reads the value of `--previous`: an installer file on this Mac. The
@@ -580,6 +583,10 @@ pub(crate) fn start_guest<P: Processes>(
 /// Puts Vapor in a shared guest into a start state: no trace of an
 /// earlier scenario, then the app started the way a user starts it.
 fn reset(ctx: &Ctx, start: Start) -> Result<(), Failure> {
+    if ctx.account.is_some() {
+        // The sign-in is in the keychain, which the lines below leave.
+        let _ = ctx.vapor("auth logout");
+    }
     // End the app first, so it cannot start the service again, then
     // remove the service and everything Vapor wrote.
     ctx.guest.sh_ok(&format!(
@@ -676,6 +683,7 @@ fn run_scenario(
     copy: &Copy,
     build: &Build,
     video: bool,
+    account: Option<&TestAccount>,
 ) -> ScenarioResult {
     let started = Instant::now();
     let slug = scenario.slug();
@@ -703,8 +711,10 @@ fn run_scenario(
         }
     };
     ctx.record_video = video;
+    ctx.account = account;
     let outcome = match scenario.guest {
         GuestKind::Shared(start) => reset(&ctx, start),
+        GuestKind::Drive => reset(&ctx, Start::Unconfigured),
         GuestKind::Fresh | GuestKind::Update => Ok(()),
     }
     .and_then(|()| {
@@ -726,6 +736,9 @@ fn run_scenario(
         result.reasons.append(&mut ctx.lost_videos);
     }
     result.notes = std::mem::take(&mut ctx.notes);
+    if let Some(account) = account {
+        account.clean(&mut result);
+    }
     result.seconds = started.elapsed().as_secs_f64();
     println!("[vm] {}", result.line());
     result
@@ -740,6 +753,8 @@ struct Run<'a> {
     keep: bool,
     video: bool,
     places: &'a TartPlaces,
+    /// The test account of a run with `--drive`.
+    account: Option<&'a TestAccount>,
 }
 
 /// The claim of a group of scenarios on its place, or `None` for a
@@ -771,21 +786,29 @@ impl Run<'_> {
         false
     }
 
-    /// The scenarios of the installed app, in one guest, in turn.
+    /// The scenarios of the installed app, in one guest, in turn. In a
+    /// run with `--drive` that guest has a route to the Internet.
     fn shared(&self, scenarios: &[Scenario], claim: GroupClaim<'_>) -> Vec<ScenarioResult> {
         let Some(claim) = claim else {
             return Vec::new();
         };
         let name = self.guest_name("shared");
+        let session = match self.account {
+            Some(_) => Session::RunWithInternet,
+            None => Session::Run,
+        };
         let started = ensure_prepared(&claim, self.paths)
-            .and_then(|()| start_guest(&claim, &name, self.paths, self.dir, Session::Run))
+            .and_then(|()| start_guest(&claim, &name, self.paths, self.dir, session))
             .and_then(|mut guest| {
                 let installed = guest
                     .sh_ok(&format!(
                         "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
                         guest_stage()
                     ))
-                    .and_then(|_| allow_notifications(&mut guest, self.copy, self.build));
+                    // Before the first start of the app, which takes the
+                    // client from its environment.
+                    .and_then(|_| self.account.map_or(Ok(()), |it| it.give_client(&guest)))
+                    .and_then(|()| allow_notifications(&mut guest, self.copy, self.build));
                 match installed {
                     Ok(_) => Ok(guest),
                     Err(failure) => {
@@ -798,21 +821,29 @@ impl Run<'_> {
         let mut guest = match started {
             Ok(guest) => guest,
             Err(failure) => {
+                let reason = format!("the shared guest did not come up: {failure}");
+                let reason = self.account.map_or(reason.clone(), |it| it.scrub(&reason));
                 return scenarios
                     .iter()
-                    .map(|scenario| {
-                        failed(
-                            scenario,
-                            format!("the shared guest did not come up: {failure}"),
-                            self.dir,
-                        )
-                    })
+                    .map(|scenario| failed(scenario, reason.clone(), self.dir))
                     .collect();
             }
         };
         let results: Vec<ScenarioResult> = scenarios
             .iter()
-            .map(|scenario| run_scenario(scenario, &mut guest, self.copy, self.build, self.video))
+            .map(|scenario| {
+                if stop_requested() {
+                    return failed(scenario, "not run: the run was stopped".into(), self.dir);
+                }
+                run_scenario(
+                    scenario,
+                    &mut guest,
+                    self.copy,
+                    self.build,
+                    self.video,
+                    self.account,
+                )
+            })
             .collect();
         let any_failed = results.iter().any(|result| result.verdict.is_red());
         if self.finish(guest, any_failed) {
@@ -869,8 +900,14 @@ impl Run<'_> {
                 let name = self.guest_name(scenario.id);
                 match start_guest(&claim, &name, self.paths, self.dir, Session::Run) {
                     Ok(mut guest) => {
-                        let result =
-                            run_scenario(scenario, &mut guest, self.copy, self.build, self.video);
+                        let result = run_scenario(
+                            scenario,
+                            &mut guest,
+                            self.copy,
+                            self.build,
+                            self.video,
+                            None,
+                        );
                         if self.finish(guest, result.verdict.is_red()) {
                             kept = Some(name);
                         }
@@ -896,24 +933,35 @@ impl Run<'_> {
     }
 }
 
-fn select(only: &[String]) -> Result<Vec<Scenario>, Failure> {
+/// The scenarios of a run. The ones against Google Drive use an account
+/// and the Internet, so they run with `drive` only, and alone.
+fn select(only: &[String], drive: bool) -> Result<Vec<Scenario>, Failure> {
     let all = scenarios::all();
-    if only.is_empty() {
-        return Ok(all);
-    }
+    let is = |scenario: &Scenario, wanted: &str| {
+        scenario.id.eq_ignore_ascii_case(wanted) || scenario.name == wanted
+    };
     for wanted in only {
+        let Some(scenario) = all.iter().find(|scenario| is(scenario, wanted)) else {
+            return Err(Failure::new(format!(
+                "no scenario has the id or the name `{wanted}`; see --list"
+            )));
+        };
+        let needs_drive = scenario.guest == GuestKind::Drive;
         ensure!(
-            all.iter()
-                .any(|scenario| scenario.id.eq_ignore_ascii_case(wanted) || scenario.name == wanted),
-            "no scenario has the id or the name `{wanted}`; see --list"
+            needs_drive == drive,
+            "{} {}",
+            scenario.id,
+            if needs_drive {
+                "runs against Google Drive with the test account: add --drive"
+            } else {
+                "does not run against Google Drive: run it with no --drive"
+            }
         );
     }
     Ok(all
         .into_iter()
-        .filter(|scenario| {
-            only.iter()
-                .any(|wanted| scenario.id.eq_ignore_ascii_case(wanted) || scenario.name == wanted)
-        })
+        .filter(|scenario| (scenario.guest == GuestKind::Drive) == drive)
+        .filter(|scenario| only.is_empty() || only.iter().any(|wanted| is(scenario, wanted)))
         .collect())
 }
 
@@ -940,13 +988,23 @@ pub(crate) fn guest_left<P: Processes>(
         Ok(left) => format!("the run left these VMs: {}", left.join(", ")),
         Err(failure) => format!("nothing says whether the run left a VM: {failure}"),
     };
+    Some(fault_of_the_run(
+        "no-guest-left",
+        "a run deletes every guest it made",
+        vec![reason],
+        dir,
+    ))
+}
+
+/// The failure of the run itself and of no scenario, with its line.
+fn fault_of_the_run(name: &str, proves: &str, reasons: Vec<String>, dir: &Path) -> ScenarioResult {
     let load = Load::now();
     let result = ScenarioResult {
         id: "VM".to_string(),
-        name: "no-guest-left".to_string(),
-        proves: "a run deletes every guest it made".to_string(),
+        name: name.to_string(),
+        proves: proves.to_string(),
         verdict: Verdict::Fail,
-        reasons: vec![reason],
+        reasons,
         seconds: 0.0,
         load_at_start: load,
         load_at_end: load,
@@ -954,7 +1012,7 @@ pub(crate) fn guest_left<P: Processes>(
         notes: Vec::new(),
     };
     println!("[vm] {}", result.line());
-    Some(result)
+    result
 }
 
 pub(crate) fn run_id() -> String {
@@ -971,16 +1029,23 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let paths = Paths::new(&options.repo_root)?;
     check_host()?;
     check_image()?;
-    let selected = select(&options.only)?;
+    let selected = select(&options.only, options.drive)?;
     let copy = Copy::load(&options.repo_root)?;
     let build = Build::load(&options.repo_root)?;
     stage(&paths, options.previous.as_deref())?;
+    let id = run_id();
+    // Before the run asks for a place: a sign-in that is missing or over
+    // ends it here.
+    let account = options
+        .drive
+        .then(|| TestAccount::open(&options.repo_root, &id))
+        .transpose()?;
     let (selected, cannot): (Vec<Scenario>, Vec<Scenario>) = selected
         .into_iter()
         .partition(|scenario| can_run(scenario, options.previous.is_some()));
     let (shared, fresh): (Vec<Scenario>, Vec<Scenario>) = selected
         .iter()
-        .partition(|scenario| matches!(scenario.guest, GuestKind::Shared(_)));
+        .partition(|scenario| matches!(scenario.guest, GuestKind::Shared(_) | GuestKind::Drive));
     // The run asks for its places before anything else in the store:
     // from here it has its turn, and a clean of another checkout
     // leaves the prepared guests for it.
@@ -992,7 +1057,6 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let fresh_claim = ask(Place::Fresh, &fresh)?;
     remove_ended_guests(&paths, &places)?;
 
-    let id = run_id();
     let dir = paths.vm_root.join(format!("run-{id}"));
     fs::create_dir_all(&dir)?;
     println!(
@@ -1021,6 +1085,7 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         keep: options.keep,
         video: options.video,
         places: &places,
+        account: account.as_ref(),
     };
     // The two groups run side by side; each waits for its own place,
     // and gives it back when its last scenario ended.
@@ -1037,6 +1102,18 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     });
     results.extend(not_run);
     results.sort_by(|a, b| a.id.cmp(&b.id));
+
+    if let Some(account) = &account {
+        let faults = account.close(&dir);
+        if !faults.is_empty() {
+            results.push(fault_of_the_run(
+                "account-closed",
+                "a run leaves no folder in the test account and nothing of its sign-in on this Mac",
+                faults,
+                &dir,
+            ));
+        }
+    }
 
     // A run leaves no VM of its own, except a guest that --keep asked for.
     let kept = options.keep && results.iter().any(|result| result.verdict.is_red());
@@ -1294,6 +1371,25 @@ mod tests {
     }
 
     #[test]
+    fn a_scenario_against_google_drive_runs_with_its_option_only() {
+        let is_drive = |scenario: &Scenario| scenario.guest == GuestKind::Drive;
+        let suite = select(&[], false).expect("a selection");
+        assert!(!suite.is_empty() && !suite.iter().any(is_drive));
+        let drive = select(&[], true).expect("a selection");
+        assert!(!drive.is_empty() && drive.iter().all(is_drive));
+        assert_eq!(suite.len() + drive.len(), scenarios::all().len());
+
+        let (one, other) = (drive[0].name.to_string(), suite[0].id.to_string());
+        let named = select(std::slice::from_ref(&one), true).expect("a selection");
+        assert_eq!(named.len(), 1);
+        let failure = select(&[one], false).expect_err("no account in this run");
+        assert!(failure.message.contains("add --drive"), "{failure}");
+        let failure = select(&[other], true).expect_err("not against Google Drive");
+        assert!(failure.message.contains("no --drive"), "{failure}");
+        assert!(select(&["V0".to_string()], false).is_err());
+    }
+
+    #[test]
     fn the_line_of_a_failure_names_the_load_of_the_host() {
         let mut result = ScenarioResult {
             id: "V02".to_string(),
@@ -1409,6 +1505,39 @@ mod tests_on_a_stand_in {
     }
 
     const GUEST: &str = "vapor-vm-00000001-run-1-1-shared";
+
+    #[test]
+    fn a_secret_reaches_a_guest_on_the_input_of_a_command_and_in_no_argument() {
+        const SECRET: &str = "fixture-refresh-token";
+        let desk = Desk::with_prepared_guests();
+        let places = desk.places(1);
+        let claim = places.ask(Place::Shared).expect("asks");
+        let guest = start_guest(
+            &claim,
+            GUEST,
+            &desk.paths(1),
+            desk.results(),
+            Session::RunWithInternet,
+        )
+        .expect("the guest starts");
+        guest.sh_with_input("cat", SECRET).expect("the script ends");
+
+        let run = &desk.mac.calls("run")[0].arguments;
+        assert!(!run.iter().any(|argument| argument == "--net-host"));
+        assert!(run.iter().any(|argument| argument == "--no-graphics"));
+        let calls = desk.mac.calls("exec");
+        let with_input: Vec<_> = calls.iter().filter(|call| !call.input.is_empty()).collect();
+        let [call] = &with_input[..] else {
+            panic!("one call has an input, not {}", with_input.len());
+        };
+        assert_eq!(call.input, SECRET);
+        assert_eq!(call.arguments[..3], ["exec", "-i", GUEST]);
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.arguments.concat().contains(SECRET))
+        );
+    }
 
     #[test]
     fn a_start_keeps_the_lock_for_its_moment_and_not_until_the_guest_is_up() {
@@ -1682,7 +1811,7 @@ mod tests_on_a_stand_in {
         let claim = places.ask(Place::Fresh).expect("asks");
         let mut guest = start_guest(&claim, GUEST, &desk.paths(1), desk.results(), Session::Run)
             .expect("the guest starts");
-        run_scenario(&scenario, &mut guest, &copy, &build, video)
+        run_scenario(&scenario, &mut guest, &copy, &build, video, None)
     }
 
     #[test]

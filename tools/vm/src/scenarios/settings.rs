@@ -41,7 +41,7 @@ const MODE_WAITS: &str = "id=settings.profile.mode-waits";
 const USE_TWO_WAY: &str = "id=settings.profile.use-two-way";
 const MIRROR_OVERWRITTEN: &str = "id=settings.profile.mirror-overwritten";
 const MIRROR_REMOVED: &str = "id=settings.profile.mirror-removed";
-const ACCOUNT: &str = "id=settings.profile.account";
+pub(super) const ACCOUNT: &str = "id=settings.profile.account";
 const SIGN_IN: &str = "id=settings.profile.sign-in";
 const LOCAL_FOLDER: &str = "id=settings.profile.local-folder";
 const CHANGE_LOCAL: &str = "id=settings.profile.local-folder.change";
@@ -51,10 +51,10 @@ pub(super) const ADD_PROFILE: &str = "id=settings.profiles.add";
 const REMOVE_PROFILE: &str = "id=settings.profile.remove";
 const REMOVED: &str = "id=settings.profile.removed";
 /// What the Profiles tab asks, which macOS puts over the window.
-const QUESTION: &str = "role=AXSheet";
-const CONFIRM: &str = "id=settings.profile.confirm";
+pub(super) const QUESTION: &str = "role=AXSheet";
+pub(super) const CONFIRM: &str = "id=settings.profile.confirm";
 const ENABLE_MODE: &str = "id=settings.profile.enable-mode";
-const CANCEL: &str = "id=settings.profile.cancel";
+pub(super) const CANCEL: &str = "id=settings.profile.cancel";
 /// The folder panel of macOS, a sheet on the window too.
 const FOLDER_PANEL: &str = "role=AXSheet";
 /// The button of the folder panel that chooses. Its title is the text

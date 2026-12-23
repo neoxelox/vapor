@@ -18,6 +18,7 @@ use vapor_shared::constants::runtime::{
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 use vapor_shared::constants::throttle_state;
 
+use crate::account::TestAccount;
 use crate::guest::{Guest, guest_results, guest_stage};
 use crate::ui::{self, Node, Ui};
 
@@ -78,6 +79,11 @@ pub enum GuestKind {
     Update,
     /// The guest that scenarios of the installed app share, in turn.
     Shared(Start),
+    /// The guest that the scenarios against Google Drive share, in turn.
+    /// It is a shared guest with no profile that has a route to the
+    /// Internet and a client of Google Drive. Only a run with `--drive`
+    /// has it, and that run has no other guest.
+    Drive,
 }
 
 pub type ScenarioFn = fn(&mut Ctx) -> Result<(), Failure>;
@@ -148,6 +154,9 @@ impl Build {
     }
 }
 
+/// The file with the controls of the screen that a scenario failed at.
+pub const CONTROLS: &str = "controls.json";
+
 /// How the line about the end of the screen recorder starts.
 pub const RECORDER_ENDED: &str = "it ended at";
 /// How that line ends for a recorder that wrote its file.
@@ -195,6 +204,8 @@ pub struct Ctx<'a> {
     /// driver.
     pub click_hold: Option<Duration>,
     pub notes: Vec<String>,
+    /// The test account of a run with `--drive`.
+    pub account: Option<&'a TestAccount>,
 }
 
 impl<'a> Ctx<'a> {
@@ -220,6 +231,7 @@ impl<'a> Ctx<'a> {
             lost_videos: Vec::new(),
             click_hold: None,
             notes: Vec::new(),
+            account: None,
         })
     }
 
@@ -356,7 +368,7 @@ impl<'a> Ctx<'a> {
             .map(drop)
     }
 
-    /// Writes every control of the app to `controls.json`, for a
+    /// Writes every control of the app to [`CONTROLS`], for a
     /// reader of a failure.
     pub fn dump_controls(&self) {
         if let Ok(nodes) = self.app().tree() {
@@ -371,7 +383,7 @@ impl<'a> Ctx<'a> {
                 })
                 .collect();
             if let Ok(text) = serde_json::to_string_pretty(&lines) {
-                let _ = fs::write(self.host_dir.join("controls.json"), text);
+                let _ = fs::write(self.host_dir.join(CONTROLS), text);
             }
         }
     }

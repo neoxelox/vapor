@@ -504,7 +504,10 @@ The tier proves how the installed app behaves. It does not judge how a
 screen looks: the project owner does that from the screenshots. It also
 runs the launchd round trip of Tier E2E in a guest, and with
 `./scripts/vm.sh --e2e` each scenario of Tier E2E that attaches a disk
-image. A contributor's Mac must never run either. Full process and scenario catalog:
+image. A contributor's Mac must never run either. With
+`./scripts/vm.sh --drive` it runs the app against the real Google Drive,
+with the dedicated test account and never in a normal run. Full process
+and scenario catalog:
 `docs/development/vm-verification.md`; policy summary: `AGENTS.md §9.9`.
 
 A few unit tests need a real disk that is mounted in a folder at one
