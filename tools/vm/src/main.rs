@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use vapor_vm::e2e::{self, E2eOptions};
 use vapor_vm::places::DEFAULT_WAIT;
 use vapor_vm::runner::{self, RunOptions};
 use vapor_vm::scenario::GuestKind;
@@ -54,6 +55,18 @@ enum Cmd {
         /// one. Without it that scenario is a skip.
         #[arg(long, value_name = "INSTALLER", value_parser = runner::previous_installer)]
         previous: Option<PathBuf>,
+    },
+    /// Run scenarios of Tier E2E in a guest. With no `--only`: each one
+    /// that attaches a disk image, which no Mac of a contributor runs.
+    E2e {
+        /// Scenario ids or names of Tier E2E (repeatable,
+        /// comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// How many seconds the guest waits for its place behind a
+        /// guest that no run owns. A wait behind a run has no limit.
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_WAIT.as_secs())]
+        wait: u64,
     },
     /// List the scenarios with the guest each one needs.
     List,
@@ -122,6 +135,11 @@ fn main() -> ExitCode {
             json,
             wait: Duration::from_secs(wait),
             previous,
+        }),
+        Cmd::E2e { only, wait } => e2e::run(&E2eOptions {
+            repo_root,
+            only,
+            wait: Duration::from_secs(wait),
         }),
         Cmd::List => {
             for scenario in scenarios::all() {

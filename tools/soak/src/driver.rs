@@ -306,7 +306,14 @@ impl Driver {
         }
         needs
             .into_iter()
-            .filter_map(|need| host.check(need).err())
+            .filter_map(|need| {
+                let reason = host.check(need).err()?;
+                Some(if need == Need::DiskImage {
+                    format!("{reason}. The soak workflow runs a cell with a disk image, on a GitHub-hosted runner")
+                } else {
+                    reason
+                })
+            })
             .collect()
     }
 

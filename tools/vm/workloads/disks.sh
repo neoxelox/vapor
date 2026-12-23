@@ -2,8 +2,8 @@
 # disks: runs the tests that attach real disk images (`in_a_guest`) in
 # the manual guest of this checkout. Runs on the host: it builds the
 # test binaries, puts them where the guest sees them, and runs them
-# there. The tests make, attach, and detach images, and refuse to run
-# where the read-only share of a guest is missing.
+# there. The tests make, attach, and detach images, and refuse to run on
+# a Mac that is not a virtual machine.
 #
 #   ./scripts/vm.sh --guest --second
 #   tools/vm/workloads/disks.sh

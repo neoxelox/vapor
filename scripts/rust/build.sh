@@ -45,6 +45,20 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
     exit 1
   fi
 
+  # The crate that tells a virtual Mac from the Mac of a person is for
+  # tests and harnesses. `vapor` and `vapord` must not link it.
+  shipped_crates="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-cli -p vapor-daemon \
+    -e no-dev --prefix none)"
+  if ! grep -q '^vapor-platform ' <<<"$shipped_crates"; then
+    echo "[rust-build] vapor-platform is not among the crates of vapor and vapord: the check of them found nothing." >&2
+    exit 1
+  fi
+  if grep -q '^vapor-virtual-mac ' <<<"$shipped_crates"; then
+    echo "[rust-build] vapor or vapord depends on vapor-virtual-mac, a crate of the tests." >&2
+    echo "[rust-build] Name it under [dev-dependencies] only." >&2
+    exit 1
+  fi
+
   echo "[rust-build] cargo build --workspace --release"
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
 

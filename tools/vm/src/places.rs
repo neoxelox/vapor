@@ -16,10 +16,10 @@
 //! guest exists. Among the processes that wait for a place, the one
 //! that asked first gets it.
 //!
-//! A look at the store opens the disk image of every guest that does
-//! not run, and a guest cannot start while something has its disk image
-//! open. So each look has the lock, and only the process that is next
-//! for a place looks at the store. The others read the list.
+//! A look reads the files of the store and opens no disk image. It has
+//! the lock, so no guest is between its clone and its start then, and
+//! only the process that is next for a place looks. The others read the
+//! list.
 //!
 //! A prepared guest, which the others are cloned from, is made in its
 //! own place like any other guest, so it waits for its turn too, and it
@@ -63,8 +63,7 @@ pub fn is_no_place(failure: &Failure) -> bool {
 /// list says that the place is free.
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
 /// The same where only the store can say it, behind a guest that no
-/// run owns. Tart attaches each disk image that it reads, which takes
-/// most of a second for each guest.
+/// run owns. Such a guest can stay for hours.
 const STORE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A look takes the lock for a moment, and a start or a stop of a
@@ -798,8 +797,8 @@ fn blocked_in_store(
     }
 
     // Apple's limit counts every macOS guest, also one that is not of
-    // the tier. A guest of the tier runs macOS; for another VM Tart is
-    // asked.
+    // the tier. A guest of the tier runs macOS; for another VM its files
+    // say it.
     let running: Vec<&Vm> = vms
         .iter()
         .filter(|vm| vm.is_running() && (vm.is_ours() || macos(&vm.name)))
@@ -1057,7 +1056,7 @@ mod tests {
     struct Store0 {
         vms: RefCell<Vec<Vm>>,
         linux: RefCell<Vec<String>>,
-        /// Whether `tart list` fails now.
+        /// Whether a look at the store fails now.
         blind: RefCell<bool>,
         /// How often someone looked at the store.
         looks: Cell<usize>,
@@ -1668,7 +1667,7 @@ mod tests {
         let run = mac.process(1, "/work/a");
         let claim = run.ask_at(Place::Shared, 10).expect("asks");
 
-        // One `tart list` fails. Nothing is cloned, and the wait has
+        // One look fails. Nothing is cloned, and the wait has
         // its limit.
         *mac.store.blind.borrow_mut() = true;
         let waiting = look(&claim, "vapor-vm-aaaaaaaa-run-1-1-shared");

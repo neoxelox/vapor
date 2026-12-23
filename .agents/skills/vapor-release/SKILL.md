@@ -25,9 +25,9 @@ form; the runbook wins on any disagreement.
 4. `./scripts/release.sh` green on the release commit, on its branch,
    before the push: the immutable releases setting of the repository,
    the installer of the last release, the format check, lint, Tier 1,
-   the e2e suite once per provider, one soak cell of 30 minutes against
-   Google Drive, the latency cases against Google Drive, and the Tier VM
-   suite.
+   the e2e suite once per provider, the e2e scenarios with a disk image
+   in a guest, one soak cell of 30 minutes against Google Drive, the
+   latency cases against Google Drive, and the Tier VM suite.
    The setting comes first and needs the `gh` sign-in of an admin. When
    it is off, stop and tell the owner: only the owner asks for a change
    of a setting. When a published release holds an installer, the gate
@@ -35,9 +35,11 @@ form; the runbook wins on any disagreement.
    (`./scripts/release.sh --previous <installer>`). Without the file it
    stops and prints the commands that download it and start the gate
    again. While no published release holds one, the last line of the
-   gate names the skip. Tier VM is the last leg and needs Tart and the
-   guest image on this Mac: check `./scripts/vm.sh --list` and
-   `tart list --source oci` before the gate starts (`vapor-vm`). The
+   gate names the skip. Tier VM is the last leg. It and the leg of the
+   e2e scenarios with a disk image (`./scripts/vm.sh --e2e`) need Tart
+   and the guest image on this Mac: check `tart --version` and
+   `ls ~/.tart/cache/OCIs/ghcr.io/cirruslabs` before the gate starts
+   (`vapor-vm`). The
    Google Drive leg of the e2e suite runs here, with the dedicated test
    account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
    client, exported or in `.env`. The gate asks Google before it runs a leg, and

@@ -11,6 +11,7 @@ members = [
   "tools/fuzz",
   "tools/notices",
   "tools/soak",
+  "tools/virtual-mac",
   "tools/vm",
 ]
 resolver = "2"

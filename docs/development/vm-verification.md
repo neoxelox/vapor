@@ -152,6 +152,7 @@ sees what changed.
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143
+./scripts/vm.sh --e2e              # the scenarios of Tier E2E that attach a disk image
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
 ./scripts/vm.sh --list             # the catalog
 ./scripts/vm.sh --clean            # delete this checkout's guests, and the prepared guests
@@ -162,6 +163,10 @@ sees what changed.
 The harness reads the options before the script builds the installer,
 so an option that it does not know ends the run at once and builds
 nothing.
+
+`--e2e` runs scenarios of Tier E2E in one fresh guest and none of this
+tier, and it builds no installer (`e2e-verification.md`, "Scenarios that
+run in a guest").
 
 The run prints one line for each scenario and ends with the path of
 `report.json`. The exit code is 0 for a green run, 1 when a scenario
@@ -346,10 +351,10 @@ for one. `tools/vm/src/places.rs` decides who gets a place:
   store, and behind a guest that no run owns it does so each 10
   seconds. A run that waits for one place does not keep another run
   from the place that is free.
-- **No look at the store without the lock.** A guest cannot start
-  while something reads its disk image, and a look at the store reads
-  the image of each guest (see "A guest whose disk is in use" below).
-  So a process keeps the lock for each look, and from the clone of its
+- **No look at the store without the lock.** So no guest is between
+  its clone and its start when a process looks. A look attaches no disk
+  image: it reads the files of the store (see "What a look costs"
+  below). A process keeps the lock for each look, and from the clone of its
   guest until Tart says that the guest is restored, 10 to 15 seconds.
   It keeps the lock also while it stops and deletes a guest, except in
   a harness that panics: that can come from work that has the lock,
@@ -357,15 +362,13 @@ for one. `tools/vm/src/places.rs` decides who gets a place:
   guest that started comes up, and while a prepared guest is made
   ready. A guest that does not say that it is restored, and does not
   answer, gives the lock back after 60 seconds.
-- **Each call of Tart has a limit**: 30 seconds for a question about
-  one VM or a setting, 60 seconds for a list, a clone, a delete, a
-  rename, or a save, and 45 seconds for a stop. A command in a guest
+- **Each call of Tart has a limit**: 30 seconds for a setting, 60
+  seconds for a clone, a delete, a rename, or a save, and 45 seconds for
+  a stop. A command in a guest
   has the limit of the step that runs it. A call over its limit ends
   with every program that it started, the failure names the call and
   the limit, and the lock is free. So one call that hangs fails the run
-  that made it and stops no other one. A list reads the disk image of
-  each guest that does not run, one after the other, so each prepared
-  guest of an earlier recipe makes it longer.
+  that made it and stops no other one.
 - **How long a wait lasts.** Behind a run of another process the wait
   has no limit: a run ends on its own. Behind a guest that no run owns
   (a manual guest, a kept guest, a macOS VM of someone else) the wait
@@ -426,7 +429,7 @@ disk image of its guest one time, about 0.5 seconds after `tart run`.
 When the two meet, the start fails, and Tart prints "Internal
 Virtualization error" and nothing about the disk. Once a guest runs it
 has the lock, and a look at it does no harm: Tart prints no size for
-it. `tart list --source oci` lists the images only and opens no guest.
+it.
 
 The log of macOS names the cause, "Cannot acquire exclusive lock, errno
 35", from the process of the VM:
@@ -444,10 +447,8 @@ and no start failed for another reason. In 12 pairs of guests nothing
 else failed a start: not two starts in one moment, not a start in the
 moment of a stop, and not one machine identifier for both.
 
-The harness keeps to the rule by itself: each of its looks at the
-guests has the lock of the tier, its check for the image asks for
-images only, and `scripts/clean.sh` and `in-guest.sh` read the names in
-the directory. A command that a person types is outside the lock. So a
+The harness keeps to the rule by itself: it calls neither command, and
+`scripts/clean.sh` and `in-guest.sh` read the names in the directory. A command that a person types is outside the lock. So a
 guest that does not start gets one more try after 2 seconds, with a
 printed line, but only when the log names the refused lock. Nothing of
 Vapor is in the guest at that point. The harness asks the log for the
@@ -457,6 +458,25 @@ one line that matches. The last line of a run counts these tries, and
 second refusal fails the scenario and names the reason. A start that
 fails for another reason, or with a log that cannot be read, gets no
 second try, and the failure quotes the last lines that Tart printed.
+
+### What a look costs
+
+A disk image that is attached is a disk of the whole Mac, so the harness
+attaches none to look at the store. It reads the files of `~/.tart`: a
+directory for each VM; a `config.json` in it, on which the `tart run` of
+the VM holds a lock; and a `state.vzvmsave` for a VM that was saved to
+disk. It asks who has the lock and takes none.
+
+This was measured on 2026-12-23 with Tart 2.42 and macOS 27.2, in the
+log of the Mac. A `tart list` attached one image for each guest that did
+not run: two for two stored guests, and 19 in three looks of the harness
+of before, with six stored guests. With the files, the start and the
+stop of a whole guest attached none, and the states were the ones that
+`tart list` gave for the same three guests.
+
+What a run still costs the Mac: `tart set --disk-size` attaches the new
+disk twice, one time for each prepared guest that is made. A clone, a
+run, a save, a stop, and a delete attached none.
 
 ### The load of the Mac
 
@@ -876,7 +896,9 @@ to be ended.
 The program registers real jobs and removes the installed app, so it
 refuses to run unless the kernel reports a hypervisor
 (`kern.hv_vmm_present` is 1) and the hardware is a virtual Mac
-(`hw.model` starts with `VirtualMac`). It reads these two values before
+(`hw.model` starts with `VirtualMac`). Each tool and test that changes
+the machine that it runs on has this one check
+(`tools/virtual-mac/src/lib.rs`). The program reads these two values before
 anything reaches launchd or the app, a read included, and the copy that
 runs as a job passes the same check. A contributor's Mac reads 0 and a
 model such as `Mac14,9`, so a run by hand ends with a refusal that

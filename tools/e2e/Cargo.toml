@@ -22,6 +22,7 @@ vapor-ipc = { path = "../../core/ipc" }
 vapor-platform = { path = "../../core/platform" }
 vapor-providers = { path = "../../core/providers" }
 vapor-shared = { path = "../../core/shared" }
+vapor-virtual-mac = { path = "../virtual-mac" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -309,6 +309,17 @@ Both decisions were built on the day they were made.
 | D22 | A manual guest can take the place of the fresh guests: `./scripts/vm.sh --guest --second`. The default stays the place of the shared guest. The name of the guest says the place (`manual-` or `manual2-`), because a run of another checkout reads the place from the name. The owner asked for a load session in one guest while another agent works on the app ("just use one mac VM ... i will be asking another coding agent to advance in the mac app frontend", 2026-11-22). The agent chose the option and its name. |
 | D23 | D23 replaces the network part of D21, of the safety contract, and of "No network in a test" below: a manual guest has a route to the Internet when it is started with `./scripts/vm.sh --guest --internet`. It is then on Tart's shared network, and it can also reach the local network of the host. Without the option every guest stays on the host-only network, and a run of the suite never has the Internet. The owner: "they should have internet access, maybe by default no, but with some flag we can enable internet in the VMs! because Vapor is a cloud sync backup app" (2026-11-22). A test with a real provider uses the dedicated test account (`AGENTS.md` §9.8). Scenarios of the suite against a real provider are open work (`docs/tasks/macos.md`). D15 of `2026-11-29-core-cli-round-four.md` replaces the part that gives the Internet to a manual guest only. |
 
+### Round 8, 2026-12-23: what a contributor's Mac never runs
+
+The owner's Mac had a kernel panic while the whole e2e suite ran on it
+next to two guests. The process that panicked was the e2e harness, and a
+scenario had attached two disk images shortly before. The cause is not
+proved.
+
+| # | Decision |
+|---|---|
+| D24 | On a contributor's Mac, Tier E2E runs only the easy scenarios: the daemon and the CLI in their sandbox. A scenario that attaches a disk image or changes a volume runs in a macOS guest. The owner: "lets just use local e2e in my own laptop for easy e2e tests; for more complex tests use the macos VMs we have" (2026-12-23). The coordinator of the project approved the shape: the harnesses ask the kernel whether the Mac is a virtual one, with no option or variable that changes the answer; such a scenario skips by name on a contributor's Mac; `./scripts/vm.sh --e2e` runs all of them in one fresh guest, chosen by their need and not by a list; the release gate has that command as a leg; and `--full` is refused by the same check. A soak cell with a disk image runs on a GitHub-hosted runner only. The harness reads the files of Tart's store and no longer calls `tart list`, which attached the disk image of each stored guest on the host. |
+
 ## Design
 
 Tier VM runs the installer of the build in a macOS guest and acts on

@@ -847,6 +847,13 @@ work once, end to end. Procedure: the `vapor-e2e` skill and
   exit codes, daemon logs, the two trees on disk, and read-only
   durable-DB queries. It runs on the host it is built on; there is no
   container target.
+- On a contributor's Mac only the easy scenarios run: the daemon and
+  the CLI in their sandbox. A scenario or a soak cell that attaches a
+  disk image or changes a volume runs in a virtual machine: a macOS
+  guest (`./scripts/vm.sh --e2e`) or a GitHub-hosted runner (owner,
+  2026-12-23). The harnesses ask the kernel whether the Mac is a
+  virtual one, skip by name when it is not, and take no option or
+  variable that changes the answer. The same check refuses `--full`.
 - Every scenario runs in its own sandbox and ends with the tree
   oracle (the local root and the cloud root hold the same files) and
   log hygiene (no ERROR line, no warning it did not declare, no failed
@@ -879,7 +886,8 @@ work once, end to end. Procedure: the `vapor-e2e` skill and
   never against the project owner's account. It runs as a leg of
   `./scripts/release.sh`, which runs the suite for every provider
   the harness knows on the release commit, before its branch is
-  pushed.
+  pushed. The scenarios with a disk image are a leg of their own
+  there, in a guest.
 - The dedicated test account is there to be used. An agent runs
   whatever a Drive check needs in it (the e2e leg, a Tier VM guest
   with the Internet, files made, moved, and removed in that account)
@@ -925,6 +933,11 @@ invariants:
   temporary directory, and in Tart's store the image and
   the prepared guests that every run clones (removed by
   `./scripts/vm.sh --clean` and `tart delete`).
+- The tier also runs what no contributor's Mac runs: the scenarios of
+  Tier E2E that attach a disk image (`./scripts/vm.sh --e2e`), the
+  tests named `in_a_guest`, and the contracts of `ServiceInstaller`
+  and `AppInstall` (owner, 2026-12-23). A test that changes the
+  machine outside its sandbox goes to a guest.
 - A run never downloads. `./scripts/vm.sh --setup` is the one command
   that uses the network (the guest image, 36 GB on disk). No script of
   the repository runs Homebrew: the contributor installs Tart by hand
@@ -1082,6 +1095,9 @@ for what is already granted nor acts on what is not.
   launch a packaged app on the host (inside
   a Tier VM guest is that tier's job),
   run `./scripts/e2e.sh --full` on a contributor machine,
+  attach a disk image or change a volume on a contributor's Mac for a
+  test, a reproduction, or a measurement (owner, 2026-12-23; a guest
+  is the place for it, §9.8),
   write to `~/.vapor` or run a test or a reproduction against it,
   use the network in a test (a Drive check with the dedicated test
   account, above, is the one exception), or run agent work on a

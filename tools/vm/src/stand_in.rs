@@ -107,6 +107,10 @@ struct State {
     recorder_status: u8,
     hangs: Option<&'static str>,
     calls: Vec<Call>,
+    /// Each look at the store: whether a process of the tier had the
+    /// lock during it. And whether the store cannot be read.
+    looks: Vec<bool>,
+    store_is_lost: bool,
     most_running: usize,
     held: Duration,
     longest_hold: Duration,
@@ -197,6 +201,17 @@ impl Mac {
     /// Lets each recorder that is stopped end with this exit status.
     pub fn fail_recordings(&self, status: u8) {
         self.state().recorder_status = status;
+    }
+
+    /// Lets nobody read the store of Tart from now on.
+    pub fn lose_store(&self) {
+        self.state().store_is_lost = true;
+    }
+
+    /// Each look at the store: whether a process of the tier had the
+    /// lock during it.
+    pub fn looks(&self) -> Vec<bool> {
+        self.state().looks.clone()
     }
 
     /// Lets nobody read the log of macOS from now on.
@@ -317,18 +332,6 @@ impl Mac {
         };
         match arguments {
             ["--version"] => Ok("2.42.0\n".to_string()),
-            ["list", "--source", source, ..] => Ok(serde_json::Value::from(
-                vms.iter()
-                    .filter(|vm| vm.source.eq_ignore_ascii_case(source))
-                    .map(|vm| {
-                        serde_json::json!({
-                            "Name": vm.name, "Source": vm.source, "State": vm.state,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .to_string()),
-            ["get", name, ..] => find(vms, name).map(|_| r#"{"OS":"darwin"}"#.to_string()),
             ["set", name, ..] => find(vms, name).map(|_| String::new()),
             ["clone", source, name] => {
                 let identifier = identifiers.get(*source).copied();
@@ -550,6 +553,28 @@ impl Host for Mac {
             mac: self.clone(),
             name,
         }))
+    }
+
+    fn vms(&self) -> Result<Vec<Vm>, String> {
+        let locked = self.is_locked();
+        let mut state = self.state();
+        state.looks.push(locked);
+        if state.store_is_lost {
+            return Err("the directory cannot be read".to_string());
+        }
+        let local = state.vms.iter().filter(|vm| vm.source == "local");
+        Ok(local.cloned().collect())
+    }
+
+    fn system(&self, name: &str) -> Option<String> {
+        let state = self.state();
+        let known = state.vms.iter().any(|vm| vm.name == name);
+        known.then(|| "darwin".to_string())
+    }
+
+    fn has_image(&self, repository: &str, digest: &str) -> bool {
+        let image = format!("{repository}@{digest}");
+        self.state().vms.iter().any(|vm| vm.name == image)
     }
 
     fn refused_disk(&self, time: Duration) -> Result<Option<String>, String> {

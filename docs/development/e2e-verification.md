@@ -40,8 +40,8 @@ Observation channels are the product's own surfaces, never test hooks:
 same types the CLI serializes), exit codes, the daemon log, and
 read-only queries against the durable state DB. The harness runs on
 the host it is built on: macOS and Linux today (the launchd round-trip
-and the disk-image scenarios are macOS-only and skip elsewhere by
-name), Windows once its native platform traits ship (until then its
+and the disk-image scenarios run on a virtual Mac only and skip
+elsewhere by name), Windows once its native platform traits ship (until then its
 daemon scenarios skip, by name). A Linux run over a macOS checkout
 works from a container with `CARGO_TARGET_DIR` pointing outside the
 host's `target/` (so the two toolchains never overwrite each other's
@@ -233,11 +233,46 @@ this OS), `unix`, `fifo`, `posix-mode`, `xattr`, `launchd` (with
 `--full`, no existing Vapor LaunchAgent, a usable `gui/<uid>` domain),
 `full`, `filesystem-provider`, `gdrive-provider`,
 `case-insensitive-fs`, `case-sensitive-fs`, `disk-image` (macOS
-`hdiutil`, used to mount a case-sensitive or tiny volume),
+`hdiutil` on a virtual Mac, used to mount a case-sensitive or tiny
+volume; see "Scenarios that run in a guest"),
 `non-utf8-names` (the sandbox filesystem accepts a file name that is
 not UTF-8: ext4 and tmpfs do, APFS refuses), `secret-store` (a sandbox
 has the secret store of the harness, which needs Unix sockets: macOS
 and Linux).
+
+### Scenarios that run in a guest
+
+A disk image that is attached is a disk of the whole machine, so a
+scenario with the need `disk-image` never runs on a contributor's Mac.
+It runs on a virtual one: a guest of Tier VM or a GitHub-hosted runner.
+From a Mac:
+
+```
+./scripts/vm.sh --e2e                  # each scenario that attaches a disk image
+./scripts/vm.sh --e2e --only S95,S96   # these, whatever they need
+```
+
+The command builds `vapor`, `vapord`, and the harness on the host, and
+no installer. It starts one fresh guest, copies the binaries to the disk
+of the guest, runs the harness there, and deletes the guest. The report
+(`e2e-report.json`), what the harness printed (`e2e-output.txt`), and
+the sandboxes of the scenarios that failed (`e2e-sandboxes.tgz`) are in
+`.vapor/vm/run-<id>/`. The exit code is 0 only when each scenario passed.
+A skip in the guest makes the run red.
+
+A scenario is chosen by its need and not by a list, so a new one with
+`Need::DiskImage` is covered with no other change.
+
+**How the harness knows.** A virtual Mac reads 1 for
+`kern.hv_vmm_present`, and its `hw.model` starts with `VirtualMac`. A
+contributor's Mac reads 0 and a model such as `Mac14,9`. The check is
+one function (`tools/virtual-mac/src/lib.rs`), and the soak driver,
+Tier VM, and the tests named `in_a_guest` use it too. No option and no
+variable changes the answer. The helper that attaches an image asks as
+well, so a scenario that forgets its need fails and attaches nothing.
+`--full` is refused by the same check, because it installs a real
+LaunchAgent. So a macOS runner of CI that ever fails the check makes its
+job red.
 
 ## Manual sandbox
 

@@ -17,6 +17,11 @@ and `test` cover them, but never ship in a release artifact.
   `docs/development/vm-verification.md`; procedure the `vapor-vm`
   skill.
 
+- `virtual-mac/`: `vapor-virtual-mac`, the one rule that tells a
+  virtual Mac from the Mac of a person. The harnesses and the tests that
+  attach a disk image, install a launchd job, or remove the installed
+  app ask it, and refuse outside a virtual machine.
+
 - `fuzz/`: `vapor-fuzz`, one fuzz target for each parser that reads
   input Vapor did not write, the corpus of each under `fuzz/corpus/`,
   the Tier 1 replay of that corpus, and the bounded run on stable.

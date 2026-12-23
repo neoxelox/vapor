@@ -37,13 +37,18 @@ Process doc: `docs/development/soak-testing.md`. Driver:
 ## Starting a run
 
 ```
-./scripts/soak.sh --duration 2h --faults all --throttle walk --cloud-image-mb 512 --release
+./scripts/soak.sh --duration 2h --faults crash,freeze,pause-resume --throttle walk --release
 ./scripts/soak.sh --duration 1h --mode pull-only --load bulk
 ./scripts/soak.sh --duration 30m --load large --faults crash
 ./scripts/soak.sh --seed 42 --duration 20m --continue-on-violation   # collect everything
 ./scripts/soak.sh --provider gdrive --duration 10m --load steady \
   --faults crash,crash-mid-transfer,freeze,pause-resume,config-reload
 ```
+
+A cell with a disk image (`--cloud-image-mb`, `--local-image-mb`) skips
+by name on a contributor's Mac, because no Mac that a person works on
+attaches a disk image for a test (owner, 2026-12-23). The disk-full
+fault needs one. `soak.yml` runs that cell on a GitHub-hosted runner.
 
 A Google Drive run refuses the faults and loads that the account
 cannot take (`disk-full`, `cloud-root-permissions`,

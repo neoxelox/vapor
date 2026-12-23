@@ -32,6 +32,8 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
   when the change also needs it.
 - While building a UI change: run the one scenario that covers it, or
   look at a manual guest.
+- For a scenario of Tier E2E that attaches a disk image
+  (`./scripts/vm.sh --e2e`), which a contributor's Mac never runs.
 - Not needed for a change that the app and the install do not show.
 
 ## Safety rules (absolute)
@@ -53,11 +55,12 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
   guests of this checkout and no other VM. Never stop or delete a VM
   by hand with `tart`: it can belong to the contributor, or to a run
   of another checkout.
-- Never type `tart list` or `tart get`. They open the disk images of
-  the guests, and a guest of any checkout cannot start while its disk
-  image is open. Use `ls ~/.tart/vms` to see which guests exist. The
-  process doc has the measurements, under "A guest whose disk is in
-  use".
+- Never type `tart list` or `tart get`. They attach the disk image of
+  each guest that does not run on the contributor's Mac, and a guest of
+  any checkout cannot start while its disk image is open. Use
+  `ls ~/.tart/vms` to see which guests exist. The process doc has the
+  measurements, under "A guest whose disk is in use" and "What a look
+  costs".
 - Stop what you started: `./scripts/vm.sh --guest-stop` deletes every
   guest of this checkout (a manual guest, a guest that `--keep` left,
   a guest of a run that was killed). `./scripts/clean.sh` does the
@@ -78,6 +81,8 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ./scripts/vm.sh --json out.json    # the report somewhere else
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --previous <installer>  # an older installer, for the update scenario
+./scripts/vm.sh --e2e              # each scenario of Tier E2E with a disk image, in one guest
+./scripts/vm.sh --e2e --only S95   # one of them; it builds no installer
 ```
 
 Read the verdict line of each scenario: `PASS`, `FAIL` with the
