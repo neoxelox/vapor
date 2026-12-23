@@ -263,9 +263,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   known). It is the whole number, where `blockedFiles` names a few, and
   the local folder itself counts as one. `cloudUnreachable` means that
   the last look at the cloud folder could not reach the cloud, also
-  while `run.state` is `running`. A daemon of an older build, as in the
-  minute after an update, gives neither field. A surface takes that as
-  not known, and not as zero or as reachable.
+  while `run.state` is `running`. A field is absent while nobody knows
+  it: `unreadRules` until the ignore files were read once after a start,
+  and both for a profile that does not run and from a daemon of an older
+  build, as in the minute after an update. A surface takes that as not
+  known, and not as zero or as reachable.
 - `throttle` on a profile row is the state and the reason of the
   throttle of that profile. Each profile has its own controller, so a
   row can differ from the `throttle` at the top. A profile that does not

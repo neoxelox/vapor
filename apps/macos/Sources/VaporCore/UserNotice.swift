@@ -133,8 +133,16 @@ public enum NotificationPlanner {
         blocked[row.id] = row.blocked
       }
       let hadNoCount = memory.uncountedFiles ?? []
-      let haveNoCount = Set(status.profiles.filter { $0.blockedFileCount == nil }.map(\.id))
-        .union(hadNoCount.filter(keeps))
+      var haveNoCount = hadNoCount.filter(keeps)
+      for row in status.profiles where row.blocked > 0 {
+        // While the daemon does not know it, what was told stays.
+        let wasCounted = memory.blockedFiles[row.id] != nil && !hadNoCount.contains(row.id)
+        if row.unreadRules.map({ $0 == 0 }) ?? wasCounted {
+          haveNoCount.remove(row.id)
+        } else {
+          haveNoCount.insert(row.id)
+        }
+      }
       next.uncountedFiles = haveNoCount.isEmpty ? nil : haveNoCount
       for (profile, count) in blocked.sorted(by: { $0.key < $1.key }) {
         let before = memory.blockedFiles[profile] ?? 0
@@ -300,8 +308,9 @@ public enum NotificationPlanner {
       case .blockedFiles:
         guard let row else { return nil }
         let title =
-          row.blockedFileCount.map { counted(Int($0), "notification_blocked_title") }
-          ?? copy.text("notification_blocked_title_uncounted")
+          now.uncountedFiles?.contains(row.id) == true
+          ? copy.text("notification_blocked_title_uncounted")
+          : counted(Int(row.blocked), "notification_blocked_title")
         return make(group, title, blockedBody(of: row))
       case .question:
         return questionNotice(group)

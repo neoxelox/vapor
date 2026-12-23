@@ -251,8 +251,8 @@ absent for a profile that the daemon does not run. A part of the sync can
 go on, as with a full disk. An entry with no `profileId` is what the
 status says of no single profile: an entry of `vapor.json` that the
 daemon skips, or that no profile runs. `daemonAnswered` is false when
-nobody knows any of this: no daemon runs, or it is of an older build that
-leaves a fact out.
+nobody knows any of this: no daemon runs, it did not read the ignore
+files yet after its start, or it is of an older build.
 
 `timeline` merges two lists by time: the events, and the files that
 synced. `--files` gives the entries of the kind `file` only, and

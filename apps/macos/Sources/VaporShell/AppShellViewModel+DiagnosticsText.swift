@@ -117,10 +117,10 @@ extension AppShellViewModel {
   /// What was tried, and what comes next: "Upload. Tried 7 times. Next
   /// try in 4 minutes." or "Upload. Tried 5 times. Failed on 13 Dec
   /// 2026 at 21:05." What waits for its rules has no try. While the
-  /// daemon runs the profile, it looks at the rules again.
+  /// profile runs, which gives it a pace, Vapor looks at the rules again.
   public func triesText(of file: CannotSyncFile, now: Date = Date()) -> String? {
     guard !file.waitsForItsRules else {
-      return selectedStatusRow == nil ? nil : localized("diagnostics_waits_for_rules")
+      return selectedStatusRow?.throttle == nil ? nil : localized("diagnostics_waits_for_rules")
     }
     var sentences = [localized("diagnostics_action_sentence_format", actionLabel(file.action))]
     switch file.attempts {
@@ -165,6 +165,7 @@ extension AppShellViewModel {
     switch hold {
     case .unknown: localized("diagnostics_cannot_sync_hold_unknown")
     case .problem(let reason): localized("diagnostics_cannot_sync_profile_problem_format", reason)
+    case .cloudIsAway(let reason): localized("diagnostics_cannot_sync_cloud_away_format", reason)
     case .doesNotSync(let reason?) where !reason.isEmpty:
       localized("diagnostics_cannot_sync_profile_waits_format", reason)
     case .doesNotSync: localized("diagnostics_cannot_sync_profile_waits")

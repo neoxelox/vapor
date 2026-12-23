@@ -106,8 +106,9 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   /// Files that cannot sync for now. `queued` does not count them.
   public var blocked: UInt64
   /// How many folders wait until Vapor can read their ignore rules.
-  /// `blocked` counts such a folder as one, whatever it holds. `nil` for
-  /// a daemon of an older build, which does not say it.
+  /// `blocked` counts such a folder as one, whatever it holds. `nil`
+  /// while nobody knows it: right after a start of the daemon, or with a
+  /// daemon of an older build.
   public var unreadRules: UInt64?
   /// The cloud cannot be reached now. The profile can still be `running`.
   /// `nil` for a daemon of an older build.

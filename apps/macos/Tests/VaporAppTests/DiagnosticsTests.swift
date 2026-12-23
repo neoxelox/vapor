@@ -13,7 +13,7 @@ private let homeRoot = "/Users/test/Sync"
 private func status(
   homeBlocked: UInt64 = 0, homeFailed: UInt64 = 0, ignoredPaths: UInt64? = 3,
   homeState: String = VaporConstants.RunState.running, homeReason: String? = nil,
-  unreadRules: UInt64 = 0
+  unreadRules: UInt64? = 0
 ) -> DaemonStatusSnapshot {
   var home = ProfileStatusSnapshot.sample(
     id: "home", runState: homeState, runReason: homeReason, queued: 2, failed: homeFailed,
@@ -527,6 +527,16 @@ func theIgnoredPathsAreWalkedAgainWhenAWaitForRulesBeginsAndEnds() async throws 
   #expect(walks() == ["ignored(home)"])
   app.controller.healths = [.stoppedExpected, .running]
   await app.readDaemon()
+  // Its first answers come before it read the ignore files.
+  await app.readDaemon(status(unreadRules: nil))
+  #expect(app.viewModel.profileHold == .unknown)
+  await app.readDaemon(top)
+  #expect(walks() == ["ignored(home)"])
+
+  // Nor does a profile that is switched off and on.
+  var off = top
+  off.profiles.removeFirst()
+  await app.readDaemon(off)
   await app.readDaemon(top)
   #expect(walks() == ["ignored(home)"])
 }
@@ -545,11 +555,34 @@ func aProblemThatChangesItsWordsStartsNoWalk() async throws {
   #expect(!app.reads.contains("ignored(home)"))
 }
 
+/// The walk of a Refresh ends with the pane. Nothing in the status says
+/// that the list of the pane is older.
+@MainActor
+@Test
+func aRefreshThatAHiddenPaneEndedStartsAgainAlsoWithNoCount() async throws {
+  let app = try await DiagnosticsApp(status(ignoredPaths: nil))
+  app.controller.walksWait = true
+  let started = DispatchSemaphore(value: 0)
+  app.controller.onOperation = {
+    if $0 == "ignored(home)" {
+      started.signal()
+    }
+  }
+  app.viewModel.readIgnoredAgain()
+  waitFor(started)
+  app.viewModel.setDiagnosticsOnScreen(false)
+  app.controller.walksWait = false
+  app.controller.operations = []
+  app.show()
+  await app.settle()
+  #expect(app.reads.contains("ignored(home)"))
+}
+
 /// The walk for a change of the waits ends with the pane, and the pane
 /// that comes back does not show the list from before.
 @MainActor
 @Test
-func aWalkThatAHiddenPaneEndedStartsAgainAlsoWithNoCount() async throws {
+func theListFromBeforeAChangeOfTheWaitsDoesNotComeBack() async throws {
   let app = try await DiagnosticsApp(status(ignoredPaths: nil))
   app.controller.walksWait = true
   let started = DispatchSemaphore(value: 0)
@@ -583,7 +616,8 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
   #expect(app.viewModel.noFileText == "Every file can sync.")
 
   let reason = "cannot read the ignore file \(homeRoot)/.vaporignore: permission denied"
-  var away = status(homeReason: "the cloud cannot be reached now")
+  let watches = "watching \(homeRoot); the cloud cannot be reached now (no route)"
+  var away = status(homeReason: watches)
   away.profiles[0].cloudIsUnreachable = true
   var hot = status()
   hot.profiles[0].throttle = Throttle(
@@ -602,8 +636,8 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
       "This profile does not sync now."
     ),
     (
-      away, .doesNotSync(reason: "the cloud cannot be reached now"),
-      "This profile does not sync now: the cloud cannot be reached now"
+      away, .cloudIsAway(reason: watches),
+      "Vapor cannot reach the cloud now, so files may wait: \(watches)"
     ),
     (
       hot, .doesNotSync(reason: "critical heat"),
@@ -632,6 +666,15 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
   off.profiles.removeFirst()
   await app.readDaemon(off)
   #expect(app.viewModel.profileHold == .doesNotSync(reason: nil))
+  // One that is on and has no row: the status says why, at the top.
+  off.runState = VaporConstants.RunState.error
+  off.runReason = "its removal is not over yet"
+  await app.readDaemon(off)
+  #expect(app.viewModel.profileHold == .doesNotSync(reason: "its removal is not over yet"))
+  off.profiles[0].runState = VaporConstants.RunState.error
+  await app.readDaemon(off)
+  #expect(
+    app.viewModel.profileHold == .doesNotSync(reason: nil), "the reason is of the other profile")
   app.controller.healths = [.stoppedExpected]
   await app.readDaemon()
   #expect(app.viewModel.profileHold == .unknown)
@@ -665,7 +708,11 @@ func anotherProfileWithAWaitGetsItsOwnWalk() async throws {
   var both = status(homeBlocked: 1, unreadRules: 1)
   both.profiles[1].unreadRules = 1
   both.profiles[1].blocked = 1
+  var held = heldFolder
+  held.profileId = "work"
+  held.path = "/Users/test/Work/private"
   let app = try await DiagnosticsApp(both, onScreen: false)
+  app.controller.cannotSync["work"] = CannotSyncList(files: [held], blocked: 1)
   app.controller.ignored["work"] = IgnoredList(unreadRules: [
     UnreadRules(path: "/Users/test/Work/.gitignore", isFolder: false, error: "permission denied")
   ])

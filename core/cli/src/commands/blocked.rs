@@ -101,8 +101,9 @@ pub struct BlockedReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<UnreadProfile>,
     /// Whether the daemon said of each listed profile if something holds
-    /// it as a whole. With no answer nobody knows, and neither with the
-    /// one of an older build, which leaves a fact out.
+    /// it as a whole. With no answer nobody knows. Nor does anybody while
+    /// the answer leaves a fact out: right after a start, or from a daemon
+    /// of an older build.
     pub daemon_answered: bool,
     /// The profiles whose sync waits, all of it or a part.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -143,7 +144,9 @@ fn list_in(
                 .profiles
                 .iter()
                 .filter(|row| profile.is_none_or(|wanted| row.id == wanted))
-                .all(|row| row.cloud_unreachable.is_some())
+                // Any other state says itself what holds the profile.
+                .filter(|row| row.run.state == run_state::RUNNING)
+                .all(|row| row.cloud_unreachable.is_some() && row.unread_rules.is_some())
         }),
         ..BlockedReport::default()
     };
@@ -222,18 +225,28 @@ fn held(id: &str, enabled: bool, status: &StatusResponse) -> Option<HeldProfile>
 }
 
 /// What the status says of the daemon as a whole, when it is not
-/// `running` and no profile in `named` gives the same reason: an entry of
-/// `vapor.json` that the daemon skips has no row, and so has every
+/// `running`, without what a profile in `named` says already: an entry of
+/// `vapor.json` that the daemon skips has no row, and neither has any
 /// profile while none runs.
 fn held_as_a_whole(status: &StatusResponse, named: &[HeldProfile]) -> Option<HeldProfile> {
     let run = &status.run;
-    let is_named = named
+    if run.state == run_state::RUNNING {
+        return None;
+    }
+    // The daemon puts the reason of a profile before that of an entry
+    // that it skips.
+    let reason = named
         .iter()
-        .any(|held| held.state.as_ref() == Some(&run.state) && held.reason == run.reason);
-    (run.state != run_state::RUNNING && !is_named).then(|| HeldProfile {
+        .filter(|held| held.state.as_ref() == Some(&run.state))
+        .find_map(|held| run.reason.strip_prefix(held.reason.as_str()))
+        .map_or(run.reason.as_str(), |rest| {
+            rest.strip_prefix("; ").unwrap_or(rest)
+        });
+    let is_named = reason.is_empty() && !named.is_empty();
+    (!is_named).then(|| HeldProfile {
         profile_id: None,
         state: Some(run.state.clone()),
-        reason: run.reason.clone(),
+        reason: reason.to_string(),
     })
 }
 
@@ -554,6 +567,7 @@ mod tests {
             id: "work".to_string(),
             run: state(run_state::RUNNING, "watching /w"),
             cloud_unreachable: Some(false),
+            unread_rules: Some(0),
             ..ProfileStatus::default()
         };
         StatusResponse {
@@ -571,6 +585,7 @@ mod tests {
             run,
             throttle: Some(state(throttle_state::LIGHT, "on battery")),
             cloud_unreachable: Some(false),
+            unread_rules: Some(0),
             ..ProfileStatus::default()
         }
     }
@@ -642,12 +657,27 @@ mod tests {
         })
         .expect("list");
         assert_eq!(render(&alone), nobody_knows);
-        let older = status_with(Some(ProfileStatus {
+        let older = |run| ProfileStatus {
             cloud_unreachable: None,
+            unread_rules: None,
+            ..home(run)
+        };
+        let status = status_with(Some(older(running())));
+        assert_eq!(text(None, &status), nobody_knows);
+        assert_eq!(text(Some("work"), &status), EVERY_FILE);
+        // What it does say is no riddle.
+        let status = status_with(Some(older(state(run_state::ERROR, "a root is missing"))));
+        assert_eq!(
+            text(None, &status),
+            format!("{NO_SINGLE_FILE}\n[{HOME}] error: a root is missing")
+        );
+        // Right after a start the ignore files are not read yet, and the
+        // one at the top can hold the profile.
+        let starts = status_with(Some(ProfileStatus {
+            unread_rules: None,
             ..home(running())
         }));
-        assert_eq!(text(None, &older), nobody_knows);
-        assert_eq!(text(Some("work"), &older), EVERY_FILE);
+        assert_eq!(text(None, &starts), nobody_knows);
     }
 
     /// An entry of `vapor.json` that the daemon skips has no row, and
@@ -675,6 +705,15 @@ mod tests {
             text(&config, Some(HOME), &status),
             EVERY_FILE,
             "the other entry is not in the list of this profile"
+        );
+
+        // Next to a profile in error the daemon gives both reasons as one.
+        let missing = "a root is missing";
+        let mut status = status_with(Some(home(state(run_state::ERROR, missing))));
+        status.run = state(run_state::ERROR, &format!("{missing}; {skipped}"));
+        assert_eq!(
+            text(&config, None, &status),
+            format!("{NO_SINGLE_FILE}\n[{HOME}] error: {missing}\nerror: {skipped}")
         );
 
         // A profile that should run and has no row: the reason is at the

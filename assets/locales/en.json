@@ -220,6 +220,7 @@
   "diagnostics_cannot_sync_unreadable_format": "The files that cannot sync could not be read: %@",
   "diagnostics_cannot_sync_none": "Every file can sync.",
   "diagnostics_cannot_sync_profile_problem_format": "This profile has a problem, so its files may not sync: %@",
+  "diagnostics_cannot_sync_cloud_away_format": "Vapor cannot reach the cloud now, so files may wait: %@",
   "diagnostics_cannot_sync_profile_waits_format": "This profile does not sync now: %@",
   "diagnostics_cannot_sync_profile_waits": "This profile does not sync now.",
   "diagnostics_cannot_sync_hold_unknown": "This list does not say whether the whole profile is held: sync gave no answer to that.",

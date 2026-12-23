@@ -1175,9 +1175,6 @@ pub struct DaemonRuntime {
     /// Why the ignore rules of the local root itself are not known.
     /// Nothing of the profile syncs until they are.
     local_root_rules_unknown: Option<String>,
-    /// How many folders wait for ignore rules that cannot be read. The
-    /// local root counts too.
-    folders_with_unread_rules: u64,
     /// Why the local root is in doubt: the last look could not read its
     /// marker, the system did not show the folder, or no watcher could
     /// start on it. The guards hold every lease on the root, and status
@@ -2733,7 +2730,6 @@ impl DaemonRuntime {
             }
             Ok(over)
         })?;
-        self.folders_with_unread_rules = unknown.len() as u64;
         self.end_a_walk_of_a_folder_that_waits(path_filter, now)?;
         if !over.is_empty() || (root_waits.is_none() && self.local_root_rules_unknown.is_some()) {
             // An answer can have failed at the folder before its wait
@@ -3567,7 +3563,6 @@ impl DaemonRuntime {
             local_root_unreadable: None,
             local_root_unreadable_this_walk: false,
             local_root_rules_unknown: None,
-            folders_with_unread_rules: 0,
             local_root_in_doubt: None,
             local_root_unknown: None,
             running_reconcile_intent_id: None,
@@ -3731,9 +3726,19 @@ impl DaemonRuntime {
                 .is_some_and(|hold| hold.missing)
     }
 
-    /// How many folders wait until their ignore rules can be read.
-    pub fn folders_with_unread_rules(&self) -> u64 {
-        self.folders_with_unread_rules
+    /// How many folders wait until their ignore rules can be read, the
+    /// local root included. `None` until the ignore files of the tree were
+    /// read once: nobody knows it before. `blocked` is the number of
+    /// blocked rows, and a queue with none has no such wait.
+    pub fn folders_with_unread_rules(&self, blocked: u64) -> Option<u64> {
+        if self.path_filter.is_some() && self.seen_rules_landed == 0 {
+            return None;
+        }
+        let folders = match blocked {
+            0 => 0,
+            _ => self.state_db.folders_waiting_for_rules().ok()?,
+        };
+        Some(folders as u64 + u64::from(self.local_root_rules_unknown.is_some()))
     }
 
     /// Whether the last look at the cloud folder could not reach the

@@ -3896,6 +3896,7 @@ pub(crate) fn wait_for_the_held_folder(
             ctx.cli().json(&["status", "--json"]).is_ok_and(|status| {
                 status["blockedFiles"].as_array().is_some_and(|rows| {
                     status["blocked"] == rows.len()
+                        && status["profiles"][0]["unreadRules"] == 1
                         && rows.iter().all(waits_for_the_file)
                         && rows
                             .iter()
@@ -3977,9 +3978,10 @@ fn unread_ignore_file_holds_its_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         ignored.get("unreadRules").is_none(),
         "vapor ignored must name no ignore file when each one can be read: {ignored}"
     );
+    let status = ctx.cli().json(&["status", "--json"])?;
     ensure!(
-        ctx.cli().json(&["status", "--json"])?["blocked"] == 0,
-        "nothing waits when the rules can be read"
+        status["blocked"] == 0 && status["profiles"][0]["unreadRules"] == 0,
+        "nothing waits when the rules can be read: {status}"
     );
     Ok(())
 }

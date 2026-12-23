@@ -86,6 +86,16 @@ impl Device {
     }
 
     /// The one row that a folder with an unread `.gitignore` gives.
+    /// What the status says of the folders that wait for their rules.
+    fn folders_with_unread_rules(&self) -> Option<u64> {
+        let blocked = self
+            .runtime()
+            .state_db()
+            .blocked_depth()
+            .expect("blocked rows");
+        self.runtime().folders_with_unread_rules(blocked as u64)
+    }
+
     fn waits_for_the_rules_of(&self, folder: &str) -> Vec<(String, &'static str, u32, String)> {
         let folder_here = self.local(folder);
         let unknown = UnknownRules {
@@ -255,9 +265,16 @@ fn a_restart_keeps_the_wait_and_a_repair_while_stopped_ends_it() {
         return;
     };
     device.write("work/project/new.txt", b"new");
+    assert_eq!(device.folders_with_unread_rules(), Some(1));
     device.stop();
     device.start();
+    assert_eq!(
+        device.folders_with_unread_rules(),
+        None,
+        "nobody knows it before the first read of the ignore files"
+    );
     device.some_minutes_pass();
+    assert_eq!(device.folders_with_unread_rules(), Some(1));
     nothing_hidden_left_the_device(&device);
     assert!(device.cloud_file("work/project/new.txt").is_none());
     assert_eq!(
@@ -627,8 +644,8 @@ fn unread_rules_at_the_top_stop_the_profile_and_give_the_reason() {
         "nothing else syncs, so no one file is the one that cannot"
     );
     assert_eq!(
-        device.runtime().folders_with_unread_rules(),
-        1,
+        device.folders_with_unread_rules(),
+        Some(1),
         "the local root counts, although no item stands for it"
     );
     assert!(device.local("work/plan.txt").is_file());
@@ -698,6 +715,11 @@ fn a_folder_that_cannot_be_listed_waits_and_says_why() {
             "{folder}: {:?}",
             device.cannot_sync()
         );
+        assert_eq!(
+            device.folders_with_unread_rules(),
+            Some(1),
+            "{folder}: only a walk finds what the read of the ignore files skips"
+        );
         let known = if folder == "work/.git" {
             "config"
         } else {
@@ -713,6 +735,7 @@ fn a_folder_that_cannot_be_listed_waits_and_says_why() {
         device.scan();
         assert!(device.local(&format!("{folder}/new.txt")).is_file());
         assert_eq!(device.cannot_sync(), vec![], "{folder}");
+        assert_eq!(device.folders_with_unread_rules(), Some(0), "{folder}");
     }
 }
 

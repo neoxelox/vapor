@@ -14,8 +14,8 @@ struct PaneAnswer<Value: Equatable>: Equatable {
 /// What waits for ignore rules that Vapor cannot read. The app walks the
 /// local folder again when it changes.
 struct RuleWaits: Equatable {
-  /// How many folders wait, as the status counts them.
-  var folders: UInt64?
+  /// How many folders wait, as the status counted them last.
+  var folders: UInt64 = 0
   /// The reason of each item that waits: one file can be repaired while
   /// another one breaks.
   var reasons: Set<String> = []
@@ -105,14 +105,16 @@ extension AppShellViewModel {
 
   /// Why it is not true of the whole selected profile that it syncs.
   public enum ProfileHold: Equatable {
-    /// Nobody knows: the daemon does not answer, or it is of an older
-    /// build that does not say whether it reaches the cloud.
+    /// Nobody knows: the daemon does not answer, it did not read the
+    /// ignore files yet, or it is of an older build.
     case unknown
     /// The daemon names a problem. A part of the sync can go on, as with a
     /// full disk.
     case problem(reason: String)
-    /// Nothing moves now: a pause, a start, a cloud that is away, a device
-    /// under pressure, or a profile that is switched off.
+    /// The cloud gives no answer for now. What it still takes goes on.
+    case cloudIsAway(reason: String)
+    /// Nothing moves now: a pause, a start, a device under pressure, or a
+    /// profile that is switched off.
     case doesNotSync(reason: String?)
   }
 
@@ -212,23 +214,27 @@ extension AppShellViewModel {
   /// What holds the whole selected profile, next to the files that cannot
   /// sync. `nil` for a profile that syncs.
   public var profileHold: ProfileHold? {
-    guard diagnostics.status != nil else {
+    guard let status = diagnostics.status else {
       return .unknown
     }
     guard let row = selectedStatusRow else {
-      return .doesNotSync(reason: nil)
+      // The status says why a profile that is on does not run, unless what
+      // it says is of another profile.
+      let isOfAnother = status.profiles.contains { $0.runState == status.runState }
+      return .doesNotSync(
+        reason: selectedProfile?.isEnabled == true && !isOfAnother ? status.runReason : nil)
     }
     switch row.runState {
     case VaporConstants.RunState.error:
       return .problem(
         reason: row.runReason ?? localized(SyncSurfaceState.error.detailLocalizationKey))
     case VaporConstants.RunState.running where row.cloudIsUnreachable == true:
-      return .doesNotSync(reason: row.runReason)
+      return .cloudIsAway(reason: row.runReason ?? "")
     case VaporConstants.RunState.running
     where row.throttle?.state == VaporConstants.ThrottleState.suspended:
       return .doesNotSync(reason: row.throttle?.reason)
     case VaporConstants.RunState.running:
-      return row.cloudIsUnreachable == nil ? .unknown : nil
+      return row.cloudIsUnreachable == nil || row.unreadRules == nil ? .unknown : nil
     default:
       return .doesNotSync(reason: row.runReason)
     }
@@ -505,12 +511,16 @@ extension AppShellViewModel {
 
   /// What waits now for ignore rules of the selected profile. The top of
   /// the local folder is in the number of the status only: the whole
-  /// profile waits for it, and no item does.
+  /// profile waits for it, and no item does. While the daemon does not
+  /// give the number, the last one stays.
   private var ruleWaits: RuleWaits {
+    let profile = selectedProfile?.id
     let answer = diagnostics.cannotSync
-    let files = answer.profileId == selectedProfile?.id ? answer.value?.files ?? [] : []
+    let files = answer.profileId == profile ? answer.value?.files ?? [] : []
+    let last =
+      diagnostics.ignored.profileId == profile ? diagnostics.ruleWaitsAtRead.folders : 0
     return RuleWaits(
-      folders: selectedStatusRow?.unreadRules,
+      folders: selectedStatusRow?.unreadRules ?? last,
       reasons: Set(files.filter(\.waitsForItsRules).map(\.reason)))
   }
 
@@ -526,7 +536,7 @@ extension AppShellViewModel {
     }
     let count = ignoredCount
     let held = diagnostics.ignored
-    let waits = diagnostics.status == nil ? diagnostics.ruleWaitsAtRead : ruleWaits
+    let waits = ruleWaits
     // A walk that failed is not tried again at each read of the daemon:
     // the next one waits for Refresh, another profile, a new count, or
     // a wait for ignore rules that begins or ends. A daemon that does

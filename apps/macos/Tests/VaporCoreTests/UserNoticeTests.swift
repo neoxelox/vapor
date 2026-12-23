@@ -33,7 +33,7 @@ private func rootMissing(of profile: String) -> OpenQuestion {
 }
 
 private func profile(
-  _ id: String, blocked: UInt64 = 0, unreadRules: UInt64 = 0, firstBlocked: String? = nil,
+  _ id: String, blocked: UInt64 = 0, unreadRules: UInt64? = 0, firstBlocked: String? = nil,
   signIn: Bool = false, runState: String = VaporConstants.RunState.running
 ) -> ProfileStatusSnapshot {
   ProfileStatusSnapshot(
@@ -198,6 +198,10 @@ func aFolderWithUnreadRulesGivesNoCountOfFiles() {
   #expect(again.posts.map(\.title) == ["Some Files Cannot Sync"])
   #expect(again.posts.first?.showsBanner == false)
   #expect(reads.plan(reading([held]), at: minutes(3)).posts.isEmpty, "nothing changed")
+  // Right after its start the daemon does not know of the folder yet.
+  let starts = profile("home", blocked: 1, unreadRules: nil, firstBlocked: "private")
+  #expect(reads.plan(reading([starts]), at: minutes(4)).posts.isEmpty)
+  #expect(reads.plan(reading([held]), at: minutes(5)).posts.isEmpty)
 
   var others = Reads()
   let several = others.plan(reading([held, profile("work", signIn: true)]))

@@ -440,13 +440,15 @@ pub struct ProfileStatus {
     /// How many folders wait until Vapor can read their ignore rules:
     /// nothing in them syncs, and nobody knows how many files they hold.
     /// The local folder itself counts as one, and then the whole profile
-    /// waits. `vapor ignored` names each one. Absent from a daemon of an
-    /// older build, and then it is not known.
+    /// waits. `vapor ignored` names each one. Absent while it is not
+    /// known: before the first read of the ignore files after a start, for
+    /// a profile that does not run, and from a daemon of an older build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_rules: Option<u64>,
     /// The last look at the cloud folder could not reach the cloud.
     /// `run.state` can still be `running`: Vapor keeps trying, and
-    /// `run.reason` gives the cause. Absent as `unread_rules` is.
+    /// `run.reason` gives the cause. Absent for a profile that does not
+    /// run, and from a daemon of an older build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_unreachable: Option<bool>,
     /// How many entries on this device the ignore rules keep out of
