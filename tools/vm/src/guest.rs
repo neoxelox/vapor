@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use vapor_e2e::wait::wait_for;
 use vapor_e2e::{Failure, ensure};
 
 use crate::host::Running;
@@ -37,6 +36,23 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const START_MOMENT: Duration = Duration::from_secs(60);
 /// How long one probe in that moment gets.
 const MOMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Gives the main volume of a guest the whole disk. The recovery
+/// partition of the image is behind the volume, so it goes first; it is
+/// gone already when an earlier try came that far. Tart makes the disk
+/// longer, and the partition map knows of it after a repair.
+const GROW_DISK: &str = r#"exec 2>&1
+set -e
+store=$(diskutil info -plist / | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -)
+disk=${store%s*}
+partitions=$(diskutil list "$disk")
+recovery=$(echo "$partitions" | awk '$2 == "Apple_APFS_Recovery" && $3 == "Container" { print $4 }')
+[ -z "$recovery" ] || sudo diskutil apfs deleteContainer "$recovery"
+yes | sudo diskutil repairDisk "$disk"
+sudo diskutil apfs resizeContainer "$store" 0"#;
+/// How often the harness tries that. macOS checks the volume before it
+/// grows, and that check can fail on a file that changes meanwhile.
+const GROW_TRIES: u32 = 3;
 
 /// How long a guest gets to save itself to disk.
 const SUSPEND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -290,16 +306,58 @@ impl Guest {
     /// Restarts the guest's operating system and waits for the login
     /// session of the new boot.
     pub fn reboot(&mut self) -> Result<(), Failure> {
-        let boot_time = |guest: &Self| guest.sh_ok("sysctl -n kern.boottime").ok();
-        let before = boot_time(self)
-            .ok_or_else(|| Failure::new("cannot read the boot time of the guest"))?;
+        let boot_time = || self.sh_ok("sysctl -n kern.boottime").ok();
+        let before =
+            boot_time().ok_or_else(|| Failure::new("cannot read the boot time of the guest"))?;
         // The command ends with the connection, so its result says nothing.
         let _ = self.sh("sudo shutdown -r now");
-        wait_for(READY_TIMEOUT, "the guest to start a new boot", || {
-            boot_time(self).filter(|after| *after != before)
-        })?;
+        self.tart
+            .wait_until(READY_TIMEOUT, "the guest to start a new boot", || {
+                boot_time().is_some_and(|after| after != before)
+            })?;
         self.wait_ready()?;
         self.set_clock()
+    }
+
+    /// Gives the main volume of the guest the whole disk. macOS calls a
+    /// disk with less than 10 GiB free a low one and frees space until
+    /// about 15 GB are free. The last stage of that work stops every
+    /// recording of the screen. It starts at a boot, so the guest needs
+    /// a new boot after this.
+    pub fn grow_disk(&self) -> Result<(), Failure> {
+        let mut error = String::new();
+        for number in 1..=GROW_TRIES {
+            error = match self.sh(GROW_DISK) {
+                Ok(output) if output.status.success() => return Ok(()),
+                Ok(output) => {
+                    // An error of `tart exec` itself is on standard error.
+                    let printed = [output.stdout, output.stderr].concat();
+                    last_lines(&String::from_utf8_lossy(&printed), 5)
+                }
+                Err(failure) => failure.message,
+            };
+            println!(
+                "[vm] try {number} of {GROW_TRIES} to grow the disk of `{}` failed: {error}",
+                self.name
+            );
+        }
+        Err(Failure::new(format!(
+            "the disk of the guest `{}` did not grow in {GROW_TRIES} tries: {error}",
+            self.name
+        )))
+    }
+
+    /// How many bytes of the guest's disk are free.
+    pub fn free_space(&self) -> Result<u64, Failure> {
+        let free = self.sh_ok(
+            "diskutil info -plist /System/Volumes/Data | plutil -extract APFSContainerFree raw -",
+        )?;
+        free.trim().parse().map_err(|_| {
+            Failure::new(format!(
+                "the free space of the guest reads `{}`",
+                free.trim()
+            ))
+        })
     }
 
     /// Saves the running guest to disk and ends its `tart run`. A guest

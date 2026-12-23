@@ -118,8 +118,9 @@ another guest.
   other checkout needs them, so it is safe next to a run of another
   checkout.
 - The first run after a change to how the harness makes a prepared
-  guest makes new ones, each in its place, in a minute or two. It
-  downloads nothing.
+  guest makes new ones, each in its place, in two to three minutes. It
+  prints "preparing" and downloads nothing. The other checkouts of the
+  Mac then use the same ones.
 
 Each call of Tart has a limit. A failure such as ``tart could not clone
 a VM: `tart clone ...` did not end within 60s`` is a Tart that hangs
@@ -146,7 +147,10 @@ A run records no video unless it gets `--video`. Ask for one only
 when the change moves on the screen (a window that opens, a
 transition, a state that changes while you look); for a screen that
 does not move, the screenshots are the evidence, and a video of it is
-a still picture.
+a still picture. With `--video`, a `FAIL` that names "the screen
+recorder of macOS" says that the recording ended early. The video is
+not whole, and Vapor has no fault. `scenario.mov.txt` next to the video
+has what the recorder printed.
 
 The app reads the daemon's state at its start, after each action in
 the app, and on a 30-second timer. A scenario that changes the state

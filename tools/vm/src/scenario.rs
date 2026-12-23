@@ -148,6 +148,24 @@ impl Build {
     }
 }
 
+/// How the line about the end of the screen recorder starts.
+pub const RECORDER_ENDED: &str = "it ended at";
+/// How that line ends for a recorder that wrote its file.
+const RECORDER_SUCCEEDED: &str = "with exit status 0";
+/// How long the recorder gets to write its file after its stop.
+const RECORDER_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The shell command that records the screen to `video` in the
+/// background. What the recorder prints, its end, and its exit status go
+/// to a file next to the video.
+fn record_command(video: &str) -> String {
+    let record = format!(
+        "screencapture -x -v \"$0\"; status=$?; \
+         echo \"{RECORDER_ENDED} $(date +%H:%M:%S) with exit status $status\""
+    );
+    format!("nohup /bin/sh -c '{record}' '{video}' >'{video}.txt' 2>&1 &")
+}
+
 /// What a scenario works with: its guest, its evidence directory, and
 /// the steps every scenario shares.
 pub struct Ctx<'a> {
@@ -165,8 +183,13 @@ pub struct Ctx<'a> {
     /// scenarios show a screen that does not move, where the
     /// screenshots say everything.
     pub record_video: bool,
-    /// How many video files the scenario started.
+    /// How many video files the scenario started, and the name of the
+    /// one that records now.
     videos: u32,
+    recording: Option<String>,
+    /// The videos that are not whole, each with what is known of its
+    /// end.
+    pub lost_videos: Vec<String>,
     /// How long each click on the app holds the button, for the
     /// scenario of the slow click. `None` is the short click of the
     /// driver.
@@ -193,6 +216,8 @@ impl<'a> Ctx<'a> {
             step: 0,
             record_video: false,
             videos: 0,
+            recording: None,
+            lost_videos: Vec::new(),
             click_hold: None,
             notes: Vec::new(),
         })
@@ -227,22 +252,47 @@ impl<'a> Ctx<'a> {
             1 => "scenario.mov".to_string(),
             part => format!("scenario-{part}.mov"),
         };
-        let _ = self.guest.sh(&format!(
-            "nohup screencapture -x -v '{}/{file}' >/dev/null 2>&1 &",
-            self.guest_dir
-        ));
+        let video = format!("{}/{file}", self.guest_dir);
+        let _ = self.guest.sh(&record_command(&video));
+        self.recording = Some(file);
     }
 
     /// Ends the video. An interrupt makes `screencapture` finish the
-    /// file.
-    pub fn stop_video(&self) {
-        if !self.record_video {
+    /// file. macOS can end a recording by itself, with exit status 0 and
+    /// no word about it, so the harness looks at the recorder before it
+    /// stops it. The length of the file says nothing: it leaves out the
+    /// time at the end in which the screen did not move.
+    pub fn stop_video(&mut self) {
+        let Some(file) = self.recording.take() else {
+            return;
+        };
+        let log = self.host_dir.join(format!("{file}.txt"));
+        let end = || {
+            let text = fs::read_to_string(&log).ok()?;
+            let line = text.lines().find(|line| line.starts_with(RECORDER_ENDED))?;
+            Some(line.to_string())
+        };
+        if let Some(end) = end() {
+            self.lost_videos.push(format!(
+                "the screen recorder of macOS ended before the scenario did, so {file} is not whole: {end} ({file}.txt has what it printed)"
+            ));
             return;
         }
         let _ = self.guest.sh("pkill -INT -x screencapture");
-        let _ = wait_until(Duration::from_secs(15), "the video to be written", || {
-            !self.guest.succeeds("pgrep -x screencapture >/dev/null")
-        });
+        match wait_for(RECORDER_STOP_TIMEOUT, "the video to be written", end) {
+            Ok(end) if end.ends_with(RECORDER_SUCCEEDED) => {}
+            Ok(end) => self.lost_videos.push(format!(
+                "the screen recorder of macOS failed at its stop, so {file} may not be whole: {end} ({file}.txt has what it printed)"
+            )),
+            Err(_) => {
+                // It must not record into the next scenario.
+                let _ = self.guest.sh("pkill -KILL -x screencapture");
+                self.lost_videos.push(format!(
+                    "the screen recorder of macOS did not end within {}s after its stop, so {file} may not be whole",
+                    RECORDER_STOP_TIMEOUT.as_secs()
+                ));
+            }
+        }
     }
 
     /// Restarts the guest's operating system, as a user restarts a
@@ -897,6 +947,36 @@ mod tests {
                 swift.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_next_to_a_video_has_the_words_and_the_exit_status_of_the_recorder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        // A guest has its evidence in a directory with spaces.
+        let evidence = directory.path().join("My Shared Files");
+        fs::create_dir(&evidence).expect("the directory is made");
+        let recorder = directory.path().join("screencapture");
+        fs::write(&recorder, "#!/bin/sh\necho \"$1 $2 $3\"\nexit 3\n").expect("a recorder");
+        fs::set_permissions(&recorder, fs::Permissions::from_mode(0o755)).expect("it can run");
+
+        let video = evidence.join("scenario.mov").display().to_string();
+        let ended = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{} wait", record_command(&video))])
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", directory.path().display()),
+            )
+            .status()
+            .expect("the shell runs");
+        assert!(ended.success());
+        let text = fs::read_to_string(format!("{video}.txt")).expect("the file is there");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], format!("-x -v {video}"));
+        assert!(lines[1].starts_with(RECORDER_ENDED), "{text}");
+        assert!(lines[1].ends_with("with exit status 3"), "{text}");
     }
 
     #[test]
