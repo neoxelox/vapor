@@ -60,8 +60,8 @@ use crate::tags::OpIdTagStore;
 use crate::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, LeftOut,
     LeftOutUnder, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
-    RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep, TrashGift,
-    UploadRequest,
+    RemotePath, RemotePrecondition, TakenName, TransferOutcome, TransferSession, TransferStep,
+    TrashGift, UploadRequest,
 };
 
 /// Whether what is at `path` is no object of the cloud folder: an entry
@@ -1555,21 +1555,50 @@ impl FilesystemProvider {
         Ok(())
     }
 
-    /// Whether the nearest folder that exists on the way to `target`
-    /// is stored under another spelling than the path asks for.
-    fn folder_stored_under_another_spelling(&self, root: &Path, target: &Path) -> bool {
-        let mut folder = target.parent();
-        while let Some(current) = folder {
-            if current == root || !current.starts_with(root) {
-                return false;
+    /// The first name on the way to `target`, its own included, that the
+    /// cloud folder stores under another spelling than `remote` asks
+    /// for. The nearest entry that exists decides: under a folder that
+    /// is not there, no name is taken.
+    fn taken_name(root: &Path, target: &Path, remote: &RemotePath) -> Option<TakenName> {
+        let mut nearest = target;
+        let stored = loop {
+            if nearest == root || !nearest.starts_with(root) {
+                return None;
             }
-            match vapor_shared::paths::stored_spelling(current) {
-                vapor_shared::paths::StoredSpelling::Other(_) => return true,
-                vapor_shared::paths::StoredSpelling::Exact => return false,
-                vapor_shared::paths::StoredSpelling::Absent => folder = current.parent(),
+            match vapor_shared::paths::stored_spelling(nearest) {
+                vapor_shared::paths::StoredSpelling::Other(stored) => break stored,
+                vapor_shared::paths::StoredSpelling::Exact => return None,
+                vapor_shared::paths::StoredSpelling::Absent => nearest = nearest.parent()?,
             }
-        }
-        false
+        };
+        // Compared from the entry upward: the stored path can spell the
+        // folders above the root in another way too.
+        let names_to = |path: &Path, count: usize| -> Vec<String> {
+            let mut names: Vec<String> = path
+                .components()
+                .rev()
+                .take(count)
+                .map(|name| name.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            names.reverse();
+            names
+        };
+        let depth = nearest.strip_prefix(root).ok()?.components().count();
+        let asked = names_to(nearest, depth);
+        let (at, stored) = names_to(&stored, depth)
+            .into_iter()
+            .enumerate()
+            .find(|(at, name)| asked.get(*at) != Some(name))?;
+        let path = remote
+            .as_str()
+            .split('/')
+            .take(at + 1)
+            .collect::<Vec<_>>()
+            .join("/");
+        Some(TakenName {
+            path: RemotePath::new(path).ok()?,
+            stored,
+        })
     }
 
     /// Read access for the engine's local apply path and loop
@@ -1976,18 +2005,12 @@ impl Provider for FilesystemProvider {
         let (target, root) = self.resolve_with_root(&request.remote_path)?;
         #[cfg(test)]
         AFTER_THE_ROOT_IS_READ.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
-        if stored_under_another_spelling(&target).is_some()
-            || self.folder_stored_under_another_spelling(&root, &target)
-        {
+        if let Some(taken) = Self::taken_name(&root, &target, &request.remote_path) {
             // The folder holds this name, or one of the folders on the
             // way to it, under another spelling. Writing here would
             // replace that object, or land inside a folder that then
-            // does not answer for this path. Its own deletion or move
-            // frees the name; until then the upload waits.
-            return Err(ProviderError::transient(format!(
-                "the cloud folder holds {} under another spelling; waiting for that name to go",
-                request.remote_path
-            )));
+            // does not answer for this path.
+            return Err(ProviderError::name_taken(taken, &request.remote_path));
         }
         // Before the look at the target: without its folder the target
         // looks gone, and that is no change of the target.
@@ -6450,7 +6473,7 @@ mod tests {
     }
 
     #[test]
-    fn an_upload_waits_while_its_folder_is_stored_under_another_spelling() {
+    fn an_upload_names_the_first_name_that_is_stored_under_another_spelling() {
         let dir = tempfile::TempDir::new().expect("dir");
         let provider = provider_at(dir.path());
         let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
@@ -6473,17 +6496,41 @@ mod tests {
         };
 
         // Written through, the file would land in `Docs/`, and `docs/a`
-        // would then read as absent.
-        for remote in ["docs/a.txt", "docs/new/deeper/a.txt"] {
-            let refused = upload(remote).err().expect("the upload waits");
+        // would then read as absent. Every file under the folder names
+        // the folder, not itself.
+        fs::create_dir(root.join("Docs/New")).expect("dir");
+        fs::write(root.join("Docs/Report.txt"), b"stored").expect("file");
+        for (remote, taken, stored) in [
+            ("docs/a.txt", "docs", "Docs"),
+            ("docs/deeper/still/a.txt", "docs", "Docs"),
+            ("docs/new/a.txt", "docs", "Docs"),
+            ("docs/Report.txt", "docs", "Docs"),
+            ("Docs/new/a.txt", "Docs/new", "New"),
+            ("Docs/new/deeper/a.txt", "Docs/new", "New"),
+            ("Docs/report.txt", "Docs/report.txt", "Report.txt"),
+        ] {
+            let refused = upload(remote).err().expect("the name is taken");
             assert_eq!(
                 refused.kind,
-                vapor_shared::ProviderErrorKind::Transient,
+                vapor_shared::ProviderErrorKind::NameTaken,
+                "{remote}"
+            );
+            assert_eq!(
+                refused.taken.as_deref(),
+                Some(&TakenName {
+                    path: RemotePath::new(taken).expect("path"),
+                    stored: stored.to_string(),
+                }),
                 "{remote}"
             );
         }
+        assert_eq!(
+            fs::read(root.join("Docs/Report.txt")).expect("the stored file"),
+            b"stored",
+            "a refused upload writes nothing"
+        );
         assert!(upload("Docs/a.txt").is_ok(), "the stored spelling uploads");
-        assert!(upload("Docs/new/a.txt").is_ok());
+        assert!(upload("Docs/other/a.txt").is_ok());
     }
 
     #[test]

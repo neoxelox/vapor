@@ -200,6 +200,12 @@ pub struct ReconcileWalker {
     /// Local names this walk could not carry to the other side; the
     /// runtime asks about each once.
     unsyncable_names: Vec<crate::unsyncable::UnsyncableName>,
+    /// The names here that the cloud folder refused because it holds
+    /// another spelling of them.
+    names_taken: BTreeMap<PathBuf, crate::unsyncable::TakenHere>,
+    /// What the walk found of the names of `names_taken` that it
+    /// compared.
+    name_verdicts: Vec<(PathBuf, crate::unsyncable::NameVerdict)>,
     /// Staging folders of restores that stopped part way, found stale.
     /// The walk removes none: a removal walks the folder, and the
     /// runtime runs it on a worker.
@@ -358,6 +364,8 @@ impl ReconcileWalker {
             links_in_the_way: Vec::new(),
             type_mismatches_gone: Vec::new(),
             unsyncable_names: Vec::new(),
+            names_taken: BTreeMap::new(),
+            name_verdicts: Vec::new(),
             stale_temp_folders: Vec::new(),
             name_collisions: Vec::new(),
             renamed: Vec::new(),
@@ -475,6 +483,17 @@ impl ReconcileWalker {
         self
     }
 
+    /// The names that the cloud folder refused as taken. Only the
+    /// provider knows which names its folder tells apart, so the walk
+    /// judges no other name this way.
+    pub fn with_names_taken(
+        mut self,
+        names: BTreeMap<PathBuf, crate::unsyncable::TakenHere>,
+    ) -> Self {
+        self.names_taken = names;
+        self
+    }
+
     pub fn with_device_id(mut self, device_id: &str) -> Self {
         self.device_id = device_id.to_string();
         self
@@ -580,6 +599,10 @@ impl ReconcileWalker {
     /// is no longer a file against a folder.
     pub fn take_type_mismatches_gone(&mut self) -> Vec<i64> {
         std::mem::take(&mut self.type_mismatches_gone)
+    }
+
+    pub fn take_name_verdicts(&mut self) -> Vec<(PathBuf, crate::unsyncable::NameVerdict)> {
+        std::mem::take(&mut self.name_verdicts)
     }
 
     pub fn take_unsyncable_names(&mut self) -> Vec<crate::unsyncable::UnsyncableName> {
@@ -1916,6 +1939,72 @@ impl ReconcileWalker {
         }
     }
 
+    /// Judges the name `path`, which the cloud folder refused because it
+    /// holds another spelling of it. While both names are there and
+    /// neither goes by itself, the user is asked and the name takes no
+    /// part in the comparison: nothing under it can go up. A name that
+    /// an earlier step left out of `pairs` (a rename that waits, a
+    /// mounted disk) gets no verdict.
+    fn judge_a_taken_name(
+        &mut self,
+        sync_mode: SyncMode,
+        state_db: &DurableStateDb,
+        (path, here): (&Path, &crate::unsyncable::TakenHere),
+        names_in_the_cloud: &[String],
+        hidden: &BTreeSet<String>,
+        pairs: &mut BTreeMap<String, EntryPair>,
+    ) -> Result<(), WalkError> {
+        use crate::unsyncable::{NameVerdict, UnsyncableName};
+        let (Some(directory), Some(name)) = (
+            path.parent(),
+            path.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return Ok(());
+        };
+        if self.outside_the_pass(directory, name) {
+            return Ok(());
+        }
+        let folded = crate::name_collision::fold(name);
+        let other = names_in_the_cloud.iter().find(|other| {
+            other.as_str() != name
+                && (**other == here.stored || crate::name_collision::fold(other) == folded)
+        });
+        let verdict = match (pairs.get(name), other) {
+            _ if hidden.contains(name) || !crate::name_collision::exactly_present(path) => {
+                NameVerdict::Free
+            }
+            (
+                Some(EntryPair {
+                    remote: Some(_), ..
+                }),
+                _,
+            )
+            | (Some(_), None) => NameVerdict::Free,
+            (None, _) => return Ok(()),
+            (Some(_), Some(other)) => {
+                let stored = directory.join(other);
+                let goes = !hidden.contains(other)
+                    && !crate::name_collision::exactly_present(&stored)
+                    && (sync_mode == SyncMode::PushOnly
+                        || state_db.sync_index_has_unhidden_rows_at_or_under(&stored)?);
+                if goes {
+                    NameVerdict::Free
+                } else if !here.compared
+                    && state_db.sync_index_has_unhidden_rows_at_or_under(path)?
+                {
+                    NameVerdict::Compared
+                } else {
+                    self.unsyncable_names
+                        .push(UnsyncableName::taken(path, other));
+                    pairs.remove(name);
+                    NameVerdict::Taken
+                }
+            }
+        };
+        self.name_verdicts.push((path.to_path_buf(), verdict));
+        Ok(())
+    }
+
     fn compare_directory(
         &mut self,
         sync_mode: SyncMode,
@@ -1932,6 +2021,24 @@ impl ReconcileWalker {
             shown_in_part,
             listed: listing_ticket,
         } = cloud;
+        // Every name that the cloud folder holds, whatever the steps
+        // below leave out: a name that a rule hides takes the place of
+        // another spelling too.
+        let refused_here: Vec<(PathBuf, crate::unsyncable::TakenHere)> = self
+            .names_taken
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(directory))
+            .map(|(path, here)| (path.clone(), here.clone()))
+            .collect();
+        let names_in_the_cloud: Vec<String> = if refused_here.is_empty() {
+            Vec::new()
+        } else {
+            remote_entries
+                .iter()
+                .filter_map(|entry| entry.path.file_name().map(ToOwned::to_owned))
+                .chain(left_out_in_the_cloud.iter().cloned())
+                .collect()
+        };
         let mut pairs: BTreeMap<String, EntryPair> = BTreeMap::new();
         // Names that an ignore rule kept out of this comparison.
         let mut hidden: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -2500,6 +2607,16 @@ impl ReconcileWalker {
             if !can_hold && !self.type_mismatches_gone.contains(&id) {
                 self.type_mismatches_gone.push(id);
             }
+        }
+        for (path, here) in refused_here {
+            self.judge_a_taken_name(
+                sync_mode,
+                state_db,
+                (&path, &here),
+                &names_in_the_cloud,
+                &hidden,
+                &mut pairs,
+            )?;
         }
         for (name, pair) in pairs {
             if skipped_aliases.contains(&name) {
@@ -6842,6 +6959,177 @@ mod tests {
             assert!(
                 fixture.state_db.sync_index(&kept).expect("row").is_some(),
                 "{mode:?}: the row is forgotten"
+            );
+        }
+    }
+
+    /// The cloud folder refused `docs` because it holds `other` in its
+    /// place. The walk trusts that word, so any two names do.
+    #[test]
+    fn a_name_that_the_cloud_folder_refused_is_judged_by_both_listings() {
+        use crate::unsyncable::{NameVerdict, TakenHere, UnsyncableName};
+        type Change = fn(&mut Fixture);
+        const FREE: Option<NameVerdict> = Some(NameVerdict::Free);
+        const TAKEN: Option<NameVerdict> = Some(NameVerdict::Taken);
+        let nothing: Change = |_| {};
+        let other_is_here: Change = |fixture| {
+            seed_synced_on_both_sides(fixture, "other/b.txt", b"b");
+        };
+        let other_was_here: Change = |fixture| {
+            seed_synced_on_both_sides(fixture, "other/b.txt", b"b");
+            std::fs::remove_dir_all(fixture.local_root.join("other")).expect("removed here");
+        };
+        let other_left: Change = |fixture| {
+            std::fs::remove_dir_all(fixture.cloud_root.join("other")).expect("removed there");
+        };
+        let name_left: Change = |fixture| {
+            std::fs::remove_dir_all(fixture.local_root.join("docs")).expect("removed here");
+        };
+        let on_both_sides: Change = |fixture| {
+            std::fs::create_dir(fixture.cloud_root.join("docs")).expect("folder there");
+        };
+        let has_a_row: Change = |fixture| {
+            seed_synced(fixture, "docs/a.txt", b"a", None);
+        };
+        // The change, the mode, whether a comparison had its turn, the
+        // verdict, and whether the walk went into the folder here.
+        type Row = (
+            &'static str,
+            Change,
+            SyncMode,
+            bool,
+            Option<NameVerdict>,
+            bool,
+        );
+        let rows: [Row; 10] = [
+            (
+                "new in the cloud",
+                nothing,
+                SyncMode::TwoWay,
+                false,
+                TAKEN,
+                false,
+            ),
+            (
+                "two names here",
+                other_is_here,
+                SyncMode::TwoWay,
+                false,
+                TAKEN,
+                false,
+            ),
+            (
+                "two names, a mirror",
+                other_is_here,
+                SyncMode::PushOnly,
+                false,
+                TAKEN,
+                false,
+            ),
+            (
+                "removed here",
+                other_was_here,
+                SyncMode::TwoWay,
+                false,
+                FREE,
+                true,
+            ),
+            (
+                "a mirror removes it",
+                nothing,
+                SyncMode::PushOnly,
+                false,
+                FREE,
+                true,
+            ),
+            (
+                "removed there",
+                other_left,
+                SyncMode::TwoWay,
+                true,
+                FREE,
+                true,
+            ),
+            (
+                "the name left",
+                name_left,
+                SyncMode::TwoWay,
+                true,
+                FREE,
+                false,
+            ),
+            (
+                "on both sides",
+                on_both_sides,
+                SyncMode::TwoWay,
+                true,
+                FREE,
+                true,
+            ),
+            (
+                "rows not compared yet",
+                has_a_row,
+                SyncMode::TwoWay,
+                false,
+                Some(NameVerdict::Compared),
+                true,
+            ),
+            (
+                "rows compared",
+                has_a_row,
+                SyncMode::TwoWay,
+                true,
+                TAKEN,
+                false,
+            ),
+        ];
+        for (case, change, mode, compared, verdict, entered) in rows {
+            let mut fixture = Fixture::new();
+            let docs = fixture.local_root.join("docs");
+            std::fs::create_dir(&docs).expect("folder here");
+            std::fs::write(docs.join("new.txt"), b"new here").expect("file here");
+            std::fs::create_dir(fixture.cloud_root.join("other")).expect("folder there");
+            change(&mut fixture);
+            let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None)
+                .with_volumes(fixture.volumes())
+                .with_names_taken(BTreeMap::from([(
+                    docs.clone(),
+                    TakenHere {
+                        stored: "other".to_string(),
+                        compared,
+                    },
+                )]));
+            while !walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    mode,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+            {}
+            assert_eq!(
+                walker.take_name_verdicts(),
+                verdict
+                    .map(|verdict| (docs.clone(), verdict))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{case}"
+            );
+            let asked: Vec<UnsyncableName> = (verdict == TAKEN)
+                .then(|| UnsyncableName::taken(&docs, "other"))
+                .into_iter()
+                .collect();
+            assert_eq!(walker.take_unsyncable_names(), asked, "{case}");
+            assert_eq!(
+                fixture
+                    .queued_kinds()
+                    .contains(&(docs.join("new.txt"), PendingIntentKind::Upload)),
+                entered,
+                "{case}"
             );
         }
     }

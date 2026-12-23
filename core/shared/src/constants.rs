@@ -1891,6 +1891,19 @@ pub mod engine {
     /// spelling, or 5 minutes after that walk was due. It counts no try.
     pub const SPELLING_WAIT_REASON: &str =
         "waits for its folder to take the capitals that the cloud gave it";
+    /// The stored reason of an upload whose name the cloud folder holds
+    /// under another spelling, while this device is about to take that
+    /// one away: its deletion or its move is queued, or the next look at
+    /// the folder queues it. The wait ends with the other spelling, or
+    /// when nothing takes it away any more, and then the user is asked.
+    /// It counts no try.
+    pub const NAME_TAKEN_WAIT_REASON: &str =
+        "waits for another spelling of its name to leave the cloud folder";
+    /// How long such an upload waits for its next look. Each look
+    /// doubles the delay up to the longest: it reads the whole file
+    /// again.
+    pub const NAME_TAKEN_WAIT_SECONDS: u64 = 2;
+    pub const NAME_TAKEN_WAIT_LONGEST_SECONDS: u64 = 300;
     /// The stored reason of work under a folder that the cloud no
     /// longer has at its path, while the changes feed has not said what
     /// became of the folder. A write there would make a second folder

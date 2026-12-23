@@ -53,7 +53,8 @@ Reference implementations:
 Error taxonomy: every failure maps into `vapor_shared::ProviderErrorKind`
 (`Transient`, `RateLimited`, `Authentication`, `PreconditionFailed`,
 `NotFound`, `CloudRootUnavailable`, `StorageFull`, `DeviceFull`,
-`SourceChanged`, `StoreUnavailable`, `FolderGone`, `Permanent`).
+`SourceChanged`, `StoreUnavailable`, `FolderGone`, `NameTaken`,
+`Permanent`).
 Classification drives retry/backoff, so err on `Transient` only for
 genuinely retryable failures and use `Authentication` for anything a
 user must fix (include the fixing command in the message).
@@ -81,7 +82,14 @@ request named as known (`UploadRequest::folder_known`, and the last
 argument of `move_object`): the work waits with no attempt spent for
 what the changes feed says of the folder. Send it for no other missing
 folder, and only when the answer of the backend says that nothing is
-there.
+there. `NameTaken` means that the cloud holds another entry whose name
+it cannot tell from the one of the upload, or of a folder on the way to
+it (`Photos` for `photos`, on a disk that folds case). Make it with
+`ProviderError::name_taken`, which takes the first such name on the way
+and the name that is stored. Nothing is written. The engine waits while
+it is about to free the name itself, and else asks the user
+(`data-flow.md` §Directory and symlink semantics). A backend that keeps every two
+names apart never sends it.
 
 ## Object ids
 

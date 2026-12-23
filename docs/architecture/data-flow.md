@@ -1013,10 +1013,12 @@ its root out of the comparison, so a folder that was a root before and
 is now under the root of a profile has its name compared like any
 other. The name of the entry itself counts as another spelling
 whenever it differs from the stored one, so no table of what a volume
-folds has to agree with the volume. The filesystem provider holds an
-upload while a folder on the way to its path is stored under another
-spelling: written through, the file would land in a folder that then
-does not answer for that path. A folder that the cloud renamed by
+folds has to agree with the volume. The filesystem provider refuses an
+upload while its name, or a folder on the way to it, is stored under
+another spelling: written through, the file would replace another one,
+or land in a folder that then does not answer for that path. What
+follows is below, under a name that the cloud folder holds under
+another spelling. A folder that the cloud renamed by
 spelling only is followed too: a change that names a folder by another
 spelling than this device stores asks for the walk of the folder above
 it, which renames the local folder to the cloud's spelling.
@@ -1155,6 +1157,38 @@ and is reported and left untouched. Such a copy's `conflict` decision
 offers only the local file that holds the folded name, and answering it
 removes the cloud's other object; moving the copy onto the kept name
 would only swap which cloud object is stranded.
+
+**A name that the cloud folder holds under another spelling.** A cloud
+folder on a disk that folds case holds `Photos` or `photos`, never both.
+A name of this device can then have no place there: a rule hides the
+`Photos` in the cloud and the folder here is `photos`, or a local folder
+that keeps case apart holds the two names. The provider refuses the
+upload with `ProviderErrorKind::NameTaken`. It gives the first name on
+the way whose place is taken and the name that has it, so every file of
+a folder names the folder. Google Drive keeps the two apart and never
+gives this error.
+
+The refusal does not say why the two names differ: another device can
+have given the folder other capitals a moment ago. So no question comes
+from the refusal alone.
+
+- While this device is about to take the other name away (its deletion
+  is queued, or it is gone here and the index still has it), the upload
+  waits, with no attempt spent and the reason in the status. The delay
+  starts at 2 seconds and doubles up to 5 minutes, because each try
+  reads the whole file. The wait ends with the other name, or when
+  nothing takes it away any more.
+- In every other case the upload ends, and a walk compares the name in
+  the folder that holds it, with both listings and with the names that a
+  rule hides. New capitals from another device are a rename there. Rows
+  that the index has under the name here get one comparison like any
+  other. A name that is still taken then opens one `unsyncable-name`
+  question, and the walk leaves it out: no file under it is tried again.
+- The question closes, and the files go up, when one of the two names
+  goes: a change on this device or in the changes feed that takes one of
+  them away asks for the walk of the name, also when a rule hides it.
+  After the answer `skip` nothing is asked, and the name still syncs
+  once it is free.
 
 **Special files (FIFOs, sockets, device nodes) are inert.** The
 filesystem provider skips them in the cloud folder: its listing, its
@@ -2609,7 +2643,11 @@ say which reading is right. The rules:
   one), or a name with a backslash, which is a separator on Windows.
   The same holds for a name in the cloud folder, which the provider's
   listing reports (`enumerate_with_unsyncable`): those two in a cloud
-  folder on a drive, and a `/` in a Google Drive name. The question
+  folder on a drive, and a `/` in a Google Drive name. A name here that
+  the cloud folder holds under other capitals, and cannot hold twice, is
+  the third case: the question names both, and is one question for a
+  folder with all that it holds (§Directory and symlink semantics). It
+  closes at the walk of the name, with no wait for a whole scan. The question
   says on which side the file is. Nothing waits for the answer: the
   file stays on its side only and the
   question is the user's notice. A rename fixes it, after which the

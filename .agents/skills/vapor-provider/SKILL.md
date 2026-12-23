@@ -23,6 +23,12 @@ Full checklist with acceptance criteria:
   name) are no entries: the listing reports them
   (`enumerate_with_unsyncable`), and the engine asks the user about
   each one.
+- **A name that is taken.** A backend whose store folds case, or that
+  reads two names as one in another way, refuses an upload whose name or
+  folder it holds under another spelling, with
+  `ProviderError::name_taken`: the first such name on the way, and the
+  name that is stored. It never writes through the other spelling. The
+  engine decides whether it waits, walks, or asks.
 - **Op-id tags.** Writes carry the engine's op id; enumeration and
   changes echo it back so loop prevention can drop the daemon's own
   writes. Without native metadata, use the side-file fallback. A tag

@@ -44,6 +44,20 @@ pub struct ProviderError {
     /// tried again as `kind` says. A check of the cloud root shows it
     /// as an error, not as a cloud that is away for now.
     pub lasting: bool,
+    /// The two names of a [`ProviderErrorKind::NameTaken`].
+    pub taken: Option<Box<TakenName>>,
+}
+
+/// A name that the cloud folder does not take, because it holds an entry
+/// under another spelling of it and cannot tell the two apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenName {
+    /// The entry that has no place in the cloud folder: the object of
+    /// the write, or the first folder on the way to it whose name is
+    /// taken. So every write into one folder names that folder.
+    pub path: RemotePath,
+    /// The name that the entry in its place has.
+    pub stored: String,
 }
 
 impl ProviderError {
@@ -52,6 +66,7 @@ impl ProviderError {
             kind,
             message: message.into(),
             lasting: false,
+            taken: None,
         }
     }
 
@@ -130,6 +145,22 @@ impl ProviderError {
             ProviderErrorKind::FolderGone,
             format!("the cloud has no folder {folder} any more; {path} is not written"),
         )
+    }
+
+    /// The refusal of a write to `path`: `taken` says which name on the
+    /// way to it the cloud folder holds under another spelling.
+    pub fn name_taken(taken: TakenName, path: &RemotePath) -> Self {
+        Self {
+            taken: Some(Box::new(taken.clone())),
+            ..Self::new(
+                ProviderErrorKind::NameTaken,
+                format!(
+                    "the cloud folder holds {} as \"{}\", and cannot hold both names; {path} is \
+                     not written",
+                    taken.path, taken.stored
+                ),
+            )
+        }
     }
 
     pub fn permanent(message: impl Into<String>) -> Self {
@@ -989,6 +1020,12 @@ pub trait Provider: Send + Sync {
     /// providers); callers keep it out of hot paths.
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError>;
 
+    /// Starts the upload of `request.local_source`. A backend that cannot
+    /// tell the name of the object, or of a folder on the way to it, from
+    /// one that it stores under another spelling refuses with
+    /// [`ProviderError::name_taken`] and writes nothing: a write through
+    /// the other spelling would replace that object, or land in a folder
+    /// that does not answer for the path.
     fn begin_upload(
         &self,
         request: UploadRequest,

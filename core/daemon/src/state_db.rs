@@ -3297,6 +3297,19 @@ impl DurableStateDb {
             .is_some())
     }
 
+    /// Whether the index has a row for `path`, or one under it, that no
+    /// ignore rule hid: this device synced the name, or something in the
+    /// folder.
+    pub fn sync_index_has_unhidden_rows_at_or_under(
+        &self,
+        path: &Path,
+    ) -> Result<bool, StateDbError> {
+        Ok(
+            (self.sync_index(path)?.is_some() && !self.sync_index_was_hidden(path)?)
+                || self.sync_index_has_unhidden_rows_under(path)?,
+        )
+    }
+
     /// Whether the row of `path`, or a row under it, was written at
     /// `since` or after it. A row that moved to the path counts from
     /// its move ([`Self::touch_sync_index_tree`]).
@@ -4811,6 +4824,32 @@ impl DurableStateDb {
         )?;
         let rows = statement.query_map(params![kind, key], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (path, value) = row?;
+            found.push((path_from_text(path), value));
+        }
+        Ok(found)
+    }
+
+    /// The paths of the decisions of `kind` whose evidence has a text at
+    /// `key`, each with that text, the oldest first: the open ones, and
+    /// the ones that the user answered with `choice`.
+    pub fn decision_paths_with(
+        &self,
+        kind: &str,
+        key: &str,
+        choice: &str,
+    ) -> Result<Vec<(PathBuf, String)>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text, json_extract(evidence_json, '$.' || ?2) FROM pending_decisions
+             WHERE kind = ?1 AND path_text IS NOT NULL AND (choice IS NULL OR choice = ?3)
+               AND json_extract(evidence_json, '$.' || ?2) IS NOT NULL
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![kind, key, choice], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut found = Vec::new();
         for row in rows {

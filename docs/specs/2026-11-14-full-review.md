@@ -486,7 +486,7 @@ Not built, with the task that tracks each one:
 |---|---|---|
 | A local name for the second of two Drive files with one name | One of the two syncs, and a warning names the other | `docs/tasks/core.md` P-1 |
 | The Drive file id in the sync index | A cloud deletion made while the daemon was down is found by the startup scan | `docs/tasks/core.md` P-2 |
-| A question for two local names that the cloud folder folds together | The second upload waits and is tried again; left for later (D60) | `docs/tasks/core.md` E-7 |
+| A question for two local names that the cloud folder folds together | Built 2026-12-23, as D60 says it (`2026-11-29-core-cli-round-four.md`, D64) | none |
 | A sync root whose own spelling changes while the daemon runs | Names below the root compare right; the watcher path is not checked | `docs/tasks/core.md` E-9 |
 | Proxy settings and system root certificates in the HTTP transport | A network that inspects TLS cannot sync | `docs/tasks/core.md` P-3 |
 | A live check of the Drive changes | Built from the API documents | `docs/tasks/core.md` P-4 |
