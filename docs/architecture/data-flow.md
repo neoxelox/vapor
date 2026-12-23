@@ -561,9 +561,14 @@ goes on at the normal pace.
    beside them. The claims of every profile of the daemon count
    together on each volume, so two profiles on one volume never take
    the reserve together, and a claim on another volume counts for
-   none of them. The room is read with no lock held, so the bytes that
-   the other downloads write during that one read are the most that a
-   check can miss.
+   none of them. A folder whose volume the system cannot say can be on
+   any volume: its claim counts on each one, and each claim counts for
+   it. The room is read with no lock held, so a volume whose server is
+   away makes one download wait and not all. A reading can be older
+   than the bytes that the other downloads wrote while it was taken, so
+   a new one fits only when it also fits beside those bytes. When they
+   alone say that it does not fit, the room is read again, 3 times in
+   all (`DEVICE_ROOM_READS`), and then the download waits.
 4. A download that does not fit waits. No try is spent, its work
    permit goes back, and the next downloads go on. Its queue row
    records the wait (`waits for room on this device: …`). A wait is no
@@ -599,7 +604,12 @@ goes on at the normal pace.
    free, and <reserve> stays free`. `vapor diagnostics` gives the
    reason on each waiting item. A waiting download is not a blocked
    file. The start of the wait logs one WARNING and one `device-full`
-   timeline entry.
+   timeline entry. A wait that needs nothing of the user does none of
+   this: when the trash gives the room once the other downloads end,
+   the reason says so in the place of the free room, and the run state
+   stays `running`. A download that needs the user comes first in the
+   status. Each look at the room follows a wait that changed from one
+   kind to the other.
 8. While a download that did not fit waits, a worker reads the room of
    the local folder at each check of the roots, each 15 seconds. A
    local folder that is gone reads no room: the volume of a folder
@@ -616,7 +626,10 @@ goes on at the normal pace.
 
 The room is what a write gets now. Finder can show more, because it
 counts space that macOS frees later: purgeable caches, local
-snapshots, and files that iCloud can remove.
+snapshots, and files that iCloud can remove. A file system that gives a
+file its blocks only when the data goes to the disk can show, for a
+moment, more room than there is: it does not count yet what a download
+wrote and did not flush. The reserve holds that.
 
 A download that does not fit takes room from Vapor's trash on its
 volume first: the trash of every profile in the trash folder of the
@@ -626,6 +639,15 @@ the folder of another install.
 Whole days go, by the UTC day of each discard, oldest first, and only
 the fewest that make the download fit with its reserve. When all of
 them together do not make it fit, nothing goes and the download waits.
+The reading of the disk alone says how many days go: the size and the
+reserve, less the free bytes. What the other downloads still have to
+write can only make the download wait. A claim can be larger than what
+comes, and the bytes of a step that runs count on the disk and in the
+claim. So days go only when the download then starts at once, also
+beside the others. When the days would not be enough for that, and the
+whole trash is, the download waits until the others end. So a long line
+of large files on a full disk comes down more slowly, and the trash
+keeps its days as long as it can.
 An entry that a discard of the daemon still fills does not count, nor
 does an entry with no item whose folder changed in the last hour, so a
 discard that runs keeps its entry; a link in the trash is not
@@ -642,11 +664,10 @@ for, as when a local snapshot of APFS keeps the blocks of the removed
 files, the trash of that volume gives no room for 24 hours
 (`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
 room came back, and that another download used first, starts no such
-pause. The room is what the volume has free less what the other
-downloads on it still have to write: what they write during a take
-lowers the free bytes and their claims alike. A take that could remove
-nothing says that instead of days and bytes. The trash of the OS
-(`trash.useSystem`) is never touched.
+pause: what the downloads wrote meanwhile counts as room that came, and
+their claims do not count. A take that could remove nothing says that
+instead of days and bytes. The trash of the OS (`trash.useSystem`) is
+never touched.
 
 ## Room in a cloud folder on a disk
 

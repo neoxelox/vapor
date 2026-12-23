@@ -12,6 +12,7 @@ use vapor_shared::{RunState, constants};
 
 use crate::clock::{SharedClock, system_clock};
 use crate::debounce::{DebounceLoop, DebounceWindows};
+use crate::device_room::Look;
 use crate::event_intents::BoundedFsEventRecorder;
 use crate::executor::{ExecutionEnv, StagedExecutor, StagedExecutorSnapshot};
 use crate::fs_events::{
@@ -1132,14 +1133,17 @@ pub struct RuntimeTickReport {
 /// Downloads that wait for room on this device.
 #[derive(Debug)]
 struct DeviceFullWait {
-    /// What the status says: the reason of the last download that found
-    /// no room.
+    /// What the status says: the reason of a download that waits, of one
+    /// that needs the user when there is one.
     message: String,
     /// The smallest payload that found no room since the downloads last
     /// tried. A read of the room that holds it lets them try again.
     /// `None` while none has answered since, and while only writes
     /// found no room: a read cannot tell when those fit.
     smallest: Option<u64>,
+    /// The trash gives each of them its room once the other downloads
+    /// end. The status says so, and nothing calls for the user.
+    trash_gives_later: bool,
 }
 
 pub struct DaemonRuntime {
@@ -1429,7 +1433,7 @@ pub struct DaemonRuntime {
     configuration: Option<Arc<crate::config_reload::ReadVersion>>,
     /// The read of the room while downloads wait, and when the last
     /// look at the wait was.
-    device_room_call: Option<crate::provider_jobs::ProviderCall<std::io::Result<bool>>>,
+    device_room_call: Option<crate::provider_jobs::ProviderCall<std::io::Result<Look>>>,
     last_device_room_look_inst: Option<Instant>,
     /// The user paused this profile. A hold that comes and goes while
     /// the pause is on (a root that went away, a full cloud) changes
@@ -2656,8 +2660,8 @@ impl DaemonRuntime {
         if let Some(message) = &executor_report.cloud_storage_full {
             self.mark_cloud_full(message, now);
         }
-        if let Some((message, size)) = &executor_report.device_full {
-            self.mark_device_full(message, *size, now);
+        if executor_report.device_full {
+            self.mark_device_full(executor_report.smallest_without_room, now)?;
         }
         self.tell_what_the_trash_gave(now);
         // A download that was leased waits no more. The state says so at
@@ -5539,14 +5543,15 @@ impl DaemonRuntime {
             })
     }
 
-    /// What waits for room: uploads for a full cloud, downloads for a
-    /// full device. The rest of the work goes on.
+    /// What waits for room that the user has to make: uploads for a full
+    /// cloud, downloads for a full device. The rest of the work goes on.
     fn room_wait(&self) -> Option<String> {
         if let Some(message) = &self.cloud_full {
             return Some(format!("uploads wait: {message}"));
         }
         self.device_full
             .as_ref()
+            .filter(|wait| !wait.trash_gives_later)
             .map(|wait| format!("downloads wait: {}", wait.message))
     }
 
@@ -5655,6 +5660,13 @@ impl DaemonRuntime {
             // A hold that sat over the pause is gone. The pause is not.
             self.app
                 .set_run_state(RunState::Paused, "user paused via vapor pause");
+            return;
+        }
+        if let Some(wait) = &self.device_full {
+            self.app.set_run_state(
+                RunState::Running,
+                format!("downloads wait: {}", wait.message),
+            );
             return;
         }
         match self.sync_scope.local_root.as_ref() {
@@ -7393,44 +7405,89 @@ impl DaemonRuntime {
         self.configuration = Some(read);
     }
 
-    /// A download found no room on this device; `size` is its payload,
-    /// or `None` for a write that found no room. The first one tells
-    /// the user (a WARNING, the timeline, the run reason). A later one
-    /// keeps the wait, and the reason and the smallest payload up to
-    /// date.
-    fn mark_device_full(&mut self, message: &str, size: Option<u64>, now: SystemTime) {
-        if let Some(wait) = &mut self.device_full {
-            wait.smallest = match (wait.smallest, size) {
-                (Some(smallest), Some(size)) => Some(smallest.min(size)),
-                (smallest, size) => smallest.or(size),
-            };
-            if wait.message != message {
-                wait.message = message.to_string();
-                self.restore_run_state_after_root_recovery("another download waits for room");
-            }
-            return;
+    /// Downloads found no room on this device; `size` is the smallest
+    /// payload of them, or `None` when only writes found no room.
+    fn mark_device_full(&mut self, size: Option<u64>, now: SystemTime) -> Result<(), StateDbError> {
+        if self.device_full.is_none() {
+            self.last_device_room_look_inst = Some(self.clock.now());
         }
-        self.device_full = Some(DeviceFullWait {
-            message: message.to_string(),
-            smallest: size,
+        let wait = self.device_full.get_or_insert_with(|| DeviceFullWait {
+            message: String::new(),
+            smallest: None,
+            trash_gives_later: true,
         });
-        self.last_device_room_look_inst = Some(self.clock.now());
-        logging::warning(
-            "This device has no room; downloads wait until it has",
-            &[
-                ("profile_id", self.profile_id.clone()),
-                ("reason", message.to_string()),
-            ],
+        wait.smallest = match (wait.smallest, size) {
+            (Some(smallest), Some(size)) => Some(smallest.min(size)),
+            (smallest, size) => smallest.or(size),
+        };
+        self.say_what_waits_for_device_room(false, now)
+    }
+
+    /// Takes over what the queue says of the downloads that wait for room
+    /// on this device. The first one that needs the user tells so (a
+    /// WARNING, the timeline, the run state). With none left, only a look
+    /// at the room takes that back (`at_a_look`): between two looks the
+    /// download that needs the user can be out of the queue for its next
+    /// try.
+    fn say_what_waits_for_device_room(
+        &mut self,
+        at_a_look: bool,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let Some(says) = self.state_db.wait_for_device_room()? else {
+            return Ok(());
+        };
+        let Some(wait) = &mut self.device_full else {
+            return Ok(());
+        };
+        let told = !wait.trash_gives_later;
+        if told && says.trash_gives_later && !at_a_look {
+            return Ok(());
+        }
+        let same = wait.message == says.message;
+        wait.message.clone_from(&says.message);
+        wait.trash_gives_later = says.trash_gives_later;
+        if !told && !says.trash_gives_later {
+            logging::warning(
+                "This device has no room; downloads wait until it has",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("reason", says.message.clone()),
+                ],
+            );
+            if let Some(timeline) = &self.timeline {
+                timeline.push(
+                    constants::timeline::KIND_DEVICE_FULL,
+                    self.profile_id.clone(),
+                    format!("This device has no room: downloads wait. {}", says.message),
+                    now,
+                );
+            }
+        }
+        if told && says.trash_gives_later {
+            self.tell_that_downloads_go_on(now);
+        }
+        if !same {
+            self.restore_run_state_after_root_recovery("a download waits for room");
+        }
+        Ok(())
+    }
+
+    /// The end of what [`Self::say_what_waits_for_device_room`] told the
+    /// user.
+    fn tell_that_downloads_go_on(&self, now: SystemTime) {
+        logging::info(
+            "Downloads come down again; this device has room",
+            &[("profile_id", self.profile_id.clone())],
         );
         if let Some(timeline) = &self.timeline {
             timeline.push(
                 constants::timeline::KIND_DEVICE_FULL,
                 self.profile_id.clone(),
-                format!("This device has no room: downloads wait. {message}"),
+                "This device has room again: downloads go on",
                 now,
             );
         }
-        self.restore_run_state_after_root_recovery("this device is full");
     }
 
     /// While downloads wait for room on this device, a worker reads the
@@ -7444,8 +7501,21 @@ impl DaemonRuntime {
             self.device_room_call = None;
             // A read that failed says nothing of the room: the downloads
             // keep their wait until a read works or their own time comes.
-            if matches!(result, Ok(Ok(true))) {
-                self.try_downloads_that_wait_for_room("this device has room again", false, now)?;
+            // Without the trash that they wait for they try again too, and
+            // the ones that find no room say what the user has to do.
+            let waits_for_the_trash = self
+                .device_full
+                .as_ref()
+                .is_some_and(|wait| wait.trash_gives_later);
+            let why = match result {
+                Ok(Ok(Look::Fits)) => Some("this device has room again"),
+                Ok(Ok(Look::NoRoom)) if waits_for_the_trash => {
+                    Some("the trash does not give the room any more")
+                }
+                _ => None,
+            };
+            if let Some(why) = why {
+                self.try_downloads_that_wait_for_room(why, false, now)?;
             }
         }
         if self.device_full.is_none() {
@@ -7463,6 +7533,7 @@ impl DaemonRuntime {
         if self.end_device_full_wait_if_over(now)? {
             return Ok(());
         }
+        self.say_what_waits_for_device_room(true, now)?;
         let smallest = self.device_full.as_ref().and_then(|wait| wait.smallest);
         if self.device_room_call.is_none()
             && let (Some(size), Some(room), Some(root)) = (
@@ -7474,7 +7545,7 @@ impl DaemonRuntime {
             self.device_room_call = Some(crate::provider_jobs::ProviderCall::start(
                 &self.provider_call_mode,
                 "read-device-room",
-                move || room.holds(&root, size),
+                move || room.look(&root, size),
             ));
         }
         Ok(())
@@ -7583,21 +7654,15 @@ impl DaemonRuntime {
     /// the queue any more: each one was leased, landed, or went. Returns
     /// whether it ended.
     fn end_device_full_wait_if_over(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
-        if self.device_full.is_none() || self.state_db.wait_for_device_room_message()?.is_some() {
+        if self.device_full.is_none() || self.state_db.downloads_wait_for_device_room()? {
             return Ok(false);
         }
-        self.device_full = None;
-        logging::info(
-            "Downloads come down again; this device has room",
-            &[("profile_id", self.profile_id.clone())],
-        );
-        if let Some(timeline) = &self.timeline {
-            timeline.push(
-                constants::timeline::KIND_DEVICE_FULL,
-                self.profile_id.clone(),
-                "This device has room again: downloads go on",
-                now,
-            );
+        let told = self
+            .device_full
+            .take()
+            .is_some_and(|wait| !wait.trash_gives_later);
+        if told {
+            self.tell_that_downloads_go_on(now);
         }
         self.restore_run_state_after_root_recovery("this device has room again");
         Ok(true)
@@ -7641,10 +7706,11 @@ impl DaemonRuntime {
         &mut self,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        if let Some(message) = self.state_db.wait_for_device_room_message()? {
+        if let Some(wait) = self.state_db.wait_for_device_room()? {
             self.device_full = Some(DeviceFullWait {
-                message,
+                message: wait.message,
                 smallest: None,
+                trash_gives_later: wait.trash_gives_later,
             });
             self.state_db.end_every_wait_for_device_room(now)?;
             self.restore_run_state_after_root_recovery("downloads wait for room on this device");
@@ -13618,10 +13684,38 @@ mod tests {
         trees: Vec<PathBuf>,
         capacity: std::sync::atomic::AtomicU64,
         others: std::sync::atomic::AtomicU64,
-        /// While armed, the next reading waits until the test releases
-        /// it: a download that read the size of its file and has not
-        /// read the room yet.
+        /// While armed, the next reading is taken and then waits until
+        /// the test releases it: a download that read the room and has
+        /// not claimed it yet.
         held_reading: CallHold,
+    }
+
+    impl FixtureVolume {
+        /// The bytes of the files in the trees. A landing renames its
+        /// file while a worker walks the tree, and one walk can miss the
+        /// file under both names. A disk never does, so a walk counts
+        /// only when the next one sees the same files.
+        fn used_by_the_trees(&self) -> u64 {
+            let walk = || -> Vec<LocalTreeState> {
+                self.trees
+                    .iter()
+                    .map(|tree| local_tree_state(tree))
+                    .collect()
+            };
+            let mut seen = walk();
+            loop {
+                let again = walk();
+                if again == seen {
+                    break;
+                }
+                seen = again;
+            }
+            seen.iter()
+                .flat_map(|tree| tree.values())
+                .filter(|(is_dir, _, _)| !is_dir)
+                .map(|(_, size, _)| size)
+                .sum()
+        }
     }
 
     impl vapor_platform::VolumeSpace for FixtureVolume {
@@ -13629,20 +13723,15 @@ mod tests {
             &self,
             _path: &std::path::Path,
         ) -> std::io::Result<vapor_platform::VolumeSpaceReading> {
-            self.held_reading.wait_if_armed();
-            let tree: u64 = self
-                .trees
-                .iter()
-                .flat_map(|tree| local_tree_state(tree).into_values())
-                .filter(|(is_dir, _, _)| !is_dir)
-                .map(|(_, size, _)| size)
-                .sum();
             let capacity = self.capacity.load(std::sync::atomic::Ordering::SeqCst);
-            let used = tree + self.others.load(std::sync::atomic::Ordering::SeqCst);
-            Ok(vapor_platform::VolumeSpaceReading {
+            let used =
+                self.used_by_the_trees() + self.others.load(std::sync::atomic::Ordering::SeqCst);
+            let reading = vapor_platform::VolumeSpaceReading {
                 available_bytes: capacity.saturating_sub(used),
                 capacity_bytes: capacity,
-            })
+            };
+            self.held_reading.wait_if_armed();
+            Ok(reading)
         }
     }
 
@@ -30317,6 +30406,246 @@ mod tests {
         );
     }
 
+    /// How many of the two files of 40 000 bytes are on this device.
+    fn landed_of_two(fixture: &BidirectionalFixture) -> usize {
+        ["first.bin", "second.bin"]
+            .into_iter()
+            .filter(|name| landed_size(fixture, name) == Some(40_000))
+            .count()
+    }
+
+    fn says_that_downloads_wait(fixture: &BidirectionalFixture) -> bool {
+        fixture
+            .runtime
+            .app()
+            .snapshot()
+            .reason
+            .starts_with("downloads wait: ")
+    }
+
+    /// What a test about the room on this device says when it fails:
+    /// each file of the local tree with its size, the state, the queue,
+    /// and the used room. It takes no reading: one that a test holds
+    /// would not come back.
+    fn room_state(fixture: &BidirectionalFixture, volume: &FixtureVolume) -> String {
+        let files: Vec<(PathBuf, u64)> = local_tree_state(&fixture.watch_root)
+            .into_iter()
+            .map(|(path, (_, size, _))| (path, size))
+            .collect();
+        format!(
+            "files: {files:?}\nstate: {:?}\nqueue: {:?}\nused by the files: {}, by others: {:?}, of {:?}",
+            fixture.runtime.app().snapshot(),
+            fixture.runtime.state_db().list_queue_intents(8),
+            volume.used_by_the_trees(),
+            volume.others,
+            volume.capacity,
+        )
+    }
+
+    /// The trash has the room, and a download that runs keeps the new one
+    /// away. The status says what it waits for, and nothing calls for the
+    /// user. No day goes until the other one ended.
+    #[test]
+    fn a_download_that_waits_for_the_others_and_the_trash_is_no_error() {
+        let WaitForTheTrash {
+            mut fixture,
+            timeline,
+            volume,
+            other,
+            trash,
+        } = a_download_that_waits_for_the_trash();
+
+        // The other download ends. The next look at the room starts this
+        // one, and the oldest day goes.
+        drop(other);
+        let ended_at_ms = fixture.now_ms;
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                landed_size(fixture, "new.bin") == Some(30_000)
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+        assert!(
+            fixture.now_ms - ended_at_ms
+                < 2 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000,
+            "it landed soon after the other one ended"
+        );
+        assert_eq!(trash.list().len(), 1);
+        fixture.tick(1_000);
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
+        assert!(!snapshot.reason.contains("downloads wait"), "{snapshot:?}");
+        assert_eq!(
+            times_the_user_was_told(&timeline),
+            0,
+            "nothing called for the user"
+        );
+    }
+
+    /// Another program takes the room that the trash would have given:
+    /// the user has to know, at the next look and not at the next try of
+    /// the download.
+    #[test]
+    fn a_wait_for_the_trash_that_starts_to_need_the_user_says_so() {
+        let WaitForTheTrash {
+            mut fixture,
+            timeline,
+            volume,
+            other: _other,
+            trash,
+        } = a_download_that_waits_for_the_trash();
+        volume
+            .others
+            .store(45_000, std::sync::atomic::Ordering::SeqCst);
+        let taken_at_ms = fixture.now_ms;
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                fixture.runtime.app().snapshot().run_state == RunState::Error
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+        assert!(
+            fixture.now_ms - taken_at_ms
+                < 2 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000
+        );
+        let reason = &fixture.runtime.app().snapshot().reason;
+        assert!(
+            reason.starts_with("downloads wait: new.bin needs "),
+            "{reason}"
+        );
+        assert_eq!(times_the_user_was_told(&timeline), 1);
+        assert_eq!(trash.list().len(), 2, "no day went");
+    }
+
+    /// A file that needs the user leaves the queue, and the one that is
+    /// left waits for the trash only: the state is no error any more.
+    #[test]
+    fn a_wait_that_no_download_needs_the_user_for_any_more_is_no_error() {
+        let WaitForTheTrash {
+            mut fixture,
+            timeline,
+            volume,
+            other: _other,
+            trash: _trash,
+        } = a_download_that_waits_for_the_trash();
+        emit_cloud_file(&fixture, "huge.bin", 60_000);
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                let snapshot = fixture.runtime.app().snapshot();
+                snapshot.run_state == RunState::Error
+                    && snapshot
+                        .reason
+                        .starts_with("downloads wait: huge.bin needs ")
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+        assert_eq!(times_the_user_was_told(&timeline), 1);
+
+        let huge = fixture.cloud_root.join("huge.bin");
+        std::fs::remove_file(&huge).expect("cloud unlink");
+        fixture
+            .feed
+            .emit_removed(huge, timestamp_ms(fixture.now_ms));
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                let snapshot = fixture.runtime.app().snapshot();
+                snapshot.run_state == RunState::Running
+                    && snapshot
+                        .reason
+                        .contains(constants::engine::DEVICE_ROOM_FROM_THE_TRASH_LATER)
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+        // One entry at the start, and one at the end.
+        assert_eq!(times_the_user_was_told(&timeline), 2);
+    }
+
+    fn times_the_user_was_told(timeline: &crate::timeline::TimelineBuffer) -> usize {
+        timeline
+            .snapshot(None)
+            .iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_DEVICE_FULL)
+            .count()
+    }
+
+    /// A profile with a download, `new.bin`, that waits for the download
+    /// of another profile to end and then for the trash.
+    struct WaitForTheTrash {
+        fixture: BidirectionalFixture,
+        timeline: Arc<crate::timeline::TimelineBuffer>,
+        volume: Arc<FixtureVolume>,
+        other: crate::device_room::RoomClaim,
+        trash: crate::trash::LocalTrash,
+    }
+
+    fn a_download_that_waits_for_the_trash() -> WaitForTheTrash {
+        let mut fixture = BidirectionalFixture::new();
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        let trash_home = fixture._temp.path().join("trash");
+        let trash = || {
+            crate::trash::LocalTrash::new(
+                "default",
+                trash_home.join("default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            )
+        };
+        fixture.runtime.attach_trash(trash());
+        fixture.tick(6_000);
+        for day in [3, 4] {
+            let file = fixture._temp.path().join(format!("old-{day}.bin"));
+            std::fs::write(&file, vec![1u8; 17_000]).expect("seed");
+            let discarded = SystemTime::UNIX_EPOCH + Duration::from_secs(day * 24 * 60 * 60);
+            trash()
+                .discard(&file, "cloud-delete", discarded, &|| true)
+                .expect("discard");
+        }
+        // 80 000 bytes keep 4 000 free. The two days take 34 000 and other
+        // programs 26 000, so a file of 30 000 bytes lacks 14 000: the
+        // oldest day covers that, and not the 8 000 of the download of
+        // another profile too.
+        let volume = Arc::new(FixtureVolume {
+            trees: vec![fixture.watch_root.clone(), trash_home.clone()],
+            capacity: std::sync::atomic::AtomicU64::new(80_000),
+            others: std::sync::atomic::AtomicU64::new(26_000),
+            held_reading: CallHold::default(),
+        });
+        let room = crate::device_room::DeviceRoom::with_trash(
+            volume.clone(),
+            Some(trash_home.clone()),
+            "this-device",
+        );
+        fixture.runtime.attach_device_room(room.clone());
+        let other = room
+            .claim(&fixture.watch_root.join("other.bin"), Some(8_000))
+            .expect("fits");
+        emit_cloud_file(&fixture, "new.bin", 30_000);
+        fixture.converge(4);
+
+        assert_eq!(landed_size(&fixture, "new.bin"), None);
+        assert_eq!(trash().list().len(), 2, "no day went");
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
+        assert!(
+            snapshot
+                .reason
+                .contains(constants::engine::DEVICE_ROOM_FROM_THE_TRASH_LATER),
+            "{snapshot:?}"
+        );
+        WaitForTheTrash {
+            trash: trash(),
+            fixture,
+            timeline,
+            volume,
+            other,
+        }
+    }
+
     #[test]
     fn two_downloads_that_fit_alone_but_not_together_never_take_the_reserve() {
         let mut fixture = BidirectionalFixture::new();
@@ -30331,21 +30660,13 @@ mod tests {
         fixture.runtime.enable_transfer_workers(Some(waker));
         emit_cloud_file(&fixture, "first.bin", 40_000);
         emit_cloud_file(&fixture, "second.bin", 40_000);
-        let landed = |fixture: &BidirectionalFixture| {
-            ["first.bin", "second.bin"]
-                .into_iter()
-                .filter(|name| landed_size(fixture, name) == Some(40_000))
-                .count()
-        };
-        assert!(fixture.tick_until(1_000, |fixture| {
-            landed(fixture) == 1
-                && fixture
-                    .runtime
-                    .app()
-                    .snapshot()
-                    .reason
-                    .starts_with("downloads wait: ")
-        }));
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                landed_of_two(fixture) == 1 && says_that_downloads_wait(fixture)
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
         let reading = vapor_platform::VolumeSpace::reading(volume.as_ref(), &fixture.watch_root)
             .expect("room");
         assert!(
@@ -30356,10 +30677,45 @@ mod tests {
 
         // The other program gives its room back: the second lands too.
         volume.others.store(0, std::sync::atomic::Ordering::SeqCst);
-        assert!(fixture.tick_until(1_000, |fixture| landed(fixture) == 2));
-        assert!(fixture.tick_until(1_000, |fixture| {
-            fixture.runtime.app().snapshot().run_state == RunState::Running
-        }));
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                landed_of_two(fixture) == 2
+                    && fixture.runtime.app().snapshot().run_state == RunState::Running
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+    }
+
+    /// The first download comes down whole after the second one read
+    /// the room and before the second one claims it.
+    #[test]
+    fn a_download_that_lands_while_another_reads_the_room_leaves_that_one_waiting() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // As above: one file of 40 000 bytes fits, and two do not.
+        let volume = fixture.with_device_room(100_000, 40_000);
+        let _release = ReleaseOnDrop(&volume.held_reading);
+        let waker = fixture.runtime.tick_waker.clone();
+        fixture.runtime.enable_transfer_workers(Some(waker));
+        volume.held_reading.arm();
+        emit_cloud_file(&fixture, "first.bin", 40_000);
+        emit_cloud_file(&fixture, "second.bin", 40_000);
+        assert!(
+            fixture.tick_until(100, |fixture| {
+                volume.held_reading.is_holding() && landed_of_two(fixture) == 1
+            }),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+
+        volume.held_reading.release();
+        assert!(
+            fixture.tick_until(100, says_that_downloads_wait),
+            "{}",
+            room_state(&fixture, &volume)
+        );
+        assert_eq!(landed_of_two(&fixture), 1);
     }
 
     /// The step and the due time of the wait of the download of

@@ -1528,25 +1528,53 @@ impl DurableStateDb {
         )?)
     }
 
-    /// The stored reason of one download that waits in the queue for
-    /// room on this device, when there is one. A download that is
+    /// What the queue says of the downloads that wait for room on this
+    /// device: of one that needs the user, when there is one, and else of
+    /// one that gets its room from the trash later. A download that is
     /// leased waits no more: the wait ends when the last one is leased.
-    pub fn wait_for_device_room_message(&self) -> Result<Option<String>, StateDbError> {
+    pub fn wait_for_device_room(&self) -> Result<Option<DeviceRoomWait>, StateDbError> {
+        let row = match self.room_wait_message(false)? {
+            Some(message) => Some(message),
+            None => self.room_wait_message(true)?,
+        };
+        Ok(row.map(|message| DeviceRoomWait {
+            trash_gives_later: message
+                .starts_with(constants::engine::DEVICE_ROOM_FROM_THE_TRASH_LATER),
+            message,
+        }))
+    }
+
+    /// Whether a download waits in the queue for room on this device.
+    pub fn downloads_wait_for_device_room(&self) -> Result<bool, StateDbError> {
+        Ok(self.room_wait_message(true)?.is_some())
+    }
+
+    /// The reason of the first download that waits for room on this
+    /// device, with or without the ones that the trash helps later.
+    fn room_wait_message(&self, also_from_the_trash: bool) -> Result<Option<String>, StateDbError> {
         let before_write = constants::engine::DEVICE_FULL_WAIT_PREFIX;
         let after_write = constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX;
+        let later = format!(
+            "{before_write}{}",
+            constants::engine::DEVICE_ROOM_FROM_THE_TRASH_LATER
+        );
         let row: Option<String> = self
             .connection
             .query_row(
                 "SELECT last_error FROM queue_intents
                  WHERE state = ?
                    AND (substr(last_error, 1, ?) = ? OR substr(last_error, 1, ?) = ?)
+                   AND (? OR substr(last_error, 1, ?) <> ?)
                  ORDER BY id LIMIT 1",
                 params![
                     STATE_PENDING,
                     before_write.len() as i64,
                     before_write,
                     after_write.len() as i64,
-                    after_write
+                    after_write,
+                    also_from_the_trash,
+                    later.len() as i64,
+                    later
                 ],
                 |row| row.get(0),
             )
@@ -2336,6 +2364,16 @@ pub struct SyncIndexEntry {
     /// object gets another name or place, so it says which synced file
     /// a cloud entry under another path is.
     pub remote_id: Option<String>,
+}
+
+/// What the queue says of the downloads that wait for room on this
+/// device.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceRoomWait {
+    pub message: String,
+    /// The trash gives each of them its room once the other downloads
+    /// end, so the user has nothing to do.
+    pub trash_gives_later: bool,
 }
 
 /// The uploads that this install sent for one path and whose outcome no
@@ -7490,6 +7528,49 @@ mod tests {
         assert_eq!(replayed.attempt_count, 0);
     }
 
+    /// The status names a download that needs the user, also when one
+    /// that the trash helps later came first. A restart reads it so too.
+    #[test]
+    fn a_wait_for_room_that_needs_the_user_comes_before_one_that_does_not() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let later = format!(
+            "{}; a.bin needs 1.0 MiB on this device",
+            constants::engine::DEVICE_ROOM_FROM_THE_TRASH_LATER
+        );
+        let missing = "b.bin needs 9.0 GiB on this device; 1.0 GiB is free".to_string();
+        for (name, reason) in [("a.bin", &later), ("b.bin", &missing)] {
+            let path = PathBuf::from("/tmp/vapor-root").join(name);
+            database
+                .enqueue_intent(&path, PendingIntentKind::Download, timestamp_ms(0))
+                .expect("enqueue");
+            let leased = database
+                .lease_next_ready(timestamp_ms(1))
+                .expect("lease")
+                .expect("due");
+            database
+                .requeue_leased(
+                    leased.id,
+                    timestamp_ms(900_000),
+                    Some(&format!(
+                        "{}{reason}",
+                        constants::engine::DEVICE_FULL_WAIT_PREFIX
+                    )),
+                )
+                .expect("requeue");
+            let expected = DeviceRoomWait {
+                message: reason.clone(),
+                trash_gives_later: name == "a.bin",
+            };
+            assert_eq!(
+                database.wait_for_device_room().expect("wait"),
+                Some(expected)
+            );
+        }
+        assert!(database.downloads_wait_for_device_room().expect("wait"));
+    }
+
     #[test]
     fn a_download_that_waits_for_room_on_this_device_is_neither_blocked_nor_a_retry() {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -7525,7 +7606,7 @@ mod tests {
             .expect("requeue");
         assert_eq!(database.blocked_depth().expect("blocked"), 0);
         assert_eq!(
-            database.wait_for_device_room_message().expect("message"),
+            database.room_wait_message(true).expect("message"),
             Some("docs/big.bin needs 16.0 MiB on this device".to_string())
         );
         assert_eq!(
@@ -7552,10 +7633,7 @@ mod tests {
             .lease_next_ready(timestamp_ms(now_ms))
             .expect("lease")
             .expect("the download is due");
-        assert_eq!(
-            database.wait_for_device_room_message().expect("message"),
-            None
-        );
+        assert_eq!(database.room_wait_message(true).expect("message"), None);
 
         // Its write found no room. A read of the room does not end that
         // wait; a scan that asks for the path does, and so does a
@@ -7572,7 +7650,7 @@ mod tests {
             .expect("requeue");
         assert_eq!(database.blocked_depth().expect("blocked"), 0);
         assert_eq!(
-            database.wait_for_device_room_message().expect("message"),
+            database.room_wait_message(true).expect("message"),
             Some("docs/big.bin: no room".to_string()),
             "the state names the reason, not the count of the waits"
         );
@@ -7623,10 +7701,7 @@ mod tests {
             .expect("lease")
             .expect("the download is due");
         database.complete_leased(due.id).expect("lands");
-        assert_eq!(
-            database.wait_for_device_room_message().expect("message"),
-            None
-        );
+        assert_eq!(database.room_wait_message(true).expect("message"), None);
     }
 
     #[test]

@@ -1243,9 +1243,9 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             cloud_root_if_missing,
         } => {
             let claim = match &context.device_room {
-                Some(room) => {
-                    room.claim_with_the_trash(&context.profile_id, &request.destination, size)
-                }
+                Some(room) => room
+                    .claim_with_the_trash(&context.profile_id, &request.destination, size)
+                    .map(Some),
                 None => Ok(None),
             };
             match claim {

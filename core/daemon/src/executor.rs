@@ -148,13 +148,14 @@ pub struct StagedExecutorReport {
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
     pub cloud_storage_full: Option<String>,
-    /// The reason and the payload size of the smallest download that
-    /// found no room on this device during this advance. The download
-    /// went back to the queue with no try spent; the runtime tells the
-    /// user and reads the room until it holds the payload. The size is
-    /// `None` when only writes found no room: a read of the room cannot
-    /// tell when those fit.
-    pub device_full: Option<(String, Option<u64>)>,
+    /// Whether a download found no room on this device during this
+    /// advance. It went back to the queue with no try spent, and its row
+    /// says why.
+    pub device_full: bool,
+    /// The smallest payload of them, which the runtime reads the room
+    /// for. `None` when only writes found no room: a read of the room
+    /// cannot tell when those fit.
+    pub smallest_without_room: Option<u64>,
     /// Provider calls that failed because the cloud sync root itself is
     /// gone. The runtime reacts by blocking admission and re-ensuring
     /// the root (self-healing), so these intents retry rather than fail.
@@ -13051,13 +13052,9 @@ fn wait_for_device_room(
             vapor_shared::logging::sanitize_diagnostic_text(&message)
         )),
     )?;
-    if report
-        .device_full
-        .as_ref()
-        .is_none_or(|(_, smallest)| smallest.is_none_or(|smallest| size < smallest))
-    {
-        report.device_full = Some((message, Some(size)));
-    }
+    report.device_full = true;
+    let smallest = report.smallest_without_room;
+    report.smallest_without_room = Some(smallest.map_or(size, |smallest| smallest.min(size)));
     report.retried += 1;
     Ok(())
 }
@@ -13094,9 +13091,7 @@ fn wait_after_a_write_with_no_room(
             vapor_shared::logging::sanitize_diagnostic_text(&message)
         )),
     )?;
-    if report.device_full.is_none() {
-        report.device_full = Some((message, None));
-    }
+    report.device_full = true;
     report.retried += 1;
     Ok(())
 }
