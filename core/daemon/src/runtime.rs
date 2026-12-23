@@ -22701,6 +22701,17 @@ mod tests {
         asked
     }
 
+    /// The listing that the walk waits for is in, so the next slice
+    /// compares what is at the local root with it.
+    fn the_listing_lands(fixture: &mut BidirectionalFixture) {
+        fixture
+            .runtime
+            .reconcile_walker
+            .as_mut()
+            .expect("a walk runs")
+            .wait_for_the_listings();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_walk_that_read_another_folder_at_the_local_root_changes_no_question() {
@@ -22714,6 +22725,7 @@ mod tests {
                 std::fs::write(fixture.watch_root.join("c\\d.txt"), b"own").expect("a name");
             }
             hold.set(false);
+            the_listing_lands(&mut fixture);
             crate::test_wait::until("the hold", || {
                 fixture.tick(1);
                 fixture
@@ -22762,6 +22774,7 @@ mod tests {
         let away = local_root_leaves(&mut fixture);
         crate::root_identity::another_folder_at(&fixture.watch_root);
         hold.set(false);
+        the_listing_lands(&mut fixture);
         crate::test_wait::until("the slice that read the other folder", || {
             fixture.tick(1);
             fixture.runtime.walk_in_doubt.is_some()
@@ -22808,6 +22821,7 @@ mod tests {
         fixture.root_check_just_ran();
         touch_marker(&fixture.watch_root);
         listings.set(false);
+        the_listing_lands(&mut fixture);
         crate::test_wait::until("the slice in doubt", || {
             fixture.tick(1);
             fixture.runtime.walk_in_doubt.is_some()

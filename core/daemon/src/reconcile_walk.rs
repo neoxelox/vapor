@@ -624,6 +624,15 @@ impl ReconcileWalker {
         self.waits_for_a_listing
     }
 
+    /// Waits until each listing on its way is in, so the next step reads
+    /// it.
+    #[cfg(test)]
+    pub(crate) fn wait_for_the_listings(&mut self) {
+        for pending in &mut self.pending_enumerations {
+            pending.call.wait();
+        }
+    }
+
     /// Whether this walk covers the whole scope, so what it did not
     /// report is known to be gone.
     pub fn is_whole_scope(&self) -> bool {
