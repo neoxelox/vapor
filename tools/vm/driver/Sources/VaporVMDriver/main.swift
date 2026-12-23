@@ -21,6 +21,7 @@
 //   vapor-vm-driver type <text>
 //   vapor-vm-driver write <text>
 //   vapor-vm-driver move  <app> <window selector> <x> <y>
+//   vapor-vm-driver resize <app> <window selector> <width> <height>
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
 //   vapor-vm-driver notification-action <desc part> <action>
@@ -85,6 +86,17 @@ func frame(_ element: AXUIElement) -> CGRect? {
   AXValueGetValue(position as! AXValue, .cgPoint, &point)
   AXValueGetValue(size as! AXValue, .cgSize, &extent)
   return CGRect(origin: point, size: extent)
+}
+
+/// Gives a window another place or another size.
+func set(_ name: String, of window: AXUIElement, to value: AXValue?) {
+  guard let value else {
+    fail(.actionFailed, "could not make the value of \(name)")
+  }
+  let status = AXUIElementSetAttributeValue(window, name as CFString, value)
+  if status != .success {
+    fail(.actionFailed, "\(name) did not change: the accessibility error \(status.rawValue)")
+  }
 }
 
 func children(_ element: AXUIElement) -> [AXUIElement] {
@@ -580,13 +592,18 @@ case "move":
     fail(.usage, "expected <app> <window selector> <x> <y>")
   }
   var corner = CGPoint(x: x, y: y)
-  guard let position = AXValueCreate(.cgPoint, &corner) else {
-    fail(.actionFailed, "could not make the position")
+  set(kAXPositionAttribute, of: window, to: AXValueCreate(.cgPoint, &corner))
+  printJSON(describe(window, depth: 0))
+
+case "resize":
+  // A window has a smallest size, and the screen has an end, so the
+  // window can take another size. The answer has its frame.
+  let window = locate(rest)
+  guard rest.count >= 4, let width = Int(rest[2]), let height = Int(rest[3]) else {
+    fail(.usage, "expected <app> <window selector> <width> <height>")
   }
-  let status = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
-  if status != .success {
-    fail(.actionFailed, "the move failed with the accessibility error \(status.rawValue)")
-  }
+  var size = CGSize(width: width, height: height)
+  set(kAXSizeAttribute, of: window, to: AXValueCreate(.cgSize, &size))
   printJSON(describe(window, depth: 0))
 
 case "click":

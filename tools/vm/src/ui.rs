@@ -75,7 +75,9 @@ impl Node {
         self.value.as_deref() == Some("1")
     }
 
-    fn area(&self) -> Result<[i64; 4], Failure> {
+    /// The left edge, the top edge, the width, and the height, in screen
+    /// points.
+    pub fn area(&self) -> Result<[i64; 4], Failure> {
         self.frame
             .ok_or_else(|| Failure::new(format!("`{}` has no area on the screen", self.text())))
     }
@@ -304,6 +306,20 @@ impl<'a> Ui<'a> {
     /// screen.
     pub fn move_window(&self, selector: &str, [x, y]: [i64; 2]) -> Result<Node, Failure> {
         let command = format!("{} {x} {y}", self.command("move", Some(selector), None));
+        Ok(serde_json::from_str(&self.guest.sh_ok(&command)?)?)
+    }
+
+    /// Gives a window a size. A window takes no size under its smallest
+    /// one: the answer has the size that it took.
+    pub fn resize_window(
+        &self,
+        selector: &str,
+        [width, height]: [i64; 2],
+    ) -> Result<Node, Failure> {
+        let command = format!(
+            "{} {width} {height}",
+            self.command("resize", Some(selector), None)
+        );
         Ok(serde_json::from_str(&self.guest.sh_ok(&command)?)?)
     }
 

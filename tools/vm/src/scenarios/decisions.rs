@@ -101,6 +101,13 @@ pub fn scenarios() -> Vec<Scenario> {
             guest: GuestKind::Shared(Start::Profile),
             run: type_mismatch_answers,
         },
+        Scenario {
+            id: "V164",
+            name: "answers-in-the-smallest-window",
+            proves: "in the smallest main window each of three answers, one of them among the longest that the daemon has, shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window",
+            guest: GuestKind::Shared(Start::Profile),
+            run: answers_in_the_smallest_window,
+        },
     ]
 }
 
@@ -740,16 +747,21 @@ fn refuse_with_no_row(ctx: &mut Ctx, question: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
-fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
-    const NAME: &str = "plans";
+/// The name that is a folder on this Mac and a file in the cloud folder.
+const MISMATCHED: &str = "plans";
+
+/// Opens the Decisions pane at a question whose answers are among the
+/// longest that the daemon has.
+fn open_a_type_mismatch(ctx: &Ctx) -> Result<Value, Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.restart_daemon_on_neutral_inputs()?;
     wait_profile_state(ctx, DEFAULT, "running")?;
     ctx.vapor_ok("pause")?;
     wait_profile_state(ctx, DEFAULT, "paused")?;
     ctx.guest.sh_ok(&format!(
-        "mkdir ~/{LOCAL_ROOT}/{NAME} && echo 'a page' > ~/{LOCAL_ROOT}/{NAME}/page.txt \
-         && echo 'one file' > ~/{CLOUD_ROOT}/{NAME}"
+        "mkdir ~/{LOCAL_ROOT}/{MISMATCHED} \
+         && echo 'a page' > ~/{LOCAL_ROOT}/{MISMATCHED}/page.txt \
+         && echo 'one file' > ~/{CLOUD_ROOT}/{MISMATCHED}"
     ))?;
     ctx.vapor_ok("resume")?;
     ctx.vapor_ok("reconcile")?;
@@ -757,22 +769,29 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
 
     open_decisions(ctx)?;
     wait_row(ctx, &question)?;
+    Ok(question)
+}
+
+/// The label and the size of the button of each answer to a type
+/// mismatch. Each one has the words of the CLI and is inside the window.
+fn answer_sizes(ctx: &Ctx, question: &Value) -> Result<Vec<(String, [i64; 2])>, Failure> {
     let options = question["options"].as_array().cloned().unwrap_or_default();
     ensure!(
         options.len() == 3,
         "the question must have three answers: {question}"
     );
-    let window = area(&ctx.app().wait_for(MAIN_WINDOW, None)?)?;
+    let window = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
+    let mut sizes = Vec::new();
     for option in &options {
         let (key, label) = (field(option, "key")?, field(option, "label")?);
         let button = ctx.app().wait(
-            &format!("{}.{key}", part("option", &question)),
+            &format!("{}.{key}", part("option", question)),
             Some(MAIN_WINDOW),
             READ_TIMEOUT,
             &format!("the button to say \"{label}\""),
             |node| node.is_on_screen() && node.text() == label,
         )?;
-        let answer = area(&button)?;
+        let answer = button.area()?;
         ensure!(
             (0..2).all(|side| {
                 answer[side] >= window[side]
@@ -780,7 +799,14 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
             }),
             "the answer \"{label}\" runs out of the window: {answer:?} in {window:?}"
         );
+        sizes.push((label.to_string(), [answer[2], answer[3]]));
     }
+    Ok(sizes)
+}
+
+fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
+    let question = open_a_type_mismatch(ctx)?;
+    answer_sizes(ctx, &question)?;
     ctx.shot("the-longest-answers")?;
 
     expect_loss(&question, OPTION_KEEP_BOTH, "none")?;
@@ -791,15 +817,57 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
         "the file at the name, and the folder under a conflict name",
         || {
             ctx.guest.succeeds(&format!(
-                "test \"$(cat ~/{LOCAL_ROOT}/{NAME} ~/{CLOUD_ROOT}/{NAME})\" = \"$(printf 'one file\\none file')\" \
-                 && test \"$(cat ~/{LOCAL_ROOT}/{NAME}~conflict-*/page.txt)\" = 'a page'"
+                "test \"$(cat ~/{LOCAL_ROOT}/{MISMATCHED} ~/{CLOUD_ROOT}/{MISMATCHED})\" = \"$(printf 'one file\\none file')\" \
+                 && test \"$(cat ~/{LOCAL_ROOT}/{MISMATCHED}~conflict-*/page.txt)\" = 'a page'"
             ))
         },
     )
 }
 
-/// The area of a control on the screen.
-fn area(node: &Node) -> Result<[i64; 4], Failure> {
-    node.frame
-        .ok_or_else(|| Failure::new(format!("`{}` has no area", node.text())))
+fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {
+    let question = open_a_type_mismatch(ctx)?;
+    let in_one_line = answer_sizes(ctx, &question)?;
+    let size = window_size(ctx)?;
+
+    // Smaller than any window: the main window takes its smallest size.
+    let resized = ctx.app().resize_window(MAIN_WINDOW, [1, 1]);
+    let shown = resized.and_then(|_| answers_show_their_whole_text(ctx, &question, &in_one_line));
+    let shot = ctx.shot("the-smallest-window");
+    // The next scenario in this guest gets the window as it was, also
+    // after a failure.
+    let restored = ctx.app().resize_window(MAIN_WINDOW, size);
+    shown.and(shot).and(restored.map(drop))
+}
+
+/// Fails for an answer that got narrower than its one line and did not
+/// get higher. Its text proves nothing: macOS gives the whole text of a
+/// button also when the button shows a part of it.
+fn answers_show_their_whole_text(
+    ctx: &mut Ctx,
+    question: &Value,
+    in_one_line: &[(String, [i64; 2])],
+) -> Result<(), Failure> {
+    let longest = in_one_line.iter().map(|(_, [width, _])| *width).max();
+    ctx.app().wait(
+        &format!("{}.{OPTION_KEEP_BOTH}", part("option", question)),
+        Some(MAIN_WINDOW),
+        APPEAR_TIMEOUT,
+        "the longest answer to have less width than its one line needs",
+        |node| node.is_on_screen() && node.frame.map(|[_, _, width, _]| width) < longest,
+    )?;
+    let narrowed = answer_sizes(ctx, question)?;
+    let window = window_size(ctx)?;
+    ctx.note(format!(
+        "window {window:?}: {narrowed:?}; in one line: {in_one_line:?}"
+    ));
+    for ((label, [full, line]), (_, [width, height])) in in_one_line.iter().zip(&narrowed) {
+        let lines = (full + width - 1) / width;
+        // Each further line adds more than half of a button of one line.
+        ensure!(
+            *height >= line + (lines - 1) * line / 2,
+            "the answer \"{label}\" is cut: it needs {full} points in one line, and has \
+             {width} and a height of {height}"
+        );
+    }
+    Ok(())
 }

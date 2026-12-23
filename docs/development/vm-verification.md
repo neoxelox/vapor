@@ -38,7 +38,13 @@ contributor holds nothing of a test.
   [How the harness clicks](#how-the-harness-clicks). It turns the wheel
   with the pointer on a control (`scroll`), so a scenario brings a
   control of a long pane into the window before it clicks, and can see
-  which view takes the wheel.
+  which view takes the wheel. It gives a window another place (`move`)
+  or another size (`resize`). A window does not get smaller than its
+  smallest size, and the driver answers with the size that it took. A
+  scenario that changes the size puts it back, because the shared guest
+  keeps it. macOS gives the whole text of a button also when the button
+  shows a part of it, so a scenario that looks for a cut text compares
+  the size of the button, as `V164` does.
 - **A scenario** proves one behaviour. It acts through the driver and
   through the installed `vapor` CLI in the guest, and it keeps a
   screenshot of each step.
@@ -719,6 +725,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V82 `questions-not-read` | shared | For a profile whose records do not open, and for a `vapor.json` that cannot be read, the pane says that the questions could not be read, never that there is none. For the file it gives the reason of the CLI. Try Again reads them once they can be. |
 | V83 `refused-answer` | shared | An answer about files that changed after the question is refused with the reason at its row and moves nothing, and the row shows the versions there are now. The reason goes with a question that closes by itself, and the next answer about the new versions works. An answer that loses more than the pane shows, because the trash went off, is refused and asks first from then on. The reason of an answer whose question is gone shows in a window that keeps its size. All with the daemon stopped. |
 | V157 `type-mismatch-answers` | shared | A name that is a folder on this Mac and a file in the cloud asks in the Decisions pane. Each of its three answers, which are among the longest that the daemon has, is a button with the words of the CLI, and is whole inside the window. Keep Both brings the file down and keeps the folder under a conflict name. |
+| V164 `answers-in-the-smallest-window` | shared | In the smallest main window each of three answers, one of them among the longest that the daemon has, shows its whole text: an answer with less width than its one line needs takes more lines, and stays inside the window. |
 | V84 `trash-restore` | shared | A file that sync removes on this Mac is a row of the Trash pane, with its old path, its reason, and its place. Restore puts it back, and puts it next to its old path, and says so, when that path is taken. |
 | V102 `trash-of-a-mirror` | shared | In `push-only`, Restore puts an item of the cloud folder in the local folder and says so, and the mirror sends it. In `pull-only` no row has a Restore, one line says why, and Empty asks about the trash of this Mac alone and leaves the one of the cloud folder. |
 | V85 `trash-empty` | shared | Empty asks one time for the trash of this Mac and one time for the trash of the cloud folder, with the count of each. A cancel and the Escape key delete nothing. After both confirmations the list is empty and the files are gone. |
