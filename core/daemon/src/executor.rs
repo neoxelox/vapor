@@ -31200,7 +31200,8 @@ mod tests {
     /// case it would land in the hidden place, which syncs in no
     /// direction. The rule may hide the folder, what the folder holds, a
     /// folder in it that is not here yet, or the file from an ignore file
-    /// in the folder.
+    /// in the folder. A volume that keeps the two names apart (NTFS, for
+    /// the two small sigmas) gives the file a folder of its own.
     #[test]
     fn a_cloud_file_under_hidden_capitals_comes_down_in_no_mode() {
         let cases: [(&str, &[&str], Option<&str>, &str); 5] = [
@@ -31228,6 +31229,8 @@ mod tests {
                 let here = fixture.local_root.join(folder);
                 std::fs::create_dir_all(&here).expect("folder here");
                 std::fs::write(here.join("a.txt"), b"out of sync").expect("file here");
+                let folder_there = wanted.split('/').next().expect("a folder");
+                let one_folder = fixture.local_root.join(folder_there).exists();
                 if let Some(rules_of_the_folder) = rules_of_the_folder {
                     std::fs::write(here.join(".vaporignore"), rules_of_the_folder)
                         .expect("ignore file");
@@ -31258,11 +31261,23 @@ mod tests {
                     before,
                     "{case}: nothing lands in the folder here"
                 );
+                let comes_down = !one_folder && mode != vapor_shared::SyncMode::PushOnly;
                 assert_eq!(
-                    fixture.state_db.sync_index(&wanted).expect("index"),
-                    None,
-                    "{case}: no row for the file of the cloud"
+                    fixture
+                        .state_db
+                        .sync_index(&wanted)
+                        .expect("index")
+                        .is_some(),
+                    comes_down,
+                    "{case}: a row for the file of the cloud, one folder: {one_folder}"
                 );
+                if comes_down {
+                    assert_eq!(
+                        std::fs::read(&wanted).expect("in its own folder"),
+                        b"of the cloud",
+                        "{case}"
+                    );
+                }
                 assert!(object.is_file(), "{case}: the cloud keeps its file");
             }
         }
@@ -31420,14 +31435,7 @@ mod tests {
             // Two spellings are two names on this volume.
             return;
         }
-        std::fs::write(probe.path().join("caf\u{e9}"), b"").expect("probe");
-        let folds_forms = probe.path().join("cafe\u{301}").exists();
         for row in common.into_iter().chain(links) {
-            let other_form = row.asked.contains('\u{301}')
-                || row.disk.iter().any(|entry| entry.contains('\u{301}'));
-            if other_form && !folds_forms {
-                continue;
-            }
             let dir = tempfile::TempDir::new().expect("dir");
             let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
             let _root = vapor_shared::paths::claim_sync_root(&root);
@@ -31457,13 +31465,18 @@ mod tests {
             );
             let path = root.join(row.asked);
             let spelling = crate::name_collision::local_spelling(&path);
+            // The volume says whether a name that is not ASCII is the one
+            // that is here. NTFS keeps the two small sigmas apart, and the
+            // two Unicode forms: no rule names the path then.
+            let first_name = row.asked.split('/').next().expect("a name");
+            let two_names = !row.asked.is_ascii() && !root.join(first_name).exists();
 
             assert_eq!(
                 hidden_under_the_spelling_of_the_disk(&filter, &root, &path, row.kinds, || {
                     &spelling
                 }),
-                row.hidden,
-                "{}: {} under the rules {:?} with {:?} here",
+                row.hidden && !two_names,
+                "{}: {} under the rules {:?} with {:?} here, two names: {two_names}",
                 row.why,
                 row.asked.escape_default(),
                 row.rules,
