@@ -128,6 +128,10 @@ pub struct LocalTrash {
     /// Tests copy a tree in parts of this many entries.
     #[cfg(test)]
     pub(crate) copy_room: Option<usize>,
+    /// Tests stand in a folder with a device of its own that no list of
+    /// mounts holds (a btrfs subvolume), which the walk of a folder finds.
+    #[cfg(test)]
+    pub(crate) volume_with_no_mount_point: Arc<std::sync::Mutex<Option<PathBuf>>>,
     settings: TrashSettings,
     system: Arc<dyn TrashBin>,
     /// The mounts of the host: where a disk is, with no folder read.
@@ -175,6 +179,8 @@ impl LocalTrash {
             after_move: None,
             #[cfg(test)]
             copy_room: None,
+            #[cfg(test)]
+            volume_with_no_mount_point: Arc::default(),
             settings,
             system,
             mounts: Arc::new(NativeMountTable::for_current_host()),
@@ -325,6 +331,8 @@ impl LocalTrash {
             after_move: self.after_move.clone(),
             #[cfg(test)]
             copy_room: self.copy_room,
+            #[cfg(test)]
+            volume_with_no_mount_point: self.volume_with_no_mount_point.clone(),
             settings,
             system: self.system.clone(),
             mounts: self.mounts.clone(),
@@ -708,7 +716,17 @@ impl LocalTrash {
     /// point) also gets a walk of the folder.
     fn holds_a_disk(&self, points: &[PathBuf], folder: &Path) -> bool {
         mounts::holds_a_mount(points, folder, names_at(folder))
-            || (!self.mounts.covers_every_volume() && holds_another_device(folder))
+            || (!self.mounts.covers_every_volume() && self.walk_finds_another_volume(folder))
+    }
+
+    fn walk_finds_another_volume(&self, folder: &Path) -> bool {
+        #[cfg(test)]
+        if let Some(volume) = &*self.volume_with_no_mount_point.lock().expect("volume")
+            && volume.starts_with(folder)
+        {
+            return true;
+        }
+        holds_another_device(folder)
     }
 
     /// [`Self::holds_a_disk`] with the mounts of this moment. A list that
@@ -1771,7 +1789,9 @@ fn remove_staging(staging: &Path) -> io::Result<()> {
 
 /// Whether a folder under `folder`, at any depth, is on another device
 /// than `folder`: one `readdir` for each folder. A folder that cannot be
-/// read is passed over.
+/// read is passed over: a mirror that waited for it would wait for good,
+/// and the user that cannot read the folder cannot empty it from the
+/// trash either.
 fn holds_another_device(folder: &Path) -> bool {
     let Some(device) = fs::symlink_metadata(folder)
         .ok()

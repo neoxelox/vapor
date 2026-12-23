@@ -132,7 +132,8 @@ account) can start after the PR opens, next to CI and the review
 - Never run `--full` locally: it installs a real LaunchAgent and is for
   disposable CI runners. The harness refuses it on a Mac that is not a
   virtual machine.
-- On a contributor's Mac each scenario with the need `disk-image` skips
+- On a contributor's Mac each scenario with the need `disk-image` or
+  `disk` skips
   by name (owner, 2026-12-23). When the change touches what one of them
   proves, run it in a guest: `./scripts/vm.sh --e2e --only Sxx`. Report
   that run next to the one of `./scripts/e2e.sh`.

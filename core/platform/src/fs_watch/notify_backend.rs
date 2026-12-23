@@ -16,6 +16,13 @@
 //! of the engine read the tree on their own, and they tell the user
 //! about a folder that they cannot read. When the folder can be read
 //! again, the attribute event of the change gives it its watch.
+//!
+//! On Linux the watcher also waits for a disk that leaves a folder of
+//! the tree (`linux.rs` says why), and it leaves out what a disk holds:
+//! nothing there syncs, and a disk with many folders would use up the
+//! watches of the user. `notify` takes no folder out of a recursive
+//! watch, so each folder on the way to a disk gets a watch of its own
+//! only, and the watcher adds the ones of the folders in it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -30,12 +37,24 @@ use vapor_shared::logging::GlobalComponentLogger;
 
 use super::{FsWatcher, FsWatcherError, WatchErrorHandler, WatchEvent, WatchEventKind};
 
+#[cfg(target_os = "linux")]
+use super::linux::disks_inside;
+
+/// FSEvents watches a path, whatever is mounted below it.
+#[cfg(not(target_os = "linux"))]
+fn disks_inside(_root: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 static LOGGER: GlobalComponentLogger =
     GlobalComponentLogger::new("platform", constants::runtime::DAEMON_LOG_FILE_NAME);
 
 pub struct NativeFsWatcher {
     _watcher: Arc<Mutex<RecommendedWatcher>>,
     watch_root: PathBuf,
+    /// Ends with the watcher.
+    #[cfg(target_os = "linux")]
+    _mounts: super::linux::MountWatch,
 }
 
 impl std::fmt::Debug for NativeFsWatcher {
@@ -56,52 +75,97 @@ impl NativeFsWatcher {
         sender: Sender<WatchEvent>,
         on_error: Option<WatchErrorHandler>,
     ) -> Result<Self, FsWatcherError> {
+        Self::start_beside(watch_root, sender, on_error, disks_inside)
+    }
+
+    /// Starts the watcher beside the disks that `disks` names inside the
+    /// root, each time that it adds watches.
+    fn start_beside(
+        watch_root: PathBuf,
+        sender: Sender<WatchEvent>,
+        on_error: Option<WatchErrorHandler>,
+        disks: fn(&Path) -> Vec<PathBuf>,
+    ) -> Result<Self, FsWatcherError> {
         let watch_root = canonical_watch_root(watch_root)?;
         let callback_sender = sender;
         let callback_root: Arc<Path> = Arc::from(watch_root.as_path());
-        let left_out: Arc<Mutex<BTreeSet<PathBuf>>> = Arc::default();
-        let callback_left_out = Arc::clone(&left_out);
-        let (readable_again, readable_again_rx) = std::sync::mpsc::channel();
+        let by_hand: Arc<Mutex<ByHand>> = Arc::default();
+        let callback_by_hand = Arc::clone(&by_hand);
+        let (to_watch, to_watch_rx) = std::sync::mpsc::channel();
         let helper_on_error = on_error.clone();
+        #[cfg(target_os = "linux")]
+        let (mounts, mount_sender, mount_on_error) = (
+            super::linux::MountsInside::read(&watch_root)
+                .map_err(|error| FsWatcherError::Backend(Box::new(error)))?,
+            callback_sender.clone(),
+            on_error.clone(),
+        );
 
         // A link in the root is no part of the sync, so the folder that
         // it leads to gets no watch. The root itself has its links
         // resolved by now.
         let mut watcher = RecommendedWatcher::new(
             move |result| {
-                note_a_left_out_folder_that_changed(&callback_left_out, &readable_again, &result);
+                note_a_folder_to_watch_by_hand(&callback_by_hand, &to_watch, &result);
                 forward_event(&callback_sender, &callback_root, on_error.as_ref(), result);
             },
             notify::Config::default().with_follow_symlinks(false),
         )
         .map_err(|error| FsWatcherError::Backend(Box::new(error)))?;
 
-        let mut refused = LeftOut::new(&left_out);
-        if let Err(error) = watcher.watch(&watch_root, RecursiveMode::Recursive) {
-            match refused_or_gone(&error) {
+        let mut added = Adding::new(&by_hand, disks(&watch_root));
+        let mode = added.mode_of(&watch_root);
+        let go_below = match watcher.watch(&watch_root, mode) {
+            Ok(()) => mode == RecursiveMode::NonRecursive,
+            Err(error) => match refused_or_gone(&error) {
                 Some(Refusal { folder, .. })
                     if !folder.as_os_str().is_empty() && folder != watch_root =>
                 {
-                    watch_below(&mut watcher, &watch_root, &mut refused)
-                        .map_err(|error| watch_failure(error, &watch_root))?;
+                    true
                 }
                 _ => return Err(watch_failure(error, &watch_root)),
-            }
+            },
+        };
+        if go_below {
+            watch_below(&mut watcher, &watch_root, &mut added)
+                .map_err(|error| watch_failure(error, &watch_root))?;
         }
         let watcher = Arc::new(Mutex::new(watcher));
-        if let Some(first) = refused.added.first() {
+        #[cfg(target_os = "linux")]
+        let mounts = {
+            let (watcher, by_hand) = (Arc::downgrade(&watcher), Arc::clone(&by_hand));
+            let root = watch_root.clone();
+            mounts
+                .watch(move |folder| {
+                    if let Some(watcher) = watcher.upgrade() {
+                        take_back_a_folder(
+                            &watcher,
+                            &mut Adding::new(&by_hand, disks(&root)),
+                            &mount_sender,
+                            mount_on_error.as_ref(),
+                            folder,
+                        );
+                    }
+                })
+                .map_err(|error| FsWatcherError::Backend(Box::new(error)))?
+        };
+        if let Some(first) = added.refused.first() {
             LOGGER.info(
                 "The watcher leaves out the folders that it may not read",
                 &[
                     ("watch_root", watch_root.display().to_string()),
-                    ("folders", refused.added.len().to_string()),
+                    ("folders", added.refused.len().to_string()),
                     ("first", first.display().to_string()),
                 ],
             );
-            watch_folders_that_can_be_read_again(
+        }
+        if go_below {
+            let root = watch_root.clone();
+            watch_folders_by_hand(
                 Arc::downgrade(&watcher),
-                left_out,
-                readable_again_rx,
+                by_hand,
+                move || disks(&root),
+                to_watch_rx,
                 helper_on_error,
             )?;
         }
@@ -109,6 +173,8 @@ impl NativeFsWatcher {
         Ok(Self {
             _watcher: watcher,
             watch_root,
+            #[cfg(target_os = "linux")]
+            _mounts: mounts,
         })
     }
 }
@@ -120,29 +186,63 @@ struct Refusal {
     gone: bool,
 }
 
-/// The folders that the watcher leaves out. A refused folder joins the
-/// set at once, while the walk goes on, so the callback sees a change of
-/// its permissions that comes before the end of the walk.
-struct LeftOut<'a> {
-    set: &'a Mutex<BTreeSet<PathBuf>>,
-    added: Vec<PathBuf>,
+/// The folders for which `notify` alone is not enough.
+#[derive(Default)]
+struct ByHand {
+    /// inotify refused a watch: the user may not read them.
+    left_out: BTreeSet<PathBuf>,
+    /// A disk is mounted somewhere below. The watch is of the folder
+    /// only, and `notify` adds none for a folder that is made in it.
+    above_a_disk: BTreeSet<PathBuf>,
 }
 
-impl<'a> LeftOut<'a> {
-    fn new(set: &'a Mutex<BTreeSet<PathBuf>>) -> Self {
+/// One walk that adds watches. A folder joins the sets at once, while the
+/// walk goes on, so the callback sees a change of it that comes before
+/// the end of the walk.
+struct Adding<'a> {
+    by_hand: &'a Mutex<ByHand>,
+    disks: Vec<PathBuf>,
+    refused: Vec<PathBuf>,
+}
+
+impl ByHand {
+    fn is_in_a_folder_above_a_disk(&self, path: &Path) -> bool {
+        path.parent()
+            .is_some_and(|folder| self.above_a_disk.contains(folder))
+    }
+}
+
+impl<'a> Adding<'a> {
+    fn new(by_hand: &'a Mutex<ByHand>, disks: Vec<PathBuf>) -> Self {
         Self {
-            set,
-            added: Vec::new(),
+            by_hand,
+            disks,
+            refused: Vec::new(),
         }
     }
 
-    fn add(&mut self, folder: &Path) {
-        self.set
-            .lock()
-            .expect("left-out folders mutex poisoned")
-            .insert(folder.to_path_buf());
-        self.added.push(folder.to_path_buf());
+    fn refuse(&mut self, folder: &Path) {
+        lock(self.by_hand).left_out.insert(folder.to_path_buf());
+        self.refused.push(folder.to_path_buf());
     }
+
+    fn is_on_a_disk(&self, folder: &Path) -> bool {
+        self.disks.iter().any(|disk| folder.starts_with(disk))
+    }
+
+    /// How `folder` is watched: a folder above a disk alone, and every
+    /// other one with what is below it.
+    fn mode_of(&self, folder: &Path) -> RecursiveMode {
+        if !self.disks.iter().any(|disk| disk.starts_with(folder)) {
+            return RecursiveMode::Recursive;
+        }
+        lock(self.by_hand).above_a_disk.insert(folder.to_path_buf());
+        RecursiveMode::NonRecursive
+    }
+}
+
+fn lock(by_hand: &Mutex<ByHand>) -> std::sync::MutexGuard<'_, ByHand> {
+    by_hand.lock().expect("folders by hand mutex poisoned")
 }
 
 /// The folder that a failed `watch` call stopped at, when it stopped
@@ -161,42 +261,52 @@ fn refused_or_gone(error: &notify::Error) -> Option<Refusal> {
     })
 }
 
-/// Watches `folder` and every folder under it that inotify accepts.
+/// Watches `folder` and every folder under it that inotify accepts and
+/// that is on no disk.
 /// `notify` walks the tree and stops at the first folder that inotify
 /// refuses; the watches that it added before stay, each one recursive,
 /// so `notify` also watches the folders that are made in them later.
-/// After a refusal below `folder`, the walk goes on one level down. The
-/// refused folders are added to `refused`.
+/// After a refusal below `folder`, and in a folder above a disk, the walk
+/// goes on one level down.
 fn watch_tree(
     watcher: &mut RecommendedWatcher,
     folder: &Path,
-    refused: &mut LeftOut<'_>,
+    added: &mut Adding<'_>,
 ) -> notify::Result<()> {
     // `notify` follows a link at the path that it is given. A link can
     // have taken the place of a folder that was left out.
-    if std::fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_symlink()) {
+    if !is_a_folder(folder) || added.is_on_a_disk(folder) {
         return Ok(());
     }
-    let Err(error) = watcher.watch(folder, RecursiveMode::Recursive) else {
-        return Ok(());
+    let mode = added.mode_of(folder);
+    let Err(error) = watcher.watch(folder, mode) else {
+        return match mode {
+            RecursiveMode::Recursive => Ok(()),
+            RecursiveMode::NonRecursive => watch_below(watcher, folder, added),
+        };
     };
     let Some(refusal) = refused_or_gone(&error) else {
         return Err(error);
     };
     if refusal.folder.as_os_str().is_empty() || refusal.folder == folder {
         if !refusal.gone {
-            refused.add(folder);
+            added.refuse(folder);
         }
         return Ok(());
     }
-    watch_below(watcher, folder, refused)
+    watch_below(watcher, folder, added)
+}
+
+/// Whether a folder is at `path`, and no link to one.
+fn is_a_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Watches the subfolders of `folder`, which has its watch.
 fn watch_below(
     watcher: &mut RecommendedWatcher,
     folder: &Path,
-    refused: &mut LeftOut<'_>,
+    added: &mut Adding<'_>,
 ) -> notify::Result<()> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         // The folder changed since its watch was added. Its watch
@@ -205,69 +315,75 @@ fn watch_below(
     };
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            watch_tree(watcher, &entry.path(), refused)?;
+            watch_tree(watcher, &entry.path(), added)?;
         }
     }
     Ok(())
 }
 
-/// Sends a left-out folder whose permissions changed to the thread
-/// that tries its watch again. Its parent reports the change.
-fn note_a_left_out_folder_that_changed(
-    left_out: &Mutex<BTreeSet<PathBuf>>,
-    readable_again: &Sender<PathBuf>,
+/// Sends the thread that adds watches a left-out folder whose permissions
+/// changed, and what is made in a folder above a disk. The folder that
+/// holds it reports both.
+fn note_a_folder_to_watch_by_hand(
+    by_hand: &Mutex<ByHand>,
+    to_watch: &Sender<PathBuf>,
     result: &Result<Event, notify::Error>,
 ) {
     let Ok(event) = result else {
         return;
     };
-    if !matches!(
-        event.kind,
+    let is_new = match event.kind {
         EventKind::Modify(ModifyKind::Metadata(
-            MetadataKind::Any | MetadataKind::Permissions | MetadataKind::Ownership
-        ))
-    ) {
-        return;
-    }
-    let left_out = left_out.lock().expect("left-out folders mutex poisoned");
+            MetadataKind::Any | MetadataKind::Permissions | MetadataKind::Ownership,
+        )) => false,
+        EventKind::Create(CreateKind::Folder)
+        | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => true,
+        _ => return,
+    };
+    let by_hand = lock(by_hand);
     for path in &event.paths {
-        if left_out.contains(path) {
-            let _ = readable_again.send(path.clone());
+        if (is_new && by_hand.is_in_a_folder_above_a_disk(path))
+            || (!is_new && by_hand.left_out.contains(path))
+        {
+            let _ = to_watch.send(path.clone());
         }
     }
 }
 
-/// Starts the thread that gives a left-out folder its watch when the
-/// folder can be read again. A `watch` call waits for the thread of
-/// `notify` that runs the callback, so the callback cannot make it. The
-/// thread ends when the watcher is dropped: the callback, which holds
-/// the other end of the channel, goes with it.
-fn watch_folders_that_can_be_read_again(
+/// Starts the thread that adds the watches of a left-out folder that can
+/// be read again, and of a folder that is made above a disk. A `watch`
+/// call waits for the thread of `notify` that runs the callback, so the
+/// callback cannot make it. The thread ends when the watcher is dropped:
+/// the callback, which holds the other end of the channel, goes with it.
+fn watch_folders_by_hand(
     watcher: Weak<Mutex<RecommendedWatcher>>,
-    left_out: Arc<Mutex<BTreeSet<PathBuf>>>,
-    readable_again: std::sync::mpsc::Receiver<PathBuf>,
+    by_hand: Arc<Mutex<ByHand>>,
+    disks: impl Fn() -> Vec<PathBuf> + Send + 'static,
+    to_watch: std::sync::mpsc::Receiver<PathBuf>,
     on_error: Option<WatchErrorHandler>,
 ) -> Result<(), FsWatcherError> {
     std::thread::Builder::new()
-        .name("vapor-fswatch-left-out".to_string())
+        .name("vapor-fswatch-by-hand".to_string())
         .spawn(move || {
-            while let Ok(folder) = readable_again.recv() {
-                // Two changes in a row send the folder two times.
-                if !left_out
-                    .lock()
-                    .expect("left-out folders mutex poisoned")
-                    .contains(&folder)
-                {
-                    continue;
-                }
+            while let Ok(folder) = to_watch.recv() {
+                // Two changes in a row send a left-out folder two times.
+                let was_left_out = {
+                    let by_hand = lock(&by_hand);
+                    if !by_hand.left_out.contains(&folder)
+                        && !by_hand.is_in_a_folder_above_a_disk(&folder)
+                    {
+                        continue;
+                    }
+                    by_hand.left_out.contains(&folder)
+                };
                 let Some(watcher) = watcher.upgrade() else {
                     return;
                 };
-                let mut refused = LeftOut::new(&left_out);
+                let mut added = Adding::new(&by_hand, disks());
                 let result = watch_tree(
                     &mut watcher.lock().expect("watcher mutex poisoned"),
                     &folder,
-                    &mut refused,
+                    &mut added,
                 );
                 if let Err(error) = result {
                     if let Some(handler) = &on_error {
@@ -275,13 +391,10 @@ fn watch_folders_that_can_be_read_again(
                     }
                     continue;
                 }
-                if refused.added.contains(&folder) {
+                if !was_left_out || added.refused.contains(&folder) {
                     continue;
                 }
-                left_out
-                    .lock()
-                    .expect("left-out folders mutex poisoned")
-                    .remove(&folder);
+                lock(&by_hand).left_out.remove(&folder);
                 if folder.is_dir() {
                     LOGGER.info(
                         "A folder that the watcher left out can be read; it is watched",
@@ -292,6 +405,36 @@ fn watch_folders_that_can_be_read_again(
         })
         .map(|_| ())
         .map_err(|error| FsWatcherError::Backend(Box::new(error)))
+}
+
+/// Watches `folder`, whose disk left, and every folder under it, and
+/// then reports it as a folder that appeared. The watches come first, so
+/// no change falls between the report and them.
+#[cfg(target_os = "linux")]
+fn take_back_a_folder(
+    watcher: &Mutex<RecommendedWatcher>,
+    added: &mut Adding<'_>,
+    sender: &Sender<WatchEvent>,
+    on_error: Option<&WatchErrorHandler>,
+    folder: &Path,
+) {
+    // The mount point can be gone with its disk.
+    if !is_a_folder(folder) {
+        return;
+    }
+    let watched = watch_tree(
+        &mut watcher.lock().expect("watcher mutex poisoned"),
+        folder,
+        added,
+    );
+    if let (Err(error), Some(handler)) = (watched, on_error) {
+        handler(&error.to_string());
+    }
+    let _ = sender.send(WatchEvent {
+        path: folder.to_path_buf(),
+        kind: WatchEventKind::Created,
+        observed_at: SystemTime::now(),
+    });
 }
 
 impl FsWatcher for NativeFsWatcher {
@@ -486,11 +629,11 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let watcher = NativeFsWatcher::start(base.join("alias"), tx).expect("start watcher");
-        let left_out = Mutex::default();
+        let by_hand = Mutex::default();
         watch_tree(
             &mut watcher._watcher.lock().expect("watcher"),
             &link,
-            &mut LeftOut::new(&left_out),
+            &mut Adding::new(&by_hand, Vec::new()),
         )
         .expect("a link in the place of a folder that was left out");
         std::fs::write(outside.join("a.txt"), b"x").expect("a file outside");
@@ -503,6 +646,57 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("an event");
         assert_eq!(event.path, last);
+    }
+
+    /// The folder `a/disk` stands in for a disk. Its folders get no
+    /// watch, and the folders on the way to it, which `notify` does not
+    /// watch with what is below them, still report a folder that is made
+    /// in them and what happens in that folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_folder_of_a_disk_is_watched_and_the_folders_next_to_it_are() {
+        use std::time::{Duration, Instant};
+        let temp_dir = TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp_dir.path()).expect("canonical");
+        let disk = root.join("a/disk");
+        for folder in [disk.join("deep"), root.join("a/next"), root.join("b/deep")] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let (tx, rx) = mpsc::channel();
+        let _watcher =
+            NativeFsWatcher::start_beside(root.clone(), tx, None, |root| vec![root.join("a/disk")])
+                .expect("start watcher");
+
+        std::fs::write(disk.join("x.txt"), b"x").expect("a file of the disk");
+        std::fs::write(disk.join("deep/y.txt"), b"x").expect("a file of the disk");
+        // One queue holds the events of every watch, in their order.
+        for file in ["a/z.txt", "a/next/z.txt", "b/deep/z.txt"] {
+            let file = root.join(file);
+            std::fs::write(&file, b"x").expect("a file next to the disk");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let event = rx.recv_timeout(left).expect("an event of the file");
+                assert!(!event.path.starts_with(&disk), "{:?}", event.path);
+                if event.path == file {
+                    break;
+                }
+            }
+        }
+
+        // The watch of a new folder comes from a thread, so a file that
+        // is made before it is not reported here. The next one is.
+        let made = root.join("a/made/deep");
+        std::fs::create_dir_all(&made).expect("a new folder");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for number in 0.. {
+            assert!(Instant::now() < deadline, "the new folder has no watch");
+            std::fs::write(made.join(format!("{number}.txt")), b"x").expect("a file");
+            let next = rx.recv_timeout(Duration::from_millis(100));
+            if next.is_ok_and(|event| event.path.parent() == Some(made.as_path())) {
+                break;
+            }
+        }
     }
 
     #[test]

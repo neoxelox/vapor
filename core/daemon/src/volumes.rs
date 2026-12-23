@@ -258,12 +258,17 @@ impl VolumeLook<'_> {
     /// Whether a volume is mounted at `directory` or at a folder inside
     /// it, at any depth, on this device or at the place of the folder
     /// in the cloud. The list of the mounts of the host answers in one
-    /// call, and no folder is read, on a host where each volume has a
-    /// mount point. When the list or the folder cannot be read, the
-    /// answer is yes: the caller removes the folder with
+    /// call, and no folder is read. When the list or the folder cannot
+    /// be read, the answer is yes: the caller removes the folder with
     /// everything in it, and a wrong "no" would take with it a disk,
     /// or the files of this device that a disk in the cloud folder
     /// keeps out of sync.
+    ///
+    /// A "no" does not cover a volume with no mount point of its own (a
+    /// btrfs subvolume on Linux, [`MountTable::covers_every_volume`]):
+    /// only a walk of the folder finds one, and this runs on the tick
+    /// thread. The trash walks the folder on its worker before it moves
+    /// it, and refuses a folder that holds one.
     pub fn folder_holds_another_volume(&self, directory: &Path) -> bool {
         if self.pretends_a_disk_inside(directory)
             || self.cloud_folder_holds_what_is_left_out(directory) != LeftOutUnder::Nothing
@@ -287,38 +292,6 @@ impl VolumeLook<'_> {
             NameRule::Exact
         };
         mounts::holds_a_mount(&mount_points, &stored, names)
-            || (!self.boundary.mounts.covers_every_volume()
-                && self.folder_holds_another_device(directory))
-    }
-
-    /// Whether a folder under `directory`, at any depth, is on another
-    /// device than the root: one `readdir` for each folder and one
-    /// `stat` for each subfolder. Only for a host whose list of mounts
-    /// does not hold every volume. A subfolder that cannot be read is
-    /// passed over: a mirror that waited for it would wait for good,
-    /// and the user that cannot read the folder cannot empty it from
-    /// the trash either.
-    fn folder_holds_another_device(&self, directory: &Path) -> bool {
-        let mut pending = vec![directory.to_path_buf()];
-        while let Some(current) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&current) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                let path = entry.path();
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if self.entry_is_outside(&path, &metadata) {
-                    return true;
-                }
-                pending.push(path);
-            }
-        }
-        false
     }
 
     #[cfg(test)]
@@ -532,28 +505,23 @@ mod tests {
     }
 
     #[test]
-    fn a_host_whose_mounts_miss_volumes_still_looks_at_each_folder() {
+    fn a_volume_that_no_list_holds_is_left_to_the_worker_of_the_trash() {
         // A btrfs subvolume has a device of its own and no mount point.
-        // Where the list of mounts can miss a volume, a folder with no
-        // mount point in it is looked at folder by folder, as before
-        // the list.
-        let (_temp, root, mut boundary, mounts) =
-            root_with_mounts(&["parent/between/volume", "plain/sub"]);
-        boundary.pretend_volume_with_no_mount_point(&root.join("parent/between/volume"));
-        let holds = |folder: &str| {
-            boundary
-                .look()
-                .folder_holds_another_volume(&root.join(folder))
-        };
-        assert!(
-            !holds("parent"),
-            "a host whose mounts hold every volume reads no folder"
-        );
-
+        // Only a walk of the folder finds it, and this look runs on the
+        // tick thread: it answers from the list, also on a host whose
+        // list misses such a volume.
+        let (_temp, root, mut boundary, mounts) = root_with_mounts(&["parent/between/volume"]);
+        let volume = root.join("parent/between/volume");
+        boundary.pretend_volume_with_no_mount_point(&volume);
         mounts.set_misses_volumes(true);
-        assert!(holds("parent"));
-        assert!(holds("parent/between"));
-        assert!(!holds("plain"));
+        let look = boundary.look();
+        assert!(
+            look.path_is_outside(&volume),
+            "a path on the volume syncs in no direction"
+        );
+        assert!(!look.folder_holds_another_volume(&root.join("parent")));
+        mounts.mount(volume);
+        assert!(look.folder_holds_another_volume(&root.join("parent")));
     }
 
     #[test]

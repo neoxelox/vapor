@@ -11934,9 +11934,10 @@ fn apply_remote_delete_locally(
                 {
                     return waits_for_a_disk();
                 }
-                // The move of a folder runs on a worker: it walks the
-                // folder, and it reads the mounts again after the move,
-                // for a disk mounted in the folder since this look.
+                // The move of a folder runs on a worker. It walks the
+                // folder first, where the list of the mounts can miss a
+                // volume, and it looks again after the move, for a disk
+                // mounted in the folder since this look.
                 return PlanOutcome::DiscardOnWorker {
                     cloud_folder_waits: false,
                     what: DiscardOf::Folder,

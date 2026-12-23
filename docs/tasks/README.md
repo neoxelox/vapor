@@ -95,9 +95,7 @@ one session, and what it did wrong is in the task files. The owner
 decides the order; this is the order by what a user loses.
 
 - Left by the cloud side of the volume boundary of a sync root
-  (2026-11-29): `core.md` E-75 (on Linux the look for a disk still
-  walks the folder, for a btrfs subvolume), C6-15 (the mounts of a
-  Windows host).
+  (2026-11-29): `core.md` C6-15 (the mounts of a Windows host).
 - Left by the review of the profile change with no restart
   (2026-11-29): `core.md` C6-14 (`vapor run` on Windows).
 - Real providers in a guest: `macos.md` MT-6.
@@ -175,12 +173,6 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   pressure stall information of the kernel.
 - `core.md` PL-16: the proxy of a Linux desktop, and a runner for
   its auto-configuration script.
-- `core.md` E-75: a btrfs subvolume that the list of mounts does not
-  show, so the look for a disk still walks the folder on Linux.
-- `core.md` E-74: a disk that leaves a folder of this device may ask
-  for no walk on Linux, where inotify is not checked.
-- `core.md` CT-16: the contract of `ServiceInstaller` against a user
-  systemd, in a container or a Linux guest.
 - `core.md` TR-10: the rest of the Linux soak.
 
 ### Wave 14: Install packages for Linux and Windows (optional)

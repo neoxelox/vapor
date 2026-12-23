@@ -67,7 +67,34 @@ sysctl. inotify refuses a watch on a folder that the user may not read.
 The watcher leaves that folder out, watches the rest of the tree, and
 logs one INFO line with the count. The scans tell the user about the
 folder. When a change of its permissions makes it readable, the
-watcher adds its watch. Hosts whose native watcher is still a stub
+watcher adds its watch.
+
+A disk that leaves a folder inside the root is reported as `Created` at
+that folder, on both systems, and what happens in the folder after that
+is reported too. FSEvents does both by itself. inotify does neither: it
+gives no event in the parent, and it watches the folder that is at a
+path when the watch is added, so a disk that was there before the
+watcher holds the watches of its folder. On Linux the watcher waits for
+a change of the mounts of the host (`poll` on `/proc/self/mountinfo`),
+on a thread that sleeps until the kernel wakes it and ends with the
+watcher. A change costs one read of that list. Only a mount inside the
+root that is gone from it counts: the folder gets its watches again,
+and then the event. The runtime looks at the disks at the pace of the
+root checks as well, so a change that the watcher misses is found
+later.
+
+Nothing on such a disk syncs, so on Linux its folders get no watch: a
+disk with many folders would use up the watches of the user, and then
+the watcher does not start. `notify` takes no folder out of a recursive
+watch. So the watcher gives each folder on the way to a disk a watch of
+its own only, and every folder next to that way a recursive one. It adds
+the watch of a folder that is made on the way itself, on the thread that
+also brings back the folders that can be read again. What this does not
+cover: a btrfs subvolume, which no list of mounts names, and a folder
+with a disk in it that gets another name inside a folder that `notify`
+watches with everything below it.
+
+Hosts whose native watcher is still a stub
 (Windows today) report `native_watcher_available() == false`, and the
 stub constructor fails with an `Unsupported` backend error. Consumers degrade rather than
 fail: the filesystem provider stops advertising its changes feed, and the
@@ -118,7 +145,10 @@ keeps its process, and a second install of the same definition keeps
 the job and its process: an app installs at each of its starts. An
 uninstall and a stop of a job that is not installed succeed, because
 the engine stops the daemon after the uninstall that turns auto-launch
-off.
+off. `systemctl stop` fails for a unit that is not there, so on Linux
+the installer asks systemd (`systemctl show`) after a stop that failed.
+Only an answer that the unit is not found and runs nothing makes the
+stop a success. With no answer, or no user manager, it stays an error.
 
 A job has one label for every install of the account, so two guards
 keep a command from reaching a job that is not its own. The native
@@ -148,15 +178,16 @@ no call to the service manager: an install that sets no
 compares it with the store of the shell. An install of a definition
 that changed restarts the job on both systems, so a process that runs
 gets it: launchd by its boot-out and boot-in, systemd by `restart`. The
-unit doubles every `%` (and every `$` of the command line), so systemd
+unit doubles every `%` (and every `$` of an argument), so systemd
 reads a value as it was written and never as a specifier.
 
 The contract body, `core/platform/src/service/contract.rs`, is outside
 `cfg(test)`, as the one of `AppInstall` is. The tests of the crate run
 it against the fake, and the Tier VM program `vapor-service-contract`
 runs it against the native installer and the real launchd of a guest
-(scenario `V28`): the native installer registers real jobs, which no
-test may do on a contributor's Mac. So the module is public and always
+(scenario `V28`), and on Linux against the systemd of the user of a CI
+runner (`./scripts/service-contract.sh`): the native installer registers
+real jobs, which no test may do on a contributor's machine. So the module is public and always
 compiled, as the in-memory fakes are, and no shipping code calls it. A
 crate feature would be the other way to expose it, and `vapor-platform`
 would then be one crate in the tests and another one in the build that
@@ -392,8 +423,9 @@ it reads no folder and opens no file, so it is safe on the tick
 thread. An error means that the list could not be read, never that
 the host has no mount. `covers_every_volume()` says whether each
 place where one volume ends is a mount point of the list. Where it is
-not, a folder with no mount point in it can still hold another volume,
-and the caller looks at the device of each folder under it.
+not, a folder with no mount point in it can still hold another volume.
+The trash then looks at the device of each folder under it, on its
+worker, before it moves the folder and after.
 
 A disk mounted inside a sync folder does not sync (`data-flow.md`
 §Directory and symlink semantics), and two questions go to this

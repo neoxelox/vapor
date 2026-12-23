@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use super::MountTable;
 
-const MOUNTINFO: &str = "/proc/self/mountinfo";
+/// The kernel also marks an open file of it when a mount comes or
+/// leaves, which the watcher waits for.
+pub(crate) const MOUNTINFO: &str = "/proc/self/mountinfo";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeMountTable;

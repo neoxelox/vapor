@@ -928,7 +928,7 @@ can read, holds a lock on a file next to it while it lives, and waits
 to be ended.
 
 The program registers real jobs and removes the installed app, so it
-refuses to run unless the kernel reports a hypervisor
+refuses to run on a Mac unless the kernel reports a hypervisor
 (`kern.hv_vmm_present` is 1) and the hardware is a virtual Mac
 (`hw.model` starts with `VirtualMac`). Each tool and test that changes
 the machine that it runs on has this one check
@@ -941,6 +941,15 @@ a virtual machine and passes the guard too. That is acceptable: a
 runner is disposable, as for Tier E2E `--full`, and no script or
 workflow runs the program there. Tier 1 runs the bodies against the
 fakes only.
+
+On Linux the same program runs the contract of `ServiceInstaller`
+against the systemd of the user: `./scripts/service-contract.sh`, a step
+of the Linux job of `test.yml`. There it runs only where
+`systemd-detect-virt` names a hypervisor or a container, and not in WSL,
+which is the Linux of a machine that a person works on. The systemd of
+the user has to run already. The script starts none and changes no
+setting; the job turns on lingering for the user of its runner, because
+a step of a job has no login session.
 
 The waits leave room for a slow guest: 90 seconds for launchd to do
 what it was asked, and a watch of 15 seconds for what must not happen,
