@@ -340,12 +340,13 @@ public final class VaporConfigurationStore {
     }
 
     do {
-      let data = try Data(contentsOf: configurationURL)
+      let text = try CoreJSON.text(of: Data(contentsOf: configurationURL))
       // An empty file is the defaults, as the daemon and the CLI read it.
-      if Self.isBlank(data) {
+      if Self.isBlank(text) {
         return VaporConfigurationLoadResult(configuration: VaporConfiguration(), issue: nil)
       }
-      let configuration = try decoder.decode(VaporConfiguration.self, from: data)
+      let configuration = try decoder.decode(
+        VaporConfiguration.self, from: encoder.encode(CoreJSON.value(of: text)))
       guard configuration.invalidKeys.isEmpty else {
         let keys = configuration.invalidKeys.map { "`\($0)`" }.joined(separator: ", ")
         logger.error(
@@ -364,7 +365,8 @@ public final class VaporConfigurationStore {
       return VaporConfigurationLoadResult(configuration: configuration, issue: nil)
     } catch {
       let reason = Self.reason(for: error)
-      if !(error is DecodingError) {
+      let sentence = Self.sentence(for: error)
+      if sentence == nil {
         lastRead = .failed(reason: reason)
       }
       // A file that does not open is read again and again.
@@ -374,28 +376,40 @@ public final class VaporConfigurationStore {
           metadata: ["config_path": configurationURL.path, "error": reason]
         )
       }
-      var issue = VaporConfigurationLoadIssue(configPath: configurationURL.path, reason: reason)
-      if case DecodingError.typeMismatch = error {
-        issue.sentence = CatalogSentence("config_issue_not_an_object")
-      }
+      let issue = VaporConfigurationLoadIssue(
+        configPath: configurationURL.path, reason: reason, sentence: sentence)
       return VaporConfigurationLoadResult(configuration: VaporConfiguration(), issue: issue)
     }
   }
 
-  /// What is wrong with the file, for the user who repairs it. A
-  /// `DecodingError` describes itself with its Swift type, and the parser
-  /// gives the place in the text in the error under it. A value of the
-  /// wrong type is no error of the file, except for the whole of it.
+  /// What is wrong with the file, for the log.
   private static func reason(for error: any Error) -> String {
     switch error {
-    case DecodingError.typeMismatch:
+    case let place as CoreJSON.Failure:
+      return "the file is not valid JSON at line \(place.line), column \(place.column)"
+    case is CoreJSON.NotUTF8:
+      return "the file is not UTF-8"
+    case is DecodingError:
       return "the file is not a JSON object"
-    case DecodingError.dataCorrupted(let context):
-      let detail =
-        (context.underlyingError as NSError?)?.userInfo[NSDebugDescriptionErrorKey] as? String
-      return [context.debugDescription, detail].compactMap(\.self).joined(separator: " ")
     default:
       return error.localizedDescription
+    }
+  }
+
+  /// The same for the user who repairs the file. `nil` for a file that did
+  /// not open, where macOS has the words. A value of the wrong type is no
+  /// error of the file, except for the whole of it.
+  private static func sentence(for error: any Error) -> CatalogSentence? {
+    switch error {
+    case let place as CoreJSON.Failure:
+      return CatalogSentence(
+        "config_issue_not_json_format", String(place.line), String(place.column))
+    case is CoreJSON.NotUTF8:
+      return CatalogSentence("config_issue_not_utf8")
+    case is DecodingError:
+      return CatalogSentence("config_issue_not_an_object")
+    default:
+      return nil
     }
   }
 
@@ -483,10 +497,13 @@ public final class VaporConfigurationStore {
       return [:]
     }
     let data = try Data(contentsOf: configurationURL)
-    if Self.isBlank(data) {
+    guard let text = try? CoreJSON.text(of: data) else {
+      throw VaporConfigurationStoreError.unreadableFile(configurationURL.path)
+    }
+    if Self.isBlank(text) {
       return [:]
     }
-    guard let document = try? decoder.decode([String: JSONValue].self, from: data) else {
+    guard case .object(let document)? = try? CoreJSON.value(of: text) else {
       throw VaporConfigurationStoreError.unreadableFile(configurationURL.path)
     }
     return document
@@ -508,9 +525,8 @@ public final class VaporConfigurationStore {
     try body()
   }
 
-  private static func isBlank(_ data: Data) -> Bool {
-    String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-      .isEmpty
+  private static func isBlank(_ text: String) -> Bool {
+    text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   public func resolveVaporDirectoryURL() -> URL {

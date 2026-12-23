@@ -32,6 +32,10 @@ const SAVE_RULES: &str = "id=settings.save-ignore-rules";
 const USE_VAPORIGNORE: &str = "id=settings.use-vaporignore";
 const LANGUAGE: &str = "id=settings.language";
 
+/// A comma that an edit by hand leaves. The JSON reader of macOS takes it,
+/// and the one of the daemon does not.
+const LAST_COMMA: &str = r#"{ "useGitignore": true, }"#;
+
 /// A write that stopped in the middle.
 const CUT_OFF: &str = r#"{ "useGitignore": tru"#;
 
@@ -40,7 +44,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V147",
             name: "configuration-issue",
-            proves: "a vapor.json that stops parsing while the app runs, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu, and each profile still shows what the daemon does, also after a pause and a resume from a terminal; the app leaves the file as it is, and the last control of General stays in reach; when the user repairs the file by hand the box and the state go with no new start of the app, and the daemon that the broken file kept from its start runs, and Settings shows the rules of the file; a value of the wrong type is named, and a change of that setting ends the box too",
+            proves: "a vapor.json that stops parsing while the app runs, with a comma at its end that macOS takes and the daemon does not, and one that does not parse at its start, shows within one read of the daemon on the Overview and in Settings, with the file and the reason, as Error there and in the menu, and each profile still shows what the daemon does, also after a pause and a resume from a terminal; the app leaves the file as it is, and the last control of General stays in reach; when the user repairs the file by hand the box and the state go with no new start of the app, and the daemon that the broken file kept from its start runs, and Settings shows the rules of the file; a value of the wrong type is named, and a change of that setting ends the box too",
             guest: GuestKind::Shared(Start::Profile),
             run: configuration_issue,
         },
@@ -229,7 +233,7 @@ fn configuration_issue(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The file breaks while the app runs. The daemon goes on with what it
     // applied, and the app follows it.
-    write_by_hand(ctx, CUT_OFF)?;
+    write_by_hand(ctx, LAST_COMMA)?;
     let says_json = |reason: &str| reason.contains("not valid JSON");
     expect_issue(ctx, "what is wrong", says_json, "breaks-while-open")?;
     ctx.wait_text(
@@ -259,6 +263,7 @@ fn configuration_issue(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_until(PROCESS_TIMEOUT, "the app and the daemon to end", || {
         !ctx.process_runs("Vapor") && !ctx.process_runs("vapord")
     })?;
+    write_by_hand(ctx, CUT_OFF)?;
     ctx.launch_app()?;
     expect_issue(ctx, "what is wrong", says_json, "cut-off")?;
     let kept = file(ctx)?;

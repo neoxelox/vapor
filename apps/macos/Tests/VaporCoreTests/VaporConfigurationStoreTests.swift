@@ -22,7 +22,7 @@ func theReasonOfAFileThatDoesNotParseSaysWhereInWords() throws {
       !["DecodingError", "NSCocoaErrorDomain", "Dictionary<"].contains(where: reason.contains))
     #expect((issue.sentence?.key == "config_issue_not_an_object") == (text == "[]"))
     if text.contains(",,") {
-      #expect(reason.contains("Unexpected character ',' around line"))
+      #expect(reason.contains("line 2, column 20"))
     }
   }
 }
@@ -62,6 +62,117 @@ func aFileHasChangedOnlyAfterSomebodyWroteItSinceTheLastRead() throws {
   _ = store.loadResult()
   try FileManager.default.removeItem(at: configurationURL)
   #expect(store.hasChangedSinceTheLastRead)
+}
+
+private let tooDeep =
+  #"{"x": "# + String(repeating: "[", count: 127) + String(repeating: "]", count: 127) + "}"
+
+/// Files that the core refuses, with the line and the column where they
+/// are wrong. Each one was compared with `vapor service status`.
+private let refusedFiles: [(text: String, line: Int, column: Int)] = [
+  // The reader of macOS takes the first five.
+  (#"{"useGitignore": false,}"#, 1, 24),
+  (#"{"preIgnoreRules": ["a/",]}"#, 1, 26),
+  ("{\n  \"useGitignore\": false,\n}", 3, 1),
+  (tooDeep, 1, 133),
+  ("{\u{0}\"\u{0}x\u{0}\"\u{0}}\u{0}", 1, 2),
+  // It finds a bad number or text in a key of another type late.
+  (#"{"useGitignore": 01}"#, 1, 19),
+  (#"{"useGitignore": "\q"}"#, 1, 20),
+  (#"{"x": 1,, "y": 2}"#, 1, 9),
+  (#"{,"x": 1}"#, 1, 2),
+  (#"{"x": [,]}"#, 1, 8),
+  (#"{"x" 1}"#, 1, 6),
+  (#"{"x": 1 "y": 2}"#, 1, 9),
+  (#"{"x": 1"#, 1, 8),
+  (#"{"x": 1} {}"#, 1, 10),
+  (#"{x: 1}"#, 1, 2),
+  ("{'x': 1}", 1, 2),
+  (#"{"x": 1 /* c */}"#, 1, 9),
+  (#"{"x": 1.}"#, 1, 9),
+  (#"{"x": .5}"#, 1, 7),
+  (#"{"x": +1}"#, 1, 7),
+  (#"{"x": 1e}"#, 1, 9),
+  (#"{"x": 1e999}"#, 1, 12),
+  (#"{"x": NaN}"#, 1, 7),
+  (#"{"x": True}"#, 1, 7),
+  ("{\"x\": \"a\nb\"}", 1, 9),
+  (#"{"x": "\ud800"}"#, 1, 14),
+]
+
+/// The app calls a file broken exactly when the core does.
+@Test(arguments: refusedFiles)
+func aFileThatTheCoreRefusesIsBrokenForTheAppToo(text: String, line: Int, column: Int) throws {
+  let (store, configurationURL, root) = try storeWith(Data(text.utf8))
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let result = store.loadResult()
+  #expect(result.isUnreadable)
+  #expect(
+    result.issue?.sentence
+      == CatalogSentence("config_issue_not_json_format", String(line), String(column)))
+  #expect(!store.hasChangedSinceTheLastRead, "the same file is not read again")
+  #expect(throws: VaporConfigurationStoreError.self) {
+    try store.save(VaporConfiguration(), keys: ["language"])
+  }
+  #expect(try Data(contentsOf: configurationURL) == Data(text.utf8))
+}
+
+@Test
+func aFileThatIsNoTextIsBroken() throws {
+  for data in [
+    Data([0xFF, 0xFE]) + Data("{}".utf8), Data(#"{"x": ""#.utf8) + Data([0xFF]) + Data(#""}"#.utf8),
+  ] {
+    let (store, _, root) = try storeWith(data)
+    defer { try? FileManager.default.removeItem(at: root) }
+    #expect(store.loadResult().issue?.sentence == CatalogSentence("config_issue_not_utf8"))
+  }
+}
+
+/// A save keeps the value that the daemon uses, and the one of macOS would
+/// be the other one.
+@Test
+func theLastOfTwoEqualKeysCounts() throws {
+  let text = #"{"useGitignore": true, "trash": {"a": 1}, "useGitignore": false, "trash": {"b": 2}}"#
+  let (store, configurationURL, root) = try storeWith(Data(text.utf8))
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let loaded = store.load()
+  #expect(!loaded.useGitignore)
+  #expect(loaded.additionalKeys["trash"] == .object(["b": .number(2)]))
+  try store.save(loaded, keys: ["language"])
+  let written = try #require(
+    JSONSerialization.jsonObject(with: Data(contentsOf: configurationURL)) as? [String: Any])
+  #expect(written["useGitignore"] as? Bool == false)
+  #expect(written["trash"] as? [String: Int] == ["b": 2])
+}
+
+@Test
+func eachValueOfAGoodFileIsRead() throws {
+  let text =
+    "\u{FEFF}{ \"language\": \"\\u00e9\\ud83d\\ude00\\n\\/é\",\r\n\t\"x\": [null, true, -1.5E+2, 0, \"\", {}] }\n"
+  let (store, _, root) = try storeWith(Data(text.utf8))
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let result = store.loadResult()
+  #expect(result.issue == nil)
+  #expect(result.configuration.language == "é😀\n/é")
+  #expect(
+    result.configuration.additionalKeys["x"]
+      == .array([.null, .bool(true), .number(-150), .number(0), .string(""), .object([:])]))
+}
+
+/// A store over a runtime directory of its own, with `data` as its file.
+private func storeWith(_ data: Data) throws -> (VaporConfigurationStore, URL, URL) {
+  let rootURL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-config-tests")
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+  let configurationURL = VaporPaths.configurationFileURL(vaporDirectoryURL: rootURL)
+  try data.write(to: configurationURL)
+  return (
+    VaporConfigurationStore(environment: ["VAPOR_DIR": rootURL.path]), configurationURL, rootURL
+  )
 }
 
 /// The file is there and does not open, which can end with no change of
