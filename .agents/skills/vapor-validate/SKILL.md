@@ -44,7 +44,7 @@ Two sizes (owner, 2026-12-23):
 A green `--changed` run does not say that the crates which use a changed
 crate still pass their tests. It says that they and their tests compile.
 
-On a Mac, Rust, Swift, and the script tests run side by side. The output
+With 8 cores or more, Rust, Swift, and the script tests run side by side. The output
 is one line for each, and the log of a part is
 `.vapor/logs/<step>-<part>.log`. When a part fails, its log is in the
 output, and the last line names it.

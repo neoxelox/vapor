@@ -60,7 +60,8 @@ swift=true
 script_tests=()
 plan=""
 for file in "$ROOT_DIR"/scripts/tests/*.sh; do
-  name="$(basename "$file" .sh)"
+  name="${file##*/}"
+  name="${name%.sh}"
   if script_test_runs_here "$name"; then
     script_tests+=("$name")
   fi

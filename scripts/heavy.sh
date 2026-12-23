@@ -2,9 +2,10 @@
 # Sourced by every script that compiles, tests, or drives a guest. On a
 # contributor's machine one build job runs next to one guest run, and a
 # job that takes both lanes runs alone (AGENTS.md §8.4). While no guest
-# run needs its lane, a second build job runs in it. This file holds that
-# rule: a job takes the lock of each of its lanes, runs, and gives them
-# back. The next job of a lane waits, whatever checkout it runs in.
+# run needs its lane, a second build job, of another checkout, runs in
+# it. This file holds that rule: a job takes the lock of each of its
+# lanes, runs, and gives them back. The next job of a lane waits, whatever
+# checkout it runs in.
 #
 #   vapor_heavy_script <lanes> "${BASH_SOURCE[0]}" "$@"
 #       The rest of the script is a heavy job.
@@ -86,6 +87,12 @@ vapor_heavy_file() {
   local directory
   directory="$(vapor_heavy_directory)"
   echo "${directory%/}/vapor-heavy-$1-$(id -u).lock"
+}
+
+# The lock of this checkout. Two build jobs of one checkout write the same
+# files, so they never run together.
+vapor_heavy_checkout() {
+  cksum <<<"$VAPOR_HEAVY_CHECKOUT" | cut -d ' ' -f 1
 }
 
 vapor_heavy_queue() {
@@ -195,13 +202,17 @@ vapor_heavy_rule() {
   fi
 }
 
-# The lock of the guests is on the descriptor 8 of this shell, and the one
-# of the builds on 9.
+# The lock of the guests is on the descriptor 8 of this shell, the one of
+# the builds on 9, and the one of the checkout on 6.
 vapor_heavy_open() {
   local file
   file="$(vapor_heavy_file "$1")"
   (umask 077 && : >>"$file") || vapor_heavy_fail "cannot write $file"
-  if [[ "$1" == "guest" ]]; then exec 8<>"$file"; else exec 9<>"$file"; fi
+  case "$1" in
+    guest) exec 8<>"$file" ;;
+    build) exec 9<>"$file" ;;
+    *) exec 6<>"$file" ;;
+  esac
 }
 
 # Waits for the turn of the job with the lanes in the arguments, and takes
@@ -221,10 +232,13 @@ vapor_heavy_open() {
 # A build job can take the lane of the guests in place of its own: the
 # oldest one that waits, while no guest run waits and no job for both lanes
 # is before it. It then ends with status 3.
+#
+# A build job also takes the lock of its checkout. One whose checkout has a
+# build job that runs cannot start, so the younger ones do not wait for it.
 VAPOR_HEAVY_TURN='
 import fcntl, os, signal, sys, time
-queue, rule, files, spare = sys.argv[1:5]
-wanted = sys.argv[5:]
+queue, rule, files, spare, checkout = sys.argv[1:6]
+wanted = sys.argv[6:]
 shell, asked, said = os.getppid(), time.time(), False
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 
@@ -238,6 +252,10 @@ def take(lock):
 def numbers():
     return sorted(name for name in os.listdir(queue) if name.isdigit())
 
+def is_busy(place):
+    with open(files % ("checkout-" + place), "a") as lock:
+        return not take(lock)
+
 def jobs():
     # The lanes of each job that waits: of the older ones, then of the
     # younger ones.
@@ -249,8 +267,10 @@ def jobs():
         with open(os.path.join(queue, number), "r+") as other:
             if take(other):
                 os.unlink(other.name)
-            else:
-                found.append(set(other.read().split()))
+                continue
+            place, *lanes = other.read().split()
+            if lanes != ["build"] or not is_busy(place):
+                found.append(set(lanes))
     return older, found
 
 def is_next(older):
@@ -267,6 +287,8 @@ def may_use_the_lane_of_the_guests(older, younger):
 
 def take_all(lanes):
     locks = [{"guest": 8, "build": 9}[lane] for lane in lanes]
+    if "build" in wanted:
+        locks.append(6)
     if all([take(lock) for lock in locks]):
         return True
     for lock in locks:
@@ -274,7 +296,7 @@ def take_all(lanes):
     return False
 
 def holder():
-    for lane in wanted:
+    for lane in wanted + (["guest"] if spare == "spare" else []):
         try:
             with open(files % lane) as record:
                 pid, _, name, checkout, _ = record.read().strip().split("\t")
@@ -290,7 +312,7 @@ fcntl.flock(gate, fcntl.LOCK_EX)
 mine = "%012d" % (int((numbers() or ["0"])[-1]) + 1)
 ticket = open(os.path.join(queue, mine), "x")
 take(ticket)
-ticket.write(" ".join(wanted))
+ticket.write(" ".join([checkout] + wanted))
 ticket.flush()
 status = None
 while status is None:
@@ -320,7 +342,7 @@ sys.exit(status)
 # cannot ask for the other one. So no two jobs wait for each other.
 # VAPOR_HEAVY_TAKEN has the files of the locks.
 vapor_heavy_take() {
-  local order lane file me above status=0 spare=no wanted=()
+  local order lane file me above checkout status=0 spare=no wanted=()
   VAPOR_HEAVY_TAKEN=()
   order="$(vapor_heavy_order "$1")" || exit $?
   for lane in $order; do
@@ -341,9 +363,12 @@ vapor_heavy_take() {
   for lane in "${wanted[@]}"; do
     vapor_heavy_open "$lane"
   done
+  checkout="$(vapor_heavy_checkout)"
+  vapor_heavy_open "checkout-$checkout"
 
   python3 -I -c "$VAPOR_HEAVY_TURN" \
-    "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "$spare" "${wanted[@]}" || status=$?
+    "$(vapor_heavy_queue)" "$(vapor_heavy_rule)" "$(vapor_heavy_file %s)" "$spare" "$checkout" "${wanted[@]}" \
+    || status=$?
   order="${wanted[*]}"
   case "$status" in
     0) ;;
@@ -373,12 +398,12 @@ vapor_heavy() {
 
   # The job gets no descriptor of a lock. What it leaves behind (a daemon
   # of a sandbox, a manual guest, a compiler server) keeps no lock.
-  "$@" 8<&- 9<&- || status=$?
+  "$@" 6<&- 8<&- 9<&- || status=$?
 
   for file in ${VAPOR_HEAVY_TAKEN[@]+"${VAPOR_HEAVY_TAKEN[@]}"}; do
     : >"$file"
   done
-  exec 8<&- 9<&-
+  exec 6<&- 8<&- 9<&-
   return "$status"
 }
 
@@ -501,7 +526,8 @@ while job.poll() is None and not asked:
     if time.time() > looks_again:
         look()
         looks_again = time.time() + LOOKS_EVERY
-if asked or job.returncode < 0:
+# A script that ends itself after a signal gives 128 and the number.
+if asked or job.returncode < 0 or job.returncode > 128:
     wait_for_all()
 status = job.wait()
 sys.exit(status if status >= 0 else 128 - status)

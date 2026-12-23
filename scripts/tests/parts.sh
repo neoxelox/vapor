@@ -40,11 +40,12 @@ expect_parts() {
 }
 
 case_each_file_has_its_parts() {
-  expect_parts M core/daemon/src/executor.rs "crate vapor-daemon"
-  expect_parts M "core/cli/src/a name.rs" "crate vapor-cli"
-  expect_parts D core/shared/src/paths.rs "crate vapor-shared"
-  expect_parts M tools/fuzz/libfuzzer/src/lib.rs "crate vapor-fuzz"
-  expect_parts M core/cli/Cargo.toml "crate vapor-cli" deny
+  expect_parts M core/daemon/src/executor.rs "crate vapor-daemon" "script parts"
+  expect_parts M "core/cli/src/a name.rs" "crate vapor-cli" "script parts"
+  expect_parts D core/shared/src/paths.rs "crate vapor-shared" "script parts"
+  expect_parts M core/shared/src/constants.rs "crate vapor-shared" "reader vapor-daemon" "script parts"
+  expect_parts M tools/fuzz/corpus/frame/a.bin "crate vapor-fuzz"
+  expect_parts M core/cli/Cargo.toml "crate vapor-cli" deny "reader vapor-notices"
   expect_parts M deny.toml deny "reader vapor-notices"
   expect_parts M docs/architecture/data-flow.md docs
   expect_parts M core/daemon/README.md docs
@@ -56,15 +57,15 @@ case_each_file_has_its_parts() {
   expect_parts M scripts/notes.sh "script heavy" "script notes"
   expect_parts M scripts/soak.sh "script heavy"
   expect_parts M scripts/fuzz.sh "script heavy" "reader vapor-fuzz"
-  expect_parts M scripts/tests/version.sh "script heavy" "script version"
+  expect_parts M scripts/tests/version.sh "script heavy" "script parts" "script version"
   expect_parts M tools/vm/workloads/disks.sh "crate vapor-vm" "script heavy"
   # The whole repository depends on it, or no rule names it.
   local file
-  for file in Cargo.toml Cargo.lock VERSION rust-toolchain.toml clippy.toml .cargo/config.toml \
-    core/new/src/lib.rs notes.txt; do
+  for file in Cargo.toml Cargo.lock VERSION rust-toolchain.toml clippy.toml .cargo/config.toml notes.txt; do
     expect_parts A "$file" "everything $file"
   done
-  for file in scripts/hooks.sh scripts/lint.sh scripts/test.sh scripts/parts.sh scripts/new.sh; do
+  expect_parts A core/new/src/lib.rs "everything core/new/src/lib.rs" "script parts"
+  for file in scripts/hooks.sh scripts/lint.sh scripts/test.sh scripts/parts.sh scripts/version.sh scripts/new.sh; do
     expect_parts M "$file" "everything $file" "script heavy"
   done
 }
@@ -79,30 +80,60 @@ case_with_no_list_of_crates_everything_runs() {
 }
 
 # A test can read a file outside its own part, and a change of that file
-# must run it. Each source file that leaves its crate is in this list,
+# must run it.
+
+# Each `include_str!` and its like that leaves its crate: the source, a tab,
+# and the file that it reads.
+files_that_a_build_includes() {
+  (cd "$ROOT_DIR" && git ls-files -z -- 'core/*.rs' 'tools/*.rs' | python3 -I -c '
+import os, re, sys
+crates = sys.argv[1].split("\n")
+for source in sys.stdin.read().split("\0")[:-1]:
+    crate = next(crate for crate in crates if source.startswith(crate + "/"))
+    with open(source, encoding="utf-8") as text:
+        for found in re.finditer(r"include(?:_str|_bytes)?!\(\s*\"([^\"]+)\"", text.read()):
+            path = os.path.normpath(os.path.join(os.path.dirname(source), found[1])).replace(os.sep, "/")
+            if not path.startswith(crate + "/"):
+                print(source, path, sep="\t")
+' "$(cut -f 1 <<<"$CRATES")")
+}
+
+# Each source file that builds such a path when it runs is in this list,
 # with one path that it reads.
 readers='core/daemon/build.rs VERSION
 tools/e2e/src/drive.rs .github/workflows/test.yml
 tools/fuzz/tests/replay.rs scripts/fuzz.sh
 tools/notices/src/lib.rs deny.toml
 tools/notices/tests/workspace.rs Cargo.toml
-tools/vm/src/inspecting_proxy.rs core/providers/tests/fixtures/tls/cloud.test.der
+tools/notices/tests/workspace.rs core/cli/Cargo.toml
 tools/vm/src/runner.rs assets/locales/en.json
 tools/vm/src/scenario.rs apps/macos/Sources/VaporCore/AccessibilityID.swift'
 
+runs_the_tests_of() {
+  local source="$1" file="$2" parts crate
+  crate="$(vapor_parts_of M "$source" "$CRATES" | sed -n 's/^crate //p')"
+  parts="$(vapor_parts_of M "$file" "$CRATES")"
+  vapor_has_part everything "$parts" || grep -qxE "(reader|crate) $crate" <<<"$parts" ||
+    fail "a change of $file does not run the tests of $crate, which read it in $source. It needs a rule in scripts/parts.sh"
+}
+
 case_a_file_that_a_test_reads_runs_that_test() {
-  local source file parts crate found listed test path
-  found="$(cd "$ROOT_DIR" && git grep -l -E \
-    '(CARGO_MANIFEST_DIR.*|manifest_dir\.)join\("\.\.|include_(str|bytes)!\("\.\./\.\./\.\.|"\.\./\.\./\.\./core' \
+  local source file parts found listed test path included
+  included="$(files_that_a_build_includes)"
+  # The search sees both forms: three levels up, and two.
+  grep -q '^tools/vm/src/inspecting_proxy.rs' <<<"$included" || fail "found: $included"
+  grep -q '^core/daemon/src/decision_loss.rs' <<<"$included" || fail "found: $included"
+  while IFS=$'\t' read -r source file; do
+    runs_the_tests_of "$source" "$file"
+  done <<<"$included"
+
+  found="$(cd "$ROOT_DIR" && git grep -l -E 'CARGO_MANIFEST_DIR.*\.\.|manifest_dir\.join\("\.\.' \
     -- 'core/*.rs' 'tools/*.rs' | sort)"
-  listed="$(cut -d ' ' -f 1 <<<"$readers" | sort)"
+  listed="$(cut -d ' ' -f 1 <<<"$readers" | sort -u)"
   [[ "$found" == "$listed" ]] ||
     fail "the sources that leave their crate changed. Give the file that they read a rule in scripts/parts.sh, and name it in this test: $(diff <(echo "$listed") <(echo "$found"))"
   while read -r source file; do
-    crate="$(vapor_parts_of M "$source" "$CRATES" | sed -n 's/^crate //p')"
-    parts="$(vapor_parts_of M "$file" "$CRATES")"
-    vapor_has_part everything "$parts" || grep -qx "reader $crate" <<<"$parts" ||
-      fail "a change of $file does not run the tests of $crate, which read it in $source"
+    runs_the_tests_of "$source" "$file"
   done <<<"$readers"
 
   # The same for the tests of the scripts.
@@ -128,7 +159,7 @@ prepare() {
   cp "$ROOT_DIR"/scripts/{lint,test,parts,chains}.sh "$here/scripts/"
   printf '#!/bin/sh\n' >"$here/scripts/titles.sh"
   echo 'vapor_heavy_script() { :; }' >"$here/scripts/heavy.sh"
-  for script in rust/lint rust/format rust/test swift/lint swift/test tests/heavy tests/notes tests/package; do
+  for script in rust/lint rust/format rust/test swift/lint swift/test tests/heavy tests/notes tests/package tests/parts; do
     printf '#!/usr/bin/env bash\necho "%s" $* >>"%s/log"\n[[ ! -e "%s/fails" ]] || [[ "%s" != "$(cat "%s/fails")" ]] || { echo "a broken test"; exit 7; }\n' \
       "$script" "$here" "$here" "$script" "$here" >"$here/scripts/$script.sh"
   done
@@ -175,12 +206,12 @@ case_a_change_runs_its_checks() {
 
   echo second >core/daemon/src/lib.rs; git add -A
   expect_runs "rust/format check,rust/lint clippy," \
-    "rust/test build,rust/test run vapor-daemon,"
+    "rust/test build,rust/test run vapor-daemon,tests/parts,"
 
   # Everything that uses the crate compiles, and the tests of one run.
   echo second >core/shared/src/lib.rs; git add -A
   expect_runs "rust/format check,rust/lint clippy," \
-    "rust/test build,rust/test run vapor-shared,"
+    "rust/test build,rust/test run vapor-shared,tests/parts,"
 
   echo second >apps/macos/Sources/Vapor/App.swift; git add -A
   expect_runs "swift/lint," "swift/test build,swift/test run,"
@@ -190,7 +221,7 @@ case_a_change_runs_its_checks() {
   grep -q 'documents only' lint.out || fail "$(cat lint.out)"
 
   echo '# more' >>scripts/tests/notes.sh; git add -A
-  expect_runs "" "tests/heavy,tests/notes,"
+  expect_runs "" "tests/heavy,tests/notes,tests/parts,"
 
   # A catalog that a test of a crate reads.
   echo '{"a": "b"}' >assets/locales/en.json; git add -A
@@ -198,19 +229,19 @@ case_a_change_runs_its_checks() {
 
   # A file that is gone, and one that has another name now.
   git rm --quiet core/cli/src/lib.rs
-  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,"
+  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,tests/parts,"
   git mv core/cli/src/lib.rs core/daemon/src/moved.rs
   expect_runs "rust/format check,rust/lint clippy," \
-    "rust/test build,rust/test run vapor-cli vapor-daemon,"
+    "rust/test build,rust/test run vapor-cli vapor-daemon,tests/parts,"
 
   # A file that no rule names, and the lock file.
   echo new >notes.txt; git add -A
   expect_runs "rust/format check,rust/lint clippy,rust/lint deny,swift/lint," \
-    "rust/test build,rust/test run,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,"
+    "rust/test build,rust/test run,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,tests/parts,"
   grep -q 'notes.txt' lint.out || fail "the reason has no name: $(cat lint.out)"
   echo second >Cargo.lock; git add -A
   expect_runs "rust/format check,rust/lint clippy,rust/lint deny,swift/lint," \
-    "rust/test build,rust/test run,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,"
+    "rust/test build,rust/test run,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,tests/parts,"
 }
 
 # Only what is staged counts, and with nothing staged each change of the
@@ -220,10 +251,10 @@ case_the_staged_files_decide() {
   prepare staged
   echo second >core/cli/src/lib.rs; git add -A
   echo second >core/daemon/src/lib.rs
-  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,"
+  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,tests/parts,"
   echo second >core/cli/src/lib.rs
   echo new >core/cli/src/new.rs
-  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,"
+  expect_runs "rust/format check,rust/lint clippy," "rust/test build,rust/test run vapor-cli,tests/parts,"
 }
 
 case_with_no_option_everything_runs() {
@@ -233,7 +264,7 @@ case_with_no_option_everything_runs() {
   : >log
   scripts/lint.sh >lint.out 2>&1
   scripts/test.sh >test.out 2>&1
-  [[ "$(sort log | tr '\n' ',')" == "rust/format check,rust/lint clippy,rust/lint deny,rust/test build,rust/test run,swift/lint,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package," ]] ||
+  [[ "$(sort log | tr '\n' ',')" == "rust/format check,rust/lint clippy,rust/lint deny,rust/test build,rust/test run,swift/lint,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,tests/parts," ]] ||
     fail "$(cat log)"
   grep -qE '^\[test\] Tier 1 ran in [0-9]+s' test.out || fail "$(cat test.out)"
   : >log
@@ -282,7 +313,7 @@ VAPOR_DIR="$here"
 source "$ROOT_DIR/scripts/chains.sh"
 vapor_runs_side_by_side() { $2; }
 say() { echo "\$1" >>"$here/log"; }
-until_there() { for ((i = 0; i < 400; i++)); do [[ ! -e "$here/\$1" ]] || return 0; sleep 0.05; done; exit 9; }
+until_there() { for ((i = 0; i < 1200; i++)); do [[ ! -e "$here/\$1" ]] || return 0; sleep 0.05; done; exit 9; }
 step_a() { say "a starts"; : >"$here/a"; until_there b; echo "text of a"; say "a ends"; }
 step_b() { say "b starts"; : >"$here/b"; until_there a; echo "text of b"; $3; say "b ends"; }
 vapor_side_by_side step a b
@@ -322,23 +353,27 @@ case_with_few_cores_the_parts_run_in_order() {
   grep -qx 'text of a' "$here/out" || fail "the output is not there"
 }
 
-# A signal ends what the parts started, and not only their shells.
+# A signal ends what the parts started, and not only their shells, and the
+# script ends after all of it.
 case_a_signal_ends_every_part() {
   local script child status=0
   prepare_chains signal true true
   cat >>"$here/chains.sh" <<CHAINS
-long_a() { sleep 30; }
-long_b() { /bin/sh -c 'echo \$\$ >"$here/child"; sleep 30; true'; }
+long_a() { sleep 60; }
+# Its shell ends at once, and the process under it takes a moment.
+long_b() { "$BASH" -c 'trap "sleep 1; echo last >>\"$here/log\"; exit 0" TERM; echo \$\$ >"$here/child"; while :; do sleep 0.1; done'; true; }
 vapor_side_by_side long a b
 CHAINS
   "$BASH" "$here/chains.sh" >"$here/out" 2>&1 &
   script=$!
-  for ((i = 0; i < 400; i++)); do [[ ! -s "$here/child" ]] || break; sleep 0.05; done
+  for ((i = 0; i < 1200; i++)); do [[ ! -s "$here/child" ]] || break; sleep 0.05; done
   child="$(cat "$here/child")"
   kill -TERM "$script"
   wait "$script" || status=$?
   [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
+  grep -qx last "$here/log" || fail "the script ended before a process of a part"
   ! kill -0 "$child" 2>/dev/null || fail "a process of a part still runs"
+  ! grep -q '^\[long\] [ab] ' "$here/out" || fail "a stopped part has a result: $(cat "$here/out")"
 }
 
 cases=(

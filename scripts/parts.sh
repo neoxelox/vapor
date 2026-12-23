@@ -92,14 +92,21 @@ vapor_parts_of() {
       core/providers/tests/fixtures/tls/*)
       echo "reader vapor-vm"
       ;;
+    core/shared/src/constants.rs) echo "reader vapor-daemon" ;;
     .github/*) echo "reader vapor-e2e"; known=true ;;
     deny.toml) echo deny; echo "reader vapor-notices"; known=true ;;
     scripts/fuzz.sh) echo "reader vapor-fuzz" ;;
-    */Cargo.toml) echo deny ;;
+    # The notices name what the manifests link.
+    */Cargo.toml) echo deny; echo "reader vapor-notices" ;;
   esac
   case "$file" in
     # The test of the lock reads every shell script.
     *.sh) echo "script heavy" ;;
+  esac
+  case "$file" in
+    # The test of this file searches them for one that reads a file of
+    # another part.
+    core/*.rs | tools/*.rs | scripts/tests/*.sh) echo "script parts" ;;
   esac
 
   case "$class" in
@@ -119,12 +126,11 @@ vapor_parts_of() {
     scripts/hooks.sh | scripts/lint.sh | scripts/test.sh | scripts/parts.sh | scripts/chains.sh | \
       scripts/rust/lint.sh | scripts/rust/test.sh | scripts/rust/only.sh | scripts/rust/format.sh | \
       scripts/swift/lint.sh | scripts/swift/test.sh | scripts/swift/resources.sh | \
-      scripts/tests/cases.sh) ;;
+      scripts/version.sh | scripts/tests/cases.sh) ;;
     scripts/tests/*.sh) name="${file##*/}"; echo "script ${name%.sh}"; known=true ;;
     scripts/release.sh) echo "script release"; known=true ;;
     scripts/rollback.sh) echo "script release"; echo "script rollback"; known=true ;;
-    scripts/heavy.sh | scripts/dotenv.sh | scripts/notes.sh | scripts/scope.sh | scripts/titles.sh | \
-      scripts/version.sh)
+    scripts/heavy.sh | scripts/dotenv.sh | scripts/notes.sh | scripts/scope.sh | scripts/titles.sh)
       name="${file##*/}"; echo "script ${name%.sh}"; known=true
       ;;
     # The test of the lock is the only one that they have.

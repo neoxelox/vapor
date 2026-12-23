@@ -40,7 +40,7 @@
 
 Heavy jobs run in two lanes. One build job runs next to one guest run,
 and a script that takes both lanes runs alone. While no guest run needs
-its lane, a second build job runs in it:
+its lane, a second build job of another checkout runs in it:
 
 | Lane | Scripts |
 |---|---|
@@ -65,6 +65,8 @@ The scripts hold the rule for every checkout of the user
 - The oldest build job that waits can take the lane of the guests. It
   does not while a guest run waits, or while a job for both lanes is
   before it. A guest run that comes later waits for the end of that build.
+- Two build jobs of one checkout never run together, because they write
+  the same files.
 - A script that a heavy job starts belongs to that job and does not wait.
 - The lock is one of the kernel on two files in the user's temporary
   directory (`vapor-heavy-guest-<uid>.lock` and
@@ -132,7 +134,7 @@ commit lands. They check what the commit changes:
 | The commit changes | Lint | Tests |
 |---|---|---|
 | A crate | clippy for it and for every crate that uses it, the Rust format | its tests |
-| The Mac app, an asset, or the driver of Tier VM | the Swift lint | the Swift tests |
+| The Mac app, an asset that it can use, or the driver of Tier VM | the Swift lint | the Swift tests |
 | A script | none of its own | the script tests that read it |
 | A `Cargo.toml` or `deny.toml` | the dependency check too | as for its crate |
 | Documents only | none of its own | none |
@@ -163,7 +165,7 @@ With nothing staged, `--changed` takes every change of the checkout, so
 you can ask before `git add`. The full `./scripts/lint.sh` and
 `./scripts/test.sh` run one time before a pull request opens.
 
-The hook is one build job, so a commit waits for the build job that runs
+The hook is one build job, so a commit can wait for the jobs that run
 (see "Heavy jobs take turns"). Any failure aborts the commit. The hook does
 no release build and no
 e2e run: e2e is the contributor's step when the change needs it

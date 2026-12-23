@@ -44,6 +44,8 @@ vapor_side_by_side() {
     (
       SECONDS=0
       trap 'vapor_say_end "$?" "$step" "$part" >&4' EXIT
+      # A part that a signal stopped did not pass, and says nothing.
+      trap 'trap - EXIT; exit 143' TERM
       # What a part leaves behind must not hold the output of the script.
       ("${step}_$part") 4>&-
     ) >"$logs/$step-$part.log" 2>&1 </dev/null &
@@ -85,5 +87,10 @@ vapor_end_chains() {
     kill -TERM -- "-$group" 2>/dev/null || true
   done
   wait
+  # A process can take a moment to end after its shell. The script ends
+  # after the last one, because its lane is free then.
+  for group in ${VAPOR_CHAINS_GROUPS[@]+"${VAPOR_CHAINS_GROUPS[@]}"}; do
+    while kill -0 -- "-$group" 2>/dev/null; do sleep 0.1; done
+  done
   exit "$1"
 }

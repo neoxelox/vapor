@@ -78,6 +78,7 @@ LAST
   cat >"$here/scripts/of-the-test.sh" <<OF
 vapor_heavy_directory() { echo "$here/locks"; }
 [[ -z "\${LANES_OF_THE_CASE:-}" ]] || VAPOR_HEAVY_LANES="\$LANES_OF_THE_CASE"
+[[ -z "\${CHECKOUT_OF_THE_CASE:-}" ]] || VAPOR_HEAVY_CHECKOUT="\$CHECKOUT_OF_THE_CASE"
 OF
 
   # work.sh <name>: runs until the case makes the file <name>.go.
@@ -244,10 +245,11 @@ CLEANS
 # what the shell had started ended too, and the harness under it gets one
 # signal, also when the sender signals every process of the job.
 looked_two_times() { [[ "$(wc -l <"$here/looks")" -ge 2 ]]; }
-term_keeps_the_lane() {
-  local way="$1" job next status
-  prepare "term-$way"
-  # The parent looks at the job at each turn, and says that it did.
+
+# The parent looks at the job at each turn, and says that it did. And a
+# harness that takes its time after a TERM.
+prepare_a_harness() {
+  prepare "$1"
   sed -i.bak -e 's/^LOOKS_EVERY = 5$/LOOKS_EVERY = 0/' \
     -e "s|^        looks_again = .*|&; open(\"$here/looks\", \"a\").write(\"look\\\\n\")|" "$here/scripts/heavy.sh"
   cat >"$here/harness.sh" <<HARNESS
@@ -259,6 +261,11 @@ for ((tries = 0; tries < 1200; tries++)); do
 done
 echo "harness ends" >>"$here/log"
 HARNESS
+}
+
+term_keeps_the_lane() {
+  local way="$1" job next status
+  prepare_a_harness "term-$way"
   as_from_a_terminal "$BASH" "$here/scripts/job.sh" guest "$BASH" -c "'$BASH' '$here/harness.sh'; true"     >"$here/job.out" 2>"$here/job.err" &
   job=$!
   runs harness
@@ -282,6 +289,30 @@ HARNESS
 }
 case_a_term_to_the_job_keeps_the_lane_until_all_ended() { term_keeps_the_lane one; }
 case_a_term_to_every_process_keeps_it_too() { term_keeps_the_lane every; }
+
+# After a Ctrl-C a script can end by itself, with the status of the signal,
+# while a process that it started takes a moment more.
+case_a_job_that_ends_after_a_signal_keeps_the_lane_until_all_ended() {
+  local job next status=0
+  prepare_a_harness interrupted-job
+  start job guest "$BASH" -c "'$BASH' '$here/harness.sh' & until [ -e '$here/stop' ]; do sleep 0.05; done; exit 130"
+  job=$started
+  runs harness
+  start next guest; next=$started
+  waits next
+  : >"$here/looks"
+  until_ok looked_two_times
+  : >"$here/stop"
+  # Time for the next job, which must not start.
+  sleep 3
+  log_is "harness starts,"
+  let_go next
+  let_go harness
+  wait "$job" || status=$?
+  [[ "$status" == 130 ]] || fail "status $status"
+  wait "$next"
+  log_is "harness starts,harness ends,next starts,next ends,"
+}
 
 case_a_signal_that_is_off_stays_off() {
   local job
@@ -542,12 +573,12 @@ case_a_second_build_takes_the_free_lane_of_the_guests() {
   export LANES_OF_THE_CASE=2
   start first build; first=$started
   runs first
-  start second build; second=$started
+  CHECKOUT_OF_THE_CASE=/b start second build; second=$started
   runs second
-  start third build; third=$started
+  CHECKOUT_OF_THE_CASE=/c start third build; third=$started
   waits third "job.sh in spare (pid $first): two jobs at a time"
   start guest guest; guest=$started
-  waits guest "job.sh in spare (pid $second)"
+  waits guest "job.sh in b (pid $second)"
   let_go second
   wait "$second"
   # The guest run waits, so its lane is not for the build before it.
@@ -556,7 +587,7 @@ case_a_second_build_takes_the_free_lane_of_the_guests() {
   let_go guest
   wait "$guest"
   runs third
-  start fourth build; fourth=$started
+  CHECKOUT_OF_THE_CASE=/d start fourth build; fourth=$started
   waits fourth
   let_go first
   wait "$first"
@@ -576,11 +607,11 @@ case_a_guest_run_that_waits_closes_its_lane_for_builds() {
   export LANES_OF_THE_CASE=2
   start first build; first=$started
   runs first
-  start second build; second=$started
+  CHECKOUT_OF_THE_CASE=/b start second build; second=$started
   runs second
-  start third build; third=$started
+  CHECKOUT_OF_THE_CASE=/c start third build; third=$started
   waits third
-  echo guest >"$here/ticket"
+  echo "0 guest" >"$here/ticket"
   bash -c 'source "$1/scripts/heavy.sh"; source "$1/scripts/of-the-test.sh"
     exec 7<>"$1/ticket"; vapor_heavy_try 7; mv "$1/ticket" "$(vapor_heavy_queue)/000000900000"
     echo "ticket starts" >>"$1/log"; read -r _' _ "$here" < <(until_ok test -e "$here/ticket.go") &
@@ -600,6 +631,34 @@ case_a_guest_run_that_waits_closes_its_lane_for_builds() {
   wait "$third"
 }
 
+# Two build jobs of one checkout write the same files. The second one waits
+# with a lane free, in either lane, and a younger one of another checkout
+# does not wait for it.
+case_two_builds_of_one_checkout_never_run_together() {
+  local first second other
+  prepare one-checkout
+  export LANES_OF_THE_CASE=2
+  start first build; first=$started
+  runs first
+  CHECKOUT_OF_THE_CASE=/b start other build; other=$started
+  runs other
+  # The build lane goes free, and the job in the other lane still runs.
+  CHECKOUT_OF_THE_CASE=/b start second build; second=$started
+  waits second
+  let_go first
+  wait "$first"
+  start third build; third=$started
+  runs third
+  log_is "first starts,other starts,first ends,third starts,"
+  let_go other
+  wait "$other"
+  runs second
+  let_go second
+  let_go third
+  wait "$second"
+  wait "$third"
+}
+
 # A job for both lanes that waits closes the lane for the build jobs after
 # it. Without that, one build after the other could pass it.
 case_a_second_build_does_not_pass_a_job_for_both_lanes() {
@@ -610,7 +669,7 @@ case_a_second_build_does_not_pass_a_job_for_both_lanes() {
   runs first
   start both "guest build"; both=$started
   waits both
-  start late build; late=$started
+  CHECKOUT_OF_THE_CASE=/b start late build; late=$started
   waits late
   log_is "first starts,"
   let_go first
@@ -632,10 +691,10 @@ case_a_script_in_the_second_build_is_in_a_build_job() {
   export LANES_OF_THE_CASE=2
   start first build; first=$started
   runs first
-  said="$("$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/job.sh" build \
+  said="$(CHECKOUT_OF_THE_CASE=/b "$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/job.sh" build \
     "$BASH" "$here/scripts/step.sh" build echo inside 2>&1)" || fail "status $?: $said"
   [[ "$said" == inside ]] || fail "$said"
-  said="$("$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/last.sh" guest echo passed 2>&1)" || status=$?
+  said="$(CHECKOUT_OF_THE_CASE=/b "$BASH" "$here/scripts/job.sh" build "$BASH" "$here/scripts/last.sh" guest echo passed 2>&1)" || status=$?
   [[ "$status" == 70 && "$said" == *"name both lanes"* && "$said" != *passed* ]] || fail "status $status: $said"
   let_go first
   wait "$first"
@@ -966,6 +1025,7 @@ cases=(
   case_a_term_reaches_the_job
   case_a_term_to_the_job_keeps_the_lane_until_all_ended
   case_a_term_to_every_process_keeps_it_too
+  case_a_job_that_ends_after_a_signal_keeps_the_lane_until_all_ended
   case_a_signal_that_is_off_stays_off
   case_another_time_zone_changes_no_record
   case_the_job_has_the_environment_of_the_shell
@@ -979,6 +1039,7 @@ cases=(
   case_jobs_for_both_lanes_do_not_block_each_other
   case_a_second_build_takes_the_free_lane_of_the_guests
   case_a_guest_run_that_waits_closes_its_lane_for_builds
+  case_two_builds_of_one_checkout_never_run_together
   case_a_second_build_does_not_pass_a_job_for_both_lanes
   case_a_script_in_the_second_build_is_in_a_build_job
   case_the_order_of_the_lanes_cannot_be_turned

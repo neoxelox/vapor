@@ -503,7 +503,8 @@ build job runs next to one guest run, and a script that takes both lanes
 runs alone (owner, 2026-12-23). While no guest run waits or runs, and no
 job for both lanes is before it, one more build job takes the lane of the
 guests. A guest run that comes later waits for the end of that build
-(owner, 2026-12-23). A build job compiles or tests on the
+(owner, 2026-12-23). Two build jobs of one checkout never run together,
+because they write the same files. A build job compiles or tests on the
 machine: `lint`, `test`, `build`, `fuzz`, the packaging, and the
 pre-commit hook. A guest run is a run of `vm`, which builds first, as a
 build job, and then takes the lane of the guests. `e2e`, `soak`, `perf`,
