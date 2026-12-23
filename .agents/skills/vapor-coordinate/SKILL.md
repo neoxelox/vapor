@@ -263,7 +263,11 @@ What you do to keep a stage short. What the worker does is in
   the nine checks and one green local run are enough (owner,
   2026-12-07).
 - **The local run.** Make it in a worktree of your own, never in the
-  main clone:
+  main clone. Start it when the PRs are open, not when the first one is
+  green: two PRs that pass alone can break each other with no conflict
+  (a new field that a test of the other one does not give, a check that
+  refuses a new file of the other one), and the fix then costs no second
+  round of CI:
   1. Run `git fetch origin`, and note the SHA of `origin/main`.
   2. Run `git switch --detach <main SHA>`. Start from `main` itself,
      never from the head of a PR from before its squash: a merge with
@@ -548,7 +552,8 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
 - A design question is not yours to settle. If the spec and the brief do not answer
   it, and the answer changes what a user gets, report it as a question.
 - Before you touch a file outside your list, ask the coordinator. You need no
-  question to correct a line under docs/ that your change makes false.
+  question to correct a line under docs/ that your change makes false, when no other
+  open worker owns that file.
 - Do not wait for the coordinator before a push, unless it told you to hold one. Ask
   only for a decision: sync semantics, a loss of data, or a text against an owner
   ruling.
