@@ -67,19 +67,19 @@ func theMenuOffersWhatTheStateNeeds() throws {
     profileId: "default", kind: "root-missing", scope: "profile", text: "Create it again?")
   #expect(
     action(.sample(profiles: [.sample(runState: "error", decisions: 1)]), questions: [missing])
-      == "Show the question")
+      == "Show the Question")
   #expect(
     action(
       .sample(
         provider: "gdrive",
         signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")]))
-      == "Sign in to Google Drive…")
-  #expect(action(nil, .crashLoopPaused) == "Acknowledge and resume")
-  #expect(action(nil, .stoppedExpected) == "Start sync")
-  #expect(action(nil, .notInstalled) == "Start sync", "the start installs the service again")
+      == "Sign In to Google Drive…")
+  #expect(action(nil, .crashLoopPaused) == "Acknowledge and Resume")
+  #expect(action(nil, .stoppedExpected) == "Start Sync")
+  #expect(action(nil, .notInstalled) == "Start Sync", "the start installs the service again")
   // No start works with the setting off.
-  #expect(action(nil, .stoppedExpected, autoLaunch: false) == "Turn on Start Vapor at login")
-  #expect(action(nil, .notInstalled, autoLaunch: false) == "Turn on Start Vapor at login")
+  #expect(action(nil, .stoppedExpected, autoLaunch: false) == "Turn On Start Vapor at Login")
+  #expect(action(nil, .notInstalled, autoLaunch: false) == "Turn On Start Vapor at Login")
 }
 
 /// The mark in the menu bar says that Vapor needs the user, and the
@@ -105,7 +105,7 @@ func theMenuNamesEachCauseOfTheMarkThatTheStateDoesNotSpeakOf() throws {
   }
 
   #expect(notice(nil) == nil)
-  #expect(notice("deviceId changed")?.title == "Restart sync")
+  #expect(notice("deviceId changed")?.title == "Restart Sync")
   #expect(notice("deviceId changed")?.detail == "Restart needed: deviceId changed")
   let login = notice(nil, loginItemIsBlocked: true)
   #expect(login?.title == "Open Login Items Settings…")
@@ -114,7 +114,7 @@ func theMenuNamesEachCauseOfTheMarkThatTheStateDoesNotSpeakOf() throws {
   #expect(notice("deviceId changed")?.detail == "Sync did not restart: launchd said no")
   app.viewModel.state.actionFailure = nil
   // One at a time, and the daemon works with the old setting until then.
-  #expect(notice("deviceId changed", loginItemIsBlocked: true)?.title == "Restart sync")
+  #expect(notice("deviceId changed", loginItemIsBlocked: true)?.title == "Restart Sync")
   // The app cannot restart a daemon that the user runs by hand with the
   // setting off, so the mark does not ask. The window still says it.
   #expect(notice("deviceId changed", autoLaunch: false) == nil)

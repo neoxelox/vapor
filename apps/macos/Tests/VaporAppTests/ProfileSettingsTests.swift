@@ -146,6 +146,14 @@ func aRenameSendsTheNameOnceAndNeverAnEmptyOne() async throws {
 
 @MainActor
 @Test
+func aModeInATitleHasTheCapitalsOfATitle() throws {
+  let app = try AppFixture()
+  let titles = VaporConstants.SyncModes.all.map { app.viewModel.modeTitle($0) }
+  #expect(titles == ["Two-Way", "Pull-Only", "Push-Only"])
+}
+
+@MainActor
+@Test
 func theSwitchOfAProfileRunsEnableOrDisable() async throws {
   let app = try await ProfilesApp()
 

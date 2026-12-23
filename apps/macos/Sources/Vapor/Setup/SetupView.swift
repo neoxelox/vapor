@@ -60,7 +60,9 @@ struct SetupView: View {
         flow.purpose == .firstRun ? "setup_window_title" : "setup_add_window_title")
     )
     .alert(
-      viewModel.localized("decisions_confirm_title_format", enableTitle),
+      viewModel.localized(
+        "decisions_confirm_title_format",
+        viewModel.localized("setup_one_way_enable_format", modeName)),
       isPresented: Binding(
         get: { flow.oneWay?.declined == false && !flow.isBusy }, set: { _ in }),
       presenting: flow.oneWay
@@ -97,7 +99,7 @@ struct SetupView: View {
       if flow.oneWay?.declined == true {
         // The profile is written: what is left is its mode.
         Spacer()
-        Button(viewModel.localized("setup_one_way_enable_again_format", modeName)) {
+        Button(viewModel.localized("setup_one_way_enable_again_format", modeTitle)) {
           setup.askOneWayAgain()
         }
         .disabled(flow.isBusy)
@@ -142,14 +144,20 @@ struct SetupView: View {
     setup.flow.provider?.name ?? ""
   }
 
+  /// The mode inside a sentence.
   private var modeName: String {
     viewModel.localized(
       setup.flow.mode == VaporConstants.SyncModes.pushOnly
         ? "setup_mode_push_only_name" : "setup_mode_pull_only_name")
   }
 
+  /// The mode inside the title of a button.
+  private var modeTitle: String {
+    viewModel.modeTitle(setup.flow.mode)
+  }
+
   private var enableTitle: String {
-    viewModel.localized("setup_one_way_enable_format", modeName)
+    viewModel.localized("setup_one_way_enable_format", modeTitle)
   }
 
   private var title: String {

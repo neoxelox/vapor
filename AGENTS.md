@@ -149,7 +149,7 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - Throttle states: `Idle`, `Light`, `Throttled`, `Suspended`.
 - A throttle state makes sync slower. Only `Suspended` stops it, and a condition that can last never gives `Suspended`: a device on battery, a user at the device, and Low Power Mode slow sync down and never stop it. Critical thermal pressure is what suspends (owner, 2026-11-14).
 - Under `Suspended`, uploads/hashing stop; only lightweight intent coalescing continues.
-- Reconcile scans are interruptible and start in every state but `Suspended`, at the caps of that state. A whole-scope scan runs at start, once each 24 hours, and on the user's request (`vapor reconcile`, the app's Sync now).
+- Reconcile scans are interruptible and start in every state but `Suspended`, at the caps of that state. A whole-scope scan runs at start, once each 24 hours, and on the user's request (`vapor reconcile`, the app's Sync Now).
 - The resource ceilings are measured limits. The daemon reads its own CPU and memory and measures what the link carries; it never assumes a number, and more capacity means a higher rate (owner, 2026-11-14).
 - Throttle inputs come from the host on macOS (CPU, power source, thermal state, Low Power Mode, memory, keyboard presence). Test harnesses pin neutral inputs with `VAPOR_THROTTLE_INPUTS=static`; never make that the production default.
 
@@ -483,6 +483,13 @@ how to read a red run: the `vapor-validate` skill.
   1. user `language` selection (default `en`),
   2. English (`en`) fallback if that catalog is unavailable.
 - When adding or changing user-facing UI text, contributors must update `en.json` (and any other available catalogs) in the same change set.
+- In the Mac app, the title of a button, a menu item, or a tab takes
+  title case, as Apple's guidelines ask, and so does the title of a
+  window or a sheet that repeats the button that opens it: "Sync Now",
+  "Sign In to Google Drive…", "Use Two-Way". The rule for each word is
+  the entry "capitalization" of the Apple Style Guide. A label, a
+  checkbox, a radio choice, and a sentence stay in sentence case
+  (owner, 2026-12-23).
 - If a translation key is missing in a non-English catalog, fallback behavior must remain deterministic and resolve to English.
 
 ## 8.8) Brand assets policy

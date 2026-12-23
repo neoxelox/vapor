@@ -51,7 +51,7 @@ or durable state in Swift.
    - Menubar status: the worst state of the profiles, with its reason.
      The states and their order are in `apps/macos/README.md` ("The
      states").
-   - Controls: `Pause`/`Resume`, `Sync now`, the one action that the
+   - Controls: `Pause`/`Resume`, `Sync Now`, the one action that the
      state needs, diagnostics panel.
    - Activity pane: the recent events of the selected profile, newest
      first, as the daemon holds them. The app writes none of them down,

@@ -108,11 +108,11 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
 1. On a stop that a person asked for (Quit in the menubar, `vapor
    service stop`), `launchd` and the supervisor do nothing, and the
    daemon stays stopped until the next user trigger (app launch, login,
-   Start sync in the menubar, Restart sync on the Diagnostics page).
+   Start Sync in the menubar, Restart Sync on the Diagnostics page).
    With auto-launch off there is no job and nothing starts sync:
    `vapor service restart` answers `not-installed`, the menu offers to
-   turn Start Vapor at login on in place of Start sync, and the app
-   disables Restart sync with a hint that Start Vapor at login is what
+   turn Start Vapor at login on in place of Start Sync, and the app
+   disables Restart Sync with a hint that Start Vapor at login is what
    runs sync in the background.
 2. On any other exit (panic, SIGSEGV, SIGKILL from external signal, OOM,
    an error that ends the daemon), the lifecycle owner registers the
@@ -169,7 +169,7 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
    `crash-loop-paused`), and the menubar says "Needs you" with the
    reason ("Repeated crashes detected. Inspect logs and acknowledge to
    resume."). The user must explicitly acknowledge (via `vapor service
-   acknowledge`, which Acknowledge and resume in the menu invokes)
+   acknowledge`, which Acknowledge and Resume in the menu invokes)
    before restarts resume.
 4. `launchd` is NEVER expected to be the source of a daemon restart. If
    a contributor finds code or scripts that set `KeepAlive = true` on the

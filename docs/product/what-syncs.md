@@ -50,7 +50,7 @@ reasons in engine terms, are in
 - Keep a file that must stay sparse (a disk image) outside the synced
   folder, or add an ignore rule for it.
 - After you take away a disk that was mounted inside a synced folder
-  or inside a cloud folder, run `vapor reconcile` (Sync now in the
+  or inside a cloud folder, run `vapor reconcile` (Sync Now in the
   app). Nothing tells Vapor that a disk left, so the files under that
   folder sync again at the next scan of everything: one runs at each
   start and one each day.

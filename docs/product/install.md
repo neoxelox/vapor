@@ -166,7 +166,7 @@ the app alone.
 
 Vapor syncs nothing, and creates no folder, until you say what to
 sync. The app asks it in its setup, which opens at the first start of
-the app. While no profile exists, `Set up Vapor…` in the menu of the
+the app. While no profile exists, `Set Up Vapor…` in the menu of the
 app opens the setup again. In a terminal, `vapor init` asks the same
 steps in the same order:
 

@@ -381,7 +381,7 @@ public protocol LaunchAgentControlling {
   /// profile, registers the jobs when `startAtLogin`, and starts the
   /// daemon. A step that waits or failed is in the report, not thrown.
   func initialize(_ profile: NewProfile, startAtLogin: Bool) throws -> InitReport
-  /// Start of "Add profile" (`vapor profiles add --stdin --json`).
+  /// Start of "Add Profile" (`vapor profiles add --stdin --json`).
   func add(_ profile: NewProfile) throws -> AddedProfile
   /// The removals of profiles that are not over (`removals` of `vapor
   /// profiles list --json`). Throws when the file cannot be read.
@@ -905,7 +905,7 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     }
   }
 
-  /// Start of "Add profile". The running daemon takes the profile from
+  /// Start of "Add Profile". The running daemon takes the profile from
   /// `vapor.json`, so nothing of the lifecycle changes.
   public func add(_ profile: NewProfile) throws -> AddedProfile {
     let added = try launchAgentController.add(profile)

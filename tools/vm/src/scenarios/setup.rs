@@ -29,7 +29,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V116",
             name: "setup-opens-at-first-start",
-            proves: "the first start of an install with no profile opens the setup window in front, the menu says Not set up and offers Set up Vapor…, nothing is registered or written before Start, and after a Cancel the next start opens no window and the menu opens the setup",
+            proves: "the first start of an install with no profile opens the setup window in front, the menu says Not set up and offers Set Up Vapor…, nothing is registered or written before Start, and after a Cancel the next start opens no window and the menu opens the setup",
             guest: GuestKind::Fresh,
             run: opens_at_first_start,
         },
@@ -50,7 +50,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V119",
             name: "setup-goes-on-at-the-folders",
-            proves: "after a sign-in and a quit at the folder step, Set up Vapor… opens at that step with Google Drive and the sign-in kept",
+            proves: "after a sign-in and a quit at the folder step, Set Up Vapor… opens at that step with Google Drive and the sign-in kept",
             guest: GuestKind::Fresh,
             run: goes_on_at_the_folders,
         },
@@ -78,28 +78,28 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V124",
             name: "setup-one-way-cancel",
-            proves: "pull only under Advanced asks its warning after Start, Enable pull only… after its Cancel shows the warning again, and Cancel there then Use two-way gives a profile that syncs two-way",
+            proves: "pull-only under Advanced asks its warning after Start, Enable Pull-Only… after its Cancel shows the warning again, and Cancel there then Use Two-Way gives a profile that syncs two-way",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: one_way_cancel,
         },
         Scenario {
             id: "V125",
             name: "setup-one-way-enable",
-            proves: "pull only under Advanced asks its warning after Start, and Enable there gives a profile that runs pull only",
+            proves: "pull-only under Advanced asks its warning after Start, and Enable there gives a profile that runs pull-only",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: one_way_enable,
         },
         Scenario {
             id: "V126",
             name: "add-profile",
-            proves: "Add profile… in the switcher asks a name, says that a local folder of another profile also syncs with it, and adds a profile that runs next to the first with no restart of the daemon",
+            proves: "Add Profile… in the switcher asks a name, says that a local folder of another profile also syncs with it, and adds a profile that runs next to the first with no restart of the daemon",
             guest: GuestKind::Shared(Start::Profile),
             run: add_profile,
         },
         Scenario {
             id: "V127",
             name: "add-profile-cancel",
-            proves: "Cancel of Add profile… at the cloud step leaves no profile and no folder",
+            proves: "Cancel of Add Profile… at the cloud step leaves no profile and no folder",
             guest: GuestKind::Shared(Start::Profile),
             run: add_profile_cancel,
         },
@@ -269,7 +269,7 @@ fn nothing_set_up(ctx: &Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Presses Start, or Add profile, and waits until the setup window
+/// Presses Start, or Add Profile, and waits until the setup window
 /// went and the main window shows.
 fn start(ctx: &Ctx) -> Result<(), Failure> {
     go_on(ctx)?;
@@ -642,7 +642,7 @@ fn folder_problems(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 /// The steps of a filesystem profile between the folders of the shared
-/// guest, with pull only under Advanced, up to the warning after Start.
+/// guest, with pull-only under Advanced, up to the warning after Start.
 fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = home(ctx)?;
     let (local, cloud) = (
@@ -671,13 +671,13 @@ fn pull_only_up_to_the_warning(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("start-with-pull-only")?;
 
     go_on(ctx)?;
-    let mode = ctx.copy.get("setup_mode_pull_only_name")?;
+    let mode = ctx.copy.get("profiles_settings_mode_pull_only")?;
     let enable = text(ctx, "setup_one_way_enable_format", &[mode])?;
     ctx.app().wait(
         ONE_WAY_ENABLE,
         Some(SHEET),
         START_TIMEOUT,
-        &format!("the warning of pull only after Start, with \"{enable}\""),
+        &format!("the warning of pull-only after Start, with \"{enable}\""),
         |node| node.is_on_screen() && node.text() == enable,
     )?;
     ctx.shot("the-warning")
@@ -701,8 +701,11 @@ fn one_way_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.shot("after-cancel")?;
 
-    // "Enable pull only…" shows the warning again, and its Cancel keeps
+    // "Enable Pull-Only…" shows the warning again, and its Cancel keeps
     // the profile waiting.
+    let mode = ctx.copy.get("profiles_settings_mode_pull_only")?;
+    let again = text(ctx, "setup_one_way_enable_again_format", &[mode])?;
+    wait_shows(ctx, ONE_WAY_ENABLE_AGAIN, &again)?;
     ctx.app().click(ONE_WAY_ENABLE_AGAIN, Some(SETUP_WINDOW))?;
     ctx.app().wait_for(ONE_WAY_CANCEL, Some(SHEET))?;
     ctx.shot("the-warning-again")?;
@@ -718,7 +721,7 @@ fn one_way_cancel(ctx: &mut Ctx) -> Result<(), Failure> {
     let written = profiles(ctx)?;
     ensure!(
         written.len() == 1 && written[0]["syncMode"] == "two-way",
-        "Use two-way left these profiles: {written:?}"
+        "Use Two-Way left these profiles: {written:?}"
     );
     let home = home(ctx)?;
     let (local, cloud) = (
@@ -761,7 +764,7 @@ fn one_way_enable(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("pull-only")
 }
 
-/// Opens Add profile… from the switcher of the main window, and names
+/// Opens Add Profile… from the switcher of the main window, and names
 /// the new profile.
 fn add_profile_named(ctx: &mut Ctx, name: &str) -> Result<(), Failure> {
     ctx.open_main_window()?;
@@ -818,7 +821,7 @@ fn add_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         .iter()
         .find(|profile| profile["name"] == "Photos")
         .and_then(|profile| profile["id"].as_str())
-        .ok_or_else(|| Failure::new(format!("Add profile wrote no profile Photos: {written:?}")))?
+        .ok_or_else(|| Failure::new(format!("Add Profile wrote no profile Photos: {written:?}")))?
         .to_string();
     wait_profile_state(ctx, &added, "running")?;
     wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;

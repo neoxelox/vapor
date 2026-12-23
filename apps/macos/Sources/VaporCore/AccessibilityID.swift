@@ -147,7 +147,7 @@ public enum AccessibilityID {
     public static let message = "setup.message"
     public static let cancel = "setup.cancel"
     public static let back = "setup.back"
-    /// Continue, and on the last screen Start or Add profile.
+    /// Continue, and on the last screen Start or Add Profile.
     public static let goOn = "setup.continue"
     /// Why the last command of the screen did not work.
     public static let failure = "setup.failure"

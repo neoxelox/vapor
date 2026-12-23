@@ -93,7 +93,7 @@ func theSetupOpensByItselfAtTheFirstStartOfAnInstallWithNoProfile() async throws
   #expect(app.viewModel.setup?.purpose == .firstRun)
   #expect(app.viewModel.state.syncState == .notSetUp, "no daemon, and no profile to sync")
   #expect(app.viewModel.state.stateAction == .setUp)
-  #expect(app.viewModel.menuContent.items[.stateAction]?.title == "Set up Vapor…")
+  #expect(app.viewModel.menuContent.items[.stateAction]?.title == "Set Up Vapor…")
   #expect(AppMemoryStore(vaporDirectoryURL: app.rootURL).load().setupOffered == true)
   #expect(
     !app.controller.operations.contains { $0.hasPrefix("install") || $0.hasPrefix("init") },
@@ -305,7 +305,7 @@ func theSignInOfTheSetupEndsWhenTheAppQuits() async throws {
   #expect(app.controller.operations.contains("sign-in-ended(\(VaporConstants.Defaults.profileId))"))
 }
 
-/// "Use another account" shows the folders of that account.
+/// "Use Another Account" shows the folders of that account.
 @MainActor
 @Test
 func anotherAccountReadsItsOwnFolderList() async throws {
@@ -649,7 +649,7 @@ func aSignInThatEndsWhileVaporIsRemovedRunsNoCommand() async throws {
   #expect(setup.flow.screen == .localFolder)
   #expect(app.controller.checks.count == checks)
 
-  // A close of the window of "Add profile…" while the command runs
+  // A close of the window of "Add Profile…" while the command runs
   // removes no sign-in.
   let added = try await appThatStarts(with: [home])
   defer { StructuredLogger.speak(in: added.rootURL) }

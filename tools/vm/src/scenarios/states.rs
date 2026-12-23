@@ -103,7 +103,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V46",
             name: "state-crash-loop-pause",
-            proves: "a daemon that crashes again and again ends in the crash-loop pause, which comes as a banner and which the app still shows after Quit Vapor and a new start, with no restart on offer; Acknowledge and resume ends the pause and starts the daemon",
+            proves: "a daemon that crashes again and again ends in the crash-loop pause, which comes as a banner and which the app still shows after Quit Vapor and a new start, with no restart on offer; Acknowledge and Resume ends the pause and starts the daemon",
             guest: GuestKind::Shared(Start::Profile),
             run: crash_loop_pause,
         },

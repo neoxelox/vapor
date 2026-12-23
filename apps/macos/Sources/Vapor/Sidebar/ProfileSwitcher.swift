@@ -78,7 +78,7 @@ private struct ProfilePopUpButton: NSViewRepresentable {
         select(id)
         return
       }
-      // "Add profile…" is no profile: the button stays on the one it
+      // "Add Profile…" is no profile: the button stays on the one it
       // showed.
       if let selected = content?.selectedID,
         let index = button.menu?.items.firstIndex(where: {

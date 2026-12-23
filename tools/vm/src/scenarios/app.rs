@@ -117,7 +117,7 @@ fn menu(ctx: &mut Ctx) -> Result<(), Failure> {
         (MENU_SYNC_NOW, "menubar_sync_now"),
         (MENU_OPEN, "menubar_open_vapor"),
         (MENU_SETTINGS, "menubar_settings"),
-        (MENU_START_AT_LOGIN, "settings_start_at_login"),
+        (MENU_START_AT_LOGIN, "menubar_start_at_login"),
         (MENU_QUIT, "menubar_quit_vapor"),
     ] {
         let node = ctx.app().wait_for(selector, Some(MENU_BAR_ITEM))?;

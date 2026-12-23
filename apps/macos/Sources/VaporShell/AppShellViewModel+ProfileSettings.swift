@@ -159,6 +159,22 @@ extension AppShellViewModel {
     }
   }
 
+  /// A mode as an item of a menu, and as a value in the title of a
+  /// button: both take the capitals of a title. A sentence names the
+  /// mode as `vapor.json` does.
+  public func modeTitle(_ mode: String) -> String {
+    switch mode {
+    case VaporConstants.SyncModes.twoWay:
+      return localized("profiles_settings_mode_two_way")
+    case VaporConstants.SyncModes.pullOnly:
+      return localized("profiles_settings_mode_pull_only")
+    case VaporConstants.SyncModes.pushOnly:
+      return localized("profiles_settings_mode_push_only")
+    default:
+      return mode
+    }
+  }
+
   // MARK: The changes
 
   /// The name goes as the user typed it. An empty one, or the name the
