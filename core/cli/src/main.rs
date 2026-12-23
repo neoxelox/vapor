@@ -168,8 +168,8 @@ enum Command {
     /// Vapor tries again later, those that wait until Vapor can read the
     /// ignore rules of their folder, and those that failed and that Vapor
     /// stopped trying. A change of the file, or `vapor reconcile`, starts
-    /// a new try. Names each profile that is held as a whole too. Works
-    /// with or without a running daemon; a profile that is held shows only
+    /// a new try. Names each profile whose sync waits as a whole too.
+    /// Works with or without a running daemon; such a profile shows only
     /// while the daemon runs.
     Blocked {
         /// Only this profile (default: every enabled profile).

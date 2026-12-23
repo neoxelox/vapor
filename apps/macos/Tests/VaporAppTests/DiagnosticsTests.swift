@@ -12,11 +12,12 @@ private let homeRoot = "/Users/test/Sync"
 
 private func status(
   homeBlocked: UInt64 = 0, homeFailed: UInt64 = 0, ignoredPaths: UInt64? = 3,
-  homeState: String = VaporConstants.RunState.running, homeReason: String? = nil
+  homeState: String = VaporConstants.RunState.running, homeReason: String? = nil,
+  unreadRules: UInt64 = 0
 ) -> DaemonStatusSnapshot {
   var home = ProfileStatusSnapshot.sample(
     id: "home", runState: homeState, runReason: homeReason, queued: 2, failed: homeFailed,
-    blocked: homeBlocked)
+    blocked: homeBlocked, unreadRules: unreadRules)
   home.throttle = Throttle(state: VaporConstants.ThrottleState.light, reason: "on battery")
   home.ignoredPaths = ignoredPaths
   var snapshot = DaemonStatusSnapshot.sample(profiles: [home, .sample(id: "work")])
@@ -112,6 +113,16 @@ private struct DiagnosticsApp {
     controller.operations.filter {
       $0 == "diagnostics" || $0.hasPrefix("blocked(") || $0.hasPrefix("ignored(")
     }.sorted()
+  }
+
+  /// What the ignored paths name as rules that cannot be read; `nil`
+  /// while they show no list.
+  var unreadPaths: [String]? {
+    if case .paths(_, let unread, _, _, _) = viewModel.ignoredContent {
+      unread.map(\.path)
+    } else {
+      nil
+    }
   }
 
   var workIds: [Int64]? {
@@ -420,7 +431,7 @@ func oneWalkRunsAtATimeAndAHiddenPaneEndsIt() async throws {
 @Test
 func aFolderWithUnreadRulesIsNamedAndNoTextSaysThatAllIsWell() async throws {
   let app = try await DiagnosticsApp(
-    status(homeBlocked: 1, ignoredPaths: 0), onScreen: false)
+    status(homeBlocked: 1, ignoredPaths: 0, unreadRules: 1), onScreen: false)
   app.controller.cannotSync["home"] = CannotSyncList(files: [heldFolder], blocked: 1)
   app.controller.ignored["home"] = IgnoredList(unreadRules: [unreadFile])
   app.show()
@@ -444,8 +455,16 @@ func aFolderWithUnreadRulesIsNamedAndNoTextSaysThatAllIsWell() async throws {
         held: [heldFolder], waiting: [], stopped: [], count: nil, isCut: false, unread: []))
   #expect(app.viewModel.cannotSyncCountText(nil) == "Some files cannot sync.")
   #expect(app.viewModel.triesText(of: heldFolder) == "Vapor looks again each minute.")
+  #expect(app.viewModel.profileHold == nil, "the other files sync")
   #expect(app.workIds == [])
   #expect(app.viewModel.noWorkText == "No other work waits.")
+
+  // The list is in the state database, and with no daemon nobody looks
+  // at the rules again.
+  app.controller.healths = [.stoppedExpected]
+  await app.readDaemon()
+  #expect(app.viewModel.triesText(of: heldFolder) == nil)
+  #expect(app.viewModel.profileHold == .unknown)
 }
 
 @MainActor
@@ -478,15 +497,15 @@ func theIgnoredPathsAreWalkedAgainWhenAWaitForRulesBeginsAndEnds() async throws 
   app.controller.operations = []
   app.controller.cannotSync["home"] = CannotSyncList(files: [heldFolder], blocked: 1)
   app.controller.ignored["home"] = IgnoredList(unreadRules: [unreadFile])
-  await app.readDaemon(status(homeBlocked: 1))
-  #expect(walks() == ["ignored(home)"])
-  #expect(app.viewModel.unreadRules == [unreadFile])
+  await app.readDaemon(status(homeBlocked: 1, unreadRules: 1))
+  #expect(walks() == ["ignored(home)"], "one change starts one walk")
+  #expect(app.unreadPaths == [unreadFile.path])
 
   // The wait goes on, and a file that Vapor tries again is no such wait.
   app.controller.operations = []
   app.controller.cannotSync["home"] = CannotSyncList(
     files: [heldFolder, cannotSync(4)], blocked: 2)
-  await app.readDaemon(status(homeBlocked: 2))
+  await app.readDaemon(status(homeBlocked: 2, unreadRules: 1))
   #expect(walks() == [])
 
   // The user repaired the file, and the daemon found it.
@@ -494,42 +513,168 @@ func theIgnoredPathsAreWalkedAgainWhenAWaitForRulesBeginsAndEnds() async throws 
   app.controller.ignored["home"] = IgnoredList()
   await app.readDaemon(status())
   #expect(walks() == ["ignored(home)"])
-  #expect(app.viewModel.unreadRules.isEmpty)
-  #expect(app.viewModel.cannotSyncContent == .none)
+  #expect(app.unreadPaths == [])
+  #expect(app.viewModel.noFileText == "Every file can sync.")
 
   // The rules of the top folder hold the whole profile, with no file
-  // that waits. A daemon that stops then says nothing new.
+  // that waits. A daemon that stops then says nothing new, and neither
+  // does one that comes back with the same wait.
   app.controller.operations = []
-  await app.readDaemon(
-    status(homeState: VaporConstants.RunState.error, homeReason: "cannot read the ignore file"))
+  let top = status(
+    homeState: VaporConstants.RunState.error, homeReason: "cannot read the ignore file",
+    unreadRules: 1)
+  await app.readDaemon(top)
   #expect(walks() == ["ignored(home)"])
-  app.controller.healths = [.stoppedExpected]
+  app.controller.healths = [.stoppedExpected, .running]
   await app.readDaemon()
+  await app.readDaemon(top)
   #expect(walks() == ["ignored(home)"])
+}
+
+/// A walk is long. The reason of a full disk has other numbers at each
+/// read, and it says nothing about the rules.
+@MainActor
+@Test
+func aProblemThatChangesItsWordsStartsNoWalk() async throws {
+  let app = try await DiagnosticsApp()
+  app.controller.operations = []
+  for free in ["3.1 GB", "2.4 GB"] {
+    await app.readDaemon(
+      status(homeState: VaporConstants.RunState.error, homeReason: "downloads wait: \(free) free"))
+  }
+  #expect(!app.reads.contains("ignored(home)"))
+}
+
+/// The walk for a change of the waits ends with the pane, and the pane
+/// that comes back does not show the list from before.
+@MainActor
+@Test
+func aWalkThatAHiddenPaneEndedStartsAgainAlsoWithNoCount() async throws {
+  let app = try await DiagnosticsApp(status(ignoredPaths: nil))
+  app.controller.walksWait = true
+  let started = DispatchSemaphore(value: 0)
+  app.controller.onOperation = {
+    if $0 == "ignored(home)" {
+      started.signal()
+    }
+  }
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: status(
+        ignoredPaths: nil, homeState: VaporConstants.RunState.error, homeReason: "no rules",
+        unreadRules: 1)))
+  waitFor(started)
+  #expect(app.viewModel.ignoredContent == .reading, "the list from before is not true any more")
+
+  app.viewModel.setDiagnosticsOnScreen(false)
+  app.controller.walksWait = false
+  app.controller.ignored["home"] = IgnoredList(unreadRules: [unreadFile])
+  app.show()
+  await app.settle()
+  #expect(app.unreadPaths == [unreadFile.path])
 }
 
 @MainActor
 @Test
-func aProblemOfTheWholeProfileIsNotEveryFileCanSync() async throws {
-  let reason = "cannot read the ignore file \(homeRoot)/.vaporignore: permission denied"
-  let app = try await DiagnosticsApp(
-    status(homeState: VaporConstants.RunState.error, homeReason: reason), onScreen: false)
-  app.show()
-  await app.settle()
-  #expect(app.viewModel.cannotSyncContent == .profileProblem(reason: reason))
+func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
+  let app = try await DiagnosticsApp()
+  #expect(app.viewModel.profileHold == nil)
+  #expect(app.viewModel.noFileText == "Every file can sync.")
 
-  // A pause hides that reason, and nothing syncs under it.
-  for state in [VaporConstants.RunState.paused, VaporConstants.RunState.starting] {
-    await app.readDaemon(status(homeState: state))
-    #expect(app.viewModel.cannotSyncContent == .profileDoesNotSync)
+  let reason = "cannot read the ignore file \(homeRoot)/.vaporignore: permission denied"
+  var away = status(homeReason: "the cloud cannot be reached now")
+  away.profiles[0].cloudIsUnreachable = true
+  var hot = status()
+  hot.profiles[0].throttle = Throttle(
+    state: VaporConstants.ThrottleState.suspended, reason: "critical heat")
+  let holds: [(DaemonStatusSnapshot, AppShellViewModel.ProfileHold, String)] = [
+    (
+      status(homeState: VaporConstants.RunState.error, homeReason: reason),
+      .problem(reason: reason), "This profile has a problem, so its files may not sync: \(reason)"
+    ),
+    (
+      status(homeState: VaporConstants.RunState.paused, homeReason: "user paused"),
+      .doesNotSync(reason: "user paused"), "This profile does not sync now: user paused"
+    ),
+    (
+      status(homeState: VaporConstants.RunState.starting), .doesNotSync(reason: nil),
+      "This profile does not sync now."
+    ),
+    (
+      away, .doesNotSync(reason: "the cloud cannot be reached now"),
+      "This profile does not sync now: the cloud cannot be reached now"
+    ),
+    (
+      hot, .doesNotSync(reason: "critical heat"),
+      "This profile does not sync now: critical heat"
+    ),
+  ]
+  for (snapshot, hold, text) in holds {
+    await app.readDaemon(snapshot)
+    #expect(app.viewModel.profileHold == hold)
+    #expect(app.viewModel.holdText(hold) == text)
+    #expect(app.viewModel.noFileText == "No single file is held back.")
   }
 
-  await app.readDaemon(status())
-  #expect(app.viewModel.cannotSyncContent == .none)
+  // A daemon of an older build, in the minute after an update, does not
+  // say whether it reaches the cloud, or whether a folder waits.
+  var older = status(homeBlocked: 2)
+  older.profiles[0].cloudIsUnreachable = nil
+  older.profiles[0].unreadRules = nil
+  await app.readDaemon(older)
+  #expect(app.viewModel.profileHold == .unknown)
+  #expect(older.profiles[0].blockedFileCount == nil)
 
+  // A profile that is switched off has no row, and with no answer of the
+  // daemon nobody knows.
+  var off = status()
+  off.profiles.removeFirst()
+  await app.readDaemon(off)
+  #expect(app.viewModel.profileHold == .doesNotSync(reason: nil))
   app.controller.healths = [.stoppedExpected]
   await app.readDaemon()
-  #expect(app.viewModel.cannotSyncContent == .profileDoesNotSync)
+  #expect(app.viewModel.profileHold == .unknown)
+  #expect(app.viewModel.noFileText == "No single file is held back.")
+}
+
+@MainActor
+@Test
+func aListOfFilesDoesNotHideThatTheWholeProfileIsHeld() async throws {
+  let app = try await DiagnosticsApp(
+    status(
+      homeFailed: 1, homeState: VaporConstants.RunState.error, homeReason: "a folder is missing"),
+    onScreen: false)
+  app.controller.cannotSync["home"] = CannotSyncList(
+    files: [cannotSync(2, failed: true)], blocked: 0, failed: 1)
+  app.show()
+  await app.settle()
+  guard case .files(_, _, let stopped, _, _, _) = app.viewModel.cannotSyncContent else {
+    Issue.record("the pane shows \(app.viewModel.cannotSyncContent)")
+    return
+  }
+  #expect(stopped.map(\.id) == [2])
+  #expect(app.viewModel.profileHold == .problem(reason: "a folder is missing"))
+}
+
+/// The user goes to a profile with a wait while the files of the one
+/// before are read.
+@MainActor
+@Test
+func anotherProfileWithAWaitGetsItsOwnWalk() async throws {
+  var both = status(homeBlocked: 1, unreadRules: 1)
+  both.profiles[1].unreadRules = 1
+  both.profiles[1].blocked = 1
+  let app = try await DiagnosticsApp(both, onScreen: false)
+  app.controller.ignored["work"] = IgnoredList(unreadRules: [
+    UnreadRules(path: "/Users/test/Work/.gitignore", isFolder: false, error: "permission denied")
+  ])
+  app.show()
+  app.viewModel.selectProfile("work")
+  await app.settle()
+  await app.settle()
+  #expect(app.unreadPaths == ["/Users/test/Work/.gitignore"])
+  #expect(app.reads.filter { $0 == "ignored(work)" }.count == 1)
 }
 
 @MainActor
@@ -626,7 +771,7 @@ func eachFileSaysWhatWasTriedAndWhatComesNext() async throws {
   stopped.action = "download"
   stopped.attempts = 5
   stopped.failedAtMs = 1_699_990_000_000
-  let text = viewModel.triesText(of: stopped, now: now)
+  let text = try #require(viewModel.triesText(of: stopped, now: now))
   #expect(text.hasPrefix("Download. Tried 5 times. Failed on "))
   #expect(!text.contains("Next try"))
 }

@@ -636,12 +636,12 @@ mod tests {
             return;
         }
         for report in reports {
-            let named: Vec<&Path> = report
+            let named: Vec<(&Path, &str, &str)> = report
                 .unread_rules
                 .iter()
-                .map(|unread| unread.path.as_path())
+                .map(|unread| (unread.path.as_path(), unread.kind, unread.error.as_str()))
                 .collect();
-            assert_eq!(named, [locked.as_path()]);
+            assert_eq!(named, [(locked.as_path(), "folder", "permission denied")]);
             let text = render(&report);
             assert!(
                 text.starts_with(&format!(

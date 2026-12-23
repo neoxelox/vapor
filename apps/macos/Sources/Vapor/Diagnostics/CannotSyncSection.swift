@@ -3,7 +3,8 @@ import SwiftUI
 import VaporCore
 import VaporShell
 
-/// Each file of the selected profile that cannot sync, and why: what
+/// Why the whole selected profile does not sync, if it does not, and
+/// each file of it that cannot sync, and why: what
 /// waits until Vapor can read its ignore rules, then the files that
 /// Vapor tries again, then the ones that it stopped trying.
 struct CannotSyncSection: View {
@@ -11,6 +12,12 @@ struct CannotSyncSection: View {
 
   var body: some View {
     Section(viewModel.localized("diagnostics_cannot_sync")) {
+      if let hold = viewModel.profileHold {
+        DiagnosticsNote(
+          text: viewModel.holdText(hold),
+          identifier: AccessibilityID.Diagnostics.cannotSyncProfileHold,
+          isWarning: hold != .unknown)
+      }
       switch viewModel.cannotSyncContent {
       case .reading:
         DiagnosticsReading(
@@ -22,16 +29,8 @@ struct CannotSyncSection: View {
           identifier: AccessibilityID.Diagnostics.cannotSyncUnreadable, isWarning: true)
       case .none:
         DiagnosticsNote(
-          text: viewModel.localized("diagnostics_cannot_sync_none"),
+          text: viewModel.noFileText,
           identifier: AccessibilityID.Diagnostics.cannotSyncNone)
-      case .profileProblem(let reason):
-        DiagnosticsNote(
-          text: viewModel.localized("diagnostics_cannot_sync_profile_problem_format", reason),
-          identifier: AccessibilityID.Diagnostics.cannotSyncProfileProblem, isWarning: true)
-      case .profileDoesNotSync:
-        DiagnosticsNote(
-          text: viewModel.localized("diagnostics_cannot_sync_profile_does_not_sync"),
-          identifier: AccessibilityID.Diagnostics.cannotSyncProfileProblem)
       case .files(let held, let waiting, let stopped, let count, let isCut, let unread):
         header(count: count)
         ForEach(unread, id: \.self) { reason in
@@ -70,9 +69,12 @@ struct CannotSyncSection: View {
   private func header(count: UInt64?) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       HStack {
-        Text(viewModel.cannotSyncCountText(count))
-          .font(.headline)
-          .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncCount)
+        // With a state that could not be read there is nothing to count.
+        if count != 0 {
+          Text(viewModel.cannotSyncCountText(count))
+            .font(.headline)
+            .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncCount)
+        }
         Spacer()
         Button(viewModel.localized("diagnostics_try_again_now")) { viewModel.tryAgainNow() }
           .disabled(!viewModel.state.daemonIsReachable || viewModel.state.scanIsRunning)
@@ -122,10 +124,12 @@ private struct CannotSyncRow: View {
           .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncReason(file.id))
-        Text(viewModel.triesText(of: file))
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncWhen(file.id))
+        if let tries = viewModel.triesText(of: file) {
+          Text(tries)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier(AccessibilityID.Diagnostics.cannotSyncWhen(file.id))
+        }
       }
       Spacer(minLength: 12)
       if viewModel.isOnThisDevice(file.path) {

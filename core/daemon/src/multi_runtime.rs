@@ -2795,6 +2795,8 @@ impl MultiProfileRuntime {
                     .runtime
                     .local_root_unknown()
                     .is_some_and(|unknown| unknown.full),
+                unread_rules: Some(slot.runtime.folders_with_unread_rules()),
+                cloud_unreachable: Some(slot.runtime.cloud_unreachable()),
                 ignored_paths: slot.runtime.ignored_paths(),
                 other_volume_folder_count,
                 other_volume_folders,
@@ -5636,7 +5638,17 @@ mod tests {
         let in_the_clouds = |fixture: &MultiFixture, name: &str| {
             PROFILES.map(|id| fixture.cloud_roots[id].join("project").join(name).exists())
         };
+        let unread_rules = |fixture: &MultiFixture| {
+            fixture
+                .multi
+                .aggregate_status(fixture.clock.now_system())
+                .profiles
+                .iter()
+                .map(|row| row.unread_rules)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(blocked(&mut fixture), [1, 1]);
+        assert_eq!(unread_rules(&fixture), [Some(1), Some(1)]);
         assert_eq!(in_the_clouds(&fixture, "notes.txt"), [false, false]);
 
         std::fs::write(&rules, "secret.env\n").expect("rules");
@@ -5645,6 +5657,7 @@ mod tests {
             fixture.tick(6_000);
         }
         assert_eq!(blocked(&mut fixture), [0, 0]);
+        assert_eq!(unread_rules(&fixture), [Some(0), Some(0)]);
         assert_eq!(in_the_clouds(&fixture, "notes.txt"), [true, true]);
         assert_eq!(in_the_clouds(&fixture, "secret.env"), [false, false]);
     }

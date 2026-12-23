@@ -109,11 +109,11 @@ private struct UnreadRulesEntry: View {
           .lineLimit(1)
           .truncationMode(.middle)
           .help(row.path)
-          .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRules(row.shownFolder))
+          .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRules(row.shownPath))
         Text(viewModel.unreadRulesText(row))
           .font(.callout)
           .fixedSize(horizontal: false, vertical: true)
-          .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRulesHelp(row.shownFolder))
+          .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRulesHelp(row.shownPath))
         Text(
           viewModel.localized("diagnostics_ignored_unread_cause_format", row.shownPath, row.error)
         )
@@ -121,7 +121,7 @@ private struct UnreadRulesEntry: View {
         .foregroundStyle(.secondary)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
-        .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRulesCause(row.shownFolder))
+        .accessibilityIdentifier(AccessibilityID.Diagnostics.unreadRulesCause(row.shownPath))
       }
     }
     .padding(.vertical, 2)

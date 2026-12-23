@@ -164,6 +164,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "mirror": { "reverts": 0, "deletes": 0 },
       "suspended": false, "signInRequired": false,
       "localRootUnknown": false, "localRootFull": false,
+      "unreadRules": 0, "cloudUnreachable": false,
       "ignoredPaths": 214,
       "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Vapor/Backup"],
       "waitingForWriter": { "local": 1, "cloud": 0 },
@@ -257,6 +258,14 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   one time, and `run.reason` says why and what to do. `localRootFull`
   comes with it when the cause is a disk with no room: the hold ends
   when the disk has room (`data-flow.md` §Root identity).
+  `unreadRules` counts the folders that wait until Vapor can read their
+  ignore rules (`data-flow.md` §A folder whose ignore rules are not
+  known). It is the whole number, where `blockedFiles` names a few, and
+  the local folder itself counts as one. `cloudUnreachable` means that
+  the last look at the cloud folder could not reach the cloud, also
+  while `run.state` is `running`. A daemon of an older build, as in the
+  minute after an update, gives neither field. A surface takes that as
+  not known, and not as zero or as reachable.
 - `throttle` on a profile row is the state and the reason of the
   throttle of that profile. Each profile has its own controller, so a
   row can differ from the `throttle` at the top. A profile that does not

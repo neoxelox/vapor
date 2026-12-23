@@ -11,6 +11,8 @@ public struct NotificationMemory: Equatable, Codable, Sendable {
   public var crashLoopPause = false
   /// How many files of each profile could not sync at the last read.
   public var blockedFiles: [String: UInt64] = [:]
+  /// The profiles of which that number was no count of files.
+  public var uncountedFiles: Set<String>?
   /// When each entry of Notification Center last came with a banner, by
   /// `UserNotice.identifier`.
   public var banners: [String: Date] = [:]
@@ -130,11 +132,16 @@ public enum NotificationPlanner {
       for row in status.profiles where row.blocked > 0 {
         blocked[row.id] = row.blocked
       }
+      let hadNoCount = memory.uncountedFiles ?? []
+      let haveNoCount = Set(status.profiles.filter { $0.blockedFileCount == nil }.map(\.id))
+        .union(hadNoCount.filter(keeps))
+      next.uncountedFiles = haveNoCount.isEmpty ? nil : haveNoCount
       for (profile, count) in blocked.sorted(by: { $0.key < $1.key }) {
         let before = memory.blockedFiles[profile] ?? 0
+        let countEnds = hadNoCount.contains(profile) != haveNoCount.contains(profile)
         if before == 0 {
           new.append(Group(kind: .blockedFiles, profileId: profile))
-        } else if count != before {
+        } else if count != before || countEnds {
           changed.append(Group(kind: .blockedFiles, profileId: profile))
         }
       }
@@ -361,7 +368,7 @@ public enum NotificationPlanner {
           signIns += 1
         case .blockedFiles:
           blocked += now.blockedFiles[profile] ?? 0
-          if rows.contains(where: { $0.id == profile && $0.hasUnreadRules }) {
+          if now.uncountedFiles?.contains(profile) == true {
             blockedIsCounted = false
           }
         case .crashLoopPause, .several:

@@ -8,8 +8,9 @@
 //!
 //! The list comes from the state database of each profile, as `vapor
 //! decisions` reads it, so it works with or without a running daemon.
-//! What holds a whole profile (a folder that is missing, a full disk, a
-//! question) is no file, and only the status of the daemon has it.
+//! What stops a whole profile (a folder that is missing, a full disk, a
+//! question, a cloud that is away) is no file, and only the status of the
+//! daemon has it.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +20,7 @@ use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::state_db::{CannotSync, DurableStateDb};
 use vapor_ipc::StatusResponse;
 use vapor_shared::config::VaporConfig;
-use vapor_shared::constants::run_state;
+use vapor_shared::constants::{run_state, throttle_state};
 
 /// The most entries one answer lists.
 pub const LIST_LIMIT: usize = 1_000;
@@ -62,14 +63,22 @@ pub struct UnreadProfile {
     pub reason: String,
 }
 
-/// A profile that is not `running`, so that every file can sync is not
-/// true of it.
+/// The [`HeldProfile::state`] of a profile that runs and cannot reach
+/// its cloud.
+pub const STATE_CLOUD_UNREACHABLE: &str = "cloud-unreachable";
+
+/// A profile of which it is not true that every file can sync: all or a
+/// part of its sync waits.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldProfile {
-    pub profile_id: String,
-    /// The run state, as `vapor status` gives it. Absent for a profile
-    /// that the daemon does not run.
+    /// Absent for what the status says of no single profile: an entry of
+    /// `vapor.json` that the daemon skips, or no profile that runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// The run state that `vapor status` gives, `suspended` for a
+    /// throttle that lets nothing move, or [`STATE_CLOUD_UNREACHABLE`].
+    /// Absent for a profile that the daemon does not run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     pub reason: String,
@@ -91,10 +100,11 @@ pub struct BlockedReport {
     /// in the list or in the counts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<UnreadProfile>,
-    /// Whether the daemon answered. With no answer, nothing says whether
-    /// a whole profile is held.
+    /// Whether the daemon said of each listed profile if something holds
+    /// it as a whole. With no answer nobody knows, and neither with the
+    /// one of an older build, which leaves a fact out.
     pub daemon_answered: bool,
-    /// The profiles that are not `running`.
+    /// The profiles whose sync waits, all of it or a part.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldProfile>,
 }
@@ -128,7 +138,13 @@ fn list_in(
         return Err(format!("no profile '{wanted}'"));
     }
     let mut report = BlockedReport {
-        daemon_answered: daemon.is_some(),
+        daemon_answered: daemon.is_some_and(|status| {
+            status
+                .profiles
+                .iter()
+                .filter(|row| profile.is_none_or(|wanted| row.id == wanted))
+                .all(|row| row.cloud_unreachable.is_some())
+        }),
         ..BlockedReport::default()
     };
     for candidate in profiles.iter().filter(|candidate| match profile {
@@ -162,23 +178,62 @@ fn list_in(
                 .map(|file| entry(&candidate.id, file)),
         );
     }
+    if let Some(status) = daemon {
+        // For one profile, only while the daemon should run it and has no
+        // row for it: then the reason is there.
+        let is_about_the_list = profile.is_none_or(|wanted| {
+            profiles
+                .iter()
+                .any(|candidate| candidate.id == wanted && candidate.enabled)
+                && status.profiles.iter().all(|row| row.id != wanted)
+        });
+        if is_about_the_list {
+            report.held.extend(held_as_a_whole(status, &report.held));
+        }
+    }
     report.truncated = (report.entries.len() as u64) < report.blocked + report.failed;
     Ok(report)
 }
 
-/// Why the profile `id` is not `running`, if it is not.
+/// Why the sync of the profile `id` waits, if it does.
 fn held(id: &str, enabled: bool, status: &StatusResponse) -> Option<HeldProfile> {
     let row = status.profiles.iter().find(|row| row.id == id);
     let (state, reason) = match row {
-        Some(row) if row.run.state == run_state::RUNNING => return None,
-        Some(row) => (Some(row.run.state.clone()), row.run.reason.as_str()),
+        Some(row) if row.run.state != run_state::RUNNING => {
+            (Some(row.run.state.as_str()), row.run.reason.as_str())
+        }
+        Some(row) if row.cloud_unreachable == Some(true) => {
+            (Some(STATE_CLOUD_UNREACHABLE), row.run.reason.as_str())
+        }
+        Some(row) => match &row.throttle {
+            Some(throttle) if throttle.state == throttle_state::SUSPENDED => {
+                (Some(throttle_state::SUSPENDED), throttle.reason.as_str())
+            }
+            _ => return None,
+        },
         None if enabled => (None, "Vapor does not run this profile"),
         None => (None, "the profile is switched off"),
     };
     Some(HeldProfile {
-        profile_id: id.to_string(),
-        state,
+        profile_id: Some(id.to_string()),
+        state: state.map(str::to_string),
         reason: reason.to_string(),
+    })
+}
+
+/// What the status says of the daemon as a whole, when it is not
+/// `running` and no profile in `named` gives the same reason: an entry of
+/// `vapor.json` that the daemon skips has no row, and so has every
+/// profile while none runs.
+fn held_as_a_whole(status: &StatusResponse, named: &[HeldProfile]) -> Option<HeldProfile> {
+    let run = &status.run;
+    let is_named = named
+        .iter()
+        .any(|held| held.state.as_ref() == Some(&run.state) && held.reason == run.reason);
+    (run.state != run_state::RUNNING && !is_named).then(|| HeldProfile {
+        profile_id: None,
+        state: Some(run.state.clone()),
+        reason: run.reason.clone(),
     })
 }
 
@@ -208,9 +263,10 @@ fn millis(at: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// What the list says when no daemon answers.
+/// What the list says when no daemon answers, or one that leaves a fact
+/// out.
 pub const WITH_NO_DAEMON: &str =
-    "Vapor did not answer, so this list does not say whether a whole profile is held.";
+    "This list does not say whether a whole profile is held: Vapor gave no answer to that.";
 
 pub fn render(report: &BlockedReport) -> String {
     let now_ms = super::when::now_ms();
@@ -287,7 +343,7 @@ pub fn render(report: &BlockedReport) -> String {
     if lines.is_empty() && report.unread.is_empty() {
         lines.push(
             if !report.held.is_empty() {
-                "No single file is held back, but a whole profile is:"
+                "No single file is held back, but a profile has a problem or does not sync now:"
             } else if report.daemon_answered {
                 "Every file can sync."
             } else {
@@ -297,12 +353,15 @@ pub fn render(report: &BlockedReport) -> String {
         );
     }
     for held in &report.held {
-        lines.push(match &held.state {
-            Some(state) if held.reason.is_empty() => {
-                format!("[{}] Run state: {state}", held.profile_id)
-            }
-            Some(state) => format!("[{}] Run state: {state} ({})", held.profile_id, held.reason),
-            None => format!("[{}] {}", held.profile_id, held.reason),
+        let parts = [held.state.as_deref().unwrap_or(""), held.reason.as_str()];
+        let why = parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(": ");
+        lines.push(match &held.profile_id {
+            Some(id) => format!("[{id}] {why}"),
+            None => why,
         });
     }
     if report.truncated {
@@ -468,76 +527,239 @@ mod tests {
         );
     }
 
-    /// Whatever holds a whole profile is no file, so the list of files is
-    /// empty and says nothing about it.
-    #[test]
-    fn every_file_can_sync_is_said_only_while_every_listed_profile_runs() {
-        let temp = TempDir::new().expect("temp dir");
-        let config = config_with(serde_json::json!([
-            { "id": "home", "localRoot": "/h", "cloudRoot": "/c1" },
+    const HOME: &str = "home";
+    const EVERY_FILE: &str = "Every file can sync.";
+    const NO_SINGLE_FILE: &str =
+        "No single file is held back, but a profile has a problem or does not sync now:";
+
+    fn two_profiles_and_one_that_is_off() -> VaporConfig {
+        config_with(serde_json::json!([
+            { "id": HOME, "localRoot": "/h", "cloudRoot": "/c1" },
             { "id": "work", "localRoot": "/w", "cloudRoot": "/c2" },
             { "id": "off", "localRoot": "/o", "cloudRoot": "/c3", "enabled": false },
-        ]));
-        let text = |profile: Option<&str>, home: Option<(&str, &str)>| {
-            let row = |id: &str, state: &str, reason: &str| ProfileStatus {
-                id: id.to_string(),
-                run: StateReason {
-                    state: state.to_string(),
-                    reason: reason.to_string(),
-                },
-                ..ProfileStatus::default()
-            };
-            let mut profiles = vec![row("work", run_state::RUNNING, "watching /w")];
-            profiles.extend(home.map(|(state, reason)| row("home", state, reason)));
-            let status = StatusResponse {
-                profiles,
-                ..StatusResponse::default()
-            };
+        ]))
+    }
+
+    fn state(state: &str, reason: &str) -> StateReason {
+        StateReason {
+            state: state.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+
+    /// A status of the profile `work`, which runs, and of `home`. The
+    /// run state at the top is the one of `home`, as the daemon gives it.
+    fn status_with(home: Option<ProfileStatus>) -> StatusResponse {
+        let work = ProfileStatus {
+            id: "work".to_string(),
+            run: state(run_state::RUNNING, "watching /w"),
+            cloud_unreachable: Some(false),
+            ..ProfileStatus::default()
+        };
+        StatusResponse {
+            run: home
+                .as_ref()
+                .map_or_else(|| work.run.clone(), |home| home.run.clone()),
+            profiles: home.into_iter().chain([work]).collect(),
+            ..StatusResponse::default()
+        }
+    }
+
+    fn home(run: StateReason) -> ProfileStatus {
+        ProfileStatus {
+            id: HOME.to_string(),
+            run,
+            throttle: Some(state(throttle_state::LIGHT, "on battery")),
+            cloud_unreachable: Some(false),
+            ..ProfileStatus::default()
+        }
+    }
+
+    /// Whatever stops a whole profile is no file, so the list of files is
+    /// empty and says nothing about it.
+    #[test]
+    fn every_file_can_sync_is_said_only_while_every_listed_profile_syncs() {
+        let temp = TempDir::new().expect("temp dir");
+        let config = two_profiles_and_one_that_is_off();
+        let text = |profile: Option<&str>, status: &StatusResponse| {
             render(
-                &list_in(&config, profile, LIST_LIMIT, Some(&status), |id| {
+                &list_in(&config, profile, LIST_LIMIT, Some(status), |id| {
                     database_under(temp.path(), id)
                 })
                 .expect("list"),
             )
         };
+        let running = || state(run_state::RUNNING, "watching /h");
+        assert_eq!(text(None, &status_with(Some(home(running())))), EVERY_FILE);
 
-        assert_eq!(
-            text(None, Some((run_state::RUNNING, "watching /h"))),
-            "Every file can sync."
-        );
-        for (state, reason) in [
+        let away = "watching /h; the cloud cannot be reached now";
+        for (row, why) in [
             (
-                run_state::ERROR,
-                "cannot read the ignore file /h/.gitignore",
+                home(state(run_state::ERROR, "cannot read the ignore file")),
+                "error: cannot read the ignore file",
             ),
-            (run_state::ERROR, "downloads wait: the disk is full"),
-            (run_state::PAUSED, "paused by the user"),
-            (run_state::STARTING, "checking the cloud folder /c1"),
+            (
+                home(state(run_state::ERROR, "downloads wait: no room")),
+                "error: downloads wait: no room",
+            ),
+            (
+                home(state(run_state::PAUSED, "user paused")),
+                "paused: user paused",
+            ),
+            (home(state(run_state::STARTING, "")), "starting"),
+            (
+                ProfileStatus {
+                    cloud_unreachable: Some(true),
+                    ..home(state(run_state::RUNNING, away))
+                },
+                "cloud-unreachable: watching /h; the cloud cannot be reached now",
+            ),
+            (
+                ProfileStatus {
+                    throttle: Some(state(throttle_state::SUSPENDED, "critical heat")),
+                    ..home(running())
+                },
+                "suspended: critical heat",
+            ),
         ] {
+            let status = status_with(Some(row));
             assert_eq!(
-                text(None, Some((state, reason))),
-                format!(
-                    "No single file is held back, but a whole profile is:\n\
-                     [home] Run state: {state} ({reason})"
-                )
+                text(None, &status),
+                format!("{NO_SINGLE_FILE}\n[{HOME}] {why}")
             );
             assert_eq!(
-                text(Some("work"), Some((state, reason))),
-                "Every file can sync.",
+                text(Some("work"), &status),
+                EVERY_FILE,
                 "the list is of the other profile"
             );
         }
-        assert!(text(None, None).ends_with("[home] Vapor does not run this profile"));
-        assert!(text(Some("off"), None).ends_with("[off] the profile is switched off"));
 
-        // With no daemon nobody knows it.
+        // With no daemon nobody knows it, and a daemon of an older build
+        // does not say whether the cloud is away.
+        let nobody_knows = format!("No single file is held back.\n{WITH_NO_DAEMON}");
         let alone = list_in(&config, None, LIST_LIMIT, None, |id| {
             database_under(temp.path(), id)
         })
         .expect("list");
+        assert_eq!(render(&alone), nobody_knows);
+        let older = status_with(Some(ProfileStatus {
+            cloud_unreachable: None,
+            ..home(running())
+        }));
+        assert_eq!(text(None, &older), nobody_knows);
+        assert_eq!(text(Some("work"), &older), EVERY_FILE);
+    }
+
+    /// An entry of `vapor.json` that the daemon skips has no row, and
+    /// neither has any profile while none runs.
+    #[test]
+    fn what_the_status_says_of_no_single_profile_is_in_the_list_too() {
+        let temp = TempDir::new().expect("temp dir");
+        let config = two_profiles_and_one_that_is_off();
+        let text = |config: &VaporConfig, profile: Option<&str>, status: &StatusResponse| {
+            render(
+                &list_in(config, profile, LIST_LIMIT, Some(status), |id| {
+                    database_under(temp.path(), id)
+                })
+                .expect("list"),
+            )
+        };
+        let skipped = "profile 3 does not sync: an id has small letters only";
+        let mut status = status_with(Some(home(state(run_state::RUNNING, "watching /h"))));
+        status.run = state(run_state::ERROR, skipped);
         assert_eq!(
-            render(&alone),
-            format!("No single file is held back.\n{WITH_NO_DAEMON}")
+            text(&config, None, &status),
+            format!("{NO_SINGLE_FILE}\nerror: {skipped}")
+        );
+        assert_eq!(
+            text(&config, Some(HOME), &status),
+            EVERY_FILE,
+            "the other entry is not in the list of this profile"
+        );
+
+        // A profile that should run and has no row: the reason is at the
+        // top.
+        let removal = "the removal of profile `home` is not over yet";
+        let mut status = status_with(None);
+        status.run = state(run_state::ERROR, removal);
+        for profile in [None, Some(HOME)] {
+            assert_eq!(
+                text(&config, profile, &status),
+                format!(
+                    "{NO_SINGLE_FILE}\n[{HOME}] Vapor does not run this profile\nerror: {removal}"
+                )
+            );
+        }
+        assert_eq!(
+            text(&config, Some("off"), &status),
+            format!("{NO_SINGLE_FILE}\n[off] the profile is switched off")
+        );
+
+        let none = StatusResponse {
+            run: state(run_state::UNCONFIGURED, "every profile is disabled (off)"),
+            ..StatusResponse::default()
+        };
+        let every_one_off = config_with(serde_json::json!([
+            { "id": "off", "localRoot": "/o", "cloudRoot": "/c3", "enabled": false },
+        ]));
+        assert_eq!(
+            text(&every_one_off, None, &none),
+            format!("{NO_SINGLE_FILE}\nunconfigured: every profile is disabled (off)")
+        );
+    }
+
+    /// The list of the files does not hide that the whole profile waits.
+    #[test]
+    fn a_profile_that_is_held_is_named_next_to_its_files() {
+        let temp = TempDir::new().expect("temp dir");
+        one_failed(&database_under(temp.path(), HOME), "/h/a.txt");
+        let status = status_with(Some(home(state(run_state::ERROR, "a root is missing"))));
+        let report = list_in(
+            &two_profiles_and_one_that_is_off(),
+            None,
+            LIST_LIMIT,
+            Some(&status),
+            |id| database_under(temp.path(), id),
+        )
+        .expect("list");
+        let text = render(&report);
+        assert!(
+            text.starts_with("1 file(s) failed.")
+                && text.ends_with("\n[home] error: a root is missing"),
+            "{text}"
+        );
+    }
+
+    /// A surface tells "nobody knows" and "nothing" apart by the fields
+    /// that are there.
+    #[test]
+    fn a_field_with_nothing_to_say_is_not_in_the_json() {
+        let json = |held: Vec<HeldProfile>| {
+            serde_json::to_value(BlockedReport {
+                daemon_answered: true,
+                held,
+                ..BlockedReport::default()
+            })
+            .expect("json")
+        };
+        assert!(json(Vec::new()).get("held").is_none());
+        let not_run = json(vec![HeldProfile {
+            profile_id: Some("off".to_string()),
+            state: None,
+            reason: "the profile is switched off".to_string(),
+        }]);
+        assert_eq!(
+            not_run["held"],
+            serde_json::json!([{ "profileId": "off", "reason": "the profile is switched off" }])
+        );
+        let at_the_top = json(vec![HeldProfile {
+            profile_id: None,
+            state: Some("error".to_string()),
+            reason: "profile 2 does not sync".to_string(),
+        }]);
+        assert_eq!(
+            at_the_top["held"],
+            serde_json::json!([{ "state": "error", "reason": "profile 2 does not sync" }])
         );
     }
 
@@ -577,7 +799,7 @@ mod tests {
             }],
             daemon_answered: true,
             held: vec![HeldProfile {
-                profile_id: "photos".to_string(),
+                profile_id: Some("photos".to_string()),
                 state: Some("error".to_string()),
                 reason: "local root /p is missing".to_string(),
             }],

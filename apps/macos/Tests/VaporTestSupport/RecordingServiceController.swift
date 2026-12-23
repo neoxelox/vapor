@@ -735,14 +735,16 @@ extension ProfileStatusSnapshot {
     id: String = "default", name: String = "", provider: String = "filesystem",
     runState: String = "running", runReason: String? = nil, reconcileState: String = "",
     reconcileDetail: String = "", queued: UInt64 = 0, failed: UInt64 = 0, blocked: UInt64 = 0,
-    hasUnreadRules: Bool = false, firstBlockedFile: BlockedFile? = nil, decisions: UInt64 = 0,
+    unreadRules: UInt64? = 0, cloudIsUnreachable: Bool? = false,
+    firstBlockedFile: BlockedFile? = nil, decisions: UInt64 = 0,
     decisionsRevision: UInt64 = 0,
     signInRequired: Bool = false, mirror: MirrorCounts = .none
   ) -> ProfileStatusSnapshot {
     ProfileStatusSnapshot(
       id: id, name: name, provider: provider, runState: runState, runReason: runReason,
       reconcileState: reconcileState, reconcileDetail: reconcileDetail, queued: queued,
-      failed: failed, blocked: blocked, hasUnreadRules: hasUnreadRules,
+      failed: failed, blocked: blocked, unreadRules: unreadRules,
+      cloudIsUnreachable: cloudIsUnreachable,
       firstBlockedFile: firstBlockedFile, decisions: decisions,
       decisionsRevision: decisionsRevision, signInRequired: signInRequired, mirror: mirror)
   }

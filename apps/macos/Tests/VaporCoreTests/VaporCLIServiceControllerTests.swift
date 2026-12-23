@@ -390,7 +390,8 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
           {"id": "work", "name": "Work", "provider": "gdrive",
            "run": {"state": "running", "reason": ""}, "blocked": 2, "signInRequired": true},
           {"id": "held", "name": "Held", "provider": "gdrive",
-           "run": {"state": "running", "reason": ""}, "blocked": 2}
+           "run": {"state": "running", "reason": ""}, "blocked": 2, "unreadRules": 1,
+           "cloudUnreachable": true}
         ]
       }
       """)
@@ -408,10 +409,9 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
         id: "work", name: "Work", provider: "gdrive", runState: "running", blocked: 2,
         firstBlockedFile: BlockedFile(path: "/w/a.md", reason: "permission denied"),
         signInRequired: true),
-      // One of its two items has no next try: it waits for its rules.
       ProfileStatusSnapshot(
         id: "held", name: "Held", provider: "gdrive", runState: "running", blocked: 2,
-        hasUnreadRules: true,
+        unreadRules: 1, cloudIsUnreachable: true,
         firstBlockedFile: BlockedFile(path: "/h/a.md", reason: "permission denied")),
     ])
 }

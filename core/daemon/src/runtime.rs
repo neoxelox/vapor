@@ -1175,6 +1175,9 @@ pub struct DaemonRuntime {
     /// Why the ignore rules of the local root itself are not known.
     /// Nothing of the profile syncs until they are.
     local_root_rules_unknown: Option<String>,
+    /// How many folders wait for ignore rules that cannot be read. The
+    /// local root counts too.
+    folders_with_unread_rules: u64,
     /// Why the local root is in doubt: the last look could not read its
     /// marker, the system did not show the folder, or no watcher could
     /// start on it. The guards hold every lease on the root, and status
@@ -2730,6 +2733,7 @@ impl DaemonRuntime {
             }
             Ok(over)
         })?;
+        self.folders_with_unread_rules = unknown.len() as u64;
         self.end_a_walk_of_a_folder_that_waits(path_filter, now)?;
         if !over.is_empty() || (root_waits.is_none() && self.local_root_rules_unknown.is_some()) {
             // An answer can have failed at the folder before its wait
@@ -3563,6 +3567,7 @@ impl DaemonRuntime {
             local_root_unreadable: None,
             local_root_unreadable_this_walk: false,
             local_root_rules_unknown: None,
+            folders_with_unread_rules: 0,
             local_root_in_doubt: None,
             local_root_unknown: None,
             running_reconcile_intent_id: None,
@@ -3724,6 +3729,17 @@ impl DaemonRuntime {
                 .root_holds
                 .of(crate::root_identity::RootSide::Local)
                 .is_some_and(|hold| hold.missing)
+    }
+
+    /// How many folders wait until their ignore rules can be read.
+    pub fn folders_with_unread_rules(&self) -> u64 {
+        self.folders_with_unread_rules
+    }
+
+    /// Whether the last look at the cloud folder could not reach the
+    /// cloud, and Vapor keeps trying.
+    pub fn cloud_unreachable(&self) -> bool {
+        self.cloud_root_away && self.cloud_root_error.is_some()
     }
 
     /// Why the profile holds for a local root that nothing tells from
@@ -14841,6 +14857,8 @@ mod tests {
             RunState::Running
         );
 
+        assert!(fixture.runtime.cloud_unreachable());
+
         // The route is back: the next check takes the words back.
         *root_calls.root_fails.lock().expect("fails") = None;
         let check = constants::engine::ROOT_CHECK_INTERVAL_SECONDS;
@@ -14854,6 +14872,7 @@ mod tests {
             "one check after the route came back: {}",
             snapshot.reason
         );
+        assert!(!fixture.runtime.cloud_unreachable());
     }
 
     /// A check of a ready root that a lasting cause stops (a proxy that

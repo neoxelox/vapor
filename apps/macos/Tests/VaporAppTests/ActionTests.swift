@@ -323,7 +323,7 @@ func theStatusLineNamesTheProfileThatTheStateIsAbout() throws {
   #expect(line([.sample(provider: "gdrive", blocked: 1)]) == "1 file cannot sync · Google Drive")
   // One of the two is a folder, and nobody counts the files in it.
   #expect(
-    line([.sample(provider: "gdrive", blocked: 2, hasUnreadRules: true)])
+    line([.sample(provider: "gdrive", blocked: 2, unreadRules: 1)])
       == "Some files cannot sync · Google Drive")
 
   app.viewModel.apply(

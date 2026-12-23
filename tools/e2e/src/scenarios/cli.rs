@@ -2541,12 +2541,24 @@ fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure
 
     // An ignore file at the top holds the whole profile, and no file is
     // the one that cannot sync.
-    let says = |expected: &str| {
-        cli.ok(&["blocked"])
-            .is_ok_and(|text| text.trim() == expected)
-    };
     let every_file = "Every file can sync.";
-    ensure!(says(every_file), "nothing is held, and the list says else");
+    // A daemon that is busy can miss one answer.
+    let wait_for_text = |timeout: Duration, what: &str, check: &dyn Fn(&str) -> bool| {
+        let mut last = String::new();
+        wait::wait_until(timeout, what, || {
+            last = cli.ok(&["blocked"]).unwrap_or_default();
+            check(last.trim())
+        })
+        .map_err(|failure| Failure::new(format!("{failure}; the last text: {last}")))
+    };
+    let says_that_every_file_can_sync = |timeout: Duration| {
+        wait_for_text(
+            timeout,
+            "`vapor blocked` to say that every file can sync",
+            &|text| text == every_file,
+        )
+    };
+    says_that_every_file_can_sync(CONVERGE_TIMEOUT)?;
     let rules = home.local.join(".vaporignore");
     write_file(&rules, "*.tmp\n")?;
     ctx.settle(CONVERGE_TIMEOUT)?;
@@ -2564,17 +2576,13 @@ fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure
             })
         },
     )?;
-    let text = cli.ok(&["blocked"])?;
-    ensure!(
-        !text.contains(every_file) && text.contains(".vaporignore"),
-        "a whole profile is held, and vapor blocked says: {text}"
-    );
-    crate::scenarios::sync::set_mode(&rules, 0o644)?;
-    wait::wait_until(
+    wait_for_text(
         CONVERGE_TIMEOUT,
-        "`vapor blocked` to say that every file can sync",
-        || says(every_file),
+        "the text of `vapor blocked` to name the ignore file",
+        &|text| !text.contains(every_file) && text.contains(".vaporignore"),
     )?;
+    crate::scenarios::sync::set_mode(&rules, 0o644)?;
+    says_that_every_file_can_sync(crate::scenarios::modes::RULES_READ_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }

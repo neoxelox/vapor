@@ -33,12 +33,12 @@ private func rootMissing(of profile: String) -> OpenQuestion {
 }
 
 private func profile(
-  _ id: String, blocked: UInt64 = 0, hasUnreadRules: Bool = false, firstBlocked: String? = nil,
+  _ id: String, blocked: UInt64 = 0, unreadRules: UInt64 = 0, firstBlocked: String? = nil,
   signIn: Bool = false, runState: String = VaporConstants.RunState.running
 ) -> ProfileStatusSnapshot {
   ProfileStatusSnapshot(
     id: id, name: id.capitalized, provider: VaporConstants.Provider.gdrive,
-    runState: runState, blocked: blocked, hasUnreadRules: hasUnreadRules,
+    runState: runState, blocked: blocked, unreadRules: unreadRules,
     firstBlockedFile: firstBlocked.map {
       BlockedFile(path: "/Users/someone/Sync/\($0)", reason: "too large")
     },
@@ -184,10 +184,20 @@ func filesThatCannotSyncGiveABannerWhenTheyBeginAndAChangedEntryWhenTheirCountCh
 @Test
 func aFolderWithUnreadRulesGivesNoCountOfFiles() {
   var reads = Reads()
-  let held = profile("home", blocked: 1, hasUnreadRules: true, firstBlocked: "private")
+  let held = profile("home", blocked: 1, unreadRules: 1, firstBlocked: "private")
   let begin = reads.plan(reading([held]))
   #expect(begin.posts.first?.title == "Some Files Cannot Sync")
   #expect(begin.posts.first?.body == "“private” cannot sync. The other files sync.")
+
+  // One file syncs and a folder waits, or the other way round, in one
+  // read: the number stays and the words do not.
+  let counted = reads.plan(
+    reading([profile("home", blocked: 1, firstBlocked: "plan.md")]), at: minutes(1))
+  #expect(counted.posts.map(\.title) == ["A File Cannot Sync"])
+  let again = reads.plan(reading([held]), at: minutes(2))
+  #expect(again.posts.map(\.title) == ["Some Files Cannot Sync"])
+  #expect(again.posts.first?.showsBanner == false)
+  #expect(reads.plan(reading([held]), at: minutes(3)).posts.isEmpty, "nothing changed")
 
   var others = Reads()
   let several = others.plan(reading([held, profile("work", signIn: true)]))

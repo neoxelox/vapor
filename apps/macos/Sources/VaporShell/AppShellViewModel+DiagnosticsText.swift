@@ -116,11 +116,11 @@ extension AppShellViewModel {
 
   /// What was tried, and what comes next: "Upload. Tried 7 times. Next
   /// try in 4 minutes." or "Upload. Tried 5 times. Failed on 13 Dec
-  /// 2026 at 21:05." What waits for its rules says when the wait ends,
-  /// whatever was tried before.
-  public func triesText(of file: CannotSyncFile, now: Date = Date()) -> String {
+  /// 2026 at 21:05." What waits for its rules has no try. While the
+  /// daemon runs the profile, it looks at the rules again.
+  public func triesText(of file: CannotSyncFile, now: Date = Date()) -> String? {
     guard !file.waitsForItsRules else {
-      return localized("diagnostics_waits_for_rules")
+      return selectedStatusRow == nil ? nil : localized("diagnostics_waits_for_rules")
     }
     var sentences = [localized("diagnostics_action_sentence_format", actionLabel(file.action))]
     switch file.attempts {
@@ -160,6 +160,25 @@ extension AppShellViewModel {
     }
   }
 
+  /// Why the whole profile does not sync, or not in full.
+  public func holdText(_ hold: ProfileHold) -> String {
+    switch hold {
+    case .unknown: localized("diagnostics_cannot_sync_hold_unknown")
+    case .problem(let reason): localized("diagnostics_cannot_sync_profile_problem_format", reason)
+    case .doesNotSync(let reason?) where !reason.isEmpty:
+      localized("diagnostics_cannot_sync_profile_waits_format", reason)
+    case .doesNotSync: localized("diagnostics_cannot_sync_profile_waits")
+    }
+  }
+
+  /// What the pane says when no file is on the list of those that cannot
+  /// sync. Only a profile that syncs has files that can all sync.
+  public var noFileText: String {
+    localized(
+      profileHold == nil
+        ? "diagnostics_cannot_sync_none" : "diagnostics_cannot_sync_no_single_file")
+  }
+
   /// What the work list says when it is empty. What cannot sync waits
   /// too, and it is in its own list.
   public var noWorkText: String {
@@ -173,7 +192,7 @@ extension AppShellViewModel {
   public var ignoredCountText: String {
     switch ignoredCount {
     case nil: localized("diagnostics_ignored_count_unknown")
-    case 0 where !unreadRules.isEmpty: localized("diagnostics_ignored_count_unread")
+    case 0 where hasUnreadRules: localized("diagnostics_ignored_count_unread")
     case 0: localized("diagnostics_ignored_count_none")
     case 1: localized("diagnostics_ignored_count_one")
     case let count?: localized("diagnostics_ignored_count_format", Int64(count))

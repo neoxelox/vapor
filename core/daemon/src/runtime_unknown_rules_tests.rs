@@ -626,6 +626,11 @@ fn unread_rules_at_the_top_stop_the_profile_and_give_the_reason() {
         vec![],
         "nothing else syncs, so no one file is the one that cannot"
     );
+    assert_eq!(
+        device.runtime().folders_with_unread_rules(),
+        1,
+        "the local root counts, although no item stands for it"
+    );
     assert!(device.local("work/plan.txt").is_file());
     assert!(
         !device.runtime().nothing_is_in_memory_only(),

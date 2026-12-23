@@ -882,6 +882,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let queued: UInt64?
       let failed: UInt64?
       let blocked: UInt64?
+      let unreadRules: UInt64?
+      let cloudUnreachable: Bool?
       let decisions: UInt64?
       let decisionsRevision: UInt64?
       let signInRequired: Bool?
@@ -934,9 +936,6 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let profileId: String?
       let path: String
       let reason: String?
-      /// Not there for one that waits until Vapor can read the ignore
-      /// rules of its folder.
-      let nextAttemptMs: UInt64?
     }
 
     struct WriterWait: Decodable {
@@ -962,7 +961,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
         guard let id = profile.id, let run = profile.run else {
           return nil
         }
-        let blocked = (blockedFiles ?? []).filter { $0.profileId == id }
+        let blocked = blockedFiles?.first { $0.profileId == id }
         return ProfileStatusSnapshot(
           id: id,
           name: profile.name ?? "",
@@ -974,10 +973,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           queued: profile.queued ?? 0,
           failed: profile.failed ?? 0,
           blocked: profile.blocked ?? 0,
-          hasUnreadRules: blocked.contains { $0.nextAttemptMs == nil },
-          firstBlockedFile: blocked.first.map {
-            BlockedFile(path: $0.path, reason: $0.reason ?? "")
-          },
+          unreadRules: profile.unreadRules,
+          cloudIsUnreachable: profile.cloudUnreachable,
+          firstBlockedFile: blocked.map { BlockedFile(path: $0.path, reason: $0.reason ?? "") },
           decisions: profile.decisions ?? 0,
           decisionsRevision: profile.decisionsRevision ?? 0,
           signInRequired: profile.signInRequired ?? false,
