@@ -88,7 +88,7 @@ func aQuestionIsToldOnceAndItsEntryGoesWhenItIsAnswered() {
   let first = reads.plan(reading([profile("home")], questions: [conflict(1)]))
   #expect(first.posts.count == 1)
   #expect(first.posts.first?.identifier == "question/home")
-  #expect(first.posts.first?.title == "A file needs your choice")
+  #expect(first.posts.first?.title == "A File Needs Your Choice")
   #expect(first.posts.first?.showsBanner == true)
 
   let again = reads.plan(reading([profile("home")], questions: [conflict(1)]), at: minutes(30))
@@ -110,7 +110,7 @@ func aSecondQuestionWithinTenMinutesChangesTheEntryWithNoBanner() {
     at: minutes(9))
   #expect(second.posts.count == 1)
   #expect(second.posts.first?.identifier == "question/home")
-  #expect(second.posts.first?.title == "2 questions need your answer")
+  #expect(second.posts.first?.title == "2 Questions Need Your Answer")
   #expect(second.posts.first?.showsBanner == false, "one banner in ten minutes")
 
   let third = reads.plan(
@@ -119,7 +119,7 @@ func aSecondQuestionWithinTenMinutesChangesTheEntryWithNoBanner() {
       questions: [conflict(1), conflict(2, file: "notes.txt"), conflict(3, file: "plan.key")]),
     at: minutes(10))
   #expect(third.posts.first?.showsBanner == true, "the ten minutes are over")
-  #expect(third.posts.first?.title == "3 questions need your answer")
+  #expect(third.posts.first?.title == "3 Questions Need Your Answer")
 }
 
 @Test
@@ -142,7 +142,7 @@ func theTenMinutesCountForEachProfileAndEachKind() {
     at: minutes(2))
   #expect(signIn.posts.map(\.identifier) == ["sign-in/home"])
   #expect(signIn.posts.first?.showsBanner == true, "another kind")
-  #expect(signIn.posts.first?.title == "Sign in to Google Drive")
+  #expect(signIn.posts.first?.title == "Sign In to Google Drive")
   #expect(signIn.posts.first?.subtitle == "Home", "the profile, as there are two")
 }
 
@@ -151,19 +151,19 @@ func filesThatCannotSyncGiveABannerWhenTheyBeginAndAChangedEntryWhenTheirCountCh
   var reads = Reads()
 
   let begin = reads.plan(reading([profile("home", blocked: 1, firstBlocked: "big/video.mov")]))
-  #expect(begin.posts.first?.title == "A file cannot sync")
+  #expect(begin.posts.first?.title == "A File Cannot Sync")
   #expect(begin.posts.first?.body == "“video.mov” cannot sync. The other files sync.")
   #expect(begin.posts.first?.showsBanner == true)
 
   // Long after the banner, a rise still shows none: the group was told.
   let rise = reads.plan(
     reading([profile("home", blocked: 4, firstBlocked: "big/video.mov")]), at: minutes(60))
-  #expect(rise.posts.first?.title == "4 files cannot sync")
+  #expect(rise.posts.first?.title == "4 Files Cannot Sync")
   #expect(rise.posts.first?.showsBanner == false)
 
   let fall = reads.plan(
     reading([profile("home", blocked: 2, firstBlocked: "big/video.mov")]), at: minutes(61))
-  #expect(fall.posts.map(\.title) == ["2 files cannot sync"])
+  #expect(fall.posts.map(\.title) == ["2 Files Cannot Sync"])
   #expect(fall.posts.first?.showsBanner == false)
   #expect(fall.removals.isEmpty)
 
@@ -192,7 +192,7 @@ func severalThingsInOneReadGiveOneNotification() {
   #expect(plan.posts.count == 1)
   let notice = plan.posts.first
   #expect(notice?.identifier == "several")
-  #expect(notice?.title == "Vapor needs you")
+  #expect(notice?.title == "Vapor Needs You")
   #expect(
     notice?.body == "Open Vapor to see 3 questions, 1 sign-in, and 3 files that cannot sync.")
   #expect(notice?.showsBanner == true)
@@ -207,7 +207,7 @@ func severalThingsInOneReadGiveOneNotification() {
     at: minutes(5))
   #expect(more.posts.map(\.identifier) == ["question/home", "several"])
   #expect(more.posts.allSatisfy { !$0.showsBanner })
-  #expect(more.posts.first?.title == "3 questions need your answer")
+  #expect(more.posts.first?.title == "3 Questions Need Your Answer")
   #expect(
     more.posts.last?.body
       == "Open Vapor to see 1 question, 1 sign-in, and 3 files that cannot sync.")
@@ -250,7 +250,7 @@ func thePauseAfterRepeatedCrashesIsToldAndItsEntryGoesWithIt() {
       service: ServiceStatusSnapshot(health: .crashLoopPaused, autoLaunchEnabled: true),
       status: nil))
   #expect(paused.posts.map(\.identifier) == ["crash-loop-pause"])
-  #expect(paused.posts.first?.title == "Vapor stopped syncing")
+  #expect(paused.posts.first?.title == "Vapor Stopped Syncing")
 
   let resumed = reads.plan(reading([profile("home")]), at: minutes(1))
   #expect(resumed.removals.contains("crash-loop-pause"))
@@ -263,7 +263,7 @@ func aNoticeNamesAFileAndNeverTheFoldersAboveIt() {
   let plan = reads.plan(
     reading([profile("home"), profile("work")], questions: [rootMissing(of: "home")]))
   let notice = plan.posts.first
-  #expect(notice?.title == "Vapor has a question")
+  #expect(notice?.title == "Vapor Has a Question")
   #expect(notice?.body == "Sync waits for your answer.", "a sync root is no file of the folder")
 
   let conflicts = reads.plan(
@@ -374,7 +374,7 @@ func theEntryForSeveralThingsChangesWithWhatItNames() {
     reading([profile("home", blocked: 5), profile("work")]), at: minutes(22))
   #expect(Set(answered.removals) == ["question/home", "several"])
   #expect(answered.posts.map(\.identifier) == ["blocked-files/home"])
-  #expect(answered.posts.first?.title == "5 files cannot sync")
+  #expect(answered.posts.first?.title == "5 Files Cannot Sync")
   #expect(answered.posts.first?.showsBanner == false)
   #expect(answered.memory.several.isEmpty)
 
@@ -410,7 +410,7 @@ func aQuestionThatIsAnsweredChangesTheCountOfItsEntry() {
 
   let one = reads.plan(
     reading([profile("home")], questions: [conflict(2, file: "notes.txt")]), at: minutes(20))
-  #expect(one.posts.map(\.title) == ["A file needs your choice"])
+  #expect(one.posts.map(\.title) == ["A File Needs Your Choice"])
   #expect(one.posts.first?.body.contains("notes.txt") == true)
   #expect(one.posts.first?.showsBanner == false)
   #expect(one.removals.isEmpty)

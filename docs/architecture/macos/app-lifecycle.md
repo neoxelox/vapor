@@ -163,7 +163,7 @@ to Notification Center.
   (`VaporConstants.Notification.firstPostDelaySeconds`) and reads again.
 - Each profile and kind has one entry in Notification Center, which a
   new post replaces. A read that finds new things of several profiles or
-  kinds gives one notification, "Vapor needs you", with a count of each.
+  kinds gives one notification, "Vapor Needs You", with a count of each.
   A group that it names loses its own entry. That entry changes with
   what it names: when one of those things ends
   or its count changes, it shows the new counts, and with one thing left
